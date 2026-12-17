@@ -17,7 +17,19 @@
 //! older method-of-moments form `k = ½(1 − μ²/Var)` is structurally capped
 //! below `0.5` and so cannot fire a heavy-tail gate.
 
-pub use gam_problem::rho_posterior::WeightTailShape;
+/// Upper-tail shape of a vector of weights (#3202).
+///
+/// The weights' largest `tail_count(M)` values either carry a tail the
+/// generalized Pareto can be fitted to, or all equal the largest weight below
+/// them. The second case is not a tail with a shape of `−∞`: it has no tail at
+/// all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WeightTailShape {
+    /// The fitted generalized-Pareto shape `k̂` of the upper tail.
+    Pareto(f64),
+    /// Every tail weight equals the threshold weight bit for bit.
+    Flat,
+}
 
 #[derive(Debug, Clone)]
 pub struct PsisResult {
@@ -58,36 +70,6 @@ pub fn tail_count(n: usize) -> usize {
         .max(MIN_TAIL_COUNT)
         .min(((MAX_TAIL_FRACTION * n as f64).ceil() as usize).max(MIN_TAIL_COUNT))
         .min(n - 1)
-}
-
-/// Standard error of the REPORTED shape at tail sample `tail_n` and shape `k`:
-/// `√n(1+k)/(n+P)`, with `P` = `SHAPE_PRIOR_PSEUDO_OBSERVATIONS`.
-///
-/// The generalized-Pareto shape estimate has asymptotic standard error
-/// `(1+k)/√n` at tail sample `n`, and the reported shape is the convex
-/// combination `(n·k_raw + P·SHAPE_PRIOR_MEAN)/(n + P)`, which scales it by
-/// `n/(n + P)`. This is the resolution of every verdict read off `k_hat`: a
-/// grade whose `k_hat` sits within a few of these of a cutoff does not say which
-/// side of the cutoff the true shape is on. Pair it with [`tail_count`] to size
-/// a draw count `M` for a wanted resolution (#2946 T2).
-pub fn shape_standard_error(tail_n: usize, k: f64) -> f64 {
-    let n = tail_n as f64;
-    n.sqrt() * (1.0 + k) / (n + SHAPE_PRIOR_PSEUDO_OBSERVATIONS)
-}
-
-/// Fewest draws `S` at which a PSIS estimate whose weights have tail shape `k`
-/// is reliable: `⌈10^{1/(1−k)}⌉`, the inverse of the sample-size-dependent
-/// threshold `k < 1 − 1/log₁₀ S` of Vehtari, Simpson, Gelman, Yao & Gabry
-/// (2024, "Pareto smoothed importance sampling", JMLR 25). It is `10` at
-/// `k ≤ 0`, `100` at `k = 0.5` and `2155` at `k = 0.7`, the shape beyond which
-/// that paper holds no draw count makes the estimate reliable; for `k ≥ 1` (or
-/// a non-finite `k`) it is `None`.
-pub fn reliable_sample_size(k: f64) -> Option<usize> {
-    if !(k < 1.0) {
-        return None;
-    }
-    let exponent = 1.0 / (1.0 - k.max(0.0));
-    Some(10f64.powf(exponent).ceil() as usize)
 }
 
 /// Pareto-smooth a non-negative weight vector and report the fitted GPD tail
@@ -334,6 +316,22 @@ mod tests {
         );
     }
 
+    /// The shape is drawn towards 0.5 at the end. The scale once came from the shape after that,
+    /// which is positive here, and was negative. Such a tail, which ends, had no fit (#1655).
+    #[test]
+    fn a_tail_that_ends_is_fitted_1655() {
+        let tail: Vec<f64> =
+            (0..20).map(|i| gpd_sample((f64::from(i) + 0.5) / 20.0, -0.2, 0.5)).collect();
+        let (shape, scale) = fit_gpd_moments(&tail).expect("a fit");
+        assert!(shape.is_finite() && shape < 0.5, "the shape {shape}");
+        assert!(scale.is_finite() && scale > 0.0, "the scale {scale}");
+        // Of 400 weights 20 are the tail.
+        let mut weights = vec![1.0; 380];
+        weights.extend(tail.iter().map(|excess| 1.0 + excess));
+        let found = pareto_smooth_weights(&weights).expect("a fit").shape;
+        assert!(matches!(found, WeightTailShape::Pareto(shape) if shape < 0.5), "{found:?}");
+    }
+
     #[test]
     fn pareto_smoothing_preserves_nontail_and_reports_heavy_tail() {
         // A flat block of baseline weights plus a genuine GPD(k=0.7) tail. The
@@ -464,46 +462,6 @@ mod tests {
                 tail_count(n),
                 "public tail_count({n}) must equal the tail the fit used"
             );
-        }
-    }
-
-    /// #2946 T2: the resolution the rho-posterior module documents for its
-    /// adequacy grade is this function's value at the `0.7` cutoff: `≈ 0.27` at
-    /// the default `M = 64` (tail `8`) and `≈ 0.25` at `M = 512` (tail `23`).
-    /// The error is the asymptotic `(1+k)/√n` scaled by the shrinkage
-    /// `n/(n + P)`, so it vanishes as the tail grows.
-    #[test]
-    fn shape_standard_error_matches_the_documented_resolution_2946() {
-        let at_64 = shape_standard_error(tail_count(64), 0.7);
-        let at_512 = shape_standard_error(tail_count(512), 0.7);
-        assert_eq!((tail_count(64), tail_count(512)), (8, 23));
-        assert!((at_64 - 0.27).abs() < 0.005, "M = 64: {at_64}");
-        assert!((at_512 - 0.25).abs() < 0.005, "M = 512: {at_512}");
-        for n in [8usize, 23, 100, 10_000] {
-            let unshrunk = (1.0 + 0.7) / (n as f64).sqrt();
-            let shrink = n as f64 / (n as f64 + SHAPE_PRIOR_PSEUDO_OBSERVATIONS);
-            let se = shape_standard_error(n, 0.7);
-            // The two routes round at most nine times in all, each by at most
-            // eps/2 relative.
-            assert!((se - unshrunk * shrink).abs() <= 4.5 * f64::EPSILON * se, "n = {n}: {se}");
-        }
-        assert!(shape_standard_error(1_000_000, 0.7) < 0.002);
-    }
-
-    /// The reliable draw count inverts `k < 1 − 1/log₁₀ S`: at the returned `S`
-    /// the paper's threshold reaches `k`, and one draw fewer leaves it below.
-    #[test]
-    fn reliable_sample_size_inverts_the_sample_size_threshold() {
-        assert_eq!(reliable_sample_size(-0.3), Some(10));
-        assert_eq!(reliable_sample_size(0.0), Some(10));
-        assert_eq!(reliable_sample_size(0.5), Some(100));
-        assert_eq!(reliable_sample_size(0.7), Some(2155));
-        assert_eq!(reliable_sample_size(1.0), None);
-        assert_eq!(reliable_sample_size(f64::NAN), None);
-        let threshold = |s: usize| 1.0 - 1.0 / (s as f64).log10();
-        for k in [0.1, 0.3, 0.55, 0.62, 0.69] {
-            let s = reliable_sample_size(k).expect("k < 1");
-            assert!(threshold(s) >= k && threshold(s - 1) < k, "k = {k}: S = {s}");
         }
     }
 }

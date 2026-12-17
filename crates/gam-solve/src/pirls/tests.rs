@@ -90,11 +90,12 @@ pub(crate) use super::*;
 
 #[cfg(test)]
 mod tests {
-    use super::loop_driver::{default_beta_guess_external, exact_lambdas_from_rho};
+    use super::loop_driver::exact_lambdas_from_rho;
+    use super::start_coefficients;
     use super::reweight::madsen_lm_accept_factor;
-    use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WeightFamily, WeightLink, WorkingDerivativeBuffersMut, bernoulli_geometry_from_jet, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, observed_weight_dispatch, observed_weight_noncanonical, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta, update_glmvectors, variance_jet_for_weight_family, write_gamma_log_working_state, write_negative_binomial_log_working_state, write_poisson_log_working_state, write_tweedie_log_working_state};
+    use super::{DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, WorkingDerivativeBuffersMut, WorkingRowRule, LogLinkRule, bernoulli_row_from_jet, beta_logit_observed_information, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta};
     use crate::estimate::EstimationError;
-    use crate::mixture_link::{InverseLinkJet as MixtureInverseLinkJet, state_fromspec};
+    use crate::mixture_link::state_fromspec;
     use approx::assert_relative_eq;
     use faer::sparse::{SparseColMat, Triplet};
     use gam_linalg::matrix::DesignMatrix;
@@ -150,55 +151,7 @@ mod tests {
             op.pirls_jeffreys_eta_score(),
         ))
     }
-    use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ShapeBuilder, array};
-
-    #[test]
-    pub(crate) fn dense_workspace_xtwx_preserves_signed_observed_weights() {
-        let x = array![[1.0, 2.0], [3.0, -1.0], [-2.0, 4.0], [0.5, -3.0]];
-        let weights = array![2.0, -1.5, 0.25, -3.0];
-        let mut streamed = Array2::<f64>::zeros((x.ncols(), x.ncols()).f());
-
-        PirlsWorkspace::add_dense_xtwx_signed(&weights, &x, &mut streamed);
-
-        let wx = Array2::from_shape_fn(x.raw_dim(), |(i, j)| weights[i] * x[[i, j]]);
-        let expected = x.t().dot(&wx);
-        for i in 0..x.ncols() {
-            for j in 0..x.ncols() {
-                assert_relative_eq!(streamed[[i, j]], expected[[i, j]], epsilon = 1e-12);
-            }
-        }
-        assert!(
-            streamed[[0, 0]] < 0.0,
-            "negative row weights must not be clipped through a sqrt(max(0,w)) Gram path"
-        );
-    }
-
-    #[test]
-    fn sparse_spgemm_xtwx_preserves_signed_observed_weights() {
-        let p = DENSE_OUTER_MAX_P + 1;
-        let triplets = vec![
-            Triplet::new(0, 0, 1.0),
-            Triplet::new(0, 1, 2.0),
-            Triplet::new(1, 0, 3.0),
-            Triplet::new(1, 1, -1.0),
-        ];
-        let x = SparseColMat::try_new_from_triplets(2, p, &triplets).unwrap();
-        let mut cache = SparseXtWxCache::new(&x).unwrap();
-        cache.compute_numeric(&x, &array![2.0, -1.5]).unwrap();
-
-        let value = |row: usize, col: usize| {
-            let range = cache.xtwx_symbolic.col_range(col);
-            range
-                .clone()
-                .find_map(|index| {
-                    (cache.xtwx_symbolic.row_idx()[index] == row).then_some(cache.xtwxvalues[index])
-                })
-                .expect("requested entry must be in X^T X symbolic pattern")
-        };
-        assert_relative_eq!(value(0, 0), -11.5, epsilon = 1e-12);
-        assert_relative_eq!(value(0, 1), 8.5, epsilon = 1e-12);
-        assert_relative_eq!(value(1, 1), 6.5, epsilon = 1e-12);
-    }
+    use ndarray::{Array1, Array2, ArrayView1, ArrayView2, array};
 
     #[test]
     pub(crate) fn firth_pirls_diagnostics_preserve_nonstandard_inverse_link() {
@@ -484,7 +437,7 @@ mod tests {
         let mut d1 = Array1::zeros(n);
         let mut d2 = Array1::zeros(n);
         let mut d3 = Array1::zeros(n);
-        write_poisson_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
             y.view(),
             &eta,
             prior.view(),
@@ -544,11 +497,10 @@ mod tests {
             let mut d1 = Array1::zeros(n);
             let mut d2 = Array1::zeros(n);
             let mut d3 = Array1::zeros(n);
-            write_gamma_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Gamma { shape }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                shape,
                 &mut mu,
                 &mut w,
                 &mut z,
@@ -564,11 +516,10 @@ mod tests {
             let mut mu_plain = Array1::zeros(n);
             let mut w_plain = Array1::zeros(n);
             let mut z_plain = Array1::zeros(n);
-            write_gamma_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Gamma { shape }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                shape,
                 &mut mu_plain,
                 &mut w_plain,
                 &mut z_plain,
@@ -595,12 +546,10 @@ mod tests {
             let mut d1 = Array1::zeros(n);
             let mut d2 = Array1::zeros(n);
             let mut d3 = Array1::zeros(n);
-            write_tweedie_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Tweedie { p, phi }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                p,
-                phi,
                 &mut mu,
                 &mut w,
                 &mut z,
@@ -616,12 +565,10 @@ mod tests {
             let mut mu_plain = Array1::zeros(n);
             let mut w_plain = Array1::zeros(n);
             let mut z_plain = Array1::zeros(n);
-            write_tweedie_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::Tweedie { p, phi }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                p,
-                phi,
                 &mut mu_plain,
                 &mut w_plain,
                 &mut z_plain,
@@ -647,11 +594,10 @@ mod tests {
             let mut d1 = Array1::zeros(n);
             let mut d2 = Array1::zeros(n);
             let mut d3 = Array1::zeros(n);
-            write_negative_binomial_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                theta,
                 &mut mu,
                 &mut w,
                 &mut z,
@@ -667,11 +613,10 @@ mod tests {
             let mut mu_plain = Array1::zeros(n);
             let mut w_plain = Array1::zeros(n);
             let mut z_plain = Array1::zeros(n);
-            write_negative_binomial_log_working_state(
+            WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta }).fill(
                 y.view(),
                 &eta,
                 prior.view(),
-                theta,
                 &mut mu_plain,
                 &mut w_plain,
                 &mut z_plain,
@@ -705,7 +650,7 @@ mod tests {
         let y = array![1.0];
 
         let (mut mu, mut w, mut z) = sentinels();
-        let err = write_poisson_log_working_state(
+        let err = WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
             y.view(),
             &eta,
             array![1e10].view(),
@@ -722,11 +667,10 @@ mod tests {
         assert_atomic(&mu, &w, &z);
 
         let (mut mu, mut w, mut z) = sentinels();
-        write_gamma_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::Gamma { shape: 1e308 }).fill(
             y.view(),
             &array![0.0],
             array![2.0].view(),
-            1e308,
             &mut mu,
             &mut w,
             &mut z,
@@ -736,12 +680,10 @@ mod tests {
         assert_atomic(&mu, &w, &z);
 
         let (mut mu, mut w, mut z) = sentinels();
-        write_tweedie_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::Tweedie { p: 1.000_001, phi: 1e308 }).fill(
             y.view(),
             &array![-700.0],
             array![1.0].view(),
-            1.000_001,
-            1e308,
             &mut mu,
             &mut w,
             &mut z,
@@ -751,11 +693,10 @@ mod tests {
         assert_atomic(&mu, &w, &z);
 
         let (mut mu, mut w, mut z) = sentinels();
-        write_negative_binomial_log_working_state(
+        WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta: 3.0 }).fill(
             y.view(),
             &eta,
             array![1e308].view(),
-            3.0,
             &mut mu,
             &mut w,
             &mut z,
@@ -792,7 +733,7 @@ mod tests {
         let mut mu = Array1::from_elem(3, 17.0);
         let mut weights = Array1::from_elem(3, 19.0);
         let mut z = Array1::from_elem(3, 23.0);
-        let err = write_poisson_log_working_state(
+        let err = WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
             y.view(),
             &eta,
             prior.view(),
@@ -819,10 +760,9 @@ mod tests {
         let mut mu = Array1::zeros(4);
         let mut weights = Array1::zeros(4);
         let mut z = Array1::zeros(4);
-        update_glmvectors(
+        WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
             y.view(),
             &eta,
-            &InverseLink::Standard(StandardLink::Logit),
             prior.view(),
             &mut mu,
             &mut weights,
@@ -851,10 +791,9 @@ mod tests {
         let mut mu = Array1::zeros(4);
         let mut weights = Array1::zeros(4);
         let mut z = Array1::zeros(4);
-        update_glmvectors(
+        WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
             y.view(),
             &eta,
-            &InverseLink::Standard(StandardLink::Logit),
             prior.view(),
             &mut mu,
             &mut weights,
@@ -875,10 +814,9 @@ mod tests {
             let mut mu = Array1::zeros(1);
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
-            let refused = update_glmvectors(
+            let refused = WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
                 array![y_value].view(),
                 &array![eta_value],
-                &InverseLink::Standard(StandardLink::Logit),
                 array![1.0].view(),
                 &mut mu,
                 &mut weights,
@@ -900,10 +838,9 @@ mod tests {
             let mut mu = Array1::zeros(1);
             let mut weight = Array1::zeros(1);
             let mut z = Array1::zeros(1);
-            update_glmvectors(
+            WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
                 y.view(),
                 &eta,
-                &InverseLink::Standard(StandardLink::Logit),
                 prior.view(),
                 &mut mu,
                 &mut weight,
@@ -1153,11 +1090,17 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn default_beta_guess_logit_uses_log_odds_prevalence() {
+    pub(crate) fn logit_start_uses_log_odds_prevalence() {
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
+            [1.0, 5.0, 0.0],
+            [1.0, 6.0, 1.0],
+            [1.0, 7.0, 0.0],
+            [1.0, 8.0, 1.0]
+        ]));
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            default_beta_guess_external(3, &ResponseFamily::Binomial, LinkFunction::Logit, y.view(), w.view(), None, None);
+            start_coefficients(&design, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Logit), y.view(), w.view());
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let expected = (prevalence / (1.0 - prevalence)).ln();
         assert!((beta[0] - expected).abs() < 1e-12);
@@ -1166,11 +1109,17 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn default_beta_guess_probit_uses_standard_normal_quantile() {
+    pub(crate) fn probit_start_uses_standard_normal_quantile() {
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
+            [1.0, 5.0, 0.0],
+            [1.0, 6.0, 1.0],
+            [1.0, 7.0, 0.0],
+            [1.0, 8.0, 1.0]
+        ]));
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            default_beta_guess_external(3, &ResponseFamily::Binomial, LinkFunction::Probit, y.view(), w.view(), None, None);
+            start_coefficients(&design, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Probit), y.view(), w.view());
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let log_odds = (prevalence / (1.0 - prevalence)).ln();
         let expected =
@@ -1181,6 +1130,23 @@ mod tests {
         assert_eq!(beta[2], 0.0);
     }
 
+    /// `y ~ 0 + year`: column zero is a covariate near 2020, and the log of the mean count as its
+    /// coefficient would start every row at a predictor in the thousands.
+    #[test]
+    pub(crate) fn a_start_without_an_intercept_is_the_constant_mean_on_every_row() {
+        let years = array![[2019.0, 1.0], [2020.0, 0.0], [2021.0, 0.0], [2022.0, 1.0]];
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(years.clone()));
+        let y = array![3.0, 5.0, 4.0, 8.0];
+        let w = array![1.0, 2.0, 0.5, 4.0];
+        let beta =
+            start_coefficients(&design, &ResponseFamily::Poisson, &InverseLink::Standard(StandardLink::Log), y.view(), w.view());
+        let log_mean = (y.dot(&w) / w.sum()).ln();
+        for start in years.dot(&beta) {
+            assert!((start / log_mean - 1.0).abs() < 1e-3, "start {start}, log mean {log_mean}");
+        }
+        assert_eq!(beta[1], 0.0);
+    }
+
     #[test]
     pub(crate) fn sparse_native_decision_rejects_dense_design() {
         let x = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
@@ -1188,8 +1154,7 @@ mod tests {
             [0.0, 1.0]
         ]));
         let s = array![[1.0, 0.0], [0.0, 1.0]];
-        let mut workspace = PirlsWorkspace::new(2, 2);
-        let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
+        let decision = should_use_sparse_native_pirls(&x, || s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::DenseTransformed);
         assert_eq!(decision.reason, "design_not_sparse");
         // The dense route never counts the design's nonzeros, and says so.
@@ -1214,8 +1179,7 @@ mod tests {
             .expect("sparse identity should build");
         let x = DesignMatrix::from(x);
         let s = Array2::from_diag(&Array1::ones(300));
-        let mut workspace = PirlsWorkspace::new(300, 300);
-        let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
+        let decision = should_use_sparse_native_pirls(&x, || s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::SparseNative);
         assert_eq!(decision.reason, "sparse_native_eligible");
         assert_eq!(decision.nnz_x, Some(300));
@@ -1231,8 +1195,7 @@ mod tests {
             .expect("sparse identity should build");
         let x = DesignMatrix::from(x);
         let s = Array2::from_diag(&Array1::ones(64));
-        let mut workspace = PirlsWorkspace::new(64, 64);
-        let decision = should_use_sparse_native_pirls(&mut workspace, &x, &s, None, None);
+        let decision = should_use_sparse_native_pirls(&x, || s, None, None);
         assert_eq!(decision.path, PirlsLinearSolvePath::SparseNative);
         assert_eq!(decision.reason, "sparse_native_eligible");
         assert_eq!(decision.nnz_x, Some(64));
@@ -1250,9 +1213,8 @@ mod tests {
         let s = Array2::from_diag(&Array1::ones(64));
         let mut lower_bounds = Array1::from_elem(64, f64::NEG_INFINITY);
         lower_bounds[0] = 0.0;
-        let mut workspace = PirlsWorkspace::new(64, 64);
         let decision =
-            should_use_sparse_native_pirls(&mut workspace, &x, &s, Some(&lower_bounds), None);
+            should_use_sparse_native_pirls(&x, || s, Some(&lower_bounds), None);
         assert_eq!(decision.path, PirlsLinearSolvePath::DenseTransformed);
         assert_eq!(decision.reason, "constraints_present");
     }
@@ -1292,7 +1254,6 @@ mod tests {
                     total_dim: p,
                     nullity: p - rank,
                     positive_eigenvalues: vec![1.0; rank],
-                    op: None,
                 }
             })
             .collect();
@@ -1311,18 +1272,30 @@ mod tests {
         canonical: &[gam_terms::construction::CanonicalPenalty],
         rho: &Array1<f64>,
     ) -> Result<super::PirlsResult, EstimationError> {
-        let design: DesignMatrix = x.clone().into();
-        let n = design.nrows();
+        let y = Array1::from_shape_fn(3 * canonical[0].total_dim, |row| {
+            if row % 3 == 2 { 1.0 } else { 0.0 }
+        });
+        fit_at_rho(x, &y, ResponseFamily::Binomial, StandardLink::Logit, canonical, rho)
+    }
+
+    fn fit_at_rho<X: Into<DesignMatrix> + Clone>(
+        x: X,
+        y: &Array1<f64>,
+        family: ResponseFamily,
+        link: StandardLink,
+        canonical: &[gam_terms::construction::CanonicalPenalty],
+        rho: &Array1<f64>,
+    ) -> Result<super::PirlsResult, EstimationError> {
+        let n = y.len();
         let p = canonical[0].total_dim;
-        let y = Array1::from_shape_fn(n, |row| if row % 3 == 2 { 1.0 } else { 0.0 });
         let weights = Array1::ones(n);
         let offset = Array1::zeros(n);
         let config = PirlsConfig {
             likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
+                family,
+                InverseLink::Standard(link),
             )),
-            link_kind: InverseLink::Standard(StandardLink::Logit),
+            link_kind: InverseLink::Standard(link),
             max_iterations: 100,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
@@ -1353,6 +1326,44 @@ mod tests {
         .map(|(fit, _)| fit)
     }
 
+    /// Observed weights `μ(2μ − y)` of a log-link Gaussian fit are negative where the
+    /// start lies far below the response, so the first factorization fails. A sparse
+    /// solve then raises its damping, like a dense one, and reaches the same fit.
+    #[test]
+    fn an_indefinite_start_raises_the_damping_of_a_sparse_solve() {
+        let (groups, rows_per_group) = (40usize, 5usize);
+        let (n, p) = (groups * rows_per_group, groups + 1);
+        let triplets: Vec<_> = (0..n)
+            .flat_map(|row| [(row, 0), (row, 1 + row / rows_per_group)])
+            .map(|(row, column)| Triplet::new(row, column, 1.0))
+            .collect();
+        let x = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse design");
+        let y = Array1::from_shape_fn(n, |row| {
+            let mean = if row / rows_per_group == groups - 1 { 10.0 } else { 1.0 };
+            mean * (1.0 + 0.1 * ((row % rows_per_group % 3) as f64 - 1.0))
+        });
+        let root = Array2::from_shape_fn((groups, p), |(i, j)| if j == i + 1 { 1.0 } else { 0.0 });
+        let ridge = [gam_terms::construction::CanonicalPenalty {
+            local: root.t().dot(&root).into_shared(),
+            root: root.into_shared(),
+            col_range: 0..p,
+            total_dim: p,
+            nullity: 1,
+            positive_eigenvalues: vec![1.0; groups],
+        }];
+        let fit = |x: DesignMatrix| {
+            fit_at_rho(x, &y, ResponseFamily::Gaussian, StandardLink::Log, &ridge, &array![0.0])
+        };
+        let dense_x = DesignMatrix::from(DesignMatrix::from(x.clone()).to_dense());
+        let sparse = fit(DesignMatrix::from(x)).expect("sparse fit");
+        let dense = fit(dense_x).expect("dense fit");
+        assert!(sparse.penalized_hessian_transformed.as_sparse().is_some(), "not a sparse solve");
+        assert_eq!(sparse.status, dense.status);
+        for (sparse, dense) in sparse.finalmu.iter().zip(&dense.finalmu) {
+            assert!((sparse - dense).abs() <= 1e-6 * dense.abs(), "{sparse} against {dense}");
+        }
+    }
+
     /// Regression for #2401: the cancellation-safe PSD-root solve introduced
     /// for stiff P-IRLS systems must accept the sparse-native coordinate frame.
     /// Before the fix, the routing oracle correctly chose `SparseNative`, the
@@ -1362,16 +1373,12 @@ mod tests {
     #[test]
     pub(crate) fn sparse_native_stiff_penalty_uses_psd_root_2401() {
         let (x, canonical, rho) = stiff_one_hot_binomial_fixture();
-        let p = x.ncols();
-        let n = x.nrows();
         let x_design = DesignMatrix::from(x.clone());
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let mut routing_workspace = PirlsWorkspace::new(n, p);
         let decision = should_use_sparse_native_pirls(
-            &mut routing_workspace,
             &x_design,
-            &weighted_penalty,
+            || weighted_penalty,
             None,
             None,
         );
@@ -1402,11 +1409,9 @@ mod tests {
         let x_dense = DesignMatrix::from(x.clone()).to_dense();
         let lambdas = rho.mapv(f64::exp);
         let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let mut routing_workspace = PirlsWorkspace::new(x_dense.nrows(), x_dense.ncols());
         let decision = should_use_sparse_native_pirls(
-            &mut routing_workspace,
             &DesignMatrix::from(x_dense.clone()),
-            &weighted_penalty,
+            || weighted_penalty,
             None,
             None,
         );
@@ -1436,7 +1441,7 @@ mod tests {
     #[test]
     pub(crate) fn sparse_native_reparam_preserves_declared_penalty() {
         use gam_terms::construction::{
-            CanonicalPenalty, EngineDims, stable_reparameterization_original_frame,
+            CanonicalPenalty, PenaltyFrame, stable_reparameterization,
         };
         use ndarray::array;
 
@@ -1444,13 +1449,9 @@ mod tests {
         let root = array![[1.0, 0.0]];
         let canonical = vec![CanonicalPenalty::from_dense_root(root, p)];
         let lambdas = [3.0f64];
-        let result = stable_reparameterization_original_frame(
-            &canonical,
-            &lambdas,
-            EngineDims::new(p, canonical.len()),
-            None,
-        )
-        .expect("declared penalty must reparameterize");
+        let result =
+            stable_reparameterization(&canonical, &lambdas, p, None, PenaltyFrame::Original)
+                .expect("declared penalty must reparameterize");
 
         let gram = result.e_transformed.t().dot(&result.e_transformed);
         for (actual, expected) in gram.iter().zip(result.s_transformed.iter()) {
@@ -1471,15 +1472,10 @@ mod tests {
             .expect("diagonal sparse matrix should build");
         let weights = array![2.0, 3.0, 5.0];
         let s_lambda = array![[4.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 8.0]];
-        let mut workspace = PirlsWorkspace::new(3, 3);
-        let assembled = super::sparse_reml_penalized_hessian(
-            &mut workspace,
-            &x,
-            &weights,
-            &s_lambda,
-            None,
-        )
-        .expect("sparse penalized assembly should succeed");
+        let design = gam_linalg::matrix::SparseDesignMatrix::new(x.clone());
+        let penalty = gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper(&s_lambda);
+        let assembled = super::sparse_penalized_hessian(&design, &weights, &penalty, None)
+            .expect("sparse penalized assembly should succeed");
         let dense = DesignMatrix::from(x.clone()).to_dense();
         let mut expected = dense.t().dot(&Array2::from_diag(&weights)).dot(&dense);
         expected += &s_lambda;
@@ -1509,10 +1505,9 @@ mod tests {
         let mut weights = Array1::zeros(1);
         let mut z = Array1::zeros(1);
 
-        update_glmvectors(
+        WorkingRowRule::Bernoulli(&inverse_link).fill(
             y.view(),
             &eta,
-            &inverse_link,
             priorweights.view(),
             &mut mu,
             &mut weights,
@@ -1600,10 +1595,9 @@ mod tests {
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
 
-            update_glmvectors(
+            WorkingRowRule::Bernoulli(&inverse_link).fill(
                 y.view(),
                 &eta,
-                &inverse_link,
                 priorweights.view(),
                 &mut mu,
                 &mut weights,
@@ -1652,10 +1646,9 @@ mod tests {
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
 
-            update_glmvectors(
+            WorkingRowRule::Bernoulli(&inverse_link).fill(
                 y.view(),
                 &eta,
-                &inverse_link,
                 priorweights.view(),
                 &mut mu,
                 &mut weights,
@@ -1692,10 +1685,9 @@ mod tests {
             let mut weights = Array1::zeros(1);
             let mut z = Array1::zeros(1);
 
-            let result = update_glmvectors(
+            let result = WorkingRowRule::Bernoulli(&inverse_link).fill(
                 y.view(),
                 &eta,
-                &inverse_link,
                 priorweights.view(),
                 &mut mu,
                 &mut weights,
@@ -1731,7 +1723,7 @@ mod tests {
                 eta,
                 jet.mu,
             );
-            let geometry = bernoulli_geometry_from_jet(0, eta, 1.0, 1.0, jet, omm)
+            let geometry = bernoulli_row_from_jet(0, eta, 1.0, 1.0, jet, omm)
                 .expect("saturating-band row must be representable");
             (geometry.weight, geometry.c, geometry.d)
         };
@@ -1793,6 +1785,51 @@ mod tests {
             * (1.5 * (2.0_f64 / 1.0 - 1.0 - (2.0_f64 / 1.0).ln())
                 + 0.75 * (5.0_f64 / 4.0 - 1.0 - (5.0_f64 / 4.0).ln()));
         assert_relative_eq!(dev, expected, epsilon = 1e-12, max_relative = 1e-12);
+    }
+
+    fn binomial_with(link: &InverseLink) -> GlmLikelihoodSpec {
+        GlmLikelihoodSpec::canonical(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
+    }
+
+    /// At `μ = y` the entropy less the cross-entropy rounds to about `−5e-17`,
+    /// and a row at its own optimum was refused.
+    #[test]
+    fn a_proportion_at_its_own_mean_is_a_row_of_zero_deviance() {
+        let cauchit = (std::f64::consts::PI * 0.3).tan();
+        for (link, y, eta) in [
+            (StandardLink::Probit, 0.3_f64, standard_normal_quantile(0.3).unwrap()),
+            (StandardLink::CLogLog, 0.3, (-(-0.3_f64).ln_1p()).ln()),
+            (StandardLink::LogLog, 0.3, -(-0.3_f64.ln()).ln()),
+            (StandardLink::Cauchit, 0.8, cauchit),
+        ] {
+            let link = InverseLink::Standard(link);
+            for step in [0.0, 1e-12, -1e-12, 1e-9, -1e-9] {
+                let row = deviance_eta_row(0, y, eta + step, &binomial_with(&link), &link, 1.0)
+                    .expect("a proportion near its own mean is an ordinary row");
+                assert!(
+                    (0.0..=1e-16).contains(&row.half_deviance),
+                    "{link:?} at y={y}, step={step}: half-deviance {}",
+                    row.half_deviance
+                );
+            }
+        }
+    }
+
+    /// The working row calls a success at `μ = 1` weightless; its deviance is
+    /// zero, although the complement it does not read has underflowed.
+    #[test]
+    fn a_saturated_mixture_success_has_zero_deviance() {
+        let link = InverseLink::Mixture(
+            state_fromspec(&MixtureLinkSpec {
+                components: vec![LinkComponent::Probit, LinkComponent::CLogLog],
+                initial_rho: array![0.0],
+            })
+            .unwrap(),
+        );
+        let likelihood = binomial_with(&link);
+        let row = deviance_eta_row(0, 1.0, 39.0, &likelihood, &link, 1.0).unwrap();
+        assert_eq!((row.half_deviance, row.eta_score), (0.0, 0.0));
+        assert!(deviance_eta_row(0, 0.0, 39.0, &likelihood, &link, 1.0).is_err());
     }
 
     #[test]
@@ -2296,32 +2333,24 @@ mod tests {
         }
     }
 
-    /// `(W, ∂W/∂η, ∂²W/∂η²)` of a closed-form observed weight against the Dual3
+    /// `[W, W′, W″, W‴]` of a closed-form observed weight against the Dual3
     /// derivatives of the observed information written from the log-likelihood,
-    /// `W(η) = −∂²ℓ/∂η²`. The dispatch specializations are a separate derivation
-    /// of the same tower; this pins every channel to rounding (#932).
+    /// `W(η) = −∂²ℓ/∂η²`: two separate derivations of one tower (#932).
     fn assert_observed_tower_matches_dual3(
         label: &str,
-        dispatched: (f64, f64, f64),
+        closed: [f64; 4],
         weight_of_eta: impl Fn(num_dual::Dual3_64) -> num_dual::Dual3_64,
         eta: f64,
     ) {
-        let (w, c, d, _) = num_dual::third_derivative(|x| weight_of_eta(x), eta);
-        for (channel, closed, reference) in [
-            ("W", dispatched.0, w),
-            ("dW/deta", dispatched.1, c),
-            ("d2W/deta2", dispatched.2, d),
-        ] {
+        let (w, c, d, e) = num_dual::third_derivative(|x| weight_of_eta(x), eta);
+        for (order, (closed, reference)) in closed.into_iter().zip([w, c, d, e]).enumerate() {
             let scale = closed.abs().max(reference.abs());
             assert!(
                 closed.is_finite() && (closed - reference).abs() <= 1.0e-12 * scale,
-                "{label} {channel} at eta={eta}: closed form {closed:+.17e} vs Dual3 {reference:+.17e}"
+                "{label} W derivative {order} at eta={eta}: closed form {closed:+.17e} vs Dual3 {reference:+.17e}"
             );
+            assert!(closed != 0.0, "{label} W derivative {order} at eta={eta} must be live");
         }
-        assert!(
-            dispatched.1 != 0.0 && dispatched.2 != 0.0,
-            "{label} at eta={eta}: the derivative channels must be live, got {dispatched:?}"
-        );
     }
 
     #[test]
@@ -2331,28 +2360,11 @@ mod tests {
         for theta in [0.7_f64, 4.5] {
             for y in [0.0_f64, 3.0, 17.0] {
                 for eta in [-2.0_f64, 0.3, 1.7, 5.0] {
-                    let mu = eta.exp();
-                    let jet = MixtureInverseLinkJet {
-                        mu,
-                        d1: mu,
-                        d2: mu,
-                        d3: mu,
-                    };
-                    let dispatched = observed_weight_dispatch(
-                        WeightFamily::NegativeBinomial { theta },
-                        WeightLink::Log,
-                        y,
-                        mu,
-                        1.0 - mu,
-                        1.0,
-                        prior_weight,
-                        jet,
-                        mu,
-                    );
+                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, prior_weight);
                     // −∂²ℓ/∂η² for ℓ = y·η − (y+θ)·log(e^η + θ) is (y+θ)·θ·e^η/(e^η+θ)².
                     assert_observed_tower_matches_dual3(
                         &format!("NB2 log theta={theta} y={y}"),
-                        dispatched,
+                        closed,
                         |x| {
                             let mu = x.exp();
                             (mu * theta) / ((mu + theta) * (mu + theta)) * (prior_weight * (y + theta))
@@ -2370,28 +2382,11 @@ mod tests {
         let (phi, prior_weight) = (0.4_f64, 1.75_f64);
         for y in [0.3_f64, 2.1] {
             for eta in [-3.0_f64, 0.2, 4.0] {
-                let mu = eta.exp();
-                let jet = MixtureInverseLinkJet {
-                    mu,
-                    d1: mu,
-                    d2: mu,
-                    d3: mu,
-                };
-                let dispatched = observed_weight_dispatch(
-                    WeightFamily::Gamma,
-                    WeightLink::Log,
-                    y,
-                    mu,
-                    1.0 - mu,
-                    phi,
-                    prior_weight,
-                    jet,
-                    mu,
-                );
+                let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, eta, prior_weight);
                 // −∂²ℓ/∂η² for ℓ = −(y·e^{−η} + η)/φ is y·e^{−η}/φ.
                 assert_observed_tower_matches_dual3(
                     &format!("Gamma log y={y}"),
-                    dispatched,
+                    closed,
                     |x| (-x).exp() * (prior_weight * y / phi),
                     eta,
                 );
@@ -2412,29 +2407,6 @@ mod tests {
         )
     }
 
-    /// The Beta-logit row inputs exactly as `compute_observed_hessian_curvature_arrays`
-    /// assembles them, dispatched through `observed_weight_dispatch`.
-    fn beta_logit_dispatched(y: f64, eta: f64, precision: f64, prior_weight: f64) -> (f64, f64, f64) {
-        let link = InverseLink::Standard(StandardLink::Logit);
-        let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&link, eta)
-            .expect("logit jet");
-        let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-            .expect("logit fourth derivative");
-        let one_minus_mu =
-            crate::mixture_link::inverse_link_complement_for_inverse_link(&link, eta, jet.mu);
-        observed_weight_dispatch(
-            WeightFamily::Beta { phi: precision },
-            WeightLink::Other,
-            y,
-            jet.mu,
-            one_minus_mu,
-            1.0,
-            prior_weight,
-            jet,
-            h4,
-        )
-    }
-
     #[test]
     fn beta_logit_observed_curvature_matches_dual3() {
         use num_dual::DualNum;
@@ -2447,10 +2419,10 @@ mod tests {
                     // with μ = logistic(η), q = dμ/dη = μ(1−μ), q' = q(1−2μ):
                     // −∂²ℓ/∂η² = φ²q²(ψ₁(μφ) + ψ₁((1−μ)φ)) − φq'(y* − ψ(μφ) + ψ((1−μ)φ)).
                     // The Dual3 carries this unshifted form, a separate route from
-                    // the recurrence-shifted closed form in the dispatch.
+                    // the recurrence-shifted closed form.
                     assert_observed_tower_matches_dual3(
                         &format!("Beta logit phi={precision} y={y}"),
-                        beta_logit_dispatched(y, eta, precision, prior_weight),
+                        beta_logit_observed_information(y, eta, precision).map(|w| prior_weight * w),
                         |x| {
                             let mu = ((-x).exp() + 1.0).recip();
                             let one_minus_mu = -mu + 1.0;
@@ -2497,7 +2469,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (w, c, d) = beta_logit_dispatched(y, eta, precision, 1.0);
+            let [w, c, d, _] = beta_logit_observed_information(y, eta, precision);
             for (channel, got, want) in [
                 ("W", w, reference[0]),
                 ("dW/deta", c, reference[1]),
@@ -2535,11 +2507,9 @@ mod tests {
             prior.view())
         .expect("Beta-logit observed curvature");
         for i in 0..eta.len() {
-            assert_eq!(
-                (w[i], c[i], d[i]),
-                beta_logit_dispatched(y[i], eta[i], 4.0, prior[i]),
-                "row {i}"
-            );
+            let [w_row, c_row, d_row, _] =
+                beta_logit_observed_information(y[i], eta[i], 4.0).map(|w| prior[i] * w);
+            assert_eq!((w[i], c[i], d[i]), (w_row, c_row, d_row), "row {i}");
         }
     }
 
@@ -2550,29 +2520,12 @@ mod tests {
         for p in [1.2_f64, 1.5, 1.9] {
             for y in [0.0_f64, 0.7, 3.0] {
                 for eta in [-2.0_f64, 0.3, 2.5] {
-                    let mu = eta.exp();
-                    let jet = MixtureInverseLinkJet {
-                        mu,
-                        d1: mu,
-                        d2: mu,
-                        d3: mu,
-                    };
-                    let dispatched = observed_weight_dispatch(
-                        WeightFamily::Tweedie { p },
-                        WeightLink::Log,
-                        y,
-                        mu,
-                        1.0 - mu,
-                        phi,
-                        prior_weight,
-                        jet,
-                        mu,
-                    );
+                    let closed = LogLinkRule::Tweedie { p, phi }.observed_information(y, eta, prior_weight);
                     // −∂²ℓ/∂η² for ℓ = [y·e^{(1−p)η}/(1−p) − e^{(2−p)η}/(2−p)]/φ is
                     // [(p−1)·y·e^{(1−p)η} + (2−p)·e^{(2−p)η}]/φ.
                     assert_observed_tower_matches_dual3(
                         &format!("Tweedie log p={p} y={y}"),
-                        dispatched,
+                        closed,
                         |x| {
                             ((x * (1.0 - p)).exp() * ((p - 1.0) * y)
                                 + (x * (2.0 - p)).exp() * (2.0 - p))
@@ -2582,6 +2535,79 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A row far from the mode has a curvature wherever it has a value and a score, and the
+    /// curvature is the derivative of that score. The nodes of the block correction reach
+    /// `|η|` near 1700, where `μ` and `1 − μ` have long left the range of a double.
+    #[test]
+    fn a_row_far_from_the_mode_has_the_curvature_of_its_score() {
+        use gam_problem::SasLinkState;
+        let log = InverseLink::Standard(StandardLink::Log);
+        let state = |epsilon: f64, log_delta: f64| SasLinkState {
+            epsilon,
+            log_delta,
+            delta: log_delta.exp(),
+        };
+        let beta_logistic = InverseLink::BetaLogistic(state(0.35, 0.6));
+        let sas = InverseLink::Sas(state(-0.3, 0.25));
+        let negative_binomial = ResponseFamily::NegativeBinomial {
+            theta: 2.5,
+            theta_fixed: true,
+        };
+        let cases = [
+            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -870.0),
+            (ResponseFamily::Tweedie { p: 1.2 }, &log, 3.0, -986.5),
+            (ResponseFamily::Tweedie { p: 1.5 }, &log, 0.0, -1361.5),
+            (ResponseFamily::Tweedie { p: 1.5 }, &log, 3.0, 1.5),
+            (negative_binomial.clone(), &log, 4.0, 1700.0),
+            (negative_binomial.clone(), &log, 4.0, -735.0),
+            (negative_binomial, &log, 4.0, 0.8),
+            (ResponseFamily::Gamma, &log, 2.0, 720.0),
+            (ResponseFamily::Gamma, &log, 2.0, -0.4),
+            (ResponseFamily::InverseGaussian, &log, 2.0, 340.0),
+            (ResponseFamily::InverseGaussian, &log, 2.0, 0.6),
+            (ResponseFamily::Binomial, &beta_logistic, 1.0, 300.0),
+            (ResponseFamily::Binomial, &beta_logistic, 0.0, 764.0),
+            (ResponseFamily::Binomial, &beta_logistic, 0.25, -900.0),
+            (ResponseFamily::Binomial, &beta_logistic, 1.0, -3.0),
+            (ResponseFamily::Binomial, &sas, 1.0, 8.0),
+            (ResponseFamily::Binomial, &sas, 0.0, 60.0),
+            (ResponseFamily::Binomial, &sas, 0.25, -60.0),
+            (ResponseFamily::Binomial, &sas, 1.0, -1.5),
+        ];
+        let prior_weight = 1.3;
+        for (response, link, y, eta) in cases {
+            let label = format!("{response:?} y={y} eta={eta}");
+            let likelihood =
+                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, link.clone()));
+            let (w, _, _) = compute_observed_hessian_curvature_arrays(
+                &likelihood,
+                link,
+                &array![eta],
+                array![y].view(),
+                array![prior_weight].view(),
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let score = |at: f64| {
+                deviance_eta_row(0, y, at, &likelihood, link, prior_weight)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"))
+                    .eta_score
+            };
+            // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
+            // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
+            let h = 0.001;
+            let slope = (8.0 * (score(eta + h) - score(eta - h))
+                - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
+                / (12.0 * h);
+            let scale = w[0].abs() + score(eta).abs();
+            assert!(scale > 0.0, "{label}: the row is flat to the last bit");
+            assert!(
+                (w[0] - slope).abs() <= 1.0e-7 * scale,
+                "{label}: curvature {:e}, slope of the score {slope:e}",
+                w[0]
+            );
         }
     }
 
@@ -2636,28 +2662,11 @@ mod tests {
         for theta in [1.0e7_f64, 1.0e12] {
             for y in [0.0_f64, 2.0] {
                 for eta in [-27.6_f64, -5.0, 0.0] {
-                    let mu = eta.exp();
-                    let jet = MixtureInverseLinkJet {
-                        mu,
-                        d1: mu,
-                        d2: mu,
-                        d3: mu,
-                    };
-                    let dispatched = observed_weight_dispatch(
-                        WeightFamily::NegativeBinomial { theta },
-                        WeightLink::Log,
-                        y,
-                        mu,
-                        1.0 - mu,
-                        1.0,
-                        prior_weight,
-                        jet,
-                        mu,
-                    );
-                    assert!(dispatched.0 > 0.0, "theta={theta} eta={eta}: W collapsed to {dispatched:?}");
+                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, prior_weight);
+                    assert!(closed[0] > 0.0, "theta={theta} eta={eta}: W collapsed to {closed:?}");
                     assert_observed_tower_matches_dual3(
                         &format!("NB2 log Poisson limit theta={theta} y={y}"),
-                        dispatched,
+                        closed,
                         |x| {
                             let mu = x.exp();
                             (mu * theta) / ((mu + theta) * (mu + theta)) * (prior_weight * (y + theta))
@@ -2669,52 +2678,16 @@ mod tests {
         }
     }
 
+    /// At `η = 400` the variance `μ²` overflows, while the observed weight
+    /// `ω y/(φ μ)` and its derivatives stay ordinary numbers.
     #[test]
-    pub(crate) fn gamma_log_observed_curvature_dispatch_avoids_generic_overflow() {
-        let y = 1.25;
-        let phi = 0.5;
-        let prior_weight = 1.75;
-        let eta: f64 = 400.0;
-        let mu = eta.exp();
-        let jet = MixtureInverseLinkJet {
-            mu,
-            d1: mu,
-            d2: mu,
-            d3: mu,
-        };
-        let h4 = mu;
-
-        let generic = observed_weight_noncanonical(
-            y - mu,
-            jet.d1,
-            jet.d2,
-            jet.d3,
-            h4,
-            variance_jet_for_weight_family(WeightFamily::Gamma, mu, 1.0 - mu),
-            phi,
-            prior_weight,
-        );
-        assert!(
-            !generic.0.is_finite() || !generic.1.is_finite() || !generic.2.is_finite(),
-            "generic Gamma-log curvature should expose the overflow/cancellation-prone path at eta={eta}: {generic:?}"
-        );
-
-        let (w_obs, c_obs, d_obs) = observed_weight_dispatch(
-            WeightFamily::Gamma,
-            WeightLink::Log,
-            y,
-            mu,
-            1.0 - mu,
-            phi,
-            prior_weight,
-            jet,
-            h4,
-        );
-        let expected_w = prior_weight * y / (phi * mu);
-        assert!(w_obs.is_finite() && c_obs.is_finite() && d_obs.is_finite());
-        assert_relative_eq!(w_obs, expected_w, epsilon = 0.0, max_relative = 1e-12);
-        assert_relative_eq!(c_obs, -expected_w, epsilon = 0.0, max_relative = 1e-12);
-        assert_relative_eq!(d_obs, expected_w, epsilon = 0.0, max_relative = 1e-12);
+    fn gamma_log_observed_curvature_avoids_the_overflow_of_its_variance() {
+        let (y, eta, phi, prior_weight) = (1.25, 400.0_f64, 0.5, 1.75);
+        let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, eta, prior_weight);
+        let weight = prior_weight * y / (phi * eta.exp());
+        for (got, want) in closed.into_iter().zip([weight, -weight, weight, -weight]) {
+            assert_relative_eq!(got, want, epsilon = 0.0, max_relative = 1e-12);
+        }
     }
 
     #[test]
@@ -2809,29 +2782,13 @@ mod tests {
         let y = array![1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let prior = Array1::<f64>::ones(eta.len());
         let mut fisher = Array1::<f64>::zeros(eta.len());
-        let mut tower = Vec::with_capacity(eta.len());
         for i in 0..eta.len() {
             let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&link, eta[i])
                 .expect("latent cloglog jet");
-            let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                &link, eta[i],
-            )
-            .expect("latent cloglog pdf third derivative");
             let one_minus_mu = crate::mixture_link::inverse_link_complement_for_inverse_link(
                 &link, eta[i], jet.mu,
             );
             fisher[i] = jet.d1 * jet.d1 / (jet.mu * one_minus_mu);
-            tower.push(observed_weight_dispatch(
-                WeightFamily::Binomial,
-                WeightLink::Other,
-                y[i],
-                jet.mu,
-                one_minus_mu,
-                1.0,
-                1.0,
-                jet,
-                h4,
-            ));
         }
 
         let (w_obs, c_obs, d_obs) =
@@ -2840,7 +2797,8 @@ mod tests {
         for i in 0..eta.len() {
             // Two algebraic arrangements of the same five jet values: the
             // log-probability jet and the ratio tower agree to rounding.
-            let (w_ref, c_ref, d_ref) = tower[i];
+            let [w_ref, c_ref, d_ref, _] =
+                super::bernoulli_log_jet_3317_tests::bernoulli_ratio_tower(&link, eta[i], y[i], 1.0);
             assert_relative_eq!(w_obs[i], w_ref, max_relative = 1e-9, epsilon = 1e-12);
             assert_relative_eq!(c_obs[i], c_ref, max_relative = 1e-9, epsilon = 1e-12);
             assert_relative_eq!(d_obs[i], d_ref, max_relative = 1e-9, epsilon = 1e-12);
@@ -2919,7 +2877,6 @@ mod tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -3041,7 +2998,6 @@ mod tests {
             total_dim: 2,
             nullity: 2,
             positive_eigenvalues: Vec::new(),
-            op: None,
         }];
         let link = InverseLink::Standard(StandardLink::Identity);
         let config = PirlsConfig {
@@ -3171,7 +3127,6 @@ mod tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -3616,8 +3571,9 @@ mod root_cause_tests {
         state.penalty_term = 2.0;
         let expected = state.penalized_objective();
 
-        let screened = CandidateEvaluation::Screen(CandidateScreen {
+        let screened = CandidateEvaluation::Rows(CandidateRows {
             deviance: state.deviance,
+            log_likelihood: state.log_likelihood,
             penalty_term: state.penalty_term,
             arithmetic_finite: true,
         });
@@ -4838,7 +4794,6 @@ mod root_cause_tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect();
@@ -4879,6 +4834,79 @@ mod root_cause_tests {
         });
         result.expect("Logistic P-IRLS fit should succeed");
         assert_deviance_monotone(&trace, "Logistic");
+    }
+
+    /// The Gram handed over for the first step may be `H − S_λ`, which a stiff `S_λ` leaves with
+    /// no digits. The solve must not read it then: any Gram gives the same path, bit for bit.
+    #[test]
+    fn a_stiff_penalty_does_not_read_the_first_step_gram() {
+        let n = 40;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            _ => (0.7 * (i * j) as f64 + j as f64).sin(),
+        });
+        let y = Array1::from_shape_fn(n, |i| f64::from(u8::from((i * 31 + 7) % 17 < 8)));
+        let (w, offset) = (Array1::ones(n), Array1::zeros(n));
+        let canonical: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|column| {
+                let mut root = Array2::<f64>::zeros((1, 3));
+                root[[0, column]] = 1.0;
+                gam_terms::construction::CanonicalPenalty {
+                    local: root.t().dot(&root).into_shared(),
+                    root: root.into_shared(),
+                    col_range: 0..3,
+                    total_dim: 3,
+                    nullity: 2,
+                    positive_eigenvalues: Vec::new(),
+                }
+            })
+            .collect();
+        let link = InverseLink::Standard(StandardLink::Logit);
+        let config = PirlsConfig {
+            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+                ResponseFamily::Binomial,
+                link.clone(),
+            )),
+            link_kind: link,
+            max_iterations: 100,
+            convergence_tolerance: 1e-8,
+            firth_bias_reduction: false,
+            initial_lm_lambda: None,
+        };
+        let path = |log_stiffness: f64, first_gram: Option<&Array2<f64>>| {
+            let rho = array![0.0, log_stiffness];
+            let (result, trace) = capture_pirls_penalized_deviance(|| {
+                fit_model_for_fixed_rho(
+                    LogSmoothingParamsView::new(rho.view())
+                        .expect("test rho lies in exact strength domain"),
+                    PirlsProblem {
+                        x: x.view(),
+                        offset: offset.view(),
+                        y: y.view(),
+                        priorweights: w.view(),
+                        gaussian_fixed_cache: None,
+                        glm_first_step_gram: first_gram,
+                    },
+                    PenaltyConfig {
+                        canonical_penalties: &canonical,
+                        reparam_invariant: None,
+                        p: 3,
+                        coefficient_lower_bounds: None,
+                        linear_constraints_original: None,
+                    },
+                    &config,
+                    None,
+                )
+            });
+            result.expect("logistic fit");
+            assert!(!trace.is_empty());
+            trace
+        };
+        let wrong = Array2::<f64>::eye(3) * 50.0;
+        // An ordinary penalty does read it, so the wrong Gram changes the path.
+        assert_ne!(path(0.0, None), path(0.0, Some(&wrong)));
+        assert_eq!(path(25.0, None), path(25.0, Some(&wrong)));
     }
 
     #[test]
@@ -4938,7 +4966,6 @@ mod root_cause_tests {
                         nullity: 0,
                         local: local.into_shared(),
                         positive_eigenvalues: Vec::new(),
-                        op: None,
                     }
                 })
                 .collect();
@@ -5065,7 +5092,6 @@ mod root_cause_tests {
             total_dim: p,
             nullity: 0,
             positive_eigenvalues: Vec::new(),
-            op: None,
         }];
         let config = PirlsConfig {
             likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
@@ -5116,112 +5142,6 @@ mod root_cause_tests {
             "rare-event cold start spent {rejected} rejected LM trials \
              ({attempts} attempts over {} iterations)",
             working.iterations
-        );
-    }
-
-    #[test]
-    pub(crate) fn solve_newton_direction_implicit_matches_dense_at_k500() {
-        // Phase 2C equivalence test: PCG-against-implicit-H must produce the
-        // same Newton direction as dense Cholesky on the same fully-assembled
-        // Hessian H = X^T W X + ridge·I + λ·S, where S is provided in
-        // operator form via `ClosedFormPenaltyOperator`. This pins the
-        // contract that future refactors of `solve_newton_direction_implicit`
-        // cannot silently drift from the dense path.
-        use gam_terms::analytic_penalties::PenaltyOp;
-        use gam_terms::basis::closed_form_operator::ClosedFormPenaltyOperator;
-
-        const K: usize = 500;
-        const D: usize = 4;
-
-        // Synthetic centers in [0,1]^D via deterministic LCG.
-        let mut state: u64 = 0xDEADBEEF_CAFEBABE;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-        let mut centers = Array2::<f64>::zeros((K, D));
-        for i in 0..K {
-            for j in 0..D {
-                centers[[i, j]] = next();
-            }
-        }
-        let op = std::sync::Arc::new(ClosedFormPenaltyOperator::new(
-            centers.view(),
-            /* q = */ 2,
-            /* m = */ 2,
-            /* s = */ 1,
-            /* kappa = */ 1.0,
-            None,
-            None,
-            0,
-            None,
-            gam_terms::basis::closed_form_diagonal_lag(centers.view(), 2, 2, 1, 1.0, None)
-                .expect("the fixture centres are separated"),
-        ));
-        let p = op.dim();
-        assert_eq!(p, K);
-        let s_dense = op.as_dense();
-
-        // Synthetic well-conditioned X^T W X (diag-dominant SPD).
-        let mut xtwx = Array2::<f64>::zeros((p, p));
-        for i in 0..p {
-            for j in 0..=i {
-                let v = if i == j {
-                    2.0 + ((i as f64) * 0.07).sin() * 0.3
-                } else {
-                    (((i as f64 - j as f64) * 0.13).cos()) * 0.02 / (((i + 1) as f64).sqrt())
-                };
-                xtwx[[i, j]] = v;
-                xtwx[[j, i]] = v;
-            }
-        }
-        let xtwx_diag: Array1<f64> = (0..p).map(|i| xtwx[[i, i]]).collect();
-        let lambda = 0.1_f64;
-        let ridge = 0.0_f64;
-        let gradient = Array1::<f64>::from_shape_fn(p, |i| ((i as f64) * 0.31).sin());
-
-        // Dense reference: form full H = X^T W X + λ S, factor and solve.
-        let mut h_dense = xtwx.clone();
-        for i in 0..p {
-            for j in 0..p {
-                h_dense[[i, j]] += lambda * s_dense[[i, j]];
-            }
-        }
-        let mut dense_dir = Array1::<f64>::zeros(p);
-        super::solve_newton_direction_dense(&h_dense, &gradient, &mut dense_dir)
-            .expect("dense Newton solve should succeed on synthetic SPD");
-
-        // Implicit path: PCG against operator H = X^T W X + λ·op.matvec.
-        let xtwx_for_closure = xtwx.clone();
-        let apply_xtwx = move |v: &Array1<f64>| -> Array1<f64> { xtwx_for_closure.dot(v) };
-        let op_pen: &dyn PenaltyOp = op.as_ref();
-        let mut implicit_dir = Array1::<f64>::zeros(p);
-        super::solve_newton_direction_implicit(
-            apply_xtwx,
-            xtwx_diag.view(),
-            &[],
-            &[(lambda, op_pen)],
-            &gradient,
-            &mut implicit_dir,
-            ridge,
-            /* rel_tol = */ 1e-12,
-            /* max_iter = */ 4 * p,
-        )
-        .expect("implicit Newton solve should succeed on synthetic SPD");
-
-        let dense_norm: f64 = dense_dir.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let mut diff_sq = 0.0_f64;
-        for i in 0..p {
-            let d = implicit_dir[i] - dense_dir[i];
-            diff_sq += d * d;
-        }
-        let rel = diff_sq.sqrt() / dense_norm.max(1e-300);
-        assert!(
-            rel < 1e-9,
-            "implicit-PCG vs dense-Cholesky Newton direction relative diff {} exceeds 1e-9",
-            rel
         );
     }
 
@@ -5356,30 +5276,6 @@ mod root_cause_tests {
              ExpectedInformationSurrogate (no silent ObservedExact relabel), \
              got {:?}",
             summary.exported_laplace_curvature
-        );
-    }
-
-    #[test]
-    pub(crate) fn dense_xtwx_signed_assembly_preserves_negative_weights() {
-        let x = array![[1.0, 2.0], [3.0, -1.0], [0.5, 4.0]];
-        let weights = array![2.0, -3.0, 0.25];
-        let mut got = Array2::<f64>::zeros((2, 2));
-        PirlsWorkspace::add_dense_xtwx_signed(&weights, &x, &mut got);
-
-        let mut expected = Array2::<f64>::zeros((2, 2));
-        for i in 0..x.nrows() {
-            for a in 0..x.ncols() {
-                for b in 0..x.ncols() {
-                    expected[[a, b]] += weights[i] * x[[i, a]] * x[[i, b]];
-                }
-            }
-        }
-        for (actual, expected) in got.iter().zip(expected.iter()) {
-            assert_relative_eq!(*actual, *expected, epsilon = 1e-12);
-        }
-        assert!(
-            got[[0, 0]] < 0.0,
-            "negative observed-Hessian weights must not be clipped away"
         );
     }
 }
@@ -6275,7 +6171,7 @@ mod beta_logit_fisher_row_tail_tests {
             (30.0, 9.9999999999981285e-1, 28.999999999998961, 1.871524593762105e-13, -1.8715245937561751e-13),
         ];
         for (eta, weight, z, c, d) in references {
-            let row = exact_beta_logit_row(0, eta, Some(y), 1.0, phi)
+            let row = exact_beta_logit_row(0, eta, y, 1.0, phi)
                 .unwrap_or_else(|error| panic!("beta-logit row at eta={eta} refused: {error:?}"));
             for (label, value, reference) in
                 [("W", row.weight, weight), ("z", row.z, z), ("c", row.c, c), ("d", row.d, d)]
@@ -6301,9 +6197,9 @@ mod beta_logit_fisher_row_tail_tests {
         let phi = 4.0;
         let tail_response = 2.0_f64.powi(-40);
         for eta in [20.0, 30.0, 40.0, 60.0] {
-            let upper = exact_beta_logit_row(0, eta, Some(1.0 - tail_response), 1.0, phi)
+            let upper = exact_beta_logit_row(0, eta, 1.0 - tail_response, 1.0, phi)
                 .unwrap_or_else(|error| panic!("upper-tail row at eta={eta} refused: {error:?}"));
-            let lower = exact_beta_logit_row(0, -eta, Some(tail_response), 1.0, phi)
+            let lower = exact_beta_logit_row(0, -eta, tail_response, 1.0, phi)
                 .unwrap_or_else(|error| panic!("lower-tail row at eta={} refused: {error:?}", -eta));
             for (label, up, mirrored) in [
                 ("W", upper.weight, lower.weight),
@@ -6320,7 +6216,7 @@ mod beta_logit_fisher_row_tail_tests {
         }
         // At η = 40 the 60-digit reference is W = 1 − 8.5e-18, z = 39 + 4.4e-16,
         // c = 8.4967085105831768e-18 and d = −8.4967085105831755e-18.
-        let upper = exact_beta_logit_row(0, 40.0, Some(1.0 - tail_response), 1.0, phi)
+        let upper = exact_beta_logit_row(0, 40.0, 1.0 - tail_response, 1.0, phi)
             .expect("upper-tail row at eta=40");
         assert!(relative_error(upper.c, 8.4967085105831768e-18) <= 1e-12, "c = {:e}", upper.c);
         assert!(relative_error(upper.d, -8.4967085105831755e-18) <= 1e-12, "d = {:e}", upper.d);

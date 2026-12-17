@@ -202,7 +202,6 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: None,
-        store: None,
         hessian_declared: true,
     };
     let evaluate = |state: &mut CustomOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {

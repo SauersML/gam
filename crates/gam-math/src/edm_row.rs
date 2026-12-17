@@ -109,7 +109,11 @@ impl EdmVariance {
                 r * r
             }
             Self::Poisson => 2.0 * bd0(y, mu),
-            Self::Gamma => -2.0 * log1p_minus_x((y - mu) / mu),
+            Self::Gamma => {
+                let (x, ratio) = ((y - mu) / mu, y / mu);
+                // Far below the mean `1 + x` cancels, and `ln(1 + x)` with it.
+                if ratio < 0.5 { 2.0 * (x - ratio.ln()) } else { -2.0 * log1p_minus_x(x) }
+            }
             Self::InverseGaussian => {
                 let r = y - mu;
                 r * r / (y * mu * mu)
@@ -172,6 +176,18 @@ impl EdmRow {
     }
 }
 
+/// `numerator / denominator` with the denominator first scaled to one at the row.
+///
+/// With `p = p₀(1 + v)`, `v` nilpotent, `q = numerator/p₀ − v·q` settles one more
+/// channel per pass. The channels of `1/p` are of size `k!·p₀^{−k−1}`: they
+/// overflow for a small `p₀` where the quotient itself is of order one.
+#[inline]
+fn quotient<S: JetScalar<1>>(numerator: &S, denominator: &S) -> S {
+    let unit = denominator.value().recip();
+    let (first, bend) = (numerator.scale(unit), denominator.scale(unit).with_value(0.0));
+    (0..4).fold(first, |quotient, _| first.sub(&bend.mul(&quotient)))
+}
+
 /// The η-score `ℓ′(η) = s (y − μ) h′(η)/V(μ)` of a block of rows as a
 /// [`RowProgram`] in the single per-row primary `η`. A row's dense tower
 /// carries `(ℓ′, ℓ″, ℓ‴, ℓ⁗, ℓ⁽⁵⁾) = (score, −W_obs, −c_obs, −d_obs, −e_obs)`.
@@ -190,9 +206,21 @@ impl RowProgram<1> for EdmScoreProgram<'_> {
     fn eval<S: JetScalar<1>>(&self, row: usize, p: &[S; 1]) -> Result<S, String> {
         let row = &self.0[row];
         let (mu, dmu, variance) = row.mean_and_variance(&p[0]);
+        if row.variance == EdmVariance::Bernoulli {
+            // (y − μ)/(μ(1 − μ)) = y/μ − (1 − y)/(1 − μ). Over `V`, a row at
+            // y = 1 would cancel terms of size (1 − μ)^{−k} in its k-th channel.
+            let side = |weight: f64, probability: S| {
+                if weight == 0.0 {
+                    return S::constant(0.0);
+                }
+                quotient(&dmu, &probability).scale(weight)
+            };
+            let complement = mu.neg().with_value(row.one_minus_mu);
+            return Ok(side(row.y, mu).sub(&side(1.0 - row.y, complement)).scale(row.scale));
+        }
         // `y − μ` as a jet; its value channel is the cancellation-free residual.
         let residual = mu.neg().add_constant(row.y).with_value(row.residual());
-        Ok(residual.mul(&dmu).mul(&variance.recip()).scale(row.scale))
+        Ok(residual.mul(&quotient(&dmu, &variance)).scale(row.scale))
     }
 }
 
@@ -214,7 +242,7 @@ impl RowProgram<1> for EdmFisherProgram<'_> {
     fn eval<S: JetScalar<1>>(&self, row: usize, p: &[S; 1]) -> Result<S, String> {
         let row = &self.0[row];
         let (_, dmu, variance) = row.mean_and_variance(&p[0]);
-        Ok(dmu.mul(&dmu).mul(&variance.recip()).scale(row.scale))
+        Ok(dmu.mul(&quotient(&dmu, &variance)).scale(row.scale))
     }
 }
 
@@ -272,13 +300,61 @@ impl EdmRow {
 
 #[cfg(test)]
 mod tests {
-    use super::EdmVariance;
+    use super::{EdmRow, EdmVariance};
 
     fn assert_relative(label: &str, got: f64, expected: f64) {
         assert!(
             (got - expected).abs() <= 1e-13 * expected.abs(),
             "{label}: got {got:e}, expected {expected:e}"
         );
+    }
+
+    /// A mean of `1e-142` leaves every row quantity under the log link of ordinary
+    /// size, although `V(μ)^{−3}` overflows. With odds `o = μ/(1 − μ)` the
+    /// relative risk has `W_F = s·o`, `o′ = o(1 + o)`, and `W_obs = s(1 − y)·o′`;
+    /// the inverse Gaussian has `W_F = s/μ` and `W_obs = s(2y/μ² − 1/μ)`.
+    #[test]
+    fn log_link_rows_keep_their_derivatives_at_a_tiny_mean() {
+        for eta in [-0.5_f64, -20.0, -325.8197166832417, -700.0] {
+            let mu = eta.exp();
+            let one_minus_mu = -eta.exp_m1();
+            let o = mu / one_minus_mu;
+            let slopes = [o * (1.0 + o), o * (1.0 + o) * (1.0 + 2.0 * o), o * (1.0 + o) * (1.0 + 6.0 * o * (1.0 + o))];
+            for y in [0.0, 0.25, 1.0] {
+                // `h′/μ` is one to rounding, so its derivatives, times `y`, are not exact zeros.
+                let close = |label: &str, got: f64, expected: f64| {
+                    let band = 1e-13 * expected.abs() + 1e-14 * y;
+                    assert!((got - expected).abs() <= band, "{label} at eta={eta}, y={y}: {got:e}, expected {expected:e}");
+                };
+                let row = EdmRow { variance: EdmVariance::Bernoulli, y, scale: 3.0, eta, link: [mu; 6], one_minus_mu };
+                let fisher = row.fisher_tower().expect("Fisher tower");
+                assert_relative("relative-risk W_F", fisher.w, 3.0 * o);
+                assert_relative("relative-risk W_F'", fisher.c, 3.0 * slopes[0]);
+                assert_relative("relative-risk W_F''", fisher.d, 3.0 * slopes[1]);
+                let observed = row.observed_tower().expect("observed tower");
+                close("relative-risk W_obs", observed.w, 3.0 * (1.0 - y) * slopes[0]);
+                close("relative-risk W_obs'", observed.c, 3.0 * (1.0 - y) * slopes[1]);
+                close("relative-risk W_obs''", observed.d, 3.0 * (1.0 - y) * slopes[2]);
+            }
+        }
+        for mu in [2.0_f64, 1e-40, 1e-90] {
+            let row = EdmRow {
+                variance: EdmVariance::InverseGaussian,
+                y: 3.0 * mu,
+                scale: mu,
+                eta: mu.ln(),
+                link: [mu; 6],
+                one_minus_mu: 1.0 - mu,
+            };
+            let fisher = row.fisher_tower().expect("Fisher tower");
+            assert_relative("inverse-Gaussian W_F", fisher.w, 1.0);
+            assert_relative("inverse-Gaussian W_F'", fisher.c, -1.0);
+            assert_relative("inverse-Gaussian W_F''", fisher.d, 1.0);
+            let observed = row.observed_tower().expect("observed tower");
+            assert_relative("inverse-Gaussian W_obs", observed.w, 5.0);
+            assert_relative("inverse-Gaussian W_obs'", observed.c, -11.0);
+            assert_relative("inverse-Gaussian W_obs''", observed.d, 23.0);
+        }
     }
 
     /// Near `y = μ` each deviance is `O(δ²)`, the difference of two `O(δ)`

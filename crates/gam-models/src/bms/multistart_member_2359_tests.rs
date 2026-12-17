@@ -2,17 +2,13 @@
 //! exact caches and rigid tensors, never another search's and never the
 //! process-wide store's, so its result does not depend on which searches ran
 //! beside it: a member's values are bit-identical at one lane and at six.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod multistart_member_2359_tests;` in
-//! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
-use super::hessian_paths::*;
 use super::row_kernel::{
     BernoulliMarginalSlopeExactNewtonJointHessianWorkspace, BernoulliRigidRowKernel,
 };
 use super::*;
-use crate::custom_family::{BlockwiseFitOptions, ExactNewtonJointHessianWorkspace};
+use crate::custom_family::ExactNewtonJointHessianWorkspace;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::custom_family::IndependentOuterSearch;
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
@@ -54,8 +50,6 @@ pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlo
         score_warp: None,
         link_dev: None,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: Some(
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),
@@ -89,12 +83,11 @@ pub(super) fn member(family: &BernoulliMarginalSlopeFamily) -> BernoulliMarginal
 #[test]
 fn a_multistart_member_reuses_only_its_own_exact_caches_2359() {
     let (family, states) = rigid_fixture();
-    let options = BlockwiseFitOptions::default();
     let first = member(&family);
     let second = member(&family);
     let build = |family: &BernoulliMarginalSlopeFamily| {
         family
-            .build_or_reuse_shared_exact_cache(&states, &options, false)
+            .build_or_reuse_shared_exact_cache(&states, false)
             .expect("rigid exact eval cache")
     };
     let parent = build(&family);
@@ -190,8 +183,6 @@ fn flex_fixture() -> (BernoulliMarginalSlopeFamily, Array2<f64>, Array2<f64>, us
         score_warp: None,
         link_dev: Some(link.runtime.clone()),
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: Some(
             new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
                 .expect("an intercept cache on the standard-normal law"),
@@ -234,12 +225,11 @@ fn evaluation_bits(family: &BernoulliMarginalSlopeFamily, states: &[ParameterBlo
     let workspace = BernoulliMarginalSlopeExactNewtonJointHessianWorkspace::new(
         family.clone(),
         states.to_vec(),
-        BlockwiseFitOptions::default(),
     )
     .expect("flex joint Hessian workspace");
     let fused = workspace.fused_gradient_dense().expect("flex fused evaluation");
     let hessian = workspace
-        .hessian_dense_forced()
+        .hessian_dense()
         .expect("flex dense joint Hessian")
         .expect("a flex workspace assembles its dense joint Hessian");
     std::iter::once(fused.gradient.log_likelihood)
@@ -332,10 +322,9 @@ fn the_process_wide_exact_cache_is_keyed_on_the_data_and_the_law_it_reads() {
         family.latent_measure = law;
         (family, states)
     };
-    let options = BlockwiseFitOptions::default();
     let build = |(family, states): &(BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>)| {
         family
-            .build_or_reuse_shared_exact_cache(states, &options, false)
+            .build_or_reuse_shared_exact_cache(states, false)
             .expect("empirical exact eval cache")
     };
     let first = build(&on_law([0.25, 0.5, 0.25]));

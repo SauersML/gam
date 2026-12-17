@@ -12,6 +12,8 @@ family (pyGAM audit robustness F5 / inference G3).
 * ``posterior_mean_lower`` / ``posterior_mean_upper`` — the inverse link of the
   η credible quantiles.
 
+All of them stand on the centre of the posterior, not on its mode η̂.
+
 ``Model.sample`` draws carry the smoothing-parameter uncertainty for every
 family (non-Gaussian draws used to be conditional on ρ̂), and its μ draws are
 the inverse link of its η draws.
@@ -37,7 +39,9 @@ def _expit(eta: Any) -> Any:
     return 0.5 * (1.0 + np.tanh(0.5 * eta))
 
 
-_INVERSE_LINK = {"gaussian": lambda eta: eta, "poisson": np.exp, "binomial": _expit}
+_INVERSE_LINK = {
+    "gaussian": lambda eta: eta, "poisson": np.exp, "gamma": np.exp, "binomial": _expit
+}
 
 
 def _truth(x: Any) -> Any:
@@ -52,6 +56,8 @@ def _simulate(family: str, seed: int, n: int = 300) -> dict[str, Any]:
         y = eta + 0.5 * rng.standard_normal(n)
     elif family == "poisson":
         y = rng.poisson(np.exp(eta)).astype(float)
+    elif family == "gamma":
+        y = rng.gamma(4.0, np.exp(eta) / 4.0)
     else:
         y = rng.binomial(1, _expit(eta)).astype(float)
     return {"x": x, "y": y}
@@ -60,6 +66,14 @@ def _simulate(family: str, seed: int, n: int = 300) -> dict[str, Any]:
 def _predict(model: Any, grid: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     table = model.predict(grid, interval=_LEVEL, return_type="dict", **kwargs)
     return {key: np.asarray(table[key]) for key in table.keys()}
+
+
+def _center(model: Any, grid: dict[str, Any]) -> Any:
+    """The centre of the posterior of η."""
+    design = model.design_matrix(grid)
+    return np.asarray(design.offset) + np.asarray(design.matrix) @ np.asarray(
+        design.posterior_center
+    )
 
 
 def _gauss_hermite_moments(link: Any, mean: Any, sd: Any) -> tuple[Any, Any]:
@@ -78,7 +92,7 @@ def test_eta_standard_error_is_the_covariance_quadratic_form(family: str) -> Non
     model = gamfit.fit(data, "y ~ s(x, k=10)", family=family)
     grid = {"x": np.linspace(0.02, 0.98, 25)}
     design = model.design_matrix(grid)
-    gradient = np.asarray(design.eta_gradient, dtype=float)
+    gradient = np.asarray(design.matrix, dtype=float)
 
     for mode, covariance, source in (
         (None, design.covariance_smoothing_corrected, "smoothing-corrected"),
@@ -105,24 +119,88 @@ def test_eta_standard_error_is_the_covariance_quadratic_form(family: str) -> Non
         )
 
 
+@pytest.mark.parametrize("family", ["gaussian", "poisson", "gamma", "binomial"])
+def test_the_columns_name_what_they_estimate(family: str) -> None:
+    """The predictor at the estimate once stood beside a mean of another estimand (#2785)."""
+    model = gamfit.fit(_simulate(family, seed=10), "y ~ s(x, k=10)", family=family)
+    grid = {"x": np.linspace(0.02, 0.98, 25)}
+    out = _predict(model, grid)
+    unclear = {"linear_predictor", "mean", "std_error", "mean_lower", "mean_upper"}
+    assert unclear.isdisjoint(out)
+    plugin = out["mean_plugin"].astype(float)
+    np.testing.assert_allclose(
+        plugin, _INVERSE_LINK[family](out["linear_predictor_plugin"].astype(float)), rtol=1e-12
+    )
+    # The default prediction is the posterior mean, and only a straight link makes them equal.
+    np.testing.assert_array_equal(model.predict(grid), out["posterior_mean"])
+    gap = np.max(np.abs(out["posterior_mean"].astype(float) - plugin))
+    assert gap == 0.0 if family == "gaussian" else gap > 1e-6
+
+
+def test_an_estimated_scale_gives_an_interval_of_student_t() -> None:
+    model = gamfit.fit(_simulate("gaussian", seed=7, n=60), "y ~ s(x, k=10)", family="gaussian")
+    out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)})
+    half_width = (out["posterior_mean_upper"] - out["posterior_mean"]).astype(float)
+    multiplier = half_width / out["posterior_mean_standard_error"].astype(float)
+    np.testing.assert_allclose(multiplier, multiplier[0], rtol=1e-10)
+    assert 3.0 < model.summary().edf_total < 10.0
+    # The quantiles for 57 and for 50 degrees of freedom. The normal one is 1.959964.
+    assert 2.002465 < multiplier[0] < 2.008559
+
+
+def test_a_conformal_interval_has_the_level_that_was_asked_for() -> None:
+    """Half of the error was once spent, which gave 0.75 for a level of 0.5."""
+    train, new = (_simulate("gaussian", seed=seed, n=n) for seed, n in ((3, 250), (4, 3000)))
+    model = gamfit.fit(train, "y ~ s(x)", family="gaussian")
+    out = model.predict(
+        {"x": new["x"]}, interval="conformal", training_data=train, conformal_level=0.5
+    )
+    lower, upper = (np.asarray(out[f"posterior_mean_{side}"]) for side in ("lower", "upper"))
+    assert np.all(lower <= upper)
+    # Over samples of 250 rows this share has a standard deviation of 0.03.
+    covered = np.mean((lower <= new["y"]) & (new["y"] <= upper))
+    assert abs(covered - 0.5) < 0.1, covered
+
+
 @pytest.mark.parametrize("family", ["poisson", "binomial"])
 def test_response_band_is_the_inverse_link_of_the_eta_quantiles(family: str) -> None:
     model = gamfit.fit(_simulate(family, seed=12), "y ~ s(x, k=10)", family=family)
-    out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)})
-    eta = out["linear_predictor_plugin"].astype(float)
+    grid = {"x": np.linspace(0.02, 0.98, 25)}
+    out = _predict(model, grid)
+    eta = _center(model, grid)
     sd = out["linear_predictor_standard_error"].astype(float)
     link = _INVERSE_LINK[family]
     np.testing.assert_allclose(out["posterior_mean_lower"], link(eta - _Z * sd), rtol=1e-9)
     np.testing.assert_allclose(out["posterior_mean_upper"], link(eta + _Z * sd), rtol=1e-9)
 
 
+# A binomial prediction once ignored the mode (#812).
 @pytest.mark.parametrize("family", ["poisson", "binomial"])
+def test_the_smoothing_correction_widens_the_band_and_leaves_the_point(family: str) -> None:
+    model = gamfit.fit(_simulate(family, seed=14, n=2000), "y ~ s(x)", family=family)
+    grid = {"x": np.linspace(0.05, 0.95, 12)}
+    plain = model.predict(grid, return_type="dict")
+    conditional, corrected = (
+        _predict(model, grid, covariance_mode=mode, observation_interval=mode == "smoothing")
+        for mode in ("conditional", "smoothing")
+    )
+    for out in (conditional, corrected):
+        for name in ("posterior_mean", "linear_predictor_plugin"):
+            np.testing.assert_allclose(out[name], plain[name], rtol=0.0, atol=1e-9)
+    name = "posterior_mean_standard_error"
+    # It is an average over the smoothing parameters, so a single error may shrink.
+    assert np.mean(corrected[name] ** 2) > np.mean(conditional[name] ** 2)
+
+
+# The error was once that of η, which differs by the slope of the link (#1536).
+@pytest.mark.parametrize("family", ["poisson", "gamma", "binomial"])
 def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> None:
     model = gamfit.fit(_simulate(family, seed=13), "y ~ s(x, k=10)", family=family)
     # Conditional mode: the band and the posterior-mean point integrate one
     # covariance, so both moments come from one η posterior.
-    out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)}, covariance_mode="conditional")
-    eta = out["linear_predictor_plugin"].astype(float)
+    grid = {"x": np.linspace(0.02, 0.98, 25)}
+    out = _predict(model, grid, covariance_mode="conditional")
+    eta = _center(model, grid)
     sd = out["linear_predictor_standard_error"].astype(float)
     mean, variance = _gauss_hermite_moments(_INVERSE_LINK[family], eta, sd)
     np.testing.assert_allclose(out["posterior_mean"], mean, rtol=1e-7)
@@ -157,10 +235,9 @@ def test_saturated_logit_posterior_sd_does_not_collapse() -> None:
     x = rng.uniform(0.0, 1.0, 300)
     y = (rng.uniform(size=300) < _expit(4.0 * x - 2.0)).astype(float)
     model = gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family="binomial")
-    out = _predict(
-        model, {"x": np.array([-100.0, 0.5, 100.0])}, covariance_mode="conditional"
-    )
-    eta = out["linear_predictor_plugin"].astype(float)
+    grid = {"x": np.array([-100.0, 0.5, 100.0])}
+    out = _predict(model, grid, covariance_mode="conditional")
+    eta = _center(model, grid)
     sd = out["linear_predictor_standard_error"].astype(float)
     assert np.all(sd[[0, 2]] > 10.0), sd
     mean, variance = _logistic_normal_moments(eta, sd)
@@ -182,7 +259,7 @@ def test_eta_and_mean_bands_cover_the_truth_at_the_nominal_rate(family: str) -> 
     mu_true = _INVERSE_LINK[family](eta_true)
     eta_hits = []
     mu_hits = []
-    for seed in range(40):
+    for seed in range(200):
         model = gamfit.fit(_simulate(family, seed=1000 + seed), "y ~ s(x, k=10)", family=family)
         out = _predict(model, {"x": grid_x})
         eta = out["linear_predictor_plugin"].astype(float)
@@ -194,17 +271,18 @@ def test_eta_and_mean_bands_cover_the_truth_at_the_nominal_rate(family: str) -> 
     eta_coverage = float(np.mean(eta_hits))
     mu_coverage = float(np.mean(mu_hits))
     # Across-the-function Bayesian coverage (Nychka 1988) averages to the
-    # nominal level; 40 fits × 40 correlated grid points resolve it to a few
-    # percent.
+    # nominal level. The points of one fit are correlated: binomial coverage
+    # varies by 0.14 to 0.17 from fit to fit, so 200 fits resolve it to about 0.01.
     assert abs(eta_coverage - _LEVEL) <= 0.04, eta_coverage
     assert abs(mu_coverage - _LEVEL) <= 0.04, mu_coverage
 
 
-@pytest.mark.parametrize("family", ["poisson", "binomial"])
-def test_sample_draws_carry_the_smoothing_correction(family: str) -> None:
-    # A small sample with a rich basis leaves the smoothing parameter loosely
-    # determined, so the corrected covariance differs visibly from Vb.
-    data = _simulate(family, seed=21, n=150)
+@pytest.mark.parametrize(("family", "seed"), [("poisson", 23), ("binomial", 21)])
+def test_sample_draws_carry_the_smoothing_correction(family: str, seed: int) -> None:
+    # A small sample with a rich basis can leave the smoothing parameter loosely
+    # determined. With these seeds the correction widens the coefficient it moves
+    # most by 60% (Poisson) and 22% (binomial).
+    data = _simulate(family, seed=seed, n=150)
     model = gamfit.fit(data, "y ~ s(x, k=10)", family=family)
     design = model.design_matrix(data)
     corrected = np.asarray(design.covariance_smoothing_corrected, dtype=float)

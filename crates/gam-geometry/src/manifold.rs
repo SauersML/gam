@@ -1,6 +1,9 @@
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeometryError {
@@ -147,11 +150,11 @@ pub trait RiemannianManifold: Send + Sync {
         p_to: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>>;
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>>;
+    /// The length of the geodesic from `p` to `q`.
+    fn distance(&self, p: ArrayView1<'_, f64>, q: ArrayView1<'_, f64>) -> GeometryResult<f64> {
+        let velocity = self.log_map(p, q)?;
+        Ok(velocity.dot(&self.metric_product(p, velocity.view())?).sqrt())
+    }
 
     /// The metric's Gram matrix `G(x)` in flattened ambient coordinates.
     ///
@@ -176,19 +179,6 @@ pub trait RiemannianManifold: Send + Sync {
         point: ArrayView1<'_, f64>,
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>>;
-
-    fn christoffel_symbols(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Vec<Array2<f64>>> {
-        check_len("Christoffel point", point.len(), self.ambient_dim())?;
-        Err(GeometryError::Unsupported(
-            "Christoffel symbols require a manifold-specific local chart",
-        ))
-    }
-
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64>;
 
     fn project_tangent(
         &self,
@@ -217,163 +207,6 @@ pub trait RiemannianManifold: Send + Sync {
             });
         }
         Ok(vec.to_owned())
-    }
-
-    /// Riemannian gradient of a scalar `f` raised from its **ambient Euclidean
-    /// differential** `e` — the vector `∂f/∂x` in ambient coordinates that an
-    /// objective returns from its `value_gradient`.
-    ///
-    /// The Riemannian gradient is the Riesz representative of the differential
-    /// under the manifold metric `g`: the unique tangent vector `v` satisfying
-    ///
-    /// ```text
-    ///   g_x(v, ξ) = Df_x[ξ] = ⟨e, ξ⟩   for every tangent ξ.
-    /// ```
-    ///
-    /// Orthogonally projecting `e` onto the tangent space ([`Self::project_tangent`])
-    /// produces `v` **only** for the embedded/identity metric. For a genuine
-    /// Riemannian metric (affine-invariant SPD, canonical Stiefel, …) the
-    /// differential must be *raised through the metric* — projecting alone gives
-    /// the wrong direction and the wrong slope, so any model linear term or
-    /// Armijo slope built from it is not even first-order accurate (issue #955).
-    ///
-    /// The default raises `e` in a tangent basis `B = tangent_basis(x)` against
-    /// the metric, applied to the basis columns by [`Self::metric_product`]:
-    ///
-    /// ```text
-    ///   v = B (Bᵀ G B)⁻¹ Bᵀ e.
-    /// ```
-    ///
-    /// This is the Riesz representative for ANY basis `B` of `T_xM` (proof: for
-    /// `ξ = B c`, `g_x(v, ξ) = eᵀ B (Bᵀ G B)⁻¹ (Bᵀ G B) c = eᵀ B c = ⟨e, ξ⟩`),
-    /// and it collapses to the orthogonal tangent projection `B Bᵀ e` exactly
-    /// when `B` is metric-orthonormal / the metric is the embedded one. It is the
-    /// mathematically correct fallback, so a future non-identity-metric manifold
-    /// is never silently first-order wrong.
-    ///
-    /// Manifolds whose tangent projection already coincides with this (every
-    /// *embedded* manifold carrying the induced metric — Euclidean, Sphere,
-    /// Circle, Torus, Grassmann) override with the O(m) `project_tangent`;
-    /// manifolds with a slick closed form (SPD: `P·sym(E)·P`; Stiefel:
-    /// `E − Y Eᵀ Y`) override with that, avoiding the `m × d` basis and its `d`
-    /// metric products.
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let m = self.ambient_dim();
-        check_len("riemannian_gradient point", point.len(), m)?;
-        check_len(
-            "riemannian_gradient euclidean_grad",
-            euclidean_grad.len(),
-            m,
-        )?;
-        let b = self.tangent_basis(point)?; // m × d
-        let d = b.ncols();
-        if d == 0 {
-            // A zero-dimensional tangent space (no degrees of freedom): the only
-            // tangent vector is 0.
-            return Ok(Array1::<f64>::zeros(m));
-        }
-        // Bᵀ e (length d) and the Gram matrix Bᵀ G B (d × d), whose column j is
-        // Bᵀ (G b_j): one metric product per basis column, never the m × m metric.
-        let bte = b.t().dot(&euclidean_grad.to_owned());
-        let mut btgb = Array2::<f64>::zeros((d, d));
-        for j in 0..d {
-            let gb_j = self.metric_product(point, b.column(j))?;
-            check_len("riemannian_gradient metric product", gb_j.len(), m)?;
-            btgb.column_mut(j).assign(&b.t().dot(&gb_j));
-        }
-        // Solve (BᵀGB) c = Bᵀ e for the basis coordinates of v, then v = B c.
-        let c = inverse(&btgb)?.dot(&bte);
-        Ok(b.dot(&c))
-    }
-
-    /// Take one metric-correct Riemannian gradient-descent step.
-    ///
-    /// `euclidean_grad` is the ambient Euclidean differential supplied by an
-    /// external objective (for example, PyTorch). This method raises that
-    /// differential through the manifold metric, scales the resulting tangent
-    /// vector by `-learning_rate`, and retracts from `point`. Keeping the whole
-    /// operation in the geometry layer prevents callers from accidentally
-    /// retracting a merely projected Euclidean differential on manifolds whose
-    /// metric is not the embedded Euclidean metric.
-    fn riemannian_gradient_step(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        learning_rate: f64,
-    ) -> GeometryResult<Array1<f64>> {
-        if !learning_rate.is_finite() || learning_rate <= 0.0 {
-            return Err(GeometryError::InvalidPoint(
-                "Riemannian gradient-step learning rate must be finite and positive",
-            ));
-        }
-        // `euclidean_grad` is a differential/covector.  Raise it through the
-        // metric first, then retract the resulting tangent vector:
-        //
-        //   e = df/dx,
-        //   grad f = Raise_x(e),
-        //   x_next = Retr_x(-eta grad f).
-        //
-        // Projecting e and retracting it directly is correct only for an
-        // induced Euclidean metric, not for affine-SPD or canonical Stiefel.
-        let gradient = self.riemannian_gradient(point, euclidean_grad)?;
-        let step = gradient.mapv(|value| -learning_rate * value);
-        self.retract(point, step.view())
-    }
-
-    fn retract(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.exp_map(point, tangent_vec)
-    }
-
-    /// Whether [`retract`](Self::retract) is at least a SECOND-ORDER retraction,
-    /// i.e. `D²(f∘R_x)(0) = Hess f(x)` for all `f`, so the trust-region quadratic
-    /// model built from the Riemannian Hessian is a valid second-order model of
-    /// `f` along the retraction (issue #956).
-    ///
-    /// Manifolds whose `retract` is the exponential map or another second-order
-    /// retraction return `true` (the default — the default `retract` *is*
-    /// `exp_map`, which is second-order). A manifold exposing only a FIRST-ORDER
-    /// retraction (e.g. the Grassmann QR retraction `qf(Y + Δ)`, whose
-    /// acceleration at `0` is not normal to the manifold) must override this to
-    /// `false`: the linear model term `Df_x[η]` is retraction-independent and
-    /// stays correct, but the Riemannian-Hessian quadratic term is *not* the
-    /// second derivative of `f∘R_x` and would corrupt the predicted-vs-actual
-    /// reduction ratio `ρ` and hence the trust-region radius control. The trust
-    /// region falls back to the first-order-correct Cauchy model in that case.
-    fn retraction_is_second_order(&self) -> bool {
-        true
-    }
-
-    /// The Riemannian Hessian applied to a tangent `ξ`, from an objective's ambient
-    /// Euclidean derivatives: its gradient `e = ∇f(x)` and its Hessian product
-    /// `∇²f(x)[ξ]`. On an embedded submanifold this is the tangent part of the Euclidean
-    /// product plus the embedding's Weingarten term, which depends on `e`; a trust region
-    /// that scores its quadratic model along a second-order retraction needs exactly this.
-    ///
-    /// The default refuses: a manifold declares the closed form it has rather than
-    /// letting an objective pass a Euclidean product off as the Riemannian one.
-    fn riemannian_hessian(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        euclidean_hessian_product: ArrayView1<'_, f64>,
-        tangent: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let m = self.ambient_dim();
-        check_len("riemannian_hessian point", point.len(), m)?;
-        check_len("riemannian_hessian euclidean_grad", euclidean_grad.len(), m)?;
-        check_len("riemannian_hessian euclidean_hessian_product", euclidean_hessian_product.len(), m)?;
-        check_len("riemannian_hessian tangent", tangent.len(), m)?;
-        Err(GeometryError::Unsupported(
-            "riemannian_hessian: this manifold declares no Riemannian Hessian from Euclidean derivatives",
-        ))
     }
 
     /// Vector–Jacobian product of the ambient map `exp_p(v)`.
@@ -406,215 +239,132 @@ pub trait RiemannianManifold: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Which manifold. Written as JSON it is one object, `{"kind": "sphere", "intrinsic_dim": 2}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ManifoldSpec {
-    Euclidean(usize),
+    Euclidean {
+        #[serde(deserialize_with = "positive")]
+        dim: usize,
+    },
     Circle,
-    Sphere { intrinsic_dim: usize },
-    Torus { dim: usize },
-    Grassmann { k: usize, n: usize },
-    Stiefel { k: usize, n: usize },
-    Spd { n: usize },
-    Product(Vec<ManifoldSpec>),
+    Sphere {
+        #[serde(deserialize_with = "positive")]
+        intrinsic_dim: usize,
+    },
+    Torus {
+        #[serde(deserialize_with = "positive")]
+        dim: usize,
+    },
+    Grassmann {
+        #[serde(deserialize_with = "positive")]
+        k: usize,
+        #[serde(deserialize_with = "positive")]
+        n: usize,
+    },
+    Stiefel {
+        #[serde(deserialize_with = "positive")]
+        k: usize,
+        #[serde(deserialize_with = "positive")]
+        n: usize,
+    },
+    Spd {
+        #[serde(deserialize_with = "positive")]
+        n: usize,
+    },
+    /// Hyperbolic space as an open ball around the origin.
+    Poincare {
+        #[serde(deserialize_with = "positive")]
+        dim: usize,
+        #[serde(deserialize_with = "negative")]
+        curvature: f64,
+    },
+    Product {
+        parts: Vec<ManifoldSpec>,
+    },
+}
+
+fn positive<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    NonZeroUsize::deserialize(input).map(NonZeroUsize::get)
+}
+
+fn negative<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    let curvature = f64::deserialize(input)?;
+    if curvature.is_finite() && curvature < 0.0 {
+        Ok(curvature)
+    } else {
+        Err(D::Error::custom(format!(
+            "the curvature of hyperbolic space is negative, not {curvature}"
+        )))
+    }
 }
 
 impl ManifoldSpec {
-    /// Instantiate the concrete [`RiemannianManifold`] for this descriptor.
-    ///
-    /// Fallible because the constrained-frame families have nonempty domains:
-    /// `Gr(k, n)` and `St(n, k)` exist only for `1 ≤ k ≤ n`. An out-of-domain
-    /// descriptor is rejected here (and recursively for [`Product`] parts)
-    /// before any dimension, projection, exponential, or curvature computation
-    /// can run on a nonexistent manifold.
-    ///
-    /// [`Product`]: Self::Product
+    /// The manifold itself. `Gr(k, n)` and `St(n, k)` exist only for `1 ≤ k ≤ n`; any other pair
+    /// is refused here, before a computation can run on a manifold that does not exist.
     pub fn build(&self) -> GeometryResult<Box<dyn RiemannianManifold>> {
-        match self {
-            Self::Euclidean(dim) => Ok(Box::new(crate::EuclideanManifold::new(*dim))),
-            Self::Circle => Ok(Box::new(crate::CircleManifold::new())),
-            Self::Sphere { intrinsic_dim } => {
-                Ok(Box::new(crate::SphereManifold::new(*intrinsic_dim)))
+        Ok(match self {
+            Self::Euclidean { dim } => Box::new(crate::EuclideanManifold::new(*dim)),
+            Self::Circle => Box::new(crate::CircleManifold::new()),
+            Self::Sphere { intrinsic_dim } => Box::new(crate::SphereManifold::new(*intrinsic_dim)),
+            Self::Torus { dim } => Box::new(crate::TorusManifold::new(*dim)),
+            Self::Grassmann { k, n } => Box::new(crate::GrassmannManifold::new(*k, *n)?),
+            Self::Stiefel { k, n } => Box::new(crate::StiefelManifold::new(*k, *n)?),
+            Self::Spd { n } => Box::new(crate::SpdManifold::new(*n)),
+            Self::Poincare { dim, curvature } => {
+                Box::new(crate::ConstantCurvature::new(*dim, *curvature))
             }
-            Self::Torus { dim } => Ok(Box::new(crate::TorusManifold::new(*dim))),
-            Self::Grassmann { k, n } => Ok(Box::new(crate::GrassmannManifold::new(*k, *n)?)),
-            Self::Stiefel { k, n } => Ok(Box::new(crate::StiefelManifold::new(*k, *n)?)),
-            Self::Spd { n } => Ok(Box::new(crate::SpdManifold::new(*n))),
-            Self::Product(parts) => {
-                let mut built = Vec::with_capacity(parts.len());
-                for part in parts {
-                    built.push(part.build()?);
-                }
-                Ok(Box::new(crate::ProductManifold::new(built)))
-            }
-        }
-    }
-
-    /// The descriptor every frontend exchanges for this manifold: `{"kind": …}` with the fields the Python descriptor
-    /// classes carry (`euclidean` `dim`, `sphere` `intrinsic_dim`, `torus` `dim`, `grassmann`/`stiefel` `k` and `n`,
-    /// `spd` `n`, `product` `parts`). [`Self::from_descriptor`] reads it back as the same spec.
-    pub fn descriptor(&self) -> serde_json::Value {
-        match self {
-            Self::Euclidean(dim) => serde_json::json!({ "kind": "euclidean", "dim": dim }),
-            Self::Circle => serde_json::json!({ "kind": "circle" }),
-            Self::Sphere { intrinsic_dim } => {
-                serde_json::json!({ "kind": "sphere", "intrinsic_dim": intrinsic_dim })
-            }
-            Self::Torus { dim } => serde_json::json!({ "kind": "torus", "dim": dim }),
-            Self::Grassmann { k, n } => serde_json::json!({ "kind": "grassmann", "k": k, "n": n }),
-            Self::Stiefel { k, n } => serde_json::json!({ "kind": "stiefel", "k": k, "n": n }),
-            Self::Spd { n } => serde_json::json!({ "kind": "spd", "n": n }),
-            Self::Product(parts) => serde_json::json!({
-                "kind": "product",
-                "parts": parts.iter().map(Self::descriptor).collect::<Vec<_>>(),
-            }),
-        }
-    }
-
-    /// Read a manifold descriptor. This is the one reader of the descriptor contract; every consumer that accepts a
-    /// descriptor maps the spec it returns. It accepts `kind` or `type`, the field spellings the Python descriptor
-    /// classes emit, and their aliases (`d` for a Euclidean or torus dimension, `n` or `dim` for a sphere's intrinsic
-    /// dimension, `components` for a product's parts). Dimensions must be positive, and `Gr(k, n)` / `St(n, k)` require
-    /// `k <= n`.
-    pub fn from_descriptor(value: &serde_json::Value) -> Result<Self, String> {
-        if let Some(name) = value.as_str() {
-            return match name.to_ascii_lowercase().as_str() {
-                "circle" | "s1" => Ok(Self::Circle),
-                other => Err(format!("unknown manifold string {other:?}")),
-            };
-        }
-        let obj = value
-            .as_object()
-            .ok_or_else(|| "manifold must be a string or object".to_string())?;
-        let kind = obj
-            .get("kind")
-            .or_else(|| obj.get("type"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "manifold.kind is required".to_string())?
-            .to_ascii_lowercase();
-        let positive = |keys: &[&str], context: &str| -> Result<usize, String> {
-            let value = keys
-                .iter()
-                .find_map(|key| obj.get(*key))
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| format!("{context} is required"))?;
-            if value == 0 {
-                return Err(format!("{context} must be > 0"));
-            }
-            usize::try_from(value).map_err(|_| format!("{context} exceeds usize::MAX"))
-        };
-        let frame = |family: &str, set: &str| -> Result<(usize, usize), String> {
-            let k = positive(&["k"], &format!("{family}.k"))?;
-            let n = positive(&["n"], &format!("{family}.n"))?;
-            if k > n {
-                return Err(format!(
-                    "{family} manifold requires k <= n (got k={k}, n={n}): {set}"
-                ));
-            }
-            Ok((k, n))
-        };
-        match kind.as_str() {
-            "euclidean" => Ok(Self::Euclidean(positive(&["dim", "d"], "euclidean.dim")?)),
-            "circle" | "s1" => Ok(Self::Circle),
-            "sphere" => Ok(Self::Sphere {
-                intrinsic_dim: positive(&["intrinsic_dim", "n", "dim"], "sphere.intrinsic_dim")?,
-            }),
-            "torus" => Ok(Self::Torus {
-                dim: positive(&["dim", "d"], "torus.dim")?,
-            }),
-            "grassmann" => {
-                let (k, n) = frame("grassmann", "Gr(k, n) is the set of k-dimensional subspaces of R^n")?;
-                Ok(Self::Grassmann { k, n })
-            }
-            "stiefel" => {
-                let (k, n) = frame(
-                    "stiefel",
-                    "St(n, k) is the set of k-frames (orthonormal columns) in R^n",
-                )?;
-                Ok(Self::Stiefel { k, n })
-            }
-            "spd" => Ok(Self::Spd {
-                n: positive(&["n"], "spd.n")?,
-            }),
-            "product" => {
-                let parts = obj
-                    .get("parts")
-                    .or_else(|| obj.get("components"))
-                    .and_then(serde_json::Value::as_array)
-                    .ok_or_else(|| "product manifold requires parts".to_string())?;
-                parts
-                    .iter()
-                    .map(Self::from_descriptor)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Self::Product)
-            }
-            other => Err(format!("unknown manifold kind {other:?}")),
-        }
+            Self::Product { parts } => Box::new(crate::ProductManifold::new(
+                parts.iter().map(Self::build).collect::<Result<_, _>>()?,
+            )),
+        })
     }
 }
 
 #[cfg(test)]
-mod descriptor_tests {
+mod spec_tests {
     use super::ManifoldSpec;
+    use serde_json::json;
 
-    fn every_variant() -> Vec<ManifoldSpec> {
-        vec![
-            ManifoldSpec::Euclidean(3),
-            ManifoldSpec::Circle,
-            ManifoldSpec::Sphere { intrinsic_dim: 2 },
-            ManifoldSpec::Torus { dim: 3 },
-            ManifoldSpec::Grassmann { k: 2, n: 5 },
-            ManifoldSpec::Stiefel { k: 2, n: 4 },
-            ManifoldSpec::Spd { n: 3 },
-            ManifoldSpec::Product(vec![
-                ManifoldSpec::Circle,
-                ManifoldSpec::Euclidean(2),
-                ManifoldSpec::Product(vec![ManifoldSpec::Sphere { intrinsic_dim: 1 }]),
-            ]),
-        ]
-    }
-
-    /// Every variant's descriptor reads back as the same spec, nested products included, so the emitter and the
-    /// reader cannot drift apart without this test failing.
+    /// The names and fields of the documents that `gamfit.manifolds` writes.
     #[test]
-    fn descriptor_round_trips_every_variant() {
-        for spec in every_variant() {
-            let descriptor = spec.descriptor();
-            assert_eq!(
-                ManifoldSpec::from_descriptor(&descriptor),
-                Ok(spec.clone()),
-                "descriptor {descriptor} did not read back as {spec:?}"
-            );
+    fn a_manifold_reads_and_writes_its_document() {
+        let documents = [
+            (json!({"kind": "euclidean", "dim": 3}), ManifoldSpec::Euclidean { dim: 3 }),
+            (json!({"kind": "circle"}), ManifoldSpec::Circle),
+            (json!({"kind": "sphere", "intrinsic_dim": 2}), ManifoldSpec::Sphere { intrinsic_dim: 2 }),
+            (json!({"kind": "torus", "dim": 3}), ManifoldSpec::Torus { dim: 3 }),
+            (json!({"kind": "grassmann", "k": 2, "n": 5}), ManifoldSpec::Grassmann { k: 2, n: 5 }),
+            (json!({"kind": "stiefel", "k": 2, "n": 4}), ManifoldSpec::Stiefel { k: 2, n: 4 }),
+            (json!({"kind": "spd", "n": 3}), ManifoldSpec::Spd { n: 3 }),
+            (
+                json!({"kind": "poincare", "dim": 2, "curvature": -0.5}),
+                ManifoldSpec::Poincare { dim: 2, curvature: -0.5 },
+            ),
+            (
+                json!({"kind": "product", "parts": [{"kind": "circle"}, {"kind": "spd", "n": 2}]}),
+                ManifoldSpec::Product { parts: vec![ManifoldSpec::Circle, ManifoldSpec::Spd { n: 2 }] },
+            ),
+        ];
+        for (document, spec) in documents {
+            assert_eq!(serde_json::to_value(&spec).expect("a document"), document);
+            assert_eq!(serde_json::from_value::<ManifoldSpec>(document).expect("a manifold"), spec);
         }
     }
 
-    /// The spellings `gamfit._manifold` emits (`torus` `d`, a cylinder as a circle-plus-Euclidean product) read as the
-    /// same specs as the canonical descriptor.
     #[test]
-    fn descriptor_aliases_read_as_the_canonical_spec() {
-        let torus = serde_json::json!({ "kind": "torus", "d": 3 });
-        assert_eq!(ManifoldSpec::from_descriptor(&torus), Ok(ManifoldSpec::Torus { dim: 3 }));
-        let cylinder = serde_json::json!({
-            "type": "product",
-            "components": [{ "kind": "circle" }, { "kind": "euclidean", "dim": 2 }],
-        });
-        assert_eq!(
-            ManifoldSpec::from_descriptor(&cylinder),
-            Ok(ManifoldSpec::Product(vec![ManifoldSpec::Circle, ManifoldSpec::Euclidean(2)]))
-        );
-    }
-
-    /// A zero dimension, an empty frame domain and an unknown kind are refused by name.
-    #[test]
-    fn descriptor_refuses_out_of_domain_and_unknown_kinds() {
-        let zero = ManifoldSpec::from_descriptor(&serde_json::json!({ "kind": "euclidean", "dim": 0 }));
-        assert_eq!(zero, Err("euclidean.dim must be > 0".to_string()));
-        let frame = ManifoldSpec::from_descriptor(&serde_json::json!({ "kind": "grassmann", "k": 3, "n": 2 }));
-        assert!(
-            frame.as_ref().is_err_and(|message| message.contains("requires k <= n")),
-            "Gr(3, 2) must be refused; got {frame:?}"
-        );
-        let unknown = ManifoldSpec::from_descriptor(&serde_json::json!({ "kind": "hyperbolic" }));
-        assert_eq!(unknown, Err("unknown manifold kind \"hyperbolic\"".to_string()));
+    fn a_manifold_that_does_not_exist_is_refused() {
+        let refused = [
+            (json!({"kind": "euclidean", "dim": 0}), "nonzero"),
+            (json!({"kind": "sphere", "dim": 2}), "intrinsic_dim"),
+            (json!({"kind": "poincare", "dim": 2, "curvature": 0.0}), "is negative, not 0"),
+            (json!({"kind": "klein bottle"}), "klein bottle"),
+        ];
+        for (document, reason) in refused {
+            let error = serde_json::from_value::<ManifoldSpec>(document).expect_err(reason);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        assert!(ManifoldSpec::Grassmann { k: 3, n: 2 }.build().is_err());
     }
 }
 
@@ -728,10 +478,6 @@ pub(crate) fn identity(n: usize) -> Array2<f64> {
         out[[i, i]] = 1.0;
     }
     out
-}
-
-pub(crate) fn zero_christoffel(dim: usize) -> Vec<Array2<f64>> {
-    (0..dim).map(|_| Array2::<f64>::zeros((dim, dim))).collect()
 }
 
 pub(crate) fn wrap_angle(theta: f64) -> f64 {
@@ -921,81 +667,6 @@ pub(crate) fn tangent_basis_metric_orthonormal<M: RiemannianManifold + ?Sized>(
     pivoted_projected_standard_basis(m, point, n, k, true)
 }
 
-/// Thin/compact Gram–Schmidt QR factorization `A = Q·R` for an `n×k` input
-/// (`n ≥ k`). The returned `Q` is `n×k` with **orthonormal columns**
-/// (`QᵀQ = I`) and `R` is `k×k` upper-triangular.
-///
-/// On a rank-deficient column (residual ≈ 0 after orthogonalizing against the
-/// previously accepted columns) the diagonal `R[j, j]` is set to 0 and a
-/// *fallback* unit column is synthesized so the column count stays `k` and `Q`
-/// remains a valid orthonormal frame. The fallback is a standard axis `e_a`
-/// Gram–Schmidted against ALL previously accepted columns and renormalized; if
-/// that residual also vanishes (the axis lies in the accepted span) the next
-/// axis is tried, until an axis with a nonzero orthogonal residual is found.
-/// Simply planting `e_j` (the old behavior) breaks orthonormality — e.g. two
-/// identical columns `(1,1)/√2` would yield a fallback `e₂` with
-/// `q₁·q₂ = 1/√2 ≠ 0`.
-pub(crate) fn qr_thin(a: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
-    let n = a.nrows();
-    let k = a.ncols();
-    let mut q = Array2::<f64>::zeros((n, k));
-    let mut r = Array2::<f64>::zeros((k, k));
-    for j in 0..k {
-        let mut v = a.column(j).to_owned();
-        // `j` projections (an `n`-term inner product and `n` subtractions each)
-        // and the residual's `n`-term norm round at most by this growth factor
-        // times the column's own norm; a residual inside it is the column lying
-        // in the span of the accepted columns.
-        let rounding = gam_linalg::roundoff::accumulation_growth(n * (2 * j + 1));
-        let column_band = rounding * norm(v.view());
-        for i in 0..j {
-            let qi = q.column(i);
-            let rij = dot(qi, v.view());
-            r[[i, j]] = rij;
-            for row in 0..n {
-                v[row] -= rij * q[[row, i]];
-            }
-        }
-        let nrm = norm(v.view());
-        if nrm > column_band {
-            r[[j, j]] = nrm;
-            for row in 0..n {
-                q[[row, j]] = v[row] / nrm;
-            }
-        } else {
-            // Rank-deficient column: `R[j, j] = 0`. Synthesize a fallback unit
-            // column orthogonal to ALL accepted columns 0..j by Gram–Schmidting
-            // a standard axis against them; try successive axes until one has a
-            // nonzero orthogonal residual (always succeeds for j < n since the
-            // accepted columns span a j-dimensional subspace of ℝⁿ, leaving an
-            // (n−j)-dimensional orthogonal complement that at least one axis
-            // touches).
-            r[[j, j]] = 0.0;
-            for axis in 0..n {
-                let mut f = Array1::<f64>::zeros(n);
-                f[axis] = 1.0;
-                for i in 0..j {
-                    let qi = q.column(i);
-                    let proj = dot(qi, f.view());
-                    for row in 0..n {
-                        f[row] -= proj * q[[row, i]];
-                    }
-                }
-                let fnrm = norm(f.view());
-                // The same `j` projections of a unit axis: the growth factor
-                // alone is the band.
-                if fnrm > rounding {
-                    for row in 0..n {
-                        q[[row, j]] = f[row] / fnrm;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    (q, r)
-}
-
 pub(crate) fn inverse(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     let n = a.nrows();
     if n != a.ncols() {
@@ -1075,78 +746,52 @@ pub(crate) fn symmetric_eigen(a: &Array2<f64>) -> GeometryResult<(Array1<f64>, A
         .map_err(|_| GeometryError::Singular("symmetric eigendecomposition failed"))
 }
 
+/// `V·diag(d)·Vᵀ`.
+pub(crate) fn spectral_reconstruct(evecs: &Array2<f64>, diagonal: &Array1<f64>) -> Array2<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
+    fast_abt(&fast_ab(evecs, &Array2::from_diag(diagonal)), evecs)
+}
+
+/// Pull a symmetric cotangent back through the derivative of a matrix function at
+/// `A = V·diag(λ)·Vᵀ`. The Daleckii–Krein map `H ↦ V (Φ ∘ (Vᵀ H V)) Vᵀ` is its own adjoint
+/// in the Frobenius pairing, because the divided differences `Φ` are symmetric.
+pub(crate) fn spectral_pullback(
+    evecs: &Array2<f64>,
+    evals: &Array1<f64>,
+    divided_difference: impl Fn(f64, f64) -> f64,
+    cotangent: &Array2<f64>,
+) -> Array2<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
+    let mut inner = fast_ab(&fast_atb(evecs, cotangent), evecs);
+    for ((i, j), value) in inner.indexed_iter_mut() {
+        *value *= divided_difference(evals[i], evals[j]);
+    }
+    fast_abt(&fast_ab(evecs, &inner), evecs)
+}
+
+/// `f(A)` for a symmetric `A` whose eigenvalues must be positive.
 pub(crate) fn spectral_map_spd(
     a: &Array2<f64>,
     f: impl Fn(f64) -> GeometryResult<f64>,
 ) -> GeometryResult<Array2<f64>> {
-    let (evals, evecs) = symmetric_eigen(a)?;
-    let n = a.nrows();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        if evals[i] <= 0.0 || !evals[i].is_finite() {
+    spectral_map_symmetric(a, |value| {
+        if value <= 0.0 || !value.is_finite() {
             return Err(GeometryError::InvalidPoint(
                 "SPD eigenvalue is not positive",
             ));
         }
-        diag[[i, i]] = f(evals[i])?;
-    }
-    // Reconstruction V·f(Λ)·Vᵀ: two dense n×n products GPU-dispatched via
-    // fast_ab/fast_abt for large ambient dimension.
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
+        f(value)
+    })
 }
 
+/// `f(A)` for a symmetric `A`.
 pub(crate) fn spectral_map_symmetric(
     a: &Array2<f64>,
     f: impl Fn(f64) -> GeometryResult<f64>,
 ) -> GeometryResult<Array2<f64>> {
     let (evals, evecs) = symmetric_eigen(a)?;
-    let n = a.nrows();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        diag[[i, i]] = f(evals[i])?;
-    }
-    // Reconstruction V·f(Λ)·Vᵀ, GPU-dispatched via fast_ab/fast_abt.
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
-}
-
-/// Thin singular value decomposition of a tall matrix `Y` (`n × k`, `n ≥ k`)
-/// via the symmetric eigendecomposition of the small `k × k` Gram matrix
-/// `YᵀY = V Σ² Vᵀ`: returns `(U, σ, V)` with `Y = U diag(σ) Vᵀ`, where `U` is
-/// `n × k` with orthonormal columns spanning `range(Y)`, `σ` holds the singular
-/// values, and `V` is `k × k` orthogonal. Forming the Gram keeps the
-/// eigenproblem at the small dimension `k`; the two products that carry the
-/// large ambient dimension `n` (`YᵀY` and `U = Y V Σ⁻¹`) are GPU-dispatched.
-///
-/// A numerically-zero singular value leaves the corresponding `U` column zero
-/// rather than dividing through, which is what the Grassmann/Stiefel geodesic
-/// needs (a zero singular value is a vanishing principal angle); a caller
-/// requiring full rank inspects `σ` itself. The Gram's eigensolve is backward
-/// stable to `k·ε·max λ`, so a direction whose Gram eigenvalue lies inside that
-/// band has no resolved singular value.
-pub(crate) fn thin_svd_gram(
-    y: &Array2<f64>,
-) -> GeometryResult<(Array2<f64>, Array1<f64>, Array2<f64>)> {
-    use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
-    let (n, k) = y.dim();
-    let gram = fast_atb(y, y);
-    let (evals, v) = symmetric_eigen(&gram)?;
-    let yv = fast_ab(y, &v);
-    let eigensolve_band =
-        k as f64 * f64::EPSILON * evals.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    let mut sigma = Array1::<f64>::zeros(k);
-    let mut u = Array2::<f64>::zeros((n, k));
-    for j in 0..k {
-        sigma[j] = evals[j].max(0.0).sqrt();
-        if evals[j] > eigensolve_band {
-            let inv_sigma = 1.0 / sigma[j];
-            for i in 0..n {
-                u[[i, j]] = yv[[i, j]] * inv_sigma;
-            }
-        }
-    }
-    Ok((u, sigma, v))
+    let mapped = evals.iter().map(|&value| f(value)).collect::<GeometryResult<_>>()?;
+    Ok(spectral_reconstruct(&evecs, &mapped))
 }
 
 /// Dense matrix exponential `exp(A)` via scaling-and-squaring with a truncated
@@ -1528,74 +1173,6 @@ mod cholesky_tests {
         match cholesky_spd(&indef) {
             Err(GeometryError::InvalidPoint(_)) => {}
             other => panic!("expected non-PD rejection of indefinite matrix, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod qr_thin_tests {
-    use super::qr_thin;
-    use ndarray::Array2;
-
-    /// Two identical columns make the second residual vanish; the fallback axis
-    /// must be Gram–Schmidted against the first accepted column so `QᵀQ = I`.
-    /// The old behavior planted `e₂` directly, giving `q₁·q₂ = 1/√2`.
-    #[test]
-    fn qr_thin_duplicated_columns_orthonormal() {
-        let mut a = Array2::<f64>::zeros((2, 2));
-        // Both columns = (1, 1).
-        a[[0, 0]] = 1.0;
-        a[[1, 0]] = 1.0;
-        a[[0, 1]] = 1.0;
-        a[[1, 1]] = 1.0;
-        let (q, r) = qr_thin(&a);
-        // Deficient second column ⇒ R[1,1] = 0.
-        assert!(
-            r[[1, 1]].abs() <= 1.0e-14,
-            "deficient column must set R[1,1]=0"
-        );
-        let gram = q.t().dot(&q);
-        for i in 0..2 {
-            for j in 0..2 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-12,
-                    "QᵀQ != I at ({i},{j}): got {}",
-                    gram[[i, j]]
-                );
-            }
-        }
-    }
-
-    /// A full-rank input still gives `QᵀQ = I` and reconstructs `A = QR`.
-    #[test]
-    fn qr_thin_full_rank_reconstructs() {
-        let mut a = Array2::<f64>::zeros((3, 2));
-        a[[0, 0]] = 1.0;
-        a[[1, 0]] = 1.0;
-        a[[2, 0]] = 0.0;
-        a[[0, 1]] = 1.0;
-        a[[1, 1]] = 0.0;
-        a[[2, 1]] = 1.0;
-        let (q, r) = qr_thin(&a);
-        let gram = q.t().dot(&q);
-        for i in 0..2 {
-            for j in 0..2 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-12,
-                    "QᵀQ != I at ({i},{j})"
-                );
-            }
-        }
-        let recon = q.dot(&r);
-        for i in 0..3 {
-            for j in 0..2 {
-                assert!(
-                    (recon[[i, j]] - a[[i, j]]).abs() <= 1.0e-12,
-                    "QR != A at ({i},{j})"
-                );
-            }
         }
     }
 }

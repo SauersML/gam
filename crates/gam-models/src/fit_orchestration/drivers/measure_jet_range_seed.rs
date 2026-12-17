@@ -47,7 +47,7 @@
 // reason: a full-collection multi-ρ solve at every trial range would multiply
 // the cost of every measure-jet fit by the number of trials. It is minimized
 // from each node of the term's scale band by the outer engine on its exact
-// `ln ℓ` jet, and only certified searches compete (see
+// `ln ℓ` jet, and the lowest range those searches visit is the seed (see
 // `screen_measure_jet_range`). Two consequences are accepted openly:
 //
 //   * on a multi-term formula the screen ranks the term's own fit to `y`, not
@@ -109,7 +109,8 @@ fn measure_jet_range_screen_jet(
         jets.design_second_diag.first(),
         jets.penalties_first
             .first()
-            .and_then(|blocks| blocks.get(candidate)),
+            .and_then(|blocks| blocks.get(candidate))
+            .map(|penalty| &penalty.matrix),
         jets.penalties_second_diag
             .first()
             .and_then(|blocks| blocks.get(candidate)),
@@ -350,7 +351,7 @@ fn identifiable_subspace_chart_jet(
 }
 
 /// The screened range for ONE measure-jet term, in standardized units, or
-/// `None` when no search converged.
+/// `None` when no trial range could be evaluated.
 ///
 /// The range is searched over the term's own `ln ℓ` window
 /// ([`gam_terms::basis::measure_jet_ln_range_window`]: the node-spacing floor and
@@ -359,10 +360,14 @@ fn identifiable_subspace_chart_jet(
 /// unimodal in `ln ℓ` (see the module docs), so one search from one seed is
 /// caged in its first basin. So the engine starts from each node of the term's
 /// realized scale band ([`gam_terms::basis::measure_jet_range_bracket`]): lengths
-/// the basis already derived, not a lattice this screen chose. Only a search the
-/// engine certifies converged, at an interior stationary point or at a face of
-/// the window, may compete, and the lowest certified criterion wins. No node's
-/// value is ever the answer.
+/// the basis already derived, not a lattice this screen chose.
+///
+/// The criterion is also a staircase: it steps wherever the section or the
+/// identifiable subspace drops a direction. The lowest point of a stretch can
+/// therefore be the edge of a step, where the slope does not vanish and no search
+/// can certify a stationary point. So the lowest range the searches visited is the
+/// answer, whatever each of them certified. It is a starting range; the joint ψ/ρ
+/// search that follows is the one that certifies.
 ///
 /// This replaces a scan of the band nodes, an upward walk at the band's log step
 /// while the value improved, and one parabolic step through three values
@@ -394,7 +399,15 @@ fn screen_measure_jet_range(
         sizing.double_penalty = false;
         gam_terms::basis::build_measure_jet_basis(data, &sizing).ok()?.design.ncols() + 1
     };
-    let mut best: Option<(f64, f64)> = None;
+    // The lowest `(V, ln ℓ)` visited so far, handed from one search to the next.
+    let mut lowest: Option<(f64, f64)> = None;
+    let visit = |lowest: &mut Option<(f64, f64)>, ln_ell: f64| {
+        let jet = measure_jet_range_screen_jet(data, y, weights, spec, ln_ell).map_err(refuse)?;
+        if jet.0.is_finite() && lowest.is_none_or(|(value, _)| jet.0 < value) {
+            *lowest = Some((jet.0, ln_ell));
+        }
+        Ok::<_, EstimationError>(jet)
+    };
     for &node in &bracket.nodes {
         let start = node.ln();
         if !start.is_finite() {
@@ -407,15 +420,12 @@ fn screen_measure_jet_range(
             .with_bounds(Array1::from_vec(vec![lower]), Array1::from_vec(vec![upper]))
             .with_initial_rho(Array1::from_vec(vec![start.clamp(lower, upper)]));
         let mut objective = problem.build_objective(
-            (),
-            |_: &mut (), rho: &Array1<f64>| {
-                measure_jet_range_screen_jet(data, y, weights, spec, rho[0])
-                    .map(|(value, _, _)| value)
-                    .map_err(refuse)
+            lowest,
+            |lowest: &mut Option<(f64, f64)>, rho: &Array1<f64>| {
+                visit(lowest, rho[0]).map(|(value, _, _)| value)
             },
-            |_: &mut (), rho: &Array1<f64>| {
-                let (cost, gradient, curvature) =
-                    measure_jet_range_screen_jet(data, y, weights, spec, rho[0]).map_err(refuse)?;
+            |lowest: &mut Option<(f64, f64)>, rho: &Array1<f64>| {
+                let (cost, gradient, curvature) = visit(lowest, rho[0])?;
                 Ok(OuterEval {
                     cost,
                     gradient: Array1::from_vec(vec![gradient]),
@@ -423,24 +433,20 @@ fn screen_measure_jet_range(
                     inner_beta_hint: None,
                 })
             },
-            None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError>>,
+            None::<fn(&mut Option<(f64, f64)>)>,
+            None::<
+                fn(
+                    &mut Option<(f64, f64)>,
+                    &Array1<f64>,
+                ) -> Result<gam_problem::EfsEval, EstimationError>,
+            >,
         );
-        let Ok(result) = problem.run(&mut objective, "measure-jet representer range screen") else {
-            continue;
-        };
-        if !result.converged() {
-            continue;
+        if let Err(error) = problem.run(&mut objective, "measure-jet representer range screen") {
+            log::debug!("measure-jet range search from ln ℓ = {start:.4}: {error}");
         }
-        let (ln_ell, value) = (result.rho[0], result.final_value);
-        if ln_ell.is_finite()
-            && value.is_finite()
-            && best.is_none_or(|(_, incumbent)| value < incumbent)
-        {
-            best = Some((ln_ell, value));
-        }
+        lowest = objective.state;
     }
-    best.map(|(ln_ell, _)| ln_ell.exp())
+    lowest.map(|(_, ln_ell)| ln_ell.exp())
 }
 
 /// The screening response for the SLOPE surface of a marginal-slope family.
@@ -783,135 +789,104 @@ mod range_screen_tests {
         })
     }
 
-    /// The fixture's center count, named once so the rounding floor below can
-    /// state the criterion's log-determinant length without re-deriving it from
-    /// the spec by a match the ban list does not allow a fallback arm for.
-    const SCREEN_CENTERS: usize = 40;
-
     fn spec() -> gam_terms::basis::MeasureJetBasisSpec {
         gam_terms::basis::MeasureJetBasisSpec {
             center_strategy: gam_terms::basis::CenterStrategy::FarthestPoint {
-                num_centers: SCREEN_CENTERS,
+                num_centers: 40,
             },
             ..gam_terms::basis::MeasureJetBasisSpec::default()
         }
     }
 
-    /// The band a central difference of `g` at step `h` may miss `g′` by, read
-    /// off the differences themselves rather than chosen (#2902, SPEC rule 23).
-    ///
-    /// A central difference carries two errors and no others:
-    ///
-    /// * TRUNCATION. `D(h) = g′ + C·h² + O(h⁴)` with `C = g‴/6`. The same
-    ///   difference at `2h` gives `D(2h) = g′ + 4C·h² + O(h⁴)`, so the observed
-    ///   gap `D(2h) − D(h)` IS `3C·h²` and the truncation of `D(h)` is exactly a
-    ///   third of it. `C` is never named: it is measured here, on this fixture,
-    ///   at this range.
-    /// * ROUNDING. The two values differ in their leading digits by `O(h)`, so
-    ///   whatever band they carry is amplified by `1/(2h)`. Their band is
-    ///   Wilkinson's `γ_k` for the criterion's longest accumulation — the
-    ///   `n`-term deviance sum plus the `p`-term log-determinant of the evaluator
-    ///   this screen calls — against the values' own scale.
-    ///
-    /// The returned band is the WHOLE gap plus the rounding floor, not the third
-    /// of it that truncation actually costs. That factor of three is not a safety
-    /// margin someone picked either: it is the `(2h)²/h²` scaling of the
-    /// differencing error itself, so a miss outside this band is not explained by
-    /// an `h²` truncation at any of the three steps, nor by the arithmetic.
-    fn central_difference_band(
-        near: f64,
-        far: f64,
-        values: [f64; 2],
-        step: f64,
-        rows: usize,
-        columns: usize,
-    ) -> f64 {
-        let truncation = (far - near).abs();
-        let scale = values[0].abs() + values[1].abs();
-        let rounding = gam_linalg::roundoff::accumulation_growth(rows + columns) * scale
-            / (2.0 * step.abs());
-        truncation + rounding
+    /// Integral of equally spaced samples, by Simpson's rule.
+    fn simpson(samples: impl ExactSizeIterator<Item = f64>, step: f64) -> f64 {
+        let last = samples.len() - 1;
+        assert!(last.is_multiple_of(2), "Simpson's rule needs an even number of intervals");
+        let sum: f64 = samples
+            .enumerate()
+            .map(|(i, value)| match i {
+                0 => value,
+                i if i == last => value,
+                i if i % 2 == 1 => 4.0 * value,
+                _ => 2.0 * value,
+            })
+            .sum();
+        sum * step / 3.0
     }
 
-    /// #2902: the screen's exact `ln ℓ` jet against central differences of its own
-    /// value and gradient, at ranges a few node spacings above the window floor
-    /// where the identified rank does not change under the step. The certified
-    /// multi-start screen then returns a range inside the window.
+    /// #2902, #4586: the screen's `ln ℓ` jet against the changes of its own value. On a
+    /// stretch `[c − h, c + h]` where the kept directions stay the same,
     ///
-    /// Both comparisons are made at two steps, `h` and `2h`, because a single
-    /// step cannot say how much of a miss is the difference's own truncation. The
-    /// bar is then [`central_difference_band`] at each point rather than a
-    /// relative tolerance: a fixed `1e-3·(1 + |V′|)` accepted the frozen-`Z` jet's
-    /// `1.5e-3` relative error at one range while refusing nothing at the other,
-    /// so it measured the criterion's scale and not the jet.
+    /// ```text
+    /// V(c + h) − V(c − h)         = ∫ V′(c + t) dt,
+    /// V(c + h) − 2V(c) + V(c − h) = ∫ (h − |t|) V″(c + t) dt.
+    /// ```
+    ///
+    /// Where directions lie close to the cut, rounding moves the value by up to 5e-7 and a
+    /// single `V′` by 2e-4, so neither a slope over a short window nor one value of the jet
+    /// can be told from noise there. Over these stretches it averages out.
+    ///
+    /// The first stretch keeps every direction; at the later ones the section damps and drops
+    /// some and the screen's own cut drops more, so the jet has to carry how the columns turn
+    /// and scale. The screen then returns a range inside the window that no node of the scale
+    /// band beats.
     #[test]
-    fn range_screen_jet_matches_central_differences_2902() {
+    fn range_screen_jet_integrates_to_the_change_of_the_value_2902() {
         let data = chart();
         let y = response(&data);
         let spec = spec();
-        let rows = data.nrows();
-        let columns = SCREEN_CENTERS;
         let (lower, upper) =
             gam_terms::basis::measure_jet_ln_range_window(data.view(), &spec).expect("window");
         let jet = |ln_ell: f64| {
             measure_jet_range_screen_jet(data.view(), y.view(), None, &spec, ln_ell)
                 .expect("the screen jet at a representable range")
         };
-        // A PROBE step, not an acceptance bar. Nothing is accepted against it:
-        // the band below is computed FROM the probe, so a step too large shows up
-        // as a large measured truncation and a step too small as a large
-        // amplified rounding floor. Either way the bar widens rather than a
-        // defect hiding. `1e-4` in `ln ℓ` keeps `[at − 2h, at + 2h]` inside one
-        // identified rank on this fixture, which is what the derivative exists on
-        // at all.
-        let step = 1e-4;
-        for offset in [0.4_f64, 1.0] {
-            let at = lower + offset;
-            let (_, first, second) = jet(at);
-            let (up_value, up_first, _) = jet(at + step);
-            let (down_value, down_first, _) = jet(at - step);
-            let (far_up_value, far_up_first, _) = jet(at + 2.0 * step);
-            let (far_down_value, far_down_first, _) = jet(at - 2.0 * step);
-            let first_difference = (up_value - down_value) / (2.0 * step);
-            let first_difference_far = (far_up_value - far_down_value) / (4.0 * step);
-            let second_difference = (up_first - down_first) / (2.0 * step);
-            let second_difference_far = (far_up_first - far_down_first) / (4.0 * step);
-            let first_band = central_difference_band(
-                first_difference,
-                first_difference_far,
-                [up_value, down_value],
-                step,
-                rows,
-                columns,
-            );
-            let second_band = central_difference_band(
-                second_difference,
-                second_difference_far,
-                [up_first, down_first],
-                step,
-                rows,
-                columns,
-            );
-            assert!(
-                (first - first_difference).abs() <= first_band,
-                "ln ℓ = {at}: V′ {first} vs central difference {first_difference} \
-                 (at 2h: {first_difference_far}), band {first_band:e}"
-            );
-            assert!(
-                (second - second_difference).abs() <= second_band,
-                "ln ℓ = {at}: V″ {second} vs central difference {second_difference} \
-                 (at 2h: {second_difference_far}), band {second_band:e}"
-            );
+        // A direction is dropped at 0.888, 0.991, 1.598 and 3.773, where the value jumps by
+        // more than 0.5. No stretch contains one of these.
+        for (offset, half) in [(0.4, 0.02), (0.965, 0.02), (1.57, 0.02), (3.17, 0.02), (3.785, 0.01)] {
+            let step = half / 16.0;
+            let jets: Vec<(f64, f64, f64)> = (-16..=16)
+                .map(|k| jet(lower + offset + f64::from(k) * step))
+                .collect();
+            let (first, middle, last) = (jets[0].0, jets[16].0, jets[32].0);
+            // The weight h − |t| has a corner in the middle: one integral on each side.
+            let bent = |side: &[(f64, f64, f64)], rising: bool| {
+                let weighted = side.iter().enumerate().map(|(k, jet)| {
+                    let t = if rising { k } else { 16 - k };
+                    t as f64 * step * jet.2
+                });
+                simpson(weighted, step)
+            };
+            for (name, change, integral, size, tolerance) in [
+                (
+                    "V′",
+                    last - first,
+                    simpson(jets.iter().map(|jet| jet.1), step),
+                    2.0 * half * (1.0 + jets[16].1.abs()),
+                    1e-5,
+                ),
+                (
+                    "V″",
+                    (last - middle) - (middle - first),
+                    bent(&jets[..=16], true) + bent(&jets[16..], false),
+                    half * half * (1.0 + jets[16].2.abs()),
+                    3e-3,
+                ),
+            ] {
+                let gap = (integral - change).abs() / size;
+                eprintln!("[4586] offset {offset}: {name} is off by {gap:.1e} of its size");
+                assert!(
+                    gap <= tolerance,
+                    "around ln ℓ = {}: {name} integrates to {integral:e}, but the value changes \
+                     by {change:e}",
+                    lower + offset
+                );
+            }
         }
         let screened = screen_measure_jet_range(data.view(), y.view(), None, &spec)
-            .expect("at least one certified range search");
+            .expect("a range the screen could evaluate");
         let ln_screened = screened.ln();
-        // The screen answers in ℓ and the window is stated in `ln ℓ`, so the only
-        // slack a containment check is owed is that round trip: `exp` then `ln`,
-        // each correctly rounded, against the bound's own formation. Eight
-        // roundings is a generous count of that path, and lands about five
-        // decades under the `1e-9` this replaces, which stood for no arithmetic
-        // at all.
+        // The screen answers in `ℓ` and the window is stated in `ln ℓ`: `exp` then `ln`.
         let round_trip =
             gam_linalg::roundoff::accumulation_growth(8) * (1.0 + ln_screened.abs().max(1.0));
         assert!(
@@ -919,5 +894,16 @@ mod range_screen_tests {
             "the screened range ln ℓ = {ln_screened} left the window [{lower}, {upper}] \
              by more than the {round_trip:e} the ℓ round trip costs"
         );
+        let reached = jet(ln_screened).0;
+        let bracket = gam_terms::basis::measure_jet_range_bracket(data.view(), &spec)
+            .expect("the scale band of the fixture");
+        for &node in &bracket.nodes {
+            let value = jet(node.ln().clamp(lower, upper)).0;
+            assert!(
+                reached <= value,
+                "the screen returned V = {reached} at ln ℓ = {ln_screened}, but the band node \
+                 {node} has V = {value}"
+            );
+        }
     }
 }

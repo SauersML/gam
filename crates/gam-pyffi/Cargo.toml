@@ -1,6 +1,6 @@
 [package]
 name = "gam-pyffi"
-version = "0.1.276"
+version = "0.1.277"
 edition = "2024"
 rust-version = "1.97"
 publish = false
@@ -16,10 +16,12 @@ name = "gam_pyffi"
 # were silently never exercised by CI.
 crate-type = ["cdylib", "rlib"]
 
+[lints]
+workspace = true
+
 [dependencies]
 gam = { path = "../.." }
 gam-build-identity = { path = "../gam-build-identity" }
-gam-math = { path = "../gam-math" }
 gam-problem = { path = "../gam-problem" }
 gam-predict = { path = "../gam-predict" }
 gam-runtime = { path = "../gam-runtime" }
@@ -33,15 +35,10 @@ log = "0.4.33"
 # libpython and the gam-pyffi unit tests actually run. See `[features]` below.
 pyo3 = { version = "0.29.0", features = ["abi3-py310"] }
 numpy = "0.29.0"
-csv = "1.4.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 ndarray = "0.17.2"
 arrow = { version = "59", default-features = false, features = ["ffi"] }
-rayon = "1.12.0"
-faer = "0.24.4"
-rand = "0.10.1"
-rand_distr = "0.6.0"
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }

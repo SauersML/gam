@@ -1,6 +1,6 @@
 """Regression for issue #381.
 
-`response_geometry` (spherical / simplex / clr / alr) must accept smooth RHS
+`response_geometry` must accept smooth RHS
 terms (`s()`, `te()`, ...). A single thin-plate `s(x)` smooth expands to two
 penalty blocks (wiggle + null-space ridge), which used to trip a single-penalty
 closed-form guard ("requires exactly one smoothing penalty; got 2"). The
@@ -46,13 +46,21 @@ def _simplex_design(n: int, seed: int) -> dict[str, list[float]]:
     }
 
 
+def _smooth_has_two_shared_penalties(model: Any) -> None:
+    """A smooth has a penalty on its wiggles and one on its null space, and the tangent
+    coordinates share them (issue #967)."""
+    penalties = [p for p in model.summary()["penalties"] if (p["term"] or "").startswith("s(")]
+    assert len(penalties) == 2
+    assert all(np.isfinite(p["lambda"]) and p["edf"] >= 0.0 for p in penalties)
+
+
 @pytest.mark.parametrize("formula", ["~ s(x)", "~ s(x) + z", "~ x + s(z)"])
 def test_spherical_response_accepts_smooth_terms(formula: str) -> None:
     data = _sphere_design(240, seed=5)
     model = gamfit.fit(
         data,
         formula,
-        response_geometry="spherical",
+        response_geometry="sphere",
         response_columns=["u1", "u2", "u3"],
     )
     pred = model.predict(data, return_type="dict")
@@ -61,19 +69,7 @@ def test_spherical_response_accepts_smooth_terms(formula: str) -> None:
     # tangent prediction back onto the manifold).
     norms = np.linalg.norm(out, axis=1)
     np.testing.assert_allclose(norms, np.ones(out.shape[0]), atol=1e-9)
-    # The fit must have used multi-penalty REML: an s() smooth contributes more
-    # than one penalty block per coordinate.
-    # The fit must have used multi-penalty REML: an s() smooth contributes more
-    # than one penalty block. The smoothing parameters are now SHARED across the
-    # tangent coordinates (issue #967), so `lambdas` is a single per-smooth
-    # vector of length M rather than a (D, M) per-coordinate grid — one lambda
-    # per formula smooth, common to every coordinate.
-    summary = model.summary()
-    assert summary["shared_smoothing"] is True
-    lambdas = np.asarray(summary["shared_fit"]["lambdas"], dtype=float)
-    assert lambdas.ndim == 1  # shared per-smooth, not per-coordinate
-    assert lambdas.shape[0] >= 2  # >= two penalty blocks for an s() smooth
-    assert np.all(np.isfinite(lambdas))
+    _smooth_has_two_shared_penalties(model)
 
 
 @pytest.mark.parametrize("formula", ["~ s(x)", "~ s(x) + z"])
@@ -90,12 +86,7 @@ def test_simplex_response_accepts_smooth_terms(formula: str) -> None:
     # Compositional predictions must be positive and sum to one.
     assert np.all(out > 0.0)
     np.testing.assert_allclose(out.sum(axis=1), np.ones(out.shape[0]), atol=1e-9)
-    # Shared per-smooth smoothing parameters (issue #967): a length-M vector,
-    # one lambda per formula smooth common to every compositional coordinate.
-    lambdas = np.asarray(model.summary()["shared_fit"]["lambdas"], dtype=float)
-    assert lambdas.ndim == 1
-    assert lambdas.shape[0] >= 2
-    assert np.all(np.isfinite(lambdas))
+    _smooth_has_two_shared_penalties(model)
 
 
 def test_smooth_tangent_fit_tracks_signal_better_than_intercept() -> None:
@@ -120,7 +111,7 @@ def test_smooth_tangent_fit_tracks_signal_better_than_intercept() -> None:
     model = gamfit.fit(
         data,
         "~ s(x)",
-        response_geometry="spherical",
+        response_geometry="sphere",
         response_columns=["u1", "u2", "u3"],
     )
     pred = model.predict(data, return_type="dict")

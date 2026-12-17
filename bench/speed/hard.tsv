@@ -1,0 +1,91 @@
+scenario	truth	rows	covariates	basis	k	kind	mgcv_k	measured	gam_loss	mgcv_loss	gam_s	mgcv_s	note
+us48_demand_5day	demand, 5 days	48	4	additive									no score was ever published
+us48_demand_31day	demand, 31 days	360	4	additive									no score was ever published
+geo_disease_tp	disease	3200	16	thin plate	24		none						hit the suite's time limit on 2026-12-14
+geo_disease_duchon	disease	3200	16	duchon	24			2026-08-18	0.6610	0.6477	2.01	2.4	
+geo_disease_matern	disease	3200	16	matern	24								no score was ever published
+geo_disease_eas_tp_k6	one region	4800	16	thin plate	6		none						mgcv cannot fit it
+geo_disease_eas_tp_k12	one region	4800	16	thin plate	12		none						mgcv cannot fit it
+geo_disease_eas_tp_k24	one region	4800	16	thin plate	24		none						mgcv cannot fit it
+geo_disease_eas_duchon_k6	one region	4800	16	duchon	6			2026-08-30	0.2491	0.2498	2.3	3.39	
+geo_disease_eas_duchon_k12	one region	4800	16	duchon	12			2026-08-18	0.2486	0.2489	2.99	3.06	
+geo_disease_eas_duchon_k6_downsample100x	one region	48	16	duchon	6								gam refused it on 2026-12-14: identified rank not certified constant
+geo_disease_eas_duchon_k6_downsample50x	one region	96	16	duchon	6								no score was ever published
+geo_disease_eas_duchon_k6_downsample10x	one region	480	16	duchon	6			2026-08-30	0.2463	0.2464	0.454	0.302	
+geo_disease_eas_duchon_k4_downsample500x	one region	9	16	duchon	4			2026-09-06	0.5057	0.6712	0.389	0.149	gam refused it on 2026-12-14: identified rank not certified constant
+geo_disease_eas_duchon_k4_downsample300x	one region	16	16	duchon	4			2026-08-30	0.4800	0.4993	0.358	0.038	
+geo_disease_eas_duchon_k4_downsample150x	one region	48	16	duchon	4								gam refused it on 2026-12-14: identified rank not certified constant
+geo_disease_eas_duchon_k24	one region	4800	16	duchon	24			2026-08-18	0.2474	0.2484	28.3	3.17	
+geo_disease_eas_matern_k6	one region	4800	16	matern	6		18						no score was ever published
+geo_disease_eas_matern_k12	one region	4800	16	matern	12		18						no score was ever published
+geo_disease_eas_matern_k24	one region	4800	16	matern	24								no score was ever published
+geo_disease_eas3_tp_k6	one region	4800	3	thin plate	6		11	2026-08-30	0.2668	0.2693	3.35	0.346	
+geo_disease_eas3_tp_k12	one region	4800	3	thin plate	12			2026-08-30	0.2595	0.2674	1.82	0.37	
+geo_disease_eas3_tp_k24	one region	4800	3	thin plate	24			2026-08-18	0.2578	0.2578	4.95	0.61	
+geo_disease_eas3_duchon_k6	one region	4800	3	duchon	6			2026-08-30	0.2628	0.2628	2.13	1.53	
+geo_disease_eas3_duchon_k12	one region	4800	3	duchon	12			2026-08-30	0.2578	0.2578	12.7	1.43	
+geo_disease_eas3_duchon_k24	one region	4800	3	duchon	24			2026-08-30	0.2578	0.2578	24.7	1.61	
+geo_disease_eas3_matern_k6	one region	4800	3	matern	6								no score was ever published
+geo_disease_eas3_matern_k12	one region	4800	3	matern	12								no score was ever published
+geo_disease_eas3_matern_k24	one region	4800	3	matern	24								hit the suite's time limit on 2026-12-14
+papuan_oce_tp_k12	clusters	4800	16	thin plate	12		none						no score was ever published
+papuan_oce_duchon_k12	clusters	4800	16	duchon	12			2026-08-29	0.3414	0.3414	32.2	3.1	
+papuan_oce_matern_k12	clusters	4800	16	matern	12		18						no score was ever published
+papuan_oce4_tp_k6	clusters	4800	4	thin plate	6		16	2026-08-30	0.3332	0.3263	6.25	0.704	
+papuan_oce4_tp_k12	clusters	4800	4	thin plate	12		16	2026-08-18	0.3270	0.3263	27.4	0.732	
+papuan_oce4_tp_k24	clusters	4800	4	thin plate	24			2026-08-30	0.3255	0.3252	2.79	0.56	
+papuan_oce4_duchon_k6	clusters	4800	4	duchon	6			2026-08-30	0.3275	0.3275	2.48	1.84	
+papuan_oce4_duchon_k12	clusters	4800	4	duchon	12			2026-08-30	0.3251	0.3251	19.5	1.66	
+papuan_oce4_duchon_k24	clusters	4800	4	duchon	24			2026-08-18	0.3234	0.3234	10.7	1.86	
+papuan_oce4_matern_k6	clusters	4800	4	matern	6								no score was ever published
+papuan_oce4_matern_k12	clusters	4800	4	matern	12								no score was ever published
+papuan_oce4_matern_k24	clusters	4800	4	matern	24								no score was ever published
+geo_subpop16_tp_k6	by population	768	16	thin plate	6		none						mgcv cannot fit it
+geo_subpop16_tp_k12	by population	768	16	thin plate	12		none						mgcv cannot fit it
+geo_subpop16_tp_k24	by population	768	16	thin plate	24		none						mgcv cannot fit it
+geo_subpop16_duchon_k6	by population	768	16	duchon	6			2026-08-30	0.4419	0.4419	0.404	0.564	
+geo_subpop16_duchon_k12	by population	768	16	duchon	12			2026-08-30	0.4414	0.4411	0.454	0.607	
+geo_subpop16_duchon_k24	by population	768	16	duchon	24			2026-08-29	0.4390	0.4354	0.948	0.581	
+geo_subpop16_matern_k6	by population	768	16	matern	6		18						no score was ever published
+geo_subpop16_matern_k12	by population	768	16	matern	12		18						no score was ever published
+geo_subpop16_matern_k24	by population	768	16	matern	24								no score was ever published
+geo_subpop16_randomprev_randomscale_duchonfull_k50	by population	768	16	duchon	50			2026-08-19	0.5176	0.5187	2.03	0.645	
+geo_subpop16_margslope_aniso_duchon16d_k50	by population	768	16	duchon	50	marginal slope, one range per axis	none						no score was ever published
+geo_latlon_superpopnoise_tp_k6	by latitude	768	6	thin plate	6		85	2026-12-14	0.2043	0.2056	0.114	0.438	
+geo_latlon_superpopnoise_tp_k12	by latitude	768	6	thin plate	12		85						no score was ever published
+geo_latlon_superpopnoise_tp_k24	by latitude	768	6	thin plate	24		85	2026-12-14	0.2047	0.2056	0.289	0.557	
+geo_latlon_superpopnoise_duchon_k6	by latitude	768	6	duchon	6			2026-12-14	0.2048	0.2048	0.0896	0.401	
+geo_latlon_superpopnoise_duchon_k12	by latitude	768	6	duchon	12			2026-12-14	0.2047	0.2048	0.144	0.44	
+geo_latlon_superpopnoise_duchon_k24	by latitude	768	6	duchon	24			2026-12-14	0.2048	0.2048	0.236	0.405	
+geo_latlon_superpopnoise_matern_k6	by latitude	768	6	matern	6		8						no score was ever published
+geo_latlon_superpopnoise_matern_k12	by latitude	768	6	matern	12								no score was ever published
+geo_latlon_superpopnoise_matern_k24	by latitude	768	6	matern	24								no score was ever published
+geo_latlon_equatornoise_tp_k6	by longitude	768	6	thin plate	6		85	2026-08-19	0.2835	0.2840	0.75	0.791	
+geo_latlon_equatornoise_tp_k12	by longitude	768	6	thin plate	12		85	2026-08-19	0.2901	0.2840	1.12	0.954	
+geo_latlon_equatornoise_tp_k24	by longitude	768	6	thin plate	24		85	2026-08-01	0.2897	0.2840	6.83	0.749	
+geo_latlon_equatornoise_duchon_k6	by longitude	768	6	duchon	6			2026-08-19	0.2873	0.2873	0.393	0.402	
+geo_latlon_equatornoise_duchon_k12	by longitude	768	6	duchon	12			2026-08-19	0.2869	0.2869	0.985	0.376	
+geo_latlon_equatornoise_duchon_k24	by longitude	768	6	duchon	24			2026-08-19	0.2866	0.2866	0.807	0.4	
+geo_latlon_equatornoise_matern_k6	by longitude	768	6	matern	6		8						no score was ever published
+geo_latlon_equatornoise_matern_k12	by longitude	768	6	matern	12								no score was ever published
+geo_latlon_equatornoise_matern_k24	by longitude	768	6	matern	24								no score was ever published
+continuous_order_fractional_spde_nu18	fractional	409	1	matern	24								no score was ever published
+continuous_order_boundary_rough	random walk	409	1	matern	24								no score was ever published
+continuous_order_boundary_smooth	sine	409	1	matern	24								no score was ever published
+thread3_admixture_cliff	cliff	4800	16	matern	16		18						no score was ever published
+geo_disease_eas_tp_k12	one region	4800	16	thin plate	12	flexible(probit)	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_disease_eas_tp_k24	one region	4800	16	thin plate	24	flexible(probit)	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_latlon_superpopnoise_tp_k24	by latitude	768	6	thin plate	24	flexible(probit)	none						gam refused it in the old suite: two ways to compute the criterion disagreed
+geo_disease_eas_tp_k6	one region	4800	16	thin plate	6	flexible(probit)	none						gam refused it in the old suite: the search for the smoothing parameters gave no certified result
+geo_subpop16_tp_k24	by population	768	16	thin plate	24	flexible(probit)	none						gam refused it in the old suite: the search for the smoothing parameters gave no certified result
+geo_subpop16_tp_k6	by population	768	16	thin plate	6	flexible(probit)	none						gam refused it in the old suite: the search for the smoothing parameters gave no certified result
+geo_latlon_superpopnoise_duchon_k12	by latitude	768	6	duchon	12	flexible(probit)	none						gam refused it in the old suite: a direction of the link curve was not identified
+geo_latlon_superpopnoise_duchon_k24	by latitude	768	6	duchon	24	flexible(probit)	none						gam refused it in the old suite: a direction of the link curve was not identified
+geo_latlon_superpopnoise_duchon_k6	by latitude	768	6	duchon	6	flexible(probit)	none						gam refused it in the old suite: a direction of the link curve was not identified
+geo_latlon_superpopnoise_tp_k6	by latitude	768	6	thin plate	6	flexible(probit)	none						gam refused it in the old suite: the link and the smooth did not settle
+geo_subpop16_tp_k12	by population	768	16	thin plate	12	flexible(probit)	none						gam refused it in the old suite: the link and the smooth did not settle
+geo_disease_eas3_matern_k12	one region	4800	3	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_latlon_equatornoise_matern_k12	by longitude	768	6	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_subpop16_matern_k12	by population	768	16	matern	12	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+geo_subpop16_matern_k24	by population	768	16	matern	24	marginal slope	none						gam refused it in the old suite: the outer search ended at a point it could not certify
+five_groups_pooled_law	five groups	20000	7	default duchon	9	marginal slope, pooled score law	none						new; the old suite had no model of this kind

@@ -19,13 +19,18 @@
 //! unpenalized to the gradient's resolution. Between the two the criterion's
 //! gradient resolves the term. A search reaching either edge has found a
 //! structural result, not a wall.
+//!
+//! That counts degrees of freedom only. A Gaussian criterion also carries the
+//! penalty's energy in its estimate of the variance, and beside a very large
+//! coefficient that moves the lower edge further down ([`lower_past_energy`]).
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use faer::Side;
-use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x_with_parallelism, pool_parallelism};
 use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, s};
 
 /// Generalized eigenvalues `γ_j` of the Gram `G = XᵀX` (or `XᵀWX`) against the
 /// penalty `S` on the penalty's range space, quotiented by `ker(S)`: with
@@ -486,8 +491,9 @@ pub(crate) fn resolvability_domain_from_design(
     design: &DesignMatrix,
     penalties: &[CanonicalPenalty],
 ) -> Result<(Array1<f64>, Array1<f64>), String> {
-    resolvability_domain_and_limit_faces_from_design(weights, design, penalties)
-        .map(|domain| (domain.lower, domain.upper))
+    let curvature = PenaltyRangeGrams::from_design(weights, design, penalties)?;
+    let domain = resolvability_domain_and_limit_faces(Some(&curvature), penalties);
+    Ok((domain.lower, domain.upper))
 }
 
 /// The #2812 resolvability domain with the kind of each of its faces (#2954).
@@ -500,190 +506,50 @@ pub(crate) fn resolvability_domain_from_design(
 /// ([`unpenalized_fit_is_identified`]). An edge that is the precision box a term without penalty
 /// geometry falls back to, or that the representable log-strength range cut, is
 /// a literal and is not.
-///
-/// `lower_is_saturated` marks a lower edge that is the term's own
-/// `ln(√ε γ_min)`, identified or not. Past it every direction with data
-/// curvature is unpenalized to the gradient's resolution, and a direction with
-/// none contributes a constant, so the criterion is affine in that coordinate
-/// there ([`CriterionContinuation`]). An upper edge is saturated exactly when it
-/// is a limit face, so `upper_is_limit` serves both.
 pub(crate) struct ResolvabilityDomain {
     pub(crate) lower: Array1<f64>,
     pub(crate) upper: Array1<f64>,
     pub(crate) lower_is_limit: Vec<bool>,
     pub(crate) upper_is_limit: Vec<bool>,
-    pub(crate) lower_is_saturated: Vec<bool>,
+}
+
+/// `lower`, or an edge below it for a penalty that a Gaussian criterion still resolves there.
+///
+/// The criterion has `½ν·ln(RSS + Σλβ̂ᵀSβ̂)`. For a term without degrees of freedom left it is
+/// smallest where the energy `λβ̂ᵀSβ̂` is one residual variance for each penalized direction. That
+/// lies below `√ε γ_min` for a coefficient more than `ε^(−1/4)`, about 8,000, standard errors from
+/// zero. A search held above it adds the energy to the variance, and every other smooth is judged by
+/// that sum and flattened. The range then ends where the energy is `√ε` of one variance.
+///
+/// `variance` and `energy = β̂ᵀSβ̂` are those of a fit that hardly penalizes the term.
+pub fn lower_past_energy(lower: f64, variance: f64, energy: f64) -> f64 {
+    let one_variance = (variance / energy).ln();
+    if one_variance < lower {
+        (one_variance + log_gradient_resolution()).max(gam_problem::LOG_STRENGTH_MIN)
+    } else {
+        lower
+    }
 }
 
 impl ResolvabilityDomain {
-    /// The criterion's continuation past this domain's faces.
-    pub(crate) fn continuation(&self) -> CriterionContinuation {
-        CriterionContinuation {
-            lower: self.lower.clone(),
-            upper: self.upper.clone(),
-            lower_saturated: self.lower_is_saturated.clone(),
-            upper_saturated: self.upper_is_limit.clone(),
-        }
-    }
-}
-
-/// The outer criterion on all of `ρ`-space, from its values inside the
-/// resolvability domain.
-///
-/// The domain is where the criterion's gradient resolves each term; it is not
-/// the support of `π(ρ|y)`, which is every `ρ`. Past a saturated face every
-/// direction of that coordinate's term is at its limit (effective degrees of
-/// freedom `γ/(γ+λ)` under resolution past the upper edge, at one past the lower
-/// edge), so each summand of `∂V/∂ρ_k = ½[λβ̂ᵀSβ̂ + tr(H⁻¹λS) − ∂log|S_λ|₊]`
-/// has stopped moving, and `V` is affine in `ρ_k` and decoupled from the other
-/// coordinates to the gradient's resolution. So at a `ρ` outside the domain
-/// `V(ρ) = V(ρ_c) + ∇V(ρ_c)·(ρ − ρ_c)` with `ρ_c` the clamp of `ρ` onto the
-/// domain, and `∇V(ρ) = ∇V(ρ_c)`: the continuation is the criterion there, and
-/// it is `C¹` across the face.
-///
-/// A literal face (the precision box of a term without penalty geometry, or the
-/// representable log-strength cut) carries no such statement, so a `ρ` past one
-/// is refused with the coordinate named, never assigned a value. A coordinate
-/// past the end of the domain's vectors is unbounded.
-#[derive(Debug, Clone)]
-pub(crate) struct CriterionContinuation {
-    lower: Array1<f64>,
-    upper: Array1<f64>,
-    lower_saturated: Vec<bool>,
-    upper_saturated: Vec<bool>,
-}
-
-impl CriterionContinuation {
-    /// The region on which the criterion has a value, as a `(lower, upper)`
-    /// box: the domain with each saturated face opened to `∓∞`, since the
-    /// criterion continues past it, and each literal face kept. Past the
-    /// representable log-strength cut `ρ` is not a model. Past the precision
-    /// box of a term without penalty geometry it is one, but the criterion
-    /// carries no value there, so a posterior drawn on this region is
-    /// `π(ρ|y)` restricted to it. A draw confined to it is one [`Self::value`]
-    /// can value (#3010).
-    pub(crate) fn posterior_support(&self) -> (Array1<f64>, Array1<f64>) {
-        let open = |faces: &Array1<f64>, saturated: &[bool], infinity: f64| {
-            Array1::from_iter(faces.iter().enumerate().map(|(k, &face)| {
-                if saturated.get(k).copied().unwrap_or(false) {
-                    infinity
-                } else {
-                    face
-                }
-            }))
-        };
-        (
-            open(&self.lower, &self.lower_saturated, f64::NEG_INFINITY),
-            open(&self.upper, &self.upper_saturated, f64::INFINITY),
-        )
-    }
-
-    /// The coordinates a proposal around `rho_hat` holds at `rho_hat`: the
-    /// `railed` ones, and every one with `rho_hat` on a face of the domain,
-    /// saturated or literal. Each is the face-reduced model's (#3010).
-    pub(crate) fn held_at(&self, rho_hat: &Array1<f64>, railed: &[usize]) -> Vec<usize> {
-        (0..rho_hat.len())
-            .filter(|&k| {
-                railed.contains(&k)
-                    || self.lower.get(k).is_some_and(|&face| rho_hat[k] <= face)
-                    || self.upper.get(k).is_some_and(|&face| rho_hat[k] >= face)
-            })
-            .collect()
-    }
-
-    /// `None` inside the domain; otherwise the clamp `ρ_c` of `ρ` onto it, or
-    /// the refusal naming the first coordinate past a literal face.
-    fn clamp_past_saturated_faces(&self, rho: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let mut clamped: Option<Array1<f64>> = None;
-        for (k, &value) in rho.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!("rho[{k}] = {value} is not a point of rho-space"));
-            }
-            let (Some(&lower), Some(&upper)) = (self.lower.get(k), self.upper.get(k)) else {
-                continue;
-            };
-            let (face, saturated, side) = if value < lower {
-                (lower, self.lower_saturated.get(k).copied().unwrap_or(false), "lower")
-            } else if value > upper {
-                (upper, self.upper_saturated.get(k).copied().unwrap_or(false), "upper")
-            } else {
-                continue;
-            };
-            if !saturated {
-                return Err(format!(
-                    "rho[{k}] = {value} lies past its {side} face {face}, which is a literal \
-                     face, not the term's saturation edge, so the criterion has no continuation \
-                     there"
-                ));
-            }
-            clamped.get_or_insert_with(|| rho.clone())[k] = face;
-        }
-        Ok(clamped)
-    }
-
-    /// `V(ρ)`: `value` inside the domain, the affine continuation from
-    /// `value_and_gradient` at the clamp outside it.
-    pub(crate) fn value(
-        &self,
-        rho: &Array1<f64>,
-        value: impl FnOnce(&Array1<f64>) -> Result<f64, String>,
-        value_and_gradient: impl FnOnce(&Array1<f64>) -> Result<(f64, Array1<f64>), String>,
-    ) -> Result<f64, String> {
-        match self.clamp_past_saturated_faces(rho)? {
-            None => value(rho),
-            Some(clamped) => {
-                let (at_face, gradient) = value_and_gradient(&clamped)?;
-                affine_continuation(rho, &clamped, at_face, &gradient)
+    /// [`lower_past_energy`] for each lower edge that stands for the unpenalized fit.
+    pub(crate) fn lower_past_energies(&mut self, variance: f64, energies: &[f64]) {
+        for (k, &energy) in energies.iter().enumerate() {
+            if self.lower_is_limit[k] {
+                self.lower[k] = lower_past_energy(self.lower[k], variance, energy);
+                self.lower_is_limit[k] = self.lower[k] > gam_problem::LOG_STRENGTH_MIN;
             }
         }
     }
-
-    /// `(V(ρ), ∇V(ρ))`, continued past saturated faces as in [`Self::value`].
-    pub(crate) fn value_and_gradient(
-        &self,
-        rho: &Array1<f64>,
-        value_and_gradient: impl FnOnce(&Array1<f64>) -> Result<(f64, Array1<f64>), String>,
-    ) -> Result<(f64, Array1<f64>), String> {
-        match self.clamp_past_saturated_faces(rho)? {
-            None => value_and_gradient(rho),
-            Some(clamped) => {
-                let (at_face, gradient) = value_and_gradient(&clamped)?;
-                let continued = affine_continuation(rho, &clamped, at_face, &gradient)?;
-                Ok((continued, gradient))
-            }
-        }
-    }
-}
-
-/// `V_c + g_c·(ρ − ρ_c)`.
-fn affine_continuation(
-    rho: &Array1<f64>,
-    clamped: &Array1<f64>,
-    at_face: f64,
-    gradient: &Array1<f64>,
-) -> Result<f64, String> {
-    if gradient.len() != rho.len() {
-        return Err(format!(
-            "criterion gradient at the face has {} entries for {} coordinates",
-            gradient.len(),
-            rho.len()
-        ));
-    }
-    Ok(at_face
-        + rho
-            .iter()
-            .zip(clamped.iter())
-            .zip(gradient.iter())
-            .map(|((&value, &face), &slope)| slope * (value - face))
-            .sum::<f64>())
 }
 
 /// The weighted Gram `X_rᵀ W X_r` of each range's columns `r`. A sparse design
 /// is read column by column: a range whose columns share no row gets only its
 /// diagonal `Σ w x²`, any other range the exact products of its column pairs.
-/// A dense or lazy design is streamed in the library's byte-balanced row chunks
-/// (`byte_balanced_row_chunk`), so no `p × p` matrix is formed, and a range
-/// Gram that comes out exactly diagonal is kept as its diagonal.
+/// A dense or lazy design is read in the library's byte-balanced row chunks
+/// (`byte_balanced_row_chunk`), several at once, so no `p × p` matrix is formed.
+/// The chunks' Grams are added in a fixed tree, whatever the number of threads,
+/// and a range Gram that comes out exactly diagonal is kept as its diagonal.
 fn range_grams(
     weights: ArrayView1<'_, f64>,
     design: &DesignMatrix,
@@ -743,26 +609,31 @@ fn range_grams(
         }
         return Ok(grams);
     }
-    let mut grams: Vec<Array2<f64>> = ranges
-        .iter()
-        .map(|range| Array2::<f64>::zeros((range.len(), range.len())))
-        .collect();
     let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, n);
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        let rows = end - start;
-        design
-            .row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| format!("ρ-domain Gram failed to stream design rows: {err}"))?;
-        let row_weights = weights.slice(s![start..end]).insert_axis(Axis(1));
-        for (range, gram) in ranges.iter().zip(grams.iter_mut()) {
-            let block = chunk.slice(s![0..rows, range.clone()]);
-            let weighted = &block * &row_weights;
-            *gram += &block.t().dot(&weighted);
-        }
-    }
+    let grams = par_deterministic_try_block_fold_by_work(
+        n.div_ceil(chunk_rows),
+        chunk_rows,
+        |chunks| {
+            let rows = chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n);
+            let chunk = design
+                .try_row_chunk(rows.clone())
+                .map_err(|err| format!("ρ-domain Gram failed to stream design rows: {err}"))?;
+            let row_weights = weights.slice(s![rows]);
+            let gram = |range: &std::ops::Range<usize>| {
+                let block = chunk.slice(s![.., range.clone()]);
+                fast_xt_diag_x_with_parallelism(&block, &row_weights, pool_parallelism())
+            };
+            Ok::<_, String>(ranges.iter().map(gram).collect::<Vec<_>>())
+        },
+        |mut left, right| {
+            for (sum, part) in left.iter_mut().zip(&right) {
+                *sum += part;
+            }
+            Ok(left)
+        },
+    )?;
     Ok(grams
+        .unwrap_or_else(|| ranges.iter().map(|r| Array2::zeros((r.len(), r.len()))).collect())
         .into_iter()
         .map(|gram| match exact_diagonal(&gram) {
             Some(diagonal) => RangeGram::Diagonal(diagonal),
@@ -771,35 +642,85 @@ fn range_grams(
         .collect())
 }
 
-pub(crate) fn resolvability_domain_and_limit_faces_from_design(
-    weights: ArrayView1<'_, f64>,
-    design: &DesignMatrix,
-    penalties: &[CanonicalPenalty],
-) -> Result<ResolvabilityDomain, String> {
-    let n = design.nrows();
-    let p = design.ncols();
-    if weights.len() != n {
-        return Err(format!(
-            "ρ-domain Gram: {} weights for a design with {n} rows",
-            weights.len()
-        ));
-    }
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for penalty in penalties {
-        let range = &penalty.col_range;
-        if range.start < range.end && range.end <= p && !ranges.contains(range) {
-            ranges.push(range.clone());
+/// The data curvature `X_rᵀWX_r` on each distinct column range `r` the
+/// penalties sit on. The λ search reads both its domain and its start from this
+/// one object, so the rows are walked once for the two.
+pub(crate) struct PenaltyRangeGrams {
+    ranges: Vec<std::ops::Range<usize>>,
+    grams: Vec<RangeGram>,
+}
+
+impl PenaltyRangeGrams {
+    fn distinct_ranges(penalties: &[CanonicalPenalty], p: usize) -> Vec<std::ops::Range<usize>> {
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for penalty in penalties {
+            let range = &penalty.col_range;
+            if range.start < range.end && range.end <= p && !ranges.contains(range) {
+                ranges.push(range.clone());
+            }
         }
+        ranges
     }
-    let grams = range_grams(weights, design, &ranges)?;
+
+    /// One pass over the rows of `design` at row weights `weights`.
+    pub(crate) fn from_design(
+        weights: ArrayView1<'_, f64>,
+        design: &DesignMatrix,
+        penalties: &[CanonicalPenalty],
+    ) -> Result<Self, String> {
+        if weights.len() != design.nrows() {
+            return Err(format!(
+                "ρ-domain Gram: {} weights for a design with {} rows",
+                weights.len(),
+                design.nrows()
+            ));
+        }
+        let ranges = Self::distinct_ranges(penalties, design.ncols());
+        let grams = range_grams(weights, design, &ranges)?;
+        Ok(Self { ranges, grams })
+    }
+
+    /// The same blocks read from a `XᵀWX` the caller already holds.
+    pub(crate) fn from_gram(gram: &Array2<f64>, penalties: &[CanonicalPenalty]) -> Self {
+        let ranges = Self::distinct_ranges(penalties, gram.nrows());
+        let grams = ranges
+            .iter()
+            .map(|range| {
+                let block = gram.slice(s![range.clone(), range.clone()]);
+                match exact_diagonal(&block) {
+                    Some(diagonal) => RangeGram::Diagonal(diagonal),
+                    None => RangeGram::Dense(block.to_owned()),
+                }
+            })
+            .collect();
+        Self { ranges, grams }
+    }
+
+    fn get(&self, range: &std::ops::Range<usize>) -> Option<&RangeGram> {
+        let index = self.ranges.iter().position(|held| held == range)?;
+        self.grams.get(index)
+    }
+
+    /// `diag(X_rᵀWX_r)`, or `None` for a range no penalty sits on.
+    pub(crate) fn diagonal(&self, range: &std::ops::Range<usize>) -> Option<Array1<f64>> {
+        self.get(range).map(|gram| match gram {
+            RangeGram::Dense(gram) => gram.diag().to_owned(),
+            RangeGram::Diagonal(diagonal) => diagonal.clone(),
+        })
+    }
+}
+
+pub(crate) fn resolvability_domain_and_limit_faces(
+    curvature: Option<&PenaltyRangeGrams>,
+    penalties: &[CanonicalPenalty],
+) -> ResolvabilityDomain {
     let (box_lo, box_hi) = coordinate_domain(None, None);
     let mut lower = Array1::<f64>::from_elem(penalties.len(), box_lo);
     let mut upper = Array1::<f64>::from_elem(penalties.len(), box_hi);
     let mut lower_is_limit = vec![false; penalties.len()];
     let mut upper_is_limit = vec![false; penalties.len()];
-    let mut lower_is_saturated = vec![false; penalties.len()];
     for (k, penalty) in penalties.iter().enumerate() {
-        let Some(index) = ranges.iter().position(|range| *range == penalty.col_range) else {
+        let Some(gram) = curvature.and_then(|held| held.get(&penalty.col_range)) else {
             continue;
         };
         let companions = shared_columns_companions(
@@ -811,7 +732,7 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             penalty.local.dim(),
         );
         let resolvability =
-            shared_columns_resolvability(&grams[index], &penalty.local, companions.as_ref());
+            shared_columns_resolvability(gram, &penalty.local, companions.as_ref());
         if let Some(interval) = resolvability.interval {
             let (lo, hi) = coordinate_domain(Some(interval), None);
             lower[k] = lo;
@@ -819,23 +740,21 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             // λ → ∞ is the null-space fit whatever the data. λ → 0 is a limit
             // only where the unpenalized fit exists: the term's own data must
             // identify its penalized range.
-            let columns = grams[index].dim();
+            let columns = gram.dim();
             let identified = resolvability
                 .own_gammas
                 .as_deref()
                 .is_some_and(|gammas| unpenalized_fit_is_identified(gammas, columns));
-            lower_is_saturated[k] = lo == interval.0;
-            lower_is_limit[k] = lower_is_saturated[k] && identified;
+            lower_is_limit[k] = lo == interval.0 && identified;
             upper_is_limit[k] = hi == interval.1;
         }
     }
-    Ok(ResolvabilityDomain {
+    ResolvabilityDomain {
         lower,
         upper,
         lower_is_limit,
         upper_is_limit,
-        lower_is_saturated,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -895,6 +814,36 @@ mod tests {
             "complementary ridge upper edge {} must stay the shared edge {expected}",
             upper[1]
         );
+    }
+
+    /// A dense design of several row chunks gives each range the Gram of its own
+    /// columns, with weights of either sign.
+    #[test]
+    fn range_grams_of_several_row_chunks_match_the_written_out_sums() {
+        let (rows, columns) = (4_100, 600);
+        let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(columns, rows);
+        assert!(rows > 2 * chunk_rows, "one chunk holds {chunk_rows} of {rows} rows");
+        let x = Array2::from_shape_fn((rows, columns), |(i, j)| {
+            ((i * 7 + j * 13 + i * j) % 31) as f64 / 8.0 - 2.0
+        });
+        let weights = Array1::from_shape_fn(rows, |i| ((i * 5) % 11) as f64 / 4.0 - 0.5);
+        let ranges = [1..4, 588..600];
+        let design = DesignMatrix::from(x.clone());
+        let grams = range_grams(weights.view(), &design, &ranges).expect("Grams");
+        assert_eq!(grams.len(), ranges.len());
+        for (range, gram) in ranges.iter().zip(&grams) {
+            let gram = gram.to_dense();
+            for (a, column_a) in range.clone().enumerate() {
+                for (b, column_b) in range.clone().enumerate() {
+                    let terms = (0..rows).map(|i| x[[i, column_a]] * weights[i] * x[[i, column_b]]);
+                    let (sum, size) =
+                        terms.fold((0.0, 0.0), |(sum, size), t| (sum + t, size + t.abs()));
+                    let gap = (gram[[a, b]] - sum).abs();
+                    let bound = 2.0 * rows as f64 * f64::EPSILON * size;
+                    assert!(gap <= bound, "{range:?} [{a}, {b}]: gap {gap}, bound {bound}");
+                }
+            }
+        }
     }
 
     /// A many-level factor's range Gram is read column by column from the sparse
@@ -1006,172 +955,5 @@ mod tests {
             !unpenalized_fit_is_identified(&unidentified, 3),
             "rank deficient: {unidentified:?}"
         );
-    }
-
-    /// A decoupled criterion whose coordinate `k` is the quadratic
-    /// `½ c_k (ρ_k − a_k)²` on `[s_lo_k, s_hi_k]` and continues affinely with its
-    /// face slope beyond: the shape the criterion takes past a term's saturation
-    /// edges, `C¹` across them.
-    struct SaturatingCriterion {
-        centre: Array1<f64>,
-        curvature: Array1<f64>,
-        saturates_below: Array1<f64>,
-        saturates_above: Array1<f64>,
-    }
-
-    impl SaturatingCriterion {
-        fn value_and_gradient(&self, rho: &Array1<f64>) -> (f64, Array1<f64>) {
-            let mut value = 0.0;
-            let mut gradient = Array1::zeros(rho.len());
-            for k in 0..rho.len() {
-                let face = rho[k].clamp(self.saturates_below[k], self.saturates_above[k]);
-                let slope = self.curvature[k] * (face - self.centre[k]);
-                value += 0.5 * self.curvature[k] * (face - self.centre[k]).powi(2)
-                    + slope * (rho[k] - face);
-                gradient[k] = slope;
-            }
-            (value, gradient)
-        }
-    }
-
-    fn saturated_box(lower: Array1<f64>, upper: Array1<f64>) -> CriterionContinuation {
-        let k = lower.len();
-        CriterionContinuation {
-            lower,
-            upper,
-            lower_saturated: vec![true; k],
-            upper_saturated: vec![true; k],
-        }
-    }
-
-    /// Moving a saturated box edge outward through the criterion's affine
-    /// region changes nothing the ρ-posterior reads: every draw keeps its
-    /// value and gradient, so the Tier-0 importance weights, their
-    /// self-normalized form and their sum (the integral's estimate) are the
-    /// same under both boxes, and no draw is dropped under either.
-    #[test]
-    fn importance_weights_and_integral_do_not_move_with_the_box_edge() {
-        let criterion = SaturatingCriterion {
-            centre: array![0.5, -1.0],
-            curvature: array![0.8, 2.5],
-            saturates_below: array![-2.0, -2.5],
-            saturates_above: array![2.0, 0.0],
-        };
-        let tight = saturated_box(
-            criterion.saturates_below.clone(),
-            criterion.saturates_above.clone(),
-        );
-        let wide = saturated_box(array![-4.0, -3.5], array![3.5, 1.5]);
-        let rho_hat = criterion.centre.clone();
-        // Proposal N(ρ̂, (∇²V)⁻¹) widened so draws land inside, between the two
-        // boxes' edges, and past both.
-        let spread = array![1.0 / 0.8_f64.sqrt(), 1.0 / 2.5_f64.sqrt()] * 3.0;
-        let (v_hat, _) = criterion.value_and_gradient(&rho_hat);
-        let log_weights = |domain: &CriterionContinuation| -> Vec<f64> {
-            let mut log_weights = Vec::new();
-            for i in -6..=6 {
-                for j in -6..=6 {
-                    let z = array![f64::from(i) / 3.0, f64::from(j) / 3.0];
-                    let rho = &rho_hat + &(&spread * &z);
-                    let v = domain
-                        .value(
-                            &rho,
-                            |r| Ok(criterion.value_and_gradient(r).0),
-                            |r| Ok(criterion.value_and_gradient(r)),
-                        )
-                        .expect("every draw past a saturated face has a value");
-                    let (v_joint, g_joint) = domain
-                        .value_and_gradient(&rho, |r| Ok(criterion.value_and_gradient(r)))
-                        .expect("every draw past a saturated face has a gradient");
-                    let (v_true, g_true) = criterion.value_and_gradient(&rho);
-                    assert!((v - v_true).abs() <= 1e-12 * v_true.abs().max(1.0), "{rho:?}");
-                    assert!((v_joint - v_true).abs() <= 1e-12 * v_true.abs().max(1.0));
-                    for (a, b) in g_joint.iter().zip(g_true.iter()) {
-                        assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0), "{rho:?}");
-                    }
-                    log_weights.push(-v + v_hat + 0.5 * z.dot(&z));
-                }
-            }
-            log_weights
-        };
-        let past = |domain: &CriterionContinuation, rho: &Array1<f64>| {
-            rho.iter()
-                .enumerate()
-                .any(|(k, &r)| r < domain.lower[k] || r > domain.upper[k])
-        };
-        let draws: Vec<Array1<f64>> = (-6..=6)
-            .flat_map(|i| (-6..=6).map(move |j| (i, j)))
-            .map(|(i, j)| &rho_hat + &(&spread * &array![f64::from(i) / 3.0, f64::from(j) / 3.0]))
-            .collect();
-        assert!(draws.iter().any(|r| past(&wide, r)), "no draw exercises the wide box's faces");
-        assert!(
-            draws.iter().any(|r| past(&tight, r) && !past(&wide, r)),
-            "no draw lies between the two boxes' edges"
-        );
-
-        let tight_weights = log_weights(&tight);
-        let wide_weights = log_weights(&wide);
-        assert_eq!(tight_weights.len(), draws.len());
-        assert_eq!(wide_weights.len(), draws.len());
-        let normalize = |log_weights: &[f64]| -> (Vec<f64>, f64) {
-            let raw: Vec<f64> = log_weights.iter().map(|lw| lw.exp()).collect();
-            let total: f64 = raw.iter().sum();
-            (raw.iter().map(|w| w / total).collect(), total)
-        };
-        let (tight_normalized, tight_total) = normalize(&tight_weights);
-        let (wide_normalized, wide_total) = normalize(&wide_weights);
-        assert!(
-            (tight_total - wide_total).abs() <= 1e-12 * wide_total,
-            "integral moved with the box edge: {tight_total} vs {wide_total}"
-        );
-        for (a, b) in tight_normalized.iter().zip(wide_normalized.iter()) {
-            assert!((a - b).abs() <= 1e-12, "self-normalized weight moved: {a} vs {b}");
-        }
-    }
-
-    /// A literal face states nothing about the criterion beyond it, so a draw
-    /// past one is refused with its coordinate named rather than valued.
-    #[test]
-    fn a_draw_past_a_literal_face_is_refused_by_name() {
-        let domain = CriterionContinuation {
-            lower: array![-1.0, -1.0],
-            upper: array![1.0, 1.0],
-            lower_saturated: vec![true, true],
-            upper_saturated: vec![true, false],
-        };
-        let affine = |r: &Array1<f64>| Ok((r.sum(), Array1::ones(r.len())));
-        assert_eq!(
-            domain
-                .value(&array![3.0, 0.0], |r| Ok(r.sum()), affine)
-                .expect("past a saturated face"),
-            3.0
-        );
-        let refusal = domain
-            .value(&array![0.0, 1.5], |r| Ok(r.sum()), affine)
-            .expect_err("past a literal face");
-        assert!(refusal.contains("rho[1]") && refusal.contains("upper"), "{refusal}");
-        assert!(domain.value_and_gradient(&array![0.0, f64::NAN], affine).is_err());
-    }
-
-    /// #3010: the posterior's support opens every saturated face and keeps
-    /// every literal one, so every point of it is one the continuation values;
-    /// the held coordinates are the railed ones and those with `ρ̂` on a face.
-    #[test]
-    fn the_posterior_support_is_bounded_only_at_literal_faces_3010() {
-        let domain = CriterionContinuation {
-            lower: array![-1.0, -2.0, -3.0],
-            upper: array![1.0, 2.0, 3.0],
-            lower_saturated: vec![true, false, true],
-            upper_saturated: vec![false, true, true],
-        };
-        let (lower, upper) = domain.posterior_support();
-        assert_eq!(lower, array![f64::NEG_INFINITY, -2.0, f64::NEG_INFINITY]);
-        assert_eq!(upper, array![1.0, f64::INFINITY, f64::INFINITY]);
-        let affine = |r: &Array1<f64>| Ok((r.sum(), Array1::ones(r.len())));
-        for corner in [array![-40.0, -2.0, 40.0], array![1.0, 40.0, -40.0]] {
-            assert!(domain.value(&corner, |r| Ok(r.sum()), affine).is_ok(), "{corner}");
-        }
-        assert_eq!(domain.held_at(&array![0.0, 2.0, -3.0], &[0]), vec![0, 1, 2]);
-        assert_eq!(domain.held_at(&array![0.0, 1.0, 0.0], &[]), Vec::<usize>::new());
     }
 }

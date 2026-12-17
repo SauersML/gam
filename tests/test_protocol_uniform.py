@@ -1,32 +1,16 @@
-"""Uniform callable-descriptor protocol tests.
-
-Covers the three sibling protocols introduced in :mod:`gamfit._protocol`:
-
-* :class:`ManifoldDescriptor` — ``exp``, ``log``, ``metric``, ``geodesic``,
-  ``dimension`` returning torch tensors with grad through inputs.
-* :class:`BasisDescriptor` — ``evaluate`` (and ``__call__``) returning a
-  design matrix.
-* :class:`PenaltyDescriptor` — composition via ``+`` produces a sum
-  composite whose ``value / value_grad / hvp / hessian_diag`` are sums
-  of the parts.
-
-The :class:`Smooth` compose API (``Smooth(latent=..., basis=...,
-penalty=...)``) is also exercised end-to-end, including the eager
-dim-mismatch check.
-"""
+"""Manifold maps keep torch gradients."""
 
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
-import gamfit
 from gamfit.manifolds import Circle as ManifoldCircle
+from gamfit.manifolds import Euclidean, Product
 from gamfit.manifolds import Sphere as ManifoldSphere
 
 
@@ -58,8 +42,6 @@ def test_circle_cylinder_ambient_dim_matches_rust_source_of_truth() -> None:
     must agree with the Rust manifold, which uses the 1-D angle
     parameterization (ambient == intrinsic). Following the old ``R^2``
     "unit 2-vector" docstring raised a hard ``GamfitError``."""
-    from gamfit.manifolds import CylinderManifold
-
     circle = ManifoldCircle()
     # The dimension is read from the Rust manifold; there is no Python cache.
     assert circle.ambient_dim == 1
@@ -69,8 +51,8 @@ def test_circle_cylinder_ambient_dim_matches_rust_source_of_truth() -> None:
     assert out.shape == (1,)
     assert math.isclose(float(out[0]), 0.6, abs_tol=1e-12)
 
-    for open_dim in (0, 1, 3):
-        cyl = CylinderManifold(open_dim)
+    for open_dim in (1, 3):
+        cyl = Product(circle, Euclidean(open_dim))
         assert cyl.ambient_dim == 1 + open_dim
         # A point is [theta, x_1, ..., x_k] of width 1 + open_dim.
         p = np.zeros(1 + open_dim, dtype=np.float64)
@@ -95,81 +77,3 @@ def test_sphere_metric_is_symmetric_psd() -> None:
         # the normal direction).
         eigvals = torch.linalg.eigvalsh(g)
         assert (eigvals >= -1e-10).all()
-
-
-def test_periodic_harmonic_evaluate_width_and_callable_surface() -> None:
-    ph = gamfit.basis.PeriodicHarmonic(harmonics=3)
-    theta = torch.linspace(0.0, 2.0 * math.pi, 32, dtype=torch.float64)
-    phi = ph.evaluate(theta)
-    assert phi.shape == (32, 7)
-    # Callable surface
-    assert torch.allclose(ph(theta), phi, atol=1e-14)
-
-
-def test_penalty_composition_hvp_is_sum_of_parts() -> None:
-    pa = gamfit.penalties.ARDPenalty(weight=0.1)
-    pb = gamfit.penalties.OrderedBetaBernoulliPenalty(k_max=3, alpha=1.0, tau=1.0)
-    composite = pa + pb
-    from gamfit._composite_penalty import CompositePenalty
-    assert isinstance(composite, CompositePenalty)
-    assert len(composite) == 2
-
-    t = torch.randn(4, 3, dtype=torch.float64) * 0.3
-    v = torch.randn_like(t)
-    hv_a = pa.hvp(t, v)
-    hv_b = pb.hvp(t, v)
-    hv_c = composite.hvp(t, v)
-    assert torch.allclose(hv_c, hv_a + hv_b, atol=1e-10)
-
-
-def test_smooth_compose_circle_periodic_harmonic_evaluate_matches_basis() -> None:
-    sm = gamfit.basis.Smooth(
-        latent=ManifoldCircle(),
-        basis=gamfit.basis.PeriodicHarmonic(harmonics=3),
-        penalty=gamfit.penalties.ARDPenalty(weight=0.1),
-    )
-    theta = torch.linspace(0.0, 2.0 * math.pi, 16, dtype=torch.float64)
-    phi_sm = sm.evaluate(theta)
-    phi_b = sm.basis.evaluate(theta)
-    assert torch.allclose(phi_sm, phi_b, atol=1e-14)
-    assert sm(theta).shape == phi_sm.shape
-
-
-def test_basis_jacobian_evaluates_descriptor_once() -> None:
-    class CountingBasis(gamfit.basis.BasisDescriptor):
-        def __init__(self) -> None:
-            self.evaluate_calls = 0
-
-        def evaluate(self, t: Any) -> Any:
-            self.evaluate_calls += 1
-            return t**2
-
-    basis = CountingBasis()
-    t = torch.tensor([1.0, 2.0], dtype=torch.float64)
-
-    jacobian = basis.jacobian(t)
-
-    assert basis.evaluate_calls == 1
-    assert torch.allclose(jacobian, torch.diag(2.0 * t))
-
-
-def test_smooth_dim_mismatch_raises_eagerly() -> None:
-    # Sphere has dimension=2; PeriodicHarmonic(harmonics=3) has input_dim=1.
-    with pytest.raises(ValueError, match="incompatible|input_dim|dimension"):
-        gamfit.basis.Smooth(
-            latent=ManifoldSphere(intrinsic_dim=2),
-            basis=gamfit.basis.PeriodicHarmonic(harmonics=3),
-        )
-
-
-def test_smooth_to_dict() -> None:
-    sm = gamfit.basis.Smooth(
-        latent=ManifoldCircle(),
-        basis=gamfit.basis.PeriodicHarmonic(harmonics=3),
-        name="phase",
-    )
-    d = sm.to_dict()
-    assert d["kind"] == "composed_smooth"
-    assert d["name"] == "phase"
-    assert d["latent"]["kind"] == "circle"
-    assert d["basis"]["kind"] == "periodic_harmonic"

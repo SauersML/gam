@@ -16,7 +16,7 @@ use crate::bms::{
 
 use crate::gamlss::{
     BinomialLocationScaleFitResult, BinomialLocationScaleTermSpec, BlockwiseTermFitResult,
-    BlockwiseTermFitResultParts, BlockwiseTermWiggleFitResult, DispersionFamilyKind,
+    BlockwiseTermWiggleFitResult, DispersionFamilyKind,
     DispersionGlmLocationScaleTermSpec, GaussianLocationScaleFitResult,
     GaussianLocationScaleTermSpec, fit_binomial_location_scale_terms,
     fit_binomial_location_scale_terms_with_selected_wiggle,
@@ -53,35 +53,24 @@ use crate::transformation_normal::{
 
 use crate::wiggle::{WiggleBlockConfig, WigglePenaltyMetadata};
 
-use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam_data::ColumnKindTag;
 
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
 
 use gam_terms::smooth::{
-    CoefficientGroupSpec, LinearTermSpec,
-    SpatialLengthScaleOptimizationOptions, StandardLatentCoordConfig, TermCollectionDesign,
+    LinearTermSpec, SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
     TermCollectionSpec,
 };
 
 use crate::fit_orchestration::drivers::{
     SpatialLengthScaleOptimizationTiming,
-    fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
-    fit_term_collectionwith_latent_coord_optimization,
     fit_term_collectionwith_spatial_length_scale_optimization_on_design,
     freeze_term_collection_from_design,
 };
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).
 use gam_terms::smooth::build_term_collection_design;
 
-use gam_problem::LatentRetractionRegistry;
-
-use gam_problem::riemannian_retraction::{ProductRetraction, RetractionKind};
-
 use crate::survival::PenaltyBlock;
-
-use gam_terms::latent::{
-    AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode, LatentManifold,
-};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
@@ -122,35 +111,33 @@ use crate::survival::location_scale::{
 use gam_data::EncodedDataset as Dataset;
 
 use gam_terms::inference::formula_dsl::{
-    LinkChoice, LinkWiggleFormulaSpec, ParsedFormula, ParsedTerm, effectivelinkwiggle_formulaspec,
+    LinkChoice, ParsedFormula, ParsedTerm, effectivelinkwiggle_formulaspec,
     marginal_slope_surfaces, parse_formula, parse_link_choice,
     parse_matching_auxiliary_formula, parse_surv_interval_response, parse_surv_response,
     require_inverse_link_supports_joint_wiggle, validate_marginal_slope_z_alias_exclusion,
     validate_marginal_slope_z_column_exclusion,
 };
 
+pub use gam_terms::inference::formula_dsl::LinkWiggleFormulaSpec;
+pub use gam_terms::smooth_descriptor::SmoothOverride;
 pub use gam_terms::{FitNoteSink, FitNotes};
 use gam_terms::term_builder::{
-    SECONDARY_CENTER_CAP_OPTION, build_termspec, column_map_with_alias, enable_scale_dimensions,
-    has_explicit_countwith_basis_alias, resolve_role_col, resolve_smooth_type_name,
-    smooth_type_uses_spatial_center_heuristic,
+    build_termspec, column_map_with_alias, enable_scale_dimensions, resolve_role_col,
 };
-
-/// Shared analytic-penalty descriptor parser. Both this in-process workflow
-/// pipeline and the Python FFI (`gam-pyffi`) build their analytic-penalty
-/// registries through [`descriptors::build_analytic_penalty_registry_from_descriptors`],
-/// so the descriptor schema, defaults, shape checks, and error messages are
-/// identical for every caller.
-pub mod descriptors;
 
 mod deviation;
 pub mod drivers;
 
+mod adaptive_resolution;
 mod entry;
 mod error;
+mod exact_gaussian;
+mod expectile;
+mod fast_paths;
 mod fit;
 mod fit_config;
 mod materialize;
+mod pipeline;
 mod request;
 mod warm_start_from;
 
@@ -169,12 +156,6 @@ mod perfect_binomial_separation_2273_tests;
 mod binomial_separation_jeffreys_tests;
 
 #[cfg(test)]
-mod smooth_significance_ref_df_floor_1766_tests;
-
-#[cfg(test)]
-mod smooth_lr_nested_null_tests;
-
-#[cfg(test)]
 mod gaussian_reml_stall_edf_collapse_1788_tests;
 
 #[cfg(test)]
@@ -190,11 +171,16 @@ mod curv_fixed_kappa_2152_tests;
 mod gaussian_location_scale_link_wiggle_startup_2921_tests;
 
 pub use deviation::*;
+use adaptive_resolution::*;
 pub use entry::*;
 pub use error::*;
+use exact_gaussian::*;
+pub use expectile::*;
+pub use fast_paths::*;
 pub(crate) use fit::*;
 pub use fit_config::*;
 pub use materialize::*;
+pub use pipeline::*;
 pub use request::*;
 pub use warm_start_from::*;
 

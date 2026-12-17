@@ -1,5 +1,894 @@
 use super::*;
+use crate::survival::construction::{
+    SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalTimeBuildOutput,
+    parse_survival_distribution, survival_baseline_targetname, survival_likelihood_modename,
+};
+use crate::survival::location_scale::ResidualDistribution;
+use crate::survival::lognormal_kernel::HazardLoading;
 
+/// The times, events and weights of a survival response.
+struct SurvivalRows {
+    entry: Array1<f64>,
+    /// The exit time, or the left end `L` of `SurvInterval(L, R, event)`.
+    exit: Array1<f64>,
+    /// The right end `R` of an interval-censored response. A row without an event
+    /// is right-censored at `L`; its `R` is not read and is set to `L`.
+    right: Option<Array1<f64>>,
+    event: Array1<f64>,
+    codes: Array1<u8>,
+    weights: Array1<f64>,
+}
+
+impl SurvivalRows {
+    /// Without an entry column (`Surv(time, event)`) every row enters at time zero.
+    fn read(
+        data: &Dataset,
+        col_map: &HashMap<String, usize>,
+        config: &FitConfig,
+        entry_col: Option<&str>,
+        exit_col: &str,
+        event_col: &str,
+        right_col: Option<&str>,
+    ) -> Result<Self, WorkflowError> {
+        let column = |name: &str, role: &str| {
+            resolve_role_col(col_map, name, role).map(|index| data.values.column(index))
+        };
+        let raw_entry = entry_col.map(|name| column(name, "entry")).transpose()?;
+        let raw_exit = column(exit_col, "exit")?;
+        let event = column(event_col, "event")?.to_owned();
+        let codes = event
+            .iter()
+            .enumerate()
+            .map(|(row, &value)| crate::survival::survival_event_code_from_value(value, row))
+            .collect::<Result<Array1<u8>, _>>()?;
+        let (entry, exit): (Vec<f64>, Vec<f64>) = raw_exit
+            .iter()
+            .enumerate()
+            .map(|(row, &exit)| {
+                let entry = raw_entry.as_ref().map_or(0.0, |entry| entry[row]);
+                normalize_survival_time_pair(entry, exit, row)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
+        let exit = Array1::from_vec(exit);
+        let right = match right_col {
+            None => None,
+            Some(name) => {
+                let mut right = column(name, "interval right")?.to_owned();
+                for (row, right) in right.iter_mut().enumerate() {
+                    if event[row] < 0.5 {
+                        *right = exit[row];
+                    } else if !right.is_finite() || *right <= exit[row] {
+                        // The interval holds the mass `S(L) - S(R)`, zero at `R == L` (#2277).
+                        return Err(WorkflowError::InvalidConfig {
+                            reason: format!(
+                                "SurvInterval(L, R, event) requires a finite R > L on bracketed rows (event >= 1); row {} has L={}, R={right}",
+                                row + 1,
+                                exit[row]
+                            ),
+                        });
+                    }
+                }
+                Some(right)
+            }
+        };
+        Ok(Self {
+            entry: Array1::from_vec(entry),
+            exit,
+            right,
+            event,
+            codes,
+            weights: resolve_fit_weight_column(data, col_map, config.weight_column.as_deref())?,
+        })
+    }
+
+    /// Refuse rows on which a hazard has no event score, and so is unidentified: no
+    /// event, or a cause without one, or only events of weight zero, which every
+    /// kernel drops (#789, #2276).
+    fn require_events(
+        &self,
+        mode: SurvivalLikelihoodMode,
+        cause_count: usize,
+    ) -> Result<(), WorkflowError> {
+        let mut mass = vec![0.0; cause_count + 1];
+        for (&code, &weight) in self.codes.iter().zip(&self.weights) {
+            mass[usize::from(code)] += weight;
+        }
+        if !(mass[1..].iter().sum::<f64>() > 0.0) {
+            let model = match mode {
+                SurvivalLikelihoodMode::MarginalSlope => "survival marginal-slope",
+                _ => "survival fit",
+            };
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "{model} requires at least one target event with positive weight, and the event column has none. Code an event as 1 (or its cause number) and censoring as 0"
+                ),
+            });
+        }
+        if let Some(cause) = (1..=cause_count).find(|&cause| !(mass[cause] > 0.0)) {
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "cause-specific competing risks: cause {cause} of {cause_count} has no target event with positive weight, so its cause-specific hazard block is unidentifiable; every code-{cause} row is absent or zero-weighted"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The survival likelihood of a request. An unset one is `transformation`, unless
+/// the request asks for a part only the location-scale fit has: a flexed link
+/// (`linkwiggle(...)`) or a log-sigma predictor (`noise_formula`). A likelihood
+/// that is named is never swapped.
+fn resolve_survival_mode(
+    parsed: &ParsedFormula,
+    config: &FitConfig,
+) -> Result<SurvivalLikelihoodMode, WorkflowError> {
+    if config.survival_likelihood.is_none()
+        && (parsed.linkwiggle.is_some() || config.noise_formula.is_some())
+    {
+        return Ok(SurvivalLikelihoodMode::LocationScale);
+    }
+    Ok(parse_survival_likelihood_mode(config.resolved_survival_likelihood())?)
+}
+
+/// The residual law a request names: the formula's `survmodel(distribution=...)`,
+/// or a `survival_distribution` other than the default.
+fn named_residual_law<'r>(parsed: &'r ParsedFormula, config: &'r FitConfig) -> Option<&'r str> {
+    let argument = config.survival_distribution.trim();
+    parsed
+        .survivalspec
+        .as_ref()
+        .and_then(|spec| spec.survival_distribution.as_deref())
+        .or((!argument.eq_ignore_ascii_case(&FitConfig::default().survival_distribution))
+            .then_some(argument))
+}
+
+/// Refuse every part of the request that the chosen likelihood does not read. It
+/// would be dropped, and another model fitted than the one asked for.
+fn refuse_what_the_likelihood_does_not_read(
+    parsed: &ParsedFormula,
+    config: &FitConfig,
+    mode: SurvivalLikelihoodMode,
+    interval: bool,
+    cause_count: usize,
+) -> Result<(), WorkflowError> {
+    use SurvivalLikelihoodMode::*;
+    // Each likelihood here fits one hazard per cause, the net risk. A crude risk
+    // combines the cause-specific hazards.
+    let spec = parsed.survivalspec.as_ref().and_then(|spec| spec.spec.as_deref());
+    if let Some(spec) = spec.filter(|spec| !spec.eq_ignore_ascii_case("net")) {
+        let reason = if spec.eq_ignore_ascii_case("crude") {
+            "survival spec 'crude' is not supported by the one-hazard fitter; use survmodel(spec=net) and compute crude risk from separate cause-specific hazards"
+                .to_string()
+        } else {
+            format!(
+                "unsupported survmodel(spec='{}'); only spec=net is accepted by the one-hazard fitter",
+                spec.to_ascii_lowercase()
+            )
+        };
+        return Err(WorkflowError::InvalidConfig { reason });
+    }
+    let chosen = format!("survival_likelihood='{}'", survival_likelihood_modename(mode));
+    let time_margin = |name: &str, owner, block: &str| {
+        format!(
+            "{name} applies to the survival {} likelihood; {chosen} has no {block} block to vary along follow-up",
+            survival_likelihood_modename(owner)
+        )
+    };
+    let instead_of_timewiggle = match mode {
+        Transformation => "; its baseline already carries a penalized monotone spline in time",
+        Weibull => {
+            "; for a baseline that departs from a Weibull use survival_likelihood='transformation'"
+        }
+        LocationScale => {
+            "; to estimate its time warp, as a penalized monotone spline, let the scale vary with noise_formula"
+        }
+        _ => "",
+    };
+    let residual_law = named_residual_law(parsed, config);
+    // The marginal-slope kernel is probit, so naming the Gaussian law there is true.
+    let names_probit_law = mode == MarginalSlope
+        && residual_law.map(parse_survival_distribution).transpose()?
+            == Some(ResidualDistribution::Gaussian);
+    // What the request carries, the likelihoods that read it, and the refusal.
+    let parts: [(bool, &[SurvivalLikelihoodMode], String); 11] = [
+        (
+            config.noise_formula.is_some(),
+            &[LocationScale],
+            format!(
+                "noise_formula requires the survival location-scale likelihood; {chosen} has no log-sigma predictor"
+            ),
+        ),
+        (
+            config.noise_offset_column.is_some(),
+            &[LocationScale, MarginalSlope],
+            format!(
+                "noise_offset_column is supported only for survival location-scale or marginal-slope; {chosen} has no log-sigma or slope predictor"
+            ),
+        ),
+        (
+            interval,
+            &[Latent],
+            format!(
+                "interval-censored SurvInterval(L, R, event) is only defined for the latent \
+                 hazard-window survival likelihood (its kernel carries the log[S(L) − S(R)] \
+                 interval contribution); got {chosen}"
+            ),
+        ),
+        (
+            cause_count > 1,
+            &[Transformation, Weibull],
+            format!(
+                "cause-specific competing risks with {cause_count} causes are currently supported for survival_likelihood='transformation' and 'weibull'; got {chosen}"
+            ),
+        ),
+        (
+            parsed.linkwiggle.is_some(),
+            &[LocationScale, MarginalSlope],
+            format!("linkwiggle(...) is not defined for {chosen}"),
+        ),
+        (
+            parsed.timewiggle.is_some(),
+            &[MarginalSlope],
+            format!("timewiggle(...) is not defined for {chosen}{instead_of_timewiggle}"),
+        ),
+        (
+            residual_law.is_some() && !names_probit_law,
+            &[LocationScale],
+            format!(
+                "a residual distribution (survival_distribution or survmodel(distribution=...)) is read only by the survival location-scale likelihood; {chosen} does not use the one named"
+            ),
+        ),
+        (
+            config.threshold_time_k.is_some(),
+            &[LocationScale],
+            time_margin("threshold_time_k", LocationScale, "threshold"),
+        ),
+        (
+            config.sigma_time_k.is_some(),
+            &[LocationScale],
+            time_margin("sigma_time_k", LocationScale, "log-sigma"),
+        ),
+        (
+            config.slope_time_k.is_some(),
+            &[MarginalSlope],
+            time_margin("slope_time_k", MarginalSlope, "slope"),
+        ),
+        (
+            config.frailty.is_active(),
+            &[MarginalSlope, Latent, LatentBinary],
+            format!("frailty is not supported for {chosen}"),
+        ),
+    ];
+    for (present, readers, reason) in parts {
+        if present && !readers.contains(&mode) {
+            return Err(WorkflowError::InvalidConfig { reason });
+        }
+    }
+    if !matches!(mode, Transformation | Weibull) {
+        reject_unrealized_precision_priors(config, &chosen)?;
+    }
+    if !matches!(mode, LocationScale | MarginalSlope) {
+        refuse_link_spellings(parsed.linkspec.as_ref(), config, &chosen)?;
+    }
+    Ok(())
+}
+
+/// Refuse a time basis chosen for a fit that builds none.
+fn refuse_unread_time_basis(
+    parsed: &ParsedFormula,
+    config: &FitConfig,
+    weibull: bool,
+) -> Result<(), WorkflowError> {
+    let changed = changed_time_basis_settings(config);
+    if !changed.is_empty() && (weibull || parsed.timewiggle.is_some()) {
+        let fit = if weibull { "survival_likelihood='weibull'" } else { "timewiggle(...)" };
+        return Err(WorkflowError::InvalidConfig {
+            reason: format!(
+                "{} would be ignored: with {fit} the parametric baseline is the whole time structure and there is no time basis to choose",
+                changed.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A checked survival request. Each likelihood builds its fit request from it.
+struct SurvivalModel<'a, 'r> {
+    parsed: &'r ParsedFormula,
+    data: &'a Dataset,
+    col_map: &'r HashMap<String, usize>,
+    config: &'r FitConfig,
+    mode: SurvivalLikelihoodMode,
+    rows: SurvivalRows,
+    baseline: SurvivalBaselineConfig,
+    time_anchor: f64,
+}
+
+type SurvivalFitRequest<'a> = (FitRequest<'a>, SavedSurvivalTimeBasis);
+
+impl<'a> SurvivalModel<'a, '_> {
+    fn terms(
+        &self,
+        terms: &[ParsedTerm],
+        col_map: &HashMap<String, usize>,
+        notes: &mut FitNotes,
+    ) -> Result<TermCollectionSpec, WorkflowError> {
+        build_termspec_with_geometry_and_overrides(
+            terms,
+            self.data,
+            col_map,
+            notes,
+            self.config.scale_dimensions,
+            &self.config.smooths,
+            None,
+        )
+    }
+
+    /// The terms of one marginal-slope surface, in which `z` names its score.
+    fn surface(
+        &self,
+        terms: &[ParsedTerm],
+        z_column: &str,
+        label: &str,
+        notes: &mut FitNotes,
+        unidentified: &mut Vec<UnidentifiedScalarTerm>,
+    ) -> Result<TermCollectionSpec, WorkflowError> {
+        let col_map = column_map_with_alias(self.col_map, "z", z_column);
+        let mut spec = self.terms(terms, &col_map, notes)?;
+        unidentified.extend(prune_unidentified_linear_terms_for_marginal_slope(
+            &mut spec, self.data, label, notes,
+        )?);
+        Ok(spec)
+    }
+
+    fn offset(&self, column: Option<&str>) -> Result<Array1<f64>, WorkflowError> {
+        resolve_offset_column(self.data, self.col_map, column)
+    }
+
+    /// A block's margin along follow-up. The threshold, log-sigma and slope blocks
+    /// share this one knot rule, degree check and replay (gam#2765, gam#2767).
+    fn time_margin(
+        &self,
+        k: Option<usize>,
+        degree: usize,
+        block: &str,
+    ) -> Result<SurvivalCovariateTermBlockTemplate, WorkflowError> {
+        Ok(match k {
+            Some(k) => build_time_varying_survival_covariate_template(
+                &self.rows.entry,
+                &self.rows.exit,
+                k,
+                degree,
+                block,
+            )?,
+            None => SurvivalCovariateTermBlockTemplate::Static,
+        })
+    }
+
+    /// The fit's time basis. A Weibull baseline is its log-time slope. With
+    /// `timewiggle(...)` the parametric baseline and its warp are the whole time
+    /// structure, so there is no further basis.
+    fn time_basis(&self) -> Result<SurvivalTimeBuildOutput, WorkflowError> {
+        if self.parsed.timewiggle.is_some() {
+            return Ok(self.centred_time_basis(&self.rows.exit, SurvivalTimeBasisConfig::None)?);
+        }
+        if self.mode == SurvivalLikelihoodMode::Weibull {
+            return Ok(self.centred_time_basis(&self.rows.exit, SurvivalTimeBasisConfig::Linear)?);
+        }
+        let basis = parse_survival_time_basis_config(
+            &self.config.time_basis,
+            self.config.time_degree,
+            self.config.time_num_internal_knots,
+        )?;
+        let build = self.centred_time_basis(&self.rows.exit, basis)?;
+        require_structural_survival_time_basis(&build.basisname, "workflow survival fitting")?;
+        Ok(build)
+    }
+
+    fn centred_time_basis(
+        &self,
+        exit: &Array1<f64>,
+        basis: SurvivalTimeBasisConfig,
+    ) -> Result<SurvivalTimeBuildOutput, String> {
+        let mut build = build_survival_time_basis(
+            &self.rows.entry,
+            exit,
+            basis,
+            Some(self.config.time_num_internal_knots),
+        )?;
+        let anchor_row =
+            evaluate_survival_time_basis_row(self.time_anchor, &frozen_time_basis(&build)?)?;
+        center_survival_time_designs_at_anchor(
+            &mut build.x_entry_time,
+            &mut build.x_exit_time,
+            &anchor_row,
+        )?;
+        Ok(build)
+    }
+
+    fn derivative_guard(&self) -> f64 {
+        survival_derivative_guard_for_likelihood(self.mode)
+    }
+
+    fn time_stack(
+        &self,
+        exit: &Array1<f64>,
+        build: &SurvivalTimeBuildOutput,
+        inverse_link: Option<&InverseLink>,
+        loading: Option<HazardLoading>,
+    ) -> Result<PreparedSurvivalTimeStack, String> {
+        prepare_survival_time_stack(
+            &self.rows.entry,
+            exit,
+            &self.baseline,
+            self.mode,
+            inverse_link,
+            self.time_anchor,
+            self.derivative_guard(),
+            build,
+            self.parsed.timewiggle.as_ref(),
+            loading,
+        )
+    }
+
+    fn transformation(self, notes: &mut FitNotes) -> Result<SurvivalFitRequest<'a>, WorkflowError> {
+        let config = self.config;
+        let weibull_seed = if self.mode == SurvivalLikelihoodMode::Weibull {
+            let scale = config
+                .baseline_scale
+                .unwrap_or_else(|| positive_survival_time_seed(&self.rows.exit));
+            let shape = config.baseline_shape.unwrap_or(1.0);
+            if !scale.is_finite() || scale <= 0.0 || !shape.is_finite() || shape <= 0.0 {
+                return Err(WorkflowError::InvalidConfig {
+                    reason: "weibull survival fit requires finite positive baseline_scale and baseline_shape"
+                        .to_string(),
+                });
+            }
+            Some((scale, shape))
+        } else {
+            None
+        };
+        let time_build = self.time_basis()?;
+        let saved = SavedSurvivalTimeBasis::from_build(&time_build, self.time_anchor);
+        let covariate_spec = self.terms(&self.parsed.terms, self.col_map, notes)?;
+        let covariate_offset = self.offset(config.offset_column.as_deref())?;
+        let request = SurvivalTransformationFitRequest {
+            data: self.data.values.view(),
+            spec: SurvivalTransformationTermSpec {
+                age_entry: self.rows.entry,
+                age_exit: self.rows.exit,
+                event_target: self.rows.codes,
+                weights: self.rows.weights,
+                covariate_spec,
+                covariate_offset,
+                baseline_cfg: self.baseline,
+                likelihood_mode: self.mode,
+                time_anchor: self.time_anchor,
+                time_build,
+                weibull_seed,
+                penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
+            },
+        };
+        Ok((FitRequest::SurvivalTransformation(request), saved))
+    }
+
+    /// The inverse link of a location-scale fit and the deviation that flexes it.
+    ///
+    /// `survmodel(distribution=...)` in the formula names the residual law, as
+    /// `survival_distribution` does in the configuration, and the formula wins.
+    /// The formula's `link(...)` with its initialization options names the
+    /// inverse link, as `link` does; both are read, and a `link` argument that
+    /// names a different link from the formula's is refused by name. A fit
+    /// without a link takes its inverse link from the residual law.
+    fn location_scale_link(
+        &self,
+    ) -> Result<(InverseLink, Option<LinkWiggleFormulaSpec>), WorkflowError> {
+        let formula_link = self.parsed.linkspec.as_ref();
+        let argument = self.config.link.as_deref();
+        let choice = resolve_link_spellings(formula_link, argument)?;
+        if let Some(law) = named_residual_law(self.parsed, self.config).filter(|_| choice.is_some())
+        {
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "a link already fixes the residual law, so the distribution '{law}' would be ignored; name one of the two"
+                ),
+            });
+        }
+        let inverse_link = crate::survival::construction::parse_survival_inverse_link(
+            crate::survival::construction::SurvivalInverseLinkInput {
+                link: formula_link.map(|spec| spec.link.as_str()).or(argument),
+                mixture_rho: formula_link.and_then(|spec| spec.mixture_rho.as_deref()),
+                sas_init: formula_link.and_then(|spec| spec.sas_init.as_deref()),
+                beta_logistic_init: formula_link
+                    .and_then(|spec| spec.beta_logistic_init.as_deref()),
+                survival_distribution: self
+                    .parsed
+                    .survivalspec
+                    .as_ref()
+                    .and_then(|spec| spec.survival_distribution.as_deref())
+                    .unwrap_or(&self.config.survival_distribution),
+            },
+        )?;
+        // `loglog` and `cauchit` are single-component mixtures, not links a link
+        // deviation can flex (gam#3298).
+        let fixed = choice.as_ref().filter(|choice| {
+            choice.mixture_components.is_none()
+                && matches!(choice.link, LinkFunction::LogLog | LinkFunction::Cauchit)
+        });
+        if let Some(choice) = fixed
+            && matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible)
+        {
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "a survival {} link is a single-component mixture, not a link a link \
+                     deviation can flex, so flexible(...) is refused for it; use the plain \
+                     {} link",
+                    choice.link.name(),
+                    choice.link.name()
+                ),
+            });
+        }
+        let flexed = if fixed.is_some() { None } else { choice.as_ref() };
+        let wiggle = effectivelinkwiggle_formulaspec(self.parsed.linkwiggle.as_ref(), flexed);
+        Ok((inverse_link, wiggle))
+    }
+
+    /// The time stack is prepared once, at the configured baseline. A nonlinear
+    /// baseline's shape then moves only the three offset channels, through a
+    /// frozen chart, and the outer optimizer selects it together with the
+    /// smoothing parameters on the one LAML criterion (#3413).
+    fn location_scale(
+        self,
+        structural_only: bool,
+        notes: &mut FitNotes,
+    ) -> Result<SurvivalFitRequest<'a>, WorkflowError> {
+        let config = self.config;
+        let (inverse_link, wiggle) = self.location_scale_link()?;
+        let time_build = self.time_basis()?;
+        let saved = SavedSurvivalTimeBasis::from_build(&time_build, self.time_anchor);
+        let thresholdspec = self.terms(&self.parsed.terms, self.col_map, notes)?;
+        let log_sigmaspec = match config.noise_formula.as_deref() {
+            Some(noise) => {
+                let (_, mut noise) =
+                    parse_matching_auxiliary_formula(noise, &self.parsed.response, "noise_formula")?;
+                apply_secondary_predictor_basis_parsimony(
+                    &mut noise.terms,
+                    self.data.values.nrows(),
+                );
+                self.terms(&noise.terms, self.col_map, notes)?
+            }
+            // A constant log-sigma, which the family carries itself. The mean's
+            // terms here would alias the threshold block (#512).
+            None => TermCollectionSpec {
+                linear_terms: vec![],
+                random_effect_terms: vec![],
+                smooth_terms: vec![],
+                level: Default::default(),
+            },
+        };
+        let threshold_template =
+            self.time_margin(config.threshold_time_k, config.threshold_time_degree, "threshold")?;
+        let log_sigma_template =
+            self.time_margin(config.sigma_time_k, config.sigma_time_degree, "sigma")?;
+        let threshold_offset = self.offset(config.offset_column.as_deref())?;
+        let log_sigma_offset = self.offset(config.noise_offset_column.as_deref())?;
+        let stack = self.time_stack(&self.rows.exit, &time_build, Some(&inverse_link), None)?;
+        let target = self.baseline.target;
+        let baseline_chart = match target {
+            SurvivalBaselineTarget::Linear => None,
+            _ => Some(SurvivalLocationScaleBaselineChart::new(
+                &self.rows.entry,
+                &self.rows.exit,
+                &self.baseline,
+                &inverse_link,
+                &stack.eta_offset_entry,
+                &stack.eta_offset_exit,
+                &stack.derivative_offset_exit,
+            )?),
+        };
+        let request = SurvivalLocationScaleFitRequest {
+            data: self.data.values.view(),
+            spec: SurvivalLocationScaleTermSpec {
+                derivative_guard: self.derivative_guard(),
+                age_entry: self.rows.entry,
+                age_exit: self.rows.exit,
+                event_target: self.rows.event,
+                weights: self.rows.weights,
+                inverse_link,
+                time_block: stack.time_block(None),
+                thresholdspec,
+                log_sigmaspec,
+                threshold_offset,
+                log_sigma_offset,
+                threshold_template,
+                log_sigma_template,
+                timewiggle_block: stack.timewiggle_block,
+                linkwiggle_block: None,
+                baseline_chart,
+            },
+            wiggle,
+            kappa_options: config.spatial_optimization.clone(),
+        };
+        // The constant-scale fit replaces its time warp with `−log t` on the
+        // location channel (#892) and reads none of the time block's offsets, so a
+        // target's parameters do not enter its likelihood. Structural validation
+        // builds no fit topology, so it skips the check.
+        if !structural_only
+            && target != SurvivalBaselineTarget::Linear
+            && crate::survival::location_scale::survival_location_scale_terms_collapse_time_warp(
+                request.data,
+                &request.spec,
+            )?
+        {
+            return Err(WorkflowError::InvalidConfig {
+                reason: format!(
+                    "survival location-scale: baseline_target='{}' has no parameter in this \
+                     likelihood. With a constant scale the fit replaces its time warp with \
+                     -log t on the location channel and reads no time offset. Drop the target, \
+                     or let the scale vary (noise_formula) so a warp is estimated",
+                    survival_baseline_targetname(target)
+                ),
+            });
+        }
+        Ok((FitRequest::SurvivalLocationScale(request), saved))
+    }
+
+    /// The time stack is prepared once. A baseline probe moves only its three
+    /// offset channels, never designs, knots, penalties or the feasibility cone.
+    fn marginal_slope(
+        self,
+        notes: &mut FitNotes,
+        unidentified: &mut Vec<UnidentifiedScalarTerm>,
+    ) -> Result<SurvivalFitRequest<'a>, WorkflowError> {
+        const MODEL: &str = "survival marginal-slope";
+        let (parsed, config) = (self.parsed, self.config);
+        // CTN composition supplies its generated score before materialization.
+        let z_column = config.z_column.as_deref().ok_or_else(|| WorkflowError::InvalidConfig {
+            reason: "a survival marginal-slope model needs z_column, the name of the score column"
+                .to_string(),
+        })?;
+        let slope = match config.slope_formula.as_deref() {
+            Some(slope) => {
+                Some(parse_matching_auxiliary_formula(slope, &parsed.response, "slope_formula")?.1)
+            }
+            None => None,
+        };
+        if let Some(slope) = slope.as_ref() {
+            for (present, term) in [
+                (slope.linkspec.is_some(), "link(...)"),
+                (slope.timewiggle.is_some(), "timewiggle(...)"),
+                (slope.survivalspec.is_some(), "survmodel(...)"),
+            ] {
+                if present {
+                    return Err(WorkflowError::InvalidConfig {
+                        reason: format!(
+                            "{term} is not supported in slope_formula for the survival marginal-slope family"
+                        ),
+                    });
+                }
+            }
+        }
+        // The score is read by name, and by its alias `z`, which this fit installs
+        // below (gam#2432). Neither may be a covariate as well.
+        validate_marginal_slope_z_column_exclusion(
+            parsed,
+            slope.as_ref().unwrap_or(parsed),
+            z_column,
+            MODEL,
+            "slope_formula",
+        )?;
+        validate_marginal_slope_z_alias_exclusion(parsed, self.col_map, z_column, MODEL)?;
+        let (base_link, link_choice) = super::marginal_slope::resolve_marginal_slope_link(
+            parsed.linkspec.as_ref(),
+            config.link.as_deref(),
+            MODEL,
+        )?;
+        config.frailty.validate_for_marginal_slope()?;
+
+        let time_build = self.time_basis()?;
+        let saved = SavedSurvivalTimeBasis::from_build(&time_build, self.time_anchor);
+        let marginalspec = self.surface(
+            &parsed.terms,
+            z_column,
+            "survival marginal-slope marginal formula",
+            notes,
+            unidentified,
+        )?;
+        let (z_columns, slopespecs) = match slope.as_ref() {
+            Some(slope) => {
+                let (mut z_columns, mut specs) = (Vec::new(), Vec::new());
+                for surface in marginal_slope_surfaces(slope, z_column)? {
+                    specs.push(self.surface(
+                        &surface.terms,
+                        &surface.z_column,
+                        "survival marginal-slope slope_formula",
+                        notes,
+                        unidentified,
+                    )?);
+                    z_columns.push(surface.z_column);
+                }
+                (z_columns, specs)
+            }
+            // The slope then varies as the marginal does.
+            None => (vec![z_column.to_string()], vec![marginalspec.clone()]),
+        };
+        let mut z = Array2::<f64>::zeros((self.data.values.nrows(), z_columns.len()));
+        for (mut column, name) in z.columns_mut().into_iter().zip(&z_columns) {
+            let index = resolve_role_col(self.col_map, name, "z")?;
+            column.assign(&self.data.values.column(index));
+        }
+        // A flexible link, however it was asked for, is the main formula's default
+        // link deviation, the one `linkwiggle()` gives; an explicit one wins.
+        let link_wiggle =
+            effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
+        let routing = route_marginal_slope_deviation_blocks(
+            link_wiggle.as_ref(),
+            slope.as_ref().and_then(|slope| slope.linkwiggle.as_ref()),
+        )?;
+        if routing.link_dev.is_some() {
+            notes.inform(
+                "linkwiggle(...) or a flexible link bends the link; its base stays probit".to_string(),
+            );
+        }
+        if routing.score_warp.is_some() {
+            notes.inform(
+                "linkwiggle(...) in slope_formula bends the score; the base link stays probit".to_string(),
+            );
+        }
+
+        let marginal_offset = self.offset(config.offset_column.as_deref())?;
+        let slope_offset = self.offset(config.noise_offset_column.as_deref())?;
+        let slope_template =
+            self.time_margin(config.slope_time_k, config.slope_time_degree, "slope")?;
+        let stack = self.time_stack(&self.rows.exit, &time_build, None, None)?;
+        let baseline_hyper = match self.baseline.target {
+            SurvivalBaselineTarget::Linear => SurvivalMarginalSlopeBaselineHyperSpec::Linear {
+                config: self.baseline.clone(),
+            },
+            _ => SurvivalMarginalSlopeBaselineHyperSpec::Nonlinear {
+                chart: SurvivalMarginalSlopeFrozenOffsetChart::new(
+                    &self.rows.entry,
+                    &self.rows.exit,
+                    &self.baseline,
+                    &stack.eta_offset_entry,
+                    &stack.eta_offset_exit,
+                    &stack.derivative_offset_exit,
+                )?,
+            },
+        };
+        let request = SurvivalMarginalSlopeFitRequest {
+            data: self.data.values.view(),
+            spec: SurvivalMarginalSlopeTermSpec {
+                derivative_guard: self.derivative_guard(),
+                age_entry: self.rows.entry,
+                age_exit: self.rows.exit,
+                event_target: self.rows.event,
+                weights: self.rows.weights,
+                z,
+                base_link,
+                marginalspec,
+                marginal_offset,
+                frailty: config.frailty.clone(),
+                baseline_hyper,
+                time_block: stack
+                    .time_block(Some(Array1::zeros(stack.time_design_exit.ncols()))),
+                timewiggle_block: stack.timewiggle_block,
+                slope_template,
+                slopespec: slopespecs[0].clone(),
+                slopespecs: Some(slopespecs),
+                slope_offset,
+                score_warp: routing.score_warp,
+                link_dev: routing.link_dev,
+                latent_z_policy: config.marginal_slope_latent_policy(),
+                declared_latent_law: config.declared_latent_law_grid()?,
+            },
+            options: blockwise_fit_options(config),
+            kappa_options: config.spatial_optimization.clone(),
+        };
+        Ok((FitRequest::SurvivalMarginalSlope(request), saved))
+    }
+
+    fn latent(self, notes: &mut FitNotes) -> Result<SurvivalFitRequest<'a>, WorkflowError> {
+        let config = self.config;
+        let loading = latent_hazard_loading(&config.frailty, "workflow latent survival/binary")?;
+        let time_build = self.time_basis()?;
+        let saved = SavedSurvivalTimeBasis::from_build(&time_build, self.time_anchor);
+        let meanspec = self.terms(&self.parsed.terms, self.col_map, notes)?;
+        let mean_offset = self.offset(config.offset_column.as_deref())?;
+        let stack = self.time_stack(&self.rows.exit, &time_build, None, Some(loading))?;
+        let time_block =
+            stack.time_block(Some(Array1::from_elem(stack.time_design_exit.ncols(), 1e-4)));
+        let data = self.data.values.view();
+        let derivative_guard = self.derivative_guard();
+        let options = blockwise_fit_options(config);
+        let frailty = config.frailty.clone();
+        if self.mode == SurvivalLikelihoodMode::LatentBinary {
+            let request = LatentBinaryFitRequest {
+                data,
+                spec: LatentBinaryTermSpec {
+                    age_entry: self.rows.entry,
+                    age_exit: self.rows.exit,
+                    event_target: self.rows.codes,
+                    weights: self.rows.weights,
+                    derivative_guard,
+                    time_block,
+                    unloaded_mass_entry: stack.unloaded_mass_entry,
+                    unloaded_mass_exit: stack.unloaded_mass_exit,
+                    meanspec,
+                    mean_offset,
+                    baseline_config: self.baseline,
+                },
+                frailty,
+                options,
+            };
+            return Ok((FitRequest::LatentBinary(request), saved));
+        }
+        // An interval's right end reads the same basis, on the knots the left end
+        // chose, so its exit row is the time design at `R`.
+        let right_stack = match self.rows.right.as_ref() {
+            Some(right) => {
+                let build = self.centred_time_basis(right, frozen_time_basis(&time_build)?)?;
+                Some(self.time_stack(right, &build, None, Some(loading))?)
+            }
+            None => None,
+        };
+        let event_target = match right_stack {
+            Some(_) => self.rows.codes.mapv(|code| {
+                if code > 0 { crate::survival::latent::LATENT_SURVIVAL_EVENT_INTERVAL } else { 0 }
+            }),
+            None => self.rows.codes,
+        };
+        let (time_design_right, time_offset_right, unloaded_mass_right) = match right_stack {
+            Some(right) => (
+                Some(right.time_design_exit),
+                Some(right.eta_offset_exit),
+                right.unloaded_mass_exit,
+            ),
+            None => (None, None, Array1::zeros(0)),
+        };
+        let request = LatentSurvivalFitRequest {
+            data,
+            spec: LatentSurvivalTermSpec {
+                age_entry: self.rows.entry,
+                age_exit: self.rows.exit,
+                event_target,
+                weights: self.rows.weights,
+                derivative_guard,
+                time_block,
+                time_design_right,
+                age_right: self.rows.right,
+                time_offset_right,
+                unloaded_mass_entry: stack.unloaded_mass_entry,
+                unloaded_mass_exit: stack.unloaded_mass_exit,
+                unloaded_mass_right,
+                unloaded_hazard_exit: stack.unloaded_hazard_exit,
+                meanspec,
+                mean_offset,
+                baseline_config: self.baseline,
+            },
+            frailty,
+            options,
+        };
+        Ok((FitRequest::LatentSurvival(request), saved))
+    }
+}
+
+/// The configuration that rebuilds `build` on its own knots.
+fn frozen_time_basis(build: &SurvivalTimeBuildOutput) -> Result<SurvivalTimeBasisConfig, String> {
+    resolved_survival_time_basis_config_from_build(
+        &build.basisname,
+        build.degree,
+        build.knots.as_ref(),
+        build.keep_cols.as_ref(),
+    )
+}
+
+/// Build the fit request of a `Surv(...)` or `SurvInterval(...)` response: read the
+/// rows, choose the likelihood, refuse what it does not read, then let it build its
+/// own predictors and time stack.
 pub(crate) fn materialize_survival<'a>(
     parsed: &ParsedFormula,
     data: &'a Dataset,
@@ -11,1284 +900,86 @@ pub(crate) fn materialize_survival<'a>(
     interval_right_col: Option<&str>,
     structural_only: bool,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    let mut inference_notes = FitNotes::default();
-
-    // Extract columns. `entry_col == None` is the right-censored shorthand
-    // `Surv(time, event)`: every subject enters at time zero, so we
-    // synthesize a constant-zero entry vector instead of resolving a column.
-    let entry_idx = entry_col
-        .map(|name| resolve_role_col(col_map, name, "entry"))
-        .transpose()?;
-    let exit_idx = resolve_role_col(col_map, exit_col, "exit")?;
-    let event_idx = resolve_role_col(col_map, event_col, "event")?;
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let n = data.values.nrows();
-    let event = data.values.column(event_idx).to_owned();
-    let event_codes = Array1::from_iter(
-        event
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, value)| crate::survival::survival_event_code_from_value(value, i))
-            .collect::<Result<Vec<_>, _>>()?,
-    );
-    let pairs: Result<Vec<(f64, f64)>, String> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let entry_val = entry_idx.map_or(0.0, |idx| data.values[[i, idx]]);
-            normalize_survival_time_pair(entry_val, data.values[[i, exit_idx]], i)
-        })
-        .collect();
-    let pairs = pairs?;
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for (i, (e, x)) in pairs.into_iter().enumerate() {
-        age_entry[i] = e;
-        age_exit[i] = x;
-    }
-
-    // Interval-censored `SurvInterval(L, R, event)`: `exit_col` carried the
-    // LEFT boundary `L` (resolved into `age_exit` above), and `interval_right_col`
-    // carries the RIGHT boundary `R`. The kernel's interval contribution
-    // `log[S(L) − S(R)]` requires a finite `R > L` per row (`event >= 0.5`) —
-    // the interval mass `P(L < T ≤ R) = S(L) − S(R)` is positive only for a
-    // strictly wider-than-zero bracket (`R == L` gives `log 0 = −∞`); a
-    // row with `event < 0.5` is right-censored at `L` (its `R` is ignored). We
-    // resolve `age_right` here so the downstream latent time stack can evaluate
-    // the baseline at `R`.
-    let age_right = if let Some(right_col) = interval_right_col {
-        let right_idx = resolve_role_col(col_map, right_col, "interval right")?;
-        let mut right = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            let r = data.values[[i, right_idx]];
-            let is_bracketed = data.values[[i, event_idx]] >= 0.5;
-            if is_bracketed {
-                // Require a STRICTLY positive bracket width: the kernel's interval
-                // contribution is `log[S(L) − S(R)]`, which is `log 0 = −∞` at a
-                // degenerate `R == L` (zero-probability bracket) and would poison
-                // the whole fit's objective instead of surfacing this per-row
-                // error (#2277). `R < L` is likewise rejected.
-                if !(r.is_finite()) || r <= age_exit[i] {
-                    return Err(WorkflowError::InvalidConfig {
-                        reason: format!(
-                            "SurvInterval(L, R, event) requires a finite R > L on bracketed rows (event >= 1); row {} has L={}, R={r}",
-                            i + 1,
-                            age_exit[i]
-                        ),
-                    });
-                }
-                right[i] = r;
-            } else {
-                // Right-censored row: R is unused by the likelihood. Pin it to L
-                // so the (ignored) right channel stays well-defined and the
-                // `age_exit <= age_right` time-basis invariant holds.
-                right[i] = age_exit[i];
-            }
-        }
-        Some(right)
-    } else {
-        None
-    };
-
-    // Resolve the survival likelihood at THE seam: an explicit `Some(mode)` is
-    // used as-is; an unset `None` becomes the one canonical default
-    // `"transformation"` here (#2301). This is the only place the survival
-    // default is materialized.
-    let mut survival_mode = parse_survival_likelihood_mode(config.resolved_survival_likelihood())?;
-    // `linkwiggle(...)` is a flexible-link feature defined only for the
-    // location-scale and marginal-slope survival models; it is meaningless under
-    // the default `transformation` (Royston-Parmar) likelihood. When the user
-    // adds `linkwiggle(...)` to a `Surv(...)` formula without overriding the
-    // (default) `survival_likelihood='transformation'`, the formula itself
-    // selects the location-scale AFT model whose link the wiggle flexes — so
-    // promote rather than reject. Only an UNSET likelihood is promoted: an
-    // explicit incompatible likelihood, `transformation` included, is still a
-    // hard error below rather than a silently swapped model.
-    let likelihood_is_default = config.survival_likelihood.is_none();
-    if likelihood_is_default
-        && parsed.linkwiggle.is_some()
-        && survival_mode == SurvivalLikelihoodMode::Transformation
-    {
-        survival_mode = SurvivalLikelihoodMode::LocationScale;
-    }
-    // A noise formula is the log-sigma predictor, which only the location-scale
-    // likelihood has. Under the default `transformation` likelihood it selects
-    // that model, as `linkwiggle(...)` does. An explicit likelihood with no sigma
-    // block, `transformation` included, is refused rather than fitted with the
-    // noise formula dropped or with the likelihood swapped.
-    if config.noise_formula.is_some() {
-        if likelihood_is_default && survival_mode == SurvivalLikelihoodMode::Transformation {
-            survival_mode = SurvivalLikelihoodMode::LocationScale;
-        }
-        if survival_mode != SurvivalLikelihoodMode::LocationScale {
-            return Err(WorkflowError::InvalidConfig {
-                reason: format!(
-                    "noise_formula requires the survival location-scale likelihood; survival_likelihood='{}' has no log-sigma predictor",
-                    config.resolved_survival_likelihood()
-                ),
-            });
-        }
-    }
-    // A noise offset enters the log-sigma predictor of the location-scale fit or
-    // the slope predictor of the marginal-slope fit. No other likelihood reads
-    // it, so it is refused instead of being dropped.
-    if config.noise_offset_column.is_some()
-        && !matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
-        )
-    {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "noise_offset_column is supported only for survival location-scale or marginal-slope; survival_likelihood='{}' has no log-sigma or slope predictor",
-                config.resolved_survival_likelihood()
-            ),
-        });
-    }
-    // `survmodel(spec=...)` names the risk the fit estimates. Every survival
-    // likelihood here fits one hazard per cause, which is the net risk. A crude
-    // risk combines the cause-specific hazards, so it is refused rather than
-    // fitted as net.
-    if let Some(spec) = parsed.survivalspec.as_ref().and_then(|s| s.spec.as_deref()) {
-        let spec = spec.to_ascii_lowercase();
-        if spec == "crude" {
-            return Err(WorkflowError::InvalidConfig {
-                reason: "survival spec 'crude' is not supported by the one-hazard fitter; use survmodel(spec=net) and compute crude risk from separate cause-specific hazards"
-                    .to_string(),
-            });
-        }
-        if spec != "net" {
-            return Err(WorkflowError::InvalidConfig {
-                reason: format!(
-                    "unsupported survmodel(spec='{spec}'); only spec=net is accepted by the one-hazard fitter"
-                ),
-            });
-        }
-    }
-    if age_right.is_some() && survival_mode != SurvivalLikelihoodMode::Latent {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "interval-censored SurvInterval(L, R, event) is only defined for the latent \
-                 hazard-window survival likelihood (its kernel carries the log[S(L) − S(R)] \
-                 interval contribution); got survival_likelihood='{}'",
-                config.resolved_survival_likelihood()
-            ),
-        });
-    }
-    // Only the transformation/Weibull request carries penalty-block priors;
-    // no survival request carries coefficient groups.
-    reject_unrealized_precision_priors(
+    let rows = SurvivalRows::read(
+        data,
+        col_map,
         config,
-        &format!(
-            "survival_likelihood='{}'",
-            crate::survival::construction::survival_likelihood_modename(survival_mode)
-        ),
-        matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull
-        ),
+        entry_col,
+        exit_col,
+        event_col,
+        interval_right_col,
     )?;
-    // Fail fast on zero effective event mass (all-censored, OR every event-coded
-    // row carries zero weight) for every survival likelihood (#789B /
-    // construction-time fittability split; #2276). With no row contributing a
-    // target event to the WEIGHTED likelihood, the survival likelihood has no
-    // event score: the hazard direction is unidentified and the inner/outer
-    // solve either spins on a flat landscape (marginal-slope) or returns a
-    // numerically degenerate fit (other modes). Testing the raw event codes here
-    // was weight-blind — a weights column that is zero exactly on the event rows
-    // passed this gate yet every kernel drops `weight <= 0` rows, so the
-    // effective event score was empty and the fit failed downstream instead of
-    // here. The weight column is resolved once and reused below; when no weight
-    // column is supplied it is all-ones, so this reduces to the original raw
-    // event-count test. This is the single chokepoint every survival fit
-    // dispatcher routes through (Surv(...) responses + all FitConfig survival
-    // modes), so catching it here keeps every downstream constructor —
-    // `WorkingModelSurvival`, the Royston-Parmar wrapper, the marginal-slope
-    // builders — free to materialize models on censored fixtures (which the
-    // engine's structural unit tests rely on) without losing the user-facing
-    // safety on real fits.
-    let weights = resolve_fit_weight_column(data, col_map, config.weight_column.as_deref())?;
-    let weighted_event_mass: f64 = event_codes
-        .iter()
-        .zip(weights.iter())
-        .filter(|&(&code, _)| code > 0)
-        .map(|(_, &weight)| weight)
-        .sum();
-    if !(weighted_event_mass > 0.0) {
-        let mode_label = match survival_mode {
-            SurvivalLikelihoodMode::MarginalSlope => "survival marginal-slope",
-            _ => "survival fit",
-        };
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "{mode_label} requires at least one target event with positive weight; every event-coded row is absent or zero-weighted, so the weighted likelihood has no event score and cannot identify the hazard"
-            ),
-        });
-    }
+    let mode = resolve_survival_mode(parsed, config)?;
     let cause_count =
-        crate::survival::cause_count_from_event_codes(event_codes.view()).into_workflow_result()?;
-    if cause_count > 1
-        && !matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull
-        )
-    {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "cause-specific competing risks with {cause_count} causes are currently supported for survival_likelihood='transformation' and 'weibull'; got '{}'",
-                config.resolved_survival_likelihood()
-            ),
-        }
-        .into());
-    }
-    // Per-cause identifiability for competing risks (#2276 hardening). The total
-    // weighted-event-mass gate above guarantees SOME cause has positive mass, but
-    // a cause-specific hazard block for cause `c` is unidentifiable when `c` has
-    // zero positive-weight events — the total gate passes while a modeled cause
-    // has none. `cause_count_from_event_codes` already rejects non-contiguous
-    // codes (a code-ABSENT cause), so every cause in `1..=cause_count` is
-    // code-present here; this checks that each also carries positive WEIGHTED
-    // event mass (kernels drop `weight <= 0` rows, so a code-present but
-    // all-zero-weighted cause has an empty effective cause-`c` score and its
-    // hazard is unidentified exactly like the total zero-event case).
-    if cause_count > 1 {
-        for cause in 1..=cause_count {
-            let cause_code = cause as u8;
-            let cause_mass: f64 = event_codes
-                .iter()
-                .zip(weights.iter())
-                .filter(|&(&code, _)| code == cause_code)
-                .map(|(_, &weight)| weight)
-                .sum();
-            if !(cause_mass > 0.0) {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "cause-specific competing risks: cause {cause} of {cause_count} has no target event with positive weight, so its cause-specific hazard block is unidentifiable; every code-{cause} row is absent or zero-weighted"
-                    ),
-                });
-            }
-        }
-    }
-    if parsed.linkwiggle.is_some()
-        && !matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
-        )
-    {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "linkwiggle(...) is not defined for survival_likelihood='{}'",
-                config.resolved_survival_likelihood()
-            ),
-        }
-        .into());
-    }
-    if matches!(
-        survival_mode,
-        SurvivalLikelihoodMode::Transformation
-            | SurvivalLikelihoodMode::Weibull
-            | SurvivalLikelihoodMode::Latent
-            | SurvivalLikelihoodMode::LatentBinary
-    ) {
-        refuse_link_spellings(
-            parsed.linkspec.as_ref(),
-            config,
-            &format!(
-                "survival_likelihood='{}'",
-                config.resolved_survival_likelihood()
-            ),
-        )?;
-    }
-    // The threshold and log-sigma time margins exist only in the location-scale
-    // likelihood. Every other mode would build the template and drop it.
-    if survival_mode != SurvivalLikelihoodMode::LocationScale {
-        for (name, set, block) in [
-            ("threshold_time_k", config.threshold_time_k.is_some(), "threshold"),
-            ("sigma_time_k", config.sigma_time_k.is_some(), "log-sigma"),
-        ] {
-            if set {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "{name} applies to the survival location-scale likelihood; survival_likelihood='{}' has no {block} block to vary along follow-up",
-                        config.resolved_survival_likelihood()
-                    ),
-                });
-            }
-        }
-    }
-    // Hoist the survival marginal-slope z-column exclusion check above the
-    // time-basis / termspec construction below.  Those downstream steps fail
-    // fast on small or tightly-spaced time data (e.g. an I-spline of degree 3
-    // cannot be supported by a 2-row fixture), which would otherwise swallow
-    // the z-column misuse error and surface a knot-count error instead.
-    // Checking here keeps the user-visible error tied to the actual config
-    // problem the caller can fix (rename `z` or remove the alias) rather than
-    // to an unrelated basis-shape failure further downstream.
-    if matches!(survival_mode, SurvivalLikelihoodMode::MarginalSlope)
-        && let Some(z_column) = config.z_column.as_deref()
-    {
-        let slope_parsed_for_check = match config.slope_formula.as_deref() {
-            Some(ls_formula) => Some(
-                parse_matching_auxiliary_formula(ls_formula, &parsed.response, "slope_formula")?
-                    .1,
-            ),
-            None => None,
-        };
-        let slope_ref = slope_parsed_for_check.as_ref().unwrap_or(parsed);
-        validate_marginal_slope_z_column_exclusion(
-            parsed,
-            slope_ref,
-            z_column,
-            "survival marginal-slope",
-            "slope_formula",
-        )?;
-        // Same alias hole as the Bernoulli path (gam#2432): this survival
-        // entry installs `column_map_with_alias(col_map, "z", z_column)` below,
-        // so a bare `z` in the main formula binds to the score even though the
-        // literal-name check above cannot see it.
-        validate_marginal_slope_z_alias_exclusion(
-            parsed,
-            col_map,
-            z_column,
-            "survival marginal-slope",
-        )?;
-    }
-    let effective_timewiggle = parsed.timewiggle.clone();
-    let baseline_target_raw = match survival_mode {
-        SurvivalLikelihoodMode::Weibull if effective_timewiggle.is_some() => "weibull",
-        SurvivalLikelihoodMode::Weibull => "linear",
-        _ => &config.baseline_target,
-    };
-    let baseline_cfg = initial_survival_baseline_config_for_fit(
-        baseline_target_raw,
+        crate::survival::cause_count_from_event_codes(rows.codes.view())
+            .map_err(|error| error.to_string())?;
+    let interval = rows.right.is_some();
+    refuse_what_the_likelihood_does_not_read(parsed, config, mode, interval, cause_count)?;
+    rows.require_events(mode, cause_count)?;
+
+    let baseline = initial_survival_baseline_config_for_fit(
+        match mode {
+            SurvivalLikelihoodMode::Weibull => "linear",
+            _ => &config.baseline_target,
+        },
         config.baseline_scale,
         config.baseline_shape,
         config.baseline_rate,
         config.baseline_makeham,
-        &age_exit,
+        &rows.exit,
     )?;
-    if matches!(
-        survival_mode,
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-    ) && baseline_cfg.target == SurvivalBaselineTarget::Linear
-    {
-        return Err(
-            "latent hazard-window families require a non-linear scalar baseline target; use baseline_target weibull, gompertz, or gompertz-makeham"
-                .to_string()
-                .into(),
-        );
-    }
-    let time_cfg = if effective_timewiggle.is_some() {
-        // Match the CLI path: the parametric baseline plus timewiggle supplies
-        // the time structure, so the base time basis is disabled.
-        SurvivalTimeBasisConfig::None
-    } else if survival_mode == SurvivalLikelihoodMode::Weibull {
-        SurvivalTimeBasisConfig::Linear
-    } else {
-        parse_survival_time_basis_config(
-            &config.time_basis,
-            config.time_degree,
-            config.time_num_internal_knots,
-        )?
-    };
-    // The one anchor rule, shared with every other front end — see
-    // `resolve_survival_time_anchor_for_mode` for why the robust interior anchor
-    // exists (#751/#1790) and why it must not be decided twice (#2631).
-    let time_anchor = resolve_survival_time_anchor_for_mode(
-        survival_mode,
-        &age_entry,
-        &age_exit,
-        config.survival_time_anchor,
-    )?;
-    let exact_derivative_guard = survival_derivative_guard_for_likelihood(survival_mode);
-
-    // Build time basis
-    let mut time_build = build_survival_time_basis(
-        &age_entry,
-        &age_exit,
-        time_cfg.clone(),
-        Some(config.time_num_internal_knots),
-    )?;
-    if survival_mode != SurvivalLikelihoodMode::Weibull && effective_timewiggle.is_none() {
-        require_structural_survival_time_basis(&time_build.basisname, "workflow survival fitting")?;
-    }
-    let resolved_time_cfg = resolved_survival_time_basis_config_from_build(
-        &time_build.basisname,
-        time_build.degree,
-        time_build.knots.as_ref(),
-        time_build.keep_cols.as_ref(),
-    )?;
-    let time_anchor_row = evaluate_survival_time_basis_row(time_anchor, &resolved_time_cfg)?;
-    center_survival_time_designs_at_anchor(
-        &mut time_build.x_entry_time,
-        &mut time_build.x_exit_time,
-        &time_anchor_row,
-    )?;
-    // Interval-censored data needs the SAME monotone time basis evaluated at the
-    // RIGHT boundary `R` (so `q_right = X_time(R)·β_time + offset_right`). Rebuild
-    // it from the FROZEN knots (`resolved_time_cfg`, carrying the knot vector the
-    // exit basis just inferred) at `age_right` in the exit slot — no knot drift —
-    // and anchor-center its exit design identically. The resulting `x_exit_time`
-    // row is exactly the design at `R`. `time_build_right.x_entry_time` /
-    // `x_derivative_time` are unused by the interval-right channel.
-    let time_build_right = if let Some(age_right) = age_right.as_ref() {
-        let mut build_right = build_survival_time_basis(
-            &age_entry,
-            age_right,
-            resolved_time_cfg.clone(),
-            Some(config.time_num_internal_knots),
-        )?;
-        center_survival_time_designs_at_anchor(
-            &mut build_right.x_entry_time,
-            &mut build_right.x_exit_time,
-            &time_anchor_row,
-        )?;
-        Some(build_right)
-    } else {
-        None
-    };
-    if effective_timewiggle.is_some() && baseline_cfg.target == SurvivalBaselineTarget::Linear {
-        return Err(
-            "timewiggle requires a non-linear scalar survival baseline target; \
-             use baseline_target weibull, gompertz, or gompertz-makeham"
-                .to_string()
-                .into(),
-        );
-    }
-
-    // CTN composition supplies its generated score before materialization.
-    let marginal_slope_aliased_col_map = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        match config.z_column.as_deref() {
-            Some(z_column) => Some(column_map_with_alias(col_map, "z", z_column)),
-            None => {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: "marginal-slope survival materialization requires z_column"
-                        .to_string(),
-                });
-            }
-        }
-    } else {
-        None
-    };
-    let termspec_col_map = marginal_slope_aliased_col_map.as_ref().unwrap_or(col_map);
-    let mut termspec = build_termspec_with_geometry_and_overrides(
-        &parsed.terms,
-        data,
-        termspec_col_map,
-        &mut inference_notes,
-        config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
-        None,
-    )?;
-    let mut unidentified_scalar_terms = Vec::new();
-    if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        unidentified_scalar_terms.extend(prune_unidentified_linear_terms_for_marginal_slope(
-            &mut termspec,
-            data,
-            "survival marginal-slope marginal formula",
-            &mut inference_notes,
-        )?);
-    }
-
-    // `survmodel(distribution=...)` in the formula names the residual law, as
-    // `survival_distribution` does in the configuration, and the formula wins.
-    // The formula's `link(...)` with its initialization options names the
-    // inverse link, as `link` does; both are read, and a `link` argument that
-    // names a different link from the formula's is refused by name. A fit
-    // without a link takes its inverse link from the residual law. The link
-    // choice (strict or flexible) is the resolver's reading of all three
-    // spellings, so a `flexible(...)` in the `link` argument beside the
-    // formula's `link(...)`, or `flexible_link=True`, is read (gam#3298).
-    let formula_link = parsed.linkspec.as_ref();
-    let resolved_link_choice =
-        resolve_link_spellings(formula_link, config.link.as_deref(), config.flexible_link)?;
-    let link_name = formula_link
-        .map(|spec| spec.link.as_str())
-        .or(config.link.as_deref());
-    let survival_inverse_link = crate::survival::construction::parse_survival_inverse_link(
-        crate::survival::construction::SurvivalInverseLinkInput {
-            link: link_name,
-            mixture_rho: formula_link.and_then(|spec| spec.mixture_rho.as_deref()),
-            sas_init: formula_link.and_then(|spec| spec.sas_init.as_deref()),
-            beta_logistic_init: formula_link.and_then(|spec| spec.beta_logistic_init.as_deref()),
-            survival_distribution: parsed
-                .survivalspec
-                .as_ref()
-                .and_then(|s| s.survival_distribution.as_deref())
-                .unwrap_or(config.survival_distribution.as_str()),
-        },
-    )?;
-    // `loglog` and `cauchit` are single-component mixtures, not link choices a
-    // link deviation can flex, so a request to flex one, by `flexible_link` or
-    // by `flexible(...)`, is refused here rather than dropped or refused only
-    // after the location-scale fit has run (gam#3298).
-    let link_choice = match resolved_link_choice {
-        Some(choice)
-            if choice.mixture_components.is_none()
-                && matches!(choice.link, LinkFunction::LogLog | LinkFunction::Cauchit) =>
-        {
-            if matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible) {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "a survival {} link is a single-component mixture, not a link a link \
-                         deviation can flex, so flexible(...) and flexible_link=True are refused \
-                         for it; use the plain {} link",
-                        choice.link.name(),
-                        choice.link.name()
-                    ),
-                }
+    refuse_unread_time_basis(parsed, config, mode == SurvivalLikelihoodMode::Weibull)?;
+    if baseline.target == SurvivalBaselineTarget::Linear {
+        let latent =
+            matches!(mode, SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary);
+        if latent {
+            return Err("latent hazard-window families require a non-linear scalar baseline target; \
+                 use baseline_target weibull, gompertz, or gompertz-makeham"
                 .into());
-            }
-            None
         }
-        choice => choice,
-    };
-    // Only the location-scale and marginal-slope likelihoods fit the anchored link
-    // deviation a `flexible(...)` link asks for, the one `linkwiggle(...)` gives them;
-    // another likelihood would drop it.
-    if link_choice.as_ref().is_some_and(|choice| {
-        matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible)
-    }) && !matches!(
-        survival_mode,
-        SurvivalLikelihoodMode::LocationScale | SurvivalLikelihoodMode::MarginalSlope
-    ) {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "survival flexible(...) links are supported only with survival_likelihood='location-scale' or 'marginal-slope'; got '{}'",
-                config.resolved_survival_likelihood()
-            ),
-        });
-    }
-    let effective_linkwiggle =
-        effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
-    let effective_linkwiggle_cfg = effective_linkwiggle.clone().map(|cfg| LinkWiggleConfig {
-        degree: cfg.degree,
-        num_internal_knots: cfg.num_internal_knots,
-        penalty_orders: cfg.penalty_orders,
-        double_penalty: cfg.double_penalty,
-    });
-
-    // `weights` was resolved once above for the fittability gate (#2276); reuse it.
-    let threshold_offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;
-    let log_sigma_offset =
-        resolve_offset_column(data, col_map, config.noise_offset_column.as_deref())?;
-    let threshold_template = if let Some(k) = config.threshold_time_k {
-        build_time_varying_survival_covariate_template(
-            &age_entry,
-            &age_exit,
-            k,
-            config.threshold_time_degree,
-            "threshold",
-        )?
-    } else {
-        SurvivalCovariateTermBlockTemplate::Static
-    };
-    let log_sigma_template = if let Some(k) = config.sigma_time_k {
-        build_time_varying_survival_covariate_template(
-            &age_entry,
-            &age_exit,
-            k,
-            config.sigma_time_degree,
-            "sigma",
-        )?
-    } else {
-        SurvivalCovariateTermBlockTemplate::Static
-    };
-    // The slope time margin (gam#2765, gam#2767). Built from the same
-    // primitive the threshold and sigma margins use, so the three blocks share
-    // one knot rule, one degree admission check and one replay path.
-    let slope_template = if let Some(k) = config.slope_time_k {
-        if survival_mode != SurvivalLikelihoodMode::MarginalSlope {
-            return Err(WorkflowError::InvalidConfig {
-                reason: "slope_time_k applies to the survival marginal-slope likelihood; \
-                         the slope block does not exist in the other survival modes"
-                    .to_string(),
-            });
-        }
-        build_time_varying_survival_covariate_template(
-            &age_entry,
-            &age_exit,
-            k,
-            config.slope_time_degree,
-            "slope",
-        )?
-    } else {
-        SurvivalCovariateTermBlockTemplate::Static
-    };
-    let log_sigmaspec = if let Some(noise) = config.noise_formula.as_deref() {
-        let mut noise_parsed = parse_formula(&format!("{} ~ {noise}", parsed.response))?;
-        apply_secondary_predictor_basis_parsimony(&mut noise_parsed.terms, data.values.nrows());
-        // Use the same aliased col_map as the main termspec — survival
-        // marginal-slope reserves `z` as a placeholder for `--z-column`,
-        // and the slope/noise formula may reference it too.
-        build_termspec_with_geometry_and_overrides(
-            &noise_parsed.terms,
-            data,
-            termspec_col_map,
-            &mut inference_notes,
-            config.scale_dimensions,
-            config.smooth_overrides.as_ref(),
-            None,
-        )?
-    } else {
-        // No `noise_formula` ⇒ default to an empty log-σ spec for every
-        // survival likelihood (constant log-σ baseline owned by the family
-        // adapter). The previous `LocationScale`-only branch cloned the
-        // mean `termspec` here, which duplicated every threshold term onto
-        // the log-σ block. For a smooth `s(x)` on the mean that was
-        // structurally fatal: the canonical-gauge identifiability audit
-        // saw the log-σ block as exact-aliased to threshold and (per the
-        // descending priorities time=200 > threshold=150 > log_sigma=120,
-        // issue #366) attributed/dropped every log-σ column, leaving the
-        // solver's `ParameterBlockSpec` design at width 0 while the
-        // family kept the un-audited `x_log_sigma` at the smooth's width.
-        // `SurvivalLocationScaleFamily::exact_newton_joint_gradient_evaluation`
-        // then errored "joint gradient length mismatch for block 2: got
-        // <smooth width>, expected 0" on every REML startup seed (#512).
-        // The empty default routes through the same
-        // `infer_non_intercept_start_design`/`design_column_tail`
-        // contract every other mode uses (yielding a 0-column
-        // `x_log_sigma` that matches the spec), so the family and spec
-        // agree by construction.
-        TermCollectionSpec {
-            linear_terms: vec![],
-            random_effect_terms: vec![],
-            smooth_terms: vec![],
-            level: Default::default(),
-        }
-    };
-    // Both supplied and CTN-generated scores have an explicit column here.
-    let marginal_z_column_name = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        match config.z_column.as_deref() {
-            Some(name) => Some(name),
-            None => {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: "marginal-slope survival materialization requires z_column"
-                        .to_string(),
-                });
-            }
-        }
-    } else {
-        None
-    };
-    let (
-        marginal_z,
-        marginal_slopespec,
-        marginal_slopespecs,
-        marginal_slope_deviation_routing,
-        marginal_slope_base_link,
-    ) = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        let (base_link, link_choice) = super::marginal_slope::resolve_marginal_slope_link(
-            parsed.linkspec.as_ref(),
-            config.link.as_deref(),
-            config.flexible_link,
-            "survival marginal-slope",
-        )?;
-        // A flexible link, however it was asked for, is the main formula's default link
-        // deviation, the one `linkwiggle()` gives; an explicit `linkwiggle(...)` wins.
-        let main_linkwiggle =
-            effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
-        if let Some(ls_formula) = config.slope_formula.as_deref() {
-            let default_z_column = marginal_z_column_name.expect("z column present when no recipe");
-            let (_, ls_parsed) =
-                parse_matching_auxiliary_formula(ls_formula, &parsed.response, "slope_formula")?;
-            if ls_parsed.linkspec.is_some() {
-                return Err(
-                        "link(...) is not supported in slope_formula for the survival marginal-slope family"
-                            .to_string()
-                            .into(),
-                    );
-            }
-            if ls_parsed.timewiggle.is_some() {
-                return Err(
-                        "timewiggle(...) is not supported in slope_formula for the survival marginal-slope family"
-                            .to_string()
-                            .into(),
-                    );
-            }
-            if ls_parsed.survivalspec.is_some() {
-                return Err(
-                        "survmodel(...) is not supported in slope_formula for the survival marginal-slope family"
-                            .to_string()
-                            .into(),
-                    );
-            }
-            validate_marginal_slope_z_column_exclusion(
-                parsed,
-                &ls_parsed,
-                default_z_column,
-                "survival marginal-slope",
-                "slope_formula",
-            )?;
-            let surfaces = marginal_slope_surfaces(&ls_parsed, default_z_column)?;
-            let mut z = Array2::<f64>::zeros((data.values.nrows(), surfaces.len()));
-            let mut specs = Vec::with_capacity(surfaces.len());
-            for (surface_idx, surface) in surfaces.iter().enumerate() {
-                let z_idx = resolve_role_col(col_map, &surface.z_column, "z")?;
-                z.column_mut(surface_idx).assign(&data.values.column(z_idx));
-                let aliased_col_map = column_map_with_alias(col_map, "z", &surface.z_column);
-                let mut spec = build_termspec_with_geometry_and_overrides(
-                    &surface.terms,
-                    data,
-                    &aliased_col_map,
-                    &mut inference_notes,
-                    config.scale_dimensions,
-                    config.smooth_overrides.as_ref(),
-                    None,
-                )?;
-                unidentified_scalar_terms.extend(prune_unidentified_linear_terms_for_marginal_slope(
-                    &mut spec,
-                    data,
-                    "survival marginal-slope slope_formula",
-                    &mut inference_notes,
-                )?);
-                specs.push(spec);
-            }
-            (
-                Some(z),
-                specs.first().cloned(),
-                Some(specs),
-                route_marginal_slope_deviation_blocks(
-                    main_linkwiggle.as_ref(),
-                    ls_parsed.linkwiggle.as_ref(),
-                )?,
-                Some(base_link),
-            )
-        } else {
-            let default_z_column = marginal_z_column_name.expect("z column present when no recipe");
-            validate_marginal_slope_z_column_exclusion(
-                parsed,
-                parsed,
-                default_z_column,
-                "survival marginal-slope",
-                "slope_formula",
-            )?;
-            let z_idx = resolve_role_col(col_map, default_z_column, "z")?;
-            let z = data.values.column(z_idx).to_owned().insert_axis(Axis(1));
-            (
-                Some(z),
-                Some(termspec.clone()),
-                Some(vec![termspec.clone()]),
-                route_marginal_slope_deviation_blocks(main_linkwiggle.as_ref(), None)?,
-                Some(base_link),
-            )
-        }
-    } else {
-        (
-            None,
-            None,
-            None,
-            MarginalSlopeDeviationRouting {
-                score_warp: None,
-                link_dev: None,
-            },
-            None,
-        )
-    };
-    let marginal_slope_score_warp = marginal_slope_deviation_routing.score_warp;
-    let marginal_slope_link_dev = marginal_slope_deviation_routing.link_dev;
-
-    if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        if marginal_slope_link_dev.is_some() {
-            inference_notes.inform(
-                "survival marginal-slope routes its link deviation (formula-level linkwiggle(...) or a flexible link) into its anchored internal link-deviation block while keeping the probit survival base link".to_string(),
-            );
-        }
-        if marginal_slope_score_warp.is_some() {
-            inference_notes.inform(
-                "survival marginal-slope routes slope_formula linkwiggle(...) into its anchored internal score-warp block while keeping the probit survival base link".to_string(),
-            );
-        }
-        if marginal_slope_link_dev.is_none() && marginal_slope_score_warp.is_none() {
-            inference_notes.inform(
-                "survival marginal-slope rigid mode is algebraic closed-form exact".to_string(),
-            );
-        } else {
-            inference_notes.inform(
-                "survival marginal-slope flexible score/link mode uses calibrated de-nested cubic transport cells with analytic value evaluation and calibrated survival normalization"
-                    .to_string(),
-            );
+        if parsed.timewiggle.is_some() {
+            return Err("timewiggle requires a non-linear scalar survival baseline target; \
+                 use baseline_target weibull, gompertz, or gompertz-makeham"
+                .into());
         }
     }
-    let marginal_slope_frailty = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        config.frailty.validate_for_marginal_slope()?;
-        Some(config.frailty.clone())
-    } else {
-        None
+    // The one anchor rule, shared with every other front end (#751, #1790, #2631).
+    let time_anchor = resolve_survival_time_anchor_for_mode(
+        mode,
+        &rows.entry,
+        &rows.exit,
+    )?;
+    let model = SurvivalModel {
+        parsed,
+        data,
+        col_map,
+        config,
+        mode,
+        rows,
+        baseline,
+        time_anchor,
     };
-    if config.frailty.is_active()
-        && matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull
-        )
-    {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "frailty is not supported for transformation/weibull survival models"
-                .to_string(),
-        }
-        .into());
-    }
-    if config.frailty.is_active() && survival_mode == SurvivalLikelihoodMode::LocationScale {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "config.frailty is not implemented for survival-likelihood=location-scale"
-                .to_string(),
-        }
-        .into());
-    }
-    if effective_timewiggle.is_some()
-        && matches!(
-            survival_mode,
-            SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-        )
-    {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "timewiggle is not implemented for latent survival/binary likelihoods"
-                .to_string(),
-        }
-        .into());
-    }
-    let latent_loading = if matches!(
-        survival_mode,
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
-    ) {
-        let frailty = &config.frailty;
-        Some(latent_hazard_loading(
-            frailty,
-            "workflow latent survival/binary",
-        )?)
-    } else {
-        None
-    };
-
-    // SMS owns baseline theta inside its one joint LAML chart. Freeze the
-    // complete prepared time stack exactly once so a baseline probe can move
-    // only the three offset channels, never designs, knots, penalties, or the
-    // feasibility cone.
-    let marginal_slope_time_state = if survival_mode == SurvivalLikelihoodMode::MarginalSlope {
-        let prepared = prepare_survival_time_stack(
-            &age_entry,
-            &age_exit,
-            &baseline_cfg,
-            SurvivalLikelihoodMode::MarginalSlope,
-            None,
-            time_anchor,
-            exact_derivative_guard,
-            &time_build,
-            effective_timewiggle.as_ref(),
-            None,
-        )?;
-        let baseline_hyper = match baseline_cfg.target {
-            SurvivalBaselineTarget::Linear => SurvivalMarginalSlopeBaselineHyperSpec::Linear {
-                config: baseline_cfg.clone(),
-            },
-            _ => SurvivalMarginalSlopeBaselineHyperSpec::Nonlinear {
-                chart: SurvivalMarginalSlopeFrozenOffsetChart::new(
-                    &age_entry,
-                    &age_exit,
-                    &baseline_cfg,
-                    &prepared.eta_offset_entry,
-                    &prepared.eta_offset_exit,
-                    &prepared.derivative_offset_exit,
-                )?,
-            },
-        };
-        Some((prepared, baseline_hyper))
-    } else {
-        None
-    };
-
-    // A location-scale fit prepares its time stack once, at the configured
-    // baseline, and freezes everything but the three offset channels. A
-    // nonlinear baseline's shape θ then moves only those offsets through a
-    // frozen chart, and the fit's outer optimizer selects θ together with ρ on
-    // the one LAML criterion (#3413).
-    let build_location_scale_request = || {
-        let prepared = prepare_survival_time_stack(
-            &age_entry,
-            &age_exit,
-            &baseline_cfg,
-            SurvivalLikelihoodMode::LocationScale,
-            Some(&survival_inverse_link),
-            time_anchor,
-            exact_derivative_guard,
-            &time_build,
-            effective_timewiggle.as_ref(),
-            None,
-        )?;
-        let baseline_chart = match baseline_cfg.target {
-            SurvivalBaselineTarget::Linear => None,
-            _ => Some(SurvivalLocationScaleBaselineChart::new(
-                &age_entry,
-                &age_exit,
-                &baseline_cfg,
-                &survival_inverse_link,
-                &prepared.eta_offset_entry,
-                &prepared.eta_offset_exit,
-                &prepared.derivative_offset_exit,
-            )?),
-        };
-        let time_block = TimeBlockInput {
-            design_entry: prepared.time_design_entry.clone(),
-            design_exit: prepared.time_design_exit.clone(),
-            design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-            offset_entry: prepared.eta_offset_entry.clone(),
-            offset_exit: prepared.eta_offset_exit.clone(),
-            derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-            penalties: prepared.time_penalties.clone(),
-            nullspace_dims: prepared.time_nullspace_dims.clone(),
-            initial_log_lambdas: prepared.time_initial_log_lambdas.clone(),
-            initial_beta: None,
-        };
-        let spec = SurvivalLocationScaleTermSpec {
-            age_entry: age_entry.clone(),
-            age_exit: age_exit.clone(),
-            event_target: event.clone(),
-            weights: weights.clone(),
-            inverse_link: survival_inverse_link.clone(),
-            derivative_guard: exact_derivative_guard,
-            time_block,
-            thresholdspec: termspec.clone(),
-            log_sigmaspec: log_sigmaspec.clone(),
-            threshold_offset: threshold_offset.clone(),
-            log_sigma_offset: log_sigma_offset.clone(),
-            threshold_template: threshold_template.clone(),
-            log_sigma_template: log_sigma_template.clone(),
-            timewiggle_block: prepared.timewiggle_block,
-            linkwiggle_block: None,
-            baseline_chart,
-            cache_session: None,
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: Vec::new(),
-        };
-        Ok::<_, String>(SurvivalLocationScaleFitRequest {
-            data: data.values.view(),
-            spec,
-            wiggle: effective_linkwiggle_cfg.clone(),
-            kappa_options: config.spatial_optimization.clone(),
-        })
-    };
-    let location_scale_collapses_time_warp = || -> Result<bool, WorkflowError> {
-        let request =
-            build_location_scale_request().map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-        crate::survival::location_scale::survival_location_scale_terms_collapse_time_warp(
-            request.data,
-            &request.spec,
-        )
-        .map_err(WorkflowError::from)
-    };
-
-    let build_marginal_slope_request = || {
-        let (prepared, baseline_hyper) = marginal_slope_time_state.as_ref().ok_or_else(|| {
-            "internal error: frozen marginal-slope time state is missing".to_string()
-        })?;
-        let time_p = prepared.time_design_exit.ncols();
-        let time_initial_log_lambdas = prepared.time_initial_log_lambdas.clone();
-        let time_block = TimeBlockInput {
-            design_entry: prepared.time_design_entry.clone(),
-            design_exit: prepared.time_design_exit.clone(),
-            design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-            offset_entry: prepared.eta_offset_entry.clone(),
-            offset_exit: prepared.eta_offset_exit.clone(),
-            derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-            penalties: prepared.time_penalties.clone(),
-            nullspace_dims: prepared.time_nullspace_dims.clone(),
-            initial_log_lambdas: time_initial_log_lambdas,
-            initial_beta: Some(Array1::zeros(time_p)),
-        };
-        Ok::<_, String>(SurvivalMarginalSlopeFitRequest {
-            data: data.values.view(),
-            spec: SurvivalMarginalSlopeTermSpec {
-                age_entry: age_entry.clone(),
-                age_exit: age_exit.clone(),
-                event_target: event.clone(),
-                weights: weights.clone(),
-                z: marginal_z.clone().ok_or_else(|| {
-                    "marginal-slope survival requires z_column in FitConfig".to_string()
-                })?,
-                base_link: marginal_slope_base_link.clone().ok_or_else(|| {
-                    "internal error: marginal-slope base link validation missing".to_string()
-                })?,
-                marginalspec: termspec.clone(),
-                marginal_offset: threshold_offset.clone(),
-                frailty: marginal_slope_frailty.clone().ok_or_else(|| {
-                    "internal error: marginal-slope frailty validation missing".to_string()
-                })?,
-                derivative_guard: exact_derivative_guard,
-                baseline_hyper: baseline_hyper.clone(),
-                time_block,
-                timewiggle_block: prepared.timewiggle_block.clone(),
-                slope_template: slope_template.clone(),
-                slopespec: marginal_slopespec.clone().ok_or_else(|| {
-                    "marginal-slope survival is missing slope spec".to_string()
-                })?,
-                slopespecs: marginal_slopespecs.clone(),
-                slope_offset: log_sigma_offset.clone(),
-                score_warp: marginal_slope_score_warp.clone(),
-                link_dev: marginal_slope_link_dev.clone(),
-                latent_z_policy: config.marginal_slope_latent_policy(),
-                declared_latent_law: config.declared_latent_law_grid()?,
-                score_influence_jacobian: None,
-            },
-            options: blockwise_fit_options(config),
-            kappa_options: config.spatial_optimization.clone(),
-        })
-    };
-
-    let build_latent_survival_request =
-        |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
-            let loading = latent_loading.ok_or_else(|| {
-                "internal error: latent survival loading missing after frailty validation"
-                    .to_string()
-            })?;
-            let prepared = prepare_survival_time_stack(
-                &age_entry,
-                &age_exit,
-                candidate,
-                survival_mode,
-                None,
-                time_anchor,
-                exact_derivative_guard,
-                &time_build,
-                None,
-                Some(loading),
-            )?;
-            // Interval-censored: build the matching time stack at the RIGHT
-            // boundary `R` (the exit slot holds `age_right`, evaluated through the
-            // frozen-knot `time_build_right`). Its exit channel is exactly the
-            // `R`-evaluated design / offset / unloaded mass, which feed the
-            // dedicated `_right` spec fields the kernel consumes for
-            // `log[S(L) − S(R)]`. The `event_target` then marks bracketed rows
-            // (`event >= 1`) with the `LATENT_SURVIVAL_EVENT_INTERVAL` sentinel
-            // and leaves `event < 1` rows right-censored at `L`.
-            let (time_design_right, time_offset_right, unloaded_mass_right, event_target) =
-                if let (Some(age_right), Some(time_build_right)) =
-                    (age_right.as_ref(), time_build_right.as_ref())
-                {
-                    let prepared_right = prepare_survival_time_stack(
-                        &age_entry,
-                        age_right,
-                        candidate,
-                        survival_mode,
-                        None,
-                        time_anchor,
-                        exact_derivative_guard,
-                        time_build_right,
-                        None,
-                        Some(loading),
-                    )?;
-                    if prepared_right.time_design_exit.ncols() != prepared.time_design_exit.ncols()
-                    {
-                        return Err(format!(
-                            "interval-censored right time design has {} columns but the left/exit design has {}; the right boundary basis must share the exit basis columns",
-                            prepared_right.time_design_exit.ncols(),
-                            prepared.time_design_exit.ncols()
-                        ));
-                    }
-                    let event_target = event.mapv(|v| {
-                        if v >= 0.5 {
-                            crate::survival::latent::LATENT_SURVIVAL_EVENT_INTERVAL
-                        } else {
-                            0
-                        }
-                    });
-                    (
-                        Some(prepared_right.time_design_exit.clone()),
-                        Some(prepared_right.eta_offset_exit.clone()),
-                        prepared_right.unloaded_mass_exit.clone(),
-                        event_target,
-                    )
-                } else {
-                    (
-                        None,
-                        None,
-                        Array1::zeros(0),
-                        event.mapv(|v| if v >= 0.5 { 1 } else { 0 }),
-                    )
-                };
-            let time_p = prepared.time_design_exit.ncols();
-            let time_initial_log_lambdas = prepared.time_initial_log_lambdas.clone();
-            let time_block = TimeBlockInput {
-                design_entry: prepared.time_design_entry.clone(),
-                design_exit: prepared.time_design_exit.clone(),
-                design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-                offset_entry: prepared.eta_offset_entry.clone(),
-                offset_exit: prepared.eta_offset_exit.clone(),
-                derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-                penalties: prepared.time_penalties.clone(),
-                nullspace_dims: prepared.time_nullspace_dims.clone(),
-                initial_log_lambdas: time_initial_log_lambdas,
-                initial_beta: Some(Array1::from_elem(time_p, 1e-4)),
-            };
-            Ok::<_, String>(LatentSurvivalFitRequest {
-                data: data.values.view(),
-                spec: LatentSurvivalTermSpec {
-                    age_entry: age_entry.clone(),
-                    age_exit: age_exit.clone(),
-                    event_target,
-                    weights: weights.clone(),
-                    derivative_guard: exact_derivative_guard,
-                    time_block,
-                    time_design_right,
-                    age_right: if time_offset_right.is_some() {
-                        age_right.clone()
-                    } else {
-                        None
-                    },
-                    time_offset_right,
-                    unloaded_mass_entry: prepared.unloaded_mass_entry,
-                    unloaded_mass_exit: prepared.unloaded_mass_exit,
-                    unloaded_mass_right,
-                    unloaded_hazard_exit: prepared.unloaded_hazard_exit,
-                    meanspec: termspec.clone(),
-                    mean_offset: threshold_offset.clone(),
-                    baseline_config: candidate.clone(),
-                },
-                frailty: config.frailty.clone(),
-                options: blockwise_fit_options(config),
-            })
-        };
-
-    let build_latent_binary_request =
-        |candidate: &crate::survival::construction::SurvivalBaselineConfig| {
-            let loading = latent_loading.ok_or_else(|| {
-                "internal error: latent binary loading missing after frailty validation".to_string()
-            })?;
-            let prepared = prepare_survival_time_stack(
-                &age_entry,
-                &age_exit,
-                candidate,
-                survival_mode,
-                None,
-                time_anchor,
-                exact_derivative_guard,
-                &time_build,
-                None,
-                Some(loading),
-            )?;
-            let time_p = prepared.time_design_exit.ncols();
-            let time_initial_log_lambdas = prepared.time_initial_log_lambdas.clone();
-            let time_block = TimeBlockInput {
-                design_entry: prepared.time_design_entry.clone(),
-                design_exit: prepared.time_design_exit.clone(),
-                design_derivative_exit: prepared.time_design_derivative_exit.clone(),
-                offset_entry: prepared.eta_offset_entry.clone(),
-                offset_exit: prepared.eta_offset_exit.clone(),
-                derivative_offset_exit: prepared.derivative_offset_exit.clone(),
-                penalties: prepared.time_penalties.clone(),
-                nullspace_dims: prepared.time_nullspace_dims.clone(),
-                initial_log_lambdas: time_initial_log_lambdas,
-                initial_beta: Some(Array1::from_elem(time_p, 1e-4)),
-            };
-            Ok::<_, String>(LatentBinaryFitRequest {
-                data: data.values.view(),
-                spec: LatentBinaryTermSpec {
-                    age_entry: age_entry.clone(),
-                    age_exit: age_exit.clone(),
-                    event_target: event.mapv(|v| if v >= 0.5 { 1 } else { 0 }),
-                    weights: weights.clone(),
-                    derivative_guard: exact_derivative_guard,
-                    time_block,
-                    unloaded_mass_entry: prepared.unloaded_mass_entry,
-                    unloaded_mass_exit: prepared.unloaded_mass_exit,
-                    meanspec: termspec.clone(),
-                    mean_offset: threshold_offset.clone(),
-                    baseline_config: candidate.clone(),
-                },
-                frailty: config.frailty.clone(),
-                options: blockwise_fit_options(config),
-            })
-        };
-
-    // A location-scale fit selects a nonlinear baseline's θ together with ρ
-    // (#3413), and a latent survival or binary fit selects its baseline chart on
-    // the one LAML criterion (#2714), so the configured baseline is the seed of
-    // every request below. Structural formula validation builds no fit topology
-    // beyond the request metadata, so it skips the collapse check.
-    if !structural_only
-        && baseline_cfg.target != SurvivalBaselineTarget::Linear
-        && survival_mode == SurvivalLikelihoodMode::LocationScale
-        && location_scale_collapses_time_warp()?
-    {
-        // The constant-scale fit replaces its time warp with `−log t` on the
-        // location channel (#892) and reads none of the time block's offsets,
-        // so a target's parameters do not enter its likelihood.
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "survival location-scale: baseline_target='{}' has no parameter in this \
-                 likelihood. With a constant scale and no time wiggle the fit replaces its \
-                 time warp with -log t on the location channel and reads no time offset. \
-                 Drop the target, or fit a scale (noise_formula) or a timewiggle(...) so a \
-                 warp is estimated",
-                crate::survival::construction::survival_baseline_targetname(baseline_cfg.target)
-            ),
-        });
-    }
-
-    let request = match survival_mode {
+    let mut inference_notes = FitNotes::default();
+    let mut unidentified_scalar_terms = Vec::new();
+    let (request, time_basis) = match mode {
         SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {
-            let weibull_seed = if survival_mode == SurvivalLikelihoodMode::Weibull
-                && effective_timewiggle.is_none()
-            {
-                let scale = config
-                    .baseline_scale
-                    .unwrap_or_else(|| positive_survival_time_seed(&age_exit));
-                let shape = config.baseline_shape.unwrap_or(1.0);
-                if !scale.is_finite() || scale <= 0.0 || !shape.is_finite() || shape <= 0.0 {
-                    return Err(WorkflowError::InvalidConfig {
-                        reason:
-                            "weibull survival fit requires finite positive baseline_scale and baseline_shape"
-                                .to_string(),
-                    }
-                    .into());
-                }
-                Some((scale, shape))
-            } else {
-                None
-            };
-            FitRequest::SurvivalTransformation(SurvivalTransformationFitRequest {
-                data: data.values.view(),
-                spec: SurvivalTransformationTermSpec {
-                    age_entry: age_entry.clone(),
-                    age_exit: age_exit.clone(),
-                    event_target: event_codes.clone(),
-                    weights: weights.clone(),
-                    covariate_spec: termspec.clone(),
-                    covariate_offset: threshold_offset.clone(),
-                    baseline_cfg,
-                    likelihood_mode: survival_mode,
-                    time_anchor,
-                    time_build: time_build.clone(),
-                    timewiggle: effective_timewiggle.clone(),
-                    weibull_seed,
-                    penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
-                },
-                persistent_warm_start_store: config.persistent_warm_start_store.clone(),
-            })
+            model.transformation(&mut inference_notes)?
         }
         SurvivalLikelihoodMode::LocationScale => {
-            FitRequest::SurvivalLocationScale(build_location_scale_request()?)
+            model.location_scale(structural_only, &mut inference_notes)?
         }
         SurvivalLikelihoodMode::MarginalSlope => {
-            FitRequest::SurvivalMarginalSlope(build_marginal_slope_request()?)
+            model.marginal_slope(&mut inference_notes, &mut unidentified_scalar_terms)?
         }
-        SurvivalLikelihoodMode::Latent => {
-            FitRequest::LatentSurvival(build_latent_survival_request(&baseline_cfg)?)
-        }
-        SurvivalLikelihoodMode::LatentBinary => {
-            FitRequest::LatentBinary(build_latent_binary_request(&baseline_cfg)?)
+        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => {
+            model.latent(&mut inference_notes)?
         }
     };
-
     Ok(MaterializedModel {
         request,
         inference_notes,
         unidentified_scalar_terms,
-        survival_time_basis: Some(
-            crate::survival::construction::SavedSurvivalTimeBasis::from_build(
-                &time_build,
-                time_anchor,
-            ),
-        ),
+        survival_time_basis: Some(time_basis),
     })
 }
 
@@ -1348,7 +1039,7 @@ mod survival_only_setting_routing_tests {
             (
                 "time_basis is read only",
                 FitConfig {
-                    time_basis: "bspline".to_string(),
+                    time_basis: "linear".to_string(),
                     ..FitConfig::default()
                 },
             ),

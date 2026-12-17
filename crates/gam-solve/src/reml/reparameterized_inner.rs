@@ -236,6 +236,7 @@ pub fn assemble_reparameterized_inner<'dp>(
     let (det1, det2) = pld.rho_derivatives(ctx.penalties_embedded, ctx.lambdas);
     let penalty_logdet = PenaltyLogdetDerivs {
         value: pld.value(),
+        value_error: pld.value_error(),
         first: det1,
         second: Some(det2),
     };
@@ -284,12 +285,10 @@ fn max_abs_orthogonality_defect(qs: &Array2<f64>) -> f64 {
 /// correction, and conjugates the result forward (`Qsᵀ · C · Qs`). Because
 /// `Qs` is orthogonal this preserves every trace exactly.
 ///
-/// The wrapper deliberately does **not** forward the family fast-path hooks
-/// (`scalar_glm_ingredients`, `outer_hessian_derivative_kernel`,
-/// `family_outer_hessian_operator`): those operators live in the raw frame and
-/// cannot be reused verbatim in the transformed frame. Leaving them at their
-/// `None` defaults routes the evaluator through the dense/operator correction
-/// methods this wrapper *does* conjugate, keeping the transformed assembly
+/// The wrapper deliberately does **not** forward `scalar_glm_ingredients`: they
+/// live in the raw frame and cannot be reused verbatim in the transformed frame.
+/// Leaving them at their `None` default routes the evaluator through the
+/// correction methods this wrapper *does* conjugate, keeping the transformed assembly
 /// self-consistent (correctness over the raw-frame fast path, per #2331 — all
 /// consumptions are value-invariant traces).
 struct ConjugatedDerivProvider<'dp> {

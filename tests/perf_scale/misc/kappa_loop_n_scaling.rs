@@ -1,31 +1,7 @@
-//! Measurement: is the spatial length-scale (κ) outer loop n-independent?
-//!
-//! The #1033b Chebyshev-in-ψ Gram tensor (`solver/psi_gram_tensor.rs`) makes
-//! every κ-trial inside the spatial length-scale optimizer cost O(D²k²) — free
-//! of the sample size n — by pre-expanding the conditioned design's Gram into a
-//! certified polynomial in ψ = log κ. Only the *one-time* tensor build and the
-//! *final* PIRLS assembly remain O(n). So as n grows, the wall-clock spent
-//! inside the κ outer loop (beyond the single final fit) should stay roughly
-//! flat rather than scaling with n.
-//!
-//! This harness isolates per-callback κ-trial cost through the optimizer's
-//! structured `KAPPA-PHASE-SUMMARY` counters. Those counters start after the
-//! one-time tensor setup / cold realization pass and report cost/eval/EFS trial
-//! callback totals plus call counts.
-//!
-//! **#1868 deterministic gate.** The hard assertions no longer read a noisy
-//! wall-clock per-callback *ratio* (which needed a ~320× n lever to rise above
-//! shared-node timing jitter, and whose 320k rung took ~2.2 h to run — the O(n)
-//! loop being itself what made the large-n rungs slow). Instead they read the
-//! exact-integer `nfree_skip_row_touches` counter: the number of length-`n`
-//! row-element touches the Gaussian inner synthesis performed on the #1033
-//! n-free κ-trial *skip* path. The architectural invariant (#1033: "an in-window
-//! hyperparameter trial touches only k×k objects") is literally `touches == 0`,
-//! at every n. Paired with the `slow_path_resets` soundness gate (which pins the
-//! *design re-realization* O(n) lane off), this deterministically certifies BOTH
-//! O(n) lanes of a κ trial are zero — verifiable in milliseconds at small n,
-//! because an integer that must be 0 cannot hide an O(n) term behind a small
-//! constant. Wall-clock is retained only as a report-only secondary signal.
+//! The spatial length-scale (κ) search converges on a 1-D hybrid Duchon Gaussian
+//! fit at every sample size from 600 to 16,000, and on the per-axis route at 600.
+//! Each fit carries the certificate of its outer optimum (gam#2760) and follows
+//! the curve it was given.
 
 use gam::{
     FitRequest, FitResult, StandardFitRequest,
@@ -36,16 +12,14 @@ use gam::{
     estimate::FitOptions,
     smooth::{
         ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, SpatialLengthScaleOptimizationOptions,
-        SpatialLengthScaleOptimizationTiming, TermCollectionSpec,
+        TermCollectionSpec,
     },
     types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink},
 };
 use ndarray::{Array1, Array2};
 use std::time::Instant;
 
-/// 1-D isotropic Gaussian-identity spatial fixture — exactly the tensor-eligible
-/// path (`coord_dim == 1`, Gaussian + identity link). Deterministic truth keeps
-/// this a geometry/timing check, not a stochastic power test.
+/// A noiseless `sin(t)` on a uniform grid.
 fn simulate_1d_gaussian(n: usize) -> (Array2<f64>, Array1<f64>) {
     let mut x = Array2::<f64>::zeros((n, 1));
     let mut y = Array1::<f64>::zeros(n);
@@ -59,29 +33,6 @@ fn simulate_1d_gaussian(n: usize) -> (Array2<f64>, Array1<f64>) {
 }
 
 fn spec_1d(aniso: bool) -> TermCollectionSpec {
-    // 1-D Gaussian HYBRID DUCHON (length_scale=Some) — the basis on which the
-    // #1033 n-free κ lane is COMPLETE: the value-lane PsiGramTensor attaches AND
-    // `supports_nfree_penalty_rekey()` is true (Duchon metadata re-keys S(ψ)
-    // exactly n-free from the frozen centers/collocation points), so the design-
-    // realization skip fires and the BFGS-routing arm (#1033 b437d9ff2) engages.
-    //
-    // NOT Matérn: the realized Matérn design carries the operator-triplet penalty
-    // (mass/tension/stiffness). The n-free re-key CAN in fact reproduce that triplet
-    // byte-exactly across ψ (the #1274 gate
-    // `matern_2d_nfree_penalty_rekey_is_byte_exact_but_design_skip_is_not_admitted`
-    // pins this to <1e-10), so the historical "the re-key cannot reproduce the
-    // operator triplet" rationale was wrong. The real reason Matérn is excluded from
-    // `supports_nfree_penalty_rekey` (the #1033 6a5a2e1 re-admission was reverted by
-    // feb0eb50b, #1274) is twofold: (1) the #1264 `reduced_basis_equal` design-skip
-    // gate refuses Matérn's rotating collocation geometry, so the O(n) design re-
-    // realization still fires per trial even with the penalty re-keyed — no speed
-    // win; and (2) re-admitting Matérn perturbs the selected fit enough to miss the
-    // truth-recovery bar (the `matern_nu_sweep_uniform_quality_on_sin1` probe goes
-    // slower AND fails when Matérn is admitted). So Matérn stays on the exact slow
-    // re-key path. Measuring n-independence on Matérn would test a basis the n-free
-    // architecture intentionally does NOT cover. This is exactly the config the
-    // passing bit-identity gate `psi_gram_tensor_fast_path_skips_n_row_lane_and_
-    // matches_streamed` uses to exercise the armed skip.
     TermCollectionSpec {
         linear_terms: vec![],
         random_effect_terms: vec![],
@@ -98,9 +49,8 @@ fn spec_1d(aniso: bool) -> TermCollectionSpec {
                     power: 1.0,
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: SpatialIdentifiability::default(),
-                    // None routes the isotropic κ optimizer (the n-free-arming
-                    // case); Some(_) routes the per-axis (anisotropic) optimizer
-                    // even for a single axis — the discriminator under test.
+                    // None routes the isotropic κ optimizer; Some(_) routes the
+                    // per-axis optimizer even for a single axis.
                     aniso_log_scales: if aniso { Some(vec![0.0]) } else { None },
                     operator_penalties: DuchonOperatorPenaltySpec {
                         mass: OperatorPenaltySpec::Active {
@@ -124,7 +74,6 @@ fn spec_1d(aniso: bool) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -132,336 +81,94 @@ fn spec_1d(aniso: bool) -> TermCollectionSpec {
 
 fn fit_options() -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         compute_inference: false,
-        skip_rho_posterior_inference: false,
         max_iter: 30,
-        tol: 1e-6,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 
-/// Outcome of one fit attempt: whole-fit wall-clock plus the internal κ-trial
-/// timing when κ optimization actually ran. The κ timing excludes the one-time
-/// tensor/cold setup pass by construction; it is the object #1033 accepts on.
-#[derive(Clone, Copy, Debug)]
-struct FitTiming {
-    wall_s: f64,
-    kappa_timing: Option<SpatialLengthScaleOptimizationTiming>,
-}
-
-impl FitTiming {
-}
-
-/// Outcome of one fit attempt: either timings (converged) or the failure reason
-/// string (so the diagnostic can tabulate instead of aborting).
-fn run_fit(n: usize, kappa_enabled: bool, aniso: bool) -> Result<FitTiming, String> {
+/// The outer certificate of one converged fit that follows `sin(t)`, or what is
+/// wrong with it, so the test can tabulate every cell before it asserts. The fit has three active
+/// penalties and κ, so an outer coordinate always exists and a missing
+/// certificate is a defect.
+fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
     let (x, y) = simulate_1d_gaussian(n);
-    let weights = Array1::ones(n);
-    let offset = Array1::zeros(n);
-    let kappa_options = SpatialLengthScaleOptimizationOptions {
-        enabled: kappa_enabled,
-        // The production budget: a hand cap of 15 here let the joint stage
-        // report an iteration-budget stop as a refusal once the derived ρ
-        // domain (#2812) gave its walk more room than the old ±12 box did.
-        max_outer_iter: if kappa_enabled {
-            SpatialLengthScaleOptimizationOptions::default().max_outer_iter
-        } else {
-            1
-        },
-        rel_tol: 1e-5,
-    };
-
-    let t0 = Instant::now();
+    let truth = y.clone();
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
-        weights: std::sync::Arc::new(weights),
-        offset: std::sync::Arc::new(offset),
+        weights: std::sync::Arc::new(Array1::ones(n)),
+        offset: std::sync::Arc::new(Array1::zeros(n)),
         spec: spec_1d(aniso),
         family: LikelihoodSpec::new(
             ResponseFamily::Gaussian,
             InverseLink::Standard(StandardLink::Identity),
         ),
         options: fit_options(),
-        kappa_options,
+        kappa_options: SpatialLengthScaleOptimizationOptions {
+            enabled: true,
+            rel_tol: 1e-5,
+            ..Default::default()
+        },
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .map_err(|e| format!("{e:?}"))?;
-    let dt = t0.elapsed().as_secs_f64();
-
-    match result {
-        FitResult::Standard(s) => {
-            if !s.fit.beta.iter().all(|v: &f64| v.is_finite()) {
-                return Err("non-finite coefficients".to_string());
-            }
-            // Non-degeneracy guard (#1033): the n-free κ path must not pass the
-            // timing gate by collapsing to a trivially-cheap degenerate fit (an
-            // all-zero / fully-flattened smooth is fast but wrong). The target
-            // `y = sin(t)` has unit-order amplitude, so a smooth that actually
-            // tracks it has a non-trivial coefficient norm. A collapsed fit would
-            // shrink β to ≈0. This is a coarse tripwire against a "fast because
-            // wrong" optimum; the principled κ-optimum/fit-quality oracle is the
-            // separate mgcv/truth-recovery quality suite (gam_duchon_1d_matches_
-            // mgcv_ds, gam_matern_smooth_recovers_truth).
-            let beta_norm = s.fit.beta.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if kappa_enabled && beta_norm < 1e-3 {
-                return Err(format!(
-                    "κ fit collapsed to a near-zero smooth (‖β‖={beta_norm:.3e}); the \
-                     n-free outer loop must recover the sin(t) signal, not a fast \
-                     degenerate optimum"
-                ));
-            }
-            Ok(FitTiming {
-                wall_s: dt,
-                kappa_timing: s.kappa_timing,
-            })
-        }
-        _ => Err("expected Standard fit result".to_string()),
+    let FitResult::Standard(s) = result else {
+        return Err("expected Standard fit result".to_string());
+    };
+    // A search that ends at a flat curve or a line has a certificate too. The best line misses
+    // `sin(t)` by 0.9 here; a cubic spline on 12 even knots by (5/384)·h⁴ = 1.2e-3.
+    let errors = s.design.design.to_dense().dot(&s.fit.beta) - &truth;
+    let worst = errors.iter().fold(0.0_f64, |top, error| top.max(error.abs()));
+    if !errors.iter().all(|error| error.abs() <= 1e-2) {
+        return Err(format!("the fit misses sin(t) by {worst:.3e}"));
     }
+    let certificate = s
+        .fit
+        .convergence_evidence()
+        .outer_certificate()
+        .ok_or("the fit carries no certificate of its outer optimum")?;
+    Ok(format!(
+        "misses sin(t) by {worst:.1e} V={:?} rho={:?} outer_iters={} | {}",
+        s.fit.reml_score(),
+        s.fit.log_lambdas.to_vec(),
+        s.fit.outer_iterations,
+        certificate.summary(),
+    ))
 }
 
-fn run_kappa_trial_seconds(n: usize, aniso: bool) -> Result<FitTiming, String> {
-    let timing = run_fit(n, true, aniso)?;
-    if timing.kappa_timing.is_none() {
-        return Err("κ optimizer did not report internal trial timing".to_string());
-    }
-    Ok(timing)
-}
-
-/// Diagnostic: which 1-D Gaussian κ configuration actually converges? Isolates
-/// the optimizer path (isotropic-analytic vs per-axis), so a non-convergence
-/// can be attributed to a real gradient/optimizer defect rather than a boundary
-/// solution or a bad fixture.
+/// Every rung crosses the regime where the scalar-ρ incumbent used to fall
+/// outside the joint search's box, and the larger ones the regime where the
+/// gradient's rounding used to exceed its bound (gam#2760).
 #[test]
-fn kappa_iso_1d_convergence_diagnostic() {
-    let n = 600usize;
-    let configs: [(&str, bool); 2] = [("iso  ", false), ("aniso", true)];
-    eprintln!("[kappa-diag] n={n}  (1-D hybrid Duchon, Gaussian-identity, single penalty)");
-    let mut outcomes = Vec::new();
-    for (label, aniso) in configs {
-        let r = run_fit(n, true, aniso);
-        match &r {
-            Ok(timing) => eprintln!("[kappa-diag] {label}: CONVERGED in {:.3}s", timing.wall_s),
-            Err(reason) => eprintln!("[kappa-diag] {label}: FAILED — {reason}"),
-        }
-        outcomes.push((label, r));
-    }
-    // GATED as of gam#2760. This was report-only with the note "the follow-up
-    // measurement/fix lands once the converging path is known"; it is known.
-    //
-    // Why this is the right gate for the #2760 root causes, from an angle the
-    // n-ladder does not cover. At `n = 600` the scalar-ρ incumbent already puts
-    // 4 of 5 coordinates below `−JOINT_RHO_BOUND`, so the pre-#2760 box pasted
-    // its lower wall onto them. The one red cell was then the isotropic route
-    // under a hand-set `[1e-2, 1e2]` length-scale window, on which the ψ-Gram
-    // surrogate armed: it refused at `|Pg| = 7.011e-2` against `4.168e-2` after
-    // a `StepSizeTooSmall` line search at 14 iterations. That window is gone
-    // (#2902): the κ box is derived from the point cloud, so the cells now differ
-    // only in which optimizer routes the ψ block, and a regression of either
-    // root cause on that route turns a cell red here in seconds — long before
-    // the 16k ladder rung would notice.
-    for (label, outcome) in &outcomes {
-        assert!(
-            outcome.is_ok(),
-            "[kappa-diag] {label}: the 1-D Gaussian κ fit must converge at n={n} on every \
-             optimizer route; it refused with {:?}. \
-             This cell was red before gam#2760 whenever the joint ρ box pinned the graded \
-             incumbent on its own wall, or the certified n-free ψ-Gram surrogate was still \
-             the measure at certification time.",
-            outcome.as_ref().err(),
-        );
-    }
-    eprintln!(
-        "[kappa-diag] all {} configurations converged",
-        outcomes.len()
-    );
-}
-
-/// Pin the sample-size threshold at which the isotropic-analytic κ optimizer
-/// tips from converging to non-converging on the *same* well-conditioned 1-D
-/// Duchon Gaussian fixture (gentle `y=sin(t)`, 12 centers, single penalty).
-/// n=600 converges; earlier runs showed n=1000 failing with a stuck
-/// `grad_norm≈1.9e3`. This sweep brackets the transition so the defect report
-/// carries an exact reproducer.
-///
-/// GATED as of gam#2760, for the same reason as
-/// `kappa_iso_1d_convergence_diagnostic`: the transition it was written to
-/// bracket is gone, so "the printed sweep is the deliverable" no longer buys
-/// anything a pass/fail would not. There IS no threshold now — 600, 800, 1000
-/// and 1200 all converge — and that sentence is the claim worth defending. It
-/// is a cheap and sharp one: this sweep runs four fits in seconds, and each of
-/// them crosses the regime where the scalar-ρ incumbent falls outside the joint
-/// ±12 prior, so a regression of that #2760 root cause reappears here as a rung
-/// going red rather than as a wall-clock mystery at 16k.
-#[test]
-fn kappa_iso_1d_n_threshold_sweep() {
-    eprintln!("[kappa-nthresh] iso-1D hybrid Duchon, Gaussian, single penalty");
+fn kappa_search_converges_with_a_certificate_at_every_sample_size() {
     let mut refusals = Vec::new();
-    for &n in &[600usize, 800, 1000, 1200] {
-        match run_fit(n, true, false) {
-            Ok(timing) => eprintln!(
-                "[kappa-nthresh] n={n:>5}: CONVERGED in {:.1}s",
-                timing.wall_s
-            ),
-            Err(reason) => {
-                eprintln!("[kappa-nthresh] n={n:>5}: FAILED — {reason}");
-                refusals.push((n, reason));
-            }
+    for (n, aniso) in [
+        (600, false),
+        (600, true),
+        (800, false),
+        (1_000, false),
+        (1_200, false),
+        (2_000, false),
+        (4_000, false),
+        (8_000, false),
+        (16_000, false),
+    ] {
+        let start = Instant::now();
+        let outcome = certified_fit(n, aniso);
+        eprintln!(
+            "[kappa-ladder] n={n:>6} aniso={aniso} ({:.1}s) {outcome:?}",
+            start.elapsed().as_secs_f64()
+        );
+        if let Err(reason) = outcome {
+            refusals.push(format!("n={n} aniso={aniso}: {reason}"));
         }
     }
     assert!(
         refusals.is_empty(),
-        "[kappa-nthresh] the iso-1D κ fit must converge at every rung of this sweep — there is \
-         no sample-size threshold left to bracket. Refused at: {:?}",
-        refusals.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        "the κ search must converge against its own stationarity bound at every sample size; \
+         refused at:\n  - {}",
+        refusals.join("\n  - ")
     );
 }
-
-/// #1033 MICRO read (2 points, n=1k vs 2k): the smallest discriminant of
-/// n-independence. Per-callback cost flat ⇒ n-free; tracking the 2× n ⇒ O(n).
-/// Finishes in seconds — a development-loop probe, NOT the close gate (the full
-/// 1k→16k/320k ladders are). No bar tightening here vs the headline ≤8× / flat
-/// reset contract; this just surfaces the ratio fast.
-/// Minimal stderr logger so the #1033 `[NFREE-RESET ...]` info diagnostics
-/// emitted by the solver's reset lanes surface in the micro probe's output. Only
-/// forwards records whose message starts with `[NFREE-RESET` to keep the trace
-/// readable; everything else is dropped. Installed once per test process (nextest
-/// isolates test binaries per process, so `set_logger` cannot race).
-struct NfreeResetLogger {
-    file: std::sync::Mutex<std::fs::File>,
-}
-impl log::Log for NfreeResetLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-    fn log(&self, record: &log::Record) {
-        use std::io::Write;
-        let msg = format!("{}", record.args());
-        if msg.starts_with("[NFREE-RESET")
-            || msg.starts_with("[KAPPA-PHASE-SUMMARY")
-            || msg.starts_with("[KAPPA-PHASE-PRIME")
-            || msg.starts_with("[KAPPA-PHASE-FLOOR")
-            || msg.starts_with("[KAPPA-PHASE-CEIL")
-        {
-            if let Ok(mut f) = self.file.lock() {
-                // A logger cannot log its own write failure without recursing,
-                // so the trace file losing a record is reported on stderr.
-                if let Err(error) = writeln!(f, "{msg}").and_then(|()| f.flush()) {
-                    eprintln!("[nfree-trace] dropped a record: {error}");
-                }
-            }
-        }
-    }
-    fn flush(&self) {
-        if let Ok(mut f) = self.file.lock() {
-            use std::io::Write;
-            if let Err(error) = f.flush() {
-                eprintln!("[nfree-trace] flush failed: {error}");
-            }
-        }
-    }
-}
-
-static NFREE_RESET_LOGGER: std::sync::OnceLock<NfreeResetLogger> = std::sync::OnceLock::new();
-
-fn install_nfree_reset_logger() {
-    // Route the solver's `[NFREE-RESET ...]` info diagnostics to a file
-    // (`nfree_trace.log` in the process temp directory, which honours TMPDIR),
-    // bypassing nextest's stdout/stderr buffering which silently drops the early
-    // reset-time records. Idempotent: the `OnceLock` + `set_logger`
-    // error-swallow make repeated calls safe.
-    let logger = NFREE_RESET_LOGGER.get_or_init(|| {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(std::env::temp_dir().join("nfree_trace.log"))
-            .expect("open nfree trace log");
-        NfreeResetLogger {
-            file: std::sync::Mutex::new(file),
-        }
-    });
-    // Losing the race to an already-installed logger is the documented
-    // idempotent path and carries nothing to report.
-    drop(log::set_logger(logger));
-    log::set_max_level(log::LevelFilter::Debug);
-}
-
-#[test]
-fn zzz_diag_n16000_reset_reasons() {
-    install_nfree_reset_logger();
-    let aniso = false;
-    // Warm-up only — a failure here must not fail the diagnostic, but it
-    // explains any oddity in the 16k timings below, so say so.
-    if let Err(error) = run_fit(1000, true, aniso) {
-        eprintln!("[diag-16k] warm-up fit failed: {error}");
-    }
-    let r = run_kappa_trial_seconds(16_000, aniso).unwrap_or_else(|reason| {
-        // The refusal text carries |Pg|, its bound, the rung, the rail tests and a
-        // rho checkpoint. A bare `.unwrap()` buries all of it in a panic payload,
-        // where a capture filter can drop it and leave a panic with no reason --
-        // indistinguishable from an unexplained crash. The warm-up above already
-        // uses this form; match it.
-        panic!("[diag-16k] n=16000 kappa trial failed: {reason}")
-    });
-    let t = r.kappa_timing.unwrap();
-    eprintln!(
-        "[diag-16k] resets={} miss(shape/value/grad/pen/rev)={}/{}/{}/{}/{}",
-        t.slow_path_resets,
-        t.nfree_miss_shape,
-        t.nfree_miss_value,
-        t.nfree_miss_gradient,
-        t.nfree_miss_penalty,
-        t.nfree_miss_revision,
-    );
-}
-
-// #1033 acceptance gate, split PER-`n` so each rung has its own nextest
-// slow-timeout budget (the former single monolithic `#[test]` ran all three
-// fits serially and the 16k rung could push the whole function past the 600s
-// SIGKILL, making the deterministic `touches == 0` assertion structurally
-// unreachable in the standard shard). The `touches == 0` integer gate already
-// pins n-independence EXACTLY at each individual n — a value that must be 0
-// cannot hide a linear term behind a constant — so the multi-point ladder was
-// never load-bearing for the hard assertion; it fed only a report-only
-// wall-clock trend (preserved in `_fast_ladder`). Two points (1k, 16k) already
-// pin the exact n-independence; the 4k rung is kept as an interior witness.
-
-// ───────────────────────── GLM (non-Gaussian) κ-loop ─────────────────────────
-//
-// The Gaussian-identity κ loop is FULLY n-free: it takes the design-revision
-// skip (`skip_design_realization`) so the design is never re-realized, and the
-// inner solve reads `XᵀWX(ψ)`/`XᵀWz(ψ)` straight from the n-free `PsiGramTensor`.
-//
-// The GLM (Poisson/Binomial/Gamma/NB) κ loop is a DIFFERENT, weaker lane and is
-// NOT n-independent by construction. `skip_design_realization` is gated on the
-// Gaussian `PsiGramTensor` covering ψ; a GLM fit installs no such tensor, so
-// every κ trial still runs `ensure_theta` → `apply_log_kappa`, re-realizing the
-// O(n·k) design. What the GLM lane DOES save is the per-trial Gram RE-STREAM:
-// the certified frozen-weight (`FrozenWeightGramTensor`) serves the first-Fisher
-// `XᵀWX(ψ)` n-free (O(D·k²) instead of O(n·k²)) whenever the warm-β Fisher
-// weights are within drift tolerance. So the GLM per-trial cost drops from
-// O(n·k²) to O(n·k) — Gram-reduced, but still O(n) through the design realize.
-//
-// Therefore a ≤8× n-INDEPENDENCE gate would be ARCHITECTURALLY FALSE on GLM. The
-// honest GLM measurement is this REPORT-ONLY ladder: it documents the residual
-// O(n·k) design-realization floor and exercises the frozen-W Gram lane (and the
-// #1033 per-trial Fisher-weight memo). The only hard assertion is a SUPER-LINEAR
-// catastrophe tripwire — if the frozen-W Gram lane stops firing, the per-trial
-// cost reverts to O(n·k²) and the per-callback ratio would track ~n_ratio² (way
-// past the design-realize O(n) floor); the tripwire catches exactly that
-// regression without pretending the GLM lane is n-free.
-

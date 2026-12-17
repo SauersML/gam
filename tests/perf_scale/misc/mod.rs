@@ -1,13 +1,5 @@
+mod event_history_scaling;
 mod kappa_loop_n_scaling;
-mod kappa_loop_n_scaling_ladder_probe;
-mod large_scale_accuracy_sweep;
 mod large_scale_ctn_bootstrap_repro;
 mod large_scale_perf_benchmark;
-mod pairwise_reduce_reproducibility;
-mod parallelism_pool_size_fit_invariance_1045;
-mod resource_policy_auto_strict;
 mod rho_outer_loop_n_scaling;
-mod rho_posterior_tier0_real_fit;
-mod row_metric_contract;
-mod sparse_dense_imbalance_diagnose;
-mod trust_region_step_is_radius_bounded;

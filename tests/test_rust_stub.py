@@ -48,10 +48,12 @@ def test_imported_package_ships_its_type_information() -> None:
 
 
 def test_stub_matches_the_compiled_module(tmp_path: Path) -> None:
-    # stubtest resolves both the runtime module and its stub from the working
-    # directory, so running it next to the imported package checks the pair a
-    # user gets. An empty config keeps the repo's mypy settings (and its
-    # ``files`` list) out of the comparison.
+    # stubtest imports the module and finds its stub through the interpreter's
+    # own search path, so an empty working directory checks the installed pair a
+    # user gets. Running it inside site-packages would put every installed
+    # package ahead of the standard library's stubs, and mypy refuses that. An
+    # empty config keeps the repo's mypy settings (and its ``files`` list) out
+    # of the comparison.
     empty_config = tmp_path / "mypy.ini"
     empty_config.write_text("[mypy]\n", encoding="utf-8")
     result = _run(
@@ -60,6 +62,6 @@ def test_stub_matches_the_compiled_module(tmp_path: Path) -> None:
         "gamfit._rust",
         "--mypy-config-file",
         str(empty_config),
-        cwd=_PACKAGE_DIR.parent,
+        cwd=tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr

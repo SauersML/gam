@@ -2,30 +2,20 @@ use std::sync::Arc;
 
 use super::deviation_runtime::{AnchorComponentTag, InstalledFlexBlock};
 use super::family::BernoulliMarginalSlopeFamily;
-use super::hessian_paths::{
-    block_slices, new_cell_moment_cache_stats, new_cell_moment_lru_cache, primary_slices,
-};
+use super::hessian_paths::{block_slices, primary_slices};
 use super::{DeviationRuntime, LatentMeasureKind};
 use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
 use gam_linalg::matrix::DesignMatrix;
+use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 use gam_problem::InverseLink;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
 
-/// Exact saved-row geometry in the full local primary frame
-/// `[marginal eta, slope, score-warp coefficients..., link-deviation
-/// coefficients...]`.
-#[derive(Clone, Debug)]
-pub struct BernoulliMarginalSlopeSavedAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-    pub coordinate_values: Array1<f64>,
-}
-
-/// Row-aligned replay of the fitted Bernoulli marginal-slope likelihood.
-#[derive(Clone, Debug)]
+/// Replay of the fitted Bernoulli marginal-slope likelihood.
 pub struct BernoulliMarginalSlopeSavedAloReplay {
-    pub rows: Vec<BernoulliMarginalSlopeSavedAloRowGeometry>,
+    /// A row's likelihood in the full local primary frame `[marginal eta, slope, residual
+    /// coefficients..., score-warp coefficients..., link-deviation coefficients...]`.
+    pub row: AloRowProgram,
     /// Width of the residual repair block (gam#2924); its coordinates follow
     /// the slope coordinate and precede the flex coordinates.
     pub residual_dimension: usize,
@@ -409,8 +399,6 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         score_warp,
         link_dev,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -451,87 +439,41 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
     }
     family.validate_exact_block_state_shapes(&block_states)?;
 
-    if residual_dimension > 0 {
-        // gam#2924: the saved row geometry lives in the coordinates
-        // (q, slope, β_1..β_K), pulled back from the five-primary residual
-        // kernel with the curvature of its quadratic primary.
-        let width = 2 + residual_dimension;
-        let kern = super::residual_repair_kernel::ResidualDriveKernel::new(
-            family.clone(),
-            block_states.to_vec(),
-        )?;
-        let mut rows = Vec::with_capacity(n);
-        for row in 0..n {
-            let (negative_log_likelihood, nll_score, observed_hessian) =
-                super::residual_repair_kernel::residual_row_geometry(&kern, row)?;
-            if !negative_log_likelihood.is_finite()
-                || nll_score.iter().any(|value| !value.is_finite())
-                || observed_hessian.iter().any(|value| !value.is_finite())
-            {
-                return Err(format!(
-                    "saved BMS ALO residual row {row} returned invalid local geometry: nll={negative_log_likelihood}"
-                ));
-            }
-            let mut coordinate_values = Array1::<f64>::zeros(width);
-            coordinate_values[0] = input.marginal_eta[row];
-            coordinate_values[1] = input.slope[row];
-            if let Some(beta) = input.residual_beta {
-                coordinate_values.slice_mut(ndarray::s![2..]).assign(beta);
-            }
-            rows.push(BernoulliMarginalSlopeSavedAloRowGeometry {
-                nll_score,
-                observed_hessian,
-                coordinate_values,
-            });
+    // Every coefficient past the slope is its own coordinate.
+    let coefficients: Vec<f64> =
+        block_states[2..].iter().flat_map(|state| state.beta.iter().copied()).collect();
+    let (marginal_eta, slope) = (input.marginal_eta.clone(), input.slope.clone());
+    type RowDerivatives = (f64, Array1<f64>, Array2<f64>);
+    let geometry = move |row: usize, derivatives: RowDerivatives| {
+        let (nll, nll_score, observed_hessian) = derivatives;
+        if !nll.is_finite() {
+            return Err(format!("saved BMS ALO row {row} has negative log-likelihood {nll}"));
         }
-        return Ok(BernoulliMarginalSlopeSavedAloReplay {
-            rows,
-            residual_dimension,
-            score_warp_dimension,
-            link_deviation_dimension,
-        });
-    }
-
-    let mut rows = Vec::with_capacity(n);
-    for row in 0..n {
-        let row_context = family.build_row_exact_context(row, &block_states, None)?;
-        let (negative_log_likelihood, nll_score, observed_hessian) = family
-            .compute_row_primary_gradient_hessian(row, &block_states, &primary, &row_context)?;
-        if nll_score.len() != primary.total
-            || observed_hessian.dim() != (primary.total, primary.total)
-            || !negative_log_likelihood.is_finite()
-            || nll_score.iter().any(|value| !value.is_finite())
-            || observed_hessian.iter().any(|value| !value.is_finite())
-        {
-            return Err(format!(
-                "saved BMS ALO row {row} returned invalid local geometry: nll={negative_log_likelihood}, score={}, hessian={}x{}, expected primary width {}",
-                nll_score.len(),
-                observed_hessian.nrows(),
-                observed_hessian.ncols(),
-                primary.total,
-            ));
-        }
-        let mut coordinate_values = Array1::<f64>::zeros(primary.total);
-        coordinate_values[primary.q] = input.marginal_eta[row];
-        coordinate_values[primary.slope] = input.slope[row];
-        if let (Some(range), Some(beta)) = (primary.h.as_ref(), input.score_warp_beta) {
-            coordinate_values
-                .slice_mut(ndarray::s![range.clone()])
-                .assign(beta);
-        }
-        if let (Some(range), Some(beta)) = (primary.w.as_ref(), input.link_deviation_beta) {
-            coordinate_values
-                .slice_mut(ndarray::s![range.clone()])
-                .assign(beta);
-        }
-        rows.push(BernoulliMarginalSlopeSavedAloRowGeometry {
+        let indices = [marginal_eta[row], slope[row]];
+        Ok(AloRowGeometry {
             nll_score,
             observed_hessian,
-            coordinate_values,
-        });
-    }
+            coordinate_values: indices.iter().chain(&coefficients).copied().collect(),
+        })
+    };
+    let row: AloRowProgram = if residual_dimension > 0 {
+        // gam#2924: pulled back from the five-primary residual kernel with the curvature of its
+        // quadratic primary.
+        let kernel =
+            super::residual_repair_kernel::ResidualDriveKernel::new(family, block_states)?;
+        Box::new(move |row| {
+            geometry(row, super::residual_repair_kernel::residual_row_geometry(&kernel, row)?)
+        })
+    } else {
+        Box::new(move |row| {
+            let context = family.build_row_exact_context(row, &block_states)?;
+            let derivatives = family
+                .compute_row_primary_gradient_hessian(row, &block_states, &primary, &context)?;
+            geometry(row, derivatives)
+        })
+    };
     Ok(BernoulliMarginalSlopeSavedAloReplay {
-        rows,
+        row,
         residual_dimension,
         score_warp_dimension,
         link_deviation_dimension,
@@ -645,7 +587,7 @@ mod tests {
             .expect("saved empirical-flex row must replay");
         assert_eq!(replay.score_warp_dimension, 1);
         assert_eq!(replay.link_deviation_dimension, 0);
-        let row = &replay.rows[0];
+        let row = (replay.row)(0).expect("row 0");
         assert_eq!(
             row.coordinate_values.to_vec(),
             vec![marginal_eta, slope, score_beta]

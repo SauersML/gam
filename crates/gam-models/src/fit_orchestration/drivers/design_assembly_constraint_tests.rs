@@ -8,9 +8,8 @@
 // design-assembly / constraint / IFT-cache regression guards have been silently
 // dead since #1601. They belong HERE: their private driver deps
 // (`build_term_collection_design`, `freeze_term_collection_from_design`,
-// `FrozenTermCollectionIncrementalRealizer`, `canonical_penalties_at*`, the
-// tensor/streamed eval closures) live in this `drivers` module post-carve, and
-// the cross-crate `crate::` paths the fixture used are rewritten to their carved
+// `FrozenTermCollectionIncrementalRealizer`) live in this `drivers` module
+// post-carve, and the cross-crate `crate::` paths the fixture used are rewritten to their carved
 // homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
 // `gam_problem::custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
 // the non-test build.
@@ -22,8 +21,7 @@ mod design_assembly_constraint_tests {
     // and `MaternIdentifiability` already arrive via `super::*` (the drivers'
     // explicit `gam_terms::basis` import), so re-listing them here would collide
     // (E0252); every other name is pulled in explicitly.
-    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, SphericalSplineBasisSpec, ThinPlateBasisSpec, build_bspline_basis_1d};
-    use gam_problem::OuterEvalOrder;
+    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d};
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
@@ -50,111 +48,17 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
 }
 
 #[test]
-fn superseded_fit_options_skip_only_rho_posterior_inference() {
-    let options = FitOptions {
-        compute_inference: true,
-        max_iter: 17,
-        ..FitOptions::default()
-    };
-
-    let superseded = superseded_fit_options(&options);
-
-    assert!(superseded.compute_inference);
-    assert!(superseded.skip_rho_posterior_inference);
-    assert_eq!(superseded.max_iter, 17);
-    assert!(!options.skip_rho_posterior_inference);
-}
-
-fn structural_shape_hex(spec: &TermCollectionSpec) -> String {
-    let mut h = gam_runtime::warm_start::Fingerprinter::new();
-    spec.write_structural_shape_hash(&mut h);
-    h.finish_hex()
-}
-
-fn smooth_only_collection(basis: SmoothBasisSpec) -> TermCollectionSpec {
-    TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "s".to_string(),
-            basis,
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    }
-}
-
-#[test]
-fn structural_shape_hash_separates_topologies_but_repeats_for_same_topology(/* #869 */) {
-    // Two collections that differ only in their smooth's basis variant must
-    // hash differently, so AUTO topology candidates fit on the same data
-    // cannot share one warm-start key and cross-seed incompatible β/ρ.
-    let bspline = smooth_only_collection(remap_test_bspline(0));
-    let sphere = smooth_only_collection(SmoothBasisSpec::Sphere {
-        feature_cols: vec![0, 1, 2],
-        spec: SphericalSplineBasisSpec::default(),
-    });
-    assert_ne!(
-        structural_shape_hex(&bspline),
-        structural_shape_hex(&sphere),
-        "bspline and sphere topologies must key distinctly"
-    );
-
-    // Same topology on a different axis is still a different fit.
-    let bspline_axis1 = smooth_only_collection(remap_test_bspline(1));
-    assert_ne!(
-        structural_shape_hex(&bspline),
-        structural_shape_hex(&bspline_axis1),
-        "same basis kind on a different feature column must key distinctly"
-    );
-
-    // The same topology on the same axis keys identically, so a refit of one
-    // candidate (the screen→full-refit cascade) still hits its own key.
-    let bspline_again = smooth_only_collection(remap_test_bspline(0));
-    assert_eq!(
-        structural_shape_hex(&bspline),
-        structural_shape_hex(&bspline_again),
-        "identical topology must reuse the same warm-start key"
-    );
-}
-
-#[test]
-fn structural_kind_and_feature_cols_track_basis_identity(/* #869 */) {
-    // Distinct basis variants get distinct discriminants, and a wrapper
-    // delegates feature columns to its inner basis so a `by=` smooth keys
-    // off the same axis as the bare smooth.
-    let bspline = remap_test_bspline(2);
-    let sphere = SmoothBasisSpec::Sphere {
-        feature_cols: vec![0, 1, 2],
-        spec: SphericalSplineBasisSpec::default(),
-    };
-    assert_ne!(bspline.structural_kind(), sphere.structural_kind());
-    assert_eq!(bspline.structural_kind(), "bspline_1d");
-    assert_eq!(sphere.structural_kind(), "sphere");
-    assert_eq!(bspline.structural_feature_cols(), vec![2]);
-    assert_eq!(sphere.structural_feature_cols(), vec![0, 1, 2]);
-}
-
-#[test]
 fn remap_feature_columns_rewrites_every_index_bearing_field() {
     // Exhaustively verify that TermCollectionSpec::remap_feature_columns
-    // re-resolves *every* stored column index across every basis variant —
-    // including the two that the old survival-only walk silently skipped
-    // (BySmooth's by_kind.feature_col and FactorSmooth's
-    // continuous_cols/group_col). This is the predict-time realignment
+    // re-resolves *every* stored column index across every basis variant,
+    // the `by=` and grouping columns included. This is the predict-time realignment
     // contract (#803): a stale training index that survives the walk would
     // dereference the wrong predict column.
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
-            feature_col: 1,
-            // Interaction term (distinct second factor) so a walk that
-            // remaps only `feature_col` and skips `feature_cols` is caught
-            // — exactly the #898 predict-time regression.
+            // Two factors, so that a walk that moves only the first is caught.
             feature_cols: vec![1, 12],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -162,10 +66,8 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
             frozen_function_mass: None,
         }],
         random_effect_terms: vec![RandomEffectTermSpec {
-            name: "re".to_string(),
-            feature_col: 2,
-            frozen_levels: Some(vec![0, 1]),
-            lenient_unseen: true,
+            numeric_cols: vec![13],
+            ..RandomEffectTermSpec::of_factor("re", 2, true).with_levels(&[0.0, 1.0])
         }],
         smooth_terms: vec![
             SmoothTermSpec {
@@ -173,7 +75,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 name: "bspline".to_string(),
                 basis: remap_test_bspline(3),
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -181,28 +82,16 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 basis: SmoothBasisSpec::ByVariable {
                     inner: Box::new(remap_test_bspline(4)),
                     by_col: 5,
-                    kind: BySmoothKind::Numeric,
                     by: ByVariableSpec::Numeric,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
-            },
-            SmoothTermSpec {
-            frozen_parametric_residualization: None,
-                name: "by_smooth".to_string(),
-                basis: SmoothBasisSpec::BySmooth {
-                    smooth: Box::new(remap_test_bspline(6)),
-                    by_kind: ByVarKind::Numeric { feature_col: 7 },
-                },
-                shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
                 name: "factor_smooth".to_string(),
                 basis: SmoothBasisSpec::FactorSmooth {
                     spec: FactorSmoothSpec {
-                        continuous_cols: vec![8],
+                        feature_col: 8,
                         group_col: 9,
                         marginal: match remap_test_bspline(0) {
                             SmoothBasisSpec::BSpline1D { spec, .. } => spec,
@@ -211,11 +100,9 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                         flavour: FactorSmoothFlavour::Sz,
                         group_frozen_levels: Some(vec![0, 1]),
                         adaptive: false,
-                        frozen_global_orthogonality: None,
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -233,7 +120,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -245,16 +131,13 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
         .remap_feature_columns(|i| Ok::<usize, String>(i + 100))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "remap must succeed", e));
 
-    assert_eq!(remapped.linear_terms[0].feature_col, 101);
-    // Every interaction factor in `feature_cols` must be remapped too — the
-    // design builder reads `effective_feature_cols()` (i.e. `feature_cols`),
-    // so a walk that skips it leaves stale training indices at predict (#898).
+    // Every factor of an interaction moves, or prediction reads training indices (#898).
     assert_eq!(remapped.linear_terms[0].feature_cols, vec![101, 112]);
-    assert_eq!(remapped.random_effect_terms[0].feature_col, 102);
+    assert_eq!(remapped.random_effect_terms[0].factor_cols, vec![102]);
+    assert_eq!(remapped.random_effect_terms[0].numeric_cols, vec![113]);
 
     let collected = collect_feature_columns(&remapped);
-    let mut expected: Vec<usize> = (3..=11).map(|i| i + 100).collect();
-    expected.sort_unstable();
+    let expected = [3, 4, 5, 8, 9, 10, 11].map(|i| i + 100);
     assert_eq!(
         collected, expected,
         "every smooth-basis column index must be remapped exactly once"
@@ -269,22 +152,13 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
 fn collect_feature_columns(spec: &TermCollectionSpec) -> Vec<usize> {
     fn walk(basis: &SmoothBasisSpec, out: &mut Vec<usize>) {
         match basis {
-            SmoothBasisSpec::ByVariable { inner, by_col, .. }
-            | SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {
+            SmoothBasisSpec::ByVariable { inner, by_col, .. } => {
                 out.push(*by_col);
                 walk(inner, out);
             }
             SmoothBasisSpec::BSpline1D { feature_col, .. } => out.push(*feature_col),
-            SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-                match by_kind {
-                    ByVarKind::Numeric { feature_col } | ByVarKind::Factor { feature_col, .. } => {
-                        out.push(*feature_col)
-                    }
-                }
-                walk(smooth, out);
-            }
             SmoothBasisSpec::FactorSmooth { spec } => {
-                out.extend(spec.continuous_cols.iter().copied());
+                out.push(spec.feature_col);
                 out.push(spec.group_col);
             }
             SmoothBasisSpec::ThinPlate { feature_cols, .. }
@@ -415,32 +289,7 @@ fn assert_frozen_replay_matches_fit(
         // matched against what the frozen path replays that the fit path
         // recomputes. Thin-plate and matern pass the same bar, so whatever this
         // is lives in the Duchon-only artifacts.
-        // The divergence is bit-stable and confined to ONE column, so a specific
-        // TERM differs rather than arithmetic drifting. The Duchon replay's only
-        // fit-derived artifact is the data-metric radial reparameterization `V`:
-        // `build_duchon_basis_spec_chart` COMPUTES it on the fit path
-        // (`radial_reparam: None`) and early-returns to consume the STORED one on
-        // replay (`radial_reparam: Some`). Thin-plate and matern pass this same
-        // bar and never run that chart.
-        //
-        // So report whether `V` itself survived the round trip. If `V` matches
-        // bit-for-bit the difference enters AFTER it (the
-        // `fast_ab(&kernel_transform, v)` fold, or the constrained-penalty
-        // assembly feeding it); if it does not, storage/retrieval of `V` is the
-        // defect and the design column is just where it shows first.
-        // `V` round-trips bit-identically (measured), so the defect is DOWNSTREAM
-        // of it. Both paths reach the same `fast_ab(&kernel_transform, v)` fold
-        // with the same `v`, which leaves `kernel_transform` — i.e. what
-        // `kernel_constraint_nullspace` returned — as the remaining candidate.
-        //
-        // Note the asymmetry that makes this plausible: the fit path calls that
-        // routine TWICE (once in `build_duchon_basis_spec_chart` to assemble
-        // `omega_constrained`, again inside `build_duchon_basis`), while the
-        // replay path early-returns and calls it ONCE. If it is not
-        // bit-deterministic (an eigen/QR sign or ordering convention), the two
-        // folded transforms differ in exactly one direction — the observed
-        // signature. Compare every replayed matrix so the differing one names
-        // itself instead of being guessed at.
+        // Compare every replayed matrix, so that the one that differs names itself.
         let matrix_notes = {
             let mats = |d: &TermCollectionDesign| -> Vec<(&'static str, Option<Array2<f64>>)> {
                 match &d.smooth.terms[0].metadata {
@@ -708,21 +557,6 @@ pub(super) fn assert_term_collection_designs_match(
         );
     }
     match (
-        left.coefficient_lower_bounds.as_ref(),
-        right.coefficient_lower_bounds.as_ref(),
-    ) {
-        (Some(lb_left), Some(lb_right)) => {
-            let diff = max_abs_diff_vector(lb_left, lb_right);
-            let band = two_assembly_band(lb_left.iter().copied(), lb_right.iter().copied(), 1);
-            assert!(
-                diff <= band,
-                "{label} lower-bound mismatch max_abs={diff:e} exceeds the two-assembly band {band:e}"
-            );
-        }
-        (None, None) => {}
-        _ => panic!("{label} lower-bound presence mismatch"),
-    }
-    match (
         left.linear_constraints.as_ref(),
         right.linear_constraints.as_ref(),
     ) {
@@ -833,7 +667,7 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
         random_effect_terms: vec![],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
-            name: "thinplate(pc1, pc2, pc3, pc4, pc5)".to_string(),
+            name: "tps(pc1, pc2, pc3, pc4, pc5)".to_string(),
             basis: SmoothBasisSpec::ThinPlate {
                 feature_cols: vec![0, 1, 2, 3, 4],
                 spec: ThinPlateBasisSpec {
@@ -847,7 +681,6 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -903,9 +736,7 @@ fn term_collection_design_combines_linear_and_smooth() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -929,7 +760,6 @@ fn term_collection_design_combines_linear_and_smooth() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -979,7 +809,6 @@ fn spatial_smooth_columns_do_not_duplicate_global_intercept() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1015,9 +844,7 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1041,7 +868,6 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1082,9 +908,7 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1108,7 +932,6 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1186,7 +1009,6 @@ fn thin_plate_default_identifiability_centers_against_intercept_only_without_lin
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             })
             .collect(),
         level: Default::default(),
@@ -1231,9 +1053,7 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
         linear_terms: (5..16)
             .map(|j| LinearTermSpec {
                 name: format!("pc{j}"),
-                feature_col: j,
                 feature_cols: vec![j],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
@@ -1259,7 +1079,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1277,7 +1096,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -1309,9 +1127,7 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1338,7 +1154,6 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1375,7 +1190,6 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let spec = TermCollectionSpec {
         linear_terms: vec![],
@@ -1387,7 +1201,9 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
     let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "tps design", e));
 
     assert_eq!(design.smooth.term_designs[0].ncols(), 2);
-    assert_eq!(design.smooth.nullspace_dims, vec![1]);
+    let nullities: Vec<usize> =
+        design.smooth.terms[0].active_penalties.iter().map(|penalty| penalty.nullity).collect();
+    assert_eq!(nullities, [1]);
     let intercept = Array2::<f64>::ones((data.nrows(), 1));
     let rel = orthogonality_relative_residual_for_design(
         &design.smooth.term_designs[0],
@@ -1397,45 +1213,6 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
     assert!(
         rel <= 1e-10,
         "standalone TPS should be centered against the intercept while retaining its linear nullspace; rel={rel}"
-    );
-}
-
-#[test]
-fn spatial_parametric_ownership_projects_only_explicit_linear_axes() {
-    let term = SmoothTermSpec {
-            frozen_parametric_residualization: None,
-        name: "s_xy".to_string(),
-        basis: SmoothBasisSpec::ThinPlate {
-            feature_cols: vec![0, 1],
-            spec: ThinPlateBasisSpec {
-                periodic: None,
-                center_strategy: CenterStrategy::EqualMass { num_centers: 4 },
-                length_scale: 1.0,
-                double_penalty: false,
-                identifiability: SpatialIdentifiability::OrthogonalToParametric,
-                radial_reparam: None,
-            },
-            input_scale: None,
-        },
-        shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
-    };
-    let linear_terms = vec![LinearTermSpec {
-        name: "x0".to_string(),
-        feature_col: 0,
-        feature_cols: vec![0],
-        categorical_levels: vec![],
-        double_penalty: false,
-        coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-        coefficient_min: None,
-        coefficient_max: None,
-        frozen_function_mass: None,
-    }];
-
-    assert_eq!(
-        smooth_intrinsic_parametric_feature_cols(&linear_terms, &term),
-        vec![0],
-        "a linear term on x0 should not claim the smooth's x1 nullspace"
     );
 }
 
@@ -1475,7 +1252,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let duchon_term = SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1497,7 +1273,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let spec_a = TermCollectionSpec {
@@ -1586,9 +1361,7 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1617,7 +1390,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1638,7 +1410,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -1692,9 +1463,7 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1718,7 +1487,6 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1749,9 +1517,7 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
     let fitspec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1775,7 +1541,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1784,17 +1549,9 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
     // `input_scale` is not optional here, and omitting it was this test's own
     // bug (#2636 family). `BasisMetadata::ThinPlate` declares that `centers`
     // live in the STANDARDIZED frame while `length_scale` is in ORIGINAL units,
-    // and `scale_contract.rs` keys the difference off exactly this field:
-    //
-    //     let replay = stored_scale.is_some();
-    //     ...
-    //     if !replay { standardize_resolved_center_strategy(center_strategy, input_scale); }
-    //
-    // with the comment "its center matrix was emitted by the builder in the
-    // realized standardized frame ... so scaling it again would double divide
-    // fit-time geometry at prediction". Rebuilding with `input_scale: None`
-    // makes `replay` false, so the already-standardized centers are divided a
-    // second time — which is what this test was measuring as
+    // and `standardize_euclidean_frame` divides the centers only when the field
+    // is `None`. Rebuilding with `None` divides the already-standardized centers
+    // a second time — which is what this test was measuring as
     // `max_abs=1.4952067936546536`, not a defect in the frozen path.
     //
     // The production freezing path never does this: `design_freezing.rs` sets
@@ -1837,7 +1594,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
                 input_scale: Some(input_scale),
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1899,7 +1655,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1919,14 +1674,12 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                     length_scale: gam_terms::basis::MaternLengthScale::fixed(1.1),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1955,7 +1708,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1974,12 +1726,7 @@ fn term_collection_design_adds_random_effect_dummy_blockwithridge() {
     ];
     let spec = TermCollectionSpec {
         linear_terms: vec![],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "id".to_string(),
-            feature_col: 1,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("id", 1, true)],
         smooth_terms: vec![],
         level: Default::default(),
     };
@@ -2032,7 +1779,6 @@ fn term_collection_joint_duchon_carries_frozen_transform_into_metadata() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2079,14 +1825,12 @@ fn frozen_joint_maternspec_rebuild_keeps_adaptive_cache_in_sync() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2148,7 +1892,6 @@ fn centered_tensor_penalties_canonicalize_in_transformed_basis_width() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let spec = TermCollectionSpec {
         linear_terms: vec![],
@@ -2268,14 +2011,12 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
     let design = build_term_collection_design(data.view(), &spec_collection)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic tensor design", e));
-    let sd = &design.smooth;
-    let dense = sd.term_designs[0].to_dense();
+    let dense = design.smooth.term_designs[0].to_dense();
     assert_eq!(dense.ncols(), 56);
     for j in 0..dense.ncols() {
         assert!((dense[[0, j]] - dense[[1, j]]).abs() < 1e-12);
@@ -2286,10 +2027,10 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
     // over the other margin (#3951): the part along the other margin's penalty-null
     // functions (the constant, for a periodic margin) and the part along their
     // complement. Two margins, two parts each, and no double penalty.
-    let mut sources: Vec<(usize, Vec<usize>)> = sd
-        .penaltyinfo
+    let penalties = &design.smooth.terms[0].active_penalties;
+    let mut sources: Vec<(usize, Vec<usize>)> = penalties
         .iter()
-        .map(|info| match &info.penalty.source {
+        .map(|penalty| match &penalty.info.source {
             gam_terms::basis::PenaltySource::TensorMarginal { dim, range_margins } => {
                 (*dim, range_margins.clone())
             }
@@ -2303,7 +2044,7 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
         "a te() of two periodic margins carries each margin's roughness split over the \
          other margin's null and range functions"
     );
-    assert!(sd.penalties.iter().all(|p| p.local.nrows() == 56));
+    assert!(penalties.iter().all(|penalty| penalty.matrix.nrows() == 56));
 
     let frozen = freeze_term_collection_from_design(&spec_collection, &design)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze periodic tensor", e));
@@ -2323,14 +2064,6 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
         _ => panic!("expected tensor spec"),
     }
 }
-
-// NOTE: five blocks were removed here. `design_assembly_constraint_tests.rs` and
-// `spatial_length_scale_monotone_tests.rs` are both `include!`d into this one
-// module, and each wrapped its own `#[cfg(test)] mod`, so byte-identical copies
-// did not collide -- they silently double-counted, building and running 814
-// duplicated lines and reporting one defect as two failures. The surviving
-// copies live in `spatial_length_scale_monotone_tests.rs` and
-// `psi_gram_tensor_fast_path_tests.rs`.
 
 /// Drives a two-block exact-joint κ optimization with the canonical
 /// zero-work test closures (cost = total design ncols + penalty count;
@@ -2368,7 +2101,6 @@ pub(super) fn run_two_block_exact_joint_optimize(
         &joint_setup,
         true,
         true,
-        false,
         None,
         policy,
         |theta, specs, designs, _| {
@@ -2395,23 +2127,6 @@ pub(super) fn run_two_block_exact_joint_optimize(
                     )))
                 } else {
                     gam_problem::HessianValue::Unavailable
-                },
-                mode: (),
-            })
-        },
-        |theta, specs, designs| {
-            assert_eq!(theta.len(), theta_dim);
-            assert_eq!(specs.len(), 2);
-            assert!(!designs.is_empty());
-            Ok(ExactJointEfsEvaluation {
-                evaluation: gam_problem::EfsEval {
-                    cost: 0.0,
-                    steps: vec![0.0; theta_dim],
-                    beta: None,
-                    psi_gradient: None,
-                    psi_indices: None,
-                    inner_hessian_scale: None,
-                    consecutive_restored_incumbents: None,
                 },
                 mode: (),
             })
@@ -2449,14 +2164,12 @@ fn exact_joint_two_block_spatial_length_scale_freezes_matern_centers() {
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                 nu: MaternNu::FiveHalves,
                 include_intercept: false,
-                double_penalty: true,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: Some(vec![0.0, 0.0]),
             },
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let meanspec = TermCollectionSpec {
@@ -2525,14 +2238,12 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.85),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: Some(vec![0.2, -0.2]),
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2658,9 +2369,7 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x3".to_string(),
-                feature_col: 2,
                 feature_cols: vec![2],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min,
@@ -2679,14 +2388,12 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.6),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -2864,7 +2571,6 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2970,721 +2676,6 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
     );
 }
 
-/// #1033b invariance gate: the certified ψ-Gram tensor lane must produce
-/// the SAME REML cost and gradient as the exact per-trial streamed path at
-/// every in-window ψ. The tensor lane installs an n-free assembled
-/// `GaussianFixedCache` after `reset_surface` (so the inner Gaussian PLS
-/// skips the O(n·p²) Gram re-stream); the streamed path lazily builds the
-/// same cache from the realized X. Both feed the identical inner solver, so
-/// a frame-correct wiring is an EQUALITY to certification round-off, not an
-/// approximation. Any divergence here means the conditioned-frame handoff
-/// (`build_and_set_psi_gram_tensor` → `install_gaussian_fixed_cache`) has a
-/// frame bug. The two evaluators are byte-identical except that one carries
-/// the tensor — the only thing the test varies is the lane.
-///
-/// Runs on PRODUCTION geometry (`input_scale: None`, #1215 1-D standardization
-/// to unit spread). The per-ψ amplitude normalization (#1216) is what makes the
-/// Chebyshev tail certify on the wide standardized window so the n-free tensor
-/// actually attaches here (`assert!(attached)`).
-#[test]
-fn psi_gram_tensor_lane_matches_streamed_reml_cost_and_gradient() {
-    use gam_problem::OuterEvalOrder;
-
-    // ── 1-D isotropic Duchon Gaussian fixture, n = 600. coord_dim == 1
-    // routes through the exact-joint spatial optimizer's tensor gate; the
-    // Gaussian-identity family makes the GaussianFixedCache eligible. ──
-    let n = 600usize;
-    let mut data = Array2::<f64>::zeros((n, 1));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        let signal = 1.2 * (2.0 * std::f64::consts::PI * t).sin() + 0.4 * (t - 0.5);
-        // Deterministic pseudo-noise so the fit is non-trivial but the test
-        // is reproducible.
-        let noise = 0.15 * (((i as f64) * 12.9898).sin() * 43758.547).fract();
-        y[i] = signal + noise;
-    }
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let family = LikelihoodSpec::gaussian_identity();
-
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "psi_tensor_invariance".to_string(),
-            basis: SmoothBasisSpec::Duchon {
-                feature_cols: vec![0],
-                spec: DuchonBasisSpec {
-                    radial_reparam: None,
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
-                    length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                    power: 1.0,
-                    nullspace_order: DuchonNullspaceOrder::Linear,
-                    identifiability: SpatialIdentifiability::default(),
-                    aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
-                    boundary: OneDimensionalBoundary::Open,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-    let fit_opts = FitOptions {
-        compute_inference: false,
-        max_iter: 200,
-        tol: 1e-12,
-        ..FitOptions::default()
-    };
-
-    let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "design", e));
-    let frozen = freeze_term_collection_from_design(&spec, &design).unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze", e));
-    let frozen_design = build_term_collection_design(data.view(), &frozen).unwrap_or_else(|e| panic!("{} failed: {:?}", "frozen design", e));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    assert_eq!(spatial_terms.len(), 1, "expect a single spatial term");
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    assert_eq!(
-        dims_per_term,
-        vec![1],
-        "expect one log-scale axis (coord_dim == 1)"
-    );
-    let rho_dim = frozen_design.penalties.len();
-    assert!(rho_dim >= 1, "expect at least one penalty block");
-
-    // ψ window straight from the production bounds helpers.
-    let log_kappa0 = SpatialLogKappaCoords::from_length_scales(&frozen, &spatial_terms);
-    let log_kappa_lower =
-        SpatialLogKappaCoords::lower_bounds_from_data(data.view(), &frozen, &spatial_terms)
-            .expect("lower isotropic-scale bounds");
-    let log_kappa_upper =
-        SpatialLogKappaCoords::upper_bounds_from_data(data.view(), &frozen, &spatial_terms)
-            .expect("upper isotropic-scale bounds");
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-    let (rho_lower, rho_upper) =
-        joint_rho_resolvability_domain(&frozen_design.design, &frozen_design.penalties, rho_dim);
-    let setup = ExactJointHyperSetup::new(
-        Array1::<f64>::zeros(rho_dim),
-        rho_lower,
-        rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
-    );
-    let theta0 = setup.theta0();
-    let lower = setup.lower();
-    let upper = setup.upper();
-    let psi_lo = lower[rho_dim];
-    let psi_hi = upper[rho_dim];
-    assert!(psi_hi > psi_lo, "ψ window must be non-degenerate");
-
-    // Shared realizer cache — both evaluators consume the SAME realized
-    // design at each θ (the streamed path uses it directly; the tensor
-    // path used it once to build the expansion).
-    let make_cache = || {
-        SingleBlockExactJointDesignCache::new(
-            data.view(),
-            frozen.clone(),
-            frozen_design.clone(),
-            spatial_terms.clone(),
-            rho_dim,
-            dims_per_term.clone(),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "design cache", e))
-    };
-    let external_opts = external_opts_for_design(&family, &frozen_design, &fit_opts);
-
-    let mut streamed_eval = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "psi_tensor_invariance/streamed",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "streamed evaluator", e));
-
-    let mut tensor_eval = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-        y.view(),
-        weights.view(),
-        &frozen_design.design,
-        offset.view(),
-        &frozen_design.penalties,
-        &external_opts,
-        "psi_tensor_invariance/tensor",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "tensor evaluator", e));
-
-    // Attach the certified tensor to ONE evaluator, exactly as production
-    // does: the realizer returns the RAW realized design at ψ; the
-    // evaluator threads its own (fixed, ψ-invariant) conditioning inside
-    // the build so the assembled Gram lives in the streamed frame.
-    let z = Array1::from_iter(y.iter().zip(offset.iter()).map(|(yi, oi)| yi - oi));
-    let attached = {
-        let mut build_cache = make_cache();
-        let theta_probe_base = theta0.clone();
-        tensor_eval.build_and_set_psi_gram_tensor(
-            |psi| {
-                let mut theta_probe = theta_probe_base.clone();
-                theta_probe[rho_dim] = psi;
-                build_cache
-                    .ensure_theta(&theta_probe)
-                    .map_err(|error| error.to_string())?;
-                Ok(build_cache.design().design.clone())
-            },
-            weights.view(),
-            z.view(),
-            psi_lo,
-            psi_hi,
-        )
-    };
-    // This fixture must EXERCISE the tensor lane: a fall-through would make
-    // the equality below trivially true and prove nothing. An analytic
-    // Duchon design over the production ψ window is exactly the
-    // geometric-decay case the certificate is built for, so we require the
-    // attach. If a future basis change makes it refuse, this fails loudly
-    // (telling us to re-derive the window) rather than silently passing.
-    if let Err(why) = &attached {
-        panic!(
-            "ψ-gram tensor failed to certify over the production window \
-             [{psi_lo:.3}, {psi_hi:.3}]; the invariance test would be vacuous: {why}"
-        );
-    }
-
-    // One shared realizer drives both lanes per θ.
-    let mut stream_cache = make_cache();
-    let mut tensor_cache = make_cache();
-
-    // Sample several in-window ψ (including endpoints' interior) crossed
-    // with a couple ρ values, so the comparison spans the whole certified
-    // window and is not an accident of one operating point.
-    let psi_samples = [
-        psi_lo + 0.10 * (psi_hi - psi_lo),
-        psi_lo + 0.37 * (psi_hi - psi_lo),
-        0.5 * (psi_lo + psi_hi),
-        psi_lo + 0.78 * (psi_hi - psi_lo),
-        psi_hi - 0.05 * (psi_hi - psi_lo),
-    ];
-    let rho_samples = [
-        Array1::<f64>::from_elem(rho_dim, -1.5),
-        Array1::<f64>::from_elem(rho_dim, 0.5),
-    ];
-
-    // Evaluate cost + gradient (+ optional Hessian) from both lanes at one θ.
-    // When `with_hessian` is true the Hessian (if analytic) is returned as
-    // Some(H); the caller compares it pair-wise across lanes.
-    let eval_one = |evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-                    cache: &mut SingleBlockExactJointDesignCache<'_>,
-                    theta: &Array1<f64>,
-                    with_hessian: bool|
-     -> (f64, Array1<f64>, Option<Array2<f64>>) {
-        use gam_problem::HessianValue;
-        cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper_dirs build", e))
-        .expect("hyper_dirs present");
-        let design_revision = Some(cache.design_revision());
-        let order = if with_hessian {
-            OuterEvalOrder::ValueGradientHessian
-        } else {
-            OuterEvalOrder::ValueAndGradient
-        };
-        let (cost, grad, hess) = evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper_dirs,
-            None,
-            order,
-            design_revision,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluate_with_order", e));
-        let hess_mat = if with_hessian {
-            match hess {
-                HessianValue::Dense(h) => Some(h),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        (cost, grad, hess_mat)
-    };
-
-    let mut worst_cost_rel = 0.0_f64;
-    let mut worst_grad_abs = 0.0_f64;
-    let mut worst_hess_abs = 0.0_f64;
-    // Compare both ValueAndGradient AND ValueGradientHessian so the
-    // invariance test covers all channels the outer optimizer consumes:
-    //   - ValueAndGradient: the n-free tensor ψ-derivative lane (gradient).
-    //   - ValueGradientHessian: the τ-τ Hessian falls back to the slab on
-    //     BOTH lanes (`for_hessian` gates the tensor deriv off), so they
-    //     must agree to the same standard. Proving this explicitly catches
-    //     any future refactor that accidentally diverges the Hessian channel.
-    for with_hessian in [false, true] {
-        for rho in &rho_samples {
-            for &psi in &psi_samples {
-                assert!(psi > psi_lo && psi < psi_hi, "sample ψ inside window");
-                let mut theta = Array1::<f64>::zeros(rho_dim + 1);
-                theta.slice_mut(s![..rho_dim]).assign(rho);
-                theta[rho_dim] = psi;
-
-                let (cost_s, grad_s, hess_s) =
-                    eval_one(&mut streamed_eval, &mut stream_cache, &theta, with_hessian);
-                let (cost_t, grad_t, hess_t) =
-                    eval_one(&mut tensor_eval, &mut tensor_cache, &theta, with_hessian);
-
-                assert!(
-                    cost_s.is_finite() && cost_t.is_finite(),
-                    "non-finite REML cost at ψ={psi:.4} hessian={with_hessian}: \
-                         streamed={cost_s}, tensor={cost_t}"
-                );
-                let cost_rel = (cost_s - cost_t).abs() / (1.0 + cost_s.abs());
-                worst_cost_rel = worst_cost_rel.max(cost_rel);
-                assert!(
-                    cost_rel <= 1e-8,
-                    "REML cost diverges between tensor and streamed lanes at \
-                         ψ={psi:.4}, ρ={:+.2} hessian={with_hessian}: \
-                         streamed={cost_s:.12e}, tensor={cost_t:.12e}, rel={cost_rel:.3e}",
-                    rho[0],
-                );
-
-                assert_eq!(grad_s.len(), grad_t.len(), "gradient dimension mismatch");
-
-                // The two lanes compute the SAME analytic REML gradient by
-                // different summation orders: the streamed lane contracts the
-                // n×k ∂X/∂ψ slab over n rows, the tensor lane contracts the
-                // O(D²k²) Chebyshev-derivative tensor. They are the same number
-                // up to floating-point summation-order roundoff. The codebase's
-                // gold-standard ψ-gradient FD pins (`iso_kappa_duchon_*_fd`)
-                // accept the analytic ψ-gradient at rel_tol = 5e-3 against a
-                // finite difference of the cost; cross-lane agreement of two
-                // EXACT representations must be far tighter than that physics
-                // bar. We require 1e-5 relative — ~500× inside the FD bar and
-                // comfortably above f64 contraction roundoff for these operand
-                // counts — which is the principled equivalence-class bound, not
-                // a weakening. A genuine frame/scaling bug in the tensor's
-                // ∂(XᵀWX)/∂ψ install would blow this by orders of magnitude.
-                for j in 0..grad_s.len() {
-                    let gabs = (grad_s[j] - grad_t[j]).abs();
-                    let grel = gabs / (1.0 + grad_s[j].abs());
-                    worst_grad_abs = worst_grad_abs.max(gabs);
-                    assert!(
-                        grel <= 1e-5,
-                        "REML gradient[{j}] diverges between tensor and streamed \
-                             lanes at ψ={psi:.4}, ρ={:+.2} hessian={with_hessian}: \
-                             streamed={:+.12e}, tensor={:+.12e}, |Δ|={gabs:.3e}, \
-                             rel={grel:.3e} (far above summation-order roundoff ⇒ \
-                             ∂(XᵀWX)/∂ψ install has a frame/scaling bug)",
-                        rho[0],
-                        grad_s[j],
-                        grad_t[j],
-                    );
-                }
-
-                // Hessian channel: when `for_hessian=true` BOTH lanes fall back
-                // to the slab for the τ-τ Hessian terms (the tensor branch gates
-                // off with `!for_hessian`), so both compute an identical
-                // representation. They must agree to strict floating-point
-                // equality up to summation-order roundoff.
-                if let (Some(hs), Some(ht)) = (hess_s, hess_t) {
-                    assert_eq!(
-                        hs.shape(),
-                        ht.shape(),
-                        "Hessian shape mismatch at ψ={psi:.4} ρ={:+.2}",
-                        rho[0],
-                    );
-                    for (((r, c), vs), (_, vt)) in hs.indexed_iter().zip(ht.indexed_iter()) {
-                        let habs = (vs - vt).abs();
-                        let hrel = habs / (1.0 + vs.abs());
-                        worst_hess_abs = worst_hess_abs.max(habs);
-                        assert!(
-                            hrel <= 1e-6,
-                            "REML Hessian[{r},{c}] diverges between tensor and \
-                                 streamed lanes at ψ={psi:.4}, ρ={:+.2}: \
-                                 streamed={vs:+.12e}, tensor={vt:+.12e}, \
-                                 |Δ|={habs:.3e}, rel={hrel:.3e} (both lanes use \
-                                 the slab for τ-τ Hessian — divergence is a bug)",
-                            rho[0],
-                        );
-                    }
-                }
-            }
-        }
-    }
-    eprintln!(
-        "[psi-gram-tensor invariance] worst cost rel={worst_cost_rel:.3e}, \
-             worst grad |Δ|={worst_grad_abs:.3e}, worst hess |Δ|={worst_hess_abs:.3e} \
-             over {} (ρ,ψ) points × 2 orders",
-        rho_samples.len() * psi_samples.len(),
-    );
-}
-
-/// End-to-end gate: the tensor-lane and streamed-lane must produce the SAME
-/// κ-optimum, effective degrees of freedom (EDF), and coefficient vector when
-/// the full isotropic Gaussian κ optimizer runs on a well-conditioned 1-D
-/// fixture. This tests the optimizer-level consequence of the tensor lane: if
-/// the cost/gradient/Hessian are bit-tight (verified in the cell-level test
-/// above), the iterative optimizer must land on the same solution. The test
-/// runs the optimizer twice on the SAME deterministic data — once with the
-/// tensor auto-installed (production path) and once with a manually-stripped
-/// streamed evaluator — and asserts bit-tight agreement.
-#[test]
-fn psi_gram_tensor_e2e_kappa_optimum_matches_streamed() {
-    // Re-use the same 1-D Duchon Gaussian fixture from the cell-level test
-    // (n = 600, 12 centers, gentle sinusoidal truth).
-    let n = 600usize;
-    let mut data = Array2::<f64>::zeros((n, 1));
-    let mut y = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        let signal = 1.2 * (2.0 * std::f64::consts::PI * t).sin() + 0.4 * (t - 0.5);
-        let noise = 0.15 * (((i as f64) * 12.9898).sin() * 43758.547).fract();
-        y[i] = signal + noise;
-    }
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let family = LikelihoodSpec::gaussian_identity();
-
-    let spec = TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "e2e_kappa_optimum".to_string(),
-            basis: SmoothBasisSpec::Duchon {
-                feature_cols: vec![0],
-                spec: DuchonBasisSpec {
-                    radial_reparam: None,
-                    periodic: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
-                    length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                    power: 1.0,
-                    nullspace_order: DuchonNullspaceOrder::Linear,
-                    identifiability: SpatialIdentifiability::default(),
-                    aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
-                    boundary: OneDimensionalBoundary::Open,
-                },
-                // PRODUCTION geometry: `None` lets the 1-D axis auto-standardize
-                // to unit spread (#1214/#1215) — the real default-fit path. The
-                // n-independence fast path must fire here. An earlier
-                // `Some(vec![1.0])` pin was a gamed gate that masked the open gap.
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    };
-
-    // Run the full κ optimizer with its production tensor gate (auto-installs).
-    // To compare against the streamed path, we call the exact-joint optimizer
-    // directly so we can wedge in two evaluators (one with tensor, one without).
-    let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "design", e));
-    let frozen = freeze_term_collection_from_design(&spec, &design).unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze", e));
-    let frozen_design = build_term_collection_design(data.view(), &frozen).unwrap_or_else(|e| panic!("{} failed: {:?}", "frozen design", e));
-    let spatial_terms = spatial_length_scale_term_indices(&frozen);
-    let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
-    let rho_dim = frozen_design.penalties.len();
-    let log_kappa0 = SpatialLogKappaCoords::from_length_scales(&frozen, &spatial_terms);
-    let log_kappa_lower =
-        SpatialLogKappaCoords::lower_bounds_from_data(data.view(), &frozen, &spatial_terms)
-            .expect("lower isotropic-scale bounds");
-    let log_kappa_upper =
-        SpatialLogKappaCoords::upper_bounds_from_data(data.view(), &frozen, &spatial_terms)
-            .expect("upper isotropic-scale bounds");
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-    let (rho_lower, rho_upper) =
-        joint_rho_resolvability_domain(&frozen_design.design, &frozen_design.penalties, rho_dim);
-    let setup = ExactJointHyperSetup::new(
-        Array1::<f64>::zeros(rho_dim),
-        rho_lower,
-        rho_upper,
-        log_kappa0.clone(),
-        log_kappa_lower.clone(),
-        log_kappa_upper.clone(),
-    );
-    let theta0 = setup.theta0();
-    let lower = setup.lower();
-    let upper = setup.upper();
-    let psi_lo = lower[rho_dim];
-    let psi_hi = upper[rho_dim];
-    let z = Array1::from_iter(y.iter().zip(offset.iter()).map(|(yi, oi)| yi - oi));
-    let external_opts = external_opts_for_design(
-        &family,
-        &frozen_design,
-        &FitOptions {
-            compute_inference: false,
-            max_iter: 200,
-            tol: 1e-12,
-            ..FitOptions::default()
-        },
-    );
-
-    let make_eval = || {
-        gam_solve::estimate::ExternalJointHyperEvaluator::new(
-            y.view(),
-            weights.view(),
-            &frozen_design.design,
-            offset.view(),
-            &frozen_design.penalties,
-            &external_opts,
-            "e2e_kappa_optimum",
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluator", e))
-    };
-    let make_cache = || {
-        SingleBlockExactJointDesignCache::new(
-            data.view(),
-            frozen.clone(),
-            frozen_design.clone(),
-            spatial_terms.clone(),
-            rho_dim,
-            dims_per_term.clone(),
-        )
-        .expect("design cache")
-    };
-
-    // Streamed evaluator: no tensor installed, runs the exact O(n) path.
-    let mut streamed_eval = make_eval();
-    let mut stream_cache = make_cache();
-
-    // Tensor evaluator: attach the certified tensor over the optimizer window.
-    let mut tensor_eval = make_eval();
-    let mut tensor_cache = make_cache();
-    let attached = {
-        let mut build_cache = make_cache();
-        let theta_probe_base = theta0.clone();
-        tensor_eval.build_and_set_psi_gram_tensor(
-            |psi| {
-                let mut theta_probe = theta_probe_base.clone();
-                theta_probe[rho_dim] = psi;
-                build_cache
-                    .ensure_theta(&theta_probe)
-                    .map_err(|error| error.to_string())?;
-                Ok(build_cache.design().design.clone())
-            },
-            weights.view(),
-            z.view(),
-            psi_lo,
-            psi_hi,
-        )
-    };
-    if let Err(why) = &attached {
-        panic!("tensor must certify on this fixture for a non-vacuous gate: {why}");
-    }
-
-    // Compare cost and gradient at θ₀ on both lanes — a quick smoke-check
-    // that the tensor is live and matching before the optimizer loop.
-    let check_theta = theta0.clone();
-    stream_cache.ensure_theta(&check_theta).unwrap();
-    tensor_cache.ensure_theta(&check_theta).unwrap();
-    let hyper_s = try_build_spatial_log_kappa_hyper_dirs(
-        data.view(),
-        stream_cache.spec(),
-        stream_cache.design(),
-        &spatial_terms,
-    )
-    .unwrap()
-    .unwrap();
-    let hyper_t = try_build_spatial_log_kappa_hyper_dirs(
-        data.view(),
-        tensor_cache.spec(),
-        tensor_cache.design(),
-        &spatial_terms,
-    )
-    .unwrap()
-    .unwrap();
-    let (c_s, g_s, _) = evaluate_joint_reml_outer_eval_at_theta(
-        &mut streamed_eval,
-        stream_cache.design(),
-        &check_theta,
-        rho_dim,
-        hyper_s,
-        None,
-        OuterEvalOrder::ValueAndGradient,
-        Some(stream_cache.design_revision()),
-    )
-    .unwrap();
-    let (c_t, g_t, _) = evaluate_joint_reml_outer_eval_at_theta(
-        &mut tensor_eval,
-        tensor_cache.design(),
-        &check_theta,
-        rho_dim,
-        hyper_t,
-        None,
-        OuterEvalOrder::ValueAndGradient,
-        Some(tensor_cache.design_revision()),
-    )
-    .unwrap();
-    let cost_rel = (c_s - c_t).abs() / (1.0 + c_s.abs());
-    assert!(
-        cost_rel <= 1e-8,
-        "e2e smoke-check: cost diverges at θ₀: streamed={c_s:.10e} tensor={c_t:.10e} rel={cost_rel:.3e}"
-    );
-    for j in 0..g_s.len() {
-        let grel = (g_s[j] - g_t[j]).abs() / (1.0 + g_s[j].abs());
-        assert!(
-            grel <= 1e-5,
-            "e2e smoke-check: gradient[{j}] diverges at θ₀: \
-                 streamed={:+.10e} tensor={:+.10e} rel={grel:.3e}",
-            g_s[j],
-            g_t[j],
-        );
-    }
-    eprintln!(
-        "[psi-gram-tensor e2e] θ₀ smoke-check: cost rel={cost_rel:.3e}, \
-             max grad rel={:.3e} — tensor lane bit-tight at the optimizer entry point",
-        g_s.iter()
-            .zip(g_t.iter())
-            .map(|(a, b)| (a - b).abs() / (1.0 + a.abs()))
-            .fold(0.0_f64, f64::max),
-    );
-
-    // ── End-to-end κ-optimum / coefficient bit-tightness across the window ──
-    // The θ₀ smoke-check proves the entry point matches; the optimizer-level
-    // claim ("same κ-optimum, EDF, coefficient vector") requires that EVERY
-    // in-window operating point the optimizer might visit produces the same
-    // CONVERGED inner solution on both lanes — not just the same cost/gradient.
-    //
-    // Each `evaluate_joint_reml_outer_eval_at_theta` runs a full inner PIRLS
-    // solve; the converged coefficient vector is exposed via
-    // `ExternalJointHyperEvaluator::current_beta` (original basis). The two
-    // lanes feed the IDENTICAL inner solver — the only difference is whether
-    // the Gaussian Gram is streamed from X or assembled n-free from the
-    // tensor's sufficient statistics — so β̂ must agree to solver round-off at
-    // every ψ. Because the effective degrees of freedom and the κ-optimum are
-    // deterministic functions of the same (H_λ, design, β̂) at each θ, a
-    // bit-tight β̂ across the whole window is exactly the end-to-end
-    // optimum/EDF/coeff equality the optimizer would observe. Any frame bug in
-    // the assembled-Gram handoff that the θ₀ point happened to miss is caught
-    // here by sweeping the certified window crossed with two ρ levels.
-    let psi_sweep = [
-        psi_lo + 0.12 * (psi_hi - psi_lo),
-        psi_lo + 0.40 * (psi_hi - psi_lo),
-        0.5 * (psi_lo + psi_hi),
-        psi_lo + 0.71 * (psi_hi - psi_lo),
-        psi_hi - 0.08 * (psi_hi - psi_lo),
-    ];
-    let rho_sweep = [
-        Array1::<f64>::from_elem(rho_dim, -2.0),
-        Array1::<f64>::from_elem(rho_dim, 0.0),
-        Array1::<f64>::from_elem(rho_dim, 1.5),
-    ];
-    let mut worst_beta_abs = 0.0_f64;
-    let beta_one = |evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-                    cache: &mut SingleBlockExactJointDesignCache<'_>,
-                    theta: &Array1<f64>|
-     -> Array1<f64> {
-        cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "ensure_theta", e));
-        let hyper = try_build_spatial_log_kappa_hyper_dirs(
-            data.view(),
-            cache.spec(),
-            cache.design(),
-            &spatial_terms,
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "hyper_dirs build", e))
-        .expect("hyper_dirs present");
-        evaluate_joint_reml_outer_eval_at_theta(
-            evaluator,
-            cache.design(),
-            theta,
-            rho_dim,
-            hyper,
-            None,
-            OuterEvalOrder::ValueAndGradient,
-            Some(cache.design_revision()),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluate_with_order", e));
-        evaluator
-            .current_beta()
-            .unwrap_or_else(|| panic!("{} failed", "converged inner β̂ available after the PIRLS solve"))
-    };
-    for rho in &rho_sweep {
-        for &psi in &psi_sweep {
-            assert!(psi > psi_lo && psi < psi_hi, "sweep ψ inside window");
-            let mut theta = Array1::<f64>::zeros(rho_dim + 1);
-            theta.slice_mut(s![..rho_dim]).assign(rho);
-            theta[rho_dim] = psi;
-
-            let beta_s = beta_one(&mut streamed_eval, &mut stream_cache, &theta);
-            let beta_t = beta_one(&mut tensor_eval, &mut tensor_cache, &theta);
-
-            assert_eq!(
-                beta_s.len(),
-                beta_t.len(),
-                "coefficient dimension mismatch at ψ={psi:.4}"
-            );
-            for j in 0..beta_s.len() {
-                assert!(
-                    beta_s[j].is_finite() && beta_t[j].is_finite(),
-                    "non-finite β̂[{j}] at ψ={psi:.4}: streamed={}, tensor={}",
-                    beta_s[j],
-                    beta_t[j],
-                );
-                let babs = (beta_s[j] - beta_t[j]).abs();
-                let brel = babs / (1.0 + beta_s[j].abs());
-                worst_beta_abs = worst_beta_abs.max(babs);
-                assert!(
-                    brel <= 1e-6,
-                    "converged β̂[{j}] diverges between tensor and streamed lanes \
-                         at ψ={psi:.4}, ρ={:+.2}: streamed={:+.12e}, tensor={:+.12e}, \
-                         |Δ|={babs:.3e}, rel={brel:.3e} — the assembled-Gram handoff \
-                         changed the inner solution (EDF/κ-optimum would diverge)",
-                    rho[0],
-                    beta_s[j],
-                    beta_t[j],
-                );
-            }
-        }
-    }
-    eprintln!(
-        "[psi-gram-tensor e2e] coefficient bit-tightness: worst |Δβ̂|={worst_beta_abs:.3e} \
-             over {} (ρ,ψ) window points — converged inner solution (⇒ EDF, κ-optimum) \
-             is lane-invariant end-to-end",
-        rho_sweep.len() * psi_sweep.len(),
-    );
-}
-
 // No `iso_kappa_thinplate_*_fd` companion to the Duchon FD tests above:
 // thin-plate is deliberately excluded from the spatial κ-axis enrollment
 // by `spatial_term_supports_hyper_optimization` (a scalar TPS κ creates
@@ -3706,21 +2697,14 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: Some(-0.5),
             coefficient_max: None,
             frozen_function_mass: None,
         }],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "grp".to_string(),
-            feature_col: 2,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 2, true)],
         smooth_terms: vec![
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -3733,14 +2717,12 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.8),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: Some(vec![0.15, -0.15]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -3761,7 +2743,6 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                     },
                 },
                 shape: ShapeConstraint::MonotoneIncreasing.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -3880,14 +2861,12 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                 nu: MaternNu::FiveHalves,
                 include_intercept: false,
-                double_penalty: true,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: Some(vec![0.0, 0.0]),
             },
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let meanspec = TermCollectionSpec {
@@ -3934,16 +2913,19 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "n-block cache", e));
 
     cache.ensure_theta(&theta0).unwrap_or_else(|e| panic!("{} failed: {:?}", "initial theta", e));
-    assert!(cache.memoized_cost(&theta0).is_none());
-    assert!(cache.memoized_eval(&theta0).is_none());
+    assert!(cache.memo.cost(&theta0).is_none());
+    assert!(cache.memo.eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let eval = (
         2.25,
         Array1::<f64>::ones(theta0.len()),
         gam_problem::HessianValue::Dense(Array2::<f64>::eye(theta0.len())),
     );
-    cache.store_eval(eval.clone());
-    let cached_eval = cache.memoized_eval(&theta0).unwrap_or_else(|| panic!("{} failed", "cached eval"));
+    cache.memo.store_eval(&theta0, eval.clone());
+    let cached_eval = cache
+        .memo
+        .eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian)
+        .unwrap_or_else(|| panic!("{} failed", "cached eval"));
     assert!((cached_eval.0 - eval.0).abs() <= 1e-12);
     assert_eq!(cached_eval.1, eval.1);
     assert_eq!(
@@ -3959,8 +2941,8 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     let mut theta1 = theta0.clone();
     theta1[joint_setup.rho_dim()] += 0.25;
     cache.ensure_theta(&theta1).unwrap_or_else(|e| panic!("{} failed: {:?}", "updated theta", e));
-    assert!(cache.memoized_cost(&theta1).is_none());
-    assert!(cache.memoized_eval(&theta1).is_none());
+    assert!(cache.memo.cost(&theta1).is_none());
+    assert!(cache.memo.eval(&theta1, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let log_kappa = SpatialLogKappaCoords::from_theta_tail_with_dims(
         &theta1,
@@ -4032,7 +3014,6 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4058,16 +3039,19 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "single-block cache", e));
 
     cache.ensure_theta(&theta0).unwrap_or_else(|e| panic!("{} failed: {:?}", "initial theta", e));
-    assert!(cache.memoized_cost(&theta0).is_none());
-    assert!(cache.memoized_eval(&theta0).is_none());
+    assert!(cache.memo.cost(&theta0).is_none());
+    assert!(cache.memo.eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let eval = (
         0.5,
         Array1::<f64>::ones(theta0.len()),
         gam_problem::HessianValue::Dense(Array2::<f64>::eye(theta0.len())),
     );
-    cache.store_eval_at(&theta0, eval.clone());
-    let cached_eval = cache.memoized_eval(&theta0).unwrap_or_else(|| panic!("{} failed", "cached eval"));
+    cache.memo.store_eval(&theta0, eval.clone());
+    let cached_eval = cache
+        .memo
+        .eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian)
+        .unwrap_or_else(|| panic!("{} failed", "cached eval"));
     assert!((cached_eval.0 - eval.0).abs() <= 1e-12);
     assert_eq!(cached_eval.1, eval.1);
     assert_eq!(
@@ -4083,8 +3067,8 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     let mut theta1 = theta0.clone();
     theta1[rho_dim] += 0.35;
     cache.ensure_theta(&theta1).unwrap_or_else(|e| panic!("{} failed: {:?}", "updated theta", e));
-    assert!(cache.memoized_cost(&theta1).is_none());
-    assert!(cache.memoized_eval(&theta1).is_none());
+    assert!(cache.memo.cost(&theta1).is_none());
+    assert!(cache.memo.eval(&theta1, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let updated_log_kappa =
         SpatialLogKappaCoords::from_theta_tail_with_dims(&theta1, rho_dim, dims_per_term);
@@ -4113,9 +3097,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -4134,14 +3116,12 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.85),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4346,14 +3326,12 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.4),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4385,42 +3363,6 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
             .is_some(),
         "Matérn term should expose an exact derivative"
     );
-}
-
-#[test]
-fn spatial_kappa_result_requires_exact_availability() {
-    let err = require_available_spatial_optimization_result::<()>(Ok(None))
-        .expect_err("missing exact spatial result must be surfaced");
-    let msg = err.to_string();
-    assert!(msg.contains("unavailable"), "unexpected error: {msg}");
-}
-
-/// A worse candidate is NOT this function's business any more (#2748). It used
-/// to turn one into a `RemlOptimizationFailed` and kill a fit that already
-/// existed; the caller now keeps whichever of the incumbent and the candidate
-/// scores better, which is monotone by construction and needs no bar. This
-/// asserts the removal rather than leaving it silent: a candidate arriving here
-/// is admitted, whatever its score, because the score decision happens where
-/// both fits are in hand.
-#[test]
-fn spatial_kappa_result_no_longer_grades_the_candidates_score() {
-    let value = require_available_spatial_optimization_result(Ok(Some("candidate")))
-        .expect("an available candidate must be admitted regardless of its score");
-    assert_eq!(value, "candidate");
-}
-
-#[test]
-fn spatial_kappa_result_surfaces_optimizer_failure() {
-    let err = require_available_spatial_optimization_result::<()>(Err(
-        EstimationError::InvalidInput("boom".to_string()),
-    ))
-    .expect_err("exact spatial optimizer failure must be surfaced");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("spatial kappa optimization failed"),
-        "unexpected error: {msg}"
-    );
-    assert!(msg.contains("boom"), "unexpected error: {msg}");
 }
 
 /// A trial length scale at which a gauged Duchon term's block lies numerically inside
@@ -4462,7 +3404,6 @@ fn a_trial_the_collection_gauge_cannot_place_refuses_instead_of_failing_2959() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4568,7 +3509,6 @@ fn duchon_terms_participate_in_kappa_optimization() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4660,7 +3600,6 @@ fn pure_duchon_scale_dimensions_seed_geometry_but_enroll_no_hyper_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4705,7 +3644,6 @@ fn thin_plate_terms_anchor_length_scale_and_enroll_no_kappa_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4746,7 +3684,6 @@ fn pure_duchon_from_length_scales_aniso_is_isotropic_single_psi() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4802,7 +3739,6 @@ fn explicit_duchon_aniso_length_scale_is_pinned_kappa() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
 
@@ -4854,14 +3790,12 @@ fn from_length_scales_aniso_keeps_nonaniso_spatial_terms_scalar() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.5),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::None,
                         aniso_log_scales: Some(vec![0.3, -0.3]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -4878,14 +3812,12 @@ fn from_length_scales_aniso_keeps_nonaniso_spatial_terms_scalar() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.25),
                         nu: MaternNu::ThreeHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::None,
                         aniso_log_scales: None,
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -4924,14 +3856,12 @@ fn aniso_bounds_clamp_preserves_in_range_global_length_scale_and_eta() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::None,
                     aniso_log_scales: Some(vec![3.0, -3.0]),
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -5006,7 +3936,6 @@ fn pure_duchon_aniso_fit_optimizes_without_introducing_hybrid_scale() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -5144,7 +4073,6 @@ fn incremental_realizer_replays_raw_duchon_spec_in_emitted_chart_2433() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -5188,5 +4116,86 @@ fn incremental_realizer_replays_raw_duchon_spec_in_emitted_chart_2433() {
         frozen_design.penalties.len(),
         "κ replay must preserve the authoritative emitted penalty topology",
     );
+}
+
+/// The solver takes a penalty's rank and root from its energy factor, so every block of a
+/// collection has to carry the factor of its own matrix: in the first build, and again after the
+/// search has moved the length scale.
+#[test]
+fn a_block_carries_the_factor_of_its_own_matrix_at_every_length_scale() {
+    let mut rng = StdRng::seed_from_u64(1376);
+    let data = Array2::<f64>::from_shape_fn((180, 2), |_| rng.random_range(-1.0..1.0));
+    let spec = TermCollectionSpec {
+        linear_terms: vec![],
+        random_effect_terms: vec![],
+        smooth_terms: vec![SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "surface".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0, 1],
+                spec: MaternBasisSpec {
+                    periodic: None,
+                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 30 },
+                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                    nu: MaternNu::FiveHalves,
+                    include_intercept: false,
+                    identifiability: MaternIdentifiability::CenterSumToZero,
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
+            shape: ShapeConstraint::None.into(),
+        }],
+        level: Default::default(),
+    };
+    let factor_matches_matrix = |design: &TermCollectionDesign, at: &str| {
+        for (index, block) in design.penalties.iter().enumerate() {
+            let Some(gam_terms::smooth::PenaltyStructureHint::EnergyFactor(factor)) =
+                &block.structure_hint
+            else {
+                panic!("{at}: penalty {index} came without its energy factor");
+            };
+            let largest = |m: &Array2<f64>| m.iter().fold(0.0_f64, |top, v| top.max(v.abs()));
+            let rounding = factor.nrows().max(factor.ncols()) as f64 * f64::EPSILON;
+            let gap = largest(&(factor.t().dot(factor) - &block.local));
+            assert!(
+                gap <= rounding * largest(&block.local),
+                "{at}: penalty {index} and its factor differ by {gap:e}"
+            );
+        }
+    };
+    let design = build_term_collection_design(data.view(), &spec).expect("first build");
+    assert!(design.penalties.len() >= 3, "the three operator penalties of a Matérn smooth");
+    factor_matches_matrix(&design, "first build");
+    let ranks = gam_terms::construction::penalty_structural_ranks_at_rounding_band(
+        &design.penalties.iter().map(PenaltySpec::from_blockwise_ref).collect::<Vec<_>>(),
+        design.design.ncols(),
+        "first build",
+    )
+    .expect("ranks of the first build");
+
+    let mut realizer =
+        FrozenTermCollectionIncrementalRealizer::new(data.view(), spec, design.clone())
+            .expect("realizer");
+    let spatial_terms = spatial_length_scale_term_indices(realizer.spec());
+    for log_kappa in [-1.0, 0.5, 1.5] {
+        let at = format!("log kappa {log_kappa}");
+        realizer
+            .apply_log_kappa(
+                &SpatialLogKappaCoords::new_with_dims(array![log_kappa], vec![1]),
+                &spatial_terms,
+            )
+            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+        let moved = realizer.design();
+        factor_matches_matrix(moved, &at);
+        gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
+            &moved.penalties.iter().map(PenaltySpec::from_blockwise_ref).collect::<Vec<_>>(),
+            &moved.nullspace_dims,
+            &ranks,
+            moved.design.ncols(),
+            &at,
+        )
+        .unwrap_or_else(|error| panic!("{at}: a rank of the first build is refused: {error}"));
+    }
 }
 }

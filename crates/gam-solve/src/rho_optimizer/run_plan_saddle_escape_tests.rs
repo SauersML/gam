@@ -191,10 +191,14 @@ fn run_bimodal_terminal(owns_terminal: bool) -> (f64, f64) {
         finalize_installed: Arc::clone(&finalize_installed),
     };
     // Seed AT the stationary point (∇ = ρ = 0) so the outer search certifies
-    // at iteration 0 and control passes straight into the terminal sequence.
+    // at iteration 0 and control passes straight into the terminal sequence. The
+    // box leaves less than one e-fold to either side, so the walk along level tails
+    // evaluates nothing: each of its evaluations would flip the basin once more, and
+    // the two values compared here would agree or not by its parity.
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_bounds(array![-0.9], array![0.9])
         .with_initial_rho(array![0.0]);
     let result = problem
         .run(&mut obj, "bimodal-terminal")
@@ -846,8 +850,7 @@ fn escape_reaches_a_descent_below_the_old_fixed_ladder_2612() {
 /// # ⚠ The phase is load-bearing, and it is not a fudge
 ///
 /// A symmetric second difference ANNIHILATES any odd perturbation exactly —
-/// that is what it is for, and this module's `curvature_resolution` header says
-/// so about the first-order term. An "evaluation error" modelled as
+/// that is what it is for. An "evaluation error" modelled as
 /// `A·sin(F·ρ₁)` is odd in `ρ₁`, so `f(+α) + f(−α)` cancels it to the last bit
 /// and the ladder measures `ε_f = 2.6e-17` on a fixture planted with `5e-8`.
 /// Measured, on the first attempt at this fixture. Real evaluation error has no
@@ -865,7 +868,7 @@ fn well_evaluation_error(rho: &Array1<f64>) -> f64 {
 /// * the ladder measures `ε_f = 4.6e-8` here, so `2ε_f = 9.2e-8` — larger than
 ///   the deepest descent the well offers (`3.125e-8`). The well is below what
 ///   this criterion can distinguish from zero, which is the fixture's thesis;
-/// * Law 1's floor from the measured `(ε_f, M₄) = (4.6e-8, 0.48)` comes out
+/// * the floor `(2/√3)·√(ε_f·M₄)` from the measured `(4.6e-8, 0.48)` comes out
 ///   `1.7e-4`, ABOVE the `|λ_min| = 1e-4` in dispute — so the criterion cannot
 ///   resolve that curvature either, and the adjudication declines on the
 ///   measurement rather than on a declared tolerance.

@@ -15,15 +15,13 @@
 //! there is still exactly one place where the survival marginal-slope
 //! log-likelihood is written down.
 //!
-//! Keeping the static frame at four primaries is not a micro-optimisation. The
-//! row towers are dense in the primary count (`Order2` is `P + P²`, the
-//! fourth-order tower is `P⁴`), so a model that does not ask for a
-//! follow-up-varying slope must not pay `6⁴/4⁴ = 5×` for three channels whose
-//! two extra columns are structurally a copy and a zero.
+//! The static frame keeps four primaries because a row's second-order lowering
+//! is dense in the primary count, and a model that does not ask for a
+//! follow-up-varying slope must not pay for three channels whose two extra
+//! columns are a copy and a zero.
 
 use super::*;
 
-use gam_math::jet_scalar::JetScalar;
 use gam_math::nested_dual::JetField;
 
 /// Entry-time location channel.
@@ -45,27 +43,12 @@ pub(crate) const STATIC_SLOPE_PRIMARIES: usize = 4;
 /// The number of primaries in the follow-up-varying-slope frame.
 pub(crate) const DYNAMIC_SLOPE_PRIMARIES: usize = 6;
 
-/// Which primaries the row program is *affine* in. The higher-order sparse
-/// towers elide every derivative block that is structurally zero under this
-/// declaration, and `check_contract` asserts the premise at each elision site.
-///
-/// Only the three location channels qualify. `η₀`, `η₁` and `η′₁` are each
-/// degree ≤ 1 in every `q`, and carry no `q·q` product — that survives the
-/// follow-up-varying slope unchanged, because the term it adds to `η′₁` is
-/// `q₁·c′₁` and `c′₁` has no `q` dependence at all. The slope channels are
-/// genuinely nonlinear (through `c`), and `ġ₁` — although the program is
-/// degree 1 in it — must stay out of the mask: `dV₁ = 2·cov·g₁·ġ₁` makes
-/// `∂³η′₁/∂ġ₁∂q₁∂g₁` nonzero, and that block has two "linear" indices, so
-/// declaring `ġ₁` affine would silently drop real curvature.
-pub(crate) const RIGID_LINEAR_MASK: u32 =
-    (1 << PRIMARY_Q0) | (1 << PRIMARY_Q1) | (1 << PRIMARY_QD1);
-
 /// A primary frame for the survival marginal-slope row program.
 ///
 /// Implementors own only the *feature map* — the likelihood itself is the one
 /// `row_program!` declaration in [`super::row_math`]. A frame declares its
 /// features over any jet, the two direct second-order lowerings every consumer
-/// reads, and the towers its higher-order paths are built on.
+/// reads, and the row's higher likelihood derivatives.
 pub(crate) trait SlopeRowGeometry<const P: usize>: Copy + Send + Sync + 'static {
     /// Whether the frame lets `b` move along follow-up.
     const FOLLOW_UP_VARYING: bool;
@@ -79,19 +62,20 @@ pub(crate) trait SlopeRowGeometry<const P: usize>: Copy + Send + Sync + 'static 
     /// Human-readable name used in diagnostics.
     const NAME: &'static str;
 
-    /// The order-≤3 tower the all-axes first-directional path builds once per
-    /// row. Static sparsity is a property of the FRAME: the Gaussian frames are
-    /// affine in the three location primaries and elide those blocks, the
-    /// anchored frame is affine in `q̇₁` alone and elides only those blocks.
-    type Tower3: JetScalar<P> + SparseThird<P> + Send + Sync;
+    /// The row's likelihood derivatives of one total order.
+    type Derivative: RowDerivative<P>;
 
-    /// The order-≤4 tower of the second-directional all-axes path.
-    type Tower4: JetScalar<P> + SparseThird<P> + SparseFourth<P> + Send + Sync;
+    /// Every likelihood derivative of total order `N − 1` of an admitted row
+    /// whose signed margins are `neg_etas`; read through [`rigid_row_derivative`].
+    fn row_derivative<const N: usize>(
+        primaries: &[f64; P],
+        inputs: &RigidRowInputs,
+        neg_etas: [f64; 2],
+    ) -> Result<Self::Derivative, String>;
 
     /// The nine semantic features at this frame's primaries.
     ///
-    /// Generic over the scalar so the value path, every compile-time jet, and
-    /// the higher-order towers all read one expression. A frame that needs a
+    /// Generic over the scalar so the value path and every jet read one expression. A frame that needs a
     /// zero of the carrier builds it with `JetField::constant_like`, which
     /// inherits the derivative width from a primary rather than requiring the
     /// caller to supply one.
@@ -200,29 +184,17 @@ pub(crate) fn gaussian_row_order2<const P: usize, G: GaussianFeatureMap<P>>(
     Ok((value, gradient, hessian))
 }
 
-/// `∂/∂z` of the rigid row NLL's PRIMARY gradient on a Gaussian frame: the
-/// mixed `(primary, latent score)` second derivative, before any block-Jacobian
-/// scatter (gam#2768).
-///
-/// This is the row channel the Murphy–Topel generated-regressor covariance
-/// correction contracts against — `s_i = ∂(score_β,i)/∂ζ_i` is exactly this
-/// vector pushed through the same primary→β Jacobian the gradient uses — and it
-/// is derived MECHANICALLY from the sole `rigid_feature_program` declaration
-/// rather than by hand, in the spirit of the single-source contract on
-/// [`rigid_row_nll`].
-///
-/// Differentiating the pullback `∂ℓ/∂p_a = Σ_f g_f·J_{f a}` gives
+/// `∂/∂z` of the rigid row NLL's PRIMARY gradient on a Gaussian frame, before
+/// any block-Jacobian scatter (gam#2768): the row channel of the Murphy–Topel
+/// generated-regressor correction, lowered from [`rigid_feature_program`].
 ///
 /// ```text
 ///     ∂²ℓ/∂p_a ∂z_sum = Σ_f (Σ_h H_{f h}·∂h/∂z)·J_{f a}  +  Σ_f g_f·∂J_{f a}/∂z,
 /// ```
 ///
-/// and both `∂h/∂z` and `∂J/∂z` are owned by the frame
-/// ([`SlopeRowGeometry::score_sensitivity`]) — for a static slope the score
-/// reaches the entry AND exit location channels, which is what the single
-/// `linear` feature used to be. For `K = 1` (`z_sum = z`, the only shape the
-/// conditional latent calibration is persisted for) this is the row's exact
-/// `∂/∂z`.
+/// with `∂h/∂z` and `∂J/∂z` from the frame
+/// ([`SlopeRowGeometry::score_sensitivity`]). For `K = 1` this is the row's
+/// exact `∂/∂z`.
 #[inline]
 pub(crate) fn gaussian_row_primary_mixed_in_z<const P: usize, G: GaussianFeatureMap<P>>(
     primaries: &[f64; P],
@@ -289,7 +261,8 @@ pub(crate) fn mixed_in_z_from_feature_derivatives<const P: usize>(
     mixed
 }
 
-/// The frame's dependence on the latent score value itself.
+/// The frame's dependence on one scalar beside its primaries: the row's latent score, or a node
+/// of the law its anchors are solved on.
 pub(crate) struct ScoreSensitivity<const P: usize> {
     /// `∂feature/∂z_sum`, per feature.
     pub(crate) feature: [f64; RIGID_FEATURE_DIMENSION],
@@ -314,8 +287,15 @@ impl SlopeRowGeometry<STATIC_SLOPE_PRIMARIES> for StaticSlopeGeometry {
     const FOLLOW_UP_VARYING: bool = false;
     const ANCHORED: bool = false;
     const NAME: &'static str = "time-constant slope";
-    type Tower3 = SparseTower3<STATIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>;
-    type Tower4 = SparseTower4<STATIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>;
+    type Derivative = TimeConstantDerivative;
+
+    fn row_derivative<const N: usize>(
+        primaries: &[f64; STATIC_SLOPE_PRIMARIES],
+        inputs: &RigidRowInputs,
+        neg_etas: [f64; 2],
+    ) -> Result<Self::Derivative, String> {
+        Ok(static_row_derivative::<N>(primaries, inputs, neg_etas))
+    }
 
     #[inline(always)]
     fn feature_frame<T: JetField + Clone>(
@@ -447,8 +427,15 @@ impl SlopeRowGeometry<DYNAMIC_SLOPE_PRIMARIES> for DynamicSlopeGeometry {
     const FOLLOW_UP_VARYING: bool = true;
     const ANCHORED: bool = false;
     const NAME: &'static str = "follow-up-varying slope";
-    type Tower3 = SparseTower3<DYNAMIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>;
-    type Tower4 = SparseTower4<DYNAMIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>;
+    type Derivative = FollowUpDerivative;
+
+    fn row_derivative<const N: usize>(
+        primaries: &[f64; DYNAMIC_SLOPE_PRIMARIES],
+        inputs: &RigidRowInputs,
+        neg_etas: [f64; 2],
+    ) -> Result<Self::Derivative, String> {
+        Ok(follow_up_row_derivative::<N>(primaries, inputs, neg_etas))
+    }
 
     #[inline(always)]
     fn feature_frame<T: JetField + Clone>(
@@ -600,10 +587,8 @@ impl GaussianFeatureMap<DYNAMIC_SLOPE_PRIMARIES> for DynamicSlopeGeometry {
 /// tolerance and the frame IS [`StaticSlopeGeometry`]; on any other law the
 /// closed form is wrong by exactly the amount the anchoring equation says.
 ///
-/// The map is nonlinear in `q₀`, `q₁` and `g` — `α` in `q` as well as in `g` —
-/// so of the location channels only `q̇₁` stays affine
-/// ([`ANCHORED_LINEAR_MASK`]), and `η′₁ > 0` still follows from `q̇₁ > 0`
-/// because `α_q = φ(q)/Σ_k w_k φ(η_k)` is strictly positive.
+/// The map is nonlinear in `q₀`, `q₁` and `g`, and `η′₁ > 0` still follows from
+/// `q̇₁ > 0` because `α_q = φ(q)/Σ_k w_k φ(η_k)` is strictly positive.
 #[derive(Clone, Copy)]
 pub(crate) struct AnchoredStaticSlopeGeometry;
 
@@ -632,14 +617,14 @@ impl AnchoredStaticSlopeGeometry {
             .expect("the anchored slope frame is only constructed with a declared latent law")
     }
 
-    /// Solve one location channel's anchor through the row's slot.
+    /// Solve one location channel's anchor, with its rate, through the row's slot.
     #[inline]
     fn anchor(
         q: f64,
         observed_slope: f64,
         inputs: &RigidRowInputs,
         slot: SurvivalInterceptSlotKind,
-    ) -> Result<f64, String> {
+    ) -> Result<AnchorRoot, String> {
         solve_anchor_in_slot(
             q,
             observed_slope,
@@ -688,7 +673,9 @@ impl AnchoredStaticSlopeGeometry {
 
     /// `[α(q₀, b), α(q₁, b), α_q(q₁, b)·q̇₁]` over any jet (gam#2928).
     ///
-    /// The roots are solved on the real values. A carrier with derivative
+    /// The roots are solved on the real values; a row without an entry factor
+    /// (`wi_entry = 0`, gnomon#2336) reads no entry anchor and solves none, here and
+    /// in [`Self::solve_row`]. A carrier with derivative
     /// channels then receives each anchor's Taylor table through order five
     /// ([`AnchorTaylor`]), read through the row's slot and composed with its
     /// own primaries: a few carrier products per anchor, where Newton's
@@ -704,24 +691,31 @@ impl AnchoredStaticSlopeGeometry {
         let qd1 = &primaries[PRIMARY_QD1];
         let b = observed.value();
         if std::mem::size_of::<T>() == std::mem::size_of::<f64>() {
-            let alpha0 = Self::anchor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?;
-            let alpha1 = Self::anchor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
             // A carrier the size of one `f64` has no derivative channel: the
-            // roots and `α_q(q₁, b)` are the whole answer, read from the exit
-            // slot's derivatives (the same bits `φ(q₁)/Σ_k w_k φ(η_k)` gives).
-            let rate_factor =
-                Self::derivatives(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?.a_q;
+            // roots and `α_q(q₁, b)`, which the solve returns, are the whole
+            // answer.
+            let entry = if inputs.wi_entry == 0.0 {
+                0.0
+            } else {
+                Self::anchor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?.alpha
+            };
+            let exit = Self::anchor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
             return Ok([
-                q0.constant_like(alpha0),
-                q1.constant_like(alpha1),
-                qd1.scale(rate_factor),
+                q0.constant_like(entry),
+                q1.constant_like(exit.alpha),
+                qd1.scale(exit.a_q),
             ]);
         }
         let delta_b = observed.compose_unary([0.0, 1.0, 0.0, 0.0, 0.0]);
-        let entry = Self::taylor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?;
+        let entry = if inputs.wi_entry == 0.0 {
+            q0.constant_like(0.0)
+        } else {
+            Self::taylor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?
+                .lift(q0, &delta_b)
+        };
         let exit = Self::taylor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
         Ok([
-            entry.lift(q0, &delta_b),
+            entry,
             exit.lift(q1, &delta_b),
             exit.lift_q_derivative(q1, &delta_b).mul(qd1),
         ])
@@ -732,12 +726,16 @@ impl AnchoredStaticSlopeGeometry {
         inputs: &RigidRowInputs,
     ) -> Result<AnchoredRowState, String> {
         let observed_slope = inputs.probit_scale * primaries[PRIMARY_SLOPE];
-        let entry = Self::derivatives(
-            primaries[PRIMARY_Q0],
-            observed_slope,
-            inputs,
-            SurvivalInterceptSlotKind::Entry,
-        )?;
+        let entry = if inputs.wi_entry == 0.0 {
+            AnchorDerivatives::default()
+        } else {
+            Self::derivatives(
+                primaries[PRIMARY_Q0],
+                observed_slope,
+                inputs,
+                SurvivalInterceptSlotKind::Entry,
+            )?
+        };
         let exit = Self::derivatives(
             primaries[PRIMARY_Q1],
             observed_slope,
@@ -838,6 +836,55 @@ impl AnchoredStaticSlopeGeometry {
         }
     }
 
+    /// `∂/∂u_k` of the row NLL's primary gradient at every node `u_k` of the row's law, the row's
+    /// own score held fixed (gam#2484). The nodes reach the row through its two anchors alone.
+    pub(crate) fn row_primary_mixed_in_law(
+        primaries: &[f64; STATIC_SLOPE_PRIMARIES],
+        inputs: &RigidRowInputs,
+    ) -> Result<Vec<[f64; STATIC_SLOPE_PRIMARIES]>, String> {
+        const P: usize = STATIC_SLOPE_PRIMARIES;
+        let state = Self::solve_row(primaries, inputs)?;
+        let (_, gradient, hessian) = Self::program_order2(&state, primaries, inputs)?;
+        let jacobian = Self::jacobian_from(&state, primaries, inputs);
+        let nodes = |anchor: &AnchorDerivatives| {
+            anchor_node_derivatives(anchor, state.observed_slope, Self::context(inputs).grid)
+        };
+        let exit = nodes(&state.exit)?;
+        let entry = if inputs.wi_entry == 0.0 {
+            vec![AnchorNodeDerivatives::default(); exit.len()]
+        } else {
+            nodes(&state.entry)?
+        };
+        let s = inputs.probit_scale;
+        let qd1 = primaries[PRIMARY_QD1];
+        Ok(entry
+            .iter()
+            .zip(&exit)
+            .map(|(entry, exit)| {
+                let mut feature = [0.0; RIGID_FEATURE_DIMENSION];
+                feature[FEATURE_Q0] = entry.a_u;
+                feature[FEATURE_Q1] = exit.a_u;
+                feature[FEATURE_QD1] = exit.a_qu * qd1;
+                let mut moved = [[0.0; P]; RIGID_FEATURE_DIMENSION];
+                moved[FEATURE_Q0][PRIMARY_Q0] = entry.a_qu;
+                moved[FEATURE_Q0][PRIMARY_SLOPE] = entry.a_bu * s;
+                moved[FEATURE_Q1][PRIMARY_Q1] = exit.a_qu;
+                moved[FEATURE_Q1][PRIMARY_SLOPE] = exit.a_bu * s;
+                moved[FEATURE_QD1][PRIMARY_Q1] = exit.a_qqu * qd1;
+                moved[FEATURE_QD1][PRIMARY_QD1] = exit.a_qu;
+                moved[FEATURE_QD1][PRIMARY_SLOPE] = exit.a_qbu * s * qd1;
+                mixed_in_z_from_feature_derivatives(
+                    &gradient,
+                    &hessian,
+                    &jacobian,
+                    Self::active_feature_count,
+                    Self::active_feature,
+                    &ScoreSensitivity { feature, jacobian: moved },
+                )
+            })
+            .collect())
+    }
+
     /// How many features primary `axis` reaches.
     #[inline(always)]
     fn active_feature_count(axis: usize) -> usize {
@@ -895,19 +942,19 @@ impl AnchoredStaticSlopeGeometry {
     }
 }
 
-/// The anchored frame's affine primaries: `q̇₁` alone (gam#2928). `α(q, b)` is
-/// nonlinear in both location channels, but the rate feature `α_q(q₁, b)·q̇₁`
-/// is degree one in `q̇₁` and nothing else the frame builds reads `q̇₁`, so
-/// every block with two `q̇₁` legs is structurally zero exactly as in
-/// [`RIGID_LINEAR_MASK`].
-pub(crate) const ANCHORED_LINEAR_MASK: u32 = 1 << PRIMARY_QD1;
-
 impl SlopeRowGeometry<STATIC_SLOPE_PRIMARIES> for AnchoredStaticSlopeGeometry {
     const FOLLOW_UP_VARYING: bool = false;
     const ANCHORED: bool = true;
     const NAME: &'static str = "time-constant slope on a declared latent law";
-    type Tower3 = SparseTower3<STATIC_SLOPE_PRIMARIES, ANCHORED_LINEAR_MASK>;
-    type Tower4 = SparseTower4<STATIC_SLOPE_PRIMARIES, ANCHORED_LINEAR_MASK>;
+    type Derivative = TimeConstantDerivative;
+
+    fn row_derivative<const N: usize>(
+        primaries: &[f64; STATIC_SLOPE_PRIMARIES],
+        inputs: &RigidRowInputs,
+        neg_etas: [f64; 2],
+    ) -> Result<Self::Derivative, String> {
+        anchored_row_derivative::<N>(primaries, inputs, neg_etas)
+    }
 
     /// The anchored frame over any jet. Both anchors are solved on the real
     /// values through the row's slots, and a jet carrier receives each one's
@@ -1058,6 +1105,32 @@ mod tests {
             qd1_lower: -1.0,
             anchor: None,
         }
+    }
+
+    /// A row entering at the time origin has no entry factor, so the anchored frame
+    /// solves its exit anchor alone, and the row does not depend on `q₀` (gam#2928).
+    #[test]
+    fn origin_entry_rows_solve_no_entry_anchor_2928() {
+        const P: usize = STATIC_SLOPE_PRIMARIES;
+        let grid = crate::test_support::skewed_grid();
+        let roots = crate::latent_anchor::AnchorRootCache::new(1, 2, false);
+        let row = RigidRowInputs {
+            wi_entry: 0.0,
+            anchor: Some(AnchorRowContext { grid: grid.view(), roots: Some(&roots) }),
+            ..inputs(1.0, 0.4, 1.0, 1.0)
+        };
+        let at = |q0: f64| {
+            let primaries = [q0, 0.3, 1.2, 0.5];
+            let order2 = rigid_row_order2::<P, AnchoredStaticSlopeGeometry>(&primaries, &row)
+                .expect("order two");
+            let vars: [gam_math::jet_tower::Tower4<P>; P] =
+                std::array::from_fn(|axis| gam_math::jet_tower::Tower4::variable(primaries[axis], axis));
+            let tower = rigid_row_nll::<P, AnchoredStaticSlopeGeometry, _>(&vars, &row).expect("tower");
+            assert!((tower.v - order2.0).abs() <= 1e-13 * (1.0 + order2.0.abs()));
+            (order2, tower.g, tower.h)
+        };
+        assert_eq!(at(-0.7), at(2.5));
+        assert_eq!(roots.counts().cold_solves, 1, "only the exit anchor is solved");
     }
 
     /// Deterministic xorshift grid, no RNG dependency (matching the style of the
@@ -1365,13 +1438,14 @@ mod tests {
 
 /// The anchored frame's derivative blocks (gam#2923), every one against an
 /// independent witness: the Gaussian frame on a Gaussian law, central
-/// differences on a skewed one, and the jet towers against the direct
-/// lowering.
+/// differences on a skewed one, and the row program's dense tower against the
+/// direct lowering.
 #[cfg(test)]
 mod anchored_frame_tests {
     use super::super::test_support::{gauss_hermite_probabilists, skewed_grid};
     use super::*;
     use gam_math::jet_scalar::JetScalar;
+    use gam_math::jet_tower::Tower4;
 
     fn gaussian_law() -> AnchorGridOwned {
         let (nodes, weights) = gauss_hermite_probabilists(65).expect("Gauss–Hermite law");
@@ -1563,100 +1637,13 @@ mod anchored_frame_tests {
         );
     }
 
-    /// The dense towers the all-axes paths build carry the same gradient and
-    /// Hessian as the direct lowering, and their third and fourth tensors are
-    /// the finite differences of the orders below.
-    #[test]
-    fn anchored_frame_towers_match_the_direct_lowering_and_finite_differences() {
-        let law = skewed_law();
-        let mut grid = Grid(0x2923_0003);
-        for _ in 0..60 {
-            let row = inputs(
-                &law,
-                1.0,
-                grid.next() * 1.2,
-                0.7 + grid.next().abs() * 0.3,
-                if grid.next() > 0.0 { 1.0 } else { 0.0 },
-            );
-            let primaries = [
-                grid.next() * 1.0,
-                grid.next() * 1.0,
-                0.8 + grid.next().abs() * 1.5,
-                grid.next() * 0.8,
-            ];
-            // The frame's own production tower, with its `q̇₁` mask: a wrong
-            // linearity declaration panics in `check_contract` here.
-            let tower_at = |point: &[f64; STATIC_SLOPE_PRIMARIES]| {
-                let vars: [<AnchoredStaticSlopeGeometry as SlopeRowGeometry<
-                    STATIC_SLOPE_PRIMARIES,
-                >>::Tower4; STATIC_SLOPE_PRIMARIES] =
-                    std::array::from_fn(|axis| JetScalar::variable(point[axis], axis));
-                rigid_row_nll::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry, _>(
-                    &vars, &row,
-                )
-                .expect("anchored tower")
-            };
-            let tower = tower_at(&primaries);
-            let (value, gradient, hessian) =
-                rigid_row_order2::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-                    &primaries, &row,
-                )
-                .expect("direct lowering");
-            assert!(close(tower.v, value, 1e-12), "tower value {} vs {value}", tower.v);
-            for a in 0..STATIC_SLOPE_PRIMARIES {
-                assert!(
-                    close(tower.g[a], gradient[a], 1e-9),
-                    "tower gradient [{a}] {} vs direct {}",
-                    tower.g[a],
-                    gradient[a]
-                );
-                for b in 0..STATIC_SLOPE_PRIMARIES {
-                    assert!(
-                        close(tower.h[a][b], hessian[a][b], 1e-8),
-                        "tower Hessian [{a}][{b}] {} vs direct {}",
-                        tower.h[a][b],
-                        hessian[a][b]
-                    );
-                }
-            }
-            let step = 1e-4;
-            for c in 0..STATIC_SLOPE_PRIMARIES {
-                let mut up = primaries;
-                let mut down = primaries;
-                up[c] += step;
-                down[c] -= step;
-                let tower_up = tower_at(&up);
-                let tower_down = tower_at(&down);
-                for a in 0..STATIC_SLOPE_PRIMARIES {
-                    for b in 0..STATIC_SLOPE_PRIMARIES {
-                        let finite = (tower_up.h[a][b] - tower_down.h[a][b]) / (2.0 * step);
-                        assert!(
-                            close(tower.t3[a][b][c], finite, 2e-5),
-                            "t3 [{a}][{b}][{c}] {} vs central difference {finite}",
-                            tower.t3[a][b][c]
-                        );
-                        for d in 0..STATIC_SLOPE_PRIMARIES {
-                            let finite =
-                                (tower_up.t3[a][b][d] - tower_down.t3[a][b][d]) / (2.0 * step);
-                            assert!(
-                                close(tower.t4[a][b][d][c], finite, 5e-5),
-                                "t4 [{a}][{b}][{d}][{c}] {} vs central difference {finite}",
-                                tower.t4[a][b][d][c]
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Delayed-entry rows deep in both tails (gam#2941): the entry anchor at
     /// `q₀` and the exit anchor at `q₁` both at `|q|` of 84–90, where every
     /// node's density underflows — a 32-row delayed-entry calibration refused
     /// all its startup seeds with `G_α = 0` at `q ≈ −84`. On a skewed and a
-    /// Gauss–Hermite law, event and censored, the direct lowering and the
-    /// production tower admit the row with finite channels and agree, and the
-    /// lowering's gradient and Hessian are central differences of the value.
+    /// Gauss–Hermite law, event and censored, the direct lowering, the row
+    /// program and the higher derivative lists admit the row, and the gradient,
+    /// the Hessian and the third derivatives are central differences.
     #[test]
     fn anchored_frame_admits_delayed_entry_rows_deep_in_both_tails() {
         let skewed = skewed_law();
@@ -1682,9 +1669,7 @@ mod anchored_frame_tests {
                                 && hessian.iter().flatten().all(|h| h.is_finite()),
                             "{context}: non-finite direct lowering"
                         );
-                        let vars: [<AnchoredStaticSlopeGeometry as SlopeRowGeometry<
-                            STATIC_SLOPE_PRIMARIES,
-                        >>::Tower4; STATIC_SLOPE_PRIMARIES] =
+                        let vars: [Tower4<STATIC_SLOPE_PRIMARIES>; STATIC_SLOPE_PRIMARIES] =
                             std::array::from_fn(|axis| JetScalar::variable(primaries[axis], axis));
                         let tower =
                             rigid_row_nll::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry, _>(
@@ -1712,6 +1697,19 @@ mod anchored_frame_tests {
                             rigid_row_value::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(point, &row)
                                 .unwrap_or_else(|e| panic!("{context}: value refused: {e}"))
                         };
+                        let list = |order| {
+                            rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
+                                order, &primaries, &row,
+                            )
+                            .unwrap_or_else(|e| panic!("{context}: order {order} refused: {e}"))
+                        };
+                        let third = list(3).tensor();
+                        for lists in [list(4), list(5).contract(&primaries)] {
+                            assert!(
+                                lists.contract(&primaries).tensor().iter().flatten().flatten().all(|t| t.is_finite()),
+                                "{context}: non-finite higher derivatives"
+                            );
+                        }
                         for axis in 0..STATIC_SLOPE_PRIMARIES {
                             let step = 1e-5 * (1.0 + primaries[axis].abs());
                             let mut up = primaries;
@@ -1725,16 +1723,30 @@ mod anchored_frame_tests {
                                 "{context}: gradient axis {axis}: analytic {:+.12e} vs central difference {finite:+.12e}",
                                 gradient[axis]
                             );
-                            let (_, gradient_up, _) =
+                            let order2_at = |point: &[f64; STATIC_SLOPE_PRIMARIES]| {
                                 rigid_row_order2::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-                                    &up, &row,
+                                    point, &row,
                                 )
-                                .expect("up");
-                            let (_, gradient_down, _) =
-                                rigid_row_order2::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-                                    &down, &row,
-                                )
-                                .expect("down");
+                                .expect("order two")
+                            };
+                            let (_, gradient_up, _) = order2_at(&up);
+                            let (_, gradient_down, _) = order2_at(&down);
+                            // The anchor's table is held to `2⁻³⁶`, which the Hessian
+                            // multiplies by `|q|` and a stencil divides by its width,
+                            // and the row varies on the slope scale `1/|q|`: stencils as
+                            // wide as that scale allows, with their second-order error
+                            // extrapolated away.
+                            let offset =
+                                if axis == PRIMARY_SLOPE { 0.03 / q0.abs() } else { 8.0 * step };
+                            let [near, far] = [offset, 2.0 * offset].map(|offset| {
+                                let mut up = primaries;
+                                let mut down = primaries;
+                                up[axis] += offset;
+                                down[axis] -= offset;
+                                let width = up[axis] - down[axis];
+                                let (above, below) = (order2_at(&up).2, order2_at(&down).2);
+                                move |a: usize, b: usize| (above[a][b] - below[a][b]) / width
+                            });
                             for other in 0..STATIC_SLOPE_PRIMARIES {
                                 let finite = (gradient_up[other] - gradient_down[other]) / width;
                                 assert!(
@@ -1742,6 +1754,15 @@ mod anchored_frame_tests {
                                     "{context}: Hessian [{axis}][{other}]: analytic {:+.12e} vs central difference {finite:+.12e}",
                                     hessian[axis][other]
                                 );
+                                for last in 0..STATIC_SLOPE_PRIMARIES {
+                                    let finite =
+                                        (4.0 * near(other, last) - far(other, last)) / 3.0;
+                                    assert!(
+                                        close(finite, third[axis][other][last], 5e-6),
+                                        "{context}: third [{axis}][{other}][{last}]: analytic {:+.12e} vs central difference {finite:+.12e}",
+                                        third[axis][other][last]
+                                    );
+                                }
                             }
                         }
                     }

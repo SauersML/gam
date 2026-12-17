@@ -1,18 +1,19 @@
 //! Rust ↔ `gamfit` parity for the Gaussian linear formula path.
 //!
 //! Both halves must call the SAME public entry point. `gamfit.fit` reaches the
-//! estimator through `fit_materialized_standard_with_notes`, whose in-process
+//! estimator through `fit_formula_to_payload`, whose in-process
 //! twin is `fit_from_formula` — not `fit_model`, which is the estimator switch
-//! one level BELOW the dispatch that owns the exact-fit / spline-scan /
+//! one level BELOW the dispatch that owns the exact-fit and
 //! residual-cascade fast paths. Comparing `fit_model` against `gamfit` compares
 //! two different routes and blames the difference on the FFI: that is exactly
 //! what #2595 was, and the noiseless fixture below is the case that separates
 //! them (`fit_model` reported `-641.1167425547742`, the formula path `0`,
 //! neither of which was the fit's criterion).
 
+use crate::common::config;
 use csv::StringRecord;
 use gam::inference::data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam::solver::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
+use gam::solver::fit_orchestration::{FitResult, StandardFitResult, fit_from_formula};
 use serde_json::Value;
 use std::process::Command;
 
@@ -33,11 +34,7 @@ fn fixture(noise: f64) -> EncodedDataset {
 
 fn rust_fit(noise: f64) -> StandardFitResult {
     let data = fixture(noise);
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    match fit_from_formula("y ~ x", &data, &cfg).expect("fit") {
+    match fit_from_formula("y ~ x", &data, &config("gaussian")).expect("fit") {
         FitResult::Standard(fit) => fit,
         _ => panic!("expected standard fit"),
     }
@@ -67,7 +64,7 @@ out={{
  'raw_reml': s['raw_reml_score'],
  'reml_score_unavailable': s.get('reml_score_unavailable'),
  'null_dim': s['null_dim'],
- 'null_space_logdet': s['null_space_logdet'],
+ 'scale': s['scale'],
 }}
 print(json.dumps(out))
 "#
@@ -123,7 +120,7 @@ fn python_rust_ffi_parity_gaussian_linear_case() {
     // `UnifiedFitResult::reml_score` is the outer optimizer's own criterion
     // value, whose Python counterpart is `raw_reml_score`. The summary's
     // headline `reml_score` is the CROSS-MODEL comparable score: raw plus the
-    // rank-aware Tierney-Kadane normalizer over the penalty null space. The two
+    // normalizer over the penalty null space. The two
     // coincide only when that null space is empty, which a formula fit is not
     // required to produce.
     let raw_reml_py = value["raw_reml"]
@@ -142,22 +139,15 @@ fn python_rust_ffi_parity_gaussian_linear_case() {
     // A standard formula fit publishes its penalty null space, and a comparable
     // criterion exists only with it: a fit without that metadata publishes no
     // `reml_score`, never its raw criterion under the comparable name (#2627).
-    let null_dim = value["null_dim"]
-        .as_f64()
-        .expect("a standard formula fit publishes its penalty null-space dimension");
-    let expected_headline = gam::solver::topology_selector::tk_normalized_score(
-        raw_reml_py,
-        null_dim,
-        value["null_space_logdet"].as_f64(),
-        1,
-        gam::solver::evidence::TopologyScoreScale::PerObservation,
-    )
-    .expect("summary null-space metadata must admit the TK normalizer");
+    //
+    // Only the intercept is unpenalized. Its curvature is the row count, so the
+    // normalizer `½·log 2π − ½·log(H₀/(nφ))` is `½·log(2πφ)`.
+    assert_eq!(value["null_dim"].as_f64(), Some(1.0));
+    let phi = value["scale"].as_f64().expect("a Gaussian fit reports its scale");
+    let expected_headline = raw_reml_py + 0.5 * (2.0 * std::f64::consts::PI * phi).ln();
     assert!(
-        (reml_py - expected_headline).abs() <= 1e-9,
-        "comparable reml py={reml_py} expected={expected_headline} \
-         (raw={raw_reml_py}, null_dim={null_dim}, null_space_logdet={:?})",
-        value["null_space_logdet"].as_f64()
+        (reml_py - expected_headline).abs() <= 1e-9 * reml_py.abs().max(1.0),
+        "comparable reml py={reml_py} expected={expected_headline} (raw={raw_reml_py}, phi={phi})"
     );
     assert!(
         ll_rust.is_finite(),

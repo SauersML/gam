@@ -2,8 +2,7 @@ use super::*;
 
 /// Collect the columns a parsed formula uses in a *factor-by-construction*
 /// role, so the untyped CSV/TSV/parquet-numeric loader can force them to a
-/// categorical encoding (the role-based analogue of the typed-frame
-/// categorical sentinel).
+/// categorical encoding, which a data frame declares by its column types.
 ///
 /// Only roles that are factors *regardless of the data's values* are included:
 ///
@@ -27,19 +26,12 @@ fn collect_categorical_role_columns(terms: &[ParsedTerm], out: &mut BTreeSet<Str
             ParsedTerm::RandomEffect { name, .. } => {
                 out.insert(name.clone());
             }
-            ParsedTerm::SlopeSurface { terms, .. } => {
-                collect_categorical_role_columns(terms, out);
-            }
             // Deliberately not categorical-by-role — see the doc comment above
             // for why bare linear terms and smooth arguments are excluded.
             ParsedTerm::Linear { .. }
             | ParsedTerm::BoundedLinear { .. }
             | ParsedTerm::Smooth { .. }
             | ParsedTerm::Interaction { .. }
-            | ParsedTerm::LinkWiggle { .. }
-            | ParsedTerm::TimeWiggle { .. }
-            | ParsedTerm::LinkConfig { .. }
-            | ParsedTerm::SurvivalConfig { .. }
             | ParsedTerm::NoIntercept => {}
         }
     }
@@ -63,10 +55,6 @@ pub(crate) fn load_fit_dataset_with_roles(
     }
     let role_refs: std::collections::HashSet<&str> = roles.iter().map(String::as_str).collect();
     load_dataset_auto_projected_with_categorical_roles(path, requested_columns, &role_refs)
-}
-
-pub(crate) fn load_datasetwith_model_schema(path: &Path, model: &SavedModel) -> CliResult<Dataset> {
-    load_datasetwith_model_schema_extra(path, model, &[])
 }
 
 /// Load a dataset for a *post-fit diagnostic* command (diagnose / sample /

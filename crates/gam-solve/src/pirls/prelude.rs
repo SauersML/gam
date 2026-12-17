@@ -11,8 +11,8 @@ pub(crate) use crate::estimate::EstimationError;
 pub(crate) use crate::estimate::reml::{FirthDenseOperator, FirthDesignFactor};
 
 pub(crate) use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, FaerLinalgError, FaerQr, FaerSymmetricFactor, array1_to_col_matmut,
-    fast_ab, fast_av, fast_av_into,
+    FaerCholesky, FaerEigh, FaerSymmetricFactor, array1_to_col_matmut, fast_ab, fast_av,
+    fast_av_into, householder_r,
 };
 
 pub(crate) use gam_linalg::sparse_exact::{factorize_sparse_spd, solve_sparse_spd};
@@ -30,45 +30,18 @@ pub(crate) use crate::active_set;
 pub(crate) use gam_problem::{Coefficients, LinearPredictor, StandardLink};
 
 pub(crate) use gam_problem::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily,
+    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily,
     is_valid_tweedie_power,
 };
 
-pub(crate) use dyn_stack::{MemBuffer, MemStack};
-
 pub(crate) use faer::sparse::SparseColMat;
 
-pub(crate) use faer::sparse::linalg::matmul::{
-    SparseMatMulInfo, sparse_sparse_matmul_numeric, sparse_sparse_matmul_numeric_scratch,
-    sparse_sparse_matmul_symbolic,
-};
+pub(crate) use faer::Side;
 
-pub(crate) use faer::sparse::{
-    SparseColMatMut, SparseColMatRef, SparseRowMat, SymbolicSparseColMat, SymbolicSparseColMatRef,
-};
-
-// `Unbind` is intentionally NOT re-exported here: the deny-warnings build
-// flags this glob re-export as unused (trait-method resolution via a glob
-// re-export chain does not count as a use for the lint). The two call sites
-// that need `.unbound()` (newton_solve.rs, gam_working_model.rs) import
-// `faer::Unbind` directly instead. See #2306/build.
-pub(crate) use faer::{Accum, Par, Side};
-
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, ShapeBuilder, Zip};
-
-pub(crate) use rayon::iter::{
-    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
-    ParallelIterator,
-};
+pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, ShapeBuilder};
 
 pub(crate) use gam_math::special::digamma;
 pub(crate) use statrs::function::gamma::ln_gamma;
-
-pub(crate) use faer::linalg::cholesky::llt::factor::LltParams;
-
-pub(crate) use faer::{Auto, Spec};
-
-pub(crate) use std::collections::BTreeSet;
 
 pub(crate) use std::collections::HashMap;
 

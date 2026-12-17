@@ -24,7 +24,7 @@ use rand_distr::{Distribution, Normal};
 
 fn build_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = Normal::new(0.0, 1.0).expect("valid distribution");
     let mut data = Array2::<f64>::zeros((n, d));
     for i in 0..n {
         for j in 0..d {
@@ -57,7 +57,6 @@ fn duchon_pc_term(name: &str, d: usize, centers: usize, power: usize) -> SmoothT
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     }
 }
 

@@ -6,14 +6,7 @@ pub(crate) fn materialize_location_scale<'a>(
     col_map: &HashMap<String, usize>,
     config: &FitConfig,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    reject_unrealized_precision_priors(config, "location-scale (noise_formula) models", false)?;
-    let y_col = resolve_role_col(col_map, &parsed.response, "response")?;
-    let mut y = resolve_continuous_column(data, col_map, &parsed.response, "response")?;
-    let y_kind = response_column_kind(data, y_col);
-    let mut inference_notes = FitNotes::default();
-    let weights = resolve_fit_weight_column(data, col_map, config.weight_column.as_deref())?;
-    reject_too_few_rows_for_formula(parsed, weights.view())?;
-
+    reject_unrealized_precision_priors(config, "location-scale (noise_formula) models")?;
     let noise_formula = config
         .noise_formula
         .as_deref()
@@ -27,39 +20,18 @@ pub(crate) fn materialize_location_scale<'a>(
                 .to_string(),
         });
     }
-    let mut noise_parsed = parse_formula(&format!("{} ~ {noise_formula}", parsed.response))?;
+    let (_, mut noise_parsed) =
+        parse_matching_auxiliary_formula(noise_formula, &parsed.response, "noise_formula")?;
     apply_secondary_predictor_basis_parsimony(&mut noise_parsed.terms, data.values.nrows());
 
-    let link_choice = effective_link_choice_for_materialize(parsed, config)?;
-    let family = resolve_family(
-        config.family.as_deref(),
-        config.negative_binomial_theta,
-        link_choice.as_ref(),
-        y.view(),
-        y_kind.clone(),
-        &parsed.response,
-    )?;
-    code_two_level_label_response(
-        &family,
-        &y_kind,
-        &mut y,
-        &parsed.response,
-        &mut inference_notes,
-    );
-
-    // The prior weights resolved above decide which rows are judged: a zero
-    // weight excludes its row from the family's support and degeneracy rules
-    // (see `validate_response_against_family`).
-    validate_response_against_family(&family, y.view(), weights.view(), &parsed.response)?;
-
-    // An explicit `linkwiggle(...)` term is only wired into the fit below for a
-    // binomial family; reject it for a non-binomial response rather than drop
-    // it silently (#371).
-    reject_explicit_linkwiggle_for_nonbinomial(parsed, &family)?;
-    reject_flexible_link_for_nonbinomial(link_choice.as_ref(), &family)?;
-
-    let effective_linkwiggle =
-        effectivelinkwiggle_formulaspec(parsed.linkwiggle.as_ref(), link_choice.as_ref());
+    let mut inference_notes = FitNotes::default();
+    let ResponseModel {
+        y,
+        weights,
+        family,
+        linkwiggle,
+        ..
+    } = resolve_response_model(parsed, data, col_map, config, &mut inference_notes)?;
 
     let meanspec = build_termspec_with_geometry_and_overrides(
         &parsed.terms,
@@ -67,7 +39,7 @@ pub(crate) fn materialize_location_scale<'a>(
         col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     let log_sigmaspec = build_termspec_with_geometry_and_overrides(
@@ -76,7 +48,7 @@ pub(crate) fn materialize_location_scale<'a>(
         col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
 
@@ -85,18 +57,10 @@ pub(crate) fn materialize_location_scale<'a>(
     let kappa_options = config.spatial_optimization.clone();
     let options = with_caller_warm_start(
         BlockwiseFitOptions {
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             ..BlockwiseFitOptions::default()
         },
         config,
     );
-
-    let wiggle_cfg = effective_linkwiggle.map(|cfg| LinkWiggleConfig {
-        degree: cfg.degree,
-        num_internal_knots: cfg.num_internal_knots,
-        penalty_orders: cfg.penalty_orders,
-        double_penalty: cfg.double_penalty,
-    });
 
     if family.is_latent_cloglog() {
         return Err(WorkflowError::InvalidConfig {
@@ -108,7 +72,7 @@ pub(crate) fn materialize_location_scale<'a>(
 
     if family.is_binomial() {
         // The resolved family carries the link: a family-pinned link
-        // ("binomial-probit") and a `link(type=...)` choice both land in
+        // ("binomial(probit)") and a `link(type=...)` choice both land in
         // `family.link`. Reading `link_choice.link` instead ignored the pinned
         // link and read the Logit placeholder a blended link carries.
         let link_kind = match &family.link {
@@ -138,7 +102,7 @@ pub(crate) fn materialize_location_scale<'a>(
                     threshold_offset: mean_offset,
                     log_sigma_offset: noise_offset,
                 },
-                wiggle: wiggle_cfg,
+                wiggle: linkwiggle,
                 options,
                 kappa_options,
             }),
@@ -149,7 +113,7 @@ pub(crate) fn materialize_location_scale<'a>(
         // Genuine-dispersion mean families (NegativeBinomial / Gamma / Beta /
         // Tweedie): `noise_formula` models the overdispersion channel (#913).
         // A link-wiggle is mean-only and not defined here.
-        if wiggle_cfg.is_some() {
+        if linkwiggle.is_some() {
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
                     "link-wiggle is not supported for {} location-scale models",
@@ -219,7 +183,7 @@ pub(crate) fn materialize_location_scale<'a>(
                     mean_offset,
                     log_sigma_offset: noise_offset,
                 },
-                wiggle: wiggle_cfg,
+                wiggle: linkwiggle,
                 options,
                 kappa_options,
             }),
@@ -292,10 +256,10 @@ mod location_scale_link_routing_tests {
     #[test]
     fn a_family_pinned_binomial_link_reaches_the_location_scale_fit() {
         let data = dataset();
-        let model = materialize("b ~ x", &data, &config("binomial-probit", None))
-            .expect("binomial-probit location-scale materialization");
+        let model = materialize("b ~ x", &data, &config("binomial(probit)", None))
+            .expect("binomial(probit) location-scale materialization");
         let FitRequest::BinomialLocationScale(request) = model.request else {
-            panic!("binomial-probit with a noise_formula must be a binomial location-scale fit");
+            panic!("binomial(probit) with a noise_formula must be a binomial location-scale fit");
         };
         assert_eq!(
             request.spec.link_kind,

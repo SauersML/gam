@@ -183,13 +183,6 @@ pub(crate) fn rowwise_kronecker(
     DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(op)))
 }
 
-pub(crate) fn design_block_from_matrix(design: DesignMatrix) -> DesignBlock {
-    match design {
-        DesignMatrix::Dense(matrix) => DesignBlock::Dense(matrix),
-        other => DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(other))),
-    }
-}
-
 pub(crate) fn design_column_tail(
     design: &DesignMatrix,
     first_col: usize,

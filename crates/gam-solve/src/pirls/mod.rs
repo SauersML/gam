@@ -23,12 +23,14 @@ mod log_link_working_state;
 pub(crate) mod loop_driver;
 mod low_rank;
 mod newton_solve;
+mod parameter_jet;
 mod penalty;
 mod pls_solver;
 mod residuals;
 mod reweight;
 mod row_pass;
 mod sparse_system;
+mod start;
 mod state;
 mod student_t;
 mod working_model_trait;
@@ -59,25 +61,24 @@ mod tests;
 // before the split). The pre-existing real submodules below keep their explicit
 // named re-exports so their exact visibility — and crate-facing `pub` API — is
 // preserved; globbing them too would double-import every name listed there.
-pub use curvature::*;
+pub(crate) use curvature::*;
+pub use curvature::row_likelihood_derivatives;
 pub use deviance::*;
 pub(crate) use dispersion::*;
 pub(crate) use family_state::*;
-// The count-response contract is needed by `gam-inference`'s HMC entry
-// points, which the `pub(crate)` glob above cannot reach; naming the two
-// items explicitly is what keeps that crate from carrying its own copy. The
-// reciprocal-link domain contract is shared the same way with the bounded
-// coefficient path in `gam-models`, so both solvers step-halve on one rule.
+// Shared with `gam-inference`'s HMC entry points (count responses) and with the
+// bounded coefficient path in `gam-models` (reciprocal links).
 pub use family_state::{
-    certify_count_responses, require_reciprocal_link_domain, reciprocal_power_link,
-    valid_count_response,
+    certify_count_responses, reciprocal_power_link, require_reciprocal_link_domain,
 };
 pub(crate) use gam_working_model::*;
 pub(crate) use generic_edm::*;
+pub(crate) use log_link_working_state::LogLinkRule;
 pub(crate) use row_pass::*;
 pub use glm_update::*;
 pub use low_rank::*;
 pub use newton_solve::*;
+pub(crate) use parameter_jet::*;
 pub use residuals::*;
 pub(crate) use sparse_system::*;
 pub(crate) use student_t::*;
@@ -86,23 +87,20 @@ pub use workspace::*;
 
 // ── Pre-existing real-submodule re-exports (visibility preserved) ─────────────
 
-use damping::{
-    add_scaled_diagonal_to_upper_sparse, compute_lm_d2, update_scaled_diagonal_in_place,
-};
+use damping::{add_scaled_diagonal, compute_lm_d2};
 
 pub(crate) use edf::StablePLSResult;
 
 use edf::{
-    calculate_edf_from_sparse_factor, calculate_edf_with_penalty,
-    calculate_edfwithworkspace_from_factor, calculate_edfwithworkspace_with_penalty,
+    calculate_edf, calculate_edf_from_factor, calculate_edf_from_sparse_factor,
 };
 
 pub(crate) use penalty::PirlsPenalty;
-use penalty::{WorkingCoordinateDesign, WorkingReparamTransform};
+use penalty::WorkingReparamTransform;
 
 use pls_solver::solve_penalized_least_squares_implicit;
 
-pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows, SparseXtwxPrecomputed};
+pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows, GaussianReferenceFit};
 pub use sparse_system::{SparsePenalizedSystem, assemble_and_factor_sparse_penalized_system};
 
 pub use reweight::{
@@ -122,18 +120,12 @@ pub use state::{
     WorkingModelIterationInfo, WorkingModelPirlsResult, WorkingState,
 };
 
-// loop_driver owns: default_beta_guess_external, solve_intercept_for_prevalence,
-// assemble_pirls_result,
-// PirlsProblem, PenaltyConfig, fit_model_for_fixed_rho,
-// fit_model_for_fixed_rho_configured, PirlsConfig, make_reparam_operator,
-// build_transformed_lower_bound_constraints*, build_transformed_linear_constraints*,
-// merge_linear_constraints, sparse_from_denseview.
 use loop_driver::assert_symmetric_tol;
 
-pub(crate) use loop_driver::{fit_model_for_fixed_rho_configured, start_working_weights};
+pub(crate) use loop_driver::fit_model_for_fixed_rho_configured;
+pub(crate) use start::{start_coefficients, start_working_weights, working_rows};
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,
-    nfree_skip_row_element_touches,
 };
 

@@ -13,10 +13,8 @@
 //! falls back to BFGS or an EFS variant instead of synthesizing second-order
 //! curvature numerically.
 
-use gam_runtime::warm_start::Session as CacheSession;
 
 use crate::estimate::EstimationError;
-use gam_problem::CustomFamilyError;
 
 use crate::estimate::reml::reml_outer_engine::BarrierConfig;
 
@@ -39,7 +37,7 @@ use std::sync::Arc;
 
 use std::sync::Mutex;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub mod asymptote_certificate;
 mod bridges;
@@ -51,6 +49,7 @@ mod efs_fallback_routing_tests;
 #[cfg(test)]
 #[path = "rho_optimizer/efs_step_domain_2902_tests.rs"]
 mod efs_step_domain_2902_tests;
+mod flat_tail;
 mod hessian_operator;
 #[cfg(test)]
 #[path = "rho_optimizer/ladder_incumbent_resume_3306_tests.rs"]

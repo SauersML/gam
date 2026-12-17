@@ -19,7 +19,6 @@
 
 use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, GradientAccumulation,
-    JointHessianSourcePreference,
 };
 use gam_runtime::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
@@ -116,15 +115,6 @@ fn cache_build_chunk_rows(n_rows: usize) -> usize {
     // integer count of arrow tiles and the scatter offset `block_idx * chunk_rows`
     // stays tile-aligned; floor at one tile so a tiny `n` still makes progress.
     by_target.div_ceil(ARROW_ROW_CHUNK).max(1) * ARROW_ROW_CHUNK
-}
-
-#[inline]
-fn cache_build_block_count(n_rows: usize, chunk_rows: usize) -> usize {
-    if n_rows == 0 {
-        0
-    } else {
-        (n_rows - 1) / chunk_rows + 1
-    }
 }
 
 // ── Row selector ─────────────────────────────────────────────────────
@@ -593,29 +583,7 @@ pub(crate) fn row_kernel_jacobian_action_matrix_generic_rows<const K: usize>(
     jf
 }
 
-/// One design's whole-row Jacobian-action block `design · factor_block`.
-///
-/// Dense designs use a BLAS-3 matrix multiply. Sparse/operator-backed designs
-/// use one design matvec per factor column, matching the row-kernel generic
-/// reference arithmetic while avoiding per-row dispatch.
-pub(crate) fn row_kernel_design_jf(
-    design: &DesignMatrix,
-    factor_block: ArrayView2<'_, f64>,
-    n_rows: usize,
-) -> Array2<f64> {
-    let rank = factor_block.ncols();
-    if rank == 0 {
-        return Array2::<f64>::zeros((n_rows, 0));
-    }
-    let factor = factor_block.as_standard_layout().into_owned();
-    match design.as_dense_ref() {
-        Some(dense) => fast_ab(dense, &factor),
-        None => row_kernel_design_jf_column_dot(design, &factor, n_rows),
-    }
-}
-
-/// Row-range analogue of [`row_kernel_design_jf`]: one design's
-/// `(end-start) × rank` Jacobian-action block over rows `[start, end)`.
+/// One design's `(end-start) × rank` Jacobian-action block over rows `[start, end)`.
 pub(crate) fn row_kernel_design_jf_rows(
     design: &DesignMatrix,
     factor_block: ArrayView2<'_, f64>,
@@ -672,22 +640,6 @@ pub(crate) fn row_kernel_pack_jf_axes<const K: usize>(
     jf
 }
 
-/// Per-column matrix-vector dispatch for `design · factor_block` when no
-/// contiguous dense backing is available.
-pub(crate) fn row_kernel_design_jf_column_dot(
-    design: &DesignMatrix,
-    factor_block: &Array2<f64>,
-    n_rows: usize,
-) -> Array2<f64> {
-    let rank = factor_block.ncols();
-    let mut out = Array2::<f64>::zeros((n_rows, rank));
-    for c in 0..rank {
-        let result = design.dot(&factor_block.column(c).to_owned());
-        out.column_mut(c).assign(&result);
-    }
-    out
-}
-
 // ── Cache ────────────────────────────────────────────────────────────
 
 /// Cached row-level kernel outputs (NLL + gradient + Hessian in primary space).
@@ -720,45 +672,33 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
     // crossbeam-epoch / rayon-scheduling overhead on a wide pool. Output
     // is bit-identical — every slot is written by its absolute row index.
     let block_rows = cache_build_chunk_rows(n);
-    let evaluated_chunks: Vec<Vec<(f64, [f64; K], [[f64; K]; K])>> =
-        (0..cache_build_block_count(n, block_rows))
-            .into_par_iter()
-            .map(|block_idx| {
-                let start = block_idx * block_rows;
-                let end = (start + block_rows).min(n);
-                let mut chunk = Vec::with_capacity(end - start);
-                let mut block_progress = progress_ticker.as_ref().map(|ticker| {
-                    ticker.chunk(|progress, elapsed| {
-                        log::debug!(
-                            "[STAGE] row-kernel cache (all) progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
-                            progress.min(n),
-                            n,
-                            100.0 * progress.min(n) as f64 / n.max(1) as f64,
-                            elapsed,
-                            rayon::current_num_threads(),
-                        );
-                    })
-                });
-                for row in start..end {
-                    let out = kern.row_kernel(row)?;
-                    if let Some(block_progress) = block_progress.as_mut() {
-                        block_progress.advance(1);
-                    }
-                    chunk.push(out);
+    nll.par_chunks_mut(block_rows)
+        .zip(gradients.par_chunks_mut(block_rows))
+        .zip(hessians.par_chunks_mut(block_rows))
+        .enumerate()
+        .try_for_each(|(block, ((nll, gradients), hessians))| {
+            let mut block_progress = progress_ticker.as_ref().map(|ticker| {
+                ticker.chunk(|progress, elapsed| {
+                    log::debug!(
+                        "[STAGE] row-kernel cache (all) progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
+                        progress.min(n),
+                        n,
+                        100.0 * progress.min(n) as f64 / n.max(1) as f64,
+                        elapsed,
+                        rayon::current_num_threads(),
+                    );
+                })
+            });
+            for (local, ((nll, gradient), hessian)) in
+                nll.iter_mut().zip(gradients).zip(hessians).enumerate()
+            {
+                (*nll, *gradient, *hessian) = kern.row_kernel(block * block_rows + local)?;
+                if let Some(block_progress) = block_progress.as_mut() {
+                    block_progress.advance(1);
                 }
-                Ok(chunk)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-    for (block_idx, chunk) in evaluated_chunks.into_iter().enumerate() {
-        let start = block_idx * block_rows;
-        for (local, (l, g, h)) in chunk.into_iter().enumerate() {
-            let i = start + local;
-            nll[i] = l;
-            gradients[i] = g;
-            hessians[i] = h;
-        }
-    }
-    Ok(())
+            }
+            Ok(())
+        })
 }
 
 /// Every row's `(nll, gradient, Hessian)` through the per-row loop
@@ -770,9 +710,9 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
 /// a value the accelerator arm can be compared against. Every other caller
 /// owns its slots already and goes through [`evaluate_every_row_into`]. The
 /// device row jet is compiled on Linux alone, so the race — and this
-/// function — have the same platform boundary as their consumer; the same gate
-/// the Stage 3.3 PIRLS dispatch wire carries. Without it `-D warnings` fails
-/// the windows-msvc and apple-darwin release builds on `dead_code`.
+/// function — have the same platform boundary as their consumer. Without it
+/// `-D warnings` fails the windows-msvc and apple-darwin release builds on
+/// `dead_code`.
 #[cfg(target_os = "linux")]
 pub(crate) fn evaluate_every_row<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
@@ -1028,7 +968,7 @@ pub fn row_kernel_gradient<const K: usize>(
 /// adjoint action adds into coordinate `j`, in absolute value, so cancellation
 /// inside a row does not hide its rounding. The gradient's reduction folds each
 /// `ARROW_ROW_CHUNK` tile sequentially, adding up to `K` products per row into a
-/// coordinate, and then combines the tile partials in tile order, so its sequential
+/// coordinate, and then combines the tile partials in a fixed tree, so its sequential
 /// depth is at most `K · min(rows, ARROW_ROW_CHUNK) + tiles`.
 pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
@@ -1632,6 +1572,10 @@ pub(crate) trait RowKernelFifth<const K: usize>: RowKernel<K> {
 /// contracts that tensor with the row Jacobian's column `J_i e_a` and pulls the
 /// K×K result back, so the row program runs once per row, not once per axis.
 /// Per-row contributions are HT-weighted.
+///
+/// The rows are walked in order, one chunk at a time, and every axis adds a chunk
+/// into its own output matrix. So the memory is the `p³` output and one chunk of
+/// row data, whatever the row count, and the sum does not depend on the worker count.
 pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
     kern: &(impl RowKernelFifth<K> + ?Sized + Sync),
     rows: &RowSet,
@@ -1649,22 +1593,29 @@ pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
         ));
     }
     kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    rows.par_try_reduce_fold(
-        n,
-        || vec![Array2::<f64>::zeros((p, p)); p],
-        |mut acc, row, w| -> Result<_, String> {
-            let dir_u = kern.jacobian_action(row, d_beta_u);
-            let dir_v = kern.jacobian_action(row, d_beta_v);
-            let fifth = kern.row_fifth_contracted_all_axes(row, &dir_u, &dir_v)?;
-            // The row Jacobian `J_i` (K × p), one transpose action per primary.
-            let mut jacobian = vec![0.0_f64; K * p];
-            let mut unit = [0.0_f64; K];
-            for (primary, jacobian_row) in jacobian.chunks_exact_mut(p).enumerate() {
-                unit[primary] = 1.0;
-                kern.jacobian_transpose_action(row, &unit, jacobian_row);
-                unit[primary] = 0.0;
-            }
-            for (axis, target) in acc.iter_mut().enumerate() {
+    let walk = rows.walk_len(n);
+    let mut axes = vec![Array2::<f64>::zeros((p, p)); p];
+    for start in (0..walk).step_by(ARROW_ROW_CHUNK) {
+        let chunk = (start..(start + ARROW_ROW_CHUNK).min(walk))
+            .into_par_iter()
+            .map(|position| {
+                let (row, w) = rows.row_at(position);
+                let dir_u = kern.jacobian_action(row, d_beta_u);
+                let dir_v = kern.jacobian_action(row, d_beta_v);
+                let fifth = kern.row_fifth_contracted_all_axes(row, &dir_u, &dir_v)?;
+                // The row Jacobian `J_i` (K × p), one transpose action per primary.
+                let mut jacobian = vec![0.0_f64; K * p];
+                let mut unit = [0.0_f64; K];
+                for (primary, jacobian_row) in jacobian.chunks_exact_mut(p).enumerate() {
+                    unit[primary] = 1.0;
+                    kern.jacobian_transpose_action(row, &unit, jacobian_row);
+                    unit[primary] = 0.0;
+                }
+                Ok((row, w, fifth, jacobian))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        axes.par_iter_mut().enumerate().for_each(|(axis, target)| {
+            for (row, w, fifth, jacobian) in &chunk {
                 let mut contracted = [[0.0_f64; K]; K];
                 let mut reached = false;
                 for (primary, slab) in fifth.iter().enumerate() {
@@ -1680,18 +1631,12 @@ pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
                     }
                 }
                 if reached {
-                    kern.add_pullback_hessian(row, &contracted, target);
+                    kern.add_pullback_hessian(*row, &contracted, target);
                 }
             }
-            Ok(acc)
-        },
-        |mut left, right| {
-            for (total, part) in left.iter_mut().zip(right) {
-                *total += &part;
-            }
-            Ok(left)
-        },
-    )
+        });
+    }
+    Ok(axes)
 }
 
 struct RowKernelDirectionalDerivativeOperator<const K: usize, T: RowKernel<K>> {
@@ -1894,37 +1839,28 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         // memory after a transpose — but for the BLAS-3 step we only
         // need n-length slices, which we extract as owned vectors below.
         let direction = self.direction.as_slice();
-        let t_flat = self.rows.par_reduce_fold(
-            n_rows,
-            || vec![0.0_f64; n_rows * K * K],
-            |mut acc, row, w| {
+        // A row outside the row set keeps weight 0 and its zero slot.
+        let mut row_weight = vec![0.0_f64; n_rows];
+        for position in 0..self.rows.walk_len(n_rows) {
+            let (row, w) = self.rows.row_at(position);
+            row_weight[row] = w;
+        }
+        let mut t_flat = vec![0.0_f64; n_rows * K * K];
+        t_flat
+            .par_chunks_mut(K * K)
+            .zip(&row_weight)
+            .enumerate()
+            .filter(|(_, (_, w))| **w != 0.0)
+            .for_each(|(row, (slot, w))| {
                 let dir_k = self.kern.jacobian_action(row, direction);
                 let third = self
                     .kern
                     .row_third_contracted(row, &dir_k)
                     .expect("row-kernel third contraction should succeed for validated directions");
-                let base = row * (K * K);
-                for a in 0..K {
-                    for b in 0..K {
-                        acc[base + a * K + b] = w * third[a][b];
-                    }
+                for (value, t) in slot.iter_mut().zip(third.as_flattened()) {
+                    *value = w * t;
                 }
-                acc
-            },
-            |mut left, right| {
-                // rayon's fold().reduce() partitions rows uniquely across
-                // chunks, so every row's (a, b) slot is written by exactly
-                // one accumulator. All other accumulators keep the
-                // initial zero at that slot. Addition is therefore safe
-                // (zero + value = value) and matches the merge semantic
-                // used by the dense-output `mul_vec` reduce above.
-                assert_eq!(left.len(), right.len());
-                for (l, r) in left.iter_mut().zip(right.iter()) {
-                    *l += *r;
-                }
-                left
-            },
-        );
+            });
 
         // 3 (K=2) or 10 (K=4) BLAS-3 weighted matmuls. Each:
         //   out += jf_a^T · diag(w_ab) · jf_b           (a == b)
@@ -2525,13 +2461,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             })
             .clone()
             .map(Some)
-    }
-
-    /// Serving products at every shape lets the inner step try conjugate gradients within the
-    /// cost of the dense build and fall back to the one-pass build above only when they have not
-    /// converged by then (`JointHessianWork::pcg_attempt`, gam#2900).
-    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
-        JointHessianSourcePreference::Operator
     }
 
     fn hessian_matvec_available(&self) -> bool {

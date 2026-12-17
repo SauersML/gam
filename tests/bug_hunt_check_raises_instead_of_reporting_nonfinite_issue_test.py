@@ -8,7 +8,7 @@ prescribe for exactly this situation.
         ``Model.check(data)`` reports missing columns directly and returns
         schema encoder failures as issues **without raising**
 
-    docs/exceptions.md:178-186 and docs/cookbook.md:321-330 (identical recipe)
+    A guard that checks first and then predicts:
         def safe_predict(model, data):
             check = model.check(data)
             if not check.ok:
@@ -22,7 +22,7 @@ The whole point of that shape is that the caller decides when to raise, and gets
 a structured ``(kind, column, message)`` list to log or surface. It holds for the
 failure modes the guard already covers — a missing column returns
 ``ok=False, issues=[('missing_column', 'z')]``, and a string cell in a numeric
-column returns ``ok=False, issues=[('schema_error', None)]`` — but not for a
+column returns ``ok=False, issues=[('schema_mismatch', 'x')]`` — but not for a
 ``NaN`` / ``inf`` cell, which is the single most common defect in a real serving
 frame. There, ``check()`` itself throws:
 
@@ -47,7 +47,7 @@ column.
 
 Expected: ``check()`` returns a ``SchemaCheck`` with ``ok is False`` and an
 issue naming the offending column, exactly as it does for ``missing_column``
-and ``schema_error``. ``check.raise_for_error()`` remains the caller's choice.
+and ``schema_mismatch``. ``check.raise_for_error()`` remains the caller's choice.
 
 Related: the ingest scan is also unscoped, so the same raise happens for columns
 no term consumes — that is a separate defect, tested in
@@ -99,8 +99,7 @@ def test_check_reports_nonfinite_covariate_as_an_issue(bad: float) -> None:
     )
 
 
-def test_documented_safe_predict_guard_raises_valueerror_not_gamerror() -> None:
-    """docs/exceptions.md:178-186 / docs/cookbook.md:321-330, verbatim."""
+def test_a_guarded_prediction_raises_the_error_of_the_check() -> None:
     model = _fitted()
 
     def safe_predict(model: Any, data: Any) -> Any:
@@ -109,16 +108,9 @@ def test_documented_safe_predict_guard_raises_valueerror_not_gamerror() -> None:
             check.raise_for_error()
         return model.predict(data)
 
-    # The guard's contract: a bad frame surfaces as the ValueError that
-    # ``raise_for_error()`` documents, never as a raw engine error escaping
-    # from inside ``check()`` itself.
-    with pytest.raises(ValueError) as caught:
+    # ``check()`` itself would raise a plain ``DataError``.
+    with pytest.raises(gamfit.errors.SchemaMismatchError):
         safe_predict(model, _holed(np.nan))
-
-    assert not isinstance(caught.value, gamfit.errors.GamfitError), (
-        "the engine error escaped from inside check(), so the guard never ran: "
-        f"{type(caught.value).__name__}: {caught.value}"
-    )
 
 
 def test_predict_still_rejects_a_nonfinite_modeled_covariate() -> None:

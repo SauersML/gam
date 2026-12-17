@@ -15,6 +15,7 @@
 //!    third and contracted fourth are central differences of its value,
 //!    gradient, Hessian and Hessian.
 
+use super::flex_jet::row_expansion::FlexRowPoint;
 use super::*;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
 use crate::test_support::skewed_grid;
@@ -80,13 +81,12 @@ fn gaussian_flex_family() -> SurvivalMarginalSlopeFamily {
         slope_layout: DesignMatrix::from(slope_design).into(),
         score_warp: Some(deviation_runtime()),
         link_dev: Some(deviation_runtime()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -287,19 +287,16 @@ fn zero_deviation_anchored_flex_is_the_rigid_anchored_frame_2948() {
     for row in ROWS {
         let q = flex.row_dynamic_q_values(row, &flex_states).expect("row q");
         let slope = flex_states[2].eta[row];
-        let (flex_value, flex_gradient, flex_hessian) = flex
-            .compute_row_flex_primary_gradient_hessian_from_parts(
-                row,
-                q.q0,
-                q.q1,
-                q.qd1,
-                slope,
-                Some(&beta_h),
-                Some(&beta_w),
-                0.0,
-                &primary,
-            )
-            .expect("anchored flex row");
+        let point = FlexRowPoint {
+            q: [q.q0, q.q1, q.qd1],
+            slope,
+            beta_h: Some(&beta_h),
+            beta_w: Some(&beta_w),
+        };
+        let flex_row =
+            flex.flex_row_derivatives_at::<2>(row, &primary, &point).expect("anchored flex row");
+        let (flex_value, flex_gradient, flex_hessian) =
+            (flex_row.value(), flex_row.gradient(), flex_row.hessian());
         let (rigid_value, rigid_gradient, rigid_hessian) = rigid
             .compute_row_primary_gradient_hessian_uncached(row, &rigid_states)
             .expect("rigid anchored row");
@@ -368,25 +365,21 @@ fn anchored_flex_row_matches_finite_differences_2948() {
                     theta[primary.g],
                     Some(&bh),
                     Some(&bw),
-                    0.0,
                 )
                 .expect("row value")
         };
         let parts = |theta: &Array1<f64>| -> (f64, Array1<f64>, Array2<f64>) {
             let (bh, bw) = coefficients(theta);
-            family
-                .compute_row_flex_primary_gradient_hessian_from_parts(
-                    row,
-                    theta[primary.q0],
-                    theta[primary.q1],
-                    theta[primary.qd1],
-                    theta[primary.g],
-                    Some(&bh),
-                    Some(&bw),
-                    0.0,
-                    &primary,
-                )
-                .expect("row gradient and Hessian")
+            let point = FlexRowPoint {
+                q: [theta[primary.q0], theta[primary.q1], theta[primary.qd1]],
+                slope: theta[primary.g],
+                beta_h: Some(&bh),
+                beta_w: Some(&bw),
+            };
+            let parts = family
+                .flex_row_derivatives_at::<2>(row, &primary, &point)
+                .expect("row gradient and Hessian");
+            (parts.value(), parts.gradient(), parts.hessian())
         };
 
         let (jet_value, gradient, hessian) = parts(&theta);
@@ -422,13 +415,13 @@ fn anchored_flex_row_matches_finite_differences_2948() {
         let dir_u = Array1::from_iter((0..p).map(|c| 0.12 + 0.04 * c as f64 - 0.01 * (c % 2) as f64));
         let dir_v = Array1::from_iter((0..p).map(|c| -0.07 + 0.05 * (c % 3) as f64 + 0.02 * c as f64));
         let third = family
-            .row_flex_primary_third_contracted_exact(row, &states, &dir_u)
+            .flex_row_third(row, &states, &dir_u)
             .expect("contracted third");
         let t = 1e-4;
         let (_, _, hessian_plus) = parts(&(&theta + &(&dir_u * t)));
         let (_, _, hessian_minus) = parts(&(&theta - &(&dir_u * t)));
         let fourth = family
-            .row_flex_primary_fourth_contracted_exact(row, &states, &dir_u, &dir_v)
+            .flex_row_fourth(row, &states, &dir_u, &dir_v)
             .expect("contracted fourth");
         // The mixed stencil's step matches the established flex fourth-order gate.
         let s = 2e-3;

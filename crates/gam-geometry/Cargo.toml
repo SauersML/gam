@@ -9,15 +9,15 @@ repository = "https://github.com/SauersML/gam"
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
+serde_json = "1.0.149"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 faer = "0.24.4"
-libm = "0.2.16"
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
 opt.workspace = true
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
-serde_json = "1.0.149"
+serde = { version = "1.0.228", features = ["derive"] }

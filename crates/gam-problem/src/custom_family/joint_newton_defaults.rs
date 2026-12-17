@@ -3,6 +3,7 @@ use gam_linalg::faer_ndarray::fast_atb;
 use gam_linalg::matrix::{FiniteSignedWeightsView, LinearOperator};
 use crate::{BlockWorkingSet, CustomFamilyError, ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, s};
+use std::ops::Range;
 
 pub(crate) fn joint_hessian_has_cross_block_coupling(
     hessian: &Array2<f64>,
@@ -39,6 +40,45 @@ pub(crate) fn joint_hessian_has_cross_block_coupling(
     false
 }
 
+fn beta_widths(block_states: &[ParameterBlockState]) -> Vec<usize> {
+    block_states.iter().map(|state| state.beta.len()).collect()
+}
+
+fn design_widths(specs: &[ParameterBlockSpec]) -> Vec<usize> {
+    specs.iter().map(|spec| spec.design.ncols()).collect()
+}
+
+/// The block-diagonal matrix of `local(index, columns)` over blocks of these widths, or
+/// `None` as soon as one block has no matrix.
+fn block_diagonal(
+    context: &str,
+    widths: &[usize],
+    local: impl Fn(usize, Range<usize>) -> Result<Option<Array2<f64>>, String>,
+) -> Result<Option<Array2<f64>>, String> {
+    let total = widths.iter().sum::<usize>();
+    let mut joint = Array2::<f64>::zeros((total, total));
+    let mut start = 0;
+    for (index, &width) in widths.iter().enumerate() {
+        let block = start..start + width;
+        let Some(matrix) = local(index, block.clone())? else {
+            return Ok(None);
+        };
+        if matrix.dim() != (width, width) {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "{context}: block {index} is {}x{}, expected {width}x{width}",
+                    matrix.nrows(),
+                    matrix.ncols()
+                ),
+            }
+            .to_string());
+        }
+        joint.slice_mut(s![block.clone(), block]).assign(&matrix);
+        start += width;
+    }
+    Ok(Some(joint))
+}
+
 pub(crate) fn exact_newton_joint_hessian_from_exact_blocks<F: CustomFamily + ?Sized>(
     family: &F,
     block_states: &[ParameterBlockState],
@@ -51,47 +91,16 @@ pub(crate) fn exact_newton_joint_hessian_from_exact_blocks<F: CustomFamily + ?Si
             block_states.len()
         ));
     }
-    if evaluation
-        .blockworking_sets
-        .iter()
-        .any(|working_set| !matches!(working_set, BlockWorkingSet::ExactNewton { .. }))
-    {
-        return Ok(None);
-    }
-
-    let total = block_states
-        .iter()
-        .map(|state| state.beta.len())
-        .sum::<usize>();
-    let mut joint = Array2::<f64>::zeros((total, total));
-    let mut start = 0usize;
-    for (block_idx, (state, working_set)) in block_states
-        .iter()
-        .zip(evaluation.blockworking_sets.iter())
-        .enumerate()
-    {
-        let p_block = state.beta.len();
-        let end = start + p_block;
-        let BlockWorkingSet::ExactNewton { hessian, .. } = working_set else {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "exact_newton_joint_hessian default: block {block_idx} working set is not ExactNewton after filter"
-                ),
-            }
-            .to_string());
-        };
-        let dense = hessian.to_dense();
-        if dense.nrows() != p_block || dense.ncols() != p_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "exact_newton_joint_hessian default: block {block_idx} Hessian shape {}x{} != expected {p_block}x{p_block}",
-                dense.nrows(),
-                dense.ncols()
-            ) }.to_string());
-        }
-        joint.slice_mut(s![start..end, start..end]).assign(&dense);
-        start = end;
-    }
-    Ok(Some(joint))
+    block_diagonal(
+        "exact_newton_joint_hessian default",
+        &beta_widths(block_states),
+        |index, _| {
+            Ok(match &evaluation.blockworking_sets[index] {
+                BlockWorkingSet::ExactNewton { hessian, .. } => Some(hessian.to_dense()),
+                _ => None,
+            })
+        },
+    )
 }
 
 pub(crate) fn exact_newton_joint_hessian_from_working_sets<F: CustomFamily + ?Sized>(
@@ -115,46 +124,32 @@ pub(crate) fn exact_newton_joint_hessian_from_working_sets<F: CustomFamily + ?Si
         ));
     }
 
-    let total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    let mut joint = Array2::<f64>::zeros((total, total));
-    let mut start = 0usize;
-    for (block_idx, ((state, spec), working_set)) in block_states
-        .iter()
-        .zip(specs.iter())
-        .zip(evaluation.blockworking_sets.iter())
-        .enumerate()
-    {
-        let p_block = spec.design.ncols();
-        if state.beta.len() != p_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "exact_newton_joint_hessian_with_specs default: block {block_idx} beta length {} != design cols {p_block}",
-                state.beta.len()
-            ) }.to_string());
-        }
-        let end = start + p_block;
-        let dense = match working_set {
-            BlockWorkingSet::ExactNewton { hessian, .. } => hessian.to_dense(),
-            BlockWorkingSet::Diagonal {
-                working_weights, ..
+    block_diagonal(
+        "exact_newton_joint_hessian_with_specs default",
+        &design_widths(specs),
+        |index, _| {
+            let spec = &specs[index];
+            let beta_len = block_states[index].beta.len();
+            if beta_len != spec.design.ncols() {
+                return Err(CustomFamilyError::DimensionMismatch { reason: format!(
+                    "exact_newton_joint_hessian_with_specs default: block {index} beta length {beta_len} != design cols {}",
+                    spec.design.ncols()
+                ) }.to_string());
             }
-            | BlockWorkingSet::NaturalDiagonal {
-                observed_curvature: working_weights,
-                ..
-            } => spec
-                .design
-                .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(working_weights)?)?,
-        };
-        if dense.nrows() != p_block || dense.ncols() != p_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "exact_newton_joint_hessian_with_specs default: block {block_idx} Hessian shape {}x{} != expected {p_block}x{p_block}",
-                dense.nrows(),
-                dense.ncols()
-            ) }.to_string());
-        }
-        joint.slice_mut(s![start..end, start..end]).assign(&dense);
-        start = end;
-    }
-    Ok(Some(joint))
+            Ok(Some(match &evaluation.blockworking_sets[index] {
+                BlockWorkingSet::ExactNewton { hessian, .. } => hessian.to_dense(),
+                BlockWorkingSet::Diagonal {
+                    working_weights, ..
+                }
+                | BlockWorkingSet::NaturalDiagonal {
+                    observed_curvature: working_weights,
+                    ..
+                } => spec
+                    .design
+                    .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(working_weights)?)?,
+            }))
+        },
+    )
 }
 
 pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_blocks<
@@ -164,44 +159,20 @@ pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_blocks<
     block_states: &[ParameterBlockState],
     d_beta_flat: &Array1<f64>,
 ) -> Result<Option<Array2<f64>>, String> {
-    let total = block_states
-        .iter()
-        .map(|state| state.beta.len())
-        .sum::<usize>();
-    validate_flat_direction_length(
-        d_beta_flat,
-        total,
-        "exact_newton_joint_hessian_directional_derivative default",
-    )?;
+    let context = "exact_newton_joint_hessian_directional_derivative default";
+    let widths = beta_widths(block_states);
+    let total = widths.iter().sum::<usize>();
+    validate_flat_direction_length(d_beta_flat, total, context)?;
     if !family.exact_newton_joint_hessian_beta_dependent() {
         return Ok(Some(Array2::zeros((total, total))));
     }
-
-    let mut joint = Array2::<f64>::zeros((total, total));
-    let mut start = 0usize;
-    for (block_idx, state) in block_states.iter().enumerate() {
-        let p_block = state.beta.len();
-        let end = start + p_block;
-        let d_beta_block = d_beta_flat.slice(s![start..end]).to_owned();
-        let Some(local) = family.exact_newton_hessian_directional_derivative(
+    block_diagonal(context, &widths, |index, block| {
+        family.exact_newton_hessian_directional_derivative(
             block_states,
-            block_idx,
-            &d_beta_block,
-        )?
-        else {
-            return Ok(None);
-        };
-        if local.nrows() != p_block || local.ncols() != p_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "exact_newton_joint_hessian_directional_derivative default: block {block_idx} dH shape {}x{} != expected {p_block}x{p_block}",
-                local.nrows(),
-                local.ncols()
-            ) }.to_string());
-        }
-        joint.slice_mut(s![start..end, start..end]).assign(&local);
-        start = end;
-    }
-    Ok(Some(joint))
+            index,
+            &d_beta_flat.slice(s![block]).to_owned(),
+        )
+    })
 }
 
 /// Block-diagonal aggregator for the joint second directional derivative.
@@ -227,43 +198,25 @@ pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_block
     d_beta_u_flat: &Array1<f64>,
     d_betav_flat: &Array1<f64>,
 ) -> Result<Option<Array2<f64>>, String> {
-    let total = block_states
-        .iter()
-        .map(|state| state.beta.len())
-        .sum::<usize>();
+    let widths = beta_widths(block_states);
+    let total = widths.iter().sum::<usize>();
     validate_flat_direction_length(d_beta_u_flat, total, "joint exact-newton d2H u")?;
     validate_flat_direction_length(d_betav_flat, total, "joint exact-newton d2H v")?;
     if !family.exact_newton_joint_hessian_beta_dependent() {
         return Ok(Some(Array2::zeros((total, total))));
     }
-
-    let mut joint = Array2::<f64>::zeros((total, total));
-    let mut start = 0usize;
-    for (block_idx, state) in block_states.iter().enumerate() {
-        let p_block = state.beta.len();
-        let end = start + p_block;
-        let u_block = d_beta_u_flat.slice(s![start..end]).to_owned();
-        let v_block = d_betav_flat.slice(s![start..end]).to_owned();
-        let Some(local) = family.exact_newton_hessian_second_directional_derivative(
-            block_states,
-            block_idx,
-            &u_block,
-            &v_block,
-        )?
-        else {
-            return Ok(None);
-        };
-        if local.nrows() != p_block || local.ncols() != p_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "exact_newton_joint_hessiansecond_directional_derivative default: block {block_idx} d2H shape {}x{} != expected {p_block}x{p_block}",
-                local.nrows(),
-                local.ncols()
-            ) }.to_string());
-        }
-        joint.slice_mut(s![start..end, start..end]).assign(&local);
-        start = end;
-    }
-    Ok(Some(joint))
+    block_diagonal(
+        "exact_newton_joint_hessiansecond_directional_derivative default",
+        &widths,
+        |index, block| {
+            family.exact_newton_hessian_second_directional_derivative(
+                block_states,
+                index,
+                &d_beta_u_flat.slice(s![block.clone()]).to_owned(),
+                &d_betav_flat.slice(s![block]).to_owned(),
+            )
+        },
+    )
 }
 
 pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_working_sets<
@@ -281,12 +234,10 @@ pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_working_set
             specs.len()
         ));
     }
-    let total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    validate_flat_direction_length(
-        d_beta_flat,
-        total,
-        "exact_newton_joint_hessian_directional_derivative_with_specs default",
-    )?;
+    let context = "exact_newton_joint_hessian_directional_derivative_with_specs default";
+    let widths = design_widths(specs);
+    let total = widths.iter().sum::<usize>();
+    validate_flat_direction_length(d_beta_flat, total, context)?;
     if !family.exact_newton_joint_hessian_beta_dependent() {
         return Ok(Some(Array2::zeros((total, total))));
     }
@@ -300,24 +251,18 @@ pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_working_set
         ));
     }
 
-    let mut joint = Array2::<f64>::zeros((total, total));
-    let mut start = 0usize;
-    for (block_idx, ((state, spec), working_set)) in block_states
-        .iter()
-        .zip(specs.iter())
-        .zip(evaluation.blockworking_sets.iter())
-        .enumerate()
-    {
-        let p_block = spec.design.ncols();
-        let end = start + p_block;
-        let d_beta_block = d_beta_flat.slice(s![start..end]).to_owned();
-        let local = match working_set {
+    block_diagonal(context, &widths, |block_idx, block| {
+        let state = &block_states[block_idx];
+        let spec = &specs[block_idx];
+        let p_block = block.len();
+        let d_beta_block = d_beta_flat.slice(s![block]).to_owned();
+        match &evaluation.blockworking_sets[block_idx] {
             BlockWorkingSet::ExactNewton { .. } => family
                 .exact_newton_hessian_directional_derivative(
                     block_states,
                     block_idx,
                     &d_beta_block,
-                )?,
+                ),
             BlockWorkingSet::Diagonal {
                 working_weights, ..
             }
@@ -381,24 +326,12 @@ pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_working_set
                         local += &geometry_correction;
                         Ok::<Array2<f64>, String>(local)
                     })
-                    .transpose()?
+                    .transpose()
             }
-        };
-        let Some(local) = local else {
-            return Ok(None);
-        };
-        if local.nrows() != p_block || local.ncols() != p_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "exact_newton_joint_hessian_directional_derivative_with_specs default: block {block_idx} dH shape {}x{} != expected {p_block}x{p_block}",
-                local.nrows(),
-                local.ncols()
-            ) }.to_string());
         }
-        joint.slice_mut(s![start..end, start..end]).assign(&local);
-        start = end;
-    }
-    Ok(Some(joint))
+    })
 }
+
 pub(crate) fn validate_flat_direction_length(
     direction: &Array1<f64>,
     expected: usize,

@@ -21,18 +21,20 @@ use ndarray::Array2;
 const DIMENSION: usize = 12;
 const KMS_RATIO: f64 = 0.5;
 
-/// `D_ii = 2^e_i`: the first half at unit scale, the second half at the square
-/// root of a `2^34 ≈ 1.7·10¹⁰` smoothing strength.
-fn scale_exponents() -> Vec<i32> {
+/// The square root of a `2^34 ≈ 1.7·10¹⁰` smoothing strength, as a power of two.
+const STIFF_EXPONENT: i32 = 17;
+
+/// `D_ii = 2^e_i`: the first half at unit scale, the second half at `2^stiff`.
+fn scale_exponents(stiff: i32) -> Vec<i32> {
     (0..DIMENSION)
-        .map(|i| if i < DIMENSION / 2 { 0 } else { 17 })
+        .map(|i| if i < DIMENSION / 2 { 0 } else { stiff })
         .collect()
 }
 
 /// `H = D·A·D`, exact: every `A_ij = r^|i−j|` with `r = ½` is a power of two,
 /// and so is every product with the powers of two in `D`.
-fn graded_hessian() -> Array2<f64> {
-    let exponents = scale_exponents();
+fn graded_hessian(stiff: i32) -> Array2<f64> {
+    let exponents = scale_exponents(stiff);
     let mut h = Array2::<f64>::zeros((DIMENSION, DIMENSION));
     for i in 0..DIMENSION {
         for j in 0..DIMENSION {
@@ -48,7 +50,7 @@ fn graded_hessian() -> Array2<f64> {
 fn exact_logdet() -> (f64, f64) {
     let kms_term = (DIMENSION - 1) as f64 * (1.0 - KMS_RATIO * KMS_RATIO).ln();
     let scale_term =
-        2.0 * scale_exponents().iter().map(|&e| e as f64).sum::<f64>() * std::f64::consts::LN_2;
+        2.0 * scale_exponents(STIFF_EXPONENT).iter().map(|&e| e as f64).sum::<f64>() * std::f64::consts::LN_2;
     let value = kms_term + scale_term;
     let band = gam_linalg::roundoff::accumulation_growth(4) * (kms_term.abs() + scale_term.abs());
     (value, band)
@@ -56,7 +58,7 @@ fn exact_logdet() -> (f64, f64) {
 
 #[test]
 fn graded_hessian_logdet_is_priced_inside_its_certified_band() {
-    let h = graded_hessian();
+    let h = graded_hessian(STIFF_EXPONENT);
     let (exact, reference_band) = exact_logdet();
 
     let spectral =
@@ -131,7 +133,7 @@ fn cholesky_logdet_is_not_installed_where_the_weyl_bound_is_tighter_or_the_mode_
     // LLT is installed there, its value carries the floor's exact share
     // `Σ ln(r_ε(σ)/σ)`, so it is the SAME smooth criterion, and it agrees with the
     // eigen-priced value inside the two bounds.
-    let h = graded_hessian();
+    let h = graded_hessian(STIFF_EXPONENT);
     let spectral_smooth =
         DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::Smooth)
             .expect("the graded fixture decomposes");
@@ -151,4 +153,28 @@ fn cholesky_logdet_is_not_installed_where_the_weyl_bound_is_tighter_or_the_mode_
              {spectral_value:.12e} within {band:.3e} + {spectral_band:.3e}"
         );
     }
+}
+
+/// `λ_min(H) ≥ λ_min(A) ≥ (1 − r)/(1 + r) = 1/3`, since `D ⪰ I`. At `2^46` the
+/// eigensolver's band is above that, though its eigenvalue is good to a few percent and
+/// the LLT loses nothing to the grading. The fold test read the band alone and refused
+/// the trial as a fold of the inner mode.
+#[test]
+fn a_softest_mode_the_llt_proves_positive_is_resolved() {
+    let h = graded_hessian(23);
+    let softest_and_band = |op: &DenseSpectralOperator| {
+        let span = InvertedSpan::from_dense_spectral(op).expect("a fully active spectrum");
+        let softest = span.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+        (softest, span.rounding_band)
+    };
+    let spectral = DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::Smooth)
+        .expect("the graded fixture decomposes");
+    let (softest, band) = softest_and_band(&spectral);
+    assert!(softest <= band, "the fixture must exercise the defect: {softest:.3e} vs {band:.3e}");
+
+    let factored = spectral.with_cholesky_logdet(&h);
+    let floor = factored.softest_floor.expect("the LLT resolves every pivot");
+    assert!(floor > 0.0 && floor <= 1.0, "{floor:.3e} is not under A's unit diagonal");
+    let (softest, band) = softest_and_band(&factored);
+    assert!(softest > band, "{softest:.3e} vs {band:.3e}");
 }

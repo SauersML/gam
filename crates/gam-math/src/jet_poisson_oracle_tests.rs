@@ -166,12 +166,12 @@ pub fn poisson_closed_form_tower(row: &PoissonRow, p0: [f64; 2]) -> Tower4<2> {
 
 /// `ln Γ(x)` for the data-only Poisson normalizer `ln Γ(y+1)`. Reuses the SAME
 /// centralised `ln Γ` primitive the family jets draw on — the value entry
-/// (`[0]`) of [`crate::jet_tower::ln_gamma_derivative_stack`], which is
+/// (`[0]`) of [`crate::polygamma::ln_gamma_derivative_stack`], which is
 /// `statrs::function::gamma::ln_gamma` — rather than re-deriving it, per the #932
 /// instruction to reuse the shared special-function primitives.
 #[inline]
 fn ln_gamma_real(x: f64) -> f64 {
-    crate::jet_tower::ln_gamma_derivative_stack(x)[0]
+    crate::polygamma::ln_gamma_derivative_stack(x)[0]
 }
 
 /// A tiny deterministic LCG so the test points are pseudo-random yet fixed

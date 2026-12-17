@@ -120,17 +120,13 @@ pub(crate) fn pullback_labeled_outer_eval(
         result.gradient = Array1::<f64>::zeros(layout.initial_rho.len());
     } else {
         result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
+        gam_solve::estimate::outer_eval_capture::fold_certificate_parts(
+            &layout.all_to_outer(),
+            layout.initial_rho.len(),
+        );
     }
-    if eval_mode == EvalMode::ValueGradientHessian {
-        result.outer_hessian = match result.outer_hessian {
-            gam_problem::HessianValue::Dense(hessian) => {
-                gam_problem::HessianValue::Dense(aggregate_labeled_hessian(&hessian, layout)?)
-            }
-            gam_problem::HessianValue::Operator(operator) => gam_problem::HessianValue::Operator(
-                Arc::new(LabeledHessianOperator::new(operator, layout)),
-            ),
-            gam_problem::HessianValue::Unavailable => gam_problem::HessianValue::Unavailable,
-        };
+    if let gam_problem::HessianValue::Dense(hessian) = &mut result.outer_hessian {
+        *hessian = aggregate_labeled_hessian(hessian, layout)?;
     }
     result.warm_start.rho = rho.clone();
     add_labeled_rho_prior_to_outer_eval(result, rho, rho_prior, eval_mode)
@@ -148,12 +144,15 @@ pub(crate) fn labeled_options_for_rho<'a>(
     }
     let total_compiled: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
     let joint_log_lambdas = layout.joint_log_lambdas(rho);
-    let bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
+    let mut bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
         std::sync::Arc::clone(&layout.joint_specs),
         std::sync::Arc::clone(&layout.joint_roots),
         joint_log_lambdas,
         total_compiled,
     )?;
+    if let Some(held) = options.joint_penalties.as_deref().and_then(|bundle| bundle.held()) {
+        bundle = bundle.holding(held.clone())?;
+    }
     let mut owned = options.clone();
     owned.joint_penalties = Some(std::sync::Arc::new(bundle));
     Ok(std::borrow::Cow::Owned(owned))
@@ -593,8 +592,9 @@ pub(crate) struct PenaltyValue {
 pub struct BlockPenaltyRoots {
     terms: Vec<PenaltyRootTerm>,
     s_lambdas: Vec<Array2<f64>>,
-    /// Whether any term is a joint-bundle term, which reads the concatenated
-    /// coefficients.
+    /// A direction held at a place. It has no strength to choose, so it is not one of `terms`.
+    held: Option<gam_problem::HeldDirection>,
+    /// Whether anything reads the concatenated coefficients: a joint-bundle term or `held`.
     has_joint: bool,
 }
 
@@ -638,15 +638,17 @@ impl BlockPenaltyRoots {
                 });
             }
         }
-        let has_joint = terms.iter().any(|term| term.block.is_none());
+        let held = joint.and_then(|bundle| bundle.held().cloned());
+        let has_joint = held.is_some() || terms.iter().any(|term| term.block.is_none());
         Ok(Self {
             terms,
             s_lambdas,
+            held,
             has_joint,
         })
     }
 
-    /// Every term, the blocks' in block order and then the joint bundle's.
+    /// Every term with a strength, the blocks' in block order and then the joint bundle's.
     pub(crate) fn terms(&self) -> &[PenaltyRootTerm] {
         &self.terms
     }
@@ -686,16 +688,14 @@ impl BlockPenaltyRoots {
     /// The depth of the accumulation [`Self::value`] charges, which the roots'
     /// shapes alone fix: the deepest term's `q + r + 2`, plus one per term summed.
     fn accumulation_depth(&self) -> usize {
-        self.terms
-            .iter()
-            .map(|term| term.root.ncols() + term.root.nrows() + 2)
-            .max()
-            .unwrap_or(0)
-            + self.terms.len()
+        let terms = self.terms.iter().map(|term| term.root.ncols() + term.root.nrows() + 2);
+        // One row, with the place as one more summand.
+        let held = self.held.iter().map(|held| held.direction.len() + 4);
+        terms.chain(held).max().unwrap_or(0) + self.terms.len() + usize::from(self.held.is_some())
     }
 
-    /// `½Σ_k λ_k‖R_kβ‖²` over every term, with the accumulation that bounds its
-    /// rounding.
+    /// `½Σ_k λ_k‖R_kβ‖²` over every term, and a held direction's `½τ(vᵀβ − c)²`, with the
+    /// accumulation that bounds the rounding.
     ///
     /// Error model (Higham, *ASNA* 2nd ed., §3.1 and 3.5), for the roots as given.
     /// Forming `y = R_kβ` by `q`-term dot products leaves `|ŷ_i − y_i| ≤ γ_q·m_i`
@@ -717,10 +717,16 @@ impl BlockPenaltyRoots {
         };
         let mut value = 0.0_f64;
         let mut magnitude = 0.0_f64;
-        for term in &self.terms {
+        let terms = self.terms.iter().map(|term| {
             let coefficients = term.block.map_or(&joint, |block| &states[block].beta);
-            let term_value =
-                root_term_value(term, coefficients.slice(ndarray::s![term.columns.clone()]));
+            let coefficients = coefficients.slice(ndarray::s![term.columns.clone()]);
+            root_term_value(term.root.view(), term.lambda, 0.0, coefficients)
+        });
+        let held = self.held.iter().map(|held| {
+            let root = held.direction.view().insert_axis(ndarray::Axis(0));
+            root_term_value(root, held.strength, held.place, joint.view())
+        });
+        for term_value in terms.chain(held) {
             value += term_value.value;
             magnitude += term_value.magnitude;
         }
@@ -729,6 +735,19 @@ impl BlockPenaltyRoots {
             depth: self.accumulation_depth(),
             magnitude,
         }
+    }
+
+    /// Each block's share of [`Self::value`], or `None` where a term acts on all blocks together.
+    pub(crate) fn block_values(&self, states: &[ParameterBlockState]) -> Option<Vec<f64>> {
+        let share = |(b, state): (usize, &ParameterBlockState)| {
+            self.block_terms(b)
+                .map(|term| {
+                    let coefficients = state.beta.slice(ndarray::s![term.columns.clone()]);
+                    root_term_value(term.root.view(), term.lambda, 0.0, coefficients).value
+                })
+                .sum()
+        };
+        (!self.has_joint).then(|| states.iter().enumerate().map(share).collect())
     }
 }
 
@@ -802,20 +821,24 @@ fn penalty_structure(
     }
 }
 
-/// `½λ‖Rβ‖²` for one term, with its accumulation, by the error model at
+/// `½λ‖Rβ − c‖²` for one term, with its accumulation, by the error model at
 /// [`BlockPenaltyRoots::value`].
-fn root_term_value(term: &PenaltyRootTerm, beta: ndarray::ArrayView1<'_, f64>) -> PenaltyValue {
-    let root = term.root.as_ref();
-    let (r, q) = root.dim();
-    let y = root.dot(&beta);
-    // `m = |R||β|`: the magnitude each `q`-term row product accumulates.
-    let m = root.mapv(f64::abs).dot(&beta.mapv(f64::abs));
+fn root_term_value(
+    root: ndarray::ArrayView2<'_, f64>,
+    lambda: f64,
+    place: f64,
+    beta: ndarray::ArrayView1<'_, f64>,
+) -> PenaltyValue {
+    let (r, q) = (root.nrows(), root.ncols() + usize::from(place != 0.0));
+    let y = root.dot(&beta) - place;
+    // `m = |R||β| + |c|`: the magnitude each `q`-term row accumulates.
+    let m = root.mapv(f64::abs).dot(&beta.mapv(f64::abs)) + place.abs();
     let squares = y.dot(&y);
     PenaltyValue {
-        value: 0.5 * term.lambda * squares,
+        value: 0.5 * lambda * squares,
         depth: q + r + 2,
         magnitude: 0.5
-            * term.lambda
+            * lambda
             * (2.0 * y.mapv(f64::abs).dot(&m)
                 + gam_linalg::roundoff::accumulation_growth(q) * m.dot(&m)
                 + squares),
@@ -1051,6 +1074,69 @@ mod block_penalty_roots_tests {
     /// crawling to its limit face produces.
     fn near_null_beta() -> Array1<f64> {
         Array1::from_iter((0..7).map(|j| (j as f64 + 3.0) + 1.0e-3 * (j as f64 - 3.0)))
+    }
+
+    /// A direction held at a place adds `½τ(vᵀβ − c)²` to value and gradient, and no strength.
+    #[test]
+    fn a_held_direction_adds_its_quadratic_and_no_strength() {
+        let (specs, log_lambdas) = reweighted_difference_block(2.0);
+        let direction = Array1::from_iter((0..7).map(|j| if j % 2 == 0 { 0.5 } else { 0.0 }));
+        let held = gam_problem::HeldDirection {
+            direction: direction.clone(),
+            strength: 40.0,
+            place: 3.0,
+        };
+        let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 7)
+            .and_then(|bundle| bundle.holding(held))
+            .expect("a held direction");
+        let free = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
+        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, Some(&bundle)).expect("roots");
+        assert_eq!(roots.terms().len(), free.terms().len());
+        let beta = near_null_beta();
+        let delta = Array1::from_iter((0..7).map(|j| 0.01 * ((j * j) as f64 - 5.0)));
+        let moved = &beta + &delta;
+        let value = |beta: &Array1<f64>| {
+            let value = roots.value(&at(beta));
+            let expected =
+                free.value(&at(beta)).value + 20.0 * (direction.dot(beta) - 3.0).powi(2);
+            assert!((value.value - expected).abs() <= 2.0 * band(&value), "{value:?}, {expected}");
+            value.value
+        };
+        let gradient = |beta: &Array1<f64>| {
+            joint_penalty_gradient(&[(0, 7)], roots.s_lambdas(), beta, Some(&bundle))
+        };
+        let increment = value(&moved) - value(&beta);
+        let mean_slope = 0.5 * (&gradient(&beta) + &gradient(&moved)).dot(&delta);
+        assert!((increment - mean_slope).abs() <= 1e-12 * value(&beta));
+    }
+
+    /// A block's share is the value of its own terms, and a term of all blocks belongs to none.
+    #[test]
+    fn a_blocks_share_of_the_penalty_is_the_value_of_its_own_terms_3003() {
+        let beta = near_null_beta();
+        let alone = |log_lambda: f64| {
+            let (specs, log_lambdas) = reweighted_difference_block(log_lambda);
+            let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
+            roots.value(&at(&beta)).value
+        };
+        let (mut specs, mut log_lambdas) = reweighted_difference_block(2.0);
+        let (stiff_specs, stiff_log_lambdas) = reweighted_difference_block(30.0);
+        specs.extend(stiff_specs);
+        log_lambdas.extend(stiff_log_lambdas);
+        let states = [at(&beta), at(&beta)].concat();
+        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, None).expect("roots");
+        assert_eq!(roots.block_values(&states), Some(vec![alone(2.0), alone(30.0)]));
+
+        let held = gam_problem::HeldDirection {
+            direction: Array1::ones(14),
+            strength: 40.0,
+            place: 3.0,
+        };
+        let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 14)
+            .and_then(|bundle| bundle.holding(held))
+            .expect("a held direction");
+        let roots = BlockPenaltyRoots::new(&specs, &log_lambdas, Some(&bundle)).expect("roots");
+        assert_eq!(roots.block_values(&states), None);
     }
 
     /// #2954 (supersedes gam#2959's `block_quadratic_penalty_accumulation_matches_

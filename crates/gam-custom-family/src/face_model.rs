@@ -106,11 +106,11 @@ impl FaceModel {
         let Some(constraints) = constraints else {
             return Ok(free.delta);
         };
-        if feasible_fraction(constraints, beta, &free.delta)? == 1.0 {
-            return Ok(free.delta);
+        if feasible_fraction(constraints, beta, &free.delta)?.0 == 1.0 {
+            return onto_bounds(free.delta, beta, constraints, &self.pinned);
         }
         let shift = free.trust_region_shift.unwrap_or(0.0);
-        let mut best = self.step_against_walls(beta, constraints, radius, shift)?;
+        let (mut best, mut face) = self.step_against_walls(beta, constraints, radius, shift)?;
         // The convexified step is blind to a negative direction the right-hand
         // side does not excite, so a saddle is left along that direction itself,
         // on whichever side the walls leave open.
@@ -118,29 +118,33 @@ impl FaceModel {
             let mut best_reduction = self.reduction(&best);
             for length in [radius, -radius] {
                 let mut ray = self.most_negative_direction() * length;
-                ray *= feasible_fraction(constraints, beta, &ray)?;
+                let (fraction, wall) = feasible_fraction(constraints, beta, &ray)?;
+                ray *= fraction;
                 let reduction = self.reduction(&ray);
                 if reduction > best_reduction {
                     best = ray;
                     best_reduction = reduction;
+                    face = self.pinned.iter().copied().chain(wall).collect();
                 }
             }
         }
-        Ok(best)
+        onto_bounds(best, beta, constraints, &face)
     }
 
     /// `H + λD` is strictly convex once λ clears the most negative curvature. It
     /// clears it by that curvature's own size, or by the spectrum's resolution if
-    /// that is larger, so the step stays bounded at any radius. The length of its constrained minimizer
-    /// falls as λ grows, because δ = 0 is feasible. The right-hand side is the
-    /// full one: a wall is left only when that pays for its multiplier.
+    /// that is larger, so the step stays bounded at any radius. A curvature resolved
+    /// as positive needs no λ, however weak it is. The length of the
+    /// constrained minimizer falls as λ grows, because δ = 0 is feasible. The
+    /// right-hand side is the full one: a wall is left only when that pays for its
+    /// multiplier. The rows the step ends on come with it.
     fn step_against_walls(
         &self,
         beta: &Array1<f64>,
         constraints: &ConstraintSet,
         radius: f64,
         free_shift: f64,
-    ) -> Result<Array1<f64>, CustomFamilyError> {
+    ) -> Result<(Array1<f64>, Vec<usize>), CustomFamilyError> {
         let lowest = self
             .spectrum
             .gamma
@@ -149,7 +153,11 @@ impl FaceModel {
             .fold(f64::INFINITY, f64::min);
         let scale = self.spectrum.median_identified_curvature();
         let clearance = self.spectrum.negative_curvature_fill_bar().max(-lowest);
-        let mut shift = free_shift.max(clearance - lowest);
+        let mut shift = if lowest > self.spectrum.numerical_floor {
+            free_shift
+        } else {
+            free_shift.max(clearance - lowest)
+        };
         let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
         let mut active = self.pinned.clone();
@@ -168,7 +176,7 @@ impl FaceModel {
             .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
             let length = self.length(&delta);
             if length <= radius {
-                return Ok(delta);
+                return Ok((delta, rows));
             }
             let next = (shift + scale) * (length / radius).max(2.0) - scale;
             if !(next.is_finite() && next > shift) {
@@ -201,19 +209,41 @@ impl FaceModel {
     }
 }
 
-/// The largest fraction of `delta` that keeps `beta + fraction·delta` feasible.
-/// A row the whole step leaves within the feasibility tolerance does not limit
+/// `delta` with every coefficient that a row of `face` bounds on its own ending exactly on that
+/// bound. The solves put it there up to the rounding of the other coefficients, which is no
+/// rounding of a coefficient whose bound is zero: the criterion's cone term would read it as
+/// free, without its multiplier, and refuse the negative curvature across the wall.
+fn onto_bounds(
+    mut delta: Array1<f64>,
+    beta: &Array1<f64>,
+    constraints: &ConstraintSet,
+    face: &[usize],
+) -> Result<Array1<f64>, CustomFamilyError> {
+    if !face.is_empty() {
+        let walls = constraints.gather_rows(face)?;
+        for (row, &bound) in walls.a.rows().into_iter().zip(&walls.b) {
+            let mut entries = row.iter().enumerate().filter(|(_, weight)| **weight != 0.0);
+            if let (Some((j, &weight)), None) = (entries.next(), entries.next()) {
+                delta[j] = bound / weight - beta[j];
+            }
+        }
+    }
+    Ok(delta)
+}
+
+/// The largest fraction of `delta` that keeps `beta + fraction·delta` feasible, and the row
+/// that limits it. A row the whole step leaves within the feasibility tolerance does not limit
 /// it, so drift at rounding level off a tight row never shortens a step.
 fn feasible_fraction(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
     delta: &Array1<f64>,
-) -> Result<f64, CustomFamilyError> {
+) -> Result<(f64, Option<usize>), CustomFamilyError> {
     let values = constraints.values(beta.view())?;
     let rates = constraints.values(delta.view())?;
     let norms = constraints.all_row_norms();
     let bounds = constraints.all_bounds();
-    let mut fraction = 1.0_f64;
+    let (mut fraction, mut wall) = (1.0_f64, None);
     for row in 0..values.len() {
         if bounds[row] == f64::NEG_INFINITY {
             continue;
@@ -228,10 +258,13 @@ fn feasible_fraction(
             )));
         }
         if rates[row] < 0.0 && end < -ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norms[row] {
-            fraction = fraction.min(slack.max(0.0) / -rates[row]);
+            let reached = slack.max(0.0) / -rates[row];
+            if reached < fraction {
+                (fraction, wall) = (reached, Some(row));
+            }
         }
     }
-    Ok(fraction)
+    Ok((fraction, wall))
 }
 
 /// The rows tight at `beta` with a positive multiplier in the metric `root²`,
@@ -339,7 +372,7 @@ mod tests {
             .expect("model");
         let step = model.step(beta, Some(set), radius).expect("step");
         assert_eq!(
-            feasible_fraction(set, beta, &step).expect("feasibility"),
+            feasible_fraction(set, beta, &step).expect("feasibility").0,
             1.0,
             "the step leaves the constraints: {step}"
         );
@@ -377,6 +410,31 @@ mod tests {
             ],
             1e-13,
         );
+    }
+
+    /// A coefficient off its bound by less than any rounding of the others is back on it after
+    /// the step, whether the wall was pinned, met on the way or reached along a negative
+    /// direction.
+    #[test]
+    fn a_bounded_coefficient_ends_exactly_on_its_bound() {
+        let set = walls(
+            array![[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, -1.0, 0.0]],
+            array![0.0, 0.0, -0.55],
+        );
+        let coupled = array![[3.0, 0.7, 0.2], [0.7, 2.0, 0.5], [0.2, 0.5, 4.0]];
+        let metric = array![3.0, 2.0, 4.0];
+        let beta = array![1e-20, 0.3, -0.7];
+        let (model, step) =
+            solve(&coupled, &array![-5.0, 0.1, -2.0], &metric, &beta, &set, 100.0);
+        assert_eq!(model.pinned, vec![0]);
+        assert_eq!((&beta + &step)[0], 0.0, "pinned");
+        assert!((&beta + &step)[1] > 0.0);
+        let (_, step) = solve(&coupled, &array![-5.0, -9.0, -2.0], &metric, &beta, &set, 100.0);
+        assert_eq!((&beta + &step).slice(s![..2]), array![0.0, 0.0], "met on the way");
+
+        let saddle = array![[3.0, 0.0, 0.0], [0.0, -2.0, 0.1], [0.0, 0.1, 4.0]];
+        let (_, step) = solve(&saddle, &array![-5.0, -1e-9, 0.0], &metric, &beta, &set, 100.0);
+        assert_eq!((&beta + &step)[1], 0.0, "along the negative direction: {step}");
     }
 
     /// Two copies of one wall pin one direction, and the unpinned copy does not
@@ -435,15 +493,17 @@ mod tests {
     #[test]
     fn meeting_a_wall_does_not_stiffen_a_weak_mode_2714() {
         let set = walls(array![[-1.0, 0.0]], array![-0.5]);
-        let (_, step) = solve(
-            &array![[2.0, 0.0], [0.0, 1e-6]],
-            &array![4.0, 1e-6],
-            &Array1::ones(2),
-            &Array1::zeros(2),
-            &set,
-            100.0,
-        );
-        assert_close(&step, &[0.5, 1.0], 1e-6);
+        for weak in [1e-6, 1e-12] {
+            let (_, step) = solve(
+                &array![[2.0, 0.0], [0.0, weak]],
+                &array![4.0, weak],
+                &Array1::ones(2),
+                &Array1::zeros(2),
+                &set,
+                100.0,
+            );
+            assert_close(&step, &[0.5, 1.0], 1e-6);
+        }
     }
 
     /// Three independent walls are met in one step while a fourth stays pinned.

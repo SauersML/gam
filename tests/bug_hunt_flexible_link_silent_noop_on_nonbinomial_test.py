@@ -12,7 +12,7 @@ import gamfit
 
 
 def _assert_rejects_nonbinomial_flexible_link(df, formula, *, family, match):
-    with pytest.raises(gamfit.errors.InvalidConfigurationError, match=match):
+    with pytest.raises(gamfit.errors.FormulaError, match=match):
         gamfit.fit(df, formula, family=family)
 
 
@@ -22,15 +22,14 @@ def test_flexible_link_kwarg_is_rejected_on_gaussian():
     df = pd.DataFrame({"y": y, "x": x})
 
     with pytest.raises(
-        gamfit.errors.InvalidConfigurationError,
+        gamfit.errors.FormulaError,
         match="flexible\\(\\.\\.\\.\\).*non-binomial",
     ):
         gamfit.fit(
             df,
             "y ~ x",
             family="gaussian",
-            link="identity",
-            flexible_link=True,
+            link="flexible(identity)",
         )
 
 

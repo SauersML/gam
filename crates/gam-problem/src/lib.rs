@@ -6,8 +6,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -28,20 +27,17 @@ pub mod dispersion;
 pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
-pub mod execution_path;
 pub mod failure_category;
 pub mod family_options;
 pub mod finite_validation;
 pub mod fisher_rao;
 pub mod gauge;
 pub mod identifiability_audit;
-pub mod indexed_response;
 pub mod jeffreys_arming;
 pub mod joint_penalty;
 mod linear_constraints;
 pub mod log_strength;
 pub mod model_spec;
-pub mod monotone_root_error;
 pub mod outer_subsample;
 pub mod penalty_coordinate;
 pub mod penalty_matrix;
@@ -49,17 +45,11 @@ pub mod penalty_null_basis;
 mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
-pub mod riemannian_retraction;
-pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
-pub mod row_metric;
 pub mod saved_model;
-pub mod schedule;
-// JSON-representation contracts for numeric payloads: `serde_extended_real`
-// gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
-// OTHER non-finite float structurally, naming its path (#2601).
-pub mod serde_extended_real;
+// JSON has no non-finite float: `serde_finite` refuses each one structurally,
+// naming its path (#2601).
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
 #[cfg(test)]
@@ -70,10 +60,8 @@ pub mod solver_contract;
 // downstream crates' test builds reach them through a leaf dependency instead of
 // the model-layer `gam-test-support` crate.
 pub mod test_support;
-pub mod topology_certificates;
 pub mod types;
 
-pub use riemannian_retraction::LatentRetractionRegistry;
 pub use row_measure::RowSubsampleMask;
 
 pub use basis_error::{BasisError, CovariateSpan};
@@ -91,7 +79,6 @@ pub use block_spec::{
     ParameterBlockState,
 };
 pub use constraint_set::{
-    ConstraintRowId,
     ConstraintSet,
     ContractFeasibleStep,
     ContractFeasibleStepError,
@@ -122,18 +109,10 @@ pub use dispersion_cov::{
 pub use estimation_error::{
     DominanceRefusalKind,
     EstimationError,
-    FixedLambdaCheckpoint,
-    FixedLambdaResidualKind,
-    FixedLambdaSolverStage,
-    FixedLambdaStallReason,
-    FixedLambdaStationarityEvidence,
-    NegbinRootDisplacementGap,
-    NegbinThetaRootDisplacement,
     StationarityRung,
     StationarityStandard,
 };
 pub use estimation_error::FitStationarityEvidence;
-pub use execution_path::ExecutionPath;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
 pub use family_options::ExactOuterDerivativeOrder;
@@ -156,9 +135,8 @@ pub use identifiability_audit::{
     DroppedColumn,
     IdentifiabilityAudit,
 };
-pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
-    JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
+    HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
 };
 pub use linear_constraints::LinearInequalityConstraints;
@@ -176,7 +154,6 @@ pub use log_strength::{
     validate_log_strength,
     validate_log_strengths,
 };
-pub use monotone_root_error::MonotoneRootError;
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };
@@ -190,7 +167,6 @@ pub use psi_design_contract::{
     CustomFamilyHyperAxis,
     CustomFamilyHyperLayout,
     CustomFamilyPsiDerivativeOperator,
-    JointHessianSourcePreference,
     MaterializablePsiDerivativeOperator,
     SharedCustomFamilyHyperLayout,
 };
@@ -201,13 +177,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use row_metric::{
-    FisherFactorKind,
-    MetricProvenance,
-    RowMetric,
-    WeightField,
-};
-pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     DeclaredHessianForm,
@@ -225,11 +194,6 @@ pub use solver_contract::{
 };
 pub use types::*;
 
-#[cold]
-fn reml_contract_panic(message: impl Into<String>) -> ! {
-    std::panic::panic_any(message.into())
-}
-
 /// Evaluation mode for the unified evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalMode {
@@ -246,6 +210,37 @@ pub enum EvalMode {
 struct NonDowncastableHyperOperator;
 
 static NON_DOWNCASTABLE_HYPER_OPERATOR: NonDowncastableHyperOperator = NonDowncastableHyperOperator;
+
+/// `B · F` one column at a time, in parallel unless already inside a parallel region.
+pub fn mul_mat_by_columns<O: HyperOperator + ?Sized>(
+    operator: &O,
+    factor: &Array2<f64>,
+) -> Array2<f64> {
+    let p = factor.nrows();
+    let k = factor.ncols();
+    let mut out = Array2::<f64>::zeros((p, k));
+    if !gam_runtime::parallel::at_top_level() {
+        for col in 0..k {
+            let bv = out.column_mut(col);
+            operator.mul_vec_into(factor.column(col), bv);
+        }
+        return out;
+    }
+    let cols: Vec<Array1<f64>> = gam_runtime::parallel::fan_out(|| {
+        (0..k)
+            .into_par_iter()
+            .map(|col| {
+                let mut bv = Array1::<f64>::zeros(p);
+                operator.mul_vec_into(factor.column(col), bv.view_mut());
+                bv
+            })
+            .collect()
+    });
+    for (col, bv) in cols.into_iter().enumerate() {
+        out.column_mut(col).assign(&bv);
+    }
+    out
+}
 
 pub trait HyperOperator: Send + Sync {
     /// Operator dimension `p` such that `B · v` consumes a `p`-vector and
@@ -272,33 +267,9 @@ pub trait HyperOperator: Send + Sync {
         out.assign(&self.mul_vec_view(v));
     }
 
-    /// Compute B · F where F is (p × k). Default dispatches per-column in
-    /// parallel unless already inside a parallel region.
+    /// Compute B · F where F is (p × k).
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
-        let p = factor.nrows();
-        let k = factor.ncols();
-        let mut out = Array2::<f64>::zeros((p, k));
-        if !gam_runtime::parallel::at_top_level() {
-            for col in 0..k {
-                let bv = out.column_mut(col);
-                self.mul_vec_into(factor.column(col), bv);
-            }
-            return out;
-        }
-        let cols: Vec<Array1<f64>> = gam_runtime::parallel::fan_out(|| {
-            (0..k)
-                .into_par_iter()
-                .map(|col| {
-                    let mut bv = Array1::<f64>::zeros(p);
-                    self.mul_vec_into(factor.column(col), bv.view_mut());
-                    bv
-                })
-                .collect()
-        });
-        for (col, bv) in cols.into_iter().enumerate() {
-            out.column_mut(col).assign(&bv);
-        }
-        out
+        mul_mat_by_columns(self, factor)
     }
 
     /// Compute `trace(F^T B F)` for a `(p x k)` factor matrix `F`.
@@ -311,18 +282,6 @@ pub trait HyperOperator: Send + Sync {
             .sum()
     }
 
-    /// Optional stable identity for this operator's action `B`. When `Some`,
-    /// the default cached trace / projected-matrix paths memoize the `B · F`
-    /// product in the shared [`ProjectedFactorCache`] under a
-    /// `(design_id, factor)` key, so repeated projections of the same factor
-    /// against the same operator within one outer iteration build `B · F`
-    /// once. `None` (the default) disables that reuse: an operator with no
-    /// design factor stable across calls cannot key the cache without risking
-    /// a stale `B · F`, so it recomputes every time.
-    fn projection_design_id(&self) -> Option<usize> {
-        None
-    }
-
     fn trace_projected_factor_cached(
         &self,
         factor: &Array2<f64>,
@@ -332,18 +291,7 @@ pub trait HyperOperator: Send + Sync {
         // verify the cache object carries a positive-size allocation before
         // delegating to the exact path.
         assert!(std::mem::size_of_val(factor_cache) > 0);
-        match self.projection_design_id() {
-            Some(design_id) => {
-                let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-                let projected = factor_cache.get_or_insert_with(key, || self.mul_mat(factor));
-                factor
-                    .iter()
-                    .zip(projected.iter())
-                    .map(|(&f, &bf)| f * bf)
-                    .sum()
-            }
-            None => self.trace_projected_factor(factor),
-        }
+        self.trace_projected_factor(factor)
     }
 
     /// Compute the exact projected matrix `F^T B F`.
@@ -360,14 +308,7 @@ pub trait HyperOperator: Send + Sync {
         factor_cache: &ProjectedFactorCache,
     ) -> Array2<f64> {
         assert!(std::mem::size_of_val(factor_cache) > 0);
-        match self.projection_design_id() {
-            Some(design_id) => {
-                let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-                let projected = factor_cache.get_or_insert_with(key, || self.mul_mat(factor));
-                gam_linalg::faer_ndarray::fast_atb(factor, projected.as_ref())
-            }
-            None => self.projected_matrix(factor),
-        }
+        self.projected_matrix(factor)
     }
 
     /// Fill columns `[start, start + out.ncols())` of `B` into `out`.
@@ -411,11 +352,6 @@ pub trait HyperOperator: Send + Sync {
         let mut bv = Array1::<f64>::zeros(v.len());
         self.mul_vec_into(v, bv.view_mut());
         u.dot(&bv)
-    }
-
-    /// Whether `bilinear_view` is implemented as a direct scalar contraction.
-    fn has_fast_bilinear_view(&self) -> bool {
-        false
     }
 
     /// Full dense materialization.
@@ -507,26 +443,25 @@ pub struct ProjectedFactorCache {
 
 pub(crate) struct ProjectedFactorCacheInner {
     pub(crate) entries: HashMap<ProjectedFactorKey, ProjectedFactorEntry>,
-    pub(crate) in_progress: HashMap<ProjectedFactorKey, Arc<ProjectedFactorInProgress>>,
     pub(crate) next_seq: u64,
     pub(crate) total_bytes: usize,
     pub(crate) budget_bytes: usize,
-}
-
-pub(crate) struct ProjectedFactorInProgress {
-    pub(crate) state: Mutex<Option<ProjectedFactorInProgressState>>,
-    pub(crate) ready: Condvar,
-}
-
-pub(crate) enum ProjectedFactorInProgressState {
-    Ready(Arc<Array2<f64>>),
-    Failed,
 }
 
 pub(crate) struct ProjectedFactorEntry {
     pub(crate) value: Arc<Array2<f64>>,
     pub(crate) bytes: usize,
     pub(crate) last_used: u64,
+}
+
+impl ProjectedFactorCacheInner {
+    /// The entry of `key`, marked as the one used last.
+    fn touch(&mut self, key: &ProjectedFactorKey) -> Option<Arc<Array2<f64>>> {
+        self.next_seq += 1;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = self.next_seq;
+        Some(Arc::clone(&entry.value))
+    }
 }
 
 impl Default for ProjectedFactorCache {
@@ -542,7 +477,6 @@ impl ProjectedFactorCache {
         Self {
             inner: Mutex::new(ProjectedFactorCacheInner {
                 entries: HashMap::new(),
-                in_progress: HashMap::new(),
                 next_seq: 0,
                 total_bytes: 0,
                 budget_bytes,
@@ -550,136 +484,48 @@ impl ProjectedFactorCache {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, ProjectedFactorCacheInner> {
+        self.inner.lock().expect("projected factor cache lock poisoned")
+    }
+
+    /// The product of `key`, computed if it is absent.
+    ///
+    /// `compute` runs outside the lock, and no caller waits for another one's result. The
+    /// products run on the rayon pool, so while a producer waits for a piece of its product the
+    /// pool can hand it a task that asks for the same key, and that task would wait for the
+    /// producer suspended below it on its own stack. Callers that race compute the product twice
+    /// and share the first result; a parallel loop over one key forms it before it fans out.
     pub fn get_or_insert_with(
         &self,
         key: ProjectedFactorKey,
         compute: impl FnOnce() -> Array2<f64>,
     ) -> Arc<Array2<f64>> {
-        enum CacheLookup {
-            Hit(Arc<Array2<f64>>),
-            Wait(Arc<ProjectedFactorInProgress>),
-            Compute(Arc<ProjectedFactorInProgress>),
+        if let Some(value) = self.lock().touch(&key) {
+            return value;
         }
-
-        let lookup = {
-            let mut inner = self
-                .inner
-                .lock()
-                .expect("projected factor cache lock poisoned");
-            inner.next_seq += 1;
-            let now = inner.next_seq;
-            if let Some(entry) = inner.entries.get_mut(&key) {
-                entry.last_used = now;
-                CacheLookup::Hit(entry.value.clone())
-            } else if let Some(waiter) = inner.in_progress.get(&key) {
-                CacheLookup::Wait(waiter.clone())
-            } else {
-                let marker = Arc::new(ProjectedFactorInProgress {
-                    state: Mutex::new(None),
-                    ready: Condvar::new(),
-                });
-                inner.in_progress.insert(key, marker.clone());
-                CacheLookup::Compute(marker)
+        let value = Arc::new(compute());
+        let bytes = value.len().saturating_mul(std::mem::size_of::<f64>());
+        let mut inner = self.lock();
+        if let Some(first) = inner.touch(&key) {
+            return first;
+        }
+        if bytes <= inner.budget_bytes {
+            while inner.total_bytes.saturating_add(bytes) > inner.budget_bytes {
+                let oldest = inner.entries.iter().min_by_key(|(_, entry)| entry.last_used);
+                let Some(oldest) = oldest.map(|(key, _)| *key) else { break };
+                if let Some(removed) = inner.entries.remove(&oldest) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+                }
             }
+        }
+        let entry = ProjectedFactorEntry {
+            value: Arc::clone(&value),
+            bytes,
+            last_used: inner.next_seq,
         };
-
-        match lookup {
-            CacheLookup::Hit(value) => value,
-            CacheLookup::Wait(marker) => {
-                let mut guard = marker
-                    .state
-                    .lock()
-                    .expect("projected factor in-progress lock poisoned");
-                loop {
-                    match guard.as_ref() {
-                        Some(ProjectedFactorInProgressState::Ready(value)) => {
-                            break value.clone();
-                        }
-                        Some(ProjectedFactorInProgressState::Failed) => {
-                            reml_contract_panic("projected factor cache producer panicked")
-                        }
-                        None => {
-                            guard = marker
-                                .ready
-                                .wait(guard)
-                                .expect("projected factor in-progress wait poisoned");
-                        }
-                    }
-                }
-            }
-            CacheLookup::Compute(marker) => {
-                let computed = match catch_unwind(AssertUnwindSafe(|| Arc::new(compute()))) {
-                    Ok(value) => value,
-                    Err(payload) => {
-                        let mut inner = self
-                            .inner
-                            .lock()
-                            .expect("projected factor cache lock poisoned");
-                        inner.in_progress.remove(&key);
-                        drop(inner);
-
-                        let mut guard = marker
-                            .state
-                            .lock()
-                            .expect("projected factor in-progress lock poisoned");
-                        *guard = Some(ProjectedFactorInProgressState::Failed);
-                        marker.ready.notify_all();
-                        resume_unwind(payload);
-                    }
-                };
-                let bytes = computed.len().saturating_mul(std::mem::size_of::<f64>());
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .expect("projected factor cache lock poisoned");
-                inner.next_seq += 1;
-                let now = inner.next_seq;
-
-                if inner.budget_bytes > 0 && bytes <= inner.budget_bytes {
-                    while inner.total_bytes.saturating_add(bytes) > inner.budget_bytes
-                        && !inner.entries.is_empty()
-                    {
-                        let Some(oldest_key) = inner
-                            .entries
-                            .iter()
-                            .min_by_key(|(_, e)| e.last_used)
-                            .map(|(k, _)| *k)
-                        else {
-                            break;
-                        };
-                        if let Some(removed) = inner.entries.remove(&oldest_key) {
-                            inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
-                        }
-                    }
-                }
-
-                let value = if let Some(entry) = inner.entries.get_mut(&key) {
-                    entry.last_used = now;
-                    entry.value.clone()
-                } else {
-                    inner.entries.insert(
-                        key,
-                        ProjectedFactorEntry {
-                            value: computed.clone(),
-                            bytes,
-                            last_used: now,
-                        },
-                    );
-                    inner.total_bytes = inner.total_bytes.saturating_add(bytes);
-                    computed
-                };
-                inner.in_progress.remove(&key);
-                drop(inner);
-
-                let mut guard = marker
-                    .state
-                    .lock()
-                    .expect("projected factor in-progress lock poisoned");
-                *guard = Some(ProjectedFactorInProgressState::Ready(value.clone()));
-                marker.ready.notify_all();
-                value
-            }
-        }
+        inner.entries.insert(key, entry);
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
+        value
     }
 
     pub fn len(&self) -> usize {
@@ -958,9 +804,6 @@ pub struct HyperCoord {
     pub ld_s: f64,
     pub b_depends_on_beta: bool,
     pub is_penalty_like: bool,
-    pub firth_g: Option<Array1<f64>>,
-    pub tk_eta_fixed: Option<Array1<f64>>,
-    pub tk_x_fixed: Option<Array2<f64>>,
 }
 
 #[derive(Clone)]

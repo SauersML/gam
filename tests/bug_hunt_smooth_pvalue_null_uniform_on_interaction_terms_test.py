@@ -164,7 +164,7 @@ def test_factor_level_curve_is_detected_under_a_binomial_response():
             warnings.simplefilter("ignore")
             try:
                 model = gamfit.fit(frame, "y ~ s(x, by=g)", family="binomial")
-            except gamfit.errors.RemlConvergenceError:
+            except gamfit.errors.ConvergenceError:
                 # The outer search refused to certify this fit, so the user gets
                 # no p-value and the curve is not found: a miss, not a skip.
                 continue

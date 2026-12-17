@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use csv::StringRecord;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
@@ -91,7 +91,21 @@ fn thread_names() -> BTreeMap<String, String> {
 /// global pool, a library's private pool) inherits the name of the thread that
 /// started it, so it appears under a foreign name or as a second copy of a
 /// worker's name.
+///
+/// The system can list a joined thread for a moment longer, and the test's own
+/// fit thread is one. So a thread counts only if it is still there a second later.
 fn foreign_threads_since(before: &BTreeMap<String, String>) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let foreign = foreign_threads_now(before);
+        if foreign.is_empty() || Instant::now() >= deadline {
+            return foreign;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn foreign_threads_now(before: &BTreeMap<String, String>) -> Vec<String> {
     let after = thread_names();
     let mut counts = BTreeMap::<&str, usize>::new();
     for name in after.values() {

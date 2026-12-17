@@ -13,7 +13,8 @@
 //! exactly when its covariate is genuinely collinear, never merely because the
 //! placeholder was zeroed.
 
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::config;
+use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use std::f64::consts::PI;
 
 fn corr(a: &[f64], b: &[f64]) -> f64 {
@@ -64,11 +65,7 @@ fn encode(headers: Vec<&str>, cols: &[&[f64]]) -> gam::data::EncodedDataset {
 }
 
 fn fit_standard(formula: &str, data: &gam::data::EncodedDataset) -> gam::StandardFitResult {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg)
+    let result = fit_from_formula(formula, data, &config("gaussian"))
         .unwrap_or_else(|e| panic!("bounded fit must not be refused; formula `{formula}`: {e}"));
     match result {
         FitResult::Standard(fit) => fit,

@@ -1,343 +1,105 @@
-//! Natural cubic regression spline (`cr`) basis — mgcv-compatible.
+//! Natural cubic regression spline (`cr`) basis, as mgcv's `bs="cr"` and
+//! `bs="cs"` (Wood 2017, *Generalized Additive Models*, §5.3.1).
 //!
-//! Implements the Lancaster–Salkauskas natural cubic regression spline that
-//! mgcv exposes as `bs="cr"` (and its shrinkage twin `bs="cs"`), following
-//! Wood (2017) *Generalized Additive Models*, §5.3.1.
-//!
-//! The smooth is parameterized by its values at `k` knots,
-//! `β_i = f(x*_i)`, with natural boundary conditions `f''(x*_1) = f''(x*_k) =
-//! 0`. The basis dimension is exactly `k` (the number of knots), and the
-//! roughness penalty `∫ f''(x)² dx` is the quadratic form `βᵀ S β` with
-//! `S = Dᵀ B⁻¹ D` whose null space is `{const, linear}` (dimension 2).
-//!
-//! This matches mgcv's `smooth.construct.cr.smooth.spec` output (`$X` and
-//! `$S[[1]]`) to round-off for the same knot vector — see the unit tests at
-//! the bottom of this module and the in-tree quality cross-checks.
-//!
-//! ## Geometry (the `F` matrix)
-//! For interior knots, the second derivatives `δ` are linear in the values
-//! `β` via `δ = F β`, where `F` is `k × k` with zero first/last rows and
-//! interior rows given by `B⁻¹ D`:
-//!   * `D` is `(k-2) × k`:   `D[i,i]=1/h_i`, `D[i,i+1]=-1/h_i-1/h_{i+1}`,
-//!                            `D[i,i+2]=1/h_{i+1}`.
-//!   * `B` is `(k-2) × (k-2)` tridiagonal SPD: `B[i,i]=(h_i+h_{i+1})/3`,
-//!                            `B[i,i+1]=B[i+1,i]=h_{i+1}/6`.
-//! with `h_i = x*_{i+1} - x*_i` (1-indexed in the math, 0-indexed below).
-//!
-//! ## Design row
-//! For `x ∈ [x*_j, x*_{j+1}]` (knot interval `j`, 0-indexed) with
-//! `a₋ = (x*_{j+1}-x)/h_j`, `a₊ = (x-x*_j)/h_j`:
-//!   `row = a₋·e_j + a₊·e_{j+1} + c₋·F[j,:] + c₊·F[j+1,:]`
-//! where `c₋ = (a₋³-a₋) h_j²/6`, `c₊ = (a₊³-a₊) h_j²/6`.
-//!
-//! Outside `[x*_1, x*_k]` mgcv extrapolates *linearly*: the value and first
-//! derivative are continued from the nearest endpoint knot. We reproduce that
-//! exactly so predict-time rows past the data range match mgcv.
+//! The smooth is parameterized by its values at `k` knots, `β_i = f(x*_i)`, with
+//! `f''(x*_1) = f''(x*_k) = 0`. Outside the knots it continues linearly. Those are
+//! the cubic B-spline smooths on the same knots that have no curvature at the
+//! ends, so the basis is a coefficient chart of the B-splines and every design,
+//! penalty and Gram comes from theirs.
 
 use super::*;
+use gam_linalg::faer_ndarray::FaerLu;
 
-/// Precomputed natural cubic regression spline geometry for a fixed knot set.
+/// The natural cubic splines on fixed knots.
 #[derive(Clone, Debug)]
-pub(crate) struct CubicRegressionBasis {
-    /// Knot locations `x*_1 < … < x*_k` (strictly increasing).
+pub struct CubicRegressionBasis {
     pub knots: Array1<f64>,
-    /// The `k × k` second-derivative map `F` (`δ = F β`); rows 0 and k-1 are zero.
-    f_matrix: Array2<f64>,
+    /// The clamped B-spline knots and the chart of [`natural_cubic_chart`].
+    splines: Array1<f64>,
+    chart: Array2<f64>,
 }
 
 impl CubicRegressionBasis {
-    /// Build the cr geometry for a strictly increasing knot vector of length
-    /// `k >= 3`. (mgcv requires `k >= 3` for a cubic regression spline.)
     pub fn new(knots: Array1<f64>) -> Result<Self, BasisError> {
-        let k = knots.len();
-        if k < 3 {
+        let (splines, chart) = natural_cubic_chart(&knots)?;
+        Ok(Self {
+            knots,
+            splines,
+            chart,
+        })
+    }
+
+    /// The roughness `∫ f''(x)² dx` as a quadratic form in the values at the knots.
+    pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
+        let factor = bspline_derivative_penalty_factor(self.splines.view(), 3, 2)?;
+        Ok(fast_ata(&fast_ab(&factor, &self.chart)))
+    }
+
+    /// The derivatives of one `order` (0, 1 or 2) of the `k` functions at each point, `n × k`.
+    /// Outside the knots the functions are straight lines, as in mgcv.
+    pub fn partials(
+        &self,
+        points: ArrayView1<'_, f64>,
+        order: usize,
+    ) -> Result<Array2<f64>, BasisError> {
+        let rows = BsplineRows::new(self.splines.view(), 3, order)?.dense(points);
+        Ok(fast_ab(&rows, &self.chart))
+    }
+}
+
+/// The clamped cubic B-spline knots of the natural splines on `knots`, and the
+/// `(k + 2) × k` map from a spline's values at the knots to its B-spline
+/// coefficients. The knots must be strictly increasing, at least three.
+pub(crate) fn natural_cubic_chart(
+    knots: &Array1<f64>,
+) -> Result<(Array1<f64>, Array2<f64>), BasisError> {
+    let k = knots.len();
+    if k < 3 {
+        crate::bail_invalid_basis!("cubic regression spline requires at least 3 knots, got {k}");
+    }
+    for i in 1..k {
+        if !(knots[i] > knots[i - 1]) {
             crate::bail_invalid_basis!(
-                "cubic regression spline requires at least 3 knots, got {k}"
+                "cubic regression spline knots must be strictly increasing; \
+                 knot[{}]={} is not greater than knot[{}]={}",
+                i,
+                knots[i],
+                i - 1,
+                knots[i - 1]
             );
         }
-        // Strictly increasing check.
-        for i in 1..k {
-            if !(knots[i] > knots[i - 1]) {
-                crate::bail_invalid_basis!(
-                    "cubic regression spline knots must be strictly increasing; \
-                     knot[{}]={} is not greater than knot[{}]={}",
-                    i,
-                    knots[i],
-                    i - 1,
-                    knots[i - 1]
-                );
-            }
+    }
+    let ends = [knots[0], knots[k - 1]];
+    let clamped = Array1::from_iter(
+        [ends[0]; 3]
+            .into_iter()
+            .chain(knots.iter().copied())
+            .chain([ends[1]; 3]),
+    );
+    // The interpolation conditions on the B-spline coefficients: `k` values, then
+    // the curvature at each end, brought to the values' scale.
+    let values = BsplineRows::new(clamped.view(), 3, 0)?.dense(knots.view());
+    let curvature = BsplineRows::new(clamped.view(), 3, 2)?.dense(ndarray::aview1(&ends));
+    let conditions = faer::Mat::<f64>::from_fn(k + 2, k + 2, |row, column| {
+        if row < k {
+            return values[[row, column]];
         }
-        let h: Vec<f64> = (0..k - 1).map(|i| knots[i + 1] - knots[i]).collect();
-        let f_matrix = build_f_matrix(&h, k)?;
-        Ok(Self { knots, f_matrix })
-    }
-
-    /// The natural cubic regression roughness penalty `S = Dᵀ B⁻¹ D` (k×k).
-    ///
-    /// Equivalently `S = Dᵀ F_int` where `F_int = B⁻¹ D` are the interior rows
-    /// of `F`. We assemble it directly from `D` and the interior block of `F`.
-    pub fn penalty(&self) -> Array2<f64> {
-        let k = self.knots.len();
-        let h: Vec<f64> = (0..k - 1)
-            .map(|i| self.knots[i + 1] - self.knots[i])
-            .collect();
-        // D is (k-2) x k.
-        let mut d = Array2::<f64>::zeros((k - 2, k));
-        for i in 0..k - 2 {
-            d[[i, i]] = 1.0 / h[i];
-            d[[i, i + 1]] = -1.0 / h[i] - 1.0 / h[i + 1];
-            d[[i, i + 2]] = 1.0 / h[i + 1];
-        }
-        // F_int = interior rows of F (rows 1..k-1 of F_matrix), shape (k-2) x k.
-        // S = Dᵀ F_int. (F_int = B⁻¹ D, so Dᵀ B⁻¹ D.)
-        let f_int = self.f_matrix.slice(s![1..k - 1, ..]).to_owned();
-        // S = Dᵀ (F_int)  -> (k x (k-2)) x ((k-2) x k) = k x k.
-        let s = d.t().dot(&f_int);
-        // Symmetrize defensively (it is symmetric in exact arithmetic).
-        let mut s_sym = Array2::<f64>::zeros((k, k));
-        for a in 0..k {
-            for b in 0..k {
-                s_sym[[a, b]] = 0.5 * (s[[a, b]] + s[[b, a]]);
-            }
-        }
-        s_sym
-    }
-
-    /// Evaluate the cr design row for a single point `x` into `row` (length k).
-    /// `row` is overwritten.
-    pub(crate) fn eval_row_into(&self, x: f64, row: &mut [f64]) {
-        let k = self.knots.len();
-        // assert_eq!, not debug_assert_eq!: the ban-scanner forbids debug_assert
-        // (silent in release → debug/release divergence). The length check is a
-        // cheap O(1) guard, so an always-active assert is acceptable here.
-        assert_eq!(row.len(), k);
-        for r in row.iter_mut() {
-            *r = 0.0;
-        }
-        let x1 = self.knots[0];
-        let xk = self.knots[k - 1];
-
-        if x <= x1 {
-            // Linear extrapolation off the left endpoint, matching mgcv: the
-            // value at x1 is β_0, the slope is the spline's first derivative at
-            // x1. For the first interval [x*_0, x*_1] the cubic has
-            //   f(x) = a₋β_0 + a₊β_1 + c₋δ_0 + c₊δ_1   with δ_0 = 0 (natural),
-            // so f'(x1⁻side) at x = x1 is
-            //   slope = (β_1 - β_0)/h_0 - h_0/6 * δ_1     (δ_0 = 0).
-            let h0 = self.knots[1] - self.knots[0];
-            // row picks up β_0 (=1 at e_0) plus slope*(x-x1) expressed in β.
-            row[0] += 1.0;
-            // d/dx contributions: (β_1-β_0)/h0 term and -h0/6 * δ_1 term.
-            let dx = x - x1;
-            row[0] += dx * (-1.0 / h0);
-            row[1] += dx * (1.0 / h0);
-            // δ_1 = F[1,:]·β  → -h0/6 * δ_1 contributes -h0/6 * F[1,:].
-            let coeff = dx * (-h0 / 6.0);
-            for c in 0..k {
-                row[c] += coeff * self.f_matrix[[1, c]];
-            }
-            return;
-        }
-        if x >= xk {
-            // Linear extrapolation off the right endpoint. For the last
-            // interval [x*_{k-2}, x*_{k-1}], δ_{k-1} = 0 (natural), and the
-            // first derivative at x = xk is
-            //   slope = (β_{k-1} - β_{k-2})/h_{k-2} + h_{k-2}/6 * δ_{k-2}.
-            let hk = self.knots[k - 1] - self.knots[k - 2];
-            row[k - 1] += 1.0;
-            let dx = x - xk;
-            row[k - 2] += dx * (-1.0 / hk);
-            row[k - 1] += dx * (1.0 / hk);
-            // + h_{k-2}/6 * δ_{k-2}, δ_{k-2} = F[k-2,:]·β.
-            let coeff = dx * (hk / 6.0);
-            for c in 0..k {
-                row[c] += coeff * self.f_matrix[[k - 2, c]];
-            }
-            return;
-        }
-
-        // Interior: locate interval j with x*_j <= x <= x*_{j+1}.
-        // knots strictly increasing; binary search for the upper bound.
-        let mut j = match self
-            .knots
-            .as_slice()
-            .expect("contiguous knots")
-            .binary_search_by(|probe| probe.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Less))
-        {
-            Ok(idx) => idx,      // x equals a knot: use interval starting at idx
-            Err(idx) => idx - 1, // x in (knot[idx-1], knot[idx])
-        };
-        if j >= k - 1 {
-            j = k - 2;
-        }
-        let hj = self.knots[j + 1] - self.knots[j];
-        let a_minus = (self.knots[j + 1] - x) / hj;
-        let a_plus = (x - self.knots[j]) / hj;
-        let c_minus = (a_minus * a_minus * a_minus - a_minus) * hj * hj / 6.0;
-        let c_plus = (a_plus * a_plus * a_plus - a_plus) * hj * hj / 6.0;
-        row[j] += a_minus;
-        row[j + 1] += a_plus;
-        for c in 0..k {
-            row[c] += c_minus * self.f_matrix[[j, c]] + c_plus * self.f_matrix[[j + 1, c]];
-        }
-    }
-
-    /// Dense `n × k` first-derivative rows `f'(x) = row · β` for points inside
-    /// `[x*_1, x*_k]`, the interval the spline's function metrics integrate over.
-    ///
-    /// On knot interval `j` the design row is
-    /// `a₋e_j + a₊e_{j+1} + c₋F[j,:] + c₊F[j+1,:]`; differentiating
-    /// `a± = ±(x − x*_{j or j+1})/h_j` and `c± = (a±³ − a±)h_j²/6` gives
-    /// `(e_{j+1} − e_j)/h_j − (3a₋² − 1)h_j/6 · F[j,:] + (3a₊² − 1)h_j/6 · F[j+1,:]`.
-    pub(crate) fn interior_derivative_design(
-        &self,
-        data: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, BasisError> {
-        let k = self.knots.len();
-        let (x1, xk) = (self.knots[0], self.knots[k - 1]);
-        let mut rows = Array2::<f64>::zeros((data.len(), k));
-        for (i, &x) in data.iter().enumerate() {
-            if !(x >= x1 && x <= xk) {
-                crate::bail_invalid_basis!(
-                    "cubic regression derivative row requested at {x}, outside the knot range [{x1}, {xk}]"
-                );
-            }
-            let upper = self
-                .knots
-                .iter()
-                .position(|&knot| knot > x)
-                .unwrap_or(k - 1);
-            let j = upper.saturating_sub(1).min(k - 2);
-            let hj = self.knots[j + 1] - self.knots[j];
-            let a_minus = (self.knots[j + 1] - x) / hj;
-            let a_plus = (x - self.knots[j]) / hj;
-            let dc_minus = -(3.0 * a_minus * a_minus - 1.0) * hj / 6.0;
-            let dc_plus = (3.0 * a_plus * a_plus - 1.0) * hj / 6.0;
-            let mut row = rows.row_mut(i);
-            row[j] -= 1.0 / hj;
-            row[j + 1] += 1.0 / hj;
-            for c in 0..k {
-                row[c] += dc_minus * self.f_matrix[[j, c]] + dc_plus * self.f_matrix[[j + 1, c]];
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Dense `n × k` design matrix for a column of evaluation points.
-    pub fn design(&self, data: ArrayView1<'_, f64>) -> Array2<f64> {
-        let k = self.knots.len();
-        let n = data.len();
-        let mut x = Array2::<f64>::zeros((n, k));
-        let mut row = vec![0.0f64; k];
-        for (i, &xi) in data.iter().enumerate() {
-            self.eval_row_into(xi, &mut row);
-            for c in 0..k {
-                x[[i, c]] = row[c];
-            }
-        }
-        x
-    }
-}
-
-/// Assemble the `k × k` map `F` (`δ = F β`) from interval widths `h`.
-/// Rows 0 and k-1 are zero (natural boundary). Interior rows solve
-/// `B (F_int) = D` for the `(k-2) × k` interior block `F_int`.
-fn build_f_matrix(h: &[f64], k: usize) -> Result<Array2<f64>, BasisError> {
-    let m = k - 2; // interior count
-    // B (m x m) tridiagonal SPD.
-    let mut b_diag = vec![0.0f64; m];
-    let mut b_off = vec![0.0f64; m.saturating_sub(1)]; // b_off[i] = B[i,i+1] = B[i+1,i]
-    for i in 0..m {
-        b_diag[i] = (h[i] + h[i + 1]) / 3.0;
-    }
-    for i in 0..m.saturating_sub(1) {
-        // B[i,i+1] = h_{i+1}/6 (the shared interior width).
-        b_off[i] = h[i + 1] / 6.0;
-    }
-    // D (m x k).
-    let mut d = Array2::<f64>::zeros((m, k));
-    for i in 0..m {
-        d[[i, i]] = 1.0 / h[i];
-        d[[i, i + 1]] = -1.0 / h[i] - 1.0 / h[i + 1];
-        d[[i, i + 2]] = 1.0 / h[i + 1];
-    }
-    // Solve B X = D column-by-column with the Thomas algorithm; X = F_int.
-    let f_int = thomas_solve_multi(&b_diag, &b_off, &d)?;
-    let mut f = Array2::<f64>::zeros((k, k));
-    for i in 0..m {
-        for c in 0..k {
-            f[[i + 1, c]] = f_int[[i, c]];
-        }
-    }
-    Ok(f)
-}
-
-/// Solve a symmetric tridiagonal system `B X = RHS` for every column of `RHS`
-/// using the Thomas algorithm. `diag` is length m, `off` is length m-1
-/// (the shared sub/super-diagonal). `rhs` is `m × c`. Returns `m × c`.
-fn thomas_solve_multi(
-    diag: &[f64],
-    off: &[f64],
-    rhs: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let m = diag.len();
-    let cols = rhs.ncols();
-    if m == 0 {
-        return Ok(Array2::<f64>::zeros((0, cols)));
-    }
-    if rhs.nrows() != m {
-        crate::bail_dim_basis!(
-            "tridiagonal solve RHS has {} rows but system is {}x{}",
-            rhs.nrows(),
-            m,
-            m
-        );
-    }
-    // Forward sweep.
-    let mut c_prime = vec![0.0f64; m]; // modified super-diagonal
-    let mut d_prime = Array2::<f64>::zeros((m, cols));
-    // A pivot is singular when it is not distinguishable from zero by the
-    // arithmetic that produced it: row 0's pivot is the stored diagonal itself
-    // (no arithmetic, so only an exact zero is singular), and row i's is
-    // `diag − off·c'` (a product and a subtraction, band `γ₂·(|diag| + |off·c'|)`). An absolute
-    // `1e-300` threshold passed pivots that were pure roundoff of an O(1) row
-    // and would have refused an honest O(1e-301) one (#2469).
-    let pivot_band = gam_linalg::roundoff::accumulation_growth(2);
-    let denom0 = diag[0];
-    if denom0 == 0.0 {
-        crate::bail_invalid_basis!("singular tridiagonal pivot at row 0 in cr penalty solve");
-    }
-    if m > 1 {
-        c_prime[0] = off[0] / denom0;
-    }
-    for col in 0..cols {
-        d_prime[[0, col]] = rhs[[0, col]] / denom0;
-    }
-    for i in 1..m {
-        let cancelled = off[i - 1] * c_prime[i - 1];
-        let denom = diag[i] - cancelled;
-        if denom.abs() <= pivot_band * (diag[i].abs() + cancelled.abs()) {
-            crate::bail_invalid_basis!("singular tridiagonal pivot at row {i} in cr penalty solve");
-        }
-        if i < m - 1 {
-            c_prime[i] = off[i] / denom;
-        }
-        for col in 0..cols {
-            d_prime[[i, col]] = (rhs[[i, col]] - off[i - 1] * d_prime[[i - 1, col]]) / denom;
-        }
-    }
-    // Back substitution.
-    let mut x = Array2::<f64>::zeros((m, cols));
-    for col in 0..cols {
-        x[[m - 1, col]] = d_prime[[m - 1, col]];
-    }
-    for i in (0..m - 1).rev() {
-        for col in 0..cols {
-            x[[i, col]] = d_prime[[i, col]] - c_prime[i] * x[[i + 1, col]];
-        }
-    }
-    Ok(x)
+        let scale = curvature
+            .row(row - k)
+            .iter()
+            .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+        curvature[[row - k, column]] / scale
+    });
+    let factor = FaerLu::new(conditions.as_ref()).map_err(|column| {
+        BasisError::InvalidInput(format!(
+            "cubic regression spline: the values at the knots do not determine B-spline \
+             coefficient {column}"
+        ))
+    })?;
+    let unit = faer::Mat::<f64>::from_fn(k + 2, k, |row, column| f64::from(row == column));
+    let solution = factor.solve(unit.as_ref());
+    let chart = Array2::from_shape_fn((k + 2, k), |(row, column)| solution[(row, column)]);
+    Ok((clamped, chart))
 }
 
 /// Place `k` cr knots at evenly-spaced quantiles of the unique sorted data,
@@ -400,48 +162,56 @@ pub(crate) fn select_cr_knots(data: ArrayView1<'_, f64>, k: usize) -> Result<Arr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::array;
 
-    /// A cr smooth must reproduce constants and lines exactly: the penalty null
-    /// space is {const, linear}, and the design with values β_i = f(x*_i)
-    /// interpolates any line through the knots with zero penalty.
-    #[test]
-    fn cr_penalty_nullspace_is_const_and_linear() {
-        let knots = Array1::from(vec![0.0, 0.3, 0.55, 0.8, 1.0]);
-        let cr = CubicRegressionBasis::new(knots.clone()).unwrap();
-        let s = cr.penalty();
-        let k = knots.len();
-        // const: β = 1.
-        let ones = Array1::<f64>::ones(k);
-        let q_const = ones.dot(&s.dot(&ones));
-        assert!(q_const.abs() < 1e-9, "const not in null space: {q_const}");
-        // linear: β_i = knot_i.
-        let lin = knots.clone();
-        let q_lin = lin.dot(&s.dot(&lin));
-        assert!(q_lin.abs() < 1e-9, "linear not in null space: {q_lin}");
-        // a quadratic should have positive penalty.
-        let quad: Array1<f64> = knots.mapv(|x| x * x);
-        let q_quad = quad.dot(&s.dot(&quad));
-        assert!(q_quad > 1e-6, "quadratic penalty not positive: {q_quad}");
+    fn derivative(knots: &Array1<f64>, order: usize, xs: ArrayView1<'_, f64>) -> Array2<f64> {
+        let (clamped, chart) = natural_cubic_chart(knots).unwrap();
+        BsplineRows::new(clamped.view(), 3, order)
+            .unwrap()
+            .dense(xs)
+            .dot(&chart)
     }
 
-    /// The design must reproduce a line exactly at arbitrary evaluation points
-    /// (interior and extrapolated), since a line is in the cr span.
+    /// The Lancaster–Salkauskas form `f = a₋β_j + a₊β_{j+1} + c₋δ_j + c₊δ_{j+1}` for
+    /// knots `0, 1, 2` and `β = e_1`: `δ_1 = −2 / (2/3) = −3`, so `f(½) = ½ + 3/16`,
+    /// the end slopes are `±3/2`, and `∫f''² = δ_1²·2/3 = 6`.
     #[test]
-    fn cr_design_reproduces_line_including_extrapolation() {
-        let knots = Array1::from(vec![0.0, 0.25, 0.5, 0.75, 1.0]);
-        let cr = CubicRegressionBasis::new(knots.clone()).unwrap();
-        // f(x) = 2 + 3x  → β_i = 2 + 3*knot_i.
-        let beta: Array1<f64> = knots.mapv(|x| 2.0 + 3.0 * x);
-        let xs = Array1::from(vec![-0.4, 0.0, 0.13, 0.5, 0.87, 1.0, 1.3]);
-        let design = cr.design(xs.view());
-        let fitted = design.dot(&beta);
-        for (i, &x) in xs.iter().enumerate() {
-            let truth = 2.0 + 3.0 * x;
-            assert!(
-                (fitted[i] - truth).abs() < 1e-9,
-                "line not reproduced at x={x}: got {}, want {truth}",
-                fitted[i]
-            );
+    fn cr_matches_the_value_curvature_form() {
+        let knots = array![0.0, 1.0, 2.0];
+        let xs = array![-1.0, 0.0, 0.5, 1.0, 1.5, 2.0, 4.0];
+        let bump = derivative(&knots, 0, xs.view());
+        for (got, want) in bump
+            .column(1)
+            .iter()
+            .zip([-1.5, 0.0, 0.6875, 1.0, 0.6875, 0.0, -3.0])
+        {
+            assert!((got - want).abs() < 1e-13, "{got} against {want}");
+        }
+        let curvature = derivative(&knots, 2, array![0.0, 0.5, 1.0, 2.0].view());
+        for (got, want) in curvature.column(1).iter().zip([0.0, -1.5, -3.0, 0.0]) {
+            assert!((got - want).abs() < 1e-12, "{got} against {want}");
+        }
+        let (clamped, chart) = natural_cubic_chart(&knots).unwrap();
+        let factor = bspline_derivative_penalty_factor(clamped.view(), 3, 2)
+            .unwrap()
+            .dot(&chart);
+        let energy = factor.column(1).dot(&factor.column(1));
+        assert!((energy - 6.0).abs() < 1e-12, "{energy}");
+    }
+
+    /// The coefficients are the values at the knots, and a line is reproduced
+    /// inside and outside them, on knots of very different widths.
+    #[test]
+    fn cr_interpolates_its_coefficients_and_reproduces_lines() {
+        let knots = array![-3.0, -2.999, 0.0, 0.25, 40.0];
+        let identity = derivative(&knots, 0, knots.view());
+        for ((row, column), value) in identity.indexed_iter() {
+            assert!((value - f64::from(row == column)).abs() < 1e-11, "{row} {column} {value}");
+        }
+        let xs = array![-10.0, -2.9995, 0.13, 17.0, 60.0];
+        let line = derivative(&knots, 0, xs.view()).dot(&knots.mapv(|x| 2.0 + 3.0 * x));
+        for (got, x) in line.iter().zip(&xs) {
+            assert!((got - (2.0 + 3.0 * x)).abs() < 1e-8, "{got} at {x}");
         }
     }
 

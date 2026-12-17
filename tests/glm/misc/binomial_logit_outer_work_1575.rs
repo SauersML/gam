@@ -93,23 +93,13 @@ fn build_logit_three_smooth_problem() -> (Array2<f64>, Array1<f64>, Vec<Blockwis
 }
 
 fn logit_fit_options() -> FitOptions {
+    gam::init_parallelism();
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 200,
         tol: 1e-7,
         // One nullspace dim per smooth block (lowest-order monomial column).
         nullspace_dims: vec![1, 1, 1],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 

@@ -1,14 +1,18 @@
-//! Symmetric-matrix container and `XᵀWX` Gram assembly, split out of
-//! `matrix/mod.rs` by concern (#1145). Re-exported from `matrix` so the
-//! public paths `crate::matrix::{SymmetricMatrix, xt_diag_x_*, ...}` stay stable.
+//! Symmetric-matrix container and `XᵀWX` Gram assembly.
 
-use super::*;
-use crate::faer_ndarray::FaerCholesky;
+use crate::faer_ndarray::{FaerCholesky, fast_ab, fast_av};
+use super::design::DesignMatrix;
+use super::gram::filled_sparse_gram;
+use super::operator::{FactorizedSystem, LinearOperator};
+use super::weights::FiniteSignedWeightsView;
+use crate::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
+use ndarray::{Array1, Array2};
 
 /// A unified representation of a symmetric matrix, typically an assembled Hessian.
 #[derive(Clone, Debug)]
 pub enum SymmetricMatrix {
     Dense(Array2<f64>),
+    /// The upper triangle in CSC, rows ascending in every column.
     Sparse(faer::sparse::SparseColMat<usize, f64>),
 }
 
@@ -140,32 +144,6 @@ impl SymmetricMatrix {
         }
     }
 
-    pub fn add(&self, other: &SymmetricMatrix) -> Result<Self, String> {
-        if self.nrows() != other.nrows() || self.ncols() != other.ncols() {
-            return Err(format!(
-                "SymmetricMatrix::add shape mismatch: lhs {}x{}, rhs {}x{}",
-                self.nrows(),
-                self.ncols(),
-                other.nrows(),
-                other.ncols()
-            ));
-        }
-        match (self, other) {
-            (Self::Dense(a), Self::Dense(b)) => Ok(Self::Dense(a + b)),
-            (Self::Dense(a), Self::Sparse(_)) => {
-                let b_dense = other.to_dense();
-                Ok(Self::Dense(a + &b_dense))
-            }
-            (Self::Sparse(_), Self::Dense(b)) => {
-                let a_dense = self.to_dense();
-                Ok(Self::Dense(&a_dense + b))
-            }
-            (Self::Sparse(a), Self::Sparse(b)) => {
-                Ok(Self::Sparse(add_sparse_symmetric_upper(a, b)?))
-            }
-        }
-    }
-
     pub fn add_dense(&self, other: &Array2<f64>) -> Result<Self, String> {
         if self.nrows() != other.nrows() || self.ncols() != other.ncols() {
             return Err(format!(
@@ -183,12 +161,8 @@ impl SymmetricMatrix {
                 Ok(Self::Dense(out))
             }
             Self::Sparse(mat) => {
-                let other_sparse = crate::sparse_exact::dense_to_sparse_symmetric_upper(other, 0.0)
-                    .map_err(|e| format!("SymmetricMatrix::add_dense failed: {e}"))?;
-                Ok(Self::Sparse(add_sparse_symmetric_upper(
-                    mat,
-                    &other_sparse,
-                )?))
+                let other = dense_to_sparse_symmetric_upper(other);
+                Ok(Self::Sparse(add_symmetric_upper(mat, &other)))
             }
         }
     }
@@ -294,16 +268,8 @@ impl SymmetricMatrix {
 /// This is the observed-Hessian / non-canonical-link route: the input `diag`
 /// may contain negative entries when the working curvature is not guaranteed
 /// PSD (e.g. binomial + cloglog, Gamma + identity, any IRLS step that uses
-/// the true Hessian rather than the Fisher information). All internal kernels
-/// — `stream_weighted_crossprod_into`, `streaming_sparse_csc_xt_diag_x`, and
-/// the sparse-row accumulator — preserve the sign of the weights; only the
-/// PSD-precondition kernels in this module (`sparse_csr_weighted_xtwx_rows`,
-/// `weighted_crossprod_dense_rows`, `dense_diag_gram_view`) clip / assert
-/// nonneg, and none of them is reachable from this entry.
-///
-/// The sign character is encoded in the argument type: `xt_diag_x_signed` takes a
-/// `FiniteSignedWeightsView<'_>`, which performs a deterministic one-time
-/// certificate at its construction site.
+/// the true Hessian rather than the Fisher information). Every kernel keeps the
+/// sign of the weights.
 pub fn xt_diag_x_signed(
     design: &DesignMatrix,
     diag: FiniteSignedWeightsView<'_>,
@@ -404,7 +370,7 @@ pub fn symmetrization_defect_2norm(matrix: &Array2<f64>) -> f64 {
     }
 }
 
-pub(crate) fn xt_diag_x_symmetric(
+fn xt_diag_x_symmetric(
     design: &DesignMatrix,
     diag: &Array1<f64>,
 ) -> Result<SymmetricMatrix, String> {
@@ -419,179 +385,17 @@ pub(crate) fn xt_diag_x_symmetric(
         .map_err(|reason| format!("xt_diag_x_symmetric: {reason}"))?;
     match design {
         DesignMatrix::Dense(x) => Ok(SymmetricMatrix::Dense(x.diag_xtw_x(diag)?)),
-        DesignMatrix::Sparse(xs) => {
-            // The macOS sample profile of matern60 fingered this function as
-            // 58% of main-thread cycles, all in
-            // `SparseHessianAccumulator::from_multi_csr → BTreeSet::insert`:
-            // every PIRLS Newton iteration was rebuilding the symbolic upper
-            // pattern from scratch via O(nnz²·log) BTreeSet insertions, even
-            // though the symbolic pattern depends only on X (not on the
-            // weights). For a Matern radial design at n=10K it dominates over
-            // the actual numeric assembly.
-            //
-            // Two regimes:
-            //   (A) Numerically dense — Matern / Duchon: every column has a
-            //       nonzero, so XᵀWX fills in completely. Use the BLAS path
-            //       when policy permits materializing the dense design, or a
-            //       bounded CSC-to-dense-row-chunk BLAS path when it does not.
-            //       Both avoid the symbolic sparse-Hessian build and scalar
-            //       accumulation.
-            //   (B) Genuinely sparse — B-spline / banded: per-row work is
-            //       O(nnz_row²) at small constant factor; the sparse
-            //       row-parallel accumulator is the right tool.
-            // Heuristic: avg_nnz_per_row · 4 ≥ p picks (A). The sparse-native
-            // PIRLS path upstream already routes truly-sparse Hessians around
-            // this function, so (A) is the dominant call site we have today.
-            let n = xs.nrows();
-            let p = xs.ncols();
-            let nnz_x = xs.val().len();
-            let avg_nnz_row = if n > 0 { nnz_x / n } else { p };
-            let dense_regime = 4 * avg_nnz_row >= p;
-            if dense_regime {
-                let mut xtwx = Array2::<f64>::zeros((p, p));
-                // Reserve-or-stream: the dense BLAS route runs only while its
-                // full dense footprint is admitted by the process-wide
-                // governor; a refusal picks the bounded streaming CSC path.
-                if let Ok(xd) = xs.try_to_dense_governed("xt_diag_x_symmetric dense sparse route") {
-                    stream_weighted_crossprod_into(
-                        &**xd,
-                        diag,
-                        &mut xtwx,
-                        CrossprodStructure::Full,
-                        CrossprodAccum::Replace,
-                        pool_parallelism(),
-                    );
-                } else {
-                    let (symbolic, values) = xs.parts();
-                    streaming_sparse_csc_xt_diag_x(
-                        symbolic.col_ptr(),
-                        symbolic.row_idx(),
-                        values,
-                        n,
-                        p,
-                        diag.view(),
-                        &mut xtwx,
-                    );
-                }
-                return Ok(SymmetricMatrix::Dense(xtwx));
-            }
-            // Genuinely-sparse fallback: row-parallel accumulator that
-            // shares the symbolic pattern via Arc, so the BTreeSet build
-            // happens once and the values buffers are zero-init per chunk.
-            let csr = xs
-                .to_csr_arc()
-                .ok_or_else(|| "xt_diag_x_symmetric: failed to obtain CSR view".to_string())?;
-            let sym = csr.symbolic();
-            let row_ptr = sym.row_ptr();
-            let col_idx = sym.col_idx();
-            let vals = csr.val();
-            // Built once per design, not once per assembly: the comment above
-            // identified the repeated symbolic build as the dominant cost but
-            // the fix only routed the DENSE regime around it, leaving the
-            // genuinely-sparse arm here rebuilding the same pattern on every
-            // Newton iteration. The design owns the memo, so the pattern is
-            // shared by every later assembly against this same `X`.
-            // The memo is built for `self.ncols()`, which IS `p` here, so the
-            // template's dimension needs no separate check.
-            let acc_template = xs
-                .hessian_accumulator_template()
-                .ok_or_else(|| "xt_diag_x_symmetric: failed to obtain CSR view".to_string())?;
-            let accumulate_rows = |local: &mut SparseHessianAccumulator, rows: Range<usize>| {
-                for i in rows {
-                    let wi = diag[i];
-                    if wi == 0.0 {
-                        continue;
-                    }
-                    let r_start = row_ptr[i];
-                    let r_end = row_ptr[i + 1];
-                    for a_ptr in r_start..r_end {
-                        let a = col_idx[a_ptr];
-                        let wxa = wi * vals[a_ptr];
-                        local.add_upper(a, a, wxa * vals[a_ptr]);
-                        for b_ptr in (a_ptr + 1)..r_end {
-                            let b = col_idx[b_ptr];
-                            local.add_upper(a, b, wxa * vals[b_ptr]);
-                        }
-                    }
-                }
-            };
-            // The row chunks are sized from the shape alone and their partials
-            // combine over a fixed pairwise tree, so the Hessian's bits are the
-            // same at every pool width. (Chunks sized from the pool width made
-            // them follow `RAYON_NUM_THREADS`.)
-            let avg_row_nnz = vals.len().checked_div(n).unwrap_or(0);
-            let min_parallel_work = super::SPARSE_ROW_PARALLEL_MIN_FLOPS.min(usize::MAX as u64) as usize;
-            let acc = match crate::parallel::row_reduction_chunk_rows(
-                n,
-                avg_row_nnz.saturating_mul(avg_row_nnz),
-                acc_template.values.len(),
-                min_parallel_work,
-            ) {
-                None => {
-                    let mut acc = acc_template.empty_clone();
-                    accumulate_rows(&mut acc, 0..n);
-                    acc
-                }
-                Some(chunk_rows) => crate::pairwise_reduce::par_deterministic_block_fold_by_work(
-                    crate::parallel::row_reduction_chunk_count(n, chunk_rows),
-                    chunk_rows,
-                    |chunks| {
-                        let mut local = acc_template.empty_clone();
-                        accumulate_rows(
-                            &mut local,
-                            chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n),
-                        );
-                        local
-                    },
-                    |mut acc, other| {
-                        acc.add_values(&other.values);
-                        acc
-                    },
-                )
-                .unwrap_or_else(|| acc_template.empty_clone()),
-            };
-            Ok(SymmetricMatrix::Sparse(acc.into_sparse_col_mat()))
-        }
+        DesignMatrix::Sparse(xs) => Ok(match filled_sparse_gram(xs, diag) {
+            Some(gram) => SymmetricMatrix::Dense(gram),
+            None => SymmetricMatrix::Sparse(xs.xt_diag_x_upper(diag)?),
+        }),
     }
-}
-
-fn add_sparse_symmetric_upper(
-    lhs: &SparseColMat<usize, f64>,
-    rhs: &SparseColMat<usize, f64>,
-) -> Result<SparseColMat<usize, f64>, String> {
-    if lhs.nrows() != rhs.nrows() || lhs.ncols() != rhs.ncols() {
-        return Err(format!(
-            "add_sparse_symmetric_upper shape mismatch: lhs {}x{}, rhs {}x{}",
-            lhs.nrows(),
-            lhs.ncols(),
-            rhs.nrows(),
-            rhs.ncols()
-        ));
-    }
-    let mut upper = BTreeMap::<(usize, usize), f64>::new();
-    for matrix in [lhs, rhs] {
-        let (symbolic, values) = matrix.parts();
-        let col_ptr = symbolic.col_ptr();
-        let row_idx = symbolic.row_idx();
-        for col in 0..matrix.ncols() {
-            for idx in col_ptr[col]..col_ptr[col + 1] {
-                let row = row_idx[idx];
-                let key = if row <= col { (row, col) } else { (col, row) };
-                *upper.entry(key).or_insert(0.0) += values[idx];
-            }
-        }
-    }
-    let triplets: Vec<_> = upper
-        .into_iter()
-        .filter_map(|((row, col), value)| (value != 0.0).then_some(Triplet::new(row, col, value)))
-        .collect();
-    SparseColMat::try_new_from_triplets(lhs.nrows(), lhs.ncols(), &triplets)
-        .map_err(|_| "add_sparse_symmetric_upper failed to assemble CSC".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::{DenseDesignMatrix, SparseDesignMatrix};
     use ndarray::array;
 
     fn dense2x2() -> SymmetricMatrix {
@@ -732,24 +536,6 @@ mod tests {
         );
     }
 
-    // ── add ───────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn add_dense_dense_is_elementwise_sum() {
-        let a = dense2x2();
-        let b = SymmetricMatrix::Dense(array![[3.0_f64, 0.0], [0.0, 1.0]]);
-        let c = a.add(&b).unwrap().to_dense();
-        assert_eq!(c[[0, 0]], 4.0);
-        assert_eq!(c[[1, 1]], 5.0);
-    }
-
-    #[test]
-    fn add_shape_mismatch_is_error() {
-        let a = dense2x2();
-        let b = SymmetricMatrix::Dense(array![[1.0_f64]]);
-        assert!(a.add(&b).is_err());
-    }
-
     // ── dot ───────────────────────────────────────────────────────────────────
 
     #[test]
@@ -774,6 +560,7 @@ mod tests {
 
     #[test]
     fn raw_symmetric_gram_rejects_smallest_nonfinite_row_before_sparse_assembly() {
+        use faer::sparse::{SparseColMat, Triplet};
         let sparse = SparseColMat::try_new_from_triplets(
             3,
             1,
@@ -806,9 +593,7 @@ mod tests {
     /// diagnose from the outside.
     #[test]
     fn both_xtwx_routes_agree_so_the_memory_governor_cannot_change_the_answer() {
-        use crate::faer_ndarray::{
-            CrossprodAccum, CrossprodStructure, stream_weighted_crossprod_into,
-        };
+        use crate::faer_ndarray::{fast_xt_diag_x_with_parallelism, pool_parallelism};
         use faer::sparse::{SparseColMat, Triplet};
 
         // Dense-regime shape (`4·avg_nnz_row ≥ p`), and wide enough that the
@@ -830,27 +615,9 @@ mod tests {
         // Signed weights, as the signed-weight route allows.
         let w = Array1::from_shape_fn(n, |i| ((i % 11) as f64 - 5.0) * 0.37 + 0.05);
 
-        let mut via_dense = Array2::<f64>::zeros((p, p));
-        stream_weighted_crossprod_into(
-            &dense,
-            &w,
-            &mut via_dense,
-            CrossprodStructure::Full,
-            CrossprodAccum::Replace,
-            pool_parallelism(),
-        );
+        let via_dense = fast_xt_diag_x_with_parallelism(&dense, &w, pool_parallelism());
 
-        let (symbolic, values) = sparse.parts();
-        let mut via_sparse = Array2::<f64>::zeros((p, p));
-        streaming_sparse_csc_xt_diag_x(
-            symbolic.col_ptr(),
-            symbolic.row_idx(),
-            values,
-            n,
-            p,
-            w.view(),
-            &mut via_sparse,
-        );
+        let via_sparse = super::super::gram::streamed_sparse_gram(&sparse, &w);
 
         let mut worst = 0.0_f64;
         let mut worst_at = (0, 0);

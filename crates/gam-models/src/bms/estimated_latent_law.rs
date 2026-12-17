@@ -22,6 +22,7 @@
 //!   ([`super::local_law_resolution`]).
 
 use super::*;
+use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator};
 
 /// Rows per grid node a context is sized for: a context compresses about
 /// `LOCAL_LAW_ROWS_PER_NODE · grid_size` training rows into its grid.
@@ -379,17 +380,113 @@ fn squared_distance(point: ArrayView1<'_, f64>, center: &[f64]) -> f64 {
         .sum()
 }
 
-fn nearest_center(point: ArrayView1<'_, f64>, centers: &[Vec<f64>]) -> usize {
-    let mut best = 0;
-    let mut best_d2 = f64::INFINITY;
+/// The centre nearest `point`, the first of equals, with its squared distance and
+/// the next centre's. A partial sum of squares only grows, so a centre is dropped
+/// once it is past the second best; `guess` is measured first to make that early.
+fn nearest_center(point: &[f64], centers: &[Vec<f64>], guess: usize) -> (usize, f64, f64) {
+    let distance = |center: &[f64], limit: f64| {
+        let mut sum = 0.0;
+        for (xs, cs) in point.chunks(4).zip(center.chunks(4)) {
+            for (&x, &c) in xs.iter().zip(cs) {
+                sum += (x - c) * (x - c);
+            }
+            if sum > limit {
+                break;
+            }
+        }
+        sum
+    };
+    let (mut best, mut best_d2) = (guess, distance(&centers[guess], f64::INFINITY));
+    let mut next_d2 = f64::INFINITY;
     for (idx, center) in centers.iter().enumerate() {
-        let d2 = squared_distance(point, center);
-        if d2 < best_d2 {
-            best = idx;
-            best_d2 = d2;
+        if idx == guess {
+            continue;
+        }
+        let d2 = distance(center, next_d2);
+        if d2 < best_d2 || (d2 == best_d2 && idx < best) {
+            next_d2 = best_d2;
+            (best, best_d2) = (idx, d2);
+        } else if d2 < next_d2 {
+            next_d2 = d2;
         }
     }
-    best
+    (best, best_d2, next_d2)
+}
+
+/// Lloyd's passes from `centers`, until one moves no row; returns every active
+/// row's context.
+///
+/// A row is measured again only when its context can have changed (Hamerly, 2010).
+/// Its distance to its own centre has grown by at most that centre's path since,
+/// and the distance to any other has shrunk by at most the sum of every pass's
+/// longest step. While the first bound stays under the second by more than their
+/// rounding, a scan would return the same context.
+fn lloyd(
+    points: &Array2<f64>,
+    weights: &Array1<f64>,
+    active: &[usize],
+    centers: &mut [Vec<f64>],
+) -> Vec<usize> {
+    #[derive(Clone, Copy)]
+    struct Nearest {
+        context: usize,
+        /// Distance to the own centre, less that centre's path up to the scan.
+        own: f64,
+        /// Distance to the next centre, plus the longest steps up to the scan.
+        next: f64,
+    }
+    let growth = gam_linalg::roundoff::accumulation_growth(
+        2 * (points.ncols() + LOCAL_LAW_MAX_LLOYD_PASSES) + 8,
+    );
+    let mut path = vec![0.0_f64; centers.len()];
+    let mut longest = 0.0_f64;
+    let mut nearest: Vec<Nearest> = Vec::new();
+    for _ in 0..LOCAL_LAW_MAX_LLOYD_PASSES {
+        let scan = |row: usize, guess: usize| {
+            let point = points.row(row);
+            let (context, own, next) =
+                nearest_center(point.as_slice().expect("row-major points"), centers, guess);
+            Nearest {
+                context,
+                own: own.sqrt() - path[context],
+                next: next.sqrt() + longest,
+            }
+        };
+        let pass: Vec<Nearest> = if nearest.is_empty() {
+            active.par_iter().map(|&row| scan(row, 0)).collect()
+        } else {
+            active
+                .par_iter()
+                .zip(nearest.par_iter())
+                .map(|(&row, last)| {
+                    let walked = path[last.context];
+                    let rounding =
+                        growth * (last.own.abs() + last.next + 2.0 * (walked + longest));
+                    if last.own + walked + rounding < last.next - longest {
+                        *last
+                    } else {
+                        scan(row, last.context)
+                    }
+                })
+                .collect()
+        };
+        let moved = nearest.is_empty()
+            || pass.iter().zip(&nearest).any(|(new, old)| new.context != old.context);
+        nearest = pass;
+        let before = centers.to_vec();
+        recompute_centers(points, weights, active, nearest.iter().map(|row| row.context), centers);
+        if !moved {
+            break;
+        }
+        let mut step = 0.0_f64;
+        for ((path, old), new) in path.iter_mut().zip(&before).zip(centers.iter()) {
+            let length = squared_distance(ArrayView1::from(old), new).sqrt();
+            *path += length;
+            step = step.max(length);
+        }
+        longest += step;
+    }
+    nearest.iter().map(|row| row.context).collect()
 }
 
 /// Weighted k-means++ seeding over the positive-weight rows, from a fixed seed.
@@ -433,28 +530,28 @@ fn seed_centers(
         }
         let chosen = pick(&mass, unit() * total);
         let center = points.row(active[chosen]).to_vec();
-        for (slot, &row) in nearest_d2.iter_mut().zip(active.iter()) {
-            *slot = slot.min(squared_distance(points.row(row), &center));
-        }
+        nearest_d2
+            .par_iter_mut()
+            .zip(active.par_iter())
+            .for_each(|(slot, &row)| *slot = slot.min(squared_distance(points.row(row), &center)));
         centers.push(center);
     }
     centers
 }
 
-/// Weighted centroid of each context under `assignment`; a context with no mass
-/// keeps its previous centre.
+/// Weighted centroid of each context, `contexts` naming each active row's; a
+/// context with no mass keeps its previous centre.
 fn recompute_centers(
     points: &Array2<f64>,
     weights: &Array1<f64>,
     active: &[usize],
-    assignment: &[usize],
+    contexts: impl Iterator<Item = usize>,
     centers: &mut [Vec<f64>],
 ) {
     let dim = points.ncols();
     let mut sums = vec![vec![0.0; dim]; centers.len()];
     let mut mass = vec![0.0; centers.len()];
-    for &row in active {
-        let context = assignment[row];
+    for (&row, context) in active.iter().zip(contexts) {
         let w = weights[row];
         mass[context] += w;
         for (slot, &x) in sums[context].iter_mut().zip(points.row(row).iter()) {
@@ -479,12 +576,6 @@ fn recompute_centers(
 pub(crate) struct LocalLawResolution {
     pub(crate) bandwidth: f64,
     pub(crate) floor: f64,
-}
-
-impl LocalLawResolution {
-    fn mixture(self) -> LocalLawMixture {
-        LocalLawMixture::VanishingAtTruncation { floor: self.floor }
-    }
 }
 
 /// A local law before any row's mixture (gam#2926): the kept context columns
@@ -556,19 +647,18 @@ impl LocalLawParts {
                     &self.row_neighbours(row)?,
                     pooled,
                     self.top_k,
-                    resolution.bandwidth,
-                    resolution.mixture(),
+                    resolution,
                 )
             })
             .collect::<Result<Vec<_>, String>>()?;
         let kind = LatentMeasureKind::LocalEmpirical {
             feature_cols: self.feature_cols,
-            input_scales: Some(self.input_scales),
+            input_scales: self.input_scales,
             centers: self.centers,
             grids: self.grids,
             top_k: self.top_k,
             bandwidth: resolution.bandwidth,
-            mixture: resolution.mixture(),
+            floor: resolution.floor,
             train_row_mixtures: Arc::new(train_row_mixtures),
         };
         kind.validate("estimated local latent law")?;
@@ -628,8 +718,7 @@ impl HeldOutLocalLaw {
             self.neighbours(position)?,
             self.grids.len() - 1,
             self.top_k,
-            resolution.bandwidth,
-            resolution.mixture(),
+            resolution,
         )?;
         combine_empirical_grids(&self.grids, &mixture)
     }
@@ -658,13 +747,11 @@ pub(crate) fn local_law_parts(
     grid_size: usize,
     contexts: Option<usize>,
 ) -> Result<LocalLawParts, String> {
-    let requested_contexts = contexts;
-    let n = z.len();
     let features = context.features;
-    if weights.len() != n || features.nrows() != n {
+    if z.len() != features.nrows() {
         return Err(format!(
-            "estimated local latent law length mismatch: z={n}, weights={}, context rows={}",
-            weights.len(),
+            "estimated local latent law length mismatch: z={}, context rows={}",
+            z.len(),
             features.nrows()
         ));
     }
@@ -673,6 +760,86 @@ pub(crate) fn local_law_parts(
             "estimated local latent law context has {} columns but names {} feature columns",
             features.ncols(),
             context.feature_cols.len()
+        ));
+    }
+    let Contexts { kept, scales, points, active, centers, assignment } =
+        partition_contexts(weights, features, grid_size, contexts)?;
+    let mut grids = Vec::with_capacity(centers.len() + 1);
+    for context_idx in 0..centers.len() {
+        let rows: Vec<usize> = active
+            .iter()
+            .zip(&assignment)
+            .filter(|&(_, &context)| context == context_idx)
+            .map(|(&row, _)| row)
+            .collect();
+        let local_z = Array1::from_iter(rows.iter().map(|&row| z[row]));
+        let local_w = Array1::from_iter(rows.iter().map(|&row| weights[row]));
+        grids.push(build_empirical_law_on_own_axis(
+            local_z.view(),
+            local_w.view(),
+            grid_size,
+            &format!("estimated local latent law, context {context_idx}"),
+        )?);
+    }
+    grids.push(build_empirical_law_on_own_axis(
+        z.view(),
+        weights.view(),
+        grid_size,
+        "estimated local latent law, pooled law",
+    )?);
+
+    let top_k = centers.len().min(LOCAL_LAW_TOP_K);
+    Ok(LocalLawParts {
+        feature_cols: kept.iter().map(|&j| context.feature_cols[j]).collect(),
+        input_scales: scales,
+        points,
+        centers,
+        grids,
+        top_k,
+    })
+}
+
+/// The positive-weight rows of a table partitioned by their covariates.
+struct Contexts {
+    /// The columns that vary, and the scale each is divided by.
+    kept: Vec<usize>,
+    scales: Vec<f64>,
+    /// Every row's scaled point.
+    points: Array2<f64>,
+    /// The positive-weight rows, and the context of each.
+    active: Vec<usize>,
+    assignment: Vec<usize>,
+    centers: Vec<Vec<f64>>,
+}
+
+/// Every row's context as a column of ones per context, a zero-weight row in none:
+/// the columns a [`conditional_law_evidence`] test reads for structure the marginal
+/// formula's own terms do not carry.
+pub(crate) fn context_indicators(
+    weights: &Array1<f64>,
+    features: ArrayView2<'_, f64>,
+    grid_size: usize,
+) -> Result<Array2<f64>, String> {
+    let contexts = partition_contexts(weights, features, grid_size, None)?;
+    let mut columns = Array2::zeros((weights.len(), contexts.centers.len()));
+    for (&row, &context) in contexts.active.iter().zip(&contexts.assignment) {
+        columns[[row, context]] = 1.0;
+    }
+    Ok(columns)
+}
+
+/// The partition [`local_law_parts`] estimates its laws over.
+fn partition_contexts(
+    weights: &Array1<f64>,
+    features: ArrayView2<'_, f64>,
+    grid_size: usize,
+    requested_contexts: Option<usize>,
+) -> Result<Contexts, String> {
+    let n = features.nrows();
+    if weights.len() != n {
+        return Err(format!(
+            "estimated local latent law length mismatch: weights={}, context rows={n}",
+            weights.len()
         ));
     }
     if features.iter().any(|v| !v.is_finite()) {
@@ -742,29 +909,14 @@ pub(crate) fn local_law_parts(
     }
 
     let mut centers = seed_centers(&points, weights, &active, contexts);
-    let mut assignment = vec![usize::MAX; n];
-    for _ in 0..LOCAL_LAW_MAX_LLOYD_PASSES {
-        let next: Vec<usize> = active
-            .par_iter()
-            .map(|&row| nearest_center(points.row(row), &centers))
-            .collect();
-        let mut moved = false;
-        for (&context_idx, &row) in next.iter().zip(active.iter()) {
-            moved |= assignment[row] != context_idx;
-            assignment[row] = context_idx;
-        }
-        recompute_centers(&points, weights, &active, &assignment, &mut centers);
-        if !moved {
-            break;
-        }
-    }
+    let assignment = lloyd(&points, weights, &active, &mut centers);
 
     // Dissolve contexts too small to carry a law. A row of a surviving context
     // was already nearest its own centre, so reassignment only moves the rows of
     // dissolved contexts, and every survivor keeps at least its own rows.
     let mut counts = vec![0usize; centers.len()];
-    for &row in &active {
-        counts[assignment[row]] += 1;
+    for &context in &assignment {
+        counts[context] += 1;
     }
     let survivors: Vec<Vec<f64>> = centers
         .iter()
@@ -780,47 +932,15 @@ pub(crate) fn local_law_parts(
         ));
     }
     let mut centers = survivors;
-    let reassigned: Vec<usize> = active
+    let assignment: Vec<usize> = active
         .par_iter()
-        .map(|&row| nearest_center(points.row(row), &centers))
+        .map(|&row| {
+            let point = points.row(row);
+            nearest_center(point.as_slice().expect("row-major points"), &centers, 0).0
+        })
         .collect();
-    for (&context_idx, &row) in reassigned.iter().zip(active.iter()) {
-        assignment[row] = context_idx;
-    }
-    recompute_centers(&points, weights, &active, &assignment, &mut centers);
-
-    let mut grids = Vec::with_capacity(centers.len() + 1);
-    for context_idx in 0..centers.len() {
-        let rows: Vec<usize> = active
-            .iter()
-            .copied()
-            .filter(|&row| assignment[row] == context_idx)
-            .collect();
-        let local_z = Array1::from_iter(rows.iter().map(|&row| z[row]));
-        let local_w = Array1::from_iter(rows.iter().map(|&row| weights[row]));
-        grids.push(build_empirical_law_on_own_axis(
-            local_z.view(),
-            local_w.view(),
-            grid_size,
-            &format!("estimated local latent law, context {context_idx}"),
-        )?);
-    }
-    grids.push(build_empirical_law_on_own_axis(
-        z.view(),
-        weights.view(),
-        grid_size,
-        "estimated local latent law, pooled law",
-    )?);
-
-    let top_k = centers.len().min(LOCAL_LAW_TOP_K);
-    Ok(LocalLawParts {
-        feature_cols: kept.iter().map(|&j| context.feature_cols[j]).collect(),
-        input_scales: scales,
-        points,
-        centers,
-        grids,
-        top_k,
-    })
+    recompute_centers(&points, weights, &active, assignment.iter().copied(), &mut centers);
+    Ok(Contexts { kept, scales, points, active, assignment, centers })
 }
 
 /// The kernel mixture over the `top_k` nearest context centres of one scaled
@@ -828,24 +948,19 @@ pub(crate) fn local_law_parts(
 /// computes every training row's mixture with it, and by prediction, which
 /// computes a new row's.
 ///
-/// Under [`LocalLawMixture::NearestNormalized`] the weights are kernel values
-/// relative to the nearest centre (so the nearest is exactly 1 and the mixture
-/// never underflows as a whole), renormalised over the `top_k`. Under
-/// [`LocalLawMixture::VanishingAtTruncation`] a kept centre's weight is its
-/// kernel value `K(d) = exp(−d²/2h²)` less the `(top_k + 1)`-th centre's, which
-/// is zero exactly where the centre enters or leaves the top `top_k`, and the
-/// pooled law — the grid after the context grids — enters at the weight
-/// `floor`, so the normaliser never vanishes and every weight is continuous in
-/// the point.
+/// A kept centre's weight is its kernel value `K(d) = exp(−d²/2h²)` less the
+/// `(top_k + 1)`-th centre's, which is zero exactly where the centre enters or
+/// leaves the top `top_k`, and the pooled law — the grid after the context
+/// grids — enters at the weight `floor`, so the normaliser never vanishes and
+/// every weight is continuous in the point.
 pub(crate) fn local_empirical_mixture_for_point(
     point: &[f64],
     centers: &[Vec<f64>],
     top_k: usize,
-    bandwidth: f64,
-    mixture: LocalLawMixture,
+    resolution: LocalLawResolution,
 ) -> Result<Vec<(usize, f64)>, String> {
     let neighbours = nearest_centres(point, centers, top_k)?;
-    mixture_from_neighbours(&neighbours, centers.len(), top_k, bandwidth, mixture)
+    mixture_from_neighbours(&neighbours, centers.len(), top_k, resolution)
 }
 
 /// The `top_k + 1` centres nearest `point` as `(centre, squared distance)`,
@@ -895,8 +1010,7 @@ pub(crate) fn mixture_from_neighbours(
     neighbours: &[(usize, f64)],
     pooled: usize,
     top_k: usize,
-    bandwidth: f64,
-    mixture: LocalLawMixture,
+    resolution: LocalLawResolution,
 ) -> Result<Vec<(usize, f64)>, String> {
     if neighbours.is_empty() {
         return Err("local empirical latent law has no centers".to_string());
@@ -904,43 +1018,30 @@ pub(crate) fn mixture_from_neighbours(
     if top_k == 0 {
         return Err("local empirical latent law top_k must be positive".to_string());
     }
+    let LocalLawResolution { bandwidth, floor } = resolution;
     if !(bandwidth.is_finite() && bandwidth > 0.0) {
         return Err(format!(
             "local empirical latent law bandwidth must be finite and positive, got {bandwidth}"
         ));
     }
-    let bw2 = bandwidth * bandwidth;
+    if !(floor.is_finite() && floor > 0.0) {
+        return Err(format!(
+            "local empirical latent law pooled floor must be finite and positive, got {floor}"
+        ));
+    }
+    let kernel = |d2: f64| (-0.5 * d2 / (bandwidth * bandwidth)).exp();
     let k = top_k.min(neighbours.len());
+    let truncation = neighbours.get(k).map_or(0.0, |&(_, d2)| kernel(d2));
     let mut weights = Vec::with_capacity(k + 1);
-    let mut total = 0.0;
-    match mixture {
-        LocalLawMixture::NearestNormalized => {
-            let d2_nearest = neighbours[0].1;
-            for &(idx, d2) in neighbours.iter().take(k) {
-                let weight = (-0.5 * (d2 - d2_nearest) / bw2).exp();
-                weights.push((idx, weight));
-                total += weight;
-            }
-        }
-        LocalLawMixture::VanishingAtTruncation { floor } => {
-            if !(floor.is_finite() && floor > 0.0) {
-                return Err(format!(
-                    "local empirical latent law pooled floor must be finite and positive, got {floor}"
-                ));
-            }
-            let kernel = |d2: f64| (-0.5 * d2 / bw2).exp();
-            let truncation = neighbours.get(k).map_or(0.0, |&(_, d2)| kernel(d2));
-            for &(idx, d2) in neighbours.iter().take(k) {
-                let weight = kernel(d2) - truncation;
-                if weight > 0.0 {
-                    weights.push((idx, weight));
-                    total += weight;
-                }
-            }
-            weights.push((pooled, floor));
-            total += floor;
+    let mut total = floor;
+    for &(idx, d2) in neighbours.iter().take(k) {
+        let weight = kernel(d2) - truncation;
+        if weight > 0.0 {
+            weights.push((idx, weight));
+            total += weight;
         }
     }
+    weights.push((pooled, floor));
     if !(total.is_finite() && total > 0.0) {
         return Err(
             "local empirical latent law mixture has non-positive total weight".to_string(),
@@ -1022,11 +1123,15 @@ mod tests {
         }
     }
 
-    /// `(α, p̂)` of a row at `point` under `rule`.
-    fn row_anchor(layout: &Layout, point: &[f64], rule: LocalLawMixture) -> (f64, f64) {
+    /// `(α, p̂)` of a row at `point`.
+    fn row_anchor(layout: &Layout, point: &[f64]) -> (f64, f64) {
         let (q, slope, z) = (-0.3, 1.2, 0.4);
+        let resolution = LocalLawResolution {
+            bandwidth: 0.5,
+            floor: 1.0e-3,
+        };
         let weights =
-            local_empirical_mixture_for_point(point, &layout.centers, layout.top_k, 0.5, rule)
+            local_empirical_mixture_for_point(point, &layout.centers, layout.top_k, resolution)
                 .expect("mixture");
         let law = combine_empirical_grids(&layout.grids, &weights).expect("row law");
         let alpha = anchor(&law, q, slope);
@@ -1041,7 +1146,6 @@ mod tests {
         origin: [f64; 2],
         direction: [f64; 2],
         h: f64,
-        rule: LocalLawMixture,
     ) -> (f64, f64) {
         let norm = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
         let at = |s: f64| {
@@ -1053,8 +1157,8 @@ mod tests {
         let mut worst = (0.0_f64, 0.0_f64);
         for step in 0..=200 {
             let s = -0.02 + 0.0002 * step as f64;
-            let (alpha_left, p_left) = row_anchor(layout, &at(s - 0.5 * h), rule);
-            let (alpha_right, p_right) = row_anchor(layout, &at(s + 0.5 * h), rule);
+            let (alpha_left, p_left) = row_anchor(layout, &at(s - 0.5 * h));
+            let (alpha_right, p_right) = row_anchor(layout, &at(s + 0.5 * h));
             worst.0 = worst.0.max((alpha_right - alpha_left).abs() / h);
             worst.1 = worst.1.max((p_right - p_left).abs() / h);
         }
@@ -1070,56 +1174,36 @@ mod tests {
     /// `top_k = 2` mixture; the circumcentre `(0.5, 0.5)` is equidistant from all
     /// three, so every truncated weight there is zero; and the centre of a
     /// regular pentagon is equidistant from all five, the same tie for
-    /// `top_k = 4`. Under the floored vanishing rule the largest difference
-    /// quotient of `α` and `p̂` on each path must not grow as the step shrinks
-    /// tenfold. Under the legacy rule it grows like `1/h` at the swap, which is
-    /// what shows the paths do cross one.
+    /// `top_k = 4`. The largest difference quotient of `α` and `p̂` on each path
+    /// must not grow as the step shrinks tenfold.
     #[test]
     fn local_law_is_continuous_across_swaps_and_ties_2926() {
-        let floored = LocalLawMixture::VanishingAtTruncation {
-            floor: 1.0e-3,
-        };
         let cases = [
             ("rank 2/3 swap, top_k=2", triangle(), [0.2, 0.2], [0.0, 1.0]),
             ("three-way tie, top_k=2", triangle(), [0.5, 0.5], [1.0, 0.37]),
             ("five-way tie, top_k=4", pentagon(), [0.0, 0.0], [1.0, 0.0]),
         ];
         for (label, layout, origin, direction) in &cases {
-            let (alpha_coarse, p_coarse) = path_quotients(layout, *origin, *direction, 1e-4, floored);
-            let (alpha_fine, p_fine) = path_quotients(layout, *origin, *direction, 1e-5, floored);
+            let (alpha_coarse, p_coarse) = path_quotients(layout, *origin, *direction, 1e-4);
+            let (alpha_fine, p_fine) = path_quotients(layout, *origin, *direction, 1e-5);
             eprintln!(
                 "[2926 continuity] {label}: max |Δα|/h h=1e-4 {alpha_coarse:.4} h=1e-5 \
                  {alpha_fine:.4} | max |Δp̂|/h h=1e-4 {p_coarse:.4} h=1e-5 {p_fine:.4}"
             );
             assert!(
                 alpha_fine <= 1.1 * alpha_coarse + 1e-6 && p_fine <= 1.1 * p_coarse + 1e-6,
-                "{label}: the floored rule's difference quotients must not grow as the step \
+                "{label}: the difference quotients must not grow as the step \
                  shrinks: |Δα|/h {alpha_coarse} -> {alpha_fine}, |Δp̂|/h {p_coarse} -> {p_fine}"
             );
         }
         let swap = triangle();
-        let (legacy_coarse, _) = path_quotients(
-            &swap,
-            [0.2, 0.2],
-            [0.0, 1.0],
-            1e-4,
-            LocalLawMixture::NearestNormalized,
-        );
-        let (legacy_fine, _) = path_quotients(
-            &swap,
-            [0.2, 0.2],
-            [0.0, 1.0],
-            1e-5,
-            LocalLawMixture::NearestNormalized,
-        );
-        eprintln!(
-            "[2926 continuity] legacy rule at the swap: max |Δα|/h h=1e-4 {legacy_coarse:.1} \
-             h=1e-5 {legacy_fine:.1}"
-        );
-        assert!(
-            legacy_fine > 5.0 * legacy_coarse,
-            "control: the legacy rule must jump at the swap, or this path does not cross one; \
-             |Δα|/h {legacy_coarse} -> {legacy_fine}"
+        let second_nearest = |s: f64| {
+            nearest_centres(&[0.2, 0.2 + s], &swap.centers, swap.top_k).expect("centres")[1].0
+        };
+        assert_ne!(
+            second_nearest(-1e-5),
+            second_nearest(1e-5),
+            "control: the first path must cross a swap at rank top_k"
         );
     }
 
@@ -1153,6 +1237,77 @@ mod tests {
         .expect("a tied score has a law");
         for pair in grid.nodes.windows(2) {
             assert!(pair[0] <= pair[1], "nodes out of order: {} then {}", pair[0], pair[1]);
+        }
+    }
+
+    /// Passes that skip rows end on the contexts and centres of passes that compare every
+    /// row with every centre, to the last bit. Few distinct values and repeated starting
+    /// centres put rows exactly as far from two centres; the first of them has the row.
+    #[test]
+    fn skipping_rows_changes_no_context_and_no_centre() {
+        let rows = 3000;
+        // Covariates, distinct values of each (none: continuous), and centres.
+        for (dim, levels, contexts) in [
+            (1, Some(9), 5),
+            (2, Some(3), 6),
+            (2, Some(5), 9),
+            (6, Some(4), 24),
+            (1, None, 12),
+            (5, None, 40),
+        ] {
+            let mut state = 0x7135_u64;
+            let mut unit =
+                || (gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+            let points = Array2::from_shape_simple_fn((rows, dim), || match levels {
+                Some(levels) => (unit() * f64::from(levels)).floor(),
+                None => unit(),
+            });
+            let weights =
+                Array1::from_shape_simple_fn(rows, || if unit() < 0.1 { 0.0 } else { 0.5 + unit() });
+            let active: Vec<usize> = (0..rows).filter(|&row| weights[row] > 0.0).collect();
+            let start: Vec<Vec<f64>> =
+                active[..contexts].iter().map(|&row| points.row(row).to_vec()).collect();
+
+            let mut every = start.clone();
+            let mut expected = vec![usize::MAX; active.len()];
+            let (mut ties, mut passes) = (0, 0);
+            for _ in 0..LOCAL_LAW_MAX_LLOYD_PASSES {
+                passes += 1;
+                let next: Vec<usize> = active
+                    .iter()
+                    .map(|&row| {
+                        let d2: Vec<f64> = every
+                            .iter()
+                            .map(|center| squared_distance(points.row(row), center))
+                            .collect();
+                        let least = d2.iter().copied().fold(f64::INFINITY, f64::min);
+                        ties += usize::from(d2.iter().filter(|&&d2| d2 == least).count() > 1);
+                        d2.iter().position(|&d2| d2 == least).expect("a nearest centre")
+                    })
+                    .collect();
+                let moved = next != expected;
+                expected = next;
+                recompute_centers(
+                    &points,
+                    &weights,
+                    &active,
+                    expected.iter().copied(),
+                    &mut every,
+                );
+                if !moved {
+                    break;
+                }
+            }
+            assert!(passes > 2, "fixture precondition: rows move in {dim} covariates");
+            assert!(levels.is_none() || ties > 0, "fixture precondition: ties in {dim} covariates");
+
+            let mut centers = start;
+            let found = lloyd(&points, &weights, &active, &mut centers);
+            assert_eq!(found, expected, "contexts, {dim} covariates, levels {levels:?}");
+            let bits = |centers: &[Vec<f64>]| -> Vec<u64> {
+                centers.iter().flatten().map(|x| x.to_bits()).collect()
+            };
+            assert_eq!(bits(&centers), bits(&every), "centres, {dim} covariates, levels {levels:?}");
         }
     }
 

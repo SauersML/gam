@@ -98,9 +98,8 @@ def test_unpenalized_space_at_least_n_is_a_clear_error():
     data = {f"x{j}": rng.uniform(size=n) for j in range(n_terms)}
     data["y"] = rng.normal(size=n)
     formula = "y ~ " + " + ".join(f"s(x{j}, double_penalty=false)" for j in range(n_terms))
-    with pytest.raises(gamfit.errors.ModelOverparameterizedError) as info:
+    with pytest.raises(gamfit.errors.DataError) as info:
         gamfit.fit(data, formula)
-    assert isinstance(info.value, gamfit.errors.DataError)
     assert info.value.variant == "EstimationError::PrefitUnpenalizedSpaceExceedsObservations"
     message = str(info.value)
     assert "13 positive-weight rows" in message

@@ -208,55 +208,6 @@ pub(crate) fn half_angle_separation_scalar(
     }
 }
 
-/// `u = sin²(γ/2)` and `v = cos²(γ/2)` for two AMBIENT unit vectors on
-/// `S^{dim−1}`, where `cos γ = t · c`.
-///
-/// The chord form is even more direct here than in lat/lon coordinates, and
-/// is an identity for unit vectors rather than a trigonometric rearrangement:
-///
-/// ```text
-/// |t − c|² = |t|² + |c|² − 2 t·c = 2(1 − cos γ) = 4 sin²(γ/2)
-/// |t + c|² = |t|² + |c|² + 2 t·c = 2(1 + cos γ) = 4 cos²(γ/2)
-/// ```
-///
-/// so `u = |t − c|²/4` and `v = |t + c|²/4`. As in the lat/lon case, each is a
-/// sum of squares — nothing cancels, `u` is exactly `0` iff the two vectors are
-/// bitwise equal, and `v` is exactly `0` iff they are exact antipodes — whereas
-/// `1 − t·c` throws away every bit below `2⁻⁵³` of the separation.
-///
-/// The two halves are normalized against `(|t|² + |c|²)/2` rather than against
-/// the nominal `1`, which is what makes `u + v = 1` hold to a rounding even
-/// when the inputs are unit vectors only to within their own storage error.
-#[inline]
-pub(crate) fn ambient_half_angle_separation(
-    point: ndarray::ArrayView1<'_, f64>,
-    center: ndarray::ArrayView1<'_, f64>,
-) -> HalfAngleSeparation {
-    let mut chord_sq = 0.0_f64;
-    let mut anti_chord_sq = 0.0_f64;
-    let mut norm_sq = 0.0_f64;
-    for (t, c) in point.iter().zip(center.iter()) {
-        let d = t - c;
-        let s = t + c;
-        chord_sq += d * d;
-        anti_chord_sq += s * s;
-        norm_sq += t * t + c * c;
-    }
-    // `chord_sq + anti_chord_sq = 2(|t|² + |c|²) = 2·norm_sq` exactly in exact
-    // arithmetic, so dividing both by `2·norm_sq` is the scale-free reading of
-    // the pair and keeps `u + v = 1`. A degenerate all-zero input leaves the
-    // separation undefined; reporting the antipode-free `u = 0` there matches
-    // the coincident convention every caller already handles.
-    let scale = 2.0 * norm_sq;
-    if !(scale > 0.0) {
-        return HalfAngleSeparation { u: 0.0, v: 1.0 };
-    }
-    HalfAngleSeparation {
-        u: (chord_sq / scale).clamp(0.0, 1.0),
-        v: (anti_chord_sq / scale).clamp(0.0, 1.0),
-    }
-}
-
 /// `∂u/∂φ` and `∂u/∂ψ` at the first point, in radian space.
 ///
 /// The jet of a zonal kernel is `dK/du · ∂u/∂(φ, ψ)`, and taking it in `u`

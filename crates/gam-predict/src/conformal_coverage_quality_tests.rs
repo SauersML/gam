@@ -11,9 +11,8 @@
 //! standard deviation grows with the covariate), which a homoscedastic
 //! Gaussian-identity GAM gets wrong. The test asserts:
 //!
-//!   1. the conformal interval (calibrated from the model's own
-//!      approximate-leave-one-out held-out residuals) covers ≥ nominal on a
-//!      fresh draw, while
+//!   1. the conformal interval (calibrated on a held-out fold whose size is not
+//!      the training set's, #682) covers ≥ nominal on a fresh draw, while
 //!   2. the plain model-based 90% confidence interval UNDER-covers,
 //!
 //! demonstrating the safety-net value: conformal restores valid coverage on
@@ -24,13 +23,11 @@
 //! calibrator's constructor and interval are crate-private.
 
 use gam_solve::estimate::{FitOptions, fit_gamwith_heuristic_log_lambdas};
-use gam_linalg::matrix::DesignMatrix;
 use gam_terms::smooth::BlockwisePenalty;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use crate::{
-    ConformalCalibrationFold, PredictInput, PredictUncertaintyOptions, StandardPredictor,
-    predict_full_uncertainty_conformal,
-};
+use crate::conformal::ConformalCalibrator;
+use crate::observation::{MeanMoments, fresh_response_variance};
+use crate::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -85,21 +82,10 @@ fn draw(
 
 fn fit_options() -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 120,
         tol: 1e-10,
         nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 
@@ -132,63 +118,55 @@ fn fit_cubic(x: &Array1<f64>, y: &Array1<f64>) -> (gam_solve::estimate::UnifiedF
     (fit, design)
 }
 
-/// Build a [`PredictInput`] over a design with a zero offset.
-fn predict_input_for(design: &Array2<f64>) -> PredictInput {
-    PredictInput {
-        design: DesignMatrix::from(design.clone()),
-        offset: Array1::<f64>::zeros(design.nrows()),
-        design_noise: None,
-        offset_noise: None,
-        auxiliary_scalar: None,
-        auxiliary_matrix: None,
-    }
-}
-
-/// Build the predict path for a test design, returning the model-based and
-/// (optionally) conformal-calibrated full-uncertainty results. The conformal
-/// calibration uses a genuinely HELD-OUT fold (`cal_design`, `cal_y`) that is
-/// distinct from the training data and may be of a DIFFERENT size.
-fn predict_with_conformal(
+/// The model's own 90% band on `test_design`, and the band at `level` calibrated on the held-out
+/// `(cal_design, cal_y)` in the scale of a fresh response.
+fn plain_and_conformal_bands(
     fit: &gam_solve::estimate::UnifiedFitResult,
     cal_design: &Array2<f64>,
     cal_y: &Array1<f64>,
     test_design: &Array2<f64>,
-    conformal_level: Option<f64>,
-) -> crate::PredictUncertaintyResult {
-    let predictor = StandardPredictor {
-        beta: fit.blocks[0].beta.clone(),
-        family: gaussian_spec(),
-        link_kind: Some(InverseLink::Standard(StandardLink::Identity)),
-        covariance: fit.covariance_conditional.clone(),
-        link_wiggle: None,
+    level: f64,
+) -> [(Array1<f64>, Array1<f64>); 2] {
+    let bands = BandRequest {
+        level: 0.90,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
     };
-
-    let input = predict_input_for(test_design);
-
-    let mut options = PredictUncertaintyOptions {
-        confidence_level: 0.90,
-        // Keep the model-based interval comparison clean: no extra coverage
-        // inflation that would muddy the "plain interval under-covers" claim.
-        includeobservation_interval: false,
-        ..Default::default()
+    let predict = |design: &Array2<f64>| {
+        let prediction = predict_gam_posterior(
+            design.clone(),
+            Array1::zeros(design.nrows()).view(),
+            &gaussian_spec(),
+            fit,
+            Some(&bands),
+            RowTerms::default(),
+        )
+        .expect("a prediction");
+        let band = prediction.credible.expect("its credible band");
+        let moments = MeanMoments {
+            complement: prediction.mean.mapv(|mean| 1.0 - mean),
+            mean: prediction.mean,
+            variance: band.standard_error.mapv(|error| error * error),
+        };
+        let scale = fresh_response_variance(&gaussian_spec().response, &moments, fit, None)
+            .expect("finite moments")
+            .expect("a Gaussian fit has a residual scale")
+            .mapv(f64::sqrt);
+        (moments.mean, scale, (band.lower, band.upper))
     };
-    options.conformal_level = conformal_level;
-
-    // Genuinely held-out calibration fold (its own design + labeled response).
-    let calibration = ConformalCalibrationFold {
-        input: predict_input_for(cal_design),
-        y: cal_y.view(),
-    };
-
-    predict_full_uncertainty_conformal(
-        &predictor,
-        &input,
-        fit,
-        &gaussian_spec(),
-        &options,
-        &calibration,
+    let (held_out, held_out_scale, _) = predict(cal_design);
+    let calibrator = ConformalCalibrator::from_held_out_fold(
+        cal_y.view(),
+        held_out.view(),
+        held_out_scale.view(),
+        1.0 - level,
     )
-    .expect("conformal full-uncertainty predict")
+    .expect("calibration on the held-out fold");
+    let (mean, scale, plain) = predict(test_design);
+    let conformal = calibrator
+        .calibrated_interval(&mean, &scale, None)
+        .expect("conformal band");
+    [plain, conformal]
 }
 
 /// Fraction of held-out responses inside `[lower, upper]`.
@@ -218,13 +196,10 @@ fn conformal_covers_under_heteroscedastic_misspecification_while_plain_undercove
     let (x_test, y_test) = draw(2000, 0.6, true, &mut rng);
     let test_design = poly_design(&x_test);
 
-    // Conformal-calibrated interval.
-    let conf = predict_with_conformal(&fit, &cal_design, &y_cal, &test_design, Some(nominal));
-    let conformal_cov = coverage(&y_test, &conf.mean_lower, &conf.mean_upper);
-
-    // Plain model-based interval (no conformal).
-    let plain = predict_with_conformal(&fit, &cal_design, &y_cal, &test_design, None);
-    let plain_cov = coverage(&y_test, &plain.mean_lower, &plain.mean_upper);
+    let [plain, conformal] =
+        plain_and_conformal_bands(&fit, &cal_design, &y_cal, &test_design, nominal);
+    let conformal_cov = coverage(&y_test, &conformal.0, &conformal.1);
+    let plain_cov = coverage(&y_test, &plain.0, &plain.1);
 
     // The conformal interval must achieve at least nominal coverage (small
     // finite-sample slack of 0.03 for n_test = 2000).
@@ -264,8 +239,9 @@ fn conformal_covers_in_well_specified_homoscedastic_case() {
     let (x_test, y_test) = draw(2000, 0.5, false, &mut rng);
     let test_design = poly_design(&x_test);
 
-    let conf = predict_with_conformal(&fit, &cal_design, &y_cal, &test_design, Some(nominal));
-    let conformal_cov = coverage(&y_test, &conf.mean_lower, &conf.mean_upper);
+    let [_, conformal] =
+        plain_and_conformal_bands(&fit, &cal_design, &y_cal, &test_design, nominal);
+    let conformal_cov = coverage(&y_test, &conformal.0, &conformal.1);
 
     assert!(
         conformal_cov >= nominal - 0.03,

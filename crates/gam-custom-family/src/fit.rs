@@ -174,49 +174,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
 
     let label_layout = penalty_label_layout_with_joint(specs, penalty_counts.clone(), joint_specs)?;
-    let mut rho0 = label_layout.initial_rho.clone();
-    // One warm-start source per fit: a `warm_start_from` point (gam#3002) replaces
-    // the persistent store's records and artifacts.
-    let (persistent_warm_start_cache, mut persistent_warm_start) = if options.warm_start.is_some() {
-        (None, None)
-    } else {
-        load_persistent_custom_family_warm_start::<F>(family, specs, options, rho0.len())?
-    };
-    // When no record of this very fit exists, a structurally matching earlier fit lends its
-    // smoothing parameters and its coefficients, projected onto this fit's reduced space. The
-    // descriptor that finds it leaves the response out, so only a family that fingerprints its
-    // likelihood data has a store to read (gam#1607). A lent start changes where the solves
-    // begin and not what certifies them.
-    if persistent_warm_start.is_none() && !rho0.is_empty() {
-        if let Some(cache) = persistent_warm_start_cache.as_ref() {
-            if let Some(warm) = consume_fit_artifact::<F>(
-                &cache.store,
-                specs,
-                &canonical.gauge,
-                &label_layout.physical_to_outer,
-                &rho0,
-            ) {
-                let beta_widths_ok = warm.block_beta.len() == specs.len()
-                    && warm
-                        .block_beta
-                        .iter()
-                        .zip(specs.iter())
-                        .all(|(beta, spec)| beta.len() == spec.design.ncols());
-                if warm.rho.len() == rho0.len()
-                    && warm.rho.iter().all(|v| v.is_finite())
-                    && beta_widths_ok
-                {
-                    rho0 = warm.rho.clone();
-                    // Route the projected β through the same inner warm-start
-                    // channel the exact-key path uses (`CustomOuterState::new`):
-                    // the inner solve's cold-start path copies per-block β where
-                    // the reduced width matches and ignores it otherwise.
-                    persistent_warm_start = Some(warm);
-                }
-            }
-        }
-    }
-
+    let rho0 = label_layout.initial_rho.clone();
     let in_raw_frame = |refusal| refusal_in_raw_frame(&canonical, refusal);
 
     if rho0.is_empty() {
@@ -224,7 +182,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         let OuterObjectiveEvalResult {
             objective: penalized_objective,
             inner,
-            warm_start,
             ..
         } = criterion_at_given_strengths(
             family,
@@ -232,15 +189,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             options,
             &penalty_counts,
             &physical_rho0,
-            persistent_warm_start.as_ref(),
         )
         .map_err(in_raw_frame)?;
-        store_persistent_custom_family_warm_start(
-            persistent_warm_start_cache.as_ref(),
-            specs,
-            &warm_start,
-        );
-        let fit = assemble_fit_at_mode(
+        return assemble_fit_at_mode(
             family,
             inner,
             FitAtMode {
@@ -260,22 +211,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     gam_solve::model_types::CoefficientModeSelection::UniqueMode
                 },
             },
-        )?;
-        // A later fold can warm-start from this fit. The store is opt-in, so other families
-        // stay reproducible across repeated fits (gam#1607).
-        if let Some(cache) = persistent_warm_start_cache.as_ref() {
-            capture_fit_artifact::<F>(
-                &cache.store,
-                specs,
-                &canonical.gauge,
-                &warm_start.block_beta,
-                &warm_start.rho,
-                &label_layout.physical_to_outer,
-                penalized_objective,
-                true,
-            );
-        }
-        return Ok(fit);
+        );
     }
 
     use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
@@ -314,12 +250,11 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         &rho_prior,
         &rho_upper_bounds,
         &rho0,
-        persistent_warm_start.clone(),
     );
     // The search also solves a mode from each of these and publishes the certified one with the
     // lowest penalized objective (gam#3173).
     let fixed_starts = if inner_objective_may_have_several_modes(family) {
-        vec![starting_mode.clone(), persistent_warm_start.clone()]
+        vec![starting_mode.clone(), None]
     } else {
         Vec::new()
     };
@@ -344,23 +279,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         .with_bounds(rho_lower_bounds, rho_upper_bounds)
         // Which bounds are a term's limit model, where the certificate may rail (#2954).
         .with_limit_faces(rho_lower_is_limit, rho_upper_is_limit);
-    // One source of starts per fit: a session the caller keyed, else one derived from the
-    // store, and neither beside a warm start.
-    let cache_session = match options.warm_start {
-        Some(_) => None,
-        None => options.cache_session.clone().or_else(|| {
-            persistent_warm_start_cache.as_ref().and_then(|cache| {
-                gam_solve::persistent_warm_start::open_outer_session(&cache.store, &cache.key)
-            })
-        }),
-    };
-    let start_is_named = persistent_warm_start.is_some() || cache_session.is_some();
-    if let Some(session) = cache_session {
-        problem = problem.with_cache_session(session);
-        if !options.cache_mirror_sessions.is_empty() {
-            problem = problem.with_cache_mirror_sessions(options.cache_mirror_sessions.clone());
-        }
-    }
     if let Some(warm_start) = options.warm_start.as_ref() {
         problem = problem.with_warm_start(warm_start);
     }
@@ -371,7 +289,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         layout: &label_layout,
         rho_prior: &rho_prior,
         canonical_start: starting_mode.as_ref(),
-        store: persistent_warm_start_cache.as_ref(),
         hessian_declared,
     };
     // One complete search from `problem`'s seeds with its own state. The search raises
@@ -428,11 +345,10 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     };
 
     // A family may declare further starts, each searched on its own member in parallel, and
-    // the best certified one is kept (gnomon#2359). A fit whose start is already named runs
-    // the one search from it.
-    let independent_search = family.independent_outer_search().filter(|search| {
-        !search.additional_outer_start_levels().is_empty() && !start_is_named
-    });
+    // the best certified one is kept (gnomon#2359).
+    let independent_search = family
+        .independent_outer_search()
+        .filter(|search| !search.additional_outer_start_levels().is_empty());
     let (outer_result, mut outer_state) = if let Some(search) = independent_search {
         let serial_available =
             gam_runtime::resource::resample_memory_availability().available_bytes();
@@ -478,13 +394,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 .as_ref()
                 .map(|warm| warm.rho.to_vec())
                 .unwrap_or_else(|| rho0.to_vec());
-            if let Some(warm) = outer_state.warm_cache.as_ref() {
-                store_persistent_custom_family_warm_start(
-                    persistent_warm_start_cache.as_ref(),
-                    specs,
-                    warm,
-                );
-            }
             return Err(CustomFamilyError::OuterSmoothingFailed {
                 reason: format!(
                     "outer smoothing optimization failed certified-fit validation after exhausting strategy fallbacks: \
@@ -518,12 +427,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         ..
     } = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let final_options = labeled_options_for_rho(options, specs, &label_layout, &rho_star)?;
-    let final_warm_start = constrained_warm_start_from_inner(&rho_star, &inner);
-    store_persistent_custom_family_warm_start(
-        persistent_warm_start_cache.as_ref(),
-        specs,
-        &final_warm_start,
-    );
     // The certified point in the outer objective's own coordinates, for a later fit that
     // resumes from this model. The fit entry adds the input fingerprint.
     let outer_warm_start = gam_solve::model_types::OuterWarmStartRecord {
@@ -545,32 +448,16 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             penalized_objective,
             outer: Some(CertifiedOuter {
                 result: &certified_outer,
-                coordinates: OuterCoordinates {
-                    rho: &rho_star,
-                    physical_to_outer: &label_layout.physical_to_outer,
-                    joint_specs: &label_layout.joint_specs,
-                    joint_to_outer: &label_layout.joint_to_outer,
-                    psi_dimension: 0,
-                    psi_scores: None,
-                },
+                rho: &rho_star,
+                strength_of: &label_layout.all_to_outer(),
+                psi_dimension: 0,
+                psi_scores: None,
                 hessian_absence: outer_hessian_absence,
             }),
             coefficient_mode_selection,
         },
     )?;
     fit.artifacts.outer_warm_start = Some(outer_warm_start);
-    if let Some(cache) = persistent_warm_start_cache.as_ref() {
-        capture_fit_artifact::<F>(
-            &cache.store,
-            specs,
-            &canonical.gauge,
-            &final_warm_start.block_beta,
-            &final_warm_start.rho,
-            &label_layout.physical_to_outer,
-            penalized_objective,
-            true,
-        );
-    }
     Ok(fit)
 }
 
@@ -613,7 +500,6 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
     options: &BlockwiseFitOptions,
     penalty_counts: &[usize],
     log_lambdas: &Array1<f64>,
-    warm_start: Option<&ConstrainedWarmStart>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let tightened = criterion_inner_solve_options(family, options, 0);
     let inner = inner_blockwise_fit(
@@ -621,7 +507,7 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
         specs,
         &split_log_lambdas(log_lambdas, penalty_counts)?,
         tightened.as_ref().unwrap_or(options),
-        warm_start,
+        None,
     )?;
     evaluate_custom_family_hyper_from_coefficient_mode(
         family,
@@ -677,15 +563,8 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
         objective: penalized_objective,
         inner,
         ..
-    } = criterion_at_given_strengths(
-        family,
-        specs,
-        options,
-        &penalty_counts,
-        &rho,
-        None,
-    )
-    .map_err(|refusal| refusal_in_raw_frame(&canonical, refusal))?;
+    } = criterion_at_given_strengths(family, specs, options, &penalty_counts, &rho)
+        .map_err(|refusal| refusal_in_raw_frame(&canonical, refusal))?;
     assemble_fit_at_mode(
         family,
         inner,
@@ -778,12 +657,14 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     if !canonical.gauge.is_identity() {
         return Err(refused(
-            "the terminal outer evaluator returned a mode in a coefficient geometry that still \
-             requires identifiability reduction"
-                .to_string(),
+            format!(
+                "the search ran on columns that the data and the penalties do not tell apart, and \
+                 its mode cannot be reduced afterwards: {}",
+                canonical.audit.summary
+            ),
         ));
     }
-    let own_coordinates: Vec<Option<usize>> = (0..rho.len()).map(Some).collect();
+    let own_strengths: Vec<Option<usize>> = (0..rho.len()).map(Some).collect();
     assemble_fit_at_mode(
         family,
         inner,
@@ -797,14 +678,10 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
             penalized_objective: objective,
             outer: certified.map(|(_, result)| CertifiedOuter {
                 result,
-                coordinates: OuterCoordinates {
-                    rho: &rho,
-                    physical_to_outer: &own_coordinates,
-                    joint_specs: &[],
-                    joint_to_outer: &[],
-                    psi_dimension: hyper_values.len(),
-                    psi_scores: psi_scores.as_ref(),
-                },
+                rho: &rho,
+                strength_of: &own_strengths,
+                psi_dimension: hyper_values.len(),
+                psi_scores: psi_scores.as_ref(),
                 hessian_absence: Some(gam_solve::model_types::OuterHessianAbsence::NotPublished),
             }),
             // The selection does not carry the rule it applied yet (#2661).
@@ -907,4 +784,23 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
         });
     }
     Ok((block_beta, inner.converged, inner.cycles))
+}
+
+#[cfg(test)]
+mod pilot_tests {
+    use super::*;
+    use gam_problem::test_support::spec_from_dense;
+    use ndarray::array;
+
+    /// Redundancy is judged at the coefficients a fit starts from, and at zero only
+    /// for a block without a warm start (#2360).
+    #[test]
+    fn the_pilot_is_the_warm_start_2360() {
+        let mut warm = spec_from_dense("warm", array![[1.0, 2.0]]);
+        warm.initial_beta = Some(array![0.25, -0.75]);
+        let cold = spec_from_dense("cold", array![[1.0]]);
+        let pilot: Vec<_> =
+            pilot_states(&[warm, cold]).into_iter().map(|state| state.beta).collect();
+        assert_eq!(pilot, [array![0.25, -0.75], array![0.0]]);
+    }
 }

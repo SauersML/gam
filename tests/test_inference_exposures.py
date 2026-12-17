@@ -5,7 +5,7 @@ unreachable from the ``gamfit`` Python API:
 
 1. Conformal prediction intervals (``Model.predict(interval="conformal", calibration=...)``).
 2. Predict covariance mode + observation intervals (``covariance_mode=`` /
-   ``observation_interval=`` on ``Model.predict`` / ``Model.predict_array``).
+   ``observation_interval=`` on ``Model.predict``).
 3. Wood per-smooth p-values in the model summary
    (``Summary.smooth_terms`` / ``Summary.smooth_terms_frame``).
 
@@ -116,6 +116,32 @@ def test_predict_conformal_requires_response_column_in_calibration() -> None:
 # --------------------------------------------------------------------------- #
 # Exposure 2: covariance mode + observation interval
 # --------------------------------------------------------------------------- #
+def test_a_conformal_band_is_scaled_by_the_weights() -> None:
+    def weighted(seed: int) -> dict[str, typing.Any]:
+        x, w = np.linspace(0.0, 6.0, 200), np.tile([1.0, 4.0], 100)
+        noise = np.random.default_rng(seed).normal(0.0, 0.2, 200) / np.sqrt(w)
+        return {"x": x, "y": np.sin(x) + noise, "w": w}
+
+    model = gamfit.fit(weighted(3), "y ~ s(x)", weights="w")
+    held, new = weighted(4), {"x": [3.0, 3.0], "w": [1.0, 4.0]}
+
+    def band(rows: typing.Any, calibration: typing.Any) -> typing.Any:
+        return model.predict(
+            rows, interval="conformal", calibration=calibration, return_type="dict"
+        )
+
+    found = band(new, held)
+    wide, narrow = np.subtract(found["posterior_mean_upper"], found["posterior_mean_lower"])
+    # Four times the weight is half the noise. The uncertainty of the mean, which both share, is small.
+    assert 1.8 < wide / narrow < 2.0
+    for rows, calibration in [
+        (new, {"x": held["x"], "y": held["y"]}),
+        ({"x": new["x"]}, held),
+    ]:
+        with pytest.raises(gamfit.errors.GamfitError, match="'w'"):
+            band(rows, calibration)
+
+
 def test_predict_covariance_mode_is_reachable() -> None:
     """All three covariance modes are accepted and yield positive SEs."""
     data = _smooth_training_frame(seed=21, n=160)
@@ -193,8 +219,6 @@ def test_summary_exposes_smooth_terms_significance_table() -> None:
     assert p < 0.05
     assert float(sx["chi_sq"]) > 0.0
 
-    # Subscript access and the frame accessor both round-trip the same table.
-    assert summary["smooth_terms"] == terms
     frame = summary.smooth_terms_frame()
     assert len(frame) == len(terms)
     assert "edf" in frame.columns

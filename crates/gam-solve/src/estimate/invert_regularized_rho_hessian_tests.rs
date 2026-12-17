@@ -1,12 +1,15 @@
 use super::smoothing_correction::{
-    EigenClassification, invert_identified_rho_hessian, invert_identified_rho_hessian_off_railed,
+    EigenClassification, InvertedRhoHessian, invert_identified_rho_hessian,
 };
 use ndarray::{Array1, Array2};
 
-/// No outer gradient supplied: the inverter falls back to the eigensolver's own
-/// backward-error bound, which is the standard every pre-#2428 caller got.
+/// Judged by the measured error of the matrix alone.
 fn no_gradient() -> Array1<f64> {
     Array1::<f64>::zeros(0)
+}
+
+fn count(inverted: &InvertedRhoHessian, class: EigenClassification) -> usize {
+    inverted.classifications.iter().filter(|&&found| found == class).count()
 }
 
 /// Build a real symmetric n×n matrix with a specified eigenvalue spectrum
@@ -69,12 +72,11 @@ fn build_with_spectrum(eigenvalues: &[f64]) -> (Array2<f64>, Array2<f64>) {
 #[test]
 fn spd_case_returns_full_rank_inverse_no_repair() {
     let (a, _q) = build_with_spectrum(&[10.0, 5.0, 2.0, 1.0]);
-    let inv = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]).expect("invert");
-    assert_eq!(inv.active_rank, 4);
-    assert_eq!(inv.structural_zero, 0);
-    assert!(!inv.used_structural_pseudoinverse);
+    let inv = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[], &[]).expect("invert");
+    assert_eq!(inv.root.ncols(), 4);
+    assert_eq!(count(&inv, EigenClassification::StructuralZero), 0);
 
-    let prod = a.dot(&inv.inverse);
+    let prod = a.dot(&inv.inverse());
     for r in 0..4 {
         for c in 0..4 {
             let expected = if r == c { 1.0 } else { 0.0 };
@@ -91,7 +93,7 @@ fn spd_case_returns_full_rank_inverse_no_repair() {
 fn saddle_is_rejected_instead_of_salvaged() {
     let evals = [10.0, 5.0, 2.0, -0.066];
     let (a, _) = build_with_spectrum(&evals);
-    let error = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]).unwrap_err();
+    let error = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[], &[]).unwrap_err();
     assert!(error.contains("negative curvature") || error.contains("positive definite"));
 }
 
@@ -99,24 +101,19 @@ fn saddle_is_rejected_instead_of_salvaged() {
 fn structurally_certified_zero_direction_uses_pseudoinverse() {
     let evals = [10.0, 5.0, 2.0, 0.0];
     let (a, q) = build_with_spectrum(&evals);
-    let inv = invert_identified_rho_hessian(&a, 1, &no_gradient(), None, &[]).expect("invert");
-    assert_eq!(inv.active_rank, 3, "expected three identified directions");
-    assert!(inv.used_structural_pseudoinverse);
+    let inv = invert_identified_rho_hessian(&a, 1, &no_gradient(), None, &[], &[]).expect("invert");
+    assert_eq!(inv.root.ncols(), 3, "expected three identified directions");
     // The count identity is satisfied, and the direction is excused by
     // RESOLUTION, not by structure (#2748). No invariance basis was passed, so
     // this call cannot know WHICH direction the penalty map's null is — only
     // that there must be one — and reporting a resolution-excused direction as
     // a penalty-map-certified one would be a claim the input never made.
-    assert_eq!(inv.structural_zero, 0, "no invariance basis was supplied to certify one");
-    assert_eq!(inv.unresolvable_curvature, 1);
     assert_eq!(
-        inv.classifications
-            .iter()
-            .filter(|class| matches!(class, EigenClassification::UnresolvableCurvature))
-            .count(),
-        1,
-        "exactly one resolution-excused classification expected"
+        count(&inv, EigenClassification::StructuralZero),
+        0,
+        "no invariance basis was supplied to certify one"
     );
+    assert_eq!(count(&inv, EigenClassification::UnresolvableCurvature), 1);
     // POSITIVE CONTROL for the other name: hand in the invariance basis the
     // penalty map would have produced for that same direction, and the SAME
     // matrix classifies it as the structural zero it is.
@@ -127,17 +124,18 @@ fn structurally_certified_zero_direction_uses_pseudoinverse() {
         }
         basis
     };
-    let deflated = invert_identified_rho_hessian(&a, 1, &no_gradient(), Some(&deflation), &[])
+    let deflated = invert_identified_rho_hessian(&a, 1, &no_gradient(), Some(&deflation), &[], &[])
         .expect("invert with the invariance deflated");
     assert_eq!(
-        deflated.structural_zero, 1,
+        count(&deflated, EigenClassification::StructuralZero),
+        1,
         "with the basis supplied the direction is excused by STRUCTURE"
     );
-    assert_eq!(deflated.unresolvable_curvature, 0);
-    assert_eq!(deflated.active_rank, 3);
+    assert_eq!(count(&deflated, EigenClassification::UnresolvableCurvature), 0);
+    assert_eq!(deflated.root.ncols(), 3);
 
     let v_flat = q.column(3).to_owned();
-    let inv_vflat = inv.inverse.dot(&v_flat);
+    let inv_vflat = inv.inverse().dot(&v_flat);
     let nrm = inv_vflat.iter().map(|x| x * x).sum::<f64>().sqrt();
     assert!(
         nrm < 1e-3,
@@ -148,71 +146,30 @@ fn structurally_certified_zero_direction_uses_pseudoinverse() {
 #[test]
 fn structural_nullity_must_match_penalty_map_certificate() {
     let (a, _) = build_with_spectrum(&[10.0, 5.0, 2.0, 0.0]);
-    let error = invert_identified_rho_hessian(&a, 2, &no_gradient(), None, &[]).unwrap_err();
+    let error = invert_identified_rho_hessian(&a, 2, &no_gradient(), None, &[], &[]).unwrap_err();
     assert!(error.contains("penalty map certifies"));
 }
 
 #[test]
 fn every_positive_curvature_direction_is_retained() {
     let (a, _) = build_with_spectrum(&[10.0, 5.0, 2.0, 1.0e-9]);
-    let inv = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]).expect("small positive SPD inverse");
-    assert_eq!(inv.active_rank, 4);
-    assert!(inv.inverse.iter().all(|value| value.is_finite()));
+    let inv = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[], &[])
+        .expect("small positive SPD inverse");
+    assert_eq!(inv.root.ncols(), 4);
+    assert!(inv.inverse().iter().all(|value| value.is_finite()));
 }
 
 #[test]
 fn non_finite_input_returns_none() {
     let mut a = Array2::<f64>::eye(4);
     a[[1, 1]] = f64::NAN;
-    let result = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]);
+    let result = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[], &[]);
     assert!(result.is_err(), "expected error for NaN-bearing input matrix");
 
     let mut a = Array2::<f64>::eye(4);
     a[[2, 2]] = f64::INFINITY;
-    let result = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]);
+    let result = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[], &[]);
     assert!(result.is_err(), "expected error for Inf-bearing input matrix");
-}
-
-/// Every path must populate `eigenvalues` AND `eigenvectors` so the
-/// [INDEF-HESS] diagnostic doesn't have to recompute `eigh` redundantly.
-#[test]
-fn structural_path_populates_eigenvalues_and_eigenvectors() {
-    let (a, _q) = build_with_spectrum(&[10.0, 5.0, 2.0, 0.0]);
-    let inv = invert_identified_rho_hessian(&a, 1, &no_gradient(), None, &[]).expect("invert");
-    assert!(inv.used_structural_pseudoinverse);
-    assert_eq!(inv.eigenvalues.len(), 4);
-    assert_eq!(inv.eigenvectors.shape(), &[4, 4]);
-    assert_eq!(inv.classifications.len(), 4);
-    // Eigenvectors are unit-norm and pairwise orthogonal.
-    for j in 0..4 {
-        let v = inv.eigenvectors.column(j);
-        let nrm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        assert!(
-            (nrm - 1.0).abs() < 1e-9,
-            "eigenvector {j} not unit-norm: ‖v‖={nrm}"
-        );
-    }
-}
-
-/// #2428: classification now precedes the inverse, so a strictly positive
-/// definite ρ-Hessian still returns the Cholesky-certified inverse (no fit that
-/// succeeds today moves) but ALSO carries its spectrum, which is what let the
-/// old code fail without ever reporting the eigenvalue that killed it.
-#[test]
-fn spd_fast_path_still_reports_its_spectrum() {
-    let (a, _q) = build_with_spectrum(&[10.0, 5.0, 2.0, 1.0]);
-    let inv = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]).expect("invert");
-    assert!(!inv.used_structural_pseudoinverse);
-    assert_eq!(inv.active_rank, 4);
-    assert_eq!(inv.below_gradient_floor, 0);
-    assert_eq!(inv.eigenvalues.len(), 4);
-    assert_eq!(inv.eigenvectors.shape(), &[4, 4]);
-    assert_eq!(inv.classifications.len(), 4);
-    assert!(
-        inv.classifications
-            .iter()
-            .all(|c| matches!(c, EigenClassification::Active))
-    );
 }
 
 /// #2428, the measured case. These are the real numbers from quakes split 7
@@ -235,7 +192,7 @@ fn curvature_under_the_outer_gradient_floor_is_dropped_not_called_a_saddle() {
     ]);
 
     // Without the floor this matrix is refused outright — the pre-#2428 verdict.
-    let refused = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[]);
+    let refused = invert_identified_rho_hessian(&a, 0, &no_gradient(), None, &[], &[]);
     assert!(
         refused.is_err(),
         "the eigensolver-backward-error standard alone must still refuse this matrix, \
@@ -243,13 +200,16 @@ fn curvature_under_the_outer_gradient_floor_is_dropped_not_called_a_saddle() {
     );
 
     // With the certificate's own floor it is one unresolvable direction.
-    let inv = invert_identified_rho_hessian(&a, 0, &gradient, None, &[])
+    let inv = invert_identified_rho_hessian(&a, 0, &gradient, None, &[], &[])
         .expect("a certified fit's rho-Hessian must invert on its identified subspace");
-    assert_eq!(inv.active_rank, 3);
-    assert_eq!(inv.below_gradient_floor, 1);
-    assert_eq!(inv.structural_zero, 0, "this is a saturation null, not a structural one");
-    assert!(inv.used_structural_pseudoinverse);
-    assert!(inv.inverse.iter().all(|v| v.is_finite()));
+    assert_eq!(inv.root.ncols(), 3);
+    assert_eq!(count(&inv, EigenClassification::BelowGradientFloor), 1);
+    assert_eq!(
+        count(&inv, EigenClassification::StructuralZero),
+        0,
+        "this is a saturation null, not a structural one"
+    );
+    assert!(inv.inverse().iter().all(|v| v.is_finite()));
 }
 
 /// A rail saturated hard enough that its curvature falls under even the
@@ -260,23 +220,17 @@ fn a_fully_saturated_rail_does_not_violate_the_structural_count() {
     let (a, _q) = build_with_spectrum(&[1.0, 0.5, 0.25, 0.0]);
     let gradient = Array1::from(vec![1.0e-6, 1.0e-6, 1.0e-6, 1.0e-6]);
     // The penalty map certifies NO structural zero, yet the Hessian has one.
-    let inv = invert_identified_rho_hessian(&a, 0, &gradient, None, &[])
+    let inv = invert_identified_rho_hessian(&a, 0, &gradient, None, &[], &[])
         .expect("an extra null direction is a saturated rail, not a penalty-map contradiction");
-    assert_eq!(inv.active_rank, 3);
-    // The identity is over EVERY non-active direction (#2748): a direction can
-    // fail to be active by structure, by resolution or by the chain rule, and
-    // the penalty map's count does not say which.
+    assert_eq!(inv.root.ncols(), 3);
     assert_eq!(
-        inv.structural_zero + inv.unresolvable_curvature + inv.below_gradient_floor,
-        1
-    );
-    assert_eq!(
-        inv.unresolvable_curvature, 1,
+        count(&inv, EigenClassification::UnresolvableCurvature),
+        1,
         "an exactly-zero eigenvalue is excused by resolution, not by the penalty map"
     );
 
     // Fewer nulls than certified is still a contradiction and still fails.
-    let error = invert_identified_rho_hessian(&a, 2, &gradient, None, &[])
+    let error = invert_identified_rho_hessian(&a, 2, &gradient, None, &[], &[])
         .expect_err("finding fewer nulls than the penalty map certifies must stay an error");
     assert!(error.contains("penalty map certifies"), "unexpected error: {error}");
 }
@@ -288,7 +242,7 @@ fn a_fully_saturated_rail_does_not_violate_the_structural_count() {
 fn negative_curvature_above_the_floor_is_still_a_hard_failure() {
     let (a, _q) = build_with_spectrum(&[1.19, 0.80, 0.45, -1.0e-3]);
     let gradient = Array1::from(vec![1.4e-7, 3.5e-6, 4.1e-7, 1.3e-6]);
-    let error = invert_identified_rho_hessian(&a, 0, &gradient, None, &[])
+    let error = invert_identified_rho_hessian(&a, 0, &gradient, None, &[], &[])
         .expect_err("resolvable negative curvature must not be absorbed by the floor");
     assert!(
         error.contains("negative curvature"),
@@ -320,7 +274,7 @@ fn any_matrix_the_outer_certificate_accepts_inverts_here() {
         let accepted = smallest_eigenvalue(&floored) >= 0.0;
         assert!(accepted, "fixture {spectrum:?} must be one the certificate accepts");
 
-        invert_identified_rho_hessian(&a, 0, &gradient, None, &[]).unwrap_or_else(|error| {
+        invert_identified_rho_hessian(&a, 0, &gradient, None, &[], &[]).unwrap_or_else(|error| {
             panic!("certificate accepted {spectrum:?} but the correction refused it: {error}")
         });
     }
@@ -394,7 +348,7 @@ fn deflatable_fixture(
 #[test]
 fn without_the_assembly_measurement_the_knife_edge_curvature_refuses_2748() {
     let (hessian, gradient, _invariance) = deflatable_fixture(1.0e-8, 1.0e-7, 1.0e-9);
-    let error = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[])
+    let error = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[], &[])
         .expect_err("with no measured assembly error this direction is judged and refused");
     assert!(
         error.contains("negative curvature"),
@@ -423,29 +377,18 @@ fn the_assembly_s_own_exactly_zero_identity_resolves_the_knife_edge_2748() {
         "the invariance residual must recover the injected assembly error; got {measured:.6e}"
     );
 
-    let inverted = invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[])
-        .expect("a curvature inside the assembly's own measured error is unresolved, not refuted");
+    let inverted =
+        invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[], &[]).expect("a curvature inside the assembly's own measured error is unresolved, not refuted");
     // One direction deflated (the invariance) and one unresolved (the -1e-8),
     // leaving exactly the `a = 1.0` direction identified and invertible.
     assert_eq!(
-        inverted.active_rank, 1,
+        inverted.root.ncols(),
+        1,
         "only the well-resolved direction may be inverted; classes = {:?}",
         inverted.classifications
     );
-    assert!(
-        inverted.used_structural_pseudoinverse,
-        "an unresolved direction must route through the structural pseudoinverse"
-    );
-    assert!(
-        inverted
-            .classifications
-            .iter()
-            .filter(|class| !matches!(class, EigenClassification::Active))
-            .count()
-            == 2,
-        "the deflated and the unresolved direction are both non-active; got {:?}",
-        inverted.classifications
-    );
+    assert_eq!(count(&inverted, EigenClassification::StructuralZero), 1);
+    assert_eq!(count(&inverted, EigenClassification::UnresolvableCurvature), 1);
 }
 
 /// The control that keeps the repair from being a licence. Same construction,
@@ -455,7 +398,7 @@ fn the_assembly_s_own_exactly_zero_identity_resolves_the_knife_edge_2748() {
 #[test]
 fn curvature_above_the_measured_assembly_error_still_refuses_2748() {
     let (hessian, gradient, invariance) = deflatable_fixture(1.0e-6, 1.0e-7, 1.0e-9);
-    let error = invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[])
+    let error = invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[], &[])
         .expect_err("a curvature above the measured assembly error is a real contradiction");
     assert!(
         error.contains("negative curvature"),
@@ -474,7 +417,7 @@ fn curvature_above_the_measured_assembly_error_still_refuses_2748() {
 #[test]
 fn a_real_saddle_is_ten_orders_outside_the_measured_resolution_2748() {
     let (hessian, gradient, invariance) = deflatable_fixture(1.6e3, 1.0e-7, 1.0e-9);
-    let error = invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[])
+    let error = invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[], &[])
         .expect_err("a 1.6e3 saddle must refuse whatever the assembly's error is");
     assert!(
         error.contains("negative curvature"),
@@ -518,14 +461,13 @@ fn the_chain_rule_term_and_the_resolution_are_added_not_maxed_2748() {
          lambda_min(H + diag|g|) = {minimum:.6e}"
     );
 
-    invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[]).unwrap_or_else(
-        |error| {
+    invert_identified_rho_hessian(&hessian, 1, &gradient, Some(&invariance), &[], &[])
+        .unwrap_or_else(|error| {
             panic!(
                 "the certificate accepted this point at its measured resolution and the \
                  correction refused it: {error}"
             )
-        },
-    );
+        });
 }
 
 /// An outer certificate carrying `curvature` and `curvature_floor`, stationary
@@ -582,7 +524,7 @@ fn a_psd_verdict_taken_at_its_shift_travels_to_the_correction_1561() {
     );
 
     // Control: judged without the verdict's standard, the direction is refused.
-    let refused = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[])
+    let refused = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[], &[])
         .expect_err("with only the eigensolver's resolution this direction is refused");
     assert!(
         refused.contains("negative curvature"),
@@ -593,23 +535,24 @@ fn a_psd_verdict_taken_at_its_shift_travels_to_the_correction_1561() {
         crate::model_types::CurvatureEvidence::Measured { psd: true },
         Some(clearance),
     );
-    let shift = super::optimizer::certificate_curvature_verdict_resolution(Some(&certificate))
+    let shift = super::optimizer::inference::certificate_curvature_verdict_resolution(Some(&certificate))
         .expect("a PSD verdict decided at a shift publishes that shift");
     assert_eq!(shift, clearance.decided_at_resolution);
     let forwarded = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
         "outer-certificate curvature-verdict shift (the resolution its own PSD test was decided at)",
         shift,
     )];
-    let inverse = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &forwarded)
+    let inverse = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[], &forwarded)
         .unwrap_or_else(|error| {
             panic!("the certificate accepted this point and the correction refused it: {error}")
         });
-    assert_eq!(inverse.active_rank, 3);
+    assert_eq!(inverse.root.ncols(), 3);
     assert_eq!(
-        inverse.unresolvable_curvature, 1,
+        count(&inverse, EigenClassification::UnresolvableCurvature),
+        1,
         "the admitted direction is excused by the verdict's resolution, not inverted"
     );
-    assert!(inverse.inverse.iter().all(|value| value.is_finite()));
+    assert!(inverse.inverse().iter().all(|value| value.is_finite()));
 }
 
 /// Which verdicts publish a standard for the correction to honour (#2748,
@@ -617,7 +560,7 @@ fn a_psd_verdict_taken_at_its_shift_travels_to_the_correction_1561() {
 #[test]
 fn only_a_cleared_measured_verdict_publishes_its_shift_1561() {
     use crate::model_types::{CurvatureEvidence, CurvatureFloorClearance};
-    use super::optimizer::certificate_curvature_verdict_resolution as publish;
+    use super::optimizer::inference::certificate_curvature_verdict_resolution as publish;
 
     let cleared = CurvatureFloorClearance {
         interior_min_eigenvalue: -0.05,
@@ -692,7 +635,7 @@ fn a_criterion_contradicted_direction_travels_to_the_correction_1561() {
     );
 
     // Control: judged with only the eigensolver's resolution, the direction is refused.
-    let refused = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[])
+    let refused = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[], &[])
         .expect_err("with only the eigensolver's resolution this direction is refused");
     assert!(
         refused.contains("negative curvature"),
@@ -702,10 +645,10 @@ fn a_criterion_contradicted_direction_travels_to_the_correction_1561() {
     // The withdrawn verdict carries no floor, so the #2748 channel forwards nothing.
     let certificate = certificate_with(CurvatureEvidence::CriterionContradicted, None);
     assert_eq!(
-        super::optimizer::certificate_curvature_verdict_resolution(Some(&certificate)),
+        super::optimizer::inference::certificate_curvature_verdict_resolution(Some(&certificate)),
         None
     );
-    let falsified = super::optimizer::certificate_contradicted_curvature_error(
+    let falsified = super::optimizer::inference::certificate_contradicted_curvature_error(
         Some(&certificate),
         Some(&hessian),
         None,
@@ -721,26 +664,27 @@ fn a_criterion_contradicted_direction_travels_to_the_correction_1561() {
         "criterion-contradicted negative curvature |lambda_min| of the certificate's judged rho-Hessian",
         falsified,
     )];
-    let inverse = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &forwarded)
+    let inverse = invert_identified_rho_hessian(&hessian, 0, &gradient, None, &[], &forwarded)
         .unwrap_or_else(|error| {
             panic!("the outer loop accepted this point and the correction refused it: {error}")
         });
-    assert_eq!(inverse.active_rank, 2);
+    assert_eq!(inverse.root.ncols(), 2);
     // The resolution is the forwarded |λ_min| itself, so rounding decides which
     // of the two excluded classes σ lands in; either way it is not inverted.
     assert_eq!(
-        inverse.unresolvable_curvature + inverse.below_gradient_floor,
+        count(&inverse, EigenClassification::UnresolvableCurvature)
+            + count(&inverse, EigenClassification::BelowGradientFloor),
         1,
         "the contradicted direction is excluded from the inverse, not inverted"
     );
-    assert!(inverse.inverse.iter().all(|value| value.is_finite()));
+    assert!(inverse.inverse().iter().all(|value| value.is_finite()));
 }
 
 /// Which verdicts publish a falsified curvature (#1561): a contradicted verdict
 /// whose judged block still reports a negative eigenvalue, and nothing else.
 #[test]
 fn only_a_contradicted_verdict_publishes_its_falsified_curvature_1561() {
-    use super::optimizer::certificate_contradicted_curvature_error as publish;
+    use super::optimizer::inference::certificate_contradicted_curvature_error as publish;
     use crate::model_types::{CurvatureEvidence, CurvatureFloorClearance};
 
     let (indefinite, _q) = build_with_spectrum(&[0.4, 0.05, -1.651e-6]);
@@ -823,48 +767,30 @@ fn railed_coordinate_is_excluded_from_the_verdict_instead_of_refusing_everything
 
     // Judged on the full matrix, the railed axis's negative curvature refuses
     // the WHOLE inverse: every direction loses its variance over one boundary
-    // coordinate. This is the loss the railed entry point exists to remove.
-    let full = invert_identified_rho_hessian(&h, 0, &no_gradient(), None, &[]);
+    // coordinate.
+    let full = invert_identified_rho_hessian(&h, 0, &no_gradient(), None, &[], &[]);
     assert!(
         full.as_ref().is_err_and(|error| error.contains("negative curvature")),
         "the full-matrix verdict must see the railed axis's negative curvature: {full:?}"
     );
 
     // Judged off the railed coordinate, as the outer certificate judged it.
-    // Duplicated indices are one rail.
-    let inv = invert_identified_rho_hessian_off_railed(&h, 0, &no_gradient(), None, &[3, 3], &[])
+    let inv = invert_identified_rho_hessian(&h, 0, &no_gradient(), None, &[3], &[])
         .expect("the interior face is SPD, so the correction exists");
-    assert_eq!(inv.railed, 1);
-    assert_eq!(inv.active_rank, 3);
-    assert_eq!(inv.structural_zero, 0);
-    assert_eq!(inv.below_gradient_floor, 0);
-    assert_eq!(inv.unresolvable_curvature, 0);
-    assert!(inv.used_structural_pseudoinverse);
-    let railed_directions: Vec<usize> = inv
-        .classifications
-        .iter()
-        .enumerate()
-        .filter_map(|(index, class)| {
-            matches!(class, EigenClassification::Railed).then_some(index)
-        })
-        .collect();
-    assert_eq!(railed_directions.len(), 1);
-    let railed_direction = railed_directions[0];
-    assert_eq!(
-        inv.eigenvalues[railed_direction],
-        h[[3, 3]],
-        "the railed curvature is reported as measured, never judged"
-    );
-    assert_eq!(inv.eigenvectors[[3, railed_direction]], 1.0);
-
+    assert_eq!(count(&inv, EigenClassification::Railed), 1);
+    assert_eq!(inv.root.ncols(), 3);
+    assert_eq!(count(&inv, EigenClassification::StructuralZero), 0);
+    assert_eq!(count(&inv, EigenClassification::BelowGradientFloor), 0);
+    assert_eq!(count(&inv, EigenClassification::UnresolvableCurvature), 0);
     // Zero variance along the railed axis — exact, since `J e_k = 0` there —
     // and the interior block is the inverse of the interior sub-Hessian.
+    let inverse = inv.inverse();
     for k in 0..4 {
-        assert_eq!(inv.inverse[[3, k]], 0.0);
-        assert_eq!(inv.inverse[[k, 3]], 0.0);
+        assert_eq!(inverse[[3, k]], 0.0);
+        assert_eq!(inverse[[k, 3]], 0.0);
     }
     let interior = h.slice(ndarray::s![..3, ..3]).to_owned();
-    let product = interior.dot(&inv.inverse.slice(ndarray::s![..3, ..3]));
+    let product = interior.dot(&inverse.slice(ndarray::s![..3, ..3]));
     for r in 0..3 {
         for c in 0..3 {
             let expected = if r == c { 1.0 } else { 0.0 };
@@ -878,20 +804,9 @@ fn railed_coordinate_is_excluded_from_the_verdict_instead_of_refusing_everything
 }
 
 #[test]
-fn empty_rail_set_is_the_unrailed_inverse_bit_for_bit() {
-    let (a, _) = build_with_spectrum(&[10.0, 5.0, 2.0, 0.0]);
-    let plain = invert_identified_rho_hessian(&a, 1, &no_gradient(), None, &[]).expect("plain");
-    let railed = invert_identified_rho_hessian_off_railed(&a, 1, &no_gradient(), None, &[], &[])
-        .expect("off-railed with no rail");
-    assert_eq!(plain.inverse, railed.inverse);
-    assert_eq!(plain.classifications, railed.classifications);
-    assert_eq!(railed.railed, 0);
-}
-
-#[test]
 fn every_coordinate_railed_carries_no_rho_variance() {
     let h = interior_spd_with_railed_last_coordinate();
-    let inv = invert_identified_rho_hessian_off_railed(
+    let inv = invert_identified_rho_hessian(
         &h,
         0,
         &no_gradient(),
@@ -900,22 +815,9 @@ fn every_coordinate_railed_carries_no_rho_variance() {
         &[],
     )
     .expect("nothing is judged, so nothing can be refused");
-    assert_eq!(inv.railed, 4);
-    assert_eq!(inv.active_rank, 0);
-    assert!(inv.inverse.iter().all(|value| *value == 0.0));
-    assert!(
-        inv.classifications
-            .iter()
-            .all(|class| matches!(class, EigenClassification::Railed))
-    );
-}
-
-#[test]
-fn railed_coordinate_outside_the_hessian_is_an_input_error() {
-    let h = interior_spd_with_railed_last_coordinate();
-    let error = invert_identified_rho_hessian_off_railed(&h, 0, &no_gradient(), None, &[4], &[])
-        .unwrap_err();
-    assert!(error.contains("outside"), "{error}");
+    assert_eq!(count(&inv, EigenClassification::Railed), 4);
+    assert_eq!(inv.root.ncols(), 0);
+    assert!(inv.inverse().iter().all(|value| *value == 0.0));
 }
 
 #[test]
@@ -933,7 +835,7 @@ fn railed_coordinate_and_penalty_invariance_partition_the_rho_space() {
     let mut invariance = Array2::<f64>::zeros((4, 1));
     invariance[[0, 0]] = std::f64::consts::FRAC_1_SQRT_2;
     invariance[[1, 0]] = -std::f64::consts::FRAC_1_SQRT_2;
-    let inv = invert_identified_rho_hessian_off_railed(
+    let inv = invert_identified_rho_hessian(
         &h,
         1,
         &no_gradient(),
@@ -942,19 +844,19 @@ fn railed_coordinate_and_penalty_invariance_partition_the_rho_space() {
         &[],
     )
     .expect("invariance deflated, rail excluded, remainder SPD");
-    assert_eq!(inv.structural_zero, 1);
-    assert_eq!(inv.railed, 1);
-    assert_eq!(inv.active_rank, 2);
+    assert_eq!(count(&inv, EigenClassification::StructuralZero), 1);
+    assert_eq!(count(&inv, EigenClassification::Railed), 1);
+    assert_eq!(inv.root.ncols(), 2);
+    let inverse = inv.inverse();
     for k in 0..4 {
-        assert_eq!(inv.inverse[[3, k]], 0.0);
+        assert_eq!(inverse[[3, k]], 0.0);
     }
     // `V_ρ` on the resolved directions: `(e_0 + e_1)/√2` has curvature 4 and
     // `e_2` has curvature 3.
-    assert!((inv.inverse[[2, 2]] - 1.0 / 3.0).abs() < 1e-12);
+    assert!((inverse[[2, 2]] - 1.0 / 3.0).abs() < 1e-12);
     let s = std::f64::consts::FRAC_1_SQRT_2;
-    let along_sum = s * s * (inv.inverse[[0, 0]] + 2.0 * inv.inverse[[0, 1]] + inv.inverse[[1, 1]]);
+    let along_sum = s * s * (inverse[[0, 0]] + 2.0 * inverse[[0, 1]] + inverse[[1, 1]]);
     assert!((along_sum - 0.25).abs() < 1e-12, "{along_sum}");
-    let along_invariance =
-        s * s * (inv.inverse[[0, 0]] - 2.0 * inv.inverse[[0, 1]] + inv.inverse[[1, 1]]);
+    let along_invariance = s * s * (inverse[[0, 0]] - 2.0 * inverse[[0, 1]] + inverse[[1, 1]]);
     assert!(along_invariance.abs() < 1e-12, "{along_invariance}");
 }

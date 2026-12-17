@@ -1,341 +1,184 @@
-//! Solver-side rows of the generic variance × link cells
-//! ([`gam_problem::GenericEdmCell`]): the cells of the exponential-dispersion
-//! families with no hand-written kernel (identity-Poisson, log-Gaussian,
-//! sqrt links, the reciprocal links off their canonical family, log-binomial
-//! relative risk, …).
+//! Rows of the exponential-dispersion families under a link that has no
+//! dedicated kernel: the reciprocal links, the square root, identity-Poisson,
+//! log-Gaussian, the log-binomial relative risk, …
 //!
-//! Every quantity here is read off [`gam_math::edm_row::EdmRow`], which
-//! composes the family's variance-function jet with the link's inverse-link
-//! jet once, as a [`gam_math::jet_tower::RowProgram`], so the Fisher working
-//! state, the observed information and its η-derivatives are exact.
+//! Every quantity is read off [`gam_math::edm_row::EdmRow`], which composes the
+//! variance function with the inverse link once, so the Fisher working state,
+//! the observed information and their `η`-derivatives are exact.
 //!
-//! A cell whose mean map leaves the family's mean domain carries the
-//! feasibility set [`LikelihoodSpec::eta_feasibility`]. A row outside it
-//! reports [`EstimationError::InverseLinkDomainViolation`], which the inner
-//! solver classifies as an infeasible trial step and damps (step-halving back
-//! into the set) — `η` is never projected and `μ` never floored, so every
-//! accepted iterate evaluates the exact likelihood.
+//! A row whose `η` leaves the cell's feasible half-line reports
+//! [`EstimationError::InverseLinkDomainViolation`], which the inner solver damps
+//! as an infeasible trial step. `η` is never projected and `μ` never floored.
 
 use super::*;
 use gam_math::edm_row::{EdmRow, EdmVariance};
 use gam_problem::EtaFeasibility;
-pub(crate) use gam_problem::GenericEdmCell;
 
-/// The variance function of a generic cell's response.
-#[inline]
-pub(crate) fn generic_edm_variance(cell: GenericEdmCell) -> EdmVariance {
-    match cell {
-        GenericEdmCell::GaussianLog
-        | GenericEdmCell::GaussianSqrt
-        | GenericEdmCell::GaussianInverseSquared => EdmVariance::Gaussian,
-        GenericEdmCell::PoissonIdentity
-        | GenericEdmCell::PoissonSqrt
-        | GenericEdmCell::PoissonInverse
-        | GenericEdmCell::PoissonInverseSquared => EdmVariance::Poisson,
-        GenericEdmCell::GammaIdentity
-        | GenericEdmCell::GammaSqrt
-        | GenericEdmCell::GammaInverseSquared => EdmVariance::Gamma,
-        GenericEdmCell::InverseGaussianIdentity
-        | GenericEdmCell::InverseGaussianSqrt
-        | GenericEdmCell::InverseGaussianInverse => EdmVariance::InverseGaussian,
-        GenericEdmCell::BinomialLog => EdmVariance::Bernoulli,
+/// A variance function composed with a link of the power/log ladder.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EdmCell {
+    pub(crate) variance: EdmVariance,
+    pub(crate) link: StandardLink,
+    pub(crate) feasibility: EtaFeasibility,
+}
+
+impl EdmCell {
+    /// The cell of a family and link served here, or `None` for a pair with a
+    /// dedicated kernel.
+    #[inline]
+    pub(crate) fn classify(response: &ResponseFamily, inverse_link: &InverseLink) -> Option<Self> {
+        use EtaFeasibility::{Negative, Positive, Unrestricted};
+        use StandardLink::{Identity, Inverse, InverseSquared, Log, Sqrt};
+        let InverseLink::Standard(link) = *inverse_link else {
+            return None;
+        };
+        let (variance, feasibility) = match (response, link) {
+            (ResponseFamily::Gaussian, Log) => (EdmVariance::Gaussian, Unrestricted),
+            (ResponseFamily::Gaussian, Sqrt | Inverse | InverseSquared) => {
+                (EdmVariance::Gaussian, Positive)
+            }
+            (ResponseFamily::Poisson, Identity | Sqrt | Inverse | InverseSquared) => {
+                (EdmVariance::Poisson, Positive)
+            }
+            (ResponseFamily::Gamma, Identity | Sqrt | Inverse | InverseSquared) => {
+                (EdmVariance::Gamma, Positive)
+            }
+            (ResponseFamily::InverseGaussian, Identity | Sqrt | Inverse | InverseSquared) => {
+                (EdmVariance::InverseGaussian, Positive)
+            }
+            (ResponseFamily::Binomial, Log) => (EdmVariance::Bernoulli, Negative),
+            _ => return None,
+        };
+        Some(Self { variance, link, feasibility })
+    }
+
+    /// One row at a feasible `η`, with likelihood scale `s = w/φ`.
+    #[inline]
+    fn row(self, row: usize, y: f64, eta: f64, scale: f64) -> Result<EdmRow, EstimationError> {
+        if !self.feasibility.admits(eta) {
+            let (lower, upper) = self.feasibility.interval();
+            return Err(EstimationError::InverseLinkDomainViolation {
+                link: self.link.name(),
+                eta,
+                lower: lower.max(-f64::MAX),
+                upper: upper.min(f64::MAX),
+            });
+        }
+        let link: [f64; 6] = crate::mixture_link::standard_ladder_link_jet6(self.link, eta)
+            .expect("every cell's link is on the power/log ladder")?;
+        // The one saturating mean here is the relative risk `μ = e^η < 1`.
+        let one_minus_mu = match self.variance {
+            EdmVariance::Bernoulli => -eta.exp_m1(),
+            _ => 1.0 - link[0],
+        };
+        if !self.variance.mean_in_domain(link[0], one_minus_mu) || !link.iter().all(|v| v.is_finite()) {
+            return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                row,
+                "generic-link mean",
+                eta,
+                link[0],
+            ));
+        }
+        Ok(EdmRow { variance: self.variance, y, scale, eta, link, one_minus_mu })
+    }
+
+    fn tower_error(self, row: usize, message: String) -> EstimationError {
+        EstimationError::InvalidInput(format!(
+            "{:?}-{} tower at row {row}: {message}",
+            self.variance,
+            self.link.name()
+        ))
+    }
+
+    /// Fisher row: `W = w h′²/(φ V(μ))`, `z = η + (y − μ)/h′`.
+    pub(crate) fn fisher_row(
+        self,
+        phi: f64,
+        row: usize,
+        y: f64,
+        eta: f64,
+        prior_weight: f64,
+    ) -> Result<WorkingRow, EstimationError> {
+        let edm = self.row(row, y, eta, prior_weight / phi)?;
+        let [mu, h1, h2, h3, ..] = edm.link;
+        let link = [h1, h2, h3];
+        if prior_weight == 0.0 {
+            return Ok(WorkingRow::weightless(eta, mu, link));
+        }
+        certify_edm_response(self.variance, row, eta, y)?;
+        if h1 == 0.0 {
+            return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "dmu/deta", eta, h1));
+        }
+        let fisher = edm.fisher_tower().map_err(|message| self.tower_error(row, message))?;
+        Ok(WorkingRow {
+            mu,
+            weight: positive_row_value(row, "Fisher weight", eta, fisher.w)?,
+            z: finite_row_value(row, "working response", eta, eta + edm.residual() / h1)?,
+            c: finite_row_value(row, "dW/deta", eta, fisher.c)?,
+            d: finite_row_value(row, "d2W/deta2", eta, fisher.d)?,
+            link,
+        })
+    }
+
+    /// `[W, W′, W″, W‴]` of the observed information `W = −ℓ″`.
+    pub(crate) fn observed_row(
+        self,
+        phi: f64,
+        row: usize,
+        y: f64,
+        eta: f64,
+        prior_weight: f64,
+    ) -> Result<[f64; 4], EstimationError> {
+        certify_edm_response(self.variance, row, eta, y)?;
+        let tower = self
+            .row(row, y, eta, prior_weight / phi)?
+            .observed_tower()
+            .map_err(|message| self.tower_error(row, message))?;
+        Ok([tower.w, tower.c, tower.d, tower.e])
+    }
+
+    /// Half-deviance `½ w d(y, μ)` and its `η`-score `w (μ − y) h′/V(μ)`.
+    pub(crate) fn deviance_row(
+        self,
+        row: usize,
+        y: f64,
+        eta: f64,
+        weight: f64,
+    ) -> Result<(f64, f64), EstimationError> {
+        certify_edm_response(self.variance, row, eta, y)?;
+        let edm = self.row(row, y, eta, weight)?;
+        let [mu, h1, ..] = edm.link;
+        let variance = self.variance.jet(mu, edm.one_minus_mu)[0];
+        let half = finite_row_value(row, "generic-link half-deviance", eta, 0.5 * weight * edm.unit_deviance())?;
+        let score = finite_row_value(row, "generic-link eta score", eta, -weight * edm.residual() * (h1 / variance))?;
+        Ok((half, score))
+    }
+
+    /// The mean at a feasible `η`.
+    #[inline]
+    pub(crate) fn mean(self, row: usize, eta: f64) -> Result<f64, EstimationError> {
+        self.row(row, f64::NAN, eta, 1.0).map(|edm| edm.mu())
     }
 }
 
-/// The feasibility set of a generic cell, `η ∈ (lower, upper)`.
+/// The response support of an exponential-dispersion family.
 #[inline]
-pub(crate) fn generic_edm_feasibility(cell: GenericEdmCell) -> EtaFeasibility {
-    LikelihoodSpec::new(generic_edm_response(cell), InverseLink::Standard(cell.link()))
-        .eta_feasibility()
-}
-
-#[inline]
-fn generic_edm_response(cell: GenericEdmCell) -> ResponseFamily {
-    match generic_edm_variance(cell) {
-        EdmVariance::Gaussian => ResponseFamily::Gaussian,
-        EdmVariance::Poisson => ResponseFamily::Poisson,
-        EdmVariance::Gamma => ResponseFamily::Gamma,
-        EdmVariance::InverseGaussian => ResponseFamily::InverseGaussian,
-        EdmVariance::Bernoulli => ResponseFamily::Binomial,
-    }
-}
-
-/// Reject `η` outside the cell's feasibility set as a recoverable domain
-/// violation.
-#[inline]
-pub(crate) fn require_generic_edm_feasible(
-    cell: GenericEdmCell,
-    eta: f64,
-) -> Result<(), EstimationError> {
-    let feasibility = generic_edm_feasibility(cell);
-    if feasibility.admits(eta) {
-        return Ok(());
-    }
-    let (lower, upper) = feasibility.interval();
-    Err(EstimationError::InverseLinkDomainViolation {
-        link: cell.link().name(),
-        eta,
-        lower: lower.max(-f64::MAX),
-        upper: upper.min(f64::MAX),
-    })
-}
-
-/// The inverse-link stack `[h, …, h⁽⁵⁾]` and the complement `1 − μ` of a
-/// generic cell at a feasible `η`.
-#[inline]
-pub(crate) fn generic_edm_link_jet(
-    cell: GenericEdmCell,
-    row: usize,
-    eta: f64,
-) -> Result<([f64; 6], f64), EstimationError> {
-    require_generic_edm_feasible(cell, eta)?;
-    let link = crate::mixture_link::standard_ladder_link_jet6(cell.link(), eta)
-        .expect("every generic cell's link is on the power/log ladder")?;
-    // The one saturating mean here is the relative-risk `μ = e^η < 1`, whose
-    // complement is formed without cancellation.
-    let one_minus_mu = match cell {
-        GenericEdmCell::BinomialLog => -eta.exp_m1(),
-        _ => 1.0 - link[0],
-    };
-    let variance = generic_edm_variance(cell);
-    if !variance.mean_in_domain(link[0], one_minus_mu) || !link.iter().all(|v| v.is_finite()) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "generic-link mean",
-            eta,
-            link[0],
-        ));
-    }
-    Ok((link, one_minus_mu))
-}
-
-/// The response support of a generic cell: finite for the Gaussian, an exact
-/// count for the Poisson, strictly positive for the Gamma and inverse
-/// Gaussian, a proportion in `[0, 1]` for the binomial.
-#[inline]
-pub(crate) fn certify_generic_edm_response(
-    cell: GenericEdmCell,
+pub(crate) fn certify_edm_response(
+    variance: EdmVariance,
     row: usize,
     eta: f64,
     y: f64,
 ) -> Result<(), EstimationError> {
-    let (in_support, quantity) = match generic_edm_variance(cell) {
+    let (in_support, quantity) = match variance {
         EdmVariance::Gaussian => (y.is_finite(), "Gaussian response"),
         EdmVariance::Poisson => (gam_problem::is_poisson_response(y), "Poisson response"),
         EdmVariance::Gamma => (y.is_finite() && y > 0.0, "Gamma response"),
         EdmVariance::InverseGaussian => (y.is_finite() && y > 0.0, "inverse-Gaussian response"),
-        EdmVariance::Bernoulli => (y.is_finite() && (0.0..=1.0).contains(&y), "binomial response"),
+        EdmVariance::Bernoulli => ((0.0..=1.0).contains(&y), "binomial response"),
     };
     if in_support {
         Ok(())
     } else {
         Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, y))
     }
-}
-
-/// One certified generic row with likelihood scale `s = w/φ`.
-#[inline]
-pub(crate) fn generic_edm_row(
-    cell: GenericEdmCell,
-    row: usize,
-    y: f64,
-    eta: f64,
-    scale: f64,
-) -> Result<EdmRow, EstimationError> {
-    let (link, one_minus_mu) = generic_edm_link_jet(cell, row, eta)?;
-    Ok(EdmRow {
-        variance: generic_edm_variance(cell),
-        y,
-        scale,
-        eta,
-        link,
-        one_minus_mu,
-    })
-}
-
-#[inline]
-fn certify_prior_weight(row: usize, eta: f64, prior_weight: f64) -> Result<(), EstimationError> {
-    if prior_weight.is_finite() && prior_weight >= 0.0 {
-        Ok(())
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, "prior weight", eta, prior_weight))
-    }
-}
-
-#[inline]
-fn certify_generic_dispersion(phi: f64) -> Result<(), EstimationError> {
-    if phi.is_finite() && phi > 0.0 {
-        Ok(())
-    } else {
-        crate::bail_invalid_estim!("dispersion phi must be finite and > 0; got {phi}")
-    }
-}
-
-#[inline]
-fn finite_generic_value(row: usize, quantity: &'static str, eta: f64, value: f64) -> Result<f64, EstimationError> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, value))
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct GenericFisherRow {
-    mu: f64,
-    weight: f64,
-    z: f64,
-    c: f64,
-    d: f64,
-    h1: f64,
-    h2: f64,
-    h3: f64,
-}
-
-fn generic_fisher_row(
-    cell: GenericEdmCell,
-    phi: f64,
-    row: usize,
-    y: Option<f64>,
-    eta: f64,
-    prior_weight: f64,
-) -> Result<GenericFisherRow, EstimationError> {
-    certify_prior_weight(row, eta, prior_weight)?;
-    let (link, one_minus_mu) = generic_edm_link_jet(cell, row, eta)?;
-    let [mu, h1, h2, h3, ..] = link;
-    if prior_weight == 0.0 {
-        return Ok(GenericFisherRow { mu, weight: 0.0, z: eta, c: 0.0, d: 0.0, h1, h2, h3 });
-    }
-    if h1 == 0.0 {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "dmu/deta", eta, h1));
-    }
-    let edm = EdmRow {
-        variance: generic_edm_variance(cell),
-        y: y.unwrap_or(mu),
-        scale: prior_weight / phi,
-        eta,
-        link,
-        one_minus_mu,
-    };
-    let fisher = edm.fisher_tower().map_err(|message| {
-        EstimationError::InvalidInput(format!("{} Fisher tower at row {row}: {message}", cell.name()))
-    })?;
-    let weight = finite_generic_value(row, "Fisher weight", eta, fisher.w)?;
-    let c = finite_generic_value(row, "dW/deta", eta, fisher.c)?;
-    let d = finite_generic_value(row, "d2W/deta2", eta, fisher.d)?;
-    let z = match y {
-        Some(y) => {
-            certify_generic_edm_response(cell, row, eta, y)?;
-            finite_generic_value(row, "working response", eta, eta + edm.residual() / h1)?
-        }
-        None => eta,
-    };
-    Ok(GenericFisherRow { mu, weight, z, c, d, h1, h2, h3 })
-}
-
-/// Fisher working state of a generic cell: exact `μ`, Fisher weight
-/// `W = w h′²/(φ V(μ))`, working response `z = η + (y − μ)/h′`, and the
-/// optional curvature/link-jet carriers. Every row is certified before any
-/// output buffer is written.
-pub(crate) fn write_generic_edm_working_state(
-    cell: GenericEdmCell,
-    phi: f64,
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) -> Result<(), EstimationError> {
-    certify_generic_dispersion(phi)?;
-    let rows: Vec<GenericFisherRow> = super::par_certified_rows(eta.len(), |i| {
-        generic_fisher_row(cell, phi, i, Some(y[i]), eta[i], priorweights[i])
-    })?;
-    for (i, row) in rows.iter().enumerate() {
-        mu[i] = row.mu;
-        weights[i] = row.weight;
-        z[i] = row.z;
-    }
-    if let Some(derivs) = derivatives {
-        scatter_generic_curvature(&rows, derivs);
-    }
-    Ok(())
-}
-
-/// The curvature carriers of [`write_generic_edm_working_state`] alone, for
-/// outer-derivative reconstruction.
-pub(crate) fn write_generic_edm_eta_curvature(
-    cell: GenericEdmCell,
-    phi: f64,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    buffers: WorkingDerivativeBuffersMut<'_>,
-) -> Result<(), EstimationError> {
-    certify_generic_dispersion(phi)?;
-    let rows: Vec<GenericFisherRow> = super::par_certified_rows(eta.len(), |i| {
-        generic_fisher_row(cell, phi, i, None, eta[i], priorweights[i])
-    })?;
-    scatter_generic_curvature(&rows, buffers);
-    Ok(())
-}
-
-fn scatter_generic_curvature(rows: &[GenericFisherRow], buffers: WorkingDerivativeBuffersMut<'_>) {
-    for (i, row) in rows.iter().enumerate() {
-        buffers.c[i] = row.c;
-        buffers.d[i] = row.d;
-        buffers.dmu_deta[i] = row.h1;
-        buffers.d2mu_deta2[i] = row.h2;
-        buffers.d3mu_deta3[i] = row.h3;
-    }
-}
-
-/// The observed information `W_obs = −ℓ″` of one generic row and its first
-/// two η-derivatives, from one dense evaluation of the score program.
-pub(crate) fn generic_edm_observed_weight_jet(
-    cell: GenericEdmCell,
-    phi: f64,
-    row: usize,
-    y: f64,
-    eta: f64,
-    prior_weight: f64,
-) -> Result<(f64, f64, f64), EstimationError> {
-    certify_prior_weight(row, eta, prior_weight)?;
-    if prior_weight == 0.0 {
-        return Ok((0.0, 0.0, 0.0));
-    }
-    certify_generic_edm_response(cell, row, eta, y)?;
-    let edm = generic_edm_row(cell, row, y, eta, prior_weight / phi)?;
-    let tower = edm.observed_tower().map_err(|message| {
-        EstimationError::InvalidInput(format!("{} observed tower at row {row}: {message}", cell.name()))
-    })?;
-    Ok((
-        finite_generic_value(row, "observed Hessian weight", eta, tower.w)?,
-        finite_generic_value(row, "observed Hessian dW/deta", eta, tower.c)?,
-        finite_generic_value(row, "observed Hessian d2W/deta2", eta, tower.d)?,
-    ))
-}
-
-/// Half unit deviance `½ w d(y, μ)` and its η-score `w (μ − y) h′/V(μ)` of one
-/// generic row on a measure weight `w`.
-pub(crate) fn generic_edm_deviance_row(
-    cell: GenericEdmCell,
-    row: usize,
-    y: f64,
-    eta: f64,
-    weight: f64,
-) -> Result<(f64, f64), EstimationError> {
-    certify_generic_edm_response(cell, row, eta, y)?;
-    let edm = generic_edm_row(cell, row, y, eta, weight)?;
-    let [mu, h1, ..] = edm.link;
-    let variance = generic_edm_variance(cell).jet(mu, edm.one_minus_mu)[0];
-    let half = finite_generic_value(row, "generic-link half-deviance", eta, 0.5 * weight * edm.unit_deviance())?;
-    let score = finite_generic_value(row, "generic-link eta score", eta, -weight * edm.residual() * (h1 / variance))?;
-    Ok((half, score))
-}
-
-/// The mean `μ = h(η)` of a generic row at a feasible `η`.
-#[inline]
-pub(crate) fn generic_edm_mean(cell: GenericEdmCell, row: usize, eta: f64) -> Result<f64, EstimationError> {
-    generic_edm_link_jet(cell, row, eta).map(|(link, _)| link[0])
 }

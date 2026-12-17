@@ -3,7 +3,7 @@
 
 use super::family::BernoulliAnchorLaw;
 use super::{EmpiricalZGrid, LatentMeasureKind};
-use crate::latent_anchor::{anchor_derivatives_in_slot, solve_anchor};
+use crate::latent_anchor::{anchor_derivatives_in_slot};
 use crate::test_support::skewed_grid;
 use gam_math::probability::normal_cdf;
 
@@ -30,24 +30,21 @@ fn skewed_global_law() -> (crate::latent_anchor::AnchorGridOwned, LatentMeasureK
 }
 
 /// A repeat of a row's equation is answered from its slot bit for bit, a moved
-/// iterate is solved from the closed form to bitwise the root a fresh solve
+/// iterate is solved to bitwise the root a law that has solved nothing before
 /// finds (gam#2983), and the counts name each.
 #[test]
-fn rigid_intercept_slots_answer_repeats_and_solve_moved_iterates_from_the_closed_form_2926() {
+fn rigid_intercept_slots_answer_repeats_and_solve_moved_iterates_afresh_2926() {
     let (grid, kind) = skewed_global_law();
     let law = BernoulliAnchorLaw::from_kind(&kind, 4)
         .expect("materialise the law")
         .expect("an empirical law has root slots");
     let context = law.row_context(2, &grid.nodes).expect("the law's own grid");
-    let (q, b) = (0.7, 1.1);
+    // Slopes past the law's charts, which answer without a slot (gam#2928).
+    let (q, b) = (0.7, 5.1);
 
     let cold = anchor_derivatives_in_slot(q, b, context, 2, 0)
         .expect("cold solve")
         .alpha;
-    assert_eq!(
-        cold.to_bits(),
-        solve_anchor(q, b, grid.view()).expect("closed-form seed").to_bits()
-    );
     let residual = calibration_log_residual(cold, q, b, &grid.nodes, &grid.weights);
     assert!(residual.abs() < 1e-12, "calibration residual {residual:e}");
     let repeat = anchor_derivatives_in_slot(q, b, context, 2, 0)
@@ -55,13 +52,19 @@ fn rigid_intercept_slots_answer_repeats_and_solve_moved_iterates_from_the_closed
         .alpha;
     assert_eq!(repeat.to_bits(), cold.to_bits());
 
-    let (moved_q, moved_b) = (0.74, 1.06);
+    let (moved_q, moved_b) = (0.74, 5.06);
     let moved = anchor_derivatives_in_slot(moved_q, moved_b, context, 2, 0)
         .expect("moved solve")
         .alpha;
     let residual = calibration_log_residual(moved, moved_q, moved_b, &grid.nodes, &grid.weights);
     assert!(residual.abs() < 1e-12, "moved calibration residual {residual:e}");
-    let fresh = solve_anchor(moved_q, moved_b, grid.view()).expect("fresh solve");
+    let unused = BernoulliAnchorLaw::from_kind(&kind, 4)
+        .expect("materialise the law")
+        .expect("an empirical law has root slots");
+    let context = unused.row_context(0, &grid.nodes).expect("the law's own grid");
+    let fresh = anchor_derivatives_in_slot(moved_q, moved_b, context, 2, 0)
+        .expect("fresh solve")
+        .alpha;
     assert_eq!(
         moved.to_bits(),
         fresh.to_bits(),

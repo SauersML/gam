@@ -10,8 +10,7 @@ The naive implementation — look up `find_spec("gamfit").submodule_search_locat
 and glob those — has a subtle failure mode when:
 
 * the user has both a source checkout AND a pip-installed wheel of `gamfit`, and
-* sys.path is arranged so the source tree shadows the wheel (this is exactly
-  what `bench/fuzz_vs_mgcv.py` does via `sys.path.insert(0, str(ROOT))`).
+* sys.path is arranged so the source tree shadows the wheel.
 
 In that configuration the importer resolves `gamfit` to the source tree (a
 regular package with `__init__.py` and no compiled extension), so

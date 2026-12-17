@@ -1,0 +1,100 @@
+name: Speed
+
+# The speed benchmark (bench/speed) on a fresh release wheel: gam, mgcv and pyGAM on everyday
+# models. The report is the job summary. The weekly run publishes its measurements to
+# bench/gha_results/speed, and only when every step finished: a run that broke off or measured a
+# selection would replace the whole table by a part of it. Its files are in the artifact.
+# A shared runner measures times, it does not gate them: a fit over the time limit is a line in the
+# table. Only the last step can fail on a result: whether gam finds the known best smoothing does
+# not depend on the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: "Rows per data set, comma-separated"
+        default: "1000,10000,100000"
+      repeats:
+        description: "Data sets per case"
+        default: "3"
+      options:
+        description: "More options of bench/speed/run.py, for example: --only logistic --tools gam,mgcv_bam"
+        default: ""
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  speed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # build.rs reads the history of the files it guards
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-targets: "false"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bench/requirements.txt
+
+      - uses: ./.github/actions/setup-bench-r
+
+      - name: Install the tools
+        run: |
+          Rscript -e 'if (!requireNamespace("mgcv")) install.packages("mgcv", repos = "https://cloud.r-project.org")'
+          python -m pip install "maturin>=1.7,<2" -r bench/requirements.txt
+          maturin build --release -i python3 -o dist
+          python -m pip install dist/*.whl
+
+      - name: Measure
+        env:
+          ROWS: ${{ inputs.rows || '1000,10000,100000' }}
+          REPEATS: ${{ inputs.repeats || '3' }}
+          OPTIONS: ${{ inputs.options }}
+        run: |
+          mkdir -p results
+          read -ra options <<< "$OPTIONS"
+          python bench/speed/run.py --rows "$ROWS" --repeats "$REPEATS" --out results/speed.jsonl "${options[@]}"
+
+      - name: Measure the hard models
+        if: ${{ !cancelled() && !inputs.options }}
+        run: python bench/speed/run.py --hard --repeats 1 --tools gam,mgcv_gam --limit 120 --out results/hard.jsonl
+
+      - name: Report
+        if: always()
+        run: |
+          python bench/speed/run.py --report results/speed.jsonl > results/report.md
+          [ ! -f results/hard.jsonl ] || python bench/speed/run.py --report results/hard.jsonl | sed 's/^## /## Hard models: /' >> results/report.md
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speed
+          path: results
+
+      - uses: ./.github/actions/publish-gha-results
+        if: github.event_name == 'schedule'
+        with:
+          name: speed
+          files: results
+
+      - name: Look for the best smoothing where it is hard to find
+        if: ${{ !cancelled() && !inputs.options }}
+        run: |
+          set -o pipefail
+          python bench/speed/optima.py | tee -a "$GITHUB_STEP_SUMMARY"

@@ -105,9 +105,7 @@
 //! moment exact for the cell locations and carries the usual
 //! `O(diam²/ε²)` relative scale for smooth Gaussian-weighted functionals,
 //! not an estimand-preserving identity.
-//! The long-form home for the ladder and the substrate contracts is the
-//! frame notes (`docs/measure_jet_frame.md`); its §5 extrapolation pricing is
-//! `measure_jet_predict.rs`.
+//! `measure_jet_predict.rs` prices extrapolation.
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::prelude::*;
@@ -124,7 +122,6 @@ use super::{
     BasisMetadata, CenterStrategy, ConstructiveQuadratic, PenaltyCandidate, PenaltySource,
     filter_penalty_candidates, normalize_penalty, normalize_penalty_cross_psi_derivative,
     normalize_penaltywith_psi_derivatives, select_centers_by_strategy, stable_euclidean_norm,
-    trace_of_product,
 };
 
 /// Truncation radius of the Gaussian profile in units of the scale ε: weights
@@ -371,37 +368,6 @@ impl Default for MeasureJetBasisSpec {
 pub struct MeasureJetBand {
     pub eps: Vec<f64>,
     pub log_step: f64,
-}
-
-/// Householder vector `u` for the uniform sum-to-zero constraint: the
-/// reflection `H = I − 2uuᵀ` maps `c̄ = 1/√m·1` onto `e₁`, so columns 2..m
-/// of `H` are an orthonormal basis of `1⊥` — the same model space as the
-/// generic RRQR nullspace basis, but with O(rows·m) STRUCTURED application
-/// (`X·z = (X − 2(Xu)uᵀ) minus column 1`) instead of the O(rows·m²)
-/// constraint GEMM that the scale-smoke gate identified as the dominant
-/// build cost.
-pub(crate) fn householder_sum_to_zero_u(m: usize) -> Array1<f64> {
-    let c = 1.0 / (m as f64).sqrt();
-    let mut u = Array1::<f64>::from_elem(m, c);
-    u[0] -= 1.0;
-    let norm = u.dot(&u).sqrt();
-    u.mapv_inplace(|v| v / norm);
-    u
-}
-
-/// Materialize the Householder sum-to-zero basis `z` (m × (m−1)) — columns
-/// 2..m of `H = I − 2uuᵀ` — for the frozen-replay metadata. O(m²), built
-/// once per fit.
-pub(crate) fn householder_sum_to_zero_z(u: &Array1<f64>) -> Array2<f64> {
-    let m = u.len();
-    let mut z = Array2::<f64>::zeros((m, m - 1));
-    for j in 0..(m - 1) {
-        for i in 0..m {
-            let h = if i == j + 1 { 1.0 } else { 0.0 } - 2.0 * u[i] * u[j + 1];
-            z[(i, j)] = h;
-        }
-    }
-    z
 }
 
 /// Rank-revealing pseudo-inverse of a symmetric Gram.
@@ -664,14 +630,19 @@ fn pullback_center_form_log_length_cross(
 /// * the energy annihilates ambient-affine center values EXACTLY (the module's
 ///   no-mass / exact-affine-projection contract), so a coefficient whose center
 ///   values are `head_cc·b_head` — pure affine — is annihilated for EVERY `ℓ`;
-/// * the single-scale gauge restricts the representer block to `null(AᵀW K_cc)`,
+/// * the gauge restricts the representer block to `null(AᵀW K_cc)`,
 ///   so its center values are mass-orthogonal to the affine space. A nonzero
 ///   representer part therefore cannot land in the energy's null space:
 ///   `K_cc z_rbf b_rbf ∈ A ∩ A^⊥ = {0}` forces `z_rbf b_rbf = 0`.
 ///
-/// So `null(Primary) = { b : (z·b)|representer rows = 0 }` exactly, in the
+/// So the null space of the energy is `{ b : (z·b)|representer rows = 0 }`, in the
 /// fit-time chart AND in any composed frozen chart, because both statements are
 /// about `z` alone. Nothing here reads `ℓ`.
+///
+/// The energy of a single scale has this null space too, but can have a larger one: a scale
+/// whose neighborhoods do not reach across a gap between the centers lets the curve be a
+/// different straight line on each side. [`filter_penalty_candidates`] then keeps the larger
+/// space it measures. The widest scale ties all centers together.
 ///
 /// Without the declaration the topology is decided by a rank test on the
 /// pullback `kzᵀ Q kz`, whose numerical rank falls as the range grows and the
@@ -680,18 +651,15 @@ fn pullback_center_form_log_length_cross(
 /// the double-penalty ridge between outer trials — the `incremental realizer
 /// topology changed` abort, and the `#860` penalty-count desync class.
 ///
-/// Returns `None` in multiscale mode, where there is no affine head: the
-/// energy's null space is then a genuinely `ℓ`-dependent subspace of the
-/// representer block, and declaring an EMPTY frame would assert the opposite of
-/// the truth (that the Primary has no null space at all) and silently delete the
-/// null component. Measuring is the honest fallback there.
-fn measure_jet_primary_structural_null_frame(
+/// An empty frame says that the chart has absorbed every affine direction. That is the answer in
+/// a composed frozen chart where the parametric columns have taken the whole head, and it is the
+/// chart every ψ trial rebuilds in.
+fn measure_jet_structural_null_frame(
     z: &Array2<f64>,
     representer_count: usize,
-    head_rank: usize,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    if head_rank == 0 || representer_count == 0 || z.ncols() == 0 {
-        return Ok(None);
+) -> Result<Array2<f64>, BasisError> {
+    if z.ncols() == 0 {
+        return Ok(Array2::zeros((0, 0)));
     }
     // `rrqr_nullspace_basis(B)` returns `null(Bᵀ)`, so pass the transpose of the
     // representer rows to get the coefficient-space null vectors.
@@ -699,16 +667,7 @@ fn measure_jet_primary_structural_null_frame(
     let (frame, _) =
         rrqr_nullspace_basis(&representer_rows.t().to_owned())
             .map_err(BasisError::LinalgError)?;
-    // An EMPTY frame is a declaration, not a missing one: it says the chart has
-    // absorbed every affine-head direction, so the Primary has no null space
-    // here. That is the answer in a composed frozen chart, where the global
-    // parametric orthogonalization has already taken the head — and it is
-    // exactly the chart every ψ trial rebuilds in. Returning `None` there would
-    // send the topology decision back to the rank test the declaration exists
-    // to replace, reinstating the ℓ-dependence on the one path that cannot
-    // tolerate it. `None` is reserved for "this construction does not apply"
-    // (multiscale, no head).
-    Ok(Some(frame))
+    Ok(frame)
 }
 
 /// Fixed-rank constructive witness for the affine/null quadratic in center-value
@@ -938,10 +897,55 @@ struct RepresenterSectionChart {
     singular: Array1<f64>,
     /// The right singular vectors of `E` as COLUMNS, `q × q`.
     right: Array2<f64>,
-    /// The directions the retention bar keeps, in the transform's column order.
-    kept: Vec<usize>,
-    /// `sign/max(σ, floor)` for each kept column.
-    column_scales: Vec<f64>,
+    /// The directions the retention bar keeps, in the transform's column order, with the
+    /// sign each column carries.
+    kept: Vec<(usize, f64)>,
+    /// The spectral weight `g(σ²)` of every direction: `1/σ` above the damping floor,
+    /// `1/floor` below it, zero for a dropped direction.
+    weights: Vec<f64>,
+    /// The damping floor, infinite when the section passes through.
+    floor: f64,
+}
+
+impl RepresenterSectionChart {
+    /// Whether two directions lie on different branches of the weight: undamped, damped,
+    /// dropped. Their singular values then differ.
+    fn apart(&self, i: usize, j: usize) -> bool {
+        let undamped = |index: usize| self.singular[index] > self.floor;
+        undamped(i) != undamped(j) || (!undamped(i) && self.weights[i] != self.weights[j])
+    }
+
+    /// `g[λ_i, λ_j]`, the first divided difference of the weight over `λ = σ²`.
+    fn first_difference(&self, i: usize, j: usize) -> f64 {
+        let (a, b) = (self.singular[i], self.singular[j]);
+        if self.apart(i, j) {
+            (self.weights[i] - self.weights[j]) / ((a - b) * (a + b))
+        } else if a > self.floor {
+            -1.0 / (a * b * (a + b))
+        } else {
+            0.0
+        }
+    }
+
+    /// `g[λ_i, λ_l, λ_j]`. It is symmetric in its arguments, so when they span two branches
+    /// it is formed across a pair that is apart.
+    fn second_difference(&self, i: usize, l: usize, j: usize) -> f64 {
+        let across = |x: usize, y: usize, z: usize| {
+            let (high, low) = (self.singular[x], self.singular[z]);
+            (self.first_difference(x, y) - self.first_difference(y, z))
+                / ((high - low) * (high + low))
+        };
+        let (a, b, c) = (self.singular[i], self.singular[l], self.singular[j]);
+        if self.apart(i, j) {
+            across(i, l, j)
+        } else if self.apart(i, l) {
+            across(i, j, l)
+        } else if a > self.floor {
+            (a + b + c) / (a * b * c * (a + b) * (b + c) * (c + a))
+        } else {
+            0.0
+        }
+    }
 }
 
 fn representer_section_chart(
@@ -953,8 +957,9 @@ fn representer_section_chart(
         transform: None,
         singular,
         right: Array2::<f64>::eye(width),
-        kept: (0..width).collect(),
-        column_scales: vec![1.0; width],
+        kept: (0..width).map(|index| (index, 1.0)).collect(),
+        weights: vec![1.0; width],
+        floor: f64::INFINITY,
     };
     if width == 0 {
         return Ok(pass_through(Array1::<f64>::zeros(0)));
@@ -996,13 +1001,11 @@ fn representer_section_chart(
     // spurious minimum out there — measured at `V = −447.8` on this fixture's
     // sweep case 1 against `≈ −44` in the honest region, which is precisely
     // where its outer search was terminating.
+    //
+    // A Gaussian kernel value is at most one, so `‖K_cc‖₂` is at most the center count and
+    // reaches it as `ℓ` grows. That bound is the anchor: it does not move with `ℓ`.
     let dimension_factor = evaluation.nrows().max(evaluation.ncols()) as f64;
-    let (_, kernel_singular, _) = k_cc.svd(false, false).map_err(BasisError::LinalgError)?;
-    let anchor = kernel_singular
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(leading);
+    let anchor = k_cc.nrows() as f64;
     // Membership: the backward-error bar of the product that formed `E`. Below
     // it there is no direction, only the roundoff of `K_cc·Z`.
     let existence = anchor * f64::EPSILON * dimension_factor;
@@ -1064,7 +1067,8 @@ fn representer_section_chart(
         kept
     };
     let mut transform = Array2::<f64>::zeros((z_rbf.ncols(), kept.len()));
-    let mut column_scales = Vec::with_capacity(kept.len());
+    let mut weights = vec![0.0; singular.len()];
+    let mut signs = Vec::with_capacity(kept.len());
     for (column, &index) in kept.iter().enumerate() {
         let inverse = singular[index]
             .max(amplification_floor)
@@ -1078,14 +1082,16 @@ fn representer_section_chart(
         for row in 0..z_rbf.ncols() {
             transform[(row, column)] = sign * right[(index, row)] * inverse;
         }
-        column_scales.push(sign * inverse);
+        weights[index] = inverse;
+        signs.push(sign);
     }
     Ok(RepresenterSectionChart {
         transform: Some(transform),
         singular,
         right: right.t().to_owned(),
-        kept,
-        column_scales,
+        kept: kept.into_iter().zip(signs).collect(),
+        weights,
+        floor: amplification_floor,
     })
 }
 
@@ -1130,19 +1136,19 @@ fn representer_null_section(
 ///   rank. Along `N(u) = P(u)N₀(N₀ᵀP(u)N₀)^{-1/2}` with `P = I − C⁺C` and
 ///   `CN₀ = 0`: `N′ = −C⁺C′N₀` and `N″ = −2(C⁺)′C′N₀ − C⁺C″N₀ + N₀N′ᵀN′`, where
 ///   `(C⁺)′ = −C⁺C′C⁺ + C⁺C⁺ᵀC′ᵀ(I − CC⁺) + (I − C⁺C)C′ᵀC⁺ᵀC⁺`.
-/// * `V(ℓ)`, the right singular directions of `E = K_cc·N` the retention bar
-///   keeps. Their span is the dominant invariant subspace of `F = EᵀE`. In the
-///   graph chart `V_K(u) = V_K + V_D·X(u)` of that subspace, the invariance
-///   equation gives, in `E`'s singular basis with `λ = σ²`,
-///   `X′_jk·(λ_k − λ_j) = F′_jk` and
-///   `X″_jk·(λ_k − λ_j) = F″_jk + 2(F′_DD·X′ − X′·F′_KK)_jk`.
+/// * the conditioning `g(F)` of `F = EᵀE`, `E = K_cc·N`: the realized columns are
+///   `N·V_K·g(Λ_K) = N·g(F)·V_K`, with `V_K` the kept eigenvectors of `F`. In `E`'s singular
+///   basis the function's derivatives are its divided differences (Daleckii–Krein),
+///   `(g(F))′_ik = g[λ_i, λ_k]·F′_ik` and
+///   `(g(F))″_ik = g[λ_i, λ_k]·F″_ik + 2·Σ_l g[λ_i, λ_l, λ_k]·F′_il·F′_lk`,
+///   which cover the turning against the dropped directions, the mixing of the kept ones and
+///   their damping at once, and stay finite where two kept singular values meet.
 ///
-/// `D`, the conditioning's damping, and every other chart freedom right-multiply
-/// the section, which the profiled criterion does not see (`X → XT`,
-/// `S → TᵀST`). So on any stretch of ranges where the constraint rank and the
-/// retained count hold, this curve's jets are the realized criterion's jets.
-/// Where either count changes the realized design jumps, and no derivative
-/// describes a jump.
+/// `V_K` is held at this range. It is a rotation of the columns, which neither the profiled
+/// criterion nor the range screen's own cut on the design's Gram sees. A change of scale is
+/// not free in that way: the cut reads the columns' sizes, so it turns with them (#4586).
+/// The jets hold on any stretch of ranges where the constraint rank and the retained count
+/// hold. Where either changes the realized design jumps, and no derivative describes a jump.
 fn representer_section_log_length_jets(
     centers: ArrayView2<'_, f64>,
     masses: ArrayView1<'_, f64>,
@@ -1209,273 +1215,74 @@ fn representer_section_log_length_jets(
         + section.dot(&null_first.t().dot(&null_first));
 
     let chart = representer_section_chart(k_cc, &section)?;
-    let kept = &chart.kept;
-    let dropped: Vec<usize> = (0..width).filter(|index| !kept.contains(index)).collect();
-    // `F = EᵀE` and its `u = ln ℓ` jets in `E`'s singular basis. These are needed
-    // whether or not any direction was dropped: the graph chart reads their
-    // OFF-diagonal kept/dropped block, and the column scales below read their
-    // DIAGONAL, which moves at every range.
-    let evaluation = k_cc.dot(&section);
-    let evaluation_first = dk_cc.dot(&section) + k_cc.dot(&null_first);
-    let evaluation_second =
-        d2k_cc.dot(&section) + dk_cc.dot(&null_first) * 2.0 + k_cc.dot(&null_second);
+    let basis = &chart.right;
+    // The jets of `F` as products of the images `E·v`, `E′·v`, `E″·v`: an entry's rounding
+    // is then relative to the two directions it pairs. Rotating a formed `E′ᵀE` instead
+    // leaves `ε‖E′‖‖E‖` on every entry, and next to the retention bar the spectral gap that
+    // divides it is far smaller than that (#4586).
+    let image = k_cc.dot(&section).dot(basis);
+    let image_first = (dk_cc.dot(&section) + k_cc.dot(&null_first)).dot(basis);
+    let image_second = (d2k_cc.dot(&section)
+        + dk_cc.dot(&null_first) * 2.0
+        + k_cc.dot(&null_second))
+    .dot(basis);
     let symmetric_product = |left: &Array2<f64>, right: &Array2<f64>| -> Array2<f64> {
         let half = left.t().dot(right);
         &half + &half.t()
     };
-    let basis = &chart.right;
-    let gram_first = basis
-        .t()
-        .dot(&symmetric_product(&evaluation_first, &evaluation))
-        .dot(basis);
-    let gram_second = basis
-        .t()
-        .dot(
-            &(symmetric_product(&evaluation_second, &evaluation)
-                + evaluation_first.t().dot(&evaluation_first) * 2.0),
-        )
-        .dot(basis);
-    let (rotation_first, rotation_second) = if dropped.is_empty() {
-        (
-            Array2::<f64>::zeros((width, kept.len())),
-            Array2::<f64>::zeros((width, kept.len())),
-        )
-    } else {
-        let mut gaps = Array2::<f64>::zeros((dropped.len(), kept.len()));
-        let mut graph_first = Array2::<f64>::zeros((dropped.len(), kept.len()));
-        for (row, &lower) in dropped.iter().enumerate() {
-            for (column, &upper) in kept.iter().enumerate() {
-                let gap = chart.singular[upper].powi(2) - chart.singular[lower].powi(2);
-                if !(gap.is_finite() && gap > 0.0) {
-                    crate::bail_invalid_basis!(
-                        "measure-jet representer section has no spectral gap ({gap:e}) between a \
-                         kept and a dropped direction, so its range jet is undefined there"
-                    );
-                }
-                gaps[(row, column)] = gap;
-                graph_first[(row, column)] = gram_first[(lower, upper)] / gap;
-            }
+    let gram_first = symmetric_product(&image_first, &image);
+    let gram_second =
+        symmetric_product(&image_second, &image) + image_first.t().dot(&image_first) * 2.0;
+    let mut motion_first = Array2::<f64>::zeros((width, chart.kept.len()));
+    let mut motion_second = Array2::<f64>::zeros((width, chart.kept.len()));
+    // `width² · kept` divided differences, the slowest step at many centers. Two matrix
+    // products could replace them, but only by dividing by `λ_i − λ_k` afterwards, which
+    // loses the digits of close directions.
+    let columns: Vec<Vec<(f64, f64)>> = chart
+        .kept
+        .par_iter()
+        .map(|&(k, sign)| {
+            let towards = gram_first.row(k);
+            (0..width)
+                .map(|i| {
+                    let slope = chart.first_difference(i, k);
+                    let bend = gram_first
+                        .row(i)
+                        .iter()
+                        .zip(towards)
+                        .enumerate()
+                        .map(|(l, (&from, &to))| chart.second_difference(i, l, k) * from * to)
+                        .sum::<f64>();
+                    (
+                        sign * slope * towards[i],
+                        sign * (slope * gram_second[(i, k)] + 2.0 * bend),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    for (column, values) in columns.into_iter().enumerate() {
+        for (i, (first, second)) in values.into_iter().enumerate() {
+            motion_first[(i, column)] = first;
+            motion_second[(i, column)] = second;
         }
-        let coupling = gram_first
-            .select(Axis(0), &dropped)
-            .select(Axis(1), &dropped)
-            .dot(&graph_first)
-            - graph_first.dot(&gram_first.select(Axis(0), kept).select(Axis(1), kept));
-        let mut graph_second = Array2::<f64>::zeros((dropped.len(), kept.len()));
-        for (row, &lower) in dropped.iter().enumerate() {
-            for (column, &upper) in kept.iter().enumerate() {
-                graph_second[(row, column)] = (gram_second[(lower, upper)]
-                    + 2.0 * coupling[(row, column)])
-                    / gaps[(row, column)];
-            }
-        }
-        let dropped_basis = basis.select(Axis(1), &dropped);
-        (
-            dropped_basis.dot(&graph_first),
-            dropped_basis.dot(&graph_second),
-        )
-    };
-    let scales = Array1::from_vec(chart.column_scales.clone());
-    let scale_columns =
-        |block: Array2<f64>| -> Array2<f64> { &block * &scales.view().insert_axis(Axis(0)) };
+    }
+    let motion_first = basis.dot(&motion_first);
+    let motion_second = basis.dot(&motion_second);
     let transform = chart
         .transform
-        .clone()
         .unwrap_or_else(|| Array2::<f64>::eye(width));
-    // The chart the builder realizes is `T = V_K·S`, `S = diag(sign/σ_k)` from
-    // `representer_section_chart`. `S` MOVES: `σ_k` is a singular value of
-    // `E = K_cc·Z`, and that spectrum collapses as `ℓ` grows — the chart's own doc
-    // tabulates `σ_max(E)` falling from 2.29e0 to 3.48e-6 over the range sweep. So
-    // `T′ = V_K′·S + V_K·S′` and `T″ = V_K″·S + 2V_K′·S′ + V_K·S″`, and an
-    // implementation carrying only the `V_K` motion differentiates a chart nobody
-    // realizes.
-    //
-    // The consumer is what makes the omission wrong rather than free. The section
-    // jet is added to the DESIGN jet as `∂(K·Z)`, and a column rescaling of `Z` is
-    // a column rescaling of `X` — visible in `log|XᵀWX + λS|` at `2·Σ_k ∂s_k/s_k`
-    // even though the profiled criterion is invariant to applying one chart to
-    // `X` and `S` TOGETHER. Measured on the #2959 run at 7573811d1a, dropping it
-    // put `V′` at −1314.42 against a central difference of +9.47 at
-    // `ln ℓ = −2.6275`: 140× and sign-inverted, an additive −1.32e3 with the
-    // factor two of a log-determinant on it (#2902 rows 5 and 37, #2959).
-    //
-    // `s_k = sign_k/σ_k` gives `s′_k/s_k = −σ′_k/σ_k` and
-    // `s″_k/s_k = 2(σ′_k/σ_k)² − σ″_k/σ_k`, and the σ jets come from the diagonal
-    // of `F = EᵀE` already formed above: `F′_kk = 2σ_kσ′_k` and
-    // `F″_kk = 2σ′_k² + 2σ_kσ″_k`.
-    //
-    // A DAMPED column is not an error, it is the chart's designed state. Its bars
-    // are `amplification_floor = anchor·√ε`, `visibility = floor·√rank_tolerance`
-    // and `retention = max(existence, visibility)`, so `visibility < floor` and
-    // every `σ_k` in `(retention, floor]` is KEPT and DAMPED — and past the node
-    // diameter the chart's own doc says the WHOLE block damps toward the affine
-    // head. The first version of this term REFUSED there, which made the
-    // `CenterSumToZero` ℓ-jet unavailable at exactly the long ranges the range
-    // screen exists to reach; the suite at 4057627f4b measured that refusal.
-    //
-    // A damped column has `s_k = sign_k/floor`, so its motion is the ANCHOR'S and
-    // is shared by every damped column, with nothing of its own:
-    // `s′/s = −a′/a` and `s″/s = 2(a′/a)² − a″/a`.
-    let mut scale_log_first = Array1::<f64>::zeros(kept.len());
-    let mut scale_log_second = Array1::<f64>::zeros(kept.len());
-    // `|s_k| = 1/max(σ_k, floor)`, so `|s_k|·σ_k` is exactly 1 on an UNDAMPED
-    // column and strictly below it on a damped one.
-    let is_damped = |column: usize, index: usize| -> bool {
-        let sigma = chart.singular[index];
-        !(sigma.is_finite()
-            && sigma > 0.0
-            && (scales[column].abs() * sigma - 1.0).abs() <= 8.0 * f64::EPSILON)
-    };
-    let anchor_log_jets = if kept
-        .iter()
-        .enumerate()
-        .any(|(column, &index)| is_damped(column, index))
-    {
-        Some(kernel_anchor_log_length_jets(
-            k_cc,
-            dk_cc,
-            d2k_cc,
-            &chart.singular,
-        )?)
-    } else {
-        None
-    };
-    for (column, &index) in kept.iter().enumerate() {
-        if is_damped(column, index) {
-            let (relative_first, relative_second) = anchor_log_jets.unwrap_or((0.0, 0.0));
-            scale_log_first[column] = -relative_first;
-            scale_log_second[column] = 2.0 * relative_first * relative_first - relative_second;
-            continue;
-        }
-        let sigma = chart.singular[index];
-        let sigma_first = gram_first[(index, index)] / (2.0 * sigma);
-        let sigma_second =
-            (gram_second[(index, index)] - 2.0 * sigma_first * sigma_first) / (2.0 * sigma);
-        let relative_first = sigma_first / sigma;
-        scale_log_first[column] = -relative_first;
-        scale_log_second[column] = 2.0 * relative_first * relative_first - sigma_second / sigma;
-    }
-    let kept_basis = basis.select(Axis(1), kept);
-    let weight_columns = |block: &Array2<f64>, weights: &Array1<f64>| -> Array2<f64> {
-        block * &weights.view().insert_axis(Axis(0))
-    };
-    // `T′ = V_K′·S + V_K·S′`, `T″ = V_K″·S + 2V_K′·S′ + V_K·S″`, with `S′` and `S″`
-    // written as `S` times the relative motions above so `scale_columns` applies
-    // the one chart `S` exactly once on every term.
-    let rotation_second = scale_columns(
-        rotation_second
-            + weight_columns(&rotation_first, &scale_log_first) * 2.0
-            + weight_columns(&kept_basis, &scale_log_second),
-    );
-    let rotation_first =
-        scale_columns(rotation_first + weight_columns(&kept_basis, &scale_log_first));
-    let first = null_first.dot(&transform) + section.dot(&rotation_first);
+    let first = null_first.dot(&transform) + section.dot(&motion_first);
     let second = null_second.dot(&transform)
-        + null_first.dot(&rotation_first) * 2.0
-        + section.dot(&rotation_second);
+        + null_first.dot(&motion_first) * 2.0
+        + section.dot(&motion_second);
+    if !first.iter().chain(second.iter()).all(|value| value.is_finite()) {
+        crate::bail_invalid_basis!(
+            "measure-jet representer section has no spectral gap between a kept and a dropped \
+             direction, so its range jet is undefined there"
+        );
+    }
     Ok((first, second))
-}
-
-/// `(a′/a, a″/a)` for the conditioning anchor `a` in `u = ln ℓ`, the one quantity
-/// every DAMPED chart column's scale rides on.
-///
-/// `representer_section_chart` damps a direction to `1/(a·√ε)`, so such a column
-/// carries no motion of its own and this is the whole of its scale jet.
-///
-/// # Which arm of the max
-///
-/// The chart takes `a = max(σ_max(K_cc), σ_max(E))`. With `E = K_cc·Z` and `Z`
-/// orthonormal, `σ_max(E) ≤ ‖K_cc‖₂·‖Z‖₂ = σ_max(K_cc)`, so the max is the
-/// kernel's own leading singular value unless the two are equal — which needs `Z`
-/// to retain the kernel's leading direction, and `Z` is built orthogonal to the
-/// affine head that direction lies in. A tie is REFUSED rather than
-/// differentiated, because `max` has no derivative there.
-///
-/// # The jets
-///
-/// `K_cc` is a symmetric kernel Gram, so its leading singular value is its
-/// leading eigenvalue in magnitude, and for a SIMPLE one:
-///
-/// ```text
-/// λ′ = vᵀK′v
-/// λ″ = vᵀK″v + 2·Σ_{j≠max} (vᵀK′v_j)² / (λ − λ_j)
-/// ```
-///
-/// A repeated leading eigenvalue leaves `v` undefined up to rotation and the sum
-/// undefined outright, so it is refused too. Those two refusals and a
-/// non-positive anchor are the only ones here: they are the points at which the
-/// quantity HAS no derivative, unlike the damped state itself, which is the
-/// chart's ordinary regime (#2902 row 5).
-fn kernel_anchor_log_length_jets(
-    k_cc: &Array2<f64>,
-    dk_cc: &Array2<f64>,
-    d2k_cc: &Array2<f64>,
-    evaluation_singular: &Array1<f64>,
-) -> Result<(f64, f64), BasisError> {
-    let (eigenvalues, eigenvectors) = k_cc.eigh(Side::Lower).map_err(BasisError::LinalgError)?;
-    let dimension = eigenvalues.len();
-    if dimension == 0 {
-        crate::bail_invalid_basis!(
-            "measure-jet representer conditioning anchor has no kernel spectrum to differentiate"
-        );
-    }
-    let leading = (0..dimension).fold(0usize, |best, index| {
-        if eigenvalues[index].abs() > eigenvalues[best].abs() {
-            index
-        } else {
-            best
-        }
-    });
-    let anchor = eigenvalues[leading].abs();
-    if !(anchor.is_finite() && anchor > 0.0) {
-        crate::bail_invalid_basis!(
-            "measure-jet representer conditioning anchor is {anchor:e}, so the damped chart \
-             scale it sets has no derivative"
-        );
-    }
-    // The separation a simple leading eigenvalue needs, against the band an
-    // `m`-term accumulation of the Gram's own entries carries.
-    let band = gam_linalg::roundoff::accumulation_growth(dimension) * anchor;
-    let mut closest = f64::INFINITY;
-    for index in 0..dimension {
-        if index != leading {
-            closest = closest.min((eigenvalues[leading] - eigenvalues[index]).abs());
-        }
-    }
-    if dimension > 1 && !(closest > band) {
-        crate::bail_invalid_basis!(
-            "measure-jet representer conditioning anchor's leading kernel eigenvalue is repeated \
-             to within its own rounding band (gap {closest:e} against {band:e}), so it has no \
-             derivative"
-        );
-    }
-    let evaluation_leading = evaluation_singular.iter().copied().fold(0.0_f64, f64::max);
-    if (anchor - evaluation_leading).abs() <= band {
-        crate::bail_invalid_basis!(
-            "measure-jet representer conditioning anchor ties its two arms (kernel {anchor:e} \
-             against evaluation {evaluation_leading:e}), so the max it is taken from has no \
-             derivative there"
-        );
-    }
-    let vector = eigenvectors.column(leading);
-    let first_image = dk_cc.dot(&vector);
-    let first = vector.dot(&first_image);
-    let mut coupling = 0.0_f64;
-    for index in 0..dimension {
-        if index != leading {
-            let cross = eigenvectors.column(index).dot(&first_image);
-            coupling += cross * cross / (eigenvalues[leading] - eigenvalues[index]);
-        }
-    }
-    let second = vector.dot(&d2k_cc.dot(&vector)) + 2.0 * coupling;
-    // The chart reads `|λ|`, so a negative leading eigenvalue carries its sign
-    // into both jets.
-    let sign = if eigenvalues[leading] < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    Ok((sign * first / anchor, sign * second / anchor))
 }
 
 /// Axis-aligned bounding-box diagonal of a point set — the deterministic
@@ -2499,17 +2306,12 @@ pub fn measure_jet_affine_head_lift(
 }
 
 /// Realize the affine head block `[1 | points] · T_aff` for the lift returned
-/// by [`measure_jet_affine_head_lift`]. A zero-column lift (multiscale mode,
-/// which carries no head) yields a zero-column block.
+/// by [`measure_jet_affine_head_lift`].
 pub(crate) fn measure_jet_affine_head_block(
     points: ArrayView2<'_, f64>,
     lift: ArrayView2<'_, f64>,
 ) -> Array2<f64> {
     let n = points.nrows();
-    let width = lift.ncols();
-    if width == 0 {
-        return Array2::<f64>::zeros((n, 0));
-    }
     let d = points.ncols();
     assert_eq!(
         lift.nrows(),
@@ -2563,8 +2365,7 @@ pub(crate) struct RealizedMeasureJetGeometry {
     pub(crate) kz: Array2<f64>,
     /// Affine head lift `T_aff` ((d+1) × head_width): the energy's null space
     /// appended to the representer design (#1845), constant included (#2751).
-    /// The head columns evaluate as `[1 | points] · T_aff`; empty
-    /// (`(d+1) × 0`) in multiscale mode, which carries no head. Deterministic
+    /// The head columns evaluate as `[1 | points] · T_aff`. Deterministic
     /// in the frozen centers + masses, so predict-time replay rebuilds it
     /// verbatim.
     pub(crate) head_lift: Array2<f64>,
@@ -2632,22 +2433,13 @@ pub(crate) fn realize_measure_jet_geometry(
     // training mean) across an unsupported gap, and so the collection's
     // parametric orthogonalization has the constant to consume instead of a
     // linear direction.
-    // The extrapolation head is the single-scale (fused) gap-bridge path. In
-    // multiscale mode the per-scale spectral penalties carry their own
-    // structure and the design stays the pure representer basis (the per-level
-    // replay + width contracts pin `m − 1` columns), so the head is added only
-    // when the term is single-scale.
-    let head_lift = if spec.multiscale {
-        Array2::<f64>::zeros((centers.ncols() + 1, 0))
-    } else {
-        measure_jet_affine_head_lift(centers.view(), masses.view())
-    };
+    let head_lift = measure_jet_affine_head_lift(centers.view(), masses.view());
     let head_width = head_lift.ncols();
     let m_aug = m + head_width;
     let k_cc = measure_jet_design_matrix(centers.view(), centers.view(), length_scale)?;
     let head_cc = measure_jet_affine_head_block(centers.view(), head_lift.view());
-    // Realized-design constraint transform. In single-scale mode the explicit
-    // affine head and Gaussian representers can otherwise carry the same affine
+    // Realized-design constraint transform. The explicit affine head and the
+    // Gaussian representers can otherwise carry the same affine
     // CENTER values in two different ways. That is a genuine gauge redundancy,
     // not a reason to ridge either coefficient block. At fit time remove it
     // exactly by restricting the RBF center values to the mass-orthogonal
@@ -2657,9 +2449,7 @@ pub(crate) fn realize_measure_jet_geometry(
     //
     // The head then passes through as an identity block. The frozen composed
     // `z · z_parametric` is replayed verbatim at prediction/ψ trials (#532), so
-    // the rank-revealed section never changes after fit-time realization. In
-    // multiscale mode there is no explicit head, hence no affine duplication;
-    // retain the existing representer sum-to-zero section there.
+    // the rank-revealed section never changes after fit-time realization.
     let (z, coefficient_gauge) = match &spec.identifiability {
         MeasureJetIdentifiability::FrozenTransform { transform } => {
             if transform.nrows() != m_aug {
@@ -2676,12 +2466,7 @@ pub(crate) fn realize_measure_jet_geometry(
             )
         }
         MeasureJetIdentifiability::CenterSumToZero => {
-            let z_rbf = if head_width > 0 {
-                representer_null_section(&k_cc, &head_cc, masses.view())?.1
-            } else {
-                let u = householder_sum_to_zero_u(m);
-                householder_sum_to_zero_z(&u)
-            };
+            let z_rbf = representer_null_section(&k_cc, &head_cc, masses.view())?.1;
             let z_rbf = condition_representer_section(&k_cc, &z_rbf)?;
             let rbf_rank = z_rbf.ncols();
             let mut z_block = Array2::<f64>::zeros((m_aug, rbf_rank + head_width));
@@ -2703,9 +2488,7 @@ pub(crate) fn realize_measure_jet_geometry(
     // (affine) to machine precision, so it stays the unpenalized null space.
     let mut k_aug = Array2::<f64>::zeros((m, m_aug));
     k_aug.slice_mut(ndarray::s![.., ..m]).assign(&k_cc);
-    if head_width > 0 {
-        k_aug.slice_mut(ndarray::s![.., m..]).assign(&head_cc);
-    }
+    k_aug.slice_mut(ndarray::s![.., m..]).assign(&head_cc);
     let kz = coefficient_gauge.restrict_design(&k_aug);
     Ok(RealizedMeasureJetGeometry {
         centers,
@@ -2899,12 +2682,9 @@ pub fn build_measure_jet_basis(
     raw_design
         .slice_mut(ndarray::s![.., ..m])
         .assign(&kernel_design);
-    if head_width > 0 {
-        let head_design = measure_jet_affine_head_block(data, head_lift.view());
-        raw_design
-            .slice_mut(ndarray::s![.., m..])
-            .assign(&head_design);
-    }
+    raw_design
+        .slice_mut(ndarray::s![.., m..])
+        .assign(&measure_jet_affine_head_block(data, head_lift.view()));
     let constrained_design = coefficient_gauge.restrict_design(&raw_design);
     let design = gam_linalg::matrix::DesignMatrix::Dense(
         gam_linalg::matrix::DenseDesignMatrix::from(constrained_design),
@@ -2923,6 +2703,10 @@ pub fn build_measure_jet_basis(
     // marker: a replay MUST re-enter the same mode or the penalty count
     // desyncs (the gam#860 trap class).
     let mut candidates = Vec::new();
+    // The affine head is null by theorem, and the numerical rank of a pullback falls as the
+    // representer range grows, so a rank test would let a design-moving ℓ decide which
+    // penalties the smooth has (#2445, #2761).
+    let null_frame = measure_jet_structural_null_frame(&z, m)?;
     let mut penalty_normalization_scales = Vec::new();
     let mut raw_penalty_normalization_scales = Vec::new();
     let mut fused_penalty_normalization_scale = None;
@@ -2946,11 +2730,11 @@ pub fn build_measure_jet_basis(
             penalty_normalization_scales.push(c_l);
             raw_penalty_normalization_scales.push(c_l / scale_weight);
             candidates.push(PenaltyCandidate {
-                matrix: s_l.scaled(1.0 / c_l, "normalized measure-jet scale penalty")?,
-                source: PenaltySource::Other(format!("measure_jet_scale_{level}")),
+                matrix: s_l
+                    .scaled(1.0 / c_l, "normalized measure-jet scale penalty")?
+                    .with_structural_null_frame(null_frame.clone(), "measure-jet scale penalty")?,
+                source: PenaltySource::MeasureJetScale { level },
                 normalization_scale: c_l,
-                kronecker_factors: None,
-                op: None,
             });
         }
     } else {
@@ -2969,25 +2753,12 @@ pub fn build_measure_jet_basis(
             constructive_pullback_center_form(&kz, &q_form, "measure-jet primary penalty")?;
         let c_primary = constructive_frobenius_scale(&penalty);
         fused_penalty_normalization_scale = Some(c_primary);
-        // Declare the energy's structural null frame on the shipped Primary
-        // (#2761, the #2445 mechanism): the affine head is null by theorem, and
-        // the pullback's NUMERICAL rank falls as the representer range grows, so
-        // a rank test on the shipped matrix would let a design-moving ℓ decide
-        // the double-penalty topology between outer trials.
-        let mut primary =
-            penalty.scaled(1.0 / c_primary, "normalized measure-jet primary penalty")?;
-        if let Some(frame) = measure_jet_primary_structural_null_frame(&z, m, head_width)? {
-            primary = primary.with_structural_null_frame(
-                frame,
-                "measure-jet primary structural null declaration",
-            )?;
-        }
         candidates.push(PenaltyCandidate {
-            matrix: primary,
+            matrix: penalty
+                .scaled(1.0 / c_primary, "normalized measure-jet primary penalty")?
+                .with_structural_null_frame(null_frame.clone(), "measure-jet primary penalty")?,
             source: PenaltySource::Primary,
             normalization_scale: c_primary,
-            kronecker_factors: None,
-            op: None,
         });
     }
     // Explicit null recovery is a genuine statistical component: penalize the
@@ -3003,66 +2774,11 @@ pub fn build_measure_jet_basis(
                 .scaled(1.0 / c_null, "normalized measure-jet null-function penalty")?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_null,
-            kronecker_factors: None,
-            op: None,
         });
-        // Decide the ridge's fate in THIS chart, the way the term-collection
-        // chokepoint decides it in its own (#2433's repair, which periodic
-        // Duchon already carries verbatim, extended here for #2761).
-        //
-        // The collection applies its global gauge and then rebuilds the ridge
-        // from `null(Primary_constrained)`; a chart that has taken the last
-        // structural null direction leaves nothing for the ridge to shrink and
-        // the collection drops it. A frozen composed chart — which is what
-        // every outer ψ trial and every predict-time replay rebuilds in — is
-        // exactly such a chart for a 1-D measure-jet term, where the parametric
-        // orthogonalization absorbs the whole affine head. Emitting the raw
-        // ridge there produces a LOCAL topology of 2 against the collection's
-        // cached 1, and the incremental realizer aborts the outer search with
-        // `topology changed ... active_penalties=2, cached_penalties=1`.
-        //
-        // Running the same rebuild locally makes the two layers agree by
-        // construction instead of by coincidence. In the cold chart the head is
-        // still present, the rebuild keeps the ridge, and this is a no-op on
-        // the shipped topology.
-        let primary_physical = candidates
-            .iter()
-            .find(|candidate| matches!(candidate.source, PenaltySource::Primary))
-            .map(|candidate| {
-                candidate.matrix.scaled(
-                    candidate.normalization_scale,
-                    "physical measure-jet primary",
-                )
-            })
-            .transpose()?;
-        if let Some(primary_physical) = primary_physical {
-            let width = primary_physical.nrows();
-            for candidate in &mut candidates {
-                if !matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                    continue;
-                }
-                let ridge_physical = candidate.matrix.scaled(
-                    candidate.normalization_scale,
-                    "physical measure-jet null-function penalty",
-                )?;
-                match super::rebuild_metric_consistent_ridge(&primary_physical, &ridge_physical)? {
-                    Some(rebuilt) => {
-                        let normalized = super::normalize_constructive_penalty_candidate(
-                            rebuilt,
-                            PenaltySource::DoublePenaltyNullspace,
-                        )?;
-                        candidate.matrix = normalized.matrix;
-                        candidate.normalization_scale = normalized.normalization_scale;
-                    }
-                    None => {
-                        candidate.matrix = ConstructiveQuadratic::zero(width);
-                        candidate.normalization_scale = 1.0;
-                    }
-                }
-                candidate.kronecker_factors = None;
-                candidate.op = None;
-            }
-        }
+        // The chart of a frozen fit can have taken the whole affine head. The ridge then
+        // goes here as it did in the fit, so that every trial of the range search has the
+        // penalties of the fit (#2433, #2761).
+        super::rebuild_null_ridges(&mut candidates)?;
     }
     let filtered = filter_penalty_candidates(candidates)?;
     // #2225: compute the errors-in-variables input-noise scale while `centers`
@@ -3099,7 +2815,6 @@ pub fn build_measure_jet_basis(
             // centers' frame — the errors-in-variables input-noise scale (#2225).
             sigma_coord,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -3186,8 +2901,7 @@ pub fn build_measure_jet_basis_psi_derivatives(
         if matches!(
             spec.identifiability,
             MeasureJetIdentifiability::CenterSumToZero
-        ) && geom.head_lift.ncols() > 0
-        {
+        ) {
             let kernel_centers = measure_jet_design_matrix(
                 geom.centers.view(),
                 geom.centers.view(),
@@ -3280,10 +2994,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     // in single-scale mode. Candidate order exactly mirrors the value builder:
     // scale candidates or Primary first, then the optional null-component
     // candidate. Active filtering aligns through `ActivePenaltyInfo::original_index`.
-    // The single-scale Primary, when there is one. `None` in per-level mode,
-    // which emits scale candidates instead and therefore never rebuilds the
-    // null component.
-    let mut single_scale_primary: Option<ConstructiveQuadratic> = None;
     let mut raw: Vec<RawPenaltyJets> = if geom.per_level {
         let l_count = band.eps.len();
         // Three forms per scale: value, ∂α, ∂α² — same blocks, one walk
@@ -3354,23 +3064,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
             first[0] = ell_first;
             second_diag[0] = ell_second;
         }
-        // Keep the Primary the builder would emit: the null component's shipped
-        // matrix is a REBUILD off it, so the producer needs the same object to
-        // differentiate the same thing (see below).
-        single_scale_primary = Some(constructive_pullback_center_form(
-            &geom.kz,
-            &q_form,
-            "measure-jet primary penalty",
-        )?);
-        if let (Some(primary), Some(frame)) = (
-            single_scale_primary.as_mut(),
-            measure_jet_primary_structural_null_frame(&geom.z, m, geom.head_lift.ncols())?,
-        ) {
-            *primary = primary.clone().with_structural_null_frame(
-                frame,
-                "measure-jet primary structural null declaration",
-            )?;
-        }
         vec![RawPenaltyJets {
             value: sandwich(&q_form),
             first,
@@ -3390,59 +3083,25 @@ pub fn build_measure_jet_basis_psi_derivatives(
             first[0] = ell_first;
             second_diag[0] = ell_second;
         }
-        let mut value = sandwich(null_form);
-        // The builder does NOT ship this raw pullback when a Primary exists: it
-        // ships `rebuild_metric_consistent_ridge`'s output, `R = N M Nᵀ` with
-        // `M = Nᵀ (EᵀH₀E) N` and `N` the Primary's declared structural null
-        // frame. Differentiating the raw pullback instead is an
-        // objective↔gradient desync on the `ln ℓ` coordinate, and #2761
-        // measured it as the WHOLE of that coordinate's gradient error:
-        //
-        //   arm                       analytic     Ridders FD     rel
-        //   double_penalty = true    -1.124278e1  -1.149171e1   2.2e-2
-        //   double_penalty = false   -1.1255398e1 -1.1255398e1   9e-10
-        //
-        // with the total's per-atom breakdown putting it in `logdet_S`
-        // (−0.2369) and `fixed_beta` (+0.4858). λ_null being tiny does not
-        // shrink it: on the directions the Primary annihilates, `S_λ` IS
-        // `λ_null·S_null`, so `λ_null` cancels out of
-        // `tr(S_λ⁺ ∂S_λ/∂ψ)` and a wrong `∂S_null/∂ψ` lands at full size.
-        //
-        // The exact jets of the rebuilt object are `N (Nᵀ ∂S_raw N) Nᵀ`, since
-        // `N` is ψ-fixed by construction (it is a declaration, not a rank
-        // test). They are numerically ZERO here — `N`'s columns carry no
-        // representer coefficients, so `E·N` is ℓ-invariant and `M` cannot
-        // move — but computing them rather than asserting them keeps the
-        // producer correct if a future frame does move.
-        if let Some(primary) = single_scale_primary.as_ref() {
-            let ridge_physical = ConstructiveQuadratic::from_energy_factor(
-                null_center.factor().dot(&geom.kz),
-                "measure-jet affine/null coefficient penalty",
-            )?;
-            match super::rebuild_metric_consistent_ridge(primary, &ridge_physical)? {
-                Some(rebuilt) => {
-                    let frame = primary
-                        .structural_null_frame()
-                        .cloned()
-                        .unwrap_or_else(|| Array2::<f64>::zeros((p, 0)));
-                    for coord in 0..n_coords {
-                        first[coord] = restrict_jet_to_frame(&first[coord], &frame);
-                        second_diag[coord] = restrict_jet_to_frame(&second_diag[coord], &frame);
-                    }
-                    value = rebuilt.dense().clone();
-                }
-                None => {
-                    // The rebuild declined, so the builder ships an exact zero
-                    // and the candidate is dropped. A dropped candidate has no
-                    // derivative.
-                    for coord in 0..n_coords {
-                        first[coord] = zero_p();
-                        second_diag[coord] = zero_p();
-                    }
-                    value = zero_p();
-                }
-            }
+        // The builder ships the ridge `N (Nᵀ EᵀH₀E N) Nᵀ` on the energy's null frame `N`
+        // (`rebuild_null_ridges`), not the raw pullback `EᵀH₀E`. `N` does not depend on ψ, so
+        // the jets of the ridge are `N (Nᵀ ∂(EᵀH₀E) N) Nᵀ` (#2761). An empty frame leaves an
+        // exact zero, which the builder drops.
+        let frame = measure_jet_structural_null_frame(&geom.z, m)?;
+        for jet in first.iter_mut().chain(&mut second_diag) {
+            *jet = restrict_jet_to_frame(jet, &frame);
         }
+        let value = if frame.ncols() == 0 {
+            zero_p()
+        } else {
+            super::constructive_ridge_from_null_metric_factor(
+                &frame,
+                &null_center.factor().dot(&geom.kz),
+                "measure-jet null component",
+            )?
+            .dense()
+            .clone()
+        };
         raw.push(RawPenaltyJets {
             value,
             first,
@@ -3454,7 +3113,7 @@ pub fn build_measure_jet_basis_psi_derivatives(
     }
 
     let n_cands = raw.len();
-    let mut penalties_first: Vec<Vec<Array2<f64>>> =
+    let mut penalties_first: Vec<Vec<PenaltyPsiDerivative>> =
         (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
     let mut penalties_second_diag: Vec<Vec<Array2<f64>>> =
         (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
@@ -3464,27 +3123,13 @@ pub fn build_measure_jet_basis_psi_derivatives(
     let mut crosses: Vec<Vec<Array2<f64>>> = (0..pairs.len()).map(|_| Vec::new()).collect();
     for candidate in &raw {
         let s_raw = &candidate.value;
-        // ONE Frobenius scale per candidate, fixed up front from `s_raw`
-        // alone: c anchors the value and every derivative of this candidate.
-        // `normalize_penaltywith_psi_derivatives` recomputes the identical c
-        // per coordinate (same trace_of_product + sqrt on the same `s_raw`),
-        // and its degenerate convention is mirrored here: ‖S‖_F = 0 (or
-        // non-finite) reports scale 1.0 — the value passes through unscaled,
-        // and the cross helper receives that same 1.0, never a collapsed
-        // near-zero scale.
-        let fro = trace_of_product(s_raw, s_raw).sqrt();
-        let c = if fro.is_finite() && fro > 0.0 {
-            fro
-        } else {
-            1.0
-        };
         for coord in 0..n_coords {
             let (_, s_first, s_second, _) = normalize_penaltywith_psi_derivatives(
                 s_raw,
                 &candidate.first[coord],
                 &candidate.second_diag[coord],
             );
-            penalties_first[coord].push(s_first);
+            penalties_first[coord].push(s_first.into());
             penalties_second_diag[coord].push(s_second);
         }
         for (pair_idx, &(a, b)) in pairs.iter().enumerate() {
@@ -3493,7 +3138,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
                 &candidate.first[a],
                 &candidate.first[b],
                 &candidate.cross[pair_idx],
-                c,
             );
             crosses[pair_idx].push(cross_raw_mat);
         }
@@ -3525,8 +3169,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first,
         penalties_second_diag,
         penalties_cross_pairs: pairs,
@@ -4033,26 +3675,6 @@ mod tests {
         );
     }
 
-    /// The Householder basis must be orthonormal with sum-to-zero columns.
-    #[test]
-    pub(crate) fn householder_sum_to_zero_basis_is_orthonormal() {
-        let m = 9usize;
-        let u = householder_sum_to_zero_u(m);
-        let z = householder_sum_to_zero_z(&u);
-        for j in 0..(m - 1) {
-            let col_j = z.column(j);
-            assert!(col_j.sum().abs() <= 1e-12, "column {j} must sum to zero");
-            for j2 in j..(m - 1) {
-                let dot = col_j.dot(&z.column(j2));
-                let want = if j == j2 { 1.0 } else { 0.0 };
-                assert!(
-                    (dot - want).abs() <= 1e-12,
-                    "orthonormality failure at ({j}, {j2}): {dot}"
-                );
-            }
-        }
-    }
-
     /// Frozen-geometry fixture shared by the ψ-producer FD gates: build
     /// once, pin everything (nodes, masses, band, transform, realized ℓ),
     /// and return the pinned spec so dial-perturbed rebuilds move ONLY the
@@ -4175,7 +3797,7 @@ mod tests {
         );
         for level in 0..l_count {
             let fd = (&ap[level] - &am[level]) / (2.0 * h);
-            let analytic = &derivs.penalties_first[0][level];
+            let analytic = &derivs.penalties_first[0][level].matrix;
             let scale = fd.iter().fold(1e-30_f64, |acc, v| acc.max(v.abs()));
             for (x, y) in analytic.iter().zip(fd.iter()) {
                 assert!(
@@ -4187,10 +3809,73 @@ mod tests {
         // The function-space null candidate is independent of α.
         assert!(
             derivs.penalties_first[0][l_count]
+                .matrix
                 .iter()
                 .all(|v| *v == 0.0),
             "null-component candidate must have zero α drift"
         );
+    }
+
+    /// Every scale leaves exactly the affine functions free, and the null component charges
+    /// those alone, also in the chart of a smooth beside a linear term: it has given up the
+    /// constant and one slope, and its curved functions carry a share of both.
+    #[test]
+    fn every_scale_leaves_the_null_component_free() {
+        let (data, mut spec) = frozen_spec_fixture(0.0, true);
+        let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability
+        else {
+            panic!("the fixture freezes its chart");
+        };
+        let p = transform.ncols();
+        let mut chart = Array2::<f64>::zeros((p, p - 2));
+        for column in 0..p - 3 {
+            chart[(column, column)] = 1.0;
+            chart[(p - 3, column)] = 0.3;
+            chart[(p - 2, column)] = -0.2;
+        }
+        chart[(p - 1, p - 3)] = 1.0;
+        spec.identifiability =
+            MeasureJetIdentifiability::FrozenTransform { transform: transform.dot(&chart) };
+        let built = build_measure_jet_basis(data.view(), &spec).expect("composed chart");
+        let (ridge, scales) = built.active_penalties.split_last().expect("penalties");
+        assert_eq!(ridge.info.source, PenaltySource::DoublePenaltyNullspace);
+        // One free direction: a normalized ridge of rank one has trace one.
+        assert!((ridge.matrix.diag().sum() - 1.0).abs() < 1e-12);
+        assert!(scales.len() > 1);
+        for (level, scale) in scales.iter().enumerate() {
+            assert_eq!(scale.info.source, PenaltySource::MeasureJetScale { level });
+            let shared = scale.matrix.dot(&ridge.matrix);
+            assert!(shared.iter().all(|value| value.abs() < 1e-10), "scale {level}: {shared:?}");
+        }
+    }
+
+    /// Two groups of centers with a wide gap: a straight line on each side costs nothing at the
+    /// smallest scale, but the widest scale charges it, so all penalties together leave nothing
+    /// free, and the null component still charges the affine functions alone.
+    #[test]
+    fn a_gap_between_the_centers_is_tied_by_the_widest_scale() {
+        let data = Array2::<f64>::from_shape_fn((120, 1), |(i, _)| {
+            (i % 60) as f64 / 59.0 + if i < 60 { 0.0 } else { 9.0 }
+        });
+        let spec = MeasureJetBasisSpec {
+            center_strategy: CenterStrategy::FarthestPoint { num_centers: 20 },
+            multiscale: true,
+            ..MeasureJetBasisSpec::default()
+        };
+        let built = build_measure_jet_basis(data.view(), &spec).expect("two groups");
+        let (ridge, scales) = built.active_penalties.split_last().expect("penalties");
+        let (first, last) = (&scales[0], &scales[scales.len() - 1]);
+        assert_eq!((first.nullity, last.nullity), (4, 2), "two lines, then one");
+        for scale in scales {
+            let shared = scale.matrix.dot(&ridge.matrix);
+            assert!(shared.iter().all(|value| value.abs() < 1e-10), "{shared:?}");
+        }
+        let together = built
+            .active_penalties
+            .iter()
+            .fold(Array2::<f64>::zeros(ridge.matrix.dim()), |sum, penalty| sum + &penalty.matrix);
+        let (values, _) = together.eigh(Side::Lower).expect("symmetric penalty");
+        assert!(values.iter().all(|value| *value > 1e-10), "{values:?}");
     }
 
     /// #2902: the α window is measured off the node cloud. It is centred on the
@@ -4235,23 +3920,33 @@ mod tests {
     /// and `E(ℓ)ᵀH₀E(ℓ)` are not.
     #[test]
     pub(crate) fn psi_producer_matches_fd_length_scale() {
-        // Single-scale with opt-in ℓ learning; frozen geometry so only ℓ moves
-        // across the FD trials.
-        let (data, mut frozen) = frozen_spec_fixture(0.0, false);
+        check_length_scale_jets(false);
+    }
+
+    /// The same with one penalty per scale, whose null component is a ridge on the affine
+    /// directions that all scales leave free.
+    #[test]
+    fn length_scale_jets_match_differences_with_one_penalty_per_scale() {
+        check_length_scale_jets(true);
+    }
+
+    fn check_length_scale_jets(multiscale: bool) {
+        // Frozen geometry, so that only ℓ moves across the trials.
+        let (data, mut frozen) = frozen_spec_fixture(0.0, multiscale);
         frozen.learn_length_scale = true;
+        let energies = if multiscale {
+            frozen.frozen_quadrature.as_ref().expect("frozen quadrature").eps_band.len()
+        } else {
+            1
+        };
         let derivs =
             build_measure_jet_basis_psi_derivatives(data.view(), &frozen).expect("psi derivatives");
-        // ℓ is the only coordinate in single-scale + learn_length_scale.
         assert_eq!(
             derivs.design_first.len(),
-            1,
-            "single-scale + learn_length_scale enrolls exactly the ℓ coordinate"
+            1 + usize::from(multiscale),
+            "ℓ is the first coordinate, α the second with one penalty per scale"
         );
-        assert_eq!(
-            derivs.penalties_first[0].len(),
-            2,
-            "single-scale double penalty carries Primary + affine/null component"
-        );
+        assert_eq!(derivs.penalties_first[0].len(), energies + 1);
         // Rebuild design and normalized penalties at ℓ·e^{±h}; the explicit
         // positive length_scale is honored verbatim while the frozen transform
         // keeps the coefficient chart fixed.
@@ -4267,21 +3962,9 @@ mod tests {
         let plus = build_at(ell0 * h.exp());
         let minus = build_at(ell0 * (-h).exp());
         let at = build_at(ell0);
-        assert_eq!(
-            plus.active_penalties.len(),
-            2,
-            "fixture must keep both candidates active"
-        );
-        assert_eq!(
-            minus.active_penalties.len(),
-            2,
-            "fixture must keep both candidates active"
-        );
-        assert_eq!(
-            at.active_penalties.len(),
-            2,
-            "fixture must keep both candidates active"
-        );
+        for built in [&plus, &minus, &at] {
+            assert_eq!(built.active_penalties.len(), energies + 1, "every penalty stays active");
+        }
 
         let x_plus = plus.design.to_dense();
         let x_minus = minus.design.to_dense();
@@ -4303,7 +3986,7 @@ mod tests {
             );
         }
 
-        for candidate in 0..2 {
+        for candidate in 0..=energies {
             let fd_penalty_first = (&plus.active_penalties[candidate].matrix
                 - &minus.active_penalties[candidate].matrix)
                 / (2.0 * h);
@@ -4336,6 +4019,7 @@ mod tests {
                 .iter()
                 .fold(1e-10_f64, |acc, value| acc.max(value.abs()));
             for (analytic, finite_difference) in derivs.penalties_first[0][candidate]
+                .matrix
                 .iter()
                 .zip(fd_penalty_first.iter())
             {
@@ -4456,16 +4140,12 @@ mod tests {
             near.dim(),
             "the analytic jet and the rebuilt difference must be the same block"
         );
-        // The section's jet carries the motion of the section `Z(ℓ)` and of the chart's column
-        // scales, and deliberately not the chart freedoms that right-multiply the section — the
-        // rotation of the kept singular directions among themselves, the damping — because the
-        // profiled criterion does not see a chart applied to the design and the penalty together
-        // (`representer_section_log_length_jets`). A rebuilt design realizes those freedoms at
-        // every `ℓ`, so its difference quotient differs from the jet by `X·A` for the chart's own
-        // motion `A`: a right-multiplication, inside the design's column space. What the jet must
-        // match is the rest. So the gap between the difference and the jet is projected off
-        // `col(X)`, and what remains must sit inside the difference's own error: the projection
-        // is a contraction, so the remainder of an error `E` is at most `‖E‖_F`, with `E` bounded
+        // The jet holds the rotation of the kept singular directions at this range
+        // (`representer_section_log_length_jets`), and a rebuilt design realizes it at every `ℓ`.
+        // So the two differ by `X·A` for the rotation's own motion `A`, inside the design's
+        // column space, and must agree off it. The gap between them is projected off `col(X)`,
+        // and what remains must sit inside the difference's own error: the projection is a
+        // contraction, so the remainder of an error `E` is at most `‖E‖_F`, with `E` bounded
         // entrywise by the truncation `|D_{2h} − D_h|` plus the rounding the differencing
         // amplifies by `1/(2h)`.
         let rows = data.nrows();

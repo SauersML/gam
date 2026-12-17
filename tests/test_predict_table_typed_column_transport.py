@@ -32,15 +32,14 @@ def _fitted() -> tuple[gamfit.Model, dict[str, np.ndarray]]:
 
 def test_predict_table_returns_ordered_float64_array_columns() -> None:
     model, grid = _fitted()
-    headers, rows, _ = normalize_table(grid)
+    rows, _ = normalize_table(grid)
 
     payload = rust_module().predict_table(
-        model._prediction_model, headers, rows, 0.95, None, False
+        model._prediction_model, rows, 0.95, None, False
     )
 
     assert isinstance(payload, dict)
     assert payload["point_column"] == "posterior_mean"
-    assert payload["point_shape"] == "estimand_explicit"
     columns = payload["columns"]
     assert list(columns) == [
         "linear_predictor_plugin",

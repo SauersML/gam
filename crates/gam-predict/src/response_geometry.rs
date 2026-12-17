@@ -1,41 +1,35 @@
-//! Response-geometry GAMs (#2114), with the whole workflow in one Rust owner (#2899 P1).
+//! GAMs whose response lies on a manifold: a direction, a composition, a covariance matrix.
 //!
-//! Manifold-valued responses (sphere, simplex, curved matrix and constant-curvature
-//! geometries) are mapped to the tangent space at an intrinsic base point, the tangent
-//! coordinates are fitted jointly as one vector-valued Gaussian GAM with one smoothing
-//! parameter per smooth shared across every coordinate
-//! ([`gam_models::response_geometry::fit_shared_tangent_reml`]), and predictions are
-//! mapped back onto the manifold. For a constant-curvature geometry the curvature is an
-//! estimand: `κ̂` is fitted from the responses first and the tangent chart is built at it.
-//!
-//! The fitted model is one container ([`ResponseGeometryModel`]) that every front door
-//! saves, loads, predicts and summarizes through; it embeds the scalar template model
-//! whose design the joint fit's coefficients act on.
+//! The responses are taken to the tangent space at a base point, in an orthonormal basis of
+//! it, and their coordinates are fitted together as one Gaussian GAM with one smoothing
+//! parameter per penalty for all of them
+//! ([`gam_models::response_geometry::fit_tangent_coordinates`]). Predictions go back through
+//! the exponential map. The fit does not depend on the basis, so it does not depend on the
+//! axes of the response either.
 
+use faer::Side;
 use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
-use gam_geometry::response_geometry::{ResponseManifold, exp_map, fit_response_curvature, log_map};
+use gam_geometry::response_geometry::ResponseGeometry;
+use gam_linalg::faer_ndarray::FaerEigh;
+use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_models::fit_orchestration::{
-    FitConfig, FitRequest, WorkflowError, drop_zero_weight_rows, materialize,
+    FitConfig, WorkflowError, drop_zero_weight_rows, expand_automatic_fit_formula,
 };
 use gam_models::inference::model::FittedModel;
-use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
-use gam_models::response_geometry::{
-    SharedTangentPenalty, SharedTangentRemlRequest, fit_shared_tangent_reml,
-};
+use gam_models::fit_orchestration::fit_provisioned_standard_formula;
+use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
-use gam_terms::smooth::TermCollectionDesign;
-use ndarray::{Array1, Array2, Array3, Axis};
+use gam_terms::inference::formula_dsl::{formula_response_column, formula_with_response};
+use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
-/// Schema tag of the saved response-geometry container.
-pub const RESPONSE_GEOMETRY_SCHEMA: &str = "gamfit.ResponseGeometryModel/v1";
+/// The kind of a saved response-geometry model.
+pub const SAVED_RESPONSE_GEOMETRY_KIND: &str = "response-geometry";
+const SAVED_RESPONSE_GEOMETRY_VERSION: u64 = 1;
 
-/// The column the scalar template model is fitted on: the first tangent coordinate.
-/// Only its design is read; the coefficients come from the joint fit.
+/// The column the scalar template model is fitted on.
 const TEMPLATE_RESPONSE_COLUMN: &str = "__gamfit_response_geometry_shared";
-
-/// Coverage of the profile-likelihood interval reported for a fitted curvature.
-const CURVATURE_INTERVAL_LEVEL: f64 = 0.95;
 
 /// Why a response-geometry fit, load or prediction returned no result.
 #[derive(Debug)]
@@ -46,6 +40,8 @@ pub enum ResponseGeometryError {
     Fit(WorkflowError),
     /// The joint tangent REML failed; its typed error carries resume evidence.
     Engine(EstimationError),
+    /// The fitted model cannot be saved.
+    Saved(SavedModelError),
 }
 
 impl std::fmt::Display for ResponseGeometryError {
@@ -54,6 +50,7 @@ impl std::fmt::Display for ResponseGeometryError {
             Self::Invalid(message) => f.write_str(message),
             Self::Fit(error) => write!(f, "{error}"),
             Self::Engine(error) => write!(f, "{error}"),
+            Self::Saved(error) => write!(f, "{error}"),
         }
     }
 }
@@ -68,105 +65,44 @@ impl From<String> for ResponseGeometryError {
 /// configuration.
 #[derive(Clone, Debug)]
 pub struct ResponseGeometryRequest {
-    /// Geometry label (`"sphere"`, `"simplex"`, `"alr"`, `"constant_curvature(dim=2)"`, …).
+    /// A label [`ResponseGeometry::parse`] reads.
     pub geometry: String,
-    /// The response component columns, in manifold-coordinate order.
+    /// The columns of the response, in the order of its coordinates.
     pub response_columns: Vec<String>,
-    /// Simplex tangent chart (`"clr"`/`"alr"`); `None` takes the geometry's own.
-    pub coordinates: Option<String>,
-    /// ALR reference part.
-    pub reference: isize,
-    /// Optional Fisher-Rao precision coupling the tangent residuals: a `(N,)` scale, a
-    /// shared `(D, D)` block or an `(N, D, D)` stack.
-    pub fisher_rao_w: Option<ndarray::ArrayD<f64>>,
+    /// The precision of the residuals, a quadratic form on tangents in the columns of the
+    /// response: one `(D, D)` matrix, or one per row in `(N, D, D)`.
+    pub fisher_rao_w: Option<ArrayD<f64>>,
 }
 
-/// The curvature estimand of a constant-curvature fit (#944, #1104).
+/// One penalty of the joint fit, which every tangent coordinate shares.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ResponseCurvatureSummary {
-    pub kappa_hat: f64,
-    pub ci_level: f64,
-    pub ci_lo: f64,
-    pub ci_hi: f64,
-    pub ci_lo_at_bound: bool,
-    pub ci_hi_at_bound: bool,
-    pub verdict: String,
-    pub flatness_lr: f64,
-    pub flatness_pvalue: f64,
-    pub railed_at_resolution_limit: bool,
-    pub railed_at_hyperbolic_resolution_limit: bool,
-    pub kappa_r2: f64,
-    pub characteristic_radius: f64,
-    pub base_point: Vec<f64>,
+pub struct SharedPenalty {
+    /// The term it belongs to.
+    pub term: Option<String>,
+    pub lambda: f64,
+    /// The effective degrees of freedom it leaves its range, over all coordinates.
+    pub edf: f64,
 }
 
-/// The joint tangent REML fit's reported quantities.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SharedTangentFitReport {
-    #[serde(default = "ok_status")]
-    pub status: String,
-    pub reml_score: f64,
-    /// Shared per-smooth smoothing parameters.
-    pub lambdas: Vec<f64>,
-    /// Shared per-smooth effective degrees of freedom.
-    pub edf: Vec<f64>,
-    /// The pooled isotropic residual variance, as a one-element list.
-    pub sigma2: Vec<f64>,
-}
-
-fn ok_status() -> String {
-    "ok".to_string()
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SharedTangentRecord {
-    template_model_b64: String,
-    /// `K × D`, row-major rows.
-    coefficients: Vec<Vec<f64>>,
-    fit: SharedTangentFitReport,
-}
-
-/// A fitted response-geometry GAM: the geometry its tangent chart was built on, the chart
-/// origin, the scalar template whose design the joint coefficients act on, and the joint
-/// fit.
-#[derive(Clone)]
+/// A fitted GAM with a response on a manifold.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ResponseGeometryModel {
-    /// The geometry the log/exp maps use; a constant-curvature fit carries its `κ̂`.
+    pub formula: String,
+    /// The label of the geometry.
     pub response_geometry: String,
     pub response_columns: Vec<String>,
+    /// Where the tangent chart sits.
     pub base_point: Array1<f64>,
-    /// The resolved tangent chart label.
-    pub coordinates: String,
-    pub reference: isize,
-    /// The table kind the model was trained on, echoed to shape predictions.
-    pub training_table_kind: String,
-    pub curvature: Option<ResponseCurvatureSummary>,
+    pub reml_score: f64,
+    /// The variance of the residuals in each direction of the tangent space, in squared
+    /// geodesic distance.
+    pub sigma2: f64,
+    pub penalties: Vec<SharedPenalty>,
+    /// A scalar model of one tangent coordinate. Predictions use its design.
     template: FittedModel,
-    /// `K × D`.
+    /// What each column of that design adds to the tangent: `K × D`, in the columns of the
+    /// response.
     coefficients: Array2<f64>,
-    pub fit: SharedTangentFitReport,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ResponseGeometryDocument {
-    schema: String,
-    response_geometry: String,
-    response_columns: Vec<String>,
-    base_point: Vec<f64>,
-    coordinates: String,
-    #[serde(default = "default_reference")]
-    reference: isize,
-    training_table_kind: String,
-    #[serde(default)]
-    curvature: Option<ResponseCurvatureSummary>,
-    /// Per-coordinate scalar models of the retired unshared fit; always empty.
-    #[serde(default)]
-    coordinate_models_b64: Vec<String>,
-    shared_tangent_fit: SharedTangentRecord,
-}
-
-fn default_reference() -> isize {
-    -1
 }
 
 fn column(dataset: &EncodedDataset, name: &str) -> Result<Array1<f64>, String> {
@@ -187,30 +123,21 @@ fn with_column(dataset: &EncodedDataset, name: &str, values: &Array1<f64>) -> Re
     let mut augmented = Array2::<f64>::zeros((rows, cols + 1));
     augmented.slice_mut(ndarray::s![.., ..cols]).assign(&dataset.values);
     augmented.column_mut(cols).assign(values);
-    let mut schema = dataset.schema.clone();
-    schema.columns.push(SchemaColumn {
+    let mut columns = dataset.schema.columns.clone();
+    columns.push(SchemaColumn {
         name: name.to_string(),
         kind: ColumnKindTag::Continuous,
         levels: Vec::new(),
     });
-    let mut headers = dataset.headers.clone();
-    headers.push(name.to_string());
-    let mut column_kinds = dataset.column_kinds.clone();
-    column_kinds.push(ColumnKindTag::Continuous);
-    Ok(EncodedDataset {
-        headers,
-        values: augmented,
-        schema,
-        column_kinds,
-    })
+    Ok(EncodedDataset::new(columns, augmented))
 }
 
-/// The right-hand side of `response ~ terms`.
-fn formula_rhs(formula: &str) -> Result<&str, String> {
-    match formula.split_once('~') {
-        Some((_, rhs)) if !rhs.trim().is_empty() => Ok(rhs.trim()),
-        _ => Err("response-geometry formula must have the form 'response ~ terms'".to_string()),
-    }
+/// The columns of `dataset` that are not in `names`.
+fn without_columns(dataset: &EncodedDataset, names: &[String]) -> EncodedDataset {
+    let kept: Vec<usize> =
+        (0..dataset.headers.len()).filter(|&index| !names.contains(&dataset.headers[index])).collect();
+    let columns = kept.iter().map(|&index| dataset.schema.columns[index].clone()).collect();
+    EncodedDataset::new(columns, dataset.values.select(Axis(1), &kept))
 }
 
 fn gaussian_identity(fit_config: &FitConfig) -> FitConfig {
@@ -220,304 +147,179 @@ fn gaussian_identity(fit_config: &FitConfig) -> FitConfig {
     config
 }
 
-/// A joint tangent REML fit on a formula's design.
-#[derive(Clone, Debug)]
-pub struct SharedTangentFormulaFit {
-    pub report: SharedTangentFitReport,
-    /// `K × D`.
-    pub coefficients: Array2<f64>,
-    /// `N × D` fitted tangent values.
-    pub fitted: Array2<f64>,
-}
-
-/// The joint tangent REML on a formula's design: one smoothing parameter per smooth,
-/// shared across every tangent coordinate, and an optional Fisher-Rao metric coupling
-/// the coordinate residuals. A fit whose criterion, coefficients or smoothing
-/// parameters are not finite reports `status = "diverged"`.
-pub fn fit_shared_tangent_formula(
-    dataset: &EncodedDataset,
-    formula: &str,
-    tangent: &Array2<f64>,
-    fit_config: &FitConfig,
-    fisher_rao_w: Option<Array3<f64>>,
-) -> Result<SharedTangentFormulaFit, ResponseGeometryError> {
-    let config = gaussian_identity(fit_config);
-    let materialized = materialize(formula, dataset, &config).map_err(|err| err.to_string())?;
-    let FitRequest::Standard(standard) = materialized.request else {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting requires a standard Gaussian formula".to_string(),
-        ));
-    };
-    if !standard.family.is_gaussian_identity() {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting requires Gaussian identity".to_string(),
-        ));
-    }
-    if standard.wiggle.is_some() {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting does not support link wiggle".to_string(),
-        ));
-    }
-    if standard.offset.iter().any(|value| value.abs() > 0.0) {
-        return Err(ResponseGeometryError::Invalid(
-            "response geometry shared REML does not support offsets".to_string(),
-        ));
-    }
-    let design = gam_terms::smooth::build_term_collection_design(standard.data.view(), &standard.spec)
-        .map_err(|err| format!("failed to build formula design matrix: {err}"))?;
-    fit_shared_tangent_design(design, tangent.clone(), (*standard.weights).clone(), fisher_rao_w)
-}
-
-/// The joint tangent REML on a realized design.
-///
-/// The engine consumes the design through bounded row chunks and streams the exact joint
-/// sufficient statistics, so neither the stacked `(N·D) × (K·D)` system nor the
-/// `Sᵇ ⊗ I_D` penalties are materialized here.
-fn fit_shared_tangent_design(
-    design: TermCollectionDesign,
-    tangent: Array2<f64>,
-    weights: Array1<f64>,
-    fisher_rao_w: Option<Array3<f64>>,
-) -> Result<SharedTangentFormulaFit, ResponseGeometryError> {
-    if design.affine_offset.iter().any(|value| *value != 0.0) {
-        return Err(ResponseGeometryError::Invalid(
-            "shared-tangent Gaussian REML fitting does not support non-zero smooth anchors: the \
-             vector-valued tangent response requires an explicit affine offset per tangent \
-             coordinate"
-                .to_string(),
-        ));
-    }
-    let penalties = design
-        .penalties
+/// What `document` asks for that a response-geometry fit has no use for, by the names of the front
+/// doors. The joint tangent REML reads the formula and the weights alone. Anything else would
+/// shape the template that predictions take their design from, but not the fit that their
+/// coefficients come from. `null`, `false` and the family `auto` ask for nothing.
+fn unsupported_request_fields(
+    document: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeSet<&str> {
+    use serde_json::Value;
+    document
         .iter()
-        .map(|penalty| SharedTangentPenalty::new(penalty.col_range.start, penalty.local.clone()))
-        .collect();
-    let request =
-        SharedTangentRemlRequest::new(design.design, tangent, weights, fisher_rao_w, penalties);
-    let fit = fit_shared_tangent_reml(request).map_err(ResponseGeometryError::Engine)?;
-    let finite = fit.reml_score.is_finite()
-        && fit.coefficients.iter().all(|value| value.is_finite())
-        && fit.lambdas.iter().all(|value| value.is_finite());
-    Ok(SharedTangentFormulaFit {
-        report: SharedTangentFitReport {
-            status: if finite { ok_status() } else { "diverged".to_string() },
-            reml_score: fit.reml_score,
-            lambdas: fit.lambdas.to_vec(),
-            edf: fit.edf_by_penalty.to_vec(),
-            sigma2: vec![fit.sigma2],
-        },
-        coefficients: fit.coefficients,
-        fitted: fit.fitted,
-    })
-}
-
-/// The request-document fields a response-geometry fit cannot honour, with the name each
-/// carries at the front doors. The joint tangent REML materializes the formula and the
-/// weights alone, so any other model field would reach the template the predictions are
-/// designed from but not the fit its coefficients come from; it is refused instead of
-/// fitting a different model than the one requested.
-const UNSUPPORTED_REQUEST_FIELDS: &[(&str, &str)] = &[
-    ("link", "link"),
-    ("flexible_link", "flexible_link"),
-    ("offset", "offset"),
-    ("noise_offset", "noise_offset"),
-    ("noise_formula", "noise_formula"),
-    ("slope_formula", "slope_formula"),
-    ("z_column", "z_column"),
-    ("residual_columns", "residual_columns"),
-    ("survival_likelihood", "survival_likelihood"),
-    ("survival_time_anchor", "survival_time_anchor"),
-    ("baseline_target", "baseline_target"),
-    ("baseline_scale", "baseline_scale"),
-    ("baseline_shape", "baseline_shape"),
-    ("baseline_rate", "baseline_rate"),
-    ("baseline_makeham", "baseline_makeham"),
-    ("frailty_kind", "frailty_kind"),
-    ("frailty_sd", "frailty_sd"),
-    ("hazard_loading", "hazard_loading"),
-    ("transformation_normal", "transformation_normal"),
-    ("ctn_stage1", "transformation_normal_stage1"),
-    ("frozen_ctn", "transformation_normal_stage1"),
-    ("expectile_tau", "expectile_tau"),
-    ("scale_dimensions", "scale_dimensions"),
-    ("firth", "firth"),
-    ("latent_coordinates", "latents"),
-    ("analytic_penalties", "penalties"),
-    ("smooth_descriptors", "smooths"),
-    ("precision_hyperpriors", "precision_hyperpriors"),
-];
-
-/// The front-door names of the unsupported fields `document` sets. A field is set when it
-/// holds anything but `null` or `false`; `family` is set when it names anything but
-/// `auto`, since the tangent coordinates are Gaussian identity by construction.
-fn unsupported_request_fields(document: &serde_json::Map<String, serde_json::Value>) -> Vec<&'static str> {
-    let is_set = |value: &serde_json::Value| {
-        !matches!(value, serde_json::Value::Null | serde_json::Value::Bool(false))
-    };
-    let mut names: Vec<&'static str> = Vec::new();
-    if document
-        .get("family")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|family| !family.eq_ignore_ascii_case("auto"))
-    {
-        names.push("family");
-    }
-    for &(key, name) in UNSUPPORTED_REQUEST_FIELDS {
-        if document.get(key).is_some_and(is_set) && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+        .filter(|(field, value)| match (field.as_str(), value) {
+            (_, Value::Null | Value::Bool(false)) => false,
+            ("family", Value::String(family)) => !family.eq_ignore_ascii_case("auto"),
+            (field, _) => !["weights", "gpu", "training_table_kind"].contains(&field),
+        })
+        .map(|(field, _)| match field.as_str() {
+            "ctn_stage1" | "frozen_ctn" => "transformation_normal_stage1",
+            field => field,
+        })
+        .collect()
 }
 
 /// Fit a response-geometry GAM.
 ///
-/// `config_json` is the scalar fit request document (`gam.fit-request` config); the
-/// tangent coordinates are fitted as a Gaussian identity GAM, so it carries the weights
-/// and nothing that names another model (`UNSUPPORTED_REQUEST_FIELDS`).
+/// `config` is the scalar fit request document. The tangent coordinates are Gaussian with an
+/// identity link, so it carries the weights and nothing that names another model.
 pub fn fit_response_geometry(
     dataset: &EncodedDataset,
     formula: &str,
     request: &ResponseGeometryRequest,
-    config_json: Option<&str>,
+    config: &str,
 ) -> Result<ResponseGeometryModel, ResponseGeometryError> {
-    let document: serde_json::Map<String, serde_json::Value> = match config_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
-            .map_err(|err| format!("invalid fit config object: {err}"))?,
-        _ => serde_json::Map::new(),
-    };
+    let document: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(config).map_err(|err| format!("invalid fit config object: {err}"))?;
     let unsupported = unsupported_request_fields(&document);
     if !unsupported.is_empty() {
         return Err(ResponseGeometryError::Invalid(format!(
             "{} {} not supported with response_geometry",
-            unsupported.join(", "),
+            unsupported.iter().copied().collect::<Vec<_>>().join(", "),
             if unsupported.len() == 1 { "is" } else { "are" }
         )));
     }
-    let fit_config = gam_models::fit_request::parse_fit_config_json(config_json)?;
-    let fit_config = &fit_config;
-    let n_columns = request.response_columns.len();
-    if n_columns == 0 {
-        return Err(ResponseGeometryError::Invalid(
-            "response geometry needs at least one response column".to_string(),
-        ));
-    }
-    let mut y = Array2::<f64>::zeros((dataset.values.nrows(), n_columns));
-    for (index, name) in request.response_columns.iter().enumerate() {
-        y.column_mut(index).assign(&column(dataset, name)?);
-    }
-    // Curvature as an estimand (#944, #1104): κ̂ comes from the responses, and the tangent
-    // chart is built at it.
-    let label = request.geometry.trim().to_ascii_lowercase();
-    let (geometry, curvature) = if label.split('(').next() == Some("constant_curvature") {
-        let dim = match ResponseManifold::parse(&label, n_columns)? {
-            ResponseManifold::ConstantCurvature { dim, .. } => dim,
-            other => {
-                return Err(ResponseGeometryError::Invalid(format!(
-                    "constant-curvature geometry parsed as {}",
-                    other.canonical_label()
-                )));
-            }
-        };
-        let fit = fit_response_curvature(y.view(), dim, CURVATURE_INTERVAL_LEVEL)
-            .map_err(|error| error.to_string())?;
-        let verdict = match fit.profile_ci.verdict {
-            gam_geometry::CurvatureVerdict::Spherical => "spherical",
-            gam_geometry::CurvatureVerdict::Hyperbolic => "hyperbolic",
-            gam_geometry::CurvatureVerdict::Flat => "flat",
-        };
-        let summary = ResponseCurvatureSummary {
-            kappa_hat: fit.kappa_hat,
-            ci_level: CURVATURE_INTERVAL_LEVEL,
-            ci_lo: fit.profile_ci.ci_lo,
-            ci_hi: fit.profile_ci.ci_hi,
-            ci_lo_at_bound: fit.profile_ci.lo_at_bound,
-            ci_hi_at_bound: fit.profile_ci.hi_at_bound,
-            verdict: verdict.to_string(),
-            flatness_lr: fit.flatness.lr_stat,
-            flatness_pvalue: fit.flatness.p_value,
-            railed_at_resolution_limit: fit.railed_at_resolution_limit,
-            railed_at_hyperbolic_resolution_limit: fit.railed_at_hyperbolic_resolution_limit,
-            kappa_r2: fit.kappa_r2,
-            characteristic_radius: fit.characteristic_radius,
-            base_point: fit.base.to_vec(),
-        };
-        (
-            format!("constant_curvature(dim={n_columns},kappa={:?})", fit.kappa_hat),
-            Some(summary),
-        )
-    } else {
-        (label, None)
+    let fit_config = gam_models::fit_request::parse_fit_config_json(Some(config))?;
+    let weights_of = |dataset: &EncodedDataset| -> Result<Option<Array1<f64>>, String> {
+        let name = fit_config.weight_column.as_deref().map(str::trim);
+        name.map(|name| column(dataset, name)).transpose()
     };
-    // The chart origin of a weighted fit is the weighted intrinsic mean, where the
-    // weighted mass lives (#2125); the tangent regression reads the same weights.
-    let weights = fit_config
-        .weight_column
-        .as_deref()
-        .map(|name| column(dataset, name))
-        .transpose()?;
-    let (tangent, base_point, coordinates) = log_map(
-        y.view(),
-        &geometry,
-        None,
-        request.coordinates.as_deref(),
-        request.reference,
-        weights.as_ref().map(|w| w.view()),
-    )?;
-    let fisher = request
-        .fisher_rao_w
-        .as_ref()
-        .map(|metric| {
-            gam_problem::fisher_rao::normalize_fisher_rao_blocks(
-                metric.view(),
-                tangent.nrows(),
-                tangent.ncols(),
-            )
-        })
-        .transpose()?;
-    let augmented = with_column(dataset, TEMPLATE_RESPONSE_COLUMN, &tangent.column(0).to_owned())?;
-    // A zero-weight row is a deleted row, for the template and for the joint fit.
-    let augmented = drop_zero_weight_rows(&augmented, fit_config).map_err(ResponseGeometryError::Fit)?;
-    let rows: Vec<usize> = match &weights {
-        Some(weights) => (0..weights.len()).filter(|&row| weights[row] != 0.0).collect(),
-        None => (0..tangent.nrows()).collect(),
+    // A row of weight zero is a deleted row.
+    let all_weights = weights_of(dataset)?;
+    let kept: Vec<usize> = (0..dataset.values.nrows())
+        .filter(|&row| all_weights.as_ref().is_none_or(|weights| weights[row] != 0.0))
+        .collect();
+    let dataset = drop_zero_weight_rows(dataset, &fit_config).map_err(ResponseGeometryError::Fit)?;
+    let weights = weights_of(&dataset)?;
+
+    // The left side is only a label, and a formula may leave it out. A column of the response
+    // stands in for it, since none of them is a covariate.
+    let labelled = match (formula_response_column(formula), request.response_columns.first()) {
+        (None, Some(first)) => formula_with_response(formula, first)?,
+        (Some(_), _) | (None, None) => formula.to_string(),
     };
-    let row_weights = weights.map_or_else(|| Array1::ones(rows.len()), |w| w.select(Axis(0), &rows));
-    // The joint coefficients act on the template's design, so they are fitted on the design
-    // the template realized. Its bases are the provisioned ones: a resolution grown for the
-    // first tangent coordinate would be the wrong one for the others.
-    let (design, payload) = fit_provisioned_standard_formula(
-        format!("{TEMPLATE_RESPONSE_COLUMN} ~ {}", formula_rhs(formula)?),
-        &augmented,
-        &gaussian_identity(fit_config),
+    let automatic = expand_automatic_fit_formula(
+        &labelled,
+        &without_columns(&dataset, &request.response_columns),
+        &fit_config,
     )
     .map_err(ResponseGeometryError::Fit)?;
-    let template = FittedModel::from_payload(payload);
-    let joint = fit_shared_tangent_design(
-        design,
-        tangent.select(Axis(0), &rows),
-        row_weights,
-        fisher.map(|metric| metric.select(Axis(0), &rows)),
-    )?;
-    if joint.report.status != ok_status() {
+
+    let columns = request.response_columns.len();
+    let mut values = Array2::<f64>::zeros((kept.len(), columns));
+    for (name, mut values) in request.response_columns.iter().zip(values.columns_mut()) {
+        values.assign(&column(&dataset, name)?);
+    }
+    let geometry = ResponseGeometry::parse(&request.geometry, columns)?;
+    let base_point = geometry.base_point(values.view(), weights.as_ref().map(|w| w.view()))?;
+    let frame = geometry.tangent_frame(base_point.view())?;
+    if frame.dimension() == 0 {
         return Err(ResponseGeometryError::Invalid(format!(
-            "joint tangent Gaussian REML failed with status={:?}",
-            joint.report.status
+            "{geometry} with {columns} columns has only isolated points, so there is nothing to fit"
         )));
     }
-    let (fit, coefficients) = (joint.report, joint.coefficients);
+    let tangents = geometry.log_map(values.view(), base_point.view())?;
+    let coordinates = frame.coordinates(tangents.view());
+    let precision = match &request.fisher_rao_w {
+        None => None,
+        Some(form) => {
+            if form.ndim() == 1 {
+                return Err(ResponseGeometryError::Invalid(
+                    "fisher_rao_w is a matrix, or one matrix per row; a number per row is what \
+                     weights are"
+                        .to_string(),
+                ));
+            }
+            let rows = all_weights.map_or(kept.len(), |weights| weights.len());
+            let forms = gam_problem::fisher_rao::normalize_fisher_rao_blocks(form.view(), rows, columns)?;
+            let mut on_coordinates =
+                ndarray::Array3::zeros((kept.len(), frame.dimension(), frame.dimension()));
+            for (&row, mut block) in kept.iter().zip(on_coordinates.outer_iter_mut()) {
+                block.assign(&frame.quadratic_form(forms.index_axis(Axis(0), row)));
+            }
+            Some(on_coordinates)
+        }
+    };
+
+    let weights = weights.unwrap_or_else(|| Array1::ones(kept.len()));
+    let template_response = coordinates.dot(&principal_axis(&coordinates, &weights)?);
+    // The joint coefficients act on the design of the template, so they are fitted on the one
+    // it realized. Its bases are the provisioned ones: a resolution grown for one coordinate
+    // would be the wrong one for the others.
+    let (design, mut payload) = fit_provisioned_standard_formula(
+        formula_with_response(&automatic.formula, TEMPLATE_RESPONSE_COLUMN)?,
+        &with_column(&dataset, TEMPLATE_RESPONSE_COLUMN, &template_response)?,
+        &gaussian_identity(&fit_config),
+    )
+    .map_err(ResponseGeometryError::Fit)?;
+    let mut notes = automatic.notes;
+    notes.append(&mut payload.inference_notes);
+    payload.inference_notes = notes;
+    if design.affine_offset.iter().any(|value| *value != 0.0) {
+        return Err(ResponseGeometryError::Invalid(
+            "a smooth with a non-zero anchor is not supported with response_geometry: the anchor \
+             is one number, and the tangent has several coordinates"
+                .to_string(),
+        ));
+    }
+    let penalties: Vec<(usize, Array2<f64>)> = design
+        .penalties
+        .iter()
+        .map(|penalty| (penalty.col_range.start, penalty.local.clone()))
+        .collect();
+    let fit = fit_tangent_coordinates(
+        &design.design,
+        coordinates.view(),
+        weights.view(),
+        precision.as_ref().map(|precision| precision.view()),
+        &penalties,
+    )
+    .map_err(ResponseGeometryError::Engine)?;
     Ok(ResponseGeometryModel {
-        response_geometry: geometry,
+        formula: automatic.formula,
+        response_geometry: geometry.to_string(),
         response_columns: request.response_columns.clone(),
         base_point,
-        coordinates,
-        reference: request.reference,
-        training_table_kind: fit_config.training_table_kind.clone(),
-        curvature,
-        template,
-        coefficients,
-        fit,
+        reml_score: fit.reml_score,
+        sigma2: fit.sigma2,
+        penalties: design
+            .penaltyinfo
+            .into_iter()
+            .zip(fit.lambdas.iter().zip(&fit.edf_by_penalty))
+            .map(|(info, (&lambda, &edf))| SharedPenalty {
+                term: info.termname,
+                lambda,
+                edf,
+            })
+            .collect(),
+        template: FittedModel::from_payload(payload),
+        coefficients: frame.tangents(fit.coefficients.view()),
     })
+}
+
+/// The unit vector along which `coordinates` vary most. The template is fitted on this
+/// direction, since the first coordinate may not vary at all, and the basis is arbitrary.
+fn principal_axis(coordinates: &Array2<f64>, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
+    let weighted = coordinates * &weights.view().insert_axis(Axis(1));
+    let (variances, axes) = coordinates
+        .t()
+        .dot(&weighted)
+        .eigh(Side::Lower)
+        .map_err(|error| format!("the principal direction of the responses: {error}"))?;
+    let largest = (0..variances.len())
+        .max_by(|&a, &b| variances[a].total_cmp(&variances[b]))
+        .ok_or_else(|| "the tangent space has no direction".to_string())?;
+    Ok(axes.column(largest).to_owned())
 }
 
 impl ResponseGeometryModel {
@@ -527,13 +329,8 @@ impl ResponseGeometryModel {
         &self.template
     }
 
-    /// The tangent dimension `D`.
-    pub fn tangent_dimension(&self) -> usize {
-        self.coefficients.ncols()
-    }
-
-    /// `(response, tangent)` at the rows of `dataset`, which is in the template's schema.
-    pub fn predict(&self, dataset: EncodedDataset) -> Result<(Array2<f64>, Array2<f64>), String> {
+    /// The response at the rows of `dataset`, which is in the template's schema.
+    pub fn predict(&self, dataset: EncodedDataset) -> Result<Array2<f64>, String> {
         let design = crate::partial_effect::standard_mean_design(&self.template, dataset)?;
         if design.ncols() != self.coefficients.nrows() {
             return Err(format!(
@@ -543,278 +340,330 @@ impl ResponseGeometryModel {
             ));
         }
         let tangent = design.dot(&self.coefficients);
-        let response = exp_map(
-            tangent.view(),
-            &self.response_geometry,
-            self.base_point.view(),
-            Some(&self.coordinates),
-            self.reference,
-        )?;
-        Ok((response, tangent))
+        let geometry = ResponseGeometry::parse(&self.response_geometry, self.response_columns.len())?;
+        geometry.exp_map(tangent.view(), self.base_point.view())
     }
 
-    /// The model summary: the geometry, the chart, the joint fit and its template's own
-    /// summary, and the curvature estimand when there is one.
-    pub fn summary(&self) -> Result<serde_json::Value, String> {
-        let template = crate_summary(&self.template)?;
-        Ok(serde_json::json!({
-            "model_class": "response-geometry",
+    /// Everything the model reports: the fields of the fit without its coefficients.
+    pub fn summary(&self) -> serde_json::Value {
+        let notes = self.template.payload();
+        let notes = [notes.inference_notes.as_slice(), &notes.informational_notes].concat();
+        serde_json::json!({
+            "model_class": SAVED_RESPONSE_GEOMETRY_KIND,
+            "formula": self.formula,
             "response_geometry": self.response_geometry,
             "response_columns": self.response_columns,
             "base_point": self.base_point.to_vec(),
-            "coordinates": self.coordinates,
-            "tangent_dimension": self.tangent_dimension(),
-            "shared_smoothing": true,
-            "coordinate_summaries": [],
-            "shared_fit": {
-                "model_class": "joint-tangent-gaussian-reml",
-                "reml_score": self.fit.reml_score,
-                "lambdas": self.fit.lambdas,
-                "edf": self.fit.edf,
-                "sigma2": self.fit.sigma2,
-                "shared_smoothing": true,
-                "template": template,
-            },
-            "curvature": self.curvature,
-        }))
-    }
-
-    /// The saved container.
-    pub fn to_saved_bytes(&self) -> Result<Vec<u8>, String> {
-        let template = self.template.to_saved_bytes().map_err(|err| err.to_string())?;
-        let document = ResponseGeometryDocument {
-            schema: RESPONSE_GEOMETRY_SCHEMA.to_string(),
-            response_geometry: self.response_geometry.clone(),
-            response_columns: self.response_columns.clone(),
-            base_point: self.base_point.to_vec(),
-            coordinates: self.coordinates.clone(),
-            reference: self.reference,
-            training_table_kind: self.training_table_kind.clone(),
-            curvature: self.curvature.clone(),
-            coordinate_models_b64: Vec::new(),
-            shared_tangent_fit: SharedTangentRecord {
-                template_model_b64: base64_encode(&template),
-                coefficients: self.coefficients.outer_iter().map(|row| row.to_vec()).collect(),
-                fit: self.fit.clone(),
-            },
-        };
-        serde_json::to_vec(&document).map_err(|err| format!("failed to serialize response geometry model: {err}"))
-    }
-
-    /// A saved container.
-    pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let document: ResponseGeometryDocument = serde_json::from_slice(bytes)
-            .map_err(|err| format!("invalid response-geometry model: {err}"))?;
-        if document.schema != RESPONSE_GEOMETRY_SCHEMA {
-            return Err(format!(
-                "response-geometry model schema {:?} is not {RESPONSE_GEOMETRY_SCHEMA:?}",
-                document.schema
-            ));
-        }
-        if !document.coordinate_models_b64.is_empty() {
-            return Err(
-                "this response-geometry model carries per-coordinate models from the retired \
-                 unshared fit; refit it"
-                    .to_string(),
-            );
-        }
-        let template_bytes = base64_decode(&document.shared_tangent_fit.template_model_b64)?;
-        let template = FittedModel::from_saved_bytes(&template_bytes).map_err(|err| err.to_string())?;
-        let rows = document.shared_tangent_fit.coefficients;
-        let width = rows.first().map_or(0, Vec::len);
-        if width == 0 || rows.iter().any(|row| row.len() != width) {
-            return Err("response-geometry coefficients are not a non-empty K × D matrix".to_string());
-        }
-        let coefficients = Array2::from_shape_vec((rows.len(), width), rows.concat())
-            .map_err(|err| err.to_string())?;
-        Ok(Self {
-            response_geometry: document.response_geometry,
-            response_columns: document.response_columns,
-            base_point: Array1::from(document.base_point),
-            coordinates: document.coordinates,
-            reference: document.reference,
-            training_table_kind: document.training_table_kind,
-            curvature: document.curvature,
-            template,
-            coefficients,
-            fit: document.shared_tangent_fit.fit,
+            "reml_score": self.reml_score,
+            "sigma2": self.sigma2,
+            "penalties": self.penalties,
+            "notes": notes,
         })
     }
-}
 
-fn crate_summary(model: &FittedModel) -> Result<serde_json::Value, String> {
-    let summary = gam_models::inference::saved_summary::saved_model_summary(model)
-        .map_err(|err| err.to_string())?;
-    serde_json::to_value(&summary).map_err(|err| format!("failed to serialize template summary: {err}"))
-}
+    pub fn to_saved_bytes(&self) -> Result<Vec<u8>, SavedModelError> {
+        saved_model_text(SAVED_RESPONSE_GEOMETRY_KIND, SAVED_RESPONSE_GEOMETRY_VERSION, self)
+            .map(String::into_bytes)
+    }
 
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, SavedModelError> {
+        let model: Self = read_saved_model_bytes(
+            bytes,
+            SAVED_RESPONSE_GEOMETRY_KIND,
+            SAVED_RESPONSE_GEOMETRY_VERSION,
+        )?;
+        model
+            .check()
+            .map_err(|reason| SavedModelError::Inconsistent {
+                reason: reason.into(),
+            })?;
+        Ok(model)
+    }
 
-/// Standard padded base64, the container's encoding of its embedded template.
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let triple = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for position in 0..4 {
-            if position <= chunk.len() {
-                out.push(char::from(BASE64_ALPHABET[((triple >> (18 - 6 * position)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
+    /// Whether the parts fit each other.
+    fn check(&self) -> Result<(), String> {
+        let columns = self.response_columns.len();
+        ResponseGeometry::parse(&self.response_geometry, columns)?;
+        if self.base_point.len() != columns || self.coefficients.ncols() != columns {
+            return Err(format!(
+                "{columns} response columns, a base point of {}, coefficients for {}",
+                self.base_point.len(),
+                self.coefficients.ncols()
+            ));
         }
+        self.template.validate_for_persistence().map_err(|error| error.to_string())
     }
-    out
-}
-
-fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
-    let text = text.trim();
-    if text.len() % 4 != 0 {
-        return Err("response-geometry template archive is not padded base64".to_string());
-    }
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    for quad in text.as_bytes().chunks(4) {
-        let mut triple = 0u32;
-        let mut padding = 0usize;
-        for (position, &byte) in quad.iter().enumerate() {
-            let value = match byte {
-                b'=' if position >= 2 => {
-                    padding += 1;
-                    0
-                }
-                _ if padding > 0 => {
-                    return Err("response-geometry template archive has data after padding".to_string());
-                }
-                _ => BASE64_ALPHABET
-                    .iter()
-                    .position(|&symbol| symbol == byte)
-                    .ok_or_else(|| {
-                        "response-geometry template archive holds a non-base64 byte".to_string()
-                    })? as u32,
-            };
-            triple = (triple << 6) | value;
-        }
-        let bytes = [(triple >> 16) as u8, (triple >> 8) as u8, triple as u8];
-        out.extend_from_slice(&bytes[..3 - padding]);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam_geometry::manifold::RiemannianManifold;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    use rand_distr::{Distribution, StandardNormal};
 
-    #[test]
-    fn base64_round_trips_every_tail_length() {
-        for length in 0..16 {
-            let bytes: Vec<u8> = (0..length).map(|i| (i * 37 + 11) as u8).collect();
-            assert_eq!(base64_decode(&base64_encode(&bytes)).expect("decodes"), bytes);
-        }
-        // RFC 4648 test vectors.
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+    fn normal(rng: &mut StdRng) -> f64 {
+        StandardNormal.sample(rng)
     }
 
-    /// Unit-sphere responses whose direction turns with `x`, plus a small tilt.
-    fn sphere_dataset(n: usize) -> EncodedDataset {
-        let headers = ["x", "y0", "y1", "y2"].map(str::to_string).to_vec();
-        let records = (0..n)
-            .map(|row| {
-                let x = -1.0 + 2.0 * (row as f64 + 0.5) / n as f64;
-                let angle = 0.8 * x + 0.03 * (5.1 * row as f64).sin();
-                let tilt = 0.2 + 0.02 * (3.7 * row as f64).cos();
-                let v = [angle.cos(), angle.sin(), tilt];
-                let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                csv::StringRecord::from(vec![
-                    format!("{x:.17e}"),
-                    format!("{:.17e}", v[0] / norm),
-                    format!("{:.17e}", v[1] / norm),
-                    format!("{:.17e}", v[2] / norm),
-                ])
-            })
+    fn table(names: &[&str], columns: &Array2<f64>) -> EncodedDataset {
+        let records = columns
+            .outer_iter()
+            .map(|row| csv::StringRecord::from_iter(row.iter().map(|value| format!("{value:.17e}"))))
             .collect();
+        let headers = names.iter().map(|name| name.to_string()).collect();
         gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode")
     }
 
-    fn sphere_request() -> ResponseGeometryRequest {
+    fn request(geometry: &str, columns: &[&str]) -> ResponseGeometryRequest {
         ResponseGeometryRequest {
-            geometry: "sphere".to_string(),
-            response_columns: ["y0", "y1", "y2"].map(str::to_string).to_vec(),
-            coordinates: None,
-            reference: -1,
+            geometry: geometry.to_string(),
+            response_columns: columns.iter().map(|name| name.to_string()).collect(),
             fisher_rao_w: None,
         }
     }
 
-    /// #2899 P1 — the whole response-geometry workflow in Rust: predictions lie on the
-    /// sphere, reproduce the training responses closely, and survive the saved container.
+    const SPHERE: [&str; 3] = ["y0", "y1", "y2"];
+
+    /// Directions that turn with `x`, each moved by Gaussian noise of scale `sigma` in the
+    /// tangent plane.
+    fn directions(rows: usize, sigma: f64) -> EncodedDataset {
+        let sphere = gam_geometry::SphereManifold::new(2);
+        let mut rng = StdRng::seed_from_u64(20261216);
+        let mut columns = Array2::zeros((rows, 4));
+        for (row, mut out) in columns.outer_iter_mut().enumerate() {
+            let x = -1.0 + 2.0 * (row as f64 + 0.5) / rows as f64;
+            let height = 0.2_f64;
+            let radius = (1.0 - height * height).sqrt();
+            let mean = ndarray::array![radius * (0.8 * x).cos(), radius * (0.8 * x).sin(), height];
+            let basis = sphere.tangent_basis(mean.view()).expect("basis");
+            let noise = Array1::from_shape_fn(2, |_| sigma * normal(&mut rng));
+            let point = sphere
+                .exp_map(mean.view(), basis.dot(&noise).view())
+                .expect("noisy direction");
+            out[0] = x;
+            out.slice_mut(ndarray::s![1..]).assign(&point);
+        }
+        table(&["x", "y0", "y1", "y2"], &columns)
+    }
+
+    /// Predictions lie on the sphere and near the responses, and a saved model predicts the
+    /// same bits.
     #[test]
-    fn sphere_fit_predicts_on_the_manifold_and_round_trips() {
-        let dataset = sphere_dataset(80);
-        let model = fit_response_geometry(&dataset, "y0 ~ s(x)", &sphere_request(), None)
-            .expect("the sphere response fit");
-        assert_eq!(model.tangent_dimension(), 3);
-        let (response, tangent) = model.predict(dataset.clone()).expect("predict");
-        assert_eq!(tangent.dim(), (80, 3));
-        let mut worst_norm = 0.0_f64;
-        let mut worst_error = 0.0_f64;
+    fn a_sphere_fit_predicts_on_the_sphere_and_survives_saving() {
+        let dataset = directions(80, 0.02);
+        let model = fit_response_geometry(&dataset, "y0 ~ s(x)", &request("sphere", &SPHERE), "{}")
+            .expect("fit");
+        let response = model.predict(dataset.clone()).expect("predict");
+        assert_eq!(response.dim(), (80, 3));
         for (row, predicted) in response.outer_iter().enumerate() {
-            worst_norm = worst_norm.max((predicted.dot(&predicted).sqrt() - 1.0).abs());
+            assert!((predicted.dot(&predicted).sqrt() - 1.0).abs() <= 1.0e-12);
             for (column, value) in predicted.iter().enumerate() {
-                worst_error = worst_error.max((value - dataset.values[[row, column + 1]]).abs());
+                assert!((value - dataset.values[[row, column + 1]]).abs() <= 0.1);
             }
         }
-        assert!(worst_norm <= 1.0e-12, "a prediction leaves the sphere by {worst_norm:.3e}");
-        assert!(worst_error <= 0.1, "the smooth misses the responses by {worst_error:.3e}");
-
         let bytes = model.to_saved_bytes().expect("save");
         let loaded = ResponseGeometryModel::from_saved_bytes(&bytes).expect("load");
-        let (reloaded, _) = loaded.predict(dataset).expect("predict after load");
-        assert_eq!(reloaded, response);
-        assert_eq!(loaded.response_columns, model.response_columns);
-        let summary = loaded.summary().expect("summary");
-        assert_eq!(summary["shared_smoothing"], serde_json::Value::Bool(true));
+        assert_eq!(loaded.predict(dataset).expect("predict after load"), response);
+        assert_eq!(loaded.summary(), model.summary());
+    }
+
+    /// The noise of a direction has two dimensions, not the three of its columns, so the
+    /// residual variance per direction is the one planted.
+    #[test]
+    fn the_residual_variance_counts_the_dimensions_of_the_space() {
+        let sigma = 0.05;
+        let model = fit_response_geometry(
+            &directions(600, sigma),
+            "y0 ~ s(x)",
+            &request("sphere", &SPHERE),
+            "{}",
+        )
+        .expect("fit");
+        // The relative standard error of a variance on 1200 degrees of freedom is 0.041.
+        // Counting three columns gives 2/3.
+        let ratio = model.sigma2 / (sigma * sigma);
+        assert!((ratio - 1.0).abs() < 0.17, "sigma2 is {ratio} of the planted variance");
+    }
+
+    const SPD: [&str; 4] = ["a", "b", "c", "d"];
+
+    fn covariances() -> Array2<f64> {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut columns = Array2::zeros((60, 5));
+        for (row, mut out) in columns.outer_iter_mut().enumerate() {
+            let x = -1.0 + 2.0 * (row as f64 + 0.5) / 60.0;
+            let mut noise = || 0.1 * normal(&mut rng);
+            let (p, q, r) = (0.6 * x + noise(), 0.4 * x * x + noise(), 0.5 * x + noise());
+            // A lower Cholesky factor.
+            let (l11, l21, l22) = (p.exp(), q, r.exp());
+            out.assign(&ndarray::array![
+                x,
+                l11 * l11,
+                l11 * l21,
+                l11 * l21,
+                l21 * l21 + l22 * l22
+            ]);
+        }
+        columns
+    }
+
+    /// Covariance matrices of the same data in other units: `Y` becomes `A Y Aᵀ`, and so does
+    /// every prediction, while the residual variance stays. The flat product of matrices in
+    /// place of the metric breaks this.
+    #[test]
+    fn a_change_of_units_changes_the_predictions_of_covariances_the_same_way() {
+        let units = ndarray::array![[3.0, 0.5], [-0.2, 0.4]];
+        let congruent = |matrices: &Array2<f64>| {
+            let mut out = matrices.clone();
+            for mut row in out.outer_iter_mut() {
+                let matrix = row.to_shape((2, 2)).expect("2 × 2").to_owned();
+                let moved = units.dot(&matrix).dot(&units.t());
+                row.assign(&Array1::from_iter([
+                    moved[[0, 0]],
+                    0.5 * (moved[[0, 1]] + moved[[1, 0]]),
+                    0.5 * (moved[[0, 1]] + moved[[1, 0]]),
+                    moved[[1, 1]],
+                ]));
+            }
+            out
+        };
+        let columns = covariances();
+        let mut moved = columns.clone();
+        moved
+            .slice_mut(ndarray::s![.., 1..])
+            .assign(&congruent(&columns.slice(ndarray::s![.., 1..]).to_owned()));
+        let names = ["x", "a", "b", "c", "d"];
+        let fit = |columns: &Array2<f64>| {
+            let dataset = table(&names, columns);
+            let model = fit_response_geometry(&dataset, "a ~ s(x)", &request("spd", &SPD), "{}")
+                .expect("fit");
+            let response = model.predict(dataset).expect("predict");
+            (model, response)
+        };
+        let (model, response) = fit(&columns);
+        let (model_moved, response_moved) = fit(&moved);
+        let gap = (&congruent(&response) - &response_moved)
+            .fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
+        let size = response_moved.fold(0.0_f64, |worst, value| worst.max(value.abs()));
+        assert!(gap < 1.0e-5 * size, "predictions differ by {gap:.1e} of {size}");
+        let ratio = model_moved.sigma2 / model.sigma2;
+        assert!((ratio - 1.0).abs() < 1.0e-5, "sigma2 changes by a factor {ratio}");
+    }
+
+    /// Without terms the model is one point, and that is the mean of the responses (#2103).
+    #[test]
+    fn an_intercept_alone_predicts_the_mean() {
+        let columns = covariances();
+        let dataset = table(&["x", "a", "b", "c", "d"], &columns);
+        let model = fit_response_geometry(&dataset, "a ~ 1", &request("spd", &SPD), "{}")
+            .expect("fit");
+        assert!(model.penalties.is_empty());
+        let mean = ResponseGeometry::parse("spd", 4)
+            .and_then(|spd| spd.base_point(columns.slice(ndarray::s![.., 1..]), None))
+            .expect("mean");
+        for predicted in model.predict(dataset).expect("predict").outer_iter() {
+            let gap = (&predicted - &mean).fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
+            assert!(gap < 1.0e-8, "the prediction is {gap:.1e} from the mean");
+        }
+    }
+
+    /// A row of weight zero is a deleted row, for the base point and for a precision with one
+    /// matrix per row too.
+    #[test]
+    fn a_row_of_weight_zero_is_a_deleted_row() {
+        let columns = directions(60, 0.05).values;
+        let keep: Vec<usize> = (0..60).filter(|row| row % 5 != 0).collect();
+        let weighted = {
+            let weights = Array1::from_shape_fn(60, |row| f64::from(row % 5 != 0));
+            let mut out = Array2::zeros((60, 5));
+            out.slice_mut(ndarray::s![.., ..4]).assign(&columns);
+            out.column_mut(4).assign(&weights);
+            // What the row holds does not matter.
+            out.row_mut(5).slice_mut(ndarray::s![1..4]).assign(&ndarray::array![0.0, 0.0, -1.0]);
+            table(&["x", "y0", "y1", "y2", "w"], &out)
+        };
+        let deleted = table(&["x", "y0", "y1", "y2"], &columns.select(Axis(0), &keep));
+        let precision = |rows: &[usize]| {
+            let mut forms = ndarray::Array3::zeros((rows.len(), 3, 3));
+            for (&row, mut form) in rows.iter().zip(forms.outer_iter_mut()) {
+                form.assign(&Array2::eye(3));
+                form[[0, 0]] = 1.0 + (row % 3) as f64;
+            }
+            Some(forms.into_dyn())
+        };
+        let fit = |dataset: &EncodedDataset, rows: &[usize], config: &str| {
+            let mut request = request("sphere", &SPHERE);
+            request.fisher_rao_w = precision(rows);
+            fit_response_geometry(dataset, "y0 ~ s(x)", &request, config).expect("fit")
+        };
+        let all: Vec<usize> = (0..60).collect();
+        let zeroed = fit(&weighted, &all, r#"{"weights": "w"}"#);
+        let without = fit(&deleted, &keep, "{}");
+        assert_eq!(zeroed.base_point, without.base_point);
+        assert_eq!(zeroed.sigma2, without.sigma2);
+        assert_eq!(
+            zeroed.predict(deleted.clone()).expect("predict"),
+            without.predict(deleted).expect("predict")
+        );
+    }
+
+    /// The curvature of a `constant_curvature` response has to be named, and it is held.
+    #[test]
+    fn a_named_curvature_is_held() {
+        let columns = directions(60, 0.05).values;
+        let dataset = table(&["x", "u", "v"], &columns.select(Axis(1), &[0, 2, 3]));
+        let fit = |geometry: &str| {
+            fit_response_geometry(&dataset, "u ~ s(x)", &request(geometry, &["u", "v"]), "{}")
+        };
+        let model = fit("constant_curvature(curvature=0.25)").expect("fit");
+        assert_eq!(model.response_geometry, "constant_curvature(curvature=0.25)");
+        let error = fit("constant_curvature").err().expect("a curvature is missing").to_string();
+        assert!(error.contains("estimate_curvature"), "{error}");
+    }
+
+    /// The joint tangent fit solves without inequalities.
+    #[test]
+    fn a_constrained_term_is_refused() {
+        let (dataset, request) = (directions(20, 0.02), request("sphere", &SPHERE));
+        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
+            let refusal = fit_response_geometry(&dataset, &format!("y0 ~ {term}"), &request, "{}")
+                .err()
+                .expect("the constraint would not be held")
+                .to_string();
+            assert!(
+                refusal.contains("a response-geometry fit does not support constrained terms"),
+                "{term}: {refusal}"
+            );
+        }
     }
 
     /// A request field the joint tangent fit cannot see is refused by its front-door name.
     #[test]
     fn a_request_field_the_joint_fit_cannot_honour_is_refused() {
-        let dataset = sphere_dataset(20);
+        let dataset = directions(20, 0.02);
+        let fit = |document: &str| {
+            fit_response_geometry(&dataset, "y0 ~ s(x)", &request("sphere", &SPHERE), document)
+        };
         for (document, name) in [
             (r#"{"offset": "x"}"#, "offset"),
             (r#"{"family": "poisson"}"#, "family"),
-            (r#"{"smooth_descriptors": {"x": {}}}"#, "smooths"),
+            (
+                r#"{"smooths": [{"columns": ["x"], "smooth": {"BSpline": {}}}]}"#,
+                "smooths",
+            ),
             (r#"{"firth": true}"#, "firth"),
+            (r#"{"negative_binomial_theta": 2.0}"#, "negative_binomial_theta"),
+            (r#"{"time_basis": "ispline"}"#, "time_basis"),
         ] {
-            let refusal =
-                fit_response_geometry(&dataset, "y0 ~ s(x)", &sphere_request(), Some(document))
-                    .err()
-                    .map(|error| error.to_string());
             assert_eq!(
-                refusal,
+                fit(document).err().map(|error| error.to_string()),
                 Some(format!("{name} is not supported with response_geometry")),
                 "{document}"
             );
         }
         // `family = "auto"` names no family, and a `false` flag sets nothing.
-        assert!(
-            fit_response_geometry(
-                &dataset,
-                "y0 ~ s(x)",
-                &sphere_request(),
-                Some(r#"{"family": "auto", "firth": false}"#),
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn formula_rhs_refuses_a_formula_without_terms() {
-        assert_eq!(formula_rhs("y ~ s(x) + z").expect("rhs"), "s(x) + z");
-        assert!(formula_rhs("y ~ ").is_err());
-        assert!(formula_rhs("s(x)").is_err());
+        assert!(fit(r#"{"family": "auto", "firth": false}"#).is_ok());
     }
 }

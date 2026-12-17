@@ -66,37 +66,32 @@ fn validate_bernoulli_marginal_slope_z_column_variance(
 }
 
 /// Resolve a marginal-slope fit's link from the main formula's `link(...)` and the
-/// request's `link` and `flexible_link` arguments (gamfit's `link=` and
-/// `flexible_link=`). The calibrated de-nested kernel is probit-only, so another
+/// request's `link` argument. The calibrated de-nested kernel is probit-only, so another
 /// link named in either place, or link parameters that only another link reads,
 /// are refused rather than fitted as probit without a word. The returned choice is
-/// flexible when either place asks for `flexible(probit)` or `flexible_link` is
-/// set; the caller turns that into the default link deviation through
+/// flexible when either place asks for `flexible(probit)`; the caller turns that into
+/// the default link deviation through
 /// [`effectivelinkwiggle_formulaspec`], as every other family does.
 pub(super) fn resolve_marginal_slope_link(
     linkspec: Option<&gam_terms::inference::formula_dsl::LinkFormulaSpec>,
     link_argument: Option<&str>,
-    flexible_link: bool,
     context: &'static str,
 ) -> Result<(InverseLink, Option<LinkChoice>), WorkflowError> {
     use gam_terms::inference::formula_dsl::LinkMode;
     let refuse = |refusal| WorkflowError::MarginalSlopeLink { context, refusal };
-    let parse = |raw: Option<&str>, flexible: bool| {
-        parse_link_choice(raw, flexible).map_err(|error| WorkflowError::InvalidConfig {
+    let parse = |raw: Option<&str>| {
+        parse_link_choice(raw).map_err(|error| WorkflowError::InvalidConfig {
             reason: String::from(error),
         })
     };
     let is_probit = |choice: &LinkChoice| {
         choice.mixture_components.is_none() && choice.link == LinkFunction::Probit
     };
-    let formula_choice = match linkspec {
-        Some(linkspec) => parse(Some(&linkspec.link), false)?,
-        None => None,
-    };
+    let formula_choice = parse(linkspec.map(|linkspec| linkspec.link.as_str()))?;
     if formula_choice.as_ref().is_some_and(|choice| !is_probit(choice)) {
         return Err(refuse(MarginalSlopeLinkRefusal::NonProbit));
     }
-    let argument_choice = parse(link_argument, flexible_link)?;
+    let argument_choice = parse(link_argument)?;
     if let Some(link) = link_argument
         && argument_choice.as_ref().is_some_and(|choice| !is_probit(choice))
     {
@@ -156,7 +151,7 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     col_map: &HashMap<String, usize>,
     config: &FitConfig,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    reject_unrealized_precision_priors(config, "Bernoulli marginal-slope models", false)?;
+    reject_unrealized_precision_priors(config, "Bernoulli marginal-slope models")?;
     let y = resolve_continuous_column(data, col_map, &parsed.response, "response")?;
 
     if !is_binary_response(y.view()) {
@@ -175,10 +170,10 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     let slope_formula = config
         .slope_formula
         .as_deref()
-        .ok_or_else(|| "Bernoulli marginal-slope requires slope_formula".to_string())?;
+        .ok_or_else(|| "a marginal-slope model needs slope_formula, the terms of the score's slope; use '1' for one constant slope".to_string())?;
     // Native CTN composition supplies its generated score before materialization.
     let z_column = config.z_column.as_deref().ok_or_else(|| WorkflowError::InvalidConfig {
-            reason: "Bernoulli marginal-slope materialization requires z_column"
+            reason: "a marginal-slope model needs z_column, the name of the score column"
                 .to_string(),
         })?;
 
@@ -193,7 +188,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     let (base_link, link_choice) = resolve_marginal_slope_link(
         parsed.linkspec.as_ref(),
         config.link.as_deref(),
-        config.flexible_link,
         "bernoulli marginal-slope",
     )?;
     validate_marginal_slope_z_column_exclusion(
@@ -230,7 +224,7 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         &aliased_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     let mut unidentified_scalar_terms = prune_unidentified_linear_terms_for_marginal_slope(
@@ -245,7 +239,7 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         &aliased_col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )?;
     unidentified_scalar_terms.extend(prune_unidentified_linear_terms_for_marginal_slope(
@@ -268,11 +262,10 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     )?;
 
     // CTN composition is completed by the shared fitted-model service before
-    // ordinary outcome materialization. No influence Jacobian is installed.
+    // ordinary outcome materialization.
     let z_idx = resolve_role_col(col_map, z_column, "z")?;
     let z = data.values.column(z_idx).to_owned();
     validate_bernoulli_marginal_slope_z_column_variance(z_column, z.view(), weights.view())?;
-    let score_influence_jacobian = None;
     // gam#2924: the residual repair block, read by column name. The columns
     // must be absent from both formulas — a residual feature that also enters
     // a surface would be read twice, once as a covariate and once as drive.
@@ -311,7 +304,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         score_warp: routing.score_warp,
         link_dev: routing.link_dev,
         latent_z_policy: config.marginal_slope_latent_policy(),
-        score_influence_jacobian,
         residual,
         declared_latent_law: config.declared_latent_law_grid()?,
         outer_start_levels: config.outer_start_levels.clone(),

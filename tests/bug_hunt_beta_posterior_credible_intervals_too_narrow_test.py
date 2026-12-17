@@ -7,29 +7,10 @@ Hessian, scaled by the coefficient-covariance scale the fit used for ``Vb``).
 A draw cloud that is a constant factor narrower than the Wald SE is a posterior
 *scale* bug, and it collapses credible-interval coverage.
 
-Beta regression is the one ``Standard`` family explicitly routed to
-``laplace_gaussian_fallback`` (NUTS cannot sample it) —
-``crates/gam-inference/src/sample.rs:274``. That fallback rescales its draws by
-
-    let dispersion = fit.dispersion().unwrap_or_default();   // sample.rs:350
-    let sqrt_phi = dispersion.sqrt_phi();                    // sample.rs:351
-    ...
-    samples[(k, i)] = mode[i] + sqrt_phi * delta[i];         // sample.rs:389
-
-i.e. it draws ``N(mode, phi * H^-1)``. For Beta, ``dispersion()`` is
-``Dispersion::Known(1 / (1 + phi))`` (the Beta IRLS working weight already folds
-``phi`` into the Hessian, so the stored ``H`` is the true penalized precision and
-``Vb = H^-1`` with NO extra dispersion factor). The *correct* scale is the
-``coefficient_covariance_scale()`` the sibling bounded/NUTS paths use — see
-``sample.rs:671`` ("keeps the draw spread identical to the reported
-summary().std_error", gam#1514) — which is ``1.0`` for Beta. So the fallback
-shrinks every posterior SD by ``sqrt(1 / (1 + phi)) ≈ 0.22`` for ``phi ≈ 19``.
-
-This was verified against the ground truth: across 60 independent datasets the
-empirical SD of the slope MLE is ~0.0111; ``summary().std_error`` reports ~0.0126
-(correct, ~14% high); the posterior SD is ~0.0028 — about 4x too small. The
-draws still self-report ``method='nuts'``, ``is_exact=True``, ``rhat=1.0``,
-``converged=True``, so the under-dispersion is silent.
+``dispersion()`` is ``1 / (1 + phi)`` for Beta, but its IRLS weight already folds
+``phi`` into the Hessian, so ``Vb = H^-1`` with no further factor. Draws scaled by the
+dispersion had every posterior SD shrunk by ``sqrt(1 / (1 + phi))``, about 0.22 at
+``phi = 19``, and still reported ``converged=True``.
 
 Distinct from the NB-at-seed-theta (#1463) and logistic-normal-oracle (#1459)
 siblings: different family, different mechanism (a dispersion double-count in the
@@ -92,11 +73,8 @@ def test_beta_posterior_sd_matches_wald_se() -> None:
     post_sd = draws.std(axis=0, ddof=1)
 
     # The sampler's own effective sample size is the denominator of every
-    # Monte-Carlo bar below. `laplace_gaussian_fallback` marks `ess = n_total`
-    # because its draws are iid by construction (sample.rs), and `n_total` is
-    # exactly the row count of the matrix returned here — so these bars also
-    # price that claim: an `ess` reported above the resolution the draws
-    # actually carry fails them.
+    # Monte-Carlo bar below, so an `ess` reported above the resolution the draws
+    # carry fails them.
     ess = float(posterior.ess)
     assert ess > 0.0 and ess <= float(draws.shape[0]), (
         f"reported ess={ess} must be positive and at most the {draws.shape[0]} "

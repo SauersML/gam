@@ -20,9 +20,8 @@ pub(crate) struct SurvivalMarginalSlopeFamilyScalars {
     pub(crate) qd1_i: Vec<f64>,
     pub(crate) c_i: Vec<f64>,
     /// Exact channel-major `(3n × p_time, 3n × p_marginal)` q-Jacobian rows
-    /// when timewiggle is active. These come from the family's canonical
-    /// `row_dynamic_q_gradient`; callbacks must not reconstruct joint state
-    /// from a block-local audit coefficient slice.
+    /// when timewiggle is active, from the family's row composition; callbacks must not
+    /// reconstruct joint state from a block-local audit coefficient slice.
     pub(crate) timewiggle_primary_rows: Option<(Array2<f64>, Array2<f64>)>,
 }
 
@@ -64,10 +63,10 @@ fn scaled_channel_major_rows(
 
 /// Rows `rows` of `design` as a dense `(rows.len(), ncols)` block. A design
 /// that holds or has memoized a dense copy lends a view of it. Any other design
-/// streams this one chunk through its operator. The rigid and time-wiggle
-/// callbacks read their designs only through this helper, so an
-/// operator-backed design is never materialized whole to build a callback.
-fn design_row_block<'a>(
+/// streams this one chunk through its operator. The callbacks and
+/// the joint Hessian read their designs only through this helper, so an
+/// operator-backed design is never materialized whole.
+pub(super) fn design_row_block<'a>(
     design: &'a DesignMatrix,
     rows: std::ops::Range<usize>,
     label: &str,
@@ -419,18 +418,27 @@ impl crate::custom_family::BlockEffectiveJacobian for SlopeBlockJacobian {
     }
 }
 
-/// n_outputs=3 stacked Jacobian for the marginal block.
-///
-/// The marginal block contributes identically to q0 and q1 (both entry and
-/// exit probit arguments) but not to ad1 (the derivative). The stacked Jacobian is:
-///
-/// ```text
-/// ∂η0[i]/∂β = c[i] · M[i,:]
-/// ∂η1[i]/∂β = c[i] · M[i,:]
-/// ∂ad1[i]/∂β = 0
-/// ```
-///
-/// At g=0 (β=0 init): c=1, so each row is just M\[i,:\].
+/// The family's current row scalars. Only zero coefficients may omit them: there every `c_i` is one
+/// and the time wiggle is the identity.
+fn current_family_scalars<'state>(
+    state: &'state crate::custom_family::FamilyLinearizationState<'_>,
+    block: &str,
+) -> Result<Option<&'state SurvivalMarginalSlopeFamilyScalars>, String> {
+    let scalars = state
+        .family_scalars
+        .as_ref()
+        .and_then(|scalars| scalars.downcast_ref::<SurvivalMarginalSlopeFamilyScalars>());
+    if scalars.is_none() && state.beta.iter().any(|&value| value != 0.0) {
+        return Err(format!(
+            "survival marginal-slope {block} block Jacobian needs the family's current row scalars at \
+             nonzero coefficients"
+        ));
+    }
+    Ok(scalars)
+}
+
+/// The marginal block's rows of `∂(η₀, η₁, η′₁)/∂β`, stacked by output: `c·M`, `c·M` and zero, or
+/// under a time wiggle `c` times the family's own rows of `∂(q₀, q₁, q̇₁)/∂β`.
 pub(crate) struct MarginalBlockJacobian {
     /// The marginal basis design (n × p_marginal), shared with its owner in
     /// the storage the owner holds (dense, streamed or sparse).
@@ -451,53 +459,27 @@ impl crate::custom_family::BlockEffectiveJacobian for MarginalBlockJacobian {
         state: &crate::custom_family::FamilyLinearizationState<'_>,
         rows: std::ops::Range<usize>,
     ) -> Result<Array2<f64>, String> {
-        let n = self.design.nrows();
-        let p = self.design.ncols();
+        let (n, p) = (self.design.nrows(), self.design.ncols());
         let rows = rows.start.min(n)..rows.end.min(n);
-        let chunk = rows.end - rows.start;
-
-        // c_i = sqrt(1 + (s * g_i)^2) depends on the slope block's g at the
-        // current beta.  This block does not own the slope design so it cannot
-        // compute c from beta alone.  Hard contract: when state.beta is non-empty
-        // (post-init), family_scalars must carry SurvivalMarginalSlopeFamilyScalars
-        // so the correct c_i is used.  At init (beta empty or all-zero), c_i = 1
-        // exactly and family_scalars may be omitted.
-        let scalars: Option<&SurvivalMarginalSlopeFamilyScalars> = state
-            .family_scalars
-            .as_ref()
-            .and_then(|a| a.downcast_ref::<SurvivalMarginalSlopeFamilyScalars>());
-
-        let beta_nonzero = state.beta.iter().any(|&b| b != 0.0);
-        if beta_nonzero && scalars.is_none() {
-            return Err("survival marginal-slope marginal block requires \
-                 SurvivalMarginalSlopeFamilyScalars when beta != 0 (c_i != 1 in general); \
-                 got family_scalars: None. The caller must populate per-row c_i via \
-                 FamilyLinearizationState::family_scalars."
-                .to_string());
+        let chunk = rows.len();
+        let label = "survival marginal-slope marginal block Jacobian";
+        let scalars = current_family_scalars(state, "marginal")?;
+        if let Some(scalars) = scalars
+            && let Some((_, current)) = &scalars.timewiggle_primary_rows
+        {
+            return scaled_channel_major_rows(current, &scalars.c_i, n, p, rows, label);
         }
-
-        let design = design_row_block(
-            &self.design,
-            rows.clone(),
-            "survival marginal-slope marginal block Jacobian",
-        )?;
-        let mut jac = Array2::<f64>::zeros((3 * chunk, p));
-
-        for i in rows.clone() {
-            let local_i = i - rows.start;
-            let c = match scalars {
-                Some(sc) => sc.c_i[i],
-                // beta is all-zero here (enforced above), so g = 0 and c = 1.
-                None => 1.0_f64,
-            };
-            for j in 0..p {
-                let m_ij = c * design[[local_i, j]];
-                jac[[local_i, j]] = m_ij;
-                jac[[chunk + local_i, j]] = m_ij;
-                // jac[[2*n + i, j]] = 0 -- ad1 row stays zero
+        let design = design_row_block(&self.design, rows.clone(), label)?;
+        let mut jacobian = Array2::<f64>::zeros((3 * chunk, p));
+        for (local, row) in rows.enumerate() {
+            let c = scalars.map_or(1.0, |scalars| scalars.c_i[row]);
+            for output in [PRIMARY_Q0, PRIMARY_Q1] {
+                jacobian
+                    .row_mut(output * chunk + local)
+                    .scaled_add(c, &design.row(local));
             }
         }
-        Ok(jac)
+        Ok(jacobian)
     }
 
     fn n_outputs(&self) -> usize {
@@ -512,23 +494,25 @@ impl crate::custom_family::BlockEffectiveJacobian for MarginalBlockJacobian {
     }
 }
 
-/// n_outputs=3 stacked Jacobian for the time block.
-///
-/// The time block contributes separately to η0 (entry), η1 (exit), and ad1
-/// (derivative) via three distinct design matrices. The stacked Jacobian is:
-///
-/// ```text
-/// ∂η0[i]/∂β = c[i] · T_entry[i,:]
-/// ∂η1[i]/∂β = c[i] · T_exit[i,:]
-/// ∂ad1[i]/∂β = c[i] · T_deriv[i,:]
-/// ```
-///
-/// At g=0 (β=0 init): c=1.
+/// The time wiggle at zero coefficients, where the derivatives of `(q₀, q₁, q̇₁)` in the wiggle
+/// coefficients are `B(h₀)`, `B(h₁)` and `B′(h₁)·ḣ₁` at the offsets.
+pub(crate) struct TimeWiggleOrigin {
+    pub(crate) knots: Array1<f64>,
+    pub(crate) degree: usize,
+    pub(crate) entry: Array1<f64>,
+    pub(crate) exit: Array1<f64>,
+    pub(crate) exit_rate: Array1<f64>,
+}
+
+/// The time block's rows of `∂(η₀, η₁, η′₁)/∂β`, stacked by output: `c` times the entry, exit and
+/// derivative designs, or under a time wiggle `c` times the family's own rows of
+/// `∂(q₀, q₁, q̇₁)/∂β`.
 pub(crate) struct TimeBlockJacobian {
     // Shared with their owners in the storage the owners hold.
     pub(crate) design_entry: DesignMatrix,
     pub(crate) design_exit: DesignMatrix,
     pub(crate) design_deriv: DesignMatrix,
+    pub(crate) wiggle: Option<TimeWiggleOrigin>,
 }
 
 impl TimeBlockJacobian {
@@ -536,11 +520,13 @@ impl TimeBlockJacobian {
         design_entry: impl Into<DesignMatrix>,
         design_exit: impl Into<DesignMatrix>,
         design_deriv: impl Into<DesignMatrix>,
+        wiggle: Option<TimeWiggleOrigin>,
     ) -> Self {
         Self {
             design_entry: design_entry.into(),
             design_exit: design_exit.into(),
             design_deriv: design_deriv.into(),
+            wiggle,
         }
     }
 }
@@ -551,66 +537,62 @@ impl crate::custom_family::BlockEffectiveJacobian for TimeBlockJacobian {
         state: &crate::custom_family::FamilyLinearizationState<'_>,
         rows: std::ops::Range<usize>,
     ) -> Result<Array2<f64>, String> {
-        let n = self.design_entry.nrows();
-        let p = self.design_entry.ncols();
+        let designs = [&self.design_entry, &self.design_exit, &self.design_deriv];
+        let (n, p) = (self.design_entry.nrows(), self.design_entry.ncols());
+        if designs.iter().any(|design| design.nrows() != n || design.ncols() != p) {
+            return Err(format!(
+                "survival marginal-slope time block Jacobian: the exit and derivative designs do not \
+                 have the entry design's shape {n}x{p}"
+            ));
+        }
         let rows = rows.start.min(n)..rows.end.min(n);
-        let chunk = rows.end - rows.start;
-
-        if self.design_exit.nrows() != n || self.design_deriv.nrows() != n {
-            return Err(format!(
-                "TimeBlockJacobian: design row count mismatch \
-                 entry={n} exit={} deriv={}",
-                self.design_exit.nrows(),
-                self.design_deriv.nrows(),
-            ));
-        }
-        if self.design_exit.ncols() != p || self.design_deriv.ncols() != p {
-            return Err(format!(
-                "TimeBlockJacobian: design col count mismatch \
-                 entry={p} exit={} deriv={}",
-                self.design_exit.ncols(),
-                self.design_deriv.ncols(),
-            ));
-        }
-
-        // c_i = sqrt(1 + (s * g_i)^2) depends on the slope block's g.  This block
-        // does not own the slope design.  Hard contract: when beta is non-empty/nonzero,
-        // family_scalars must carry SurvivalMarginalSlopeFamilyScalars with the correct c_i.
-        // At init (beta empty or all-zero), c_i = 1 exactly.
-        let scalars: Option<&SurvivalMarginalSlopeFamilyScalars> = state
-            .family_scalars
-            .as_ref()
-            .and_then(|a| a.downcast_ref::<SurvivalMarginalSlopeFamilyScalars>());
-
-        let beta_nonzero = state.beta.iter().any(|&b| b != 0.0);
-        if beta_nonzero && scalars.is_none() {
-            return Err("survival marginal-slope time block requires \
-                 SurvivalMarginalSlopeFamilyScalars when beta != 0 (c_i != 1 in general); \
-                 got family_scalars: None. The caller must populate per-row c_i via \
-                 FamilyLinearizationState::family_scalars."
-                .to_string());
-        }
-
+        let chunk = rows.len();
         let label = "survival marginal-slope time block Jacobian";
-        let entry = design_row_block(&self.design_entry, rows.clone(), label)?;
-        let exit = design_row_block(&self.design_exit, rows.clone(), label)?;
-        let deriv = design_row_block(&self.design_deriv, rows.clone(), label)?;
-        let mut jac = Array2::<f64>::zeros((3 * chunk, p));
-
-        for i in rows.clone() {
-            let local_i = i - rows.start;
-            let c = match scalars {
-                Some(sc) => sc.c_i[i],
-                // beta is all-zero here (enforced above), so g = 0 and c = 1.
-                None => 1.0_f64,
+        let scalars = current_family_scalars(state, "time")?;
+        if let Some(scalars) = scalars
+            && let Some((current, _)) = &scalars.timewiggle_primary_rows
+        {
+            return scaled_channel_major_rows(current, &scalars.c_i, n, p, rows, label);
+        }
+        let mut jacobian = Array2::<f64>::zeros((3 * chunk, p));
+        for (output, design) in designs.into_iter().enumerate() {
+            jacobian
+                .slice_mut(s![output * chunk..(output + 1) * chunk, ..])
+                .assign(&design_row_block(design, rows.clone(), label)?);
+        }
+        if let Some(wiggle) = &self.wiggle {
+            let basis = |index: &Array1<f64>, order: usize| {
+                monotone_wiggle_basis_with_derivative_order(
+                    index.slice(s![rows.clone()]),
+                    &wiggle.knots,
+                    wiggle.degree,
+                    order,
+                )
             };
-            for j in 0..p {
-                jac[[local_i, j]] = c * entry[[local_i, j]];
-                jac[[chunk + local_i, j]] = c * exit[[local_i, j]];
-                jac[[2 * chunk + local_i, j]] = c * deriv[[local_i, j]];
+            let mut exit_rate = basis(&wiggle.exit, 1)?;
+            for (mut line, &rate) in exit_rate
+                .rows_mut()
+                .into_iter()
+                .zip(wiggle.exit_rate.slice(s![rows.clone()]))
+            {
+                line *= rate;
+            }
+            let columns = [basis(&wiggle.entry, 0)?, basis(&wiggle.exit, 0)?, exit_rate];
+            for (output, columns) in columns.iter().enumerate() {
+                jacobian
+                    .slice_mut(s![output * chunk..(output + 1) * chunk, p - columns.ncols()..])
+                    .assign(columns);
             }
         }
-        Ok(jac)
+        if let Some(scalars) = scalars {
+            for (local, row) in rows.enumerate() {
+                for output in 0..3 {
+                    let mut line = jacobian.row_mut(output * chunk + local);
+                    line *= scalars.c_i[row];
+                }
+            }
+        }
+        Ok(jacobian)
     }
 
     fn n_outputs(&self) -> usize {
@@ -623,508 +605,6 @@ impl crate::custom_family::BlockEffectiveJacobian for TimeBlockJacobian {
         // callback-only selection gauge would desynchronise all three.
         true
     }
-}
-
-// ── Timewiggle-active Jacobians ───────────────────────────────────────
-//
-// When timewiggle is active, (q0, q1, qd1) are nonlinear functions of
-// (β_time, β_marginal) through the composition:
-//
-//   h0 = X_entry_base[i] · β_t_base + offset_entry[i] + M[i] · β_m
-//   q0 = h0 + B(h0) · β_tw           (B = monotone wiggle basis)
-//
-// and analogously for q1 and qd1.  The chain rule gives:
-//
-//   ∂q0/∂β_t[j < p_base] = (1 + B'(h0)·β_tw) · X_entry[i,j]
-//                         = dq_dq0(h0) · X_entry[i,j]
-//   ∂q0/∂β_t[p_base + k] = B_k(h0)
-//   ∂q0/∂β_m[j]          = dq_dq0(h0) · M[i,j]
-//
-// Since η_r = c · q_r + … and ∂η_r/∂β_block = c · ∂q_r/∂β_block,
-// the stacked Jacobian for each block is:
-//
-//   J[i,       j] = c_i · ∂q0/∂β_block[j]
-//   J[n + i,   j] = c_i · ∂q1/∂β_block[j]
-//   J[2*n + i, j] = c_i · ∂qd1/∂β_block[j]
-//
-// where c_i = sqrt(1 + (s · g_i)²) and g_i = G[i] · β_g.
-//
-// At β = 0: dq_dq0 = 1, d²q/dh² = 0, c_i = 1, so both timewiggle
-// callbacks reduce to the rigid-path `TimeBlockJacobian` /
-// `MarginalBlockJacobian` values.
-//
-// Joint β layout (same for both callbacks):
-//   [β_t (p_time) | β_m (p_m) | β_g (p_g) | …]
-//
-// p_time = p_base + p_tw where p_tw = time_wiggle_ncols.
-
-/// n_outputs = 3 stacked Jacobian for the **time** block when timewiggle
-/// is active. Current `c_i` values come from the family-owned vector
-/// slope state, so nonzero β requires `family_scalars`.
-pub struct SmsTimewiggleTimeJacobian {
-    pub(crate) design_entry: DesignMatrix,
-    pub(crate) design_exit: DesignMatrix,
-    pub(crate) design_deriv: DesignMatrix,
-    pub(crate) design_marginal: DesignMatrix,
-    pub(crate) offset_entry: Arc<Array1<f64>>,
-    pub(crate) offset_exit: Arc<Array1<f64>>,
-    pub(crate) offset_deriv: Arc<Array1<f64>>,
-    /// Fixed marginal-predictor offset. The full marginal predictor entering
-    /// the entry/exit channels is `design_marginal·β_m + marginal_offset`
-    /// (see `row_dynamic_q_values`); this is the β-independent part.
-    pub(crate) marginal_offset: Arc<Array1<f64>>,
-    pub(crate) time_wiggle_knots: Array1<f64>,
-    pub(crate) time_wiggle_degree: usize,
-    /// Full time block width (= design_entry.ncols()).
-    pub(crate) p_time: usize,
-    /// Wiggle tail width.
-    pub(crate) p_tw: usize,
-    /// Marginal block width (for joint β parsing).
-    pub(crate) p_m: usize,
-}
-
-impl SmsTimewiggleTimeJacobian {
-    /// Construct.
-    pub fn new(
-        design_entry: impl Into<DesignMatrix>,
-        design_exit: impl Into<DesignMatrix>,
-        design_deriv: impl Into<DesignMatrix>,
-        design_marginal: impl Into<DesignMatrix>,
-        offset_entry: Arc<Array1<f64>>,
-        offset_exit: Arc<Array1<f64>>,
-        offset_deriv: Arc<Array1<f64>>,
-        marginal_offset: Arc<Array1<f64>>,
-        time_wiggle_knots: Array1<f64>,
-        time_wiggle_degree: usize,
-        p_tw: usize,
-        p_m: usize,
-    ) -> Self {
-        let design_entry = design_entry.into();
-        let p_time = design_entry.ncols();
-        Self {
-            design_entry,
-            design_exit: design_exit.into(),
-            design_deriv: design_deriv.into(),
-            design_marginal: design_marginal.into(),
-            offset_entry,
-            offset_exit,
-            offset_deriv,
-            marginal_offset,
-            time_wiggle_knots,
-            time_wiggle_degree,
-            p_time,
-            p_tw,
-            p_m,
-        }
-    }
-}
-
-impl crate::custom_family::BlockEffectiveJacobian for SmsTimewiggleTimeJacobian {
-    fn effective_jacobian_rows(
-        &self,
-        state: &crate::custom_family::FamilyLinearizationState<'_>,
-        rows: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, String> {
-        let n = self.design_entry.nrows();
-        let p = self.p_time;
-        let rows = rows.start.min(n)..rows.end.min(n);
-        let chunk = rows.end - rows.start;
-        let p_base = p.saturating_sub(self.p_tw);
-
-        if let Some(values) = state
-            .family_scalars
-            .as_ref()
-            .map(|value| {
-                value
-                    .downcast_ref::<SurvivalMarginalSlopeFamilyScalars>()
-                    .ok_or_else(|| {
-                        "timewiggle time Jacobian received the wrong family-scalar type".to_string()
-                    })
-            })
-            .transpose()?
-        {
-            let (time_rows, _) = values.timewiggle_primary_rows.as_ref().ok_or_else(|| {
-                "timewiggle time Jacobian requires canonical current q-gradient rows".to_string()
-            })?;
-            return scaled_channel_major_rows(
-                time_rows,
-                &values.c_i,
-                n,
-                p,
-                rows,
-                "timewiggle time Jacobian",
-            );
-        }
-
-        let beta = state.beta;
-        // β_t = joint β[0 .. p_time]
-        let beta_t = if beta.len() >= p { &beta[..p] } else { beta };
-        let beta_t_base = &beta_t[..p_base.min(beta_t.len())];
-        // The identifiability audit linearizes at `beta = &[]`, where the wiggle
-        // columns ∂q/∂β_tw[j] = B_j(h) are still nonzero.
-        let zero_tw: Vec<f64>;
-        let beta_tw: &[f64] = if beta_t.len() >= p_base + self.p_tw {
-            &beta_t[p_base..p_base + self.p_tw]
-        } else {
-            zero_tw = vec![0.0; self.p_tw];
-            &zero_tw
-        };
-        // β_m = joint β[p_time .. p_time + p_m]
-        let beta_m = {
-            let s = p;
-            let e = (s + self.p_m).min(beta.len());
-            if e > s { &beta[s..e] } else { &[][..] }
-        };
-        if beta.iter().any(|&value| value != 0.0) {
-            return Err(
-                "timewiggle time Jacobian requires current survival marginal-slope family scalars at nonzero beta"
-                    .to_string(),
-            );
-        }
-        let knots = &self.time_wiggle_knots;
-        let degree = self.time_wiggle_degree;
-        let label = "timewiggle time Jacobian";
-        let entry = design_row_block(&self.design_entry, rows.clone(), label)?;
-        let exit = design_row_block(&self.design_exit, rows.clone(), label)?;
-        let deriv = design_row_block(&self.design_deriv, rows.clone(), label)?;
-        let marginal = design_row_block(&self.design_marginal, rows.clone(), label)?;
-
-        let mut jac = Array2::<f64>::zeros((3 * chunk, p));
-
-        for i in rows.clone() {
-            let local_i = i - rows.start;
-            let c_i = 1.0;
-
-            // Base marginal η contribution.
-            let eta_m: f64 = beta_m
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j < marginal.ncols())
-                .map(|(j, &b)| marginal[[local_i, j]] * b)
-                .sum();
-
-            // The marginal predictor (coefficient part `eta_m` plus the fixed
-            // `marginal_offset`) enters BOTH entry and exit channels but NOT
-            // the derivative channel — see `row_dynamic_q_values`.
-            let h0: f64 = self.offset_entry[i]
-                + eta_m
-                + self.marginal_offset[i]
-                + (0..p_base.min(beta_t_base.len()).min(entry.ncols()))
-                    .map(|j| entry[[local_i, j]] * beta_t_base[j])
-                    .sum::<f64>();
-            let h1: f64 = self.offset_exit[i]
-                + eta_m
-                + self.marginal_offset[i]
-                + (0..p_base.min(beta_t_base.len()).min(exit.ncols()))
-                    .map(|j| exit[[local_i, j]] * beta_t_base[j])
-                    .sum::<f64>();
-            let d_raw: f64 = self.offset_deriv[i]
-                + (0..p_base.min(beta_t_base.len()).min(deriv.ncols()))
-                    .map(|j| deriv[[local_i, j]] * beta_t_base[j])
-                    .sum::<f64>();
-
-            let beta_tw_view = ndarray::ArrayView1::from(beta_tw);
-            let eg = sms_tw_first_order_geom(
-                ndarray::ArrayView1::from(&[h0][..]),
-                beta_tw_view,
-                knots,
-                degree,
-            )?;
-            let xg = sms_tw_first_order_geom(
-                ndarray::ArrayView1::from(&[h1][..]),
-                beta_tw_view,
-                knots,
-                degree,
-            )?;
-
-            let (entry_dq, exit_dq, exit_d2q, entry_basis, exit_basis, exit_basis_d1) =
-                match (eg, xg) {
-                    (Some(eg), Some(xg)) => (
-                        eg.dq_dq0[0],
-                        xg.dq_dq0[0],
-                        xg.d2q_dq02[0],
-                        Some(eg.basis),
-                        Some(xg.basis),
-                        Some(xg.basis_d1),
-                    ),
-                    _ => (1.0_f64, 1.0_f64, 0.0_f64, None, None, None),
-                };
-
-            // Base columns j < p_base.
-            for j in 0..p_base.min(entry.ncols()) {
-                let xe = entry[[local_i, j]];
-                let xx = exit[[local_i, j]];
-                let xd = deriv[[local_i, j]];
-                jac[[local_i, j]] = c_i * entry_dq * xe;
-                jac[[chunk + local_i, j]] = c_i * exit_dq * xx;
-                jac[[2 * chunk + local_i, j]] = c_i * (exit_d2q * d_raw * xx + exit_dq * xd);
-            }
-
-            // Wiggle tail columns.
-            for local_idx in 0..self.p_tw {
-                let col = p_base + local_idx;
-                let b0 = entry_basis.as_ref().map_or(0.0, |b| b[[0, local_idx]]);
-                let b1 = exit_basis.as_ref().map_or(0.0, |b| b[[0, local_idx]]);
-                let bd1 = exit_basis_d1.as_ref().map_or(0.0, |b| b[[0, local_idx]]);
-                jac[[local_i, col]] = c_i * b0;
-                jac[[chunk + local_i, col]] = c_i * b1;
-                jac[[2 * chunk + local_i, col]] = c_i * bd1 * d_raw;
-            }
-        }
-        Ok(jac)
-    }
-
-    fn n_outputs(&self) -> usize {
-        3
-    }
-
-    fn locks_raw_width_reduction(&self) -> bool {
-        // The time-wiggle Jacobian recomputes a fixed `p_tw`-column monotone
-        // wiggle basis on every evaluation and the family's likelihood reads
-        // the raw-width entry/exit/derivative designs (asserting
-        // `beta.len() == design_derivative_exit.ncols()`). A canonicaliser
-        // column-reduction of this block produces a reduced β the raw-width
-        // family cannot consume, so it must be kept at full raw width.
-        true
-    }
-}
-
-/// n_outputs = 3 stacked Jacobian for the **marginal** block when timewiggle
-/// is active.
-pub struct SmsTimewiggleMarginalJacobian {
-    pub(crate) design_entry: DesignMatrix,
-    pub(crate) design_exit: DesignMatrix,
-    pub(crate) design_deriv: DesignMatrix,
-    pub(crate) design_marginal: DesignMatrix,
-    pub(crate) offset_entry: Arc<Array1<f64>>,
-    pub(crate) offset_exit: Arc<Array1<f64>>,
-    pub(crate) offset_deriv: Arc<Array1<f64>>,
-    /// Fixed marginal-predictor offset (β-independent part of the marginal
-    /// predictor entering the entry/exit channels; see `row_dynamic_q_values`).
-    pub(crate) marginal_offset: Arc<Array1<f64>>,
-    pub(crate) time_wiggle_knots: Array1<f64>,
-    pub(crate) time_wiggle_degree: usize,
-    pub(crate) p_time: usize,
-    pub(crate) p_tw: usize,
-}
-
-impl SmsTimewiggleMarginalJacobian {
-    /// Construct.
-    pub fn new(
-        design_entry: impl Into<DesignMatrix>,
-        design_exit: impl Into<DesignMatrix>,
-        design_deriv: impl Into<DesignMatrix>,
-        design_marginal: impl Into<DesignMatrix>,
-        offset_entry: Arc<Array1<f64>>,
-        offset_exit: Arc<Array1<f64>>,
-        offset_deriv: Arc<Array1<f64>>,
-        marginal_offset: Arc<Array1<f64>>,
-        time_wiggle_knots: Array1<f64>,
-        time_wiggle_degree: usize,
-        p_time: usize,
-        p_tw: usize,
-    ) -> Self {
-        Self {
-            design_entry: design_entry.into(),
-            design_exit: design_exit.into(),
-            design_deriv: design_deriv.into(),
-            design_marginal: design_marginal.into(),
-            offset_entry,
-            offset_exit,
-            offset_deriv,
-            marginal_offset,
-            time_wiggle_knots,
-            time_wiggle_degree,
-            p_time,
-            p_tw,
-        }
-    }
-}
-
-impl crate::custom_family::BlockEffectiveJacobian for SmsTimewiggleMarginalJacobian {
-    fn effective_jacobian_rows(
-        &self,
-        state: &crate::custom_family::FamilyLinearizationState<'_>,
-        rows: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, String> {
-        let n = self.design_marginal.nrows();
-        let p_m = self.design_marginal.ncols();
-        let rows = rows.start.min(n)..rows.end.min(n);
-        let chunk = rows.end - rows.start;
-        let p_t = self.p_time;
-        let p_base = p_t.saturating_sub(self.p_tw);
-
-        if let Some(values) = state
-            .family_scalars
-            .as_ref()
-            .map(|value| {
-                value
-                    .downcast_ref::<SurvivalMarginalSlopeFamilyScalars>()
-                    .ok_or_else(|| {
-                        "timewiggle marginal Jacobian received the wrong family-scalar type"
-                            .to_string()
-                    })
-            })
-            .transpose()?
-        {
-            let (_, marginal_rows) = values.timewiggle_primary_rows.as_ref().ok_or_else(|| {
-                "timewiggle marginal Jacobian requires canonical current q-gradient rows"
-                    .to_string()
-            })?;
-            return scaled_channel_major_rows(
-                marginal_rows,
-                &values.c_i,
-                n,
-                p_m,
-                rows,
-                "timewiggle marginal Jacobian",
-            );
-        }
-
-        let beta = state.beta;
-        let beta_t = if beta.len() >= p_t {
-            &beta[..p_t]
-        } else {
-            beta
-        };
-        let beta_t_base = &beta_t[..p_base.min(beta_t.len())];
-        let beta_tw = if beta_t.len() > p_base {
-            &beta_t[p_base..]
-        } else {
-            &[][..]
-        };
-        let beta_m = {
-            let s = p_t;
-            let e = (s + p_m).min(beta.len());
-            if e > s { &beta[s..e] } else { &[][..] }
-        };
-        if beta.iter().any(|&value| value != 0.0) {
-            return Err(
-                "timewiggle marginal Jacobian requires current survival marginal-slope family scalars at nonzero beta"
-                    .to_string(),
-            );
-        }
-        let knots = &self.time_wiggle_knots;
-        let degree = self.time_wiggle_degree;
-        let label = "timewiggle marginal Jacobian";
-        let entry = design_row_block(&self.design_entry, rows.clone(), label)?;
-        let exit = design_row_block(&self.design_exit, rows.clone(), label)?;
-        let deriv = design_row_block(&self.design_deriv, rows.clone(), label)?;
-        let marginal = design_row_block(&self.design_marginal, rows.clone(), label)?;
-
-        let mut jac = Array2::<f64>::zeros((3 * chunk, p_m));
-
-        for i in rows.clone() {
-            let local_i = i - rows.start;
-            let c_i = 1.0;
-
-            let eta_m: f64 = beta_m
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j < p_m)
-                .map(|(j, &b)| marginal[[local_i, j]] * b)
-                .sum();
-
-            // Marginal predictor (eta_m + fixed marginal_offset) enters entry
-            // and exit channels alike (see `row_dynamic_q_values`).
-            let h0: f64 = self.offset_entry[i]
-                + eta_m
-                + self.marginal_offset[i]
-                + (0..p_base.min(beta_t_base.len()).min(entry.ncols()))
-                    .map(|j| entry[[local_i, j]] * beta_t_base[j])
-                    .sum::<f64>();
-            let h1: f64 = self.offset_exit[i]
-                + eta_m
-                + self.marginal_offset[i]
-                + (0..p_base.min(beta_t_base.len()).min(exit.ncols()))
-                    .map(|j| exit[[local_i, j]] * beta_t_base[j])
-                    .sum::<f64>();
-            let d_raw: f64 = self.offset_deriv[i]
-                + (0..p_base.min(beta_t_base.len()).min(deriv.ncols()))
-                    .map(|j| deriv[[local_i, j]] * beta_t_base[j])
-                    .sum::<f64>();
-
-            let beta_tw_view = ndarray::ArrayView1::from(beta_tw);
-            let eg = sms_tw_first_order_geom(
-                ndarray::ArrayView1::from(&[h0][..]),
-                beta_tw_view,
-                knots,
-                degree,
-            )?;
-            let xg = sms_tw_first_order_geom(
-                ndarray::ArrayView1::from(&[h1][..]),
-                beta_tw_view,
-                knots,
-                degree,
-            )?;
-
-            let (entry_dq, exit_dq, exit_d2q) = match (eg, xg) {
-                (Some(eg), Some(xg)) => (eg.dq_dq0[0], xg.dq_dq0[0], xg.d2q_dq02[0]),
-                _ => (1.0_f64, 1.0_f64, 0.0_f64),
-            };
-
-            for j in 0..p_m {
-                let m_ij = marginal[[local_i, j]];
-                jac[[local_i, j]] = c_i * entry_dq * m_ij;
-                jac[[chunk + local_i, j]] = c_i * exit_dq * m_ij;
-                jac[[2 * chunk + local_i, j]] = c_i * exit_d2q * d_raw * m_ij;
-            }
-        }
-        Ok(jac)
-    }
-
-    fn n_outputs(&self) -> usize {
-        3
-    }
-
-    fn locks_raw_width_reduction(&self) -> bool {
-        // Time-wiggle exact geometry consumes the family-owned marginal
-        // design at raw width. Gauge-composing only this audit callback does
-        // not transform that likelihood geometry.
-        true
-    }
-}
-
-/// Compute timewiggle first-order geometry at a single evaluation point `h0`.
-///
-/// Returns `Ok(None)` when `beta_tw` is empty (no active wiggle columns).
-/// This is a free-function mirror of
-/// `SurvivalMarginalSlopeFamily::time_wiggle_first_order_geometry` for use in
-/// `BlockEffectiveJacobian` impls that do not hold a family reference.
-pub(crate) fn sms_tw_first_order_geom(
-    h0: ndarray::ArrayView1<'_, f64>,
-    beta_tw: ndarray::ArrayView1<'_, f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-) -> Result<Option<SurvivalTimeWiggleFirstOrderGeometry>, String> {
-    if beta_tw.is_empty() {
-        return Ok(None);
-    }
-    let basis = monotone_wiggle_basis_with_derivative_order(h0, knots, degree, 0)?;
-    let basis_d1 = monotone_wiggle_basis_with_derivative_order(h0, knots, degree, 1)?;
-    let basis_d2 = monotone_wiggle_basis_with_derivative_order(h0, knots, degree, 2)?;
-    if basis.ncols() != beta_tw.len()
-        || basis_d1.ncols() != beta_tw.len()
-        || basis_d2.ncols() != beta_tw.len()
-    {
-        return Err(format!(
-            "sms_tw_first_order_geom: basis/beta_tw width mismatch \
-             B/B'/B''={}/{}/{} beta_tw={}",
-            basis.ncols(),
-            basis_d1.ncols(),
-            basis_d2.ncols(),
-            beta_tw.len(),
-        ));
-    }
-    let dq_dq0 = fast_av(&basis_d1, &beta_tw) + 1.0;
-    let d2q_dq02 = fast_av(&basis_d2, &beta_tw);
-    Ok(Some(SurvivalTimeWiggleFirstOrderGeometry {
-        basis,
-        basis_d1,
-        basis_d2,
-        dq_dq0,
-        d2q_dq02,
-    }))
 }
 
 #[cfg(test)]
@@ -1221,36 +701,13 @@ mod tests {
 
         let design_time = Arc::new(Array2::<f64>::zeros((n, p_time)));
         let design_marginal = Arc::new(Array2::<f64>::zeros((n, p_marginal)));
-        let offset = Arc::new(Array1::<f64>::zeros(n));
-        let knots = array![0.0, 0.0, 1.0, 1.0];
-        let time_callback = SmsTimewiggleTimeJacobian::new(
-            design_time.clone(),
-            design_time.clone(),
-            design_time.clone(),
-            design_marginal.clone(),
-            offset.clone(),
-            offset.clone(),
-            offset.clone(),
-            offset.clone(),
-            knots.clone(),
-            1,
-            1,
-            p_marginal,
-        );
-        let marginal_callback = SmsTimewiggleMarginalJacobian::new(
+        let time_callback = TimeBlockJacobian::new(
             design_time.clone(),
             design_time.clone(),
             design_time,
-            design_marginal,
-            offset.clone(),
-            offset.clone(),
-            offset.clone(),
-            offset,
-            knots,
-            1,
-            p_time,
-            1,
+            None,
         );
+        let marginal_callback = MarginalBlockJacobian::new(design_marginal);
 
         // Each callback receives only its own block's nonzero coefficients.
         // The exact current rows must therefore come from the family scalar

@@ -1,181 +1,52 @@
-//! The continuous constant-curvature family `M_κ` — curvature as an
-//! ESTIMAND, not an architecture choice (#944, stages 1–2).
+//! The spaces of constant curvature `M_κ` in one chart, with the curvature `κ` a real number
+//! that can be estimated (#944).
 //!
-//! # One chart, one parameter
-//!
-//! [`ConstantCurvature`] realizes the unified κ-stereographic model: a
-//! single coordinate chart on `ℝ^d` (a ball of radius `1/√−κ` when κ < 0,
-//! all of `ℝ^d` when κ ≥ 0) with conformal metric
+//! [`ConstantCurvature`] is the κ-stereographic model: one chart on `ℝ^d` (a ball of radius
+//! `1/√−κ` when κ < 0, all of `ℝ^d` when κ ≥ 0) with the conformal metric
 //!
 //! ```text
 //!   g_x = λ_x² · δ,        λ_x = 2 / (1 + κ‖x‖²)
 //! ```
 //!
-//! that is S^d(1/√κ) for κ > 0 (stereographic projection, antipode
-//! excluded), the Poincaré ball for κ < 0 (EXACTLY the in-tree
-//! `poincare.rs` convention at κ = −1, including the radial isometry
-//! `d(0, y) = 2·artanh‖y‖`), and flat space at κ = 0. The κ = 0 member
-//! carries metric `4δ` — Euclidean up to the global isometry `x ↦ 2x` —
-//! because the conformal gauge `λ_0 = 2` is what makes the family analytic
-//! through zero; cross-checks against `euclidean.rs` use that isometry.
+//! It is the sphere of radius `1/√κ` for κ > 0 (stereographic projection, antipode
+//! excluded), the Poincaré ball for κ < 0, where `d(0, y) = 2·artanh(√−κ‖y‖)/√−κ`, and flat
+//! space at κ = 0. The flat member carries the metric `4δ`, Euclidean up to the isometry
+//! `x ↦ 2x`, because the conformal gauge `λ_0 = 2` makes the family analytic through zero.
 //!
-//! # Flat space is a removable point, not a special case
+//! # Derivatives in κ
 //!
-//! Every operation factors through the generalized trigonometric functions
-//! written as functions of the single variable `u = κ·t²`:
+//! The distance depends on κ through
 //!
 //! ```text
-//!   C(u) = Σ_m (−u)^m / (2m)!    = cos(√κ t)        | cosh(√−κ t)
-//!   S(u) = Σ_m (−u)^m / (2m+1)!  = sin(√κ t)/(√κ t) | sinh(√−κ t)/(√−κ t)
-//!   T(w) = Σ_m (−w)^m / (2m+1)   = atan(√w)/√w      | artanh(√−w)/√−w
+//!   T(w) = Σ_m (−w)^m / (2m+1) = atan(√w)/√w | artanh(√−w)/√−w,
 //! ```
 //!
-//! `C` and `S` are ENTIRE in `u` — spherical, flat, and hyperbolic are one
-//! analytic object, and κ-differentiation is legitimate calculus rather
-//! than a limit argument. Near `u = 0` the implementations switch to the
-//! power series (the same removable-singularity discipline as the C∞
-//! sphere jets already in the tree); away from it, to the closed
-//! trig/hyperbolic forms. Derivative stacks to fourth order come from the
-//! exact mutual recurrences
+//! which is analytic through zero, so it has derivatives in κ at κ = 0 as anywhere else.
+//! They come from the power series near zero and away from it from the recurrence
 //!
 //! ```text
-//!   C⁽ʲ⁺¹⁾ = −S⁽ʲ⁾/2
-//!   S⁽ʲ⁺¹⁾ = (C⁽ʲ⁾ − (2j+1)·S⁽ʲ⁾) / (2u)
 //!   T⁽ʲ⁺¹⁾ = (R⁽ʲ⁾ − (2j+1)·T⁽ʲ⁾) / (2w),   R(w) = 1/(1+w)
 //! ```
 //!
-//! (differentiate `2u·S′ = C − S` and `2w·T′ = R − T` j times by Leibniz).
-//!
-//! # κ-jets ride the #932 tower — no new hand calculus
-//!
-//! Stage 2 of #944 (exact ∂/∂κ and ∂²/∂κ² of distance/log so κ can join
-//! the outer REML optimization as a ψ-coordinate) is implemented as a
-//! CLIENT of [`gam_math::jet_tower::Tower2`]: the same geometric
-//! program is evaluated with κ seeded as a 1-variable jet, the scalar
-//! primitives `C/S/T` entering through their hand-certified `[f64; 5]`
-//! derivative stacks via `compose_unary`. Humans own primitive stability,
-//! the algebra owns composition — the identical split as the row-NLL
-//! towers, so the geometry κ-derivatives can never desync from the
-//! geometry values: they are the same expression.
-//!
-//! A small piece of luck makes the jets clean: in this chart the log map
-//! simplifies to `log_x(y) = (1 + κ‖x‖²) · T(κ‖w‖²) · w` with
-//! `w = (−x) ⊕_κ y` — the norms cancel, no square root appears, and the
-//! expression is smooth through `w = 0` and through `κ = 0`.
-//!
-//! # Where this is going (#944 stages 3–4)
-//!
-//! κ joins the outer optimization on the established ψ-channel (the Matérn
-//! κ optimizer is the template; the ψ-gradient trap on that channel — the
-//! iso-κ FD desync — was fixed under #901, which is what makes this issue
-//! attemptable). Profile-likelihood CIs for κ̂ and the κ = 0 likelihood
-//! test then turn "we chose hyperbolic space" into "κ̂ = −1.8 (95% CI
-//! −2.6, −1.1)" — and the discrete topology stack only adjudicates
-//! genuinely non-homotopic candidates.
+//! (differentiate `2w·T′ = R − T` j times by Leibniz). [`distance_kappa_jet`] composes them
+//! with [`gam_math::jet_tower::Tower2`].
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold};
 use gam_math::jet_tower::Tower2;
 
-/// Branch threshold for the `C`/`S` series in `u = κt²`. The series terms
-/// decay factorially; beyond `|u| = 0.5` the closed trig/hyperbolic forms are
-/// well-conditioned.
-///
-/// Every series below is summed until a term no longer moves its sum. On the
-/// series branch the ratio of consecutive terms has magnitude at most `0.25`
-/// for `C`/`S` (its first step in slot 0) and below `0.54` for `T` (the first
-/// step of slot 2), so the terms shrink geometrically and one fails to move
-/// the sum after finitely many steps: no term count is chosen.
-const CS_SERIES_U_MAX: f64 = 0.5;
-
-/// Branch threshold for the `T` series in `w = κr²`. `T`'s series is only
-/// geometric (radius 1), so the switch happens earlier than for `C`/`S`.
+/// Where the series for `T` ends and the closed forms begin. Its terms shrink geometrically
+/// up to here, by at most 0.54 per term (the first step of slot 2), so a term that no longer
+/// moves the sum ends it.
 const T_SERIES_W_MAX: f64 = 0.25;
-
-/// Derivative stacks `[f, f′, f″, f‴, f⁗]` (in `u`) of the entire
-/// functions `C(u)` and `S(u)`. Exact: series inside
-/// `CS_SERIES_U_MAX`, closed forms + the mutual recurrence outside.
-pub(crate) fn cs_stacks(u: f64) -> ([f64; 5], [f64; 5]) {
-    if u.abs() <= CS_SERIES_U_MAX {
-        let mut c = [0.0; 5];
-        let mut s = [0.0; 5];
-        for j in 0..5 {
-            // a_m = (−1)^m m!/(m−j)! u^{m−j} / (2m)!  (C)  resp. /(2m+1)! (S),
-            // started at m = j and advanced by exact term ratios.
-            let mut term_c = 1.0;
-            let mut term_s = 1.0;
-            for f in 1..=j {
-                let fj = f as f64;
-                term_c *= -fj / ((2.0 * fj - 1.0) * (2.0 * fj));
-                term_s *= -fj / ((2.0 * fj) * (2.0 * fj + 1.0));
-            }
-            let mut acc_c = term_c;
-            let mut acc_s = term_s;
-            // The same per-channel stop as `cs_stacks3` and `cs_val`: each
-            // accumulator is summed until its own next term no longer moves it.
-            let mut done_c = false;
-            let mut done_s = false;
-            let mut m = j;
-            while !(done_c && done_s) {
-                let mf = m as f64;
-                let jf = j as f64;
-                if !done_c {
-                    let ratio_c =
-                        -u * (mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 1.0) * (2.0 * mf + 2.0));
-                    term_c *= ratio_c;
-                    let next = acc_c + term_c;
-                    if next == acc_c {
-                        done_c = true;
-                    } else {
-                        acc_c = next;
-                    }
-                }
-                if !done_s {
-                    let ratio_s =
-                        -u * (mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 2.0) * (2.0 * mf + 3.0));
-                    term_s *= ratio_s;
-                    let next = acc_s + term_s;
-                    if next == acc_s {
-                        done_s = true;
-                    } else {
-                        acc_s = next;
-                    }
-                }
-                m += 1;
-            }
-            c[j] = acc_c;
-            s[j] = acc_s;
-        }
-        (c, s)
-    } else {
-        let (c0, s0) = if u > 0.0 {
-            let r = u.sqrt();
-            (r.cos(), r.sin() / r)
-        } else {
-            let r = (-u).sqrt();
-            (r.cosh(), r.sinh() / r)
-        };
-        let mut c = [c0, 0.0, 0.0, 0.0, 0.0];
-        let mut s = [s0, 0.0, 0.0, 0.0, 0.0];
-        for j in 0..4 {
-            s[j + 1] = (c[j] - (2.0 * j as f64 + 1.0) * s[j]) / (2.0 * u);
-            c[j + 1] = -s[j] / 2.0;
-        }
-        (c, s)
-    }
-}
 
 /// Order-≤2 derivative stack `[T, T′, T″]` (in `w`) of
 /// `T(w) = atan(√w)/√w | artanh(√−w)/√−w` — the *exact* prefix the
 /// second-order κ-jets consume. Defined for `w > −1`.
 ///
-/// The κ-jets ride [`Tower2`], whose `compose_unary` reads only `d[0..=2]`; the
-/// `T‴`/`T⁗` slots are pure waste on that path (in the series branch each is its
-/// own series). Each slot `j` is an
-/// independent series, and the closed-form recurrence advances one slot at a
-/// time, so these three entries are exactly the first three slots of the full
-/// five-slot stack.
+/// Each slot `j` is its own series, and the closed-form recurrence advances one slot at a
+/// time.
 pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
     if w.abs() <= T_SERIES_W_MAX {
         let mut t = [0.0; 3];
@@ -192,9 +63,6 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
                 let mf = m as f64;
                 let jf = j as f64;
                 term *= -w * (mf + 1.0) * (2.0 * mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 3.0));
-                // On |w| ≤ T_SERIES_W_MAX the term ratio has magnitude below one
-                // (see `CS_SERIES_U_MAX`), so |term| shrinks monotonically and the
-                // first term too small to move `acc` ends the sum.
                 let next = acc + term;
                 if next == acc {
                     break;
@@ -223,426 +91,11 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
     }
 }
 
-/// Order-≤2 slices `([C,C′,C″], [S,S′,S″])` of [`cs_stacks`] — the *exact*
-/// prefix the second-order κ-jets consume.
-///
-/// As with [`t_stacks3`], the [`Tower2`] `compose_unary` reads only `d[0..=2]`,
-/// so the `C‴/C⁗`, `S‴/S⁗` slots [`cs_stacks`] builds (each a fresh series in
-/// the small-`u` branch) are never read on the jet path. Both `C` and
-/// `S` value-channels are still computed (so the closed-form `___sincos`
-/// pairing — and hence the value channel — is bit-for-bit identical), and the
-/// per-slot series / one-step recurrence make the first three orders identical
-/// to [`cs_stacks`]; only the two discarded high orders are dropped.
-pub(crate) fn cs_stacks3(u: f64) -> ([f64; 3], [f64; 3]) {
-    if u.abs() <= CS_SERIES_U_MAX {
-        let mut c = [0.0; 3];
-        let mut s = [0.0; 3];
-        for j in 0..3 {
-            let mut term_c = 1.0;
-            let mut term_s = 1.0;
-            for f in 1..=j {
-                let fj = f as f64;
-                term_c *= -fj / ((2.0 * fj - 1.0) * (2.0 * fj));
-                term_s *= -fj / ((2.0 * fj) * (2.0 * fj + 1.0));
-            }
-            let mut acc_c = term_c;
-            let mut acc_s = term_s;
-            // Independent stops for the two channels: each accumulator is
-            // touched only by its own term chain, whose magnitude decreases
-            // monotonically on |u| ≤ CS_SERIES_U_MAX, and ends at its first term
-            // too small to move it.
-            let mut done_c = false;
-            let mut done_s = false;
-            let mut m = j;
-            while !(done_c && done_s) {
-                let mf = m as f64;
-                let jf = j as f64;
-                if !done_c {
-                    let ratio_c =
-                        -u * (mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 1.0) * (2.0 * mf + 2.0));
-                    term_c *= ratio_c;
-                    let next = acc_c + term_c;
-                    if next == acc_c {
-                        done_c = true;
-                    } else {
-                        acc_c = next;
-                    }
-                }
-                if !done_s {
-                    let ratio_s =
-                        -u * (mf + 1.0) / ((mf + 1.0 - jf) * (2.0 * mf + 2.0) * (2.0 * mf + 3.0));
-                    term_s *= ratio_s;
-                    let next = acc_s + term_s;
-                    if next == acc_s {
-                        done_s = true;
-                    } else {
-                        acc_s = next;
-                    }
-                }
-                m += 1;
-            }
-            c[j] = acc_c;
-            s[j] = acc_s;
-        }
-        (c, s)
-    } else {
-        let (c0, s0) = if u > 0.0 {
-            let r = u.sqrt();
-            (r.cos(), r.sin() / r)
-        } else {
-            let r = (-u).sqrt();
-            (r.cosh(), r.sinh() / r)
-        };
-        let mut c = [c0, 0.0, 0.0];
-        let mut s = [s0, 0.0, 0.0];
-        for j in 0..2 {
-            s[j + 1] = (c[j] - (2.0 * j as f64 + 1.0) * s[j]) / (2.0 * u);
-            c[j + 1] = -s[j] / 2.0;
-        }
-        (c, s)
-    }
-}
-
-/// Value-only `T(w)` — bit-for-bit `t_stacks3(w)[0]`,
-/// the *only* slot the geodesic-distance / log-map value paths consume.
-///
-/// `distance`, `log_map`, and the radial code read just `[0]`, yet a derivative
-/// stack builds several independent series to do it. This computes the `j = 0`
-/// series alone — the identical arithmetic (`jf = 0`, so
-/// `mf + 1.0 - jf == mf + 1.0`) and the same stop at the first term that no
-/// longer moves the sum.
-pub(crate) fn t0(w: f64) -> f64 {
-    if w.abs() <= T_SERIES_W_MAX {
-        let mut term = 1.0;
-        let mut acc = 1.0;
-        let mut m = 0usize;
-        loop {
-            let mf = m as f64;
-            term *= -w * (mf + 1.0) * (2.0 * mf + 1.0) / ((mf + 1.0) * (2.0 * mf + 3.0));
-            let next = acc + term;
-            if next == acc {
-                break;
-            }
-            acc = next;
-            m += 1;
-        }
-        acc
-    } else if w > 0.0 {
-        let r = w.sqrt();
-        r.atan() / r
-    } else {
-        let r = (-w).sqrt();
-        r.atanh() / r
-    }
-}
-
-/// Value-only `(C(u), S(u))` — bit-for-bit `(cs_stacks(u).0[0], cs_stacks(u).1[0])`.
-///
-/// The exp map's generalized tangent `tn_κ = t·S/C` needs both values; the radial
-/// Jacobian needs only `S`; neither needs the four derivative slots [`cs_stacks`]
-/// builds. This evaluates just the two `j = 0` series with the identical
-/// arithmetic and the same no-op tail prune as [`t0`].
-pub(crate) fn cs_val(u: f64) -> (f64, f64) {
-    if u.abs() <= CS_SERIES_U_MAX {
-        let mut term_c = 1.0;
-        let mut acc_c = 1.0;
-        let mut m = 0usize;
-        loop {
-            let mf = m as f64;
-            term_c *= -u * (mf + 1.0) / ((mf + 1.0) * (2.0 * mf + 1.0) * (2.0 * mf + 2.0));
-            let next = acc_c + term_c;
-            if next == acc_c {
-                break;
-            }
-            acc_c = next;
-            m += 1;
-        }
-        let mut term_s = 1.0;
-        let mut acc_s = 1.0;
-        let mut m = 0usize;
-        loop {
-            let mf = m as f64;
-            term_s *= -u * (mf + 1.0) / ((mf + 1.0) * (2.0 * mf + 2.0) * (2.0 * mf + 3.0));
-            let next = acc_s + term_s;
-            if next == acc_s {
-                break;
-            }
-            acc_s = next;
-            m += 1;
-        }
-        (acc_c, acc_s)
-    } else if u > 0.0 {
-        let r = u.sqrt();
-        (r.cos(), r.sin() / r)
-    } else {
-        let r = (-u).sqrt();
-        (r.cosh(), r.sinh() / r)
-    }
-}
-
-
-/// Per-point weight coefficients of the constant-curvature Dirichlet Gram and
-/// their `κ`-derivatives.
-///
-/// Returns `(iso, rad, d_iso, d_rad)` where `G = iso·(I − t̂t̂ᵀ) + rad·t̂t̂ᵀ`.
-/// Splitting this out is what lets the value and the `κ`-derivative share one
-/// assembly loop, so the two cannot drift apart.
-///
-/// The derivative is taken in LOGARITHMIC form,
-///
-/// ```text
-///   ∂iso/∂κ = iso·[ (d−2)·λ̇/λ + (d−3)·ė_t/e_t + ė_r/e_r ]
-///   ∂rad/∂κ = rad·[ (d−2)·λ̇/λ + (d−1)·ė_t/e_t − ė_r/e_r ]
-/// ```
-///
-/// because each coefficient is a product of powers; that keeps the chain rule to
-/// one line per factor instead of expanding a quotient of four `κ`-dependent
-/// terms. The factor derivatives come from the `u = κr²` series already in this
-/// module (`u̇ = r²`):
-///
-/// ```text
-///   A  = d(S/C)/du,   tn = r·S/C,   ṫn = r³·A
-///   tn′ = S/C + 2u·A,               ∂tn′/∂κ = r²·(3A + 2u·A′)
-///   λ  = 2/(1 + κ·tn²),             λ̇ = −(λ²/2)·(tn² + 2κ·tn·ṫn)
-/// ```
-fn dirichlet_weight_coefficients(
-    kappa: f64,
-    r: f64,
-    d: usize,
-) -> GeometryResult<(f64, f64, f64, f64)> {
-    if r == 0.0 {
-        // `D exp₀(0) = I`, so both eigenvalues are 1 and `λ = 2`; the weight is
-        // isotropic and its κ-movement vanishes with `r`. Any positive `r` takes
-        // the general branch, where `tn = r·S/C` divides back by `r` exactly.
-        let iso = 2.0_f64.powi(d as i32 - 2);
-        return Ok((iso, iso, 0.0, 0.0));
-    }
-    let u = kappa * r * r;
-    let (c_stack, s_stack) = cs_stacks(u);
-    let (c, s) = (c_stack[0], s_stack[0]);
-    // Beyond the series branch `C = cos √u`, evaluated to one ulp at an argument
-    // carrying three roundings, so a conjugate-point cosine is resolved only above
-    // `γ_3·√|u| + ε`; inside the series branch `C` never approaches zero.
-    if c.abs() <= gam_linalg::roundoff::accumulation_growth(3) * u.abs().sqrt() + f64::EPSILON {
-        return Err(GeometryError::Singular(
-            "constant-curvature Dirichlet weight at a conjugate point (cos(√κ r) = 0)",
-        ));
-    }
-    let (c1, s1, c2, s2) = (c_stack[1], s_stack[1], c_stack[2], s_stack[2]);
-    // A = d(S/C)/du and A′ = d²(S/C)/du².
-    let a = (s1 * c - s * c1) / (c * c);
-    let a_prime = (s2 * c - s * c2) / (c * c) - 2.0 * c1 * (s1 * c - s * c1) / (c * c * c);
-
-    let tn = r * s / c;
-    let tn_dot = r * r * r * a;
-    let tn_prime = s / c + 2.0 * u * a;
-    let tn_prime_dot = r * r * (3.0 * a + 2.0 * u * a_prime);
-
-    let gauge = 1.0 + kappa * tn * tn;
-    // For κ < 0 the gauge is `sech²(√−κ·r)`, formed as `1 − tanh²` by cancellation.
-    // `tn` carries seven roundings (`u = κr²` 2, its root 1, the factors `S` and `C`
-    // 2, `r·S/C` 2); squaring doubles them and `κ·tn²` and the sum add two, so a
-    // gauge inside `γ₁₆` of its terms' absolute sum has no significant digit left.
-    if gauge <= gam_linalg::roundoff::accumulation_band(16, 1.0 + kappa.abs() * tn * tn) {
-        return Err(GeometryError::InvalidPoint(
-            "constant-curvature Dirichlet weight: exp of the tangent coordinate leaves the chart",
-        ));
-    }
-    let lambda = 2.0 / gauge;
-    let lambda_dot = -0.5 * lambda * lambda * (tn * tn + 2.0 * kappa * tn * tn_dot);
-
-    let e_t = tn / r;
-    let e_t_dot = tn_dot / r;
-    let e_r = tn_prime;
-    let e_r_dot = tn_prime_dot;
-    if !(e_t > 0.0 && e_r > 0.0) {
-        return Err(GeometryError::Singular(
-            "constant-curvature Dirichlet weight: exp differential is degenerate",
-        ));
-    }
-
-    let lam_pow = lambda.powi(d as i32 - 2);
-    let iso = lam_pow * e_t.powi(d as i32 - 3) * e_r;
-    let rad = lam_pow * e_t.powi(d as i32 - 1) / e_r;
-    let d_log_lambda = lambda_dot / lambda;
-    let d_log_e_t = e_t_dot / e_t;
-    let d_log_e_r = e_r_dot / e_r;
-    let base = (d as f64 - 2.0) * d_log_lambda;
-    let d_iso = iso * (base + (d as f64 - 3.0) * d_log_e_t + d_log_e_r);
-    let d_rad = rad * (base + (d as f64 - 1.0) * d_log_e_t - d_log_e_r);
-    Ok((iso, rad, d_iso, d_rad))
-}
-
-/// `∂S/∂κ` of [`constant_curvature_dirichlet_penalty`] — the κ-movement of the
-/// penalty Gram.
-///
-/// This is the whole κ-channel for a constant-curvature ATOM. Its basis is a
-/// monomial patch in the TANGENT coordinate, which does not depend on κ at all,
-/// so unlike the constant-curvature GAM smooth (whose kernel design moves with
-/// κ) there is no `∂X/∂κ` term. κ enters the criterion only here.
-///
-/// Same assembly as the value, with the coefficient derivatives substituted —
-/// which is why they are computed together in
-/// `dirichlet_weight_coefficients` rather than in two places.
-pub fn constant_curvature_dirichlet_penalty_kappa_derivative(
-    coords: ArrayView2<'_, f64>,
-    basis_jacobian: ndarray::ArrayView3<'_, f64>,
-    kappa: f64,
-) -> GeometryResult<Array2<f64>> {
-    dirichlet_gram_assembly(coords, basis_jacobian, kappa, true)
-}
-
-/// Shared assembly for the Dirichlet Gram and its `κ`-derivative.
-///
-/// `differentiate` selects which pair of per-point coefficients is accumulated.
-/// The loop is identical either way, which is the point: the value and its
-/// derivative are the same sum over the same points with the same projections,
-/// so they cannot disagree about anything except the two scalars.
-fn dirichlet_gram_assembly(
-    coords: ArrayView2<'_, f64>,
-    basis_jacobian: ndarray::ArrayView3<'_, f64>,
-    kappa: f64,
-    differentiate: bool,
-) -> GeometryResult<Array2<f64>> {
-    if !kappa.is_finite() {
-        return Err(GeometryError::InvalidPoint(
-            "constant-curvature Dirichlet weight needs a finite kappa",
-        ));
-    }
-    let n = coords.nrows();
-    let d = coords.ncols();
-    let jet_shape = basis_jacobian.shape();
-    if jet_shape[0] != n {
-        return Err(GeometryError::DimensionMismatch {
-            context: "constant_curvature_dirichlet_penalty: jacobian rows vs coords rows",
-            expected: n,
-            got: jet_shape[0],
-        });
-    }
-    if jet_shape[2] != d {
-        return Err(GeometryError::DimensionMismatch {
-            context: "constant_curvature_dirichlet_penalty: jacobian latent axes vs coords cols",
-            expected: d,
-            got: jet_shape[2],
-        });
-    }
-    let m = jet_shape[1];
-    let mut gram = Array2::<f64>::zeros((m, m));
-    if n == 0 || m == 0 {
-        return Ok(gram);
-    }
-    let mut grad = vec![0.0_f64; m];
-    let mut proj = vec![0.0_f64; m];
-    for row in 0..n {
-        let t = coords.row(row);
-        let norm = t.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let (iso, rad, d_iso, d_rad) = dirichlet_weight_coefficients(kappa, norm, d)?;
-        let (iso_coeff, rad_coeff) = if differentiate {
-            (d_iso, d_rad)
-        } else {
-            (iso, rad)
-        };
-        if !(iso_coeff.is_finite() && rad_coeff.is_finite()) {
-            continue;
-        }
-        for axis in 0..d {
-            for k in 0..m {
-                grad[k] = basis_jacobian[[row, k, axis]];
-            }
-            for i in 0..m {
-                let gi = grad[i];
-                if gi == 0.0 {
-                    continue;
-                }
-                let scaled = iso_coeff * gi;
-                for j in 0..m {
-                    gram[[i, j]] += scaled * grad[j];
-                }
-            }
-        }
-        // At `norm = 0` the weight is isotropic (`rad = iso`, the exact `r = 0`
-        // limit); any positive norm makes `t/norm` a unit vector.
-        if norm > 0.0 {
-            let radial_weight = rad_coeff - iso_coeff;
-            if radial_weight != 0.0 {
-                let inv_norm = 1.0 / norm;
-                for k in 0..m {
-                    let mut acc = 0.0;
-                    for axis in 0..d {
-                        acc += basis_jacobian[[row, k, axis]] * t[axis];
-                    }
-                    proj[k] = acc * inv_norm;
-                }
-                for i in 0..m {
-                    let pi = proj[i];
-                    if pi == 0.0 {
-                        continue;
-                    }
-                    let scaled = radial_weight * pi;
-                    for j in 0..m {
-                        gram[[i, j]] += scaled * proj[j];
-                    }
-                }
-            }
-        }
-    }
-    Ok(gram)
-}
-
-/// Pullback Dirichlet Gram of a basis whose latent is the TANGENT COORDINATE at
-/// the origin of `M_κ`, for every constant curvature κ.
-///
-/// # Why this exists
-///
-/// A hyperbolic-only version hardcoded `κ = −1`, which made a SAE Poincaré atom
-/// a fixed-geometry special case rather than a
-/// member of the `S^d ← ℝ^d → H^d` family. Freeing κ is what lets one atom cover
-/// the whole family, so `Poincare` stops being its own topology and becomes
-/// `κ < 0` of a constant-curvature atom (#2604, #2603).
-///
-/// A kernel basis cannot serve that role: the κ-generic RKHS kernel is
-/// Matérn-½ and has a cusp at every center, which a fitted latent coordinate
-/// differentiates through (measured in
-/// `geodesic_exponential_kernel_has_unbounded_curvature_at_a_center`). A
-/// tangent-chart monomial basis is `C^∞`, and the geometry lives here instead.
-///
-/// # The weight
-///
-/// `S = Σ_n Φ′(t_n)ᵀ G(t_n) Φ′(t_n)` with `G = √det h · h⁻¹` for the pullback
-/// metric `h = (D exp₀)ᵀ (λ²δ) (D exp₀)`. `D exp₀(t)` is diagonal in the radial
-/// frame with tangential eigenvalue `e_t` (multiplicity `d−1`) and radial `e_r`:
-///
-/// ```text
-///   e_t = tn(r)/r,   e_r = tn′(r),   λ = 2/(1 + κ·tn(r)²),   r = ‖t‖
-///   G(t) = λ^{d−2}[ e_t^{d−3} e_r (I − t̂t̂ᵀ) + e_t^{d−1} e_r⁻¹ t̂t̂ᵀ ]
-/// ```
-///
-/// For `κ = −1` this is the closed-form hyperbolic pullback, with
-/// `tanh(s)/s → tn(r)/r`, `sech²(s) → tn′(r)`, `2cosh²(s) → 2/(1 + κ·tn(r)²)`.
-///
-/// # Two exact reductions pin it
-///
-/// * **κ = −1** is the hyperbolic tangent-chart pullback Gram, entry for entry.
-/// * **κ = 0** gives `G ≡ 2^{d−2} I` identically (not just as a `‖t‖ → 0`
-///   limit), because `e_t = e_r = 1` and `λ = 2` for every `t`.
-///
-/// Both are asserted below. A wrong derivation fails one immediately, which is
-/// the whole reason this is safe to write down.
-pub fn constant_curvature_dirichlet_penalty(
-    coords: ArrayView2<'_, f64>,
-    basis_jacobian: ndarray::ArrayView3<'_, f64>,
-    kappa: f64,
-) -> GeometryResult<Array2<f64>> {
-    dirichlet_gram_assembly(coords, basis_jacobian, kappa, false)
-}
-
 /// The unified constant-curvature manifold `M_κ` in the κ-stereographic
 /// chart. See the module documentation for the model and conventions.
 #[derive(Clone, Debug)]
 pub struct ConstantCurvature {
-    /// Sectional curvature κ — any real number; the three classical
-    /// geometries are κ > 0, κ = 0, κ < 0 and this struct does not branch
-    /// on which one it is.
+    /// Sectional curvature κ: any real number.
     pub kappa: f64,
     /// Intrinsic (= chart = ambient) dimension.
     pub dim: usize,
@@ -676,7 +129,7 @@ impl ConstantCurvature {
             gam_linalg::roundoff::accumulation_band(x.len() + 2, 1.0 + self.kappa.abs() * xx);
         if gauge <= band {
             return Err(GeometryError::InvalidPoint(
-                "constant-curvature point outside the κ-stereographic chart",
+                "the point is outside the open ball ‖x‖² < −1/κ of hyperbolic space",
             ));
         }
         Ok(gauge)
@@ -695,8 +148,7 @@ impl ConstantCurvature {
     ///             / [1 − 2κ⟨x,y⟩ + κ²‖x‖²‖y‖²]
     /// ```
     ///
-    /// At κ = 0 this is `x + y`; at κ = −1 it is exactly the classical
-    /// Poincaré-ball Möbius addition used by `poincare.rs`.
+    /// At κ = 0 this is `x + y`; for κ < 0 it is the Möbius addition of the Poincaré ball.
     pub fn mobius_add(
         &self,
         x: ArrayView1<'_, f64>,
@@ -728,48 +180,83 @@ impl ConstantCurvature {
         Ok(out)
     }
 
-    /// Geodesic distance `d_κ(x, y) = 2·‖w‖·T(κ‖w‖²)`, `w = (−x) ⊕_κ y`.
-    pub fn distance(&self, x: ArrayView1<'_, f64>, y: ArrayView1<'_, f64>) -> GeometryResult<f64> {
-        self.check_len("constant-curvature distance x", x.len())?;
-        self.check_len("constant-curvature distance y", y.len())?;
-        self.chart_gauge(x)?;
-        self.chart_gauge(y)?;
-        let neg_x = x.mapv(|v| -v);
-        let w = self.mobius_add(neg_x.view(), y)?;
-        let nw2 = w.dot(&w);
-        Ok(2.0 * nw2.sqrt() * t0(self.kappa * nw2))
-    }
-
-    /// `tn_κ(t) = sn(t)/cs(t) = t·S(κt²)/C(κt²)` — the generalized tangent.
+    /// `tn_κ(t) = sn(t)/cs(t)`: `tan(√κ t)/√κ`, `t`, or `tanh(√−κ t)/√−κ`.
     fn tn(&self, t: f64) -> GeometryResult<f64> {
-        let u = self.kappa * t * t;
-        let (c, s) = cs_val(u);
-        // The Dirichlet weight's conjugate-point band: `C = cos √u` to one ulp at an
-        // argument carrying three roundings; the series branch never nears zero.
-        let band = gam_linalg::roundoff::accumulation_growth(3) * u.abs().sqrt() + f64::EPSILON;
-        if c.abs() <= band {
+        let root = self.kappa.abs().sqrt();
+        if self.kappa == 0.0 {
+            return Ok(t);
+        }
+        if self.kappa < 0.0 {
+            return Ok((root * t).tanh() / root);
+        }
+        let (sin, cos) = (root * t).sin_cos();
+        // The cosine to one ulp at an argument that carries three roundings.
+        let band = gam_linalg::roundoff::accumulation_growth(3) * root * t + f64::EPSILON;
+        if cos.abs() <= band {
             return Err(GeometryError::Singular(
                 "constant-curvature exp map at a conjugate point (cos(√κ t) = 0)",
             ));
         }
-        Ok(t * s / c)
+        Ok(sin / cos / root)
     }
 
-    /// Gyration `gyr[a, b]v = ⊖(a ⊕ b) ⊕ (a ⊕ (b ⊕ v))` — the holonomy
-    /// rotation of Möbius addition; the exact parallel-transport rotation
-    /// between tangent spaces in this chart.
-    fn gyration(
+    /// The pair `(x, y)` seen through its difference `y − x`, with `g_p = 1 + κ‖p‖²`:
+    ///
+    /// ```text
+    ///   (−x) ⊕_κ y = [g_x·(y − x) + κ‖y − x‖²·x] / D,    ‖(−x) ⊕_κ y‖ = ‖y − x‖/√D
+    ///   D = 1 + 2κ⟨x,y⟩ + κ²‖x‖²‖y‖² = g_x·g_y − κ‖y − x‖²
+    /// ```
+    ///
+    /// so near points lose no digits. The distance `2·atan(√κ‖(−x) ⊕_κ y‖)/√κ` is, for
+    /// κ < 0, also `2·asinh(√−κ‖y − x‖/√(g_x·g_y))/√−κ`: far apart in the ball the argument
+    /// of the `artanh` rounds to one, and this one keeps its digits. The second form of `D`
+    /// adds positive terms for κ < 0; the first has the smaller terms for κ > 0.
+    fn separation(
         &self,
-        a: ArrayView1<'_, f64>,
-        b: ArrayView1<'_, f64>,
-        v: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let bv = self.mobius_add(b, v)?;
-        let abv = self.mobius_add(a, bv.view())?;
-        let ab = self.mobius_add(a, b)?;
-        let neg_ab = ab.mapv(|z| -z);
-        self.mobius_add(neg_ab.view(), abv.view())
+        x: ArrayView1<'_, f64>,
+        y: ArrayView1<'_, f64>,
+    ) -> GeometryResult<Separation> {
+        let gauges = self.chart_gauge(x)? * self.chart_gauge(y)?;
+        let span_sq: f64 = x.iter().zip(y).map(|(a, b)| (b - a) * (b - a)).sum();
+        let span = span_sq.sqrt();
+        let root = self.kappa.abs().sqrt();
+        if self.kappa < 0.0 {
+            return Ok(Separation {
+                span,
+                denominator: gauges - self.kappa * span_sq,
+                distance: 2.0 * (root * span / gauges.sqrt()).asinh() / root,
+            });
+        }
+        let cross = 2.0 * self.kappa * x.dot(&y);
+        let product = self.kappa * self.kappa * x.dot(&x) * y.dot(&y);
+        let denominator = 1.0 + cross + product;
+        // Three rounded terms built from `d`-term dot products: a denominator inside
+        // that accumulation's rounding band is the κ > 0 antipodal singularity (the
+        // one point the stereographic chart misses) to working precision.
+        let band = gam_linalg::roundoff::accumulation_band(
+            2 * x.len() + 3,
+            1.0 + cross.abs() + product,
+        );
+        if denominator <= band {
+            return Err(GeometryError::Singular(
+                "two antipodal points of a sphere have no single geodesic between them",
+            ));
+        }
+        let distance = if self.kappa == 0.0 {
+            2.0 * span
+        } else {
+            2.0 * (root * span).atan2(denominator.sqrt()) / root
+        };
+        Ok(Separation { span, denominator, distance })
     }
+
+}
+
+/// What [`ConstantCurvature::separation`] finds: `‖y − x‖`, `D` and the geodesic distance.
+struct Separation {
+    span: f64,
+    denominator: f64,
+    distance: f64,
 }
 
 impl RiemannianManifold for ConstantCurvature {
@@ -779,8 +266,13 @@ impl RiemannianManifold for ConstantCurvature {
 
     fn tangent_basis(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         self.check_len("constant-curvature tangent_basis point", point.len())?;
-        self.chart_gauge(point)?;
-        Ok(Array2::eye(self.dim))
+        Ok(Array2::eye(self.dim) / self.conformal_factor(point)?)
+    }
+
+    fn distance(&self, x: ArrayView1<'_, f64>, y: ArrayView1<'_, f64>) -> GeometryResult<f64> {
+        self.check_len("constant-curvature distance x", x.len())?;
+        self.check_len("constant-curvature distance y", y.len())?;
+        Ok(self.separation(x, y)?.distance)
     }
 
     /// `exp_x(v) = x ⊕_κ [ tn_κ(λ_x‖v‖/2) · v̂ ]` — exact geodesic flow.
@@ -803,8 +295,7 @@ impl RiemannianManifold for ConstantCurvature {
         self.mobius_add(point, step.view())
     }
 
-    /// `log_x(y) = (1 + κ‖x‖²) · T(κ‖w‖²) · w`, `w = (−x) ⊕_κ y` —
-    /// sqrt-free and smooth through both `w = 0` and `κ = 0`.
+    /// The direction of `(−x) ⊕_κ y` with the length `d_κ(x, y)/λ_x`.
     fn log_map(
         &self,
         p_from: ArrayView1<'_, f64>,
@@ -812,39 +303,17 @@ impl RiemannianManifold for ConstantCurvature {
     ) -> GeometryResult<Array1<f64>> {
         self.check_len("constant-curvature log from", p_from.len())?;
         self.check_len("constant-curvature log to", p_to.len())?;
+        let Separation { span, denominator, distance } = self.separation(p_from, p_to)?;
+        if span == 0.0 {
+            return Ok(Array1::zeros(self.dim));
+        }
         let gauge = self.chart_gauge(p_from)?;
-        self.chart_gauge(p_to)?;
-        let neg_x = p_from.mapv(|v| -v);
-        let w = self.mobius_add(neg_x.view(), p_to)?;
-        let coeff = gauge * t0(self.kappa * w.dot(&w));
-        Ok(w.mapv(|z| z * coeff))
-    }
-
-    /// Transport along the polyline rows of `point_along` by composed
-    /// per-segment gyrations, rescaled by the conformal factors so the
-    /// Riemannian norm is preserved exactly:
-    /// `PT_{a→b}(v) = (λ_a/λ_b) · gyr[b, −a] v`.
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.check_len("constant-curvature transport vector", vec.len())?;
-        if point_along.nrows() < 2 {
-            return Ok(vec.to_owned());
-        }
-        let mut carried = vec.to_owned();
-        for seg in 0..(point_along.nrows() - 1) {
-            let a = point_along.row(seg);
-            let b = point_along.row(seg + 1);
-            self.check_len("constant-curvature transport waypoint", a.len())?;
-            let lam_ratio = self.chart_gauge(b)? / self.chart_gauge(a)?; // λ_a/λ_b
-            let neg_a = a.mapv(|z| -z);
-            carried = self
-                .gyration(b, neg_a.view(), carried.view())?
-                .mapv(|z| z * lam_ratio);
-        }
-        Ok(carried)
+        let bend = self.kappa * span * span;
+        let scale = distance * gauge / (2.0 * span * denominator.sqrt());
+        Ok(Array1::from_shape_fn(self.dim, |axis| {
+            let (from, to) = (p_from[axis], p_to[axis]);
+            scale * (gauge * (to - from) + bend * from)
+        }))
     }
 
     fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
@@ -864,69 +333,6 @@ impl RiemannianManifold for ConstantCurvature {
         let lam = self.conformal_factor(point)?;
         let scale = lam * lam;
         Ok(tangent.mapv(|value| value * scale))
-    }
-
-    /// Conformal-metric Christoffels with `∂_i ln λ = −κ λ x_i`:
-    /// `Γ^k_{ij} = δ_{ik} φ_j + δ_{jk} φ_i − δ_{ij} φ_k`.
-    fn christoffel_symbols(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Vec<Array2<f64>>> {
-        self.check_len("constant-curvature Christoffel point", point.len())?;
-        let lam = self.conformal_factor(point)?;
-        let phi: Vec<f64> = point.iter().map(|&xi| -self.kappa * lam * xi).collect();
-        let d = self.dim;
-        let mut out = Vec::with_capacity(d);
-        for k in 0..d {
-            let mut gamma_k = Array2::zeros((d, d));
-            for i in 0..d {
-                for j in 0..d {
-                    let mut val = 0.0;
-                    if i == k {
-                        val += phi[j];
-                    }
-                    if j == k {
-                        val += phi[i];
-                    }
-                    if i == j {
-                        val -= phi[k];
-                    }
-                    gamma_k[[i, j]] = val;
-                }
-            }
-            out.push(gamma_k);
-        }
-        Ok(out)
-    }
-
-    /// Constant by construction — the defining property of the family.
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        self.check_len("constant-curvature sectional point", point.len())?;
-        self.check_len("constant-curvature sectional u", tangent_pair.0.len())?;
-        self.check_len("constant-curvature sectional v", tangent_pair.1.len())?;
-        self.chart_gauge(point)?;
-        // Sectional curvature is a property of a tangent 2-PLANE: a 1-D
-        // manifold has none, and a degenerate (collinear) pair spans none —
-        // the space-form identity K = κ·D/D is 0/0 there, not κ. The metric
-        // is conformal (λ²·g_euclid), so 2-plane degeneracy is exactly
-        // Euclidean Gram degeneracy: D = ⟨u,u⟩⟨v,v⟩ − ⟨u,v⟩².
-        if self.dim < 2 {
-            return Err(GeometryError::Singular(
-                "sectional curvature undefined below dimension 2 (no tangent 2-plane)",
-            ));
-        }
-        let (u, v) = tangent_pair;
-        let uu = u.dot(&u);
-        let vv = v.dot(&v);
-        let uv = u.dot(&v);
-        let gram_det = uu * vv - uv * uv;
-        if !(gram_det > f64::EPSILON * uu * vv) {
-            return Err(GeometryError::Singular(
-                "sectional curvature undefined on a degenerate (collinear or zero) tangent pair",
-            ));
-        }
-        Ok(self.kappa)
     }
 
     /// Euclidean reverse-mode VJP of `y = exp_x(v)` w.r.t. BOTH `x` and `v`,
@@ -1055,55 +461,10 @@ impl RiemannianManifold for ConstantCurvature {
     }
 }
 
-// ── κ-jets: stage 2 of #944, powered by the #932 tower ───────────────
-//
-// Each function below is the SAME geometric program as its f64 twin
-// above, evaluated with κ seeded as `Tower2::<1>::variable(κ, 0)` and the
-// scalar primitives entering through their certified derivative stacks.
-// Points are chart constants; everything κ-dependent is a tower. The
-// returned channels are exact ∂/∂κ and ∂²/∂κ² — the design/penalty
-// movement the outer ψ-channel consumes.
-
 type KJet = Tower2<1>;
 
-#[inline]
-fn kjet_recip(z: KJet) -> KJet {
-    let r = 1.0 / z.v;
-    z.compose_unary([r, -r * r, 2.0 * r * r * r])
-}
-
-fn kjet_mobius_w(
-    kappa: KJet,
-    x: ArrayView1<'_, f64>,
-    y: ArrayView1<'_, f64>,
-) -> GeometryResult<Vec<KJet>> {
-    // w = (−x) ⊕_κ y with constant points: ⟨−x,y⟩, ‖x‖², ‖y‖² are plain
-    // scalars; the κ-dependence is entirely through the rational
-    // coefficients, mirroring `mobius_add` line for line.
-    let xy = -x.dot(&y);
-    let xx = x.dot(&x);
-    let yy = y.dot(&y);
-    let a = (kappa * (2.0 * xy + yy)).scale(-1.0) + 1.0;
-    let b = kappa * xx + 1.0;
-    let denom = (kappa * kappa) * (xx * yy) + (kappa * (2.0 * xy)).scale(-1.0) + 1.0;
-    // Same antipodal test as `mobius_add`, on the value channel: the
-    // denominator's rounding band.
-    let denom_band = gam_linalg::roundoff::accumulation_band(
-        2 * x.len() + 3,
-        1.0 + (2.0 * kappa.v * xy).abs() + kappa.v * kappa.v * xx * yy,
-    );
-    if denom.v.abs() <= denom_band {
-        return Err(GeometryError::Singular(
-            "Möbius addition at the κ>0 antipodal point",
-        ));
-    }
-    let inv = kjet_recip(denom);
-    Ok((0..x.len())
-        .map(|i| (a * (-x[i]) + b * y[i]) * inv)
-        .collect())
-}
-
-/// `(d, ∂d/∂κ, ∂²d/∂κ²)` of the geodesic distance — exact, one pass.
+/// `(d, ∂d/∂κ, ∂²d/∂κ²)` of the geodesic distance `d = 2‖y − x‖·D^{−1/2}·T(κ‖y − x‖²/D)`, where
+/// only `κ` and `D = 1 + 2κ⟨x,y⟩ + κ²‖x‖²‖y‖²` move.
 pub fn distance_kappa_jet(
     manifold: &ConstantCurvature,
     x: ArrayView1<'_, f64>,
@@ -1111,38 +472,21 @@ pub fn distance_kappa_jet(
 ) -> GeometryResult<(f64, f64, f64)> {
     manifold.check_len("constant-curvature distance-jet x", x.len())?;
     manifold.check_len("constant-curvature distance-jet y", y.len())?;
-    manifold.chart_gauge(x)?;
-    manifold.chart_gauge(y)?;
-    let kappa = KJet::variable(manifold.kappa, 0);
-    let w = kjet_mobius_w(kappa, x, y)?;
-    let mut nw2 = KJet::constant(0.0);
-    for wi in &w {
-        nw2 = nw2 + *wi * *wi;
-    }
-    // Coincident points: w ≡ 0 along the whole κ-path, so d ≡ 0.
-    let largest = w.iter().fold(0.0_f64, |acc, wi| acc.max(wi.v.abs()));
-    if largest == 0.0 {
-        return Ok((0.0, 0.0, 0.0));
-    }
-    // The κ-jet of ‖w‖ from its unit direction ŵ: ‖w‖′ = ŵ·w′ and
-    // ‖w‖″ = ŵ·w″ + ‖w′ − (ŵ·w′)ŵ‖²/‖w‖. The square-root jet of Σwᵢ² needs
-    // −1/(4‖w‖³), which overflows once ‖w‖³ is below 1/f64::MAX.
-    let norm_value = largest * w.iter().map(|wi| (wi.v / largest).powi(2)).sum::<f64>().sqrt();
-    let slope: f64 = w.iter().map(|wi| wi.v / norm_value * wi.g[0]).sum();
-    let mut transverse = 0.0_f64;
-    let mut bend = 0.0_f64;
-    for wi in &w {
-        let unit = wi.v / norm_value;
-        transverse += (wi.g[0] - slope * unit).powi(2);
-        bend += unit * wi.h[0][0];
-    }
-    let mut norm = KJet::constant(norm_value);
-    norm.g[0] = slope;
-    norm.h[0][0] = bend + transverse / norm_value;
-    let arg = kappa * nw2;
-    let t = arg.compose_unary(t_stacks3(arg.v));
-    let d = norm * t * 2.0;
-    Ok((d.v, d.g[0], d.h[0][0]))
+    let Separation { span, denominator, distance } = manifold.separation(x, y)?;
+    let squares = x.dot(&x) * y.dot(&y);
+    let mut d = KJet::constant(denominator);
+    d.g[0] = 2.0 * (x.dot(&y) + manifold.kappa * squares);
+    d.h[0][0] = 2.0 * squares;
+    let inverse = 1.0 / denominator;
+    let root = inverse.sqrt();
+    let reciprocal = d.compose_unary([inverse, -inverse * inverse, 2.0 * inverse.powi(3)]);
+    let argument = KJet::variable(manifold.kappa, 0) * reciprocal * (span * span);
+    let jet = d.compose_unary([
+        root,
+        -0.5 * root * inverse,
+        0.75 * root * inverse * inverse,
+    ]) * argument.compose_unary(t_stacks3(argument.v));
+    Ok((distance, 2.0 * span * jet.g[0], 2.0 * span * jet.h[0][0]))
 }
 
 #[cfg(test)]
@@ -1172,38 +516,126 @@ mod tests {
         }
     }
 
-    /// The value and order-≤2 fast paths are documented as bit-for-bit slices of
-    /// the full stacks. Every one of them sums each series until its first term
-    /// that no longer moves the sum, so a slice is the same arithmetic with the
-    /// same stop, on both branches and at the branch edges.
+    /// Slot 0 is the closed form and each later slot the derivative of the one before it, on
+    /// both sides of zero and of the switch from the series to the closed forms.
     #[test]
-    fn series_fast_paths_are_bitwise_slices_of_the_full_stacks() {
-        let mut points: Vec<f64> = (0..=200).map(|i| -0.5 + i as f64 * 0.005).collect();
-        points.extend([
-            CS_SERIES_U_MAX,
-            -CS_SERIES_U_MAX,
-            f64::EPSILON,
-            -f64::EPSILON,
-            0.75,
-            -2.0,
-        ]);
-        for u in points {
-            let (c, s) = cs_stacks(u);
-            let (c3, s3) = cs_stacks3(u);
-            assert_eq!(cs_val(u), (c[0], s[0]), "u = {u}");
-            assert_eq!(c3, [c[0], c[1], c[2]], "u = {u}");
-            assert_eq!(s3, [s[0], s[1], s[2]], "u = {u}");
+    fn the_stack_is_the_function_and_its_derivatives() {
+        let arctangent = |w: f64| {
+            let r = w.abs().sqrt();
+            if w > 0.0 { r.atan() / r } else { r.atanh() / r }
+        };
+        let h = 1.0e-5;
+        let is_near = |name: &str, at: f64, got: f64, want: f64, bound: f64| {
+            assert!((got - want).abs() <= bound, "{name} at {at}: {got} is not {want}");
+        };
+        for w in [-0.8, -0.26, -0.24, -0.1, 1.0e-3, 0.24, 0.26, 3.0] {
+            let t = t_stacks3(w);
+            is_near("T", w, t[0], arctangent(w), 1.0e-14 * t[0]);
+            let (hi, lo) = (t_stacks3(w + h), t_stacks3(w - h));
+            for j in 0..2 {
+                let bound = 1.0e-8 * t[j + 1].abs().max(1.0);
+                is_near("T′", w, t[j + 1], (hi[j] - lo[j]) / (2.0 * h), bound);
+            }
         }
-        let mut points: Vec<f64> = (0..=200).map(|i| -0.25 + i as f64 * 0.0025).collect();
-        points.extend([T_SERIES_W_MAX, -T_SERIES_W_MAX, f64::EPSILON, 0.5, -0.5]);
-        for w in points {
-            assert_eq!(t0(w), t_stacks3(w)[0], "w = {w}");
+    }
+
+    /// On a line through the origin the tangent addition formula gives the distance from
+    /// `r₂ − r₁` alone: `(2/√κ)·atan(√κ(r₂ − r₁)/(1 + κr₁r₂))`, with `artanh` for κ < 0. Near
+    /// points used to lose digits like `ε/|r₂ − r₁|` (#514).
+    #[test]
+    fn near_points_keep_every_digit_of_their_distance() {
+        for kappa in [-8.0_f64, -1.0, 0.0, 2.0] {
+            let m = ConstantCurvature::new(1, kappa);
+            let root = kappa.abs().sqrt();
+            for (r1, r2) in [
+                (0.1, 0.3),
+                (-0.2, 0.15),
+                (0.3, 0.3 + 1.0e-5),
+                (0.3, 0.3 + 1.0e-9),
+                (0.3, 0.3 + 1.0e-13),
+            ] {
+                let tangent = (r2 - r1) / (1.0 + kappa * r1 * r2);
+                let exact = if kappa > 0.0 {
+                    2.0 * (root * tangent).atan() / root
+                } else if kappa < 0.0 {
+                    2.0 * (root * tangent).atanh() / root
+                } else {
+                    2.0 * tangent
+                };
+                let got = m.distance(array![r1].view(), array![r2].view()).expect("distance");
+                assert!(
+                    (got - exact).abs() <= 1.0e-14 * exact,
+                    "κ = {kappa}, {r1} to {r2}: {got:e} is not {exact:e}"
+                );
+            }
+        }
+    }
+
+    /// The logarithm of a near point is its difference to first order, and a point is at
+    /// distance exactly zero from itself (#239).
+    #[test]
+    fn the_logarithm_of_a_near_point_is_the_difference() {
+        let x = array![0.3, -0.1, 0.2];
+        for kappa in [-3.0, -1.0, 0.0, 1.5] {
+            let m = ConstantCurvature::new(3, kappa);
+            assert_eq!(m.distance(x.view(), x.view()).expect("distance"), 0.0);
+            assert_eq!(m.log_map(x.view(), x.view()).expect("log"), Array1::<f64>::zeros(3));
+            let y = &x + &array![1.0e-10, -2.0e-10, 5.0e-11];
+            let log = m.log_map(x.view(), y.view()).expect("log");
+            for axis in 0..3 {
+                let step = y[axis] - x[axis];
+                assert!(
+                    (log[axis] - step).abs() <= 1.0e-8 * step.abs(),
+                    "κ = {kappa}, axis {axis}: {} is not {step}",
+                    log[axis]
+                );
+            }
+        }
+    }
+
+    /// `exp` travels the whole length it is given, `d(0, exp_0(v)) = 2‖v‖`, as far as the
+    /// ball's coordinates can show it, and a longer one ends on the rim, not in a NaN.
+    #[test]
+    fn a_long_hyperbolic_step_is_not_shortened() {
+        for kappa in [-1.0_f64, -0.25, -4.0] {
+            let m = ConstantCurvature::new(2, kappa);
+            let root = (-kappa).sqrt();
+            let origin = array![0.0, 0.0];
+            let direction = array![0.6, -0.8];
+            for length in [0.5, 6.0, 9.0] {
+                let v = &direction * (length / root);
+                let y = m.exp_map(origin.view(), v.view()).expect("exp");
+                let reached = root * m.distance(origin.view(), y.view()).expect("distance");
+                // `1 − √−κ‖y‖ = 2/(1 + e^{2·length})` is read to a few ulps of one.
+                let band = 16.0 * f64::EPSILON * (2.0 * length).exp();
+                assert!(
+                    (reached - 2.0 * length).abs() <= band,
+                    "κ = {kappa}: a step of {} reached {reached}",
+                    2.0 * length
+                );
+            }
+            let far = m.exp_map(origin.view(), (&direction * 1.0e4).view()).expect("exp");
+            assert!((root * far.dot(&far).sqrt() - 1.0).abs() <= 1.0e-15, "κ = {kappa}: {far}");
+        }
+    }
+
+    /// Points close to the rim are far apart: `d(−r, r) = 2·ln((1 + r)/(1 − r))` at κ = −1.
+    #[test]
+    fn far_points_keep_the_digits_the_coordinates_hold() {
+        let m = ConstantCurvature::new(1, -1.0);
+        for gap in [1.0e-3_f64, 1.0e-6, 1.0e-9] {
+            let r = 1.0 - gap;
+            let exact = 2.0 * ((1.0 + r) / (1.0 - r)).ln();
+            let got = m.distance(array![r].view(), array![-r].view()).expect("distance");
+            assert!(
+                (got - exact).abs() <= 16.0 * f64::EPSILON / gap,
+                "gap {gap:e}: {got} is not {exact}"
+            );
         }
     }
 
     /// Closed-form pins at the three classical members. κ = −1 reproduces
-    /// the Poincaré radial isometry d(0, y) = 2·artanh‖y‖ (the convention
-    /// pinned on poincare.rs); κ = +1 the stereographic unit sphere
+    /// the Poincaré radial isometry d(0, y) = 2·artanh‖y‖; κ = +1 the stereographic unit sphere
     /// d(0, y) = 2·atan‖y‖; κ = 0 flat space in the doubled gauge,
     /// d = 2‖x − y‖ with exp/log the plain chart translation.
     #[test]
@@ -1271,26 +703,6 @@ mod tests {
         }
     }
 
-    /// Parallel transport is a linear isometry: the Riemannian norm
-    /// λ‖·‖ is preserved along the polyline, at every sign of κ.
-    #[test]
-    fn parallel_transport_preserves_riemannian_norm() {
-        let path = ndarray::arr2(&[[0.05, 0.1], [0.2, -0.15], [-0.1, 0.25]]);
-        let v = array![0.3, -0.4];
-        for &kappa in &[-1.2, 0.0, 1.4] {
-            let m = ConstantCurvature::new(2, kappa);
-            let out = m.parallel_transport(path.view(), v.view()).expect("pt");
-            let lam_a = m.conformal_factor(path.row(0)).expect("λ_a");
-            let lam_b = m.conformal_factor(path.row(2)).expect("λ_b");
-            let n_in = lam_a * v.dot(&v).sqrt();
-            let n_out = lam_b * out.dot(&out).sqrt();
-            assert!(
-                (n_in - n_out).abs() <= 1e-11 * n_in.max(1.0),
-                "κ={kappa}: transport norm {n_out} vs {n_in}"
-            );
-        }
-    }
-
     /// The analytic Euclidean reverse-mode VJP of `exp_map` (w.r.t. BOTH the
     /// base point and the tangent) matches central finite differences of the
     /// forward map, at every sign of κ and across the series branch. For each
@@ -1348,232 +760,4 @@ mod tests {
             }
         }
     }
-
-    /// Sectional curvature is κ — the family's defining identity, exposed
-    /// through the trait so curvature-consuming code needs no special case.
-    #[test]
-    fn sectional_curvature_is_kappa() {
-        let m = ConstantCurvature::new(3, -0.37);
-        let p = array![0.1, 0.0, -0.2];
-        let u = array![1.0, 0.0, 0.0];
-        let v = array![0.0, 1.0, 0.0];
-        let k = m
-            .sectional_curvature(p.view(), (u.view(), v.view()))
-            .expect("sectional");
-        assert!((k + 0.37).abs() <= 1e-15);
-    }
-
-    /// The closed-form conformal Christoffels (`∂_i ln λ = −κλx_i`) must equal
-    /// the Levi-Civita symbols rebuilt from a finite difference of
-    /// `metric_tensor` alone:
-    /// `Γ^k_{ij} = ½ Σ_l g^{kl}(∂_i g_{jl} + ∂_j g_{il} − ∂_l g_{ij})`.
-    /// This pins the analytic `christoffel_symbols` against the metric it is
-    /// supposed to be the connection of — independent of the `∂ln λ` algebra —
-    /// at every sign of κ.
-    #[test]
-    fn christoffel_matches_fd_of_metric() {
-        let d = 2usize;
-        let x = array![0.22, -0.13];
-        let h = 1e-5;
-        for &kappa in &[-1.4, -0.5, 0.0, 0.7, 1.9] {
-            let m = ConstantCurvature::new(d, kappa);
-            // Inverse of the conformal metric g = λ²δ is g^{-1} = λ^{-2}δ.
-            let lam = m.conformal_factor(x.view()).expect("λ");
-            let g_inv_diag = 1.0 / (lam * lam);
-            // ∂_a g_{ij} via central FD of metric_tensor (dg[a][[i,j]]).
-            let mut dg: Vec<Array2<f64>> = Vec::with_capacity(d);
-            for a in 0..d {
-                let mut xp = x.clone();
-                xp[a] += h;
-                let mut xn = x.clone();
-                xn[a] -= h;
-                let gp = m.metric_tensor(xp.view()).expect("g+");
-                let gn = m.metric_tensor(xn.view()).expect("g-");
-                dg.push((&gp - &gn).mapv(|v| v / (2.0 * h)));
-            }
-            let gamma = m.christoffel_symbols(x.view()).expect("Γ");
-            for k in 0..d {
-                for i in 0..d {
-                    for j in 0..d {
-                        // g^{kl} is diagonal, so only l = k contributes.
-                        let expected =
-                            0.5 * g_inv_diag * (dg[i][[j, k]] + dg[j][[i, k]] - dg[k][[i, j]]);
-                        assert!(
-                            (gamma[k][[i, j]] - expected).abs() <= 1e-6 * expected.abs().max(1.0),
-                            "κ={kappa}: Γ^{k}_{{{i}{j}}} analytic {} vs FD-metric {expected}",
-                            gamma[k][[i, j]]
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// REDUCTION 2. At `κ = 0` the geometry is flat and the tangent coordinate is
-    /// the chart, so `e_t = e_r = 1` and `λ = 2` for EVERY `t` — hence
-    /// `G ≡ 2^{d−2} I` identically, not merely in the `‖t‖ → 0` limit the
-    /// hyperbolic doc records. The Gram must therefore be exactly
-    /// `2^{d−2} · Σ_n Σ_a Φ′_a Φ′_aᵀ`, computed here independently.
-    #[test]
-    fn kappa_generic_dirichlet_is_the_flat_gram_at_zero_curvature() {
-        let coords = ndarray::arr2(&[[0.12_f64, -0.30], [0.44, 0.05], [-0.21, 0.37]]);
-        let (n, d, m) = (3usize, 2usize, 4usize);
-        let mut jacobian = ndarray::Array3::<f64>::zeros((n, m, d));
-        for row in 0..n {
-            for k in 0..m {
-                for axis in 0..d {
-                    jacobian[[row, k, axis]] =
-                        0.7 * (row as f64) - 0.23 * (k as f64) + 0.31 * (axis as f64) + 0.5;
-                }
-            }
-        }
-        let generic =
-            constant_curvature_dirichlet_penalty(coords.view(), jacobian.view(), 0.0).unwrap();
-        let weight = 2.0_f64.powi(d as i32 - 2);
-        let mut expected = Array2::<f64>::zeros((m, m));
-        for row in 0..n {
-            for axis in 0..d {
-                for i in 0..m {
-                    for j in 0..m {
-                        expected[[i, j]] +=
-                            weight * jacobian[[row, i, axis]] * jacobian[[row, j, axis]];
-                    }
-                }
-            }
-        }
-        let mut worst = 0.0_f64;
-        for i in 0..m {
-            for j in 0..m {
-                let scale = expected[[i, j]].abs().max(1.0);
-                worst = worst.max((expected[[i, j]] - generic[[i, j]]).abs() / scale);
-            }
-        }
-        assert!(
-            worst <= 1.0e-12,
-            "at kappa = 0 the weight must be exactly the flat Gram 2^(d-2)·sum Phi' Phi'^T; \
-             worst relative gap {worst:.3e}"
-        );
-    }
-
-    /// The weight is a genuine function of curvature, and positive-definite on
-    /// both sides of flat. Without this the two reductions above could both pass
-    /// for a weight that ignored `κ` outside those points.
-    #[test]
-    fn kappa_generic_dirichlet_moves_with_curvature_and_stays_psd() {
-        let coords = ndarray::arr2(&[[0.10_f64, -0.20], [0.25, 0.05]]);
-        let mut jacobian = ndarray::Array3::<f64>::zeros((2, 3, 2));
-        for row in 0..2 {
-            for k in 0..3 {
-                for axis in 0..2 {
-                    jacobian[[row, k, axis]] = 0.4 + 0.2 * (k as f64) - 0.3 * (axis as f64)
-                        + 0.11 * (row as f64);
-                }
-            }
-        }
-        let flat =
-            constant_curvature_dirichlet_penalty(coords.view(), jacobian.view(), 0.0).unwrap();
-        for &kappa in &[-1.5_f64, -0.4, 0.4, 1.5] {
-            let g =
-                constant_curvature_dirichlet_penalty(coords.view(), jacobian.view(), kappa).unwrap();
-            let gap = (0..3)
-                .flat_map(|i| (0..3).map(move |j| (i, j)))
-                .fold(0.0_f64, |acc, (i, j)| acc.max((g[[i, j]] - flat[[i, j]]).abs()));
-            assert!(
-                gap > 1.0e-6,
-                "the weight must actually depend on kappa; kappa={kappa} matched flat"
-            );
-            // Symmetric PSD: it is a sum of outer products with positive weights.
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert!(
-                        (g[[i, j]] - g[[j, i]]).abs() <= 1.0e-12,
-                        "the Dirichlet Gram must be symmetric at kappa={kappa}"
-                    );
-                }
-                assert!(
-                    g[[i, i]] >= -1.0e-12,
-                    "a PSD Gram cannot have a negative diagonal at kappa={kappa}"
-                );
-            }
-        }
-    }
-
-
-    /// The analytic `∂S/∂κ` must match a central difference of the Gram itself.
-    /// SPEC bans finite differences outside tests precisely so that the analytic
-    /// derivative is the one that ships; this is the test that earns it.
-    ///
-    /// Checked across the sign of curvature, because the `κ`-series changes
-    /// branch at zero and a derivative that only worked on one side would be a
-    /// silent wrong smoothing on the other.
-    #[test]
-    fn constant_curvature_dirichlet_kappa_derivative_matches_finite_differences() {
-        let coords = ndarray::arr2(&[[0.11_f64, -0.27], [0.33, 0.08], [-0.19, 0.24]]);
-        let mut jacobian = ndarray::Array3::<f64>::zeros((3, 4, 2));
-        for row in 0..3 {
-            for k in 0..4 {
-                for axis in 0..2 {
-                    jacobian[[row, k, axis]] =
-                        0.37 * (row as f64 + 1.0) - 0.19 * (k as f64) + 0.23 * (axis as f64);
-                }
-            }
-        }
-        let h = 1.0e-6_f64;
-        for &kappa in &[-1.3_f64, -0.5, 0.0, 0.5, 1.3] {
-            let analytic = constant_curvature_dirichlet_penalty_kappa_derivative(
-                coords.view(),
-                jacobian.view(),
-                kappa,
-            )
-            .unwrap();
-            let plus =
-                constant_curvature_dirichlet_penalty(coords.view(), jacobian.view(), kappa + h)
-                    .unwrap();
-            let minus =
-                constant_curvature_dirichlet_penalty(coords.view(), jacobian.view(), kappa - h)
-                    .unwrap();
-            let mut worst = 0.0_f64;
-            for i in 0..analytic.nrows() {
-                for j in 0..analytic.ncols() {
-                    let fd = (plus[[i, j]] - minus[[i, j]]) / (2.0 * h);
-                    let scale = analytic[[i, j]].abs().max(fd.abs()).max(1.0);
-                    worst = worst.max((analytic[[i, j]] - fd).abs() / scale);
-                }
-            }
-            assert!(
-                worst <= 1.0e-6,
-                "analytic dS/dkappa disagrees with central differences at kappa={kappa}: \
-                 worst relative gap {worst:.3e}"
-            );
-        }
-    }
-
-    /// At `κ = 0` the weight is `2^{d−2} I` for every `t`, but it is NOT
-    /// stationary there: flat space is an interior point of the family, so the
-    /// criterion must feel which way curvature would move. A zero derivative at
-    /// zero curvature would silently pin every fit to flat.
-    #[test]
-    fn constant_curvature_dirichlet_kappa_derivative_is_nonzero_at_flat() {
-        let coords = ndarray::arr2(&[[0.30_f64, -0.20], [0.15, 0.40]]);
-        let mut jacobian = ndarray::Array3::<f64>::zeros((2, 3, 2));
-        for row in 0..2 {
-            for k in 0..3 {
-                for axis in 0..2 {
-                    jacobian[[row, k, axis]] = 0.5 + 0.2 * (k as f64) - 0.3 * (axis as f64);
-                }
-            }
-        }
-        let d_zero = constant_curvature_dirichlet_penalty_kappa_derivative(
-            coords.view(),
-            jacobian.view(),
-            0.0,
-        )
-        .unwrap();
-        let magnitude = d_zero.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        assert!(
-            magnitude > 1.0e-6,
-            "kappa = 0 must not be a stationary point of the penalty; got {magnitude:.3e}"
-        );
-    }
-
 }

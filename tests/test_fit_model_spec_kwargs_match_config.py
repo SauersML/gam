@@ -8,60 +8,24 @@ to use. This test pins three properties:
 
 1. Each dedicated keyword sets its request key, and unset keywords emit no key.
 2. Every ``config`` spelling of a keyword is refused, including the Rust request
-   names of ``latents`` / ``penalties`` / ``smooths`` / ``transformation_normal_stage1``
-   and the response-geometry keywords.
+   names of ``transformation_normal_stage1`` and the response-geometry keywords.
 3. A ``config`` key with no dedicated keyword passes through unchanged.
 """
 
 from __future__ import annotations
 
 import importlib
+import inspect
 import typing
 
 pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
 
 import gamfit
-from gamfit._api import _build_fit_payload
+from gamfit._fit_request import FitOptions, OUTSIDE_THE_REQUEST, fit_request
 
 
-_BASE: dict[str, typing.Any] = {
-    "family": "auto",
-    "negative_binomial_theta": None,
-    "expectile_tau": None,
-    "offset": None,
-    "weights": None,
-    "transformation_normal": None,
-    "transformation_normal_stage1": None,
-    "survival_likelihood": None,
-    "survival_time_anchor": None,
-    "baseline_target": None,
-    "baseline_scale": None,
-    "baseline_shape": None,
-    "baseline_rate": None,
-    "baseline_makeham": None,
-    "z_column": None,
-    "link": None,
-    "slope_formula": None,
-    "frailty_kind": None,
-    "frailty_sd": None,
-    "hazard_loading": None,
-    "scale_dimensions": None,
-    "firth": None,
-    "noise_formula": None,
-    "noise_offset": None,
-    "flexible_link": None,
-    "precision_hyperpriors": None,
-    "latents": None,
-    "penalties": None,
-    "smooths": None,
-    "config": None,
-}
-
-
-def _payload(**overrides: typing.Any) -> dict[str, typing.Any]:
-    kwargs = dict(_BASE)
-    kwargs.update(overrides)
-    return _build_fit_payload(**kwargs)
+def _payload(**options: typing.Any) -> dict[str, typing.Any]:
+    return fit_request(options, caller="fit")
 
 
 @pytest.mark.parametrize(
@@ -72,8 +36,6 @@ def _payload(**overrides: typing.Any) -> dict[str, typing.Any]:
         ("expectile_tau", 0.9),
         ("expectile_tau", [0.1, 0.5, 0.9]),
         ("noise_offset", "logvar"),
-        ("flexible_link", True),
-        ("survival_time_anchor", 25.0),
     ],
 )
 def test_model_spec_kwarg_sets_its_request_key(kwarg: str, value: typing.Any) -> None:
@@ -88,13 +50,10 @@ def test_expectile_level_sequence_rides_the_request_as_a_list() -> None:
     ("config_key", "keyword"),
     [
         ("noise_formula", "noise_formula"),
-        ("flexible_link", "flexible_link"),
         ("family", "family"),
         ("offset", "offset"),
         ("weights", "weights"),
-        ("latent_coordinates", "latents"),
-        ("analytic_penalties", "penalties"),
-        ("smooth_descriptors", "smooths"),
+        ("smooths", "smooths"),
         ("ctn_stage1", "transformation_normal_stage1"),
         ("response_geometry", "response_geometry"),
     ],
@@ -107,6 +66,30 @@ def test_config_spelling_of_a_keyword_is_refused(config_key: str, keyword: str) 
 def test_config_key_without_a_keyword_passes_through() -> None:
     payload = _payload(config={"group_metadata": {"g": {}}})
     assert payload["group_metadata"] == {"g": {}}
+
+
+def test_fit_lists_every_request_option_once() -> None:
+    """``fit`` spells its keywords out; every other entry point reads FitOptions."""
+    keywords = [
+        name
+        for name, parameter in inspect.signature(gamfit.fit).parameters.items()
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    ]
+    assert sorted(keywords) == sorted([*FitOptions.__annotations__, *OUTSIDE_THE_REQUEST])
+
+
+def test_the_score_recipe_takes_folds_from_one_place() -> None:
+    data = {"y": [0.0, 1.0] * 4, "z": [0.1 * i for i in range(8)], "fold": [0, 1] * 4}
+    recipe = gamfit.CtnStage1("z", "1", fold_column="fold", folds=2)
+    with pytest.raises(ValueError, match="folds and seed .* fold_column"):
+        gamfit.fit(data, "y ~ 1", slope_formula="1", transformation_normal_stage1=recipe)
+    with pytest.raises(TypeError, match=r"takes a gamfit\.CtnStage1 or a fitted Model, not a dict"):
+        _payload(transformation_normal_stage1={"response": "z", "covariates": "1"})
+
+
+def test_an_unknown_option_is_refused_by_name() -> None:
+    with pytest.raises(TypeError, match=r"unexpected keyword argument 'wieghts'"):
+        gamfit.validate_formula({"x": [0.0], "y": [0.0]}, "y ~ x", wieghts="w")
 
 
 def test_fit_takes_no_on_disk_warm_start_root() -> None:
@@ -128,8 +111,6 @@ def test_unset_model_spec_kwargs_emit_no_config_keys() -> None:
     for key in (
         "noise_formula",
         "noise_offset",
-        "flexible_link",
-        "survival_time_anchor",
     ):
         assert key not in payload
 

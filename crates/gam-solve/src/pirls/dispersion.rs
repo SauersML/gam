@@ -29,27 +29,14 @@ fn certified_log_means(eta: &Array1<f64>) -> Result<Vec<f64>, EstimationError> {
 }
 
 /// Per-row means read from the same inverse-link surface as the PIRLS working
-/// state: the generic variance × link cell's link, a reciprocal power
-/// `μ = η^{−a}`, the log link, or the Gaussian identity. An `η` outside the
-/// link domain fails exactly as the PIRLS row does.
+/// state. An `η` outside the link domain fails exactly as the PIRLS row does.
 fn certified_link_means(
     response: &ResponseFamily,
     inverse_link: &InverseLink,
     eta: &Array1<f64>,
 ) -> Result<Vec<f64>, EstimationError> {
-    if let Some(cell) = GenericEdmCell::classify(response, inverse_link) {
-        return super::par_certified_rows(eta.len(), |i| generic_edm_mean(cell, i, eta[i]));
-    }
-    if let Some((link, exponent)) = reciprocal_power_link(inverse_link) {
-        return super::par_certified_rows(eta.len(), |i| {
-            require_reciprocal_link_domain(link, eta[i])?;
-            let mu = (-exponent * eta[i].ln()).exp();
-            if mu.is_finite() && mu > 0.0 {
-                Ok(mu)
-            } else {
-                Err(EstimationError::pirls_row_geometry_unrepresentable(i, "mean", eta[i], mu))
-            }
-        });
+    if let Some(cell) = EdmCell::classify(response, inverse_link) {
+        return super::par_certified_rows(eta.len(), |i| cell.mean(i, eta[i]));
     }
     match (response, inverse_link) {
         (_, InverseLink::Standard(StandardLink::Log)) => certified_log_means(eta),
@@ -69,7 +56,7 @@ fn certified_link_means(
 }
 
 #[inline]
-fn certified_prior_weight(row: usize, eta: f64, weight: f64) -> Result<f64, EstimationError> {
+pub(crate) fn certified_prior_weight(row: usize, eta: f64, weight: f64) -> Result<f64, EstimationError> {
     if weight.is_finite() && weight >= 0.0 {
         Ok(weight)
     } else {
@@ -567,6 +554,34 @@ pub(crate) fn estimate_dispersion_phi_from_eta(
     }
 }
 
+/// The estimate of the likelihood's scale at the linear predictor `eta`: the Gamma shape, the Beta
+/// precision, the negative-binomial `θ` or the dispersion `φ`. `mean_model_edf` is what the mean
+/// model spends; the Beta precision and `θ` do not charge it.
+pub(crate) fn estimate_scale_from_eta(
+    likelihood: &GlmLikelihoodSpec,
+    y: ArrayView1<'_, f64>,
+    eta: &Array1<f64>,
+    priorweights: ArrayView1<'_, f64>,
+    mean_model_edf: f64,
+) -> Result<f64, EstimationError> {
+    let link = &likelihood.spec.link;
+    match &likelihood.spec.response {
+        ResponseFamily::Gamma => {
+            estimate_gamma_shape_from_eta(link, y, eta, priorweights, mean_model_edf)
+        }
+        ResponseFamily::Tweedie { p } => {
+            estimate_tweedie_phi_from_eta(y, eta, priorweights, *p, mean_model_edf)
+        }
+        ResponseFamily::Beta { .. } => estimate_beta_phi_from_eta(y, eta, priorweights),
+        ResponseFamily::NegativeBinomial { .. } => {
+            estimate_negbin_theta_from_eta(y, eta, priorweights)
+        }
+        response => {
+            estimate_dispersion_phi_from_eta(response, link, y, eta, priorweights, mean_model_edf)
+        }
+    }
+}
+
 #[cfg(test)]
 mod gamma_tweedie_profile_math_tests {
     use super::*;
@@ -828,7 +843,7 @@ fn negbin_theta_score_and_info_from_means(
             return Ok((0.0, 0.0, 0.0));
         }
         let yi = y[i];
-        if !valid_count_response(yi) {
+        if !gam_problem::is_count_value(yi) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
@@ -872,67 +887,11 @@ fn negbin_theta_score_and_info_from_means(
     let (magnitude, _) = certified_pairs_sum(&magnitudes)?;
     // Each row's score is formed with fourteen rounded operations (three argument
     // sums, two digammas, two logarithms, the quotient, five additions and the
-    // weight) over a cancelling sum of magnitude `magnitude`, and the rows are
-    // reduced pairwise.
-    let reduction_depth = 14 + (usize::BITS - eta.len().leading_zeros()) as usize;
-    let band = gam_linalg::roundoff::accumulation_band(reduction_depth, magnitude);
+    // weight) over a cancelling sum of magnitude `magnitude`, then added through
+    // the reduction tree.
+    let depth = 14 + gam_linalg::pairwise_reduce::pairwise_sum_max_depth(eta.len());
+    let band = gam_linalg::roundoff::accumulation_band(depth, magnitude);
     Ok(NegbinThetaScore { score, info, band })
-}
-
-pub(crate) fn negbin_theta_score_and_info(
-    y: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<'_, f64>,
-    theta: f64,
-) -> Result<NegbinThetaScore, EstimationError> {
-    let means = certified_log_means(eta)?;
-    negbin_theta_score_and_info_from_means(y, eta, &means, priorweights, theta)
-}
-
-/// The linear predictor's pull on the NB2 profile score: `∂(∂ℓ/∂θ)/∂η_i`
-/// under the log link, `w_i μ_i (y_i − μ_i) / (θ + μ_i)²`, from the per-row
-/// score `ψ(y+θ) − ψ(θ) + ln θ + 1 − ln(θ+μ) − (θ+y)/(θ+μ)` whose
-/// `μ`-derivative is `(y − μ)/(θ + μ)²` and `dμ/dη = μ`.
-pub(crate) fn negbin_theta_score_eta_gradient(
-    y: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<'_, f64>,
-    theta: f64,
-) -> Result<Array1<f64>, EstimationError> {
-    if !(theta.is_finite() && theta > 0.0) {
-        crate::bail_invalid_estim!("negative-binomial theta must be finite and positive");
-    }
-    let means = certified_log_means(eta)?;
-    let rows = super::par_certified_rows(eta.len(), |i| {
-        let wi = certified_prior_weight(i, eta[i], priorweights[i])?;
-        if wi == 0.0 {
-            return Ok(0.0);
-        }
-        let yi = y[i];
-        if !valid_count_response(yi) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "negative-binomial response",
-                eta[i],
-                yi,
-            ));
-        }
-        let theta_plus_mu = theta + means[i];
-        // Two bounded ratios instead of `(θ + μ)²`, which can overflow when
-        // the derivative itself is representable.
-        let pull = wi * (means[i] / theta_plus_mu) * ((yi - means[i]) / theta_plus_mu);
-        if pull.is_finite() {
-            Ok(pull)
-        } else {
-            Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "negative-binomial theta-score eta derivative",
-                eta[i],
-                pull,
-            ))
-        }
-    })?;
-    Ok(Array1::from_vec(rows))
 }
 
 /// Profile the NB2 theta: the smallest representable theta at which the profile
@@ -957,7 +916,7 @@ pub(crate) fn estimate_negbin_theta_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !valid_count_response(y[i]) {
+        if !gam_problem::is_count_value(y[i]) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
@@ -1086,7 +1045,8 @@ mod negbin_theta_profile_tests {
     use super::*;
 
     fn profile_at(y: &Array1<f64>, eta: &Array1<f64>, w: &Array1<f64>, theta: f64) -> NegbinThetaScore {
-        negbin_theta_score_and_info(y.view(), eta, w.view(), theta)
+        let means = certified_log_means(eta).expect("in the log link's domain");
+        negbin_theta_score_and_info_from_means(y.view(), eta, &means, w.view(), theta)
             .expect("the NB2 profile is representable at a positive theta")
     }
 

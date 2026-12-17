@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! Separated and rare-event binomial smooths must fit, not fail.
 //!
-//! A flat prior on the unpenalized block of `y ~ smooth(x)` (the intercept and
+//! A flat prior on the unpenalized block of `y ~ s(x)` (the intercept and
 //! the smooth's linear null-space direction) gives an improper posterior as
 //! soon as that block admits a (quasi-)separating direction, and the
 //! null-space shrinkage ridge does not cure it: REML drives the ridge's λ to 0
@@ -18,7 +18,7 @@
 //! the null-space ridge's λ railed at 0 and |η| near 50. So the pre-fit check
 //! also certifies quasi-complete separation along a null-space direction.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -74,27 +74,14 @@ fn rare_events() -> (Vec<f64>, Vec<f64>) {
     (xs, ys)
 }
 
-/// The production embedding installs the #784 block quadrature corrector at
-/// process start (`init_parallelism`); install it here so these fits run the
-/// criterion the Python and CLI fits run.
-fn install_production_correctors() {
-    drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-        gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-    )));
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(Box::new(
-        gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator,
-    )));
-}
-
 fn assert_certified_proper_fit(label: &str, xs: &[f64], ys: &[f64], firth: bool) {
-    install_production_correctors();
     let ds = dataset(xs, ys);
     let cfg = FitConfig {
         family: Some("binomial".to_string()),
         firth,
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x)", &ds, &cfg).unwrap_or_else(|err| {
+    let result = fit_from_formula("y ~ s(x)", &ds, &cfg).unwrap_or_else(|err| {
         panic!("{label} (firth={firth}): binomial smooth must mint a certified fit: {err}")
     });
     let StandardFitResult { fit, design, .. } = match result {
@@ -155,4 +142,71 @@ fn quasi_separated_smooth_fits_with_explicit_firth() {
 fn rare_events_smooth_fits() {
     let (xs, ys) = rare_events();
     assert_certified_proper_fit("rare events", &xs, &ys, false);
+}
+
+/// The Jeffreys prior moves the estimate of a Firth fit, but its tests are about the data. They
+/// read the score of the likelihood, which is formed here from the response alone.
+#[test]
+fn the_tests_of_a_firth_fit_read_the_score_of_the_likelihood() {
+    let n = 120;
+    let xs: Vec<f64> = (0..n).map(|i| (i as f64 + 0.5) / n as f64).collect();
+    let ys: Vec<f64> = (0..n).map(|i| f64::from(u8::from(i % 7 == 0))).collect();
+    let data = dataset(&xs, &ys);
+    for family in ["binomial", "binomial(probit)"] {
+        let config = FitConfig {
+            family: Some(family.to_string()),
+            firth: true,
+            ..FitConfig::default()
+        };
+        let fitted = fit_from_formula("y ~ s(x, k=5)", &data, &config)
+            .unwrap_or_else(|error| panic!("{family}: {error}"));
+        let FitResult::Standard(StandardFitResult { fit, design, resolvedspec, .. }) = fitted
+        else {
+            panic!("{family}: expected a standard fit");
+        };
+        let state = fit.artifacts.pirls.as_ref().expect("row state");
+        let score = Array1::from_shape_fn(n, |i| {
+            let eta = state.final_eta[i];
+            if family == "binomial" {
+                return ys[i] - 1.0 / (1.0 + (-eta).exp());
+            }
+            let mean = gam_math::probability::normal_cdf(eta);
+            gam_math::probability::normal_pdf(eta) * (ys[i] - mean) / (mean * (1.0 - mean))
+        });
+        // Without a prior that moves the score there is nothing to tell apart.
+        let working = &state.solveweights * &(&state.solveworking_response - &state.final_eta);
+        let moved = (&working - &score).iter().fold(0.0_f64, |worst, v| worst.max(v.abs()));
+        assert!(moved > 1e-3, "{family}: the prior moves no row's score by more than {moved:e}");
+
+        let expected = design.design.transpose_vector_multiply(&score);
+        let model = fit.artifacts.working_model.as_ref().expect("working model");
+        for (got, want) in model.gradient.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-8, "{family}: {got} against {want}");
+        }
+
+        // The basis check of the same fit, had the solve carried no prior at this predictor.
+        let mut plain = fit.clone();
+        let state = plain.artifacts.pirls.as_mut().expect("row state");
+        let response = &state.final_eta + &(&score / &state.solveweights);
+        state.solveworking_response = response.into_shared();
+        state.firth = gam_solve::pirls::FirthDiagnostics::Inactive;
+        let (y, ones) = (Array1::from(ys.clone()), Array1::ones(n));
+        let statistic = |fit| {
+            let rows = super::drivers::basis_adequacy_report(
+                data.values.view(),
+                &design,
+                &resolvedspec,
+                fit,
+                // No canonical family, so that the logit fit is tested at the fit too.
+                &super::drivers::BasisAdequacyResponse {
+                    y: y.view(),
+                    prior_weights: ones.view(),
+                    canonical_family: None,
+                },
+            );
+            rows[0].statistic.unwrap_or_else(|| panic!("{family}: {:?}", rows[0]))
+        };
+        let (got, want) = (statistic(&fit), statistic(&plain));
+        assert!((got - want).abs() < 1e-8 * want.max(1.0), "{family}: {got} against {want}");
+    }
 }

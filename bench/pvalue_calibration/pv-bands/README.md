@@ -142,5 +142,5 @@ REML estimator, and it should close in those lanes; this bench re-measures it
 without code changes.
 
 The fast seeded regression slices live in
-`tests/test_difference_smooth_band_calibration.py` and in the Rust unit tests
+`tests/test_difference_smooths.py` and in the Rust unit tests
 above.

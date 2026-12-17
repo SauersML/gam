@@ -1,4 +1,4 @@
-//! Library-side orchestration for NUTS posterior sampling from a saved model.
+//! Library-side orchestration for posterior sampling from a saved model.
 //!
 //! The CLI's `gam sample` subcommand and the Python `Model.sample(...)` API
 //! both call into [`sample_saved_model`], which dispatches on the saved
@@ -9,44 +9,46 @@
 //! prediction rows supplied by the caller.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use faer::Side;
-use ndarray::{Array1, Array2, ArrayView2, s};
-use rand::{RngExt, SeedableRng};
+use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate};
+use rand::SeedableRng;
 
-use super::hmc_io::{
-    FamilyNutsInputs, GlmFlatInputs, SurvivalFlatInputs, chain_stream_seed,
-    explicit_fit_hessian_for_whitening,
-    run_nuts_sampling_flattened_family, run_survival_nuts_sampling_flattened, validate_nuts_config,
+use super::hmc_io::{chain_stream_seed, validate_nuts_config};
+use crate::glm_posterior::{
+    GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
+};
+use crate::truncated_gaussian::{
+    GaussianReference, LogDensity, sample_reflective_hmc, sample_truncated_gaussian_posterior,
+    standard_normal,
 };
 pub use super::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult, PosteriorSampler};
 use gam_solve::model_types::InferenceCovarianceMode;
-use crate::formula_dsl::{LinkWiggleFormulaSpec, parse_formula};
+use crate::formula_dsl::parse_formula;
 use crate::model::{
     FittedModel as SavedModel, PredictModelClass, load_survival_time_basis_config_from_model,
 };
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
-use gam_linalg::triangular::back_substitution_lower_transpose_guarded_into;
+use gam_linalg::triangular::back_substitution_lower_transpose_matrix;
 use gam_models::survival::construction::{
-    SurvivalLikelihoodMode, add_survival_time_derivative_guard_offset, build_survival_time_basis,
-    build_survival_time_offsets_for_likelihood, evaluate_survival_time_basis_row,
+    SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
+    build_survival_time_basis, build_survival_time_offsets_for_likelihood,
+    center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
     normalize_survival_time_pair, resolved_survival_time_basis_config_from_build,
-    survival_derivative_guard_for_likelihood,
 };
 use gam_models::survival::predict::{
     fit_result_from_saved_model_for_prediction, require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_termspec_for_prediction,
     saved_baseline_timewiggle_components, saved_survival_runtime_baseline_config,
 };
-use gam_models::survival::royston_parmar::{self, RoystonParmarInputs};
 use gam_models::survival::{
-    PenaltyBlock, PenaltyBlocks, SurvivalMonotonicityPenalty, SurvivalSpec,
-    covariate_penalty_blocks,
+    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
+    WorkingModelSurvival, covariate_penalty_blocks,
 };
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
-use gam_problem::types::{LikelihoodSpec, ResponseFamily};
-use gam_runtime::resource::{MemoryGovernor, ResourcePolicy, rows_for_target_bytes};
 use gam_solve::estimate::validate_all_finite;
+use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::build_term_collection_design;
 use gam_terms::smooth::{LinearCoefficientGeometry, weighted_blockwise_penalty_sum};
 use gam_terms::term_builder::resolve_role_col;
@@ -87,60 +89,6 @@ fn resolved_fit_dispersion(
     .then_some(fit.standard_deviation);
     gam_solve::estimate::dispersion_from_likelihood(&likelihood, profiled_standard_deviation)
         .map_err(|err| format!("{context}: cannot resolve fitted dispersion: {err}"))
-}
-
-/// Entry, exit, and derivative designs are live both in the caller's final
-/// assembly and in the current WorkingModelSurvival owner.
-const SURVIVAL_DESIGN_LIVE_COPIES: usize = 2 * 3;
-
-/// Stream a design into caller-owned storage without forming an intermediate
-/// full dense matrix. The caller owns the reservation for `out`; this helper
-/// only bounds the transient row work and preserves lazy/sparse backing until
-/// the final consumer layout is assembled.
-fn stream_design_into(
-    design: &gam_linalg::matrix::DesignMatrix,
-    mut out: ndarray::ArrayViewMut2<'_, f64>,
-    row_chunk_target_bytes: usize,
-    context: &str,
-) -> Result<(), String> {
-    if out.dim() != (design.nrows(), design.ncols()) {
-        return Err(format!(
-            "{context}: output shape {}x{} does not match design {}x{}",
-            out.nrows(),
-            out.ncols(),
-            design.nrows(),
-            design.ncols(),
-        ));
-    }
-    let chunk_rows = rows_for_target_bytes(row_chunk_target_bytes, design.ncols())
-        .max(1)
-        .min(design.nrows().max(1));
-    for start in (0..design.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(design.nrows());
-        design
-            .row_chunk_into(start..end, out.slice_mut(s![start..end, ..]))
-            .map_err(|error| format!("{context}: {error}"))?;
-    }
-    Ok(())
-}
-
-/// Reconstruct the `LinkWiggleFormulaSpec` from a saved model's
-/// baseline-time-wiggle runtime, returning `None` when the model has no
-/// time-wiggle component.
-pub(crate) fn saved_baseline_timewiggle_spec(
-    model: &SavedModel,
-) -> Result<Option<LinkWiggleFormulaSpec>, String> {
-    model
-        .saved_baseline_time_wiggle()
-        .map_err(|e| e.to_string())
-        .map(|runtime| {
-            runtime.map(|saved| LinkWiggleFormulaSpec {
-                degree: saved.degree,
-                num_internal_knots: saved.knots.len().saturating_sub(2 * (saved.degree + 1)),
-                penalty_orders: saved.penalty_orders,
-                double_penalty: saved.double_penalty,
-            })
-        })
 }
 
 /// Resolve the fitted prior-weights column for saved-model sampling.
@@ -188,56 +136,19 @@ fn saved_offset(
     }
 }
 
-/// Refresh the Negative-Binomial overdispersion `theta` on the sampling
-/// likelihood spec from the fit's jointly-estimated `theta_hat` before the NUTS
-/// dispatch reads it (#1463).
-///
-/// The construction seed stored on the family spec (`theta: 1.0`) only seeds the
-/// inner solve. NB carries unit REML scale and records its fitted overdispersion
-/// in `likelihood_scale` (`EstimatedNegBinTheta` / `FixedNegBinTheta`), *not* in
-/// the REML dispersion. The NUTS NB log-likelihood / score
-/// (`src/inference/hmc.rs`) reads `theta` straight off this spec, so leaving the
-/// seed in place over-states `Var(y) = μ + μ²/θ` and inflates every
-/// coefficient's posterior SD ~1.4–1.5× (the HMC sibling of the replicate-path
-/// bug #1124). This mirrors the canonical replicate picker
-/// [`crate::generative::family_noise_parameter`]'s `negbin_theta().or(seed)`:
-/// when the scale records a fitted `theta_hat`, use it; otherwise keep the
-/// existing seed. `theta_fixed` NB carries the user's exact value in both the
-/// spec and the scale metadata, so this refresh is a no-op there. Non-NB
-/// families are left untouched.
-fn refresh_negbin_theta_for_sampling(
-    likelihood: &mut LikelihoodSpec,
-    scale: gam_problem::types::LikelihoodScaleMetadata,
-) {
-    if let ResponseFamily::NegativeBinomial { theta, .. } = &mut likelihood.response {
-        if let Some(theta_hat) = scale.negbin_theta() {
-            *theta = theta_hat;
-        }
-    }
-}
-
-/// Build a `LikelihoodSpec` for a saved model. Saved models already carry the
-/// response distribution and parameterized link state together, so sampling can
-/// dispatch directly on the cloned spec.
-fn likelihood_spec_for_saved_model(model: &SavedModel) -> Result<LikelihoodSpec, String> {
-    Ok(model.likelihood())
-}
-
-/// Run NUTS posterior sampling over a saved model.
+/// Draw from the coefficient posterior of a saved model.
 ///
 /// Dispatches on `model.predict_model_class()`:
 ///
 /// * `Standard`: Gaussian identity models use the exact saved
 ///   `N(mode, φ·H⁻¹)` posterior, where `mode`, `φ`, and `H` all come from the
-///   training fit. Other standard GLMs run NUTS from the saved mode,
-///   smoothing parameters, dispersion, and whitening curvature rather than
-///   refitting/reselecting them on the caller-supplied rows. Link-wiggle
-///   models take a specialised joint-space path that preserves the basis
-///   chain rule.
-/// * `Survival`: rebuilds the survival design (Royston-Parmar baseline +
-///   wiggle + covariate blocks) on the supplied data, evaluates the mode,
-///   and runs the survival-flat NUTS path. Latent and location-scale modes
-///   are explicitly rejected here.
+///   training fit. Every other standard GLM runs Hamiltonian Monte Carlo on its
+///   exact posterior, split around the saved mode and curvature, at the fitted
+///   smoothing parameters and dispersion ([`crate::glm_posterior`]). A
+///   link-wiggle fit draws its persisted cone-truncated posterior.
+/// * `Survival`: a one-hazard Royston-Parmar or Weibull fit runs reflective HMC
+///   on its exact posterior, inside the cone its time coefficients were fitted
+///   on. Every other survival likelihood draws the Laplace posterior.
 /// * Location-scale GLM and bernoulli marginal-slope draw the Laplace
 ///   posterior, truncated to the persisted coefficient cone whenever the fit
 ///   certified one. Transformation-normal always draws its persisted
@@ -250,52 +161,16 @@ pub fn sample_saved_model(
     training_headers: Option<&Vec<String>>,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
-    // Issue #399: degenerate draw/chain counts (`samples=0` / `chains=0`, and
-    // the `samples < 4` counts the split-R-hat engine path cannot handle) must
-    // surface as one typed `InvalidConfig` error before any sampler runs —
-    // identically across *every* model class. Validating here, at the single
-    // public dispatch point, guarantees that the NUTS path, the auto-selected
-    // Pólya-Gamma Gibbs path, and the Laplace-Gaussian fallback all reject the
-    // same inputs the same way (previously the fallback silently accepted them
-    // via `.max(1)` while NUTS errored — a divergent contract on one API).
+    // Every model class refuses the same draw counts, before any sampler runs (#399).
     validate_nuts_config(cfg).map_err(String::from)?;
-    let likelihood = likelihood_spec_for_saved_model(model)?;
     match model.predict_model_class() {
         PredictModelClass::Survival => {
-            // Latent / latent-binary / location-scale survival likelihoods
-            // have no exact NUTS implementation in the engine yet; fall
-            // through to the Laplace-Gaussian fallback so callers still
-            // get a posterior they can predict with. Royston-Parmar /
-            // Weibull / marginal-slope survival use the exact path.
-            let saved_likelihood_mode = require_saved_survival_likelihood_mode(model)?;
-            if matches!(
-                saved_likelihood_mode,
-                SurvivalLikelihoodMode::Latent
-                    | SurvivalLikelihoodMode::LatentBinary
-                    | SurvivalLikelihoodMode::LocationScale
-            ) {
-                constrained_laplace_fallback(model, cfg, "survival posterior fallback")
-            } else {
-                sample_survival(model, data, col_map, training_headers, cfg)
-            }
+            sample_survival(model, data, col_map, training_headers, cfg)
         }
         PredictModelClass::Standard => {
-            // Most `Standard` GLM families (Gaussian, Poisson, Gamma, Tweedie,
-            // Negative-Binomial, binomial logit/probit/cloglog) have an exact
-            // NUTS implementation and run through `sample_standard`. Beta
-            // regression is the one `Standard` family the engine cannot sample
-            // with NUTS (`hmc_io.rs` returns a hard error for it). Rather than
-            // aborting the whole `sample` command, route it to the same
-            // Laplace-Gaussian fallback every other NUTS-unsupported model
-            // class already uses, so callers still get a usable posterior.
-            if matches!(likelihood.response, ResponseFamily::Beta { .. }) {
-                constrained_laplace_fallback(model, cfg, "beta-regression posterior fallback")
-            } else {
-                sample_standard(model, data, col_map, training_headers, likelihood, cfg)
-            }
+            sample_standard(model, data, col_map, training_headers, cfg)
         }
-        // For classes where the Rust core doesn't yet have an exact NUTS
-        // implementation we fall back to drawing from the Laplace
+        // The remaining classes have no exact sampler and draw from the Laplace
         // (Gaussian) approximation of the posterior around the fitted
         // joint mode, using the saved penalised Hessian. This is the
         // standard "Bayesian credible interval" surface used by mgcv
@@ -329,6 +204,20 @@ pub fn sample_saved_model(
     }
 }
 
+/// Refuse Gaussian draws for a fit that withheld its covariance, with the fit's own
+/// reason. The penalised Hessian it still carries gives back exactly what it declined:
+/// a spread without the uncertainty the fit could not account for, and nothing in the
+/// draws would say so (gam#2985).
+fn refuse_withheld_covariance(
+    fit: &gam_solve::estimate::UnifiedFitResult,
+    rationale: &str,
+) -> Result<(), String> {
+    match fit.artifacts.covariance_declined.as_ref() {
+        Some(declined) => Err(format!("{rationale}: {}", declined.explain())),
+        None => Ok(()),
+    }
+}
+
 /// Draw iid samples from the fit's PUBLISHED Gaussian posterior
 /// approximation `N(mode, V)`, where `V` is the smoothing-corrected `Vp`
 /// whenever the fit carries one and the conditional `Vb = cov_scale·H⁻¹`
@@ -349,13 +238,13 @@ pub(crate) fn laplace_gaussian_fallback(
     cfg: &NutsConfig,
     rationale: &'static str,
 ) -> Result<NutsResult, String> {
-    // Defense in depth: this is `pub`, so guard the same degenerate draw
-    // counts the NUTS / PG paths reject (issue #399) rather than papering
-    // over `n_samples == 0` with `.max(1)`, which would silently fabricate
-    // draws the caller never asked for.
     validate_nuts_config(cfg).map_err(String::from)?;
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let mode = fit.beta.clone();
+    refuse_withheld_covariance(&fit, rationale)?;
+    let mut mode = fit.beta.clone();
+    if let Some(shift) = fit.posterior_shift().map_err(|error| error.to_string())? {
+        mode += shift;
+    }
     let p = mode.len();
     if p == 0 {
         return Err(format!(
@@ -378,33 +267,24 @@ pub(crate) fn laplace_gaussian_fallback(
     // made every `sample()` on those classes die. Only a fit that persists
     // neither matrix falls back to rebuilding `Vb = cov_scale·H⁻¹` from the
     // penalised Hessian. Either way the provenance is stamped on the result.
-    let factor = match (fit.beta_covariance_corrected(), fit.beta_covariance()) {
-        (Some(covariance), _) => LaplaceDrawFactor::from_covariance(
-            covariance,
-            p,
-            InferenceCovarianceMode::SmoothingCorrected,
-            rationale,
-        )?,
-        (None, Some(covariance)) => LaplaceDrawFactor::from_covariance(
-            covariance,
-            p,
-            InferenceCovarianceMode::Conditional,
-            rationale,
-        )?,
+    let published = |covariance: &Array2<f64>, source: InferenceCovarianceMode| {
+        let label = source.as_str();
+        if covariance.dim() != (p, p) {
+            return Err(format!(
+                "{rationale}: {label} covariance is {:?}, expected {p}x{p}",
+                covariance.dim()
+            ));
+        }
+        let nearest = fit.covariance_change().map(|change| covariance + change);
+        let factor = nearest.as_ref().unwrap_or(covariance).cholesky(Side::Lower).map_err(|err| {
+            format!("{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}")
+        })?;
+        Ok((factor.lower_triangular(), source))
+    };
+    let (coloring, covariance) = match (fit.beta_covariance_corrected(), fit.beta_covariance()) {
+        (Some(corrected), _) => published(corrected, InferenceCovarianceMode::SmoothingCorrected)?,
+        (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
         (None, None) => {
-            // An expectile fit's Hessian rebuilds the Gaussian working-model
-            // `Vb`, not the sandwich its bands and summary are priced from.
-            if let gam_models::inference::model::FittedEstimator::Expectile { .. } =
-                model.estimator()
-            {
-                return Err(match fit.artifacts.covariance_declined.as_ref() {
-                    Some(declined) => format!("{rationale}: {}", declined.explain()),
-                    None => format!(
-                        "{rationale}: this expectile fit published no sandwich covariance to \
-                         draw from; refit"
-                    ),
-                });
-            }
             let h = fit.penalized_hessian().ok_or_else(|| {
                 format!(
                     "{rationale}: posterior fallback requires the explicit penalised Hessian; \
@@ -412,8 +292,8 @@ pub(crate) fn laplace_gaussian_fallback(
                 )
             })?;
             // `penalized_hessian` is stored unscaled. To draw Laplace
-            // approximations of `N(mode, cov_scale·H⁻¹)` we solve `Lᵀ δ = ε`
-            // (so `Var(δ) = H⁻¹`) and then rescale by `√cov_scale`, where
+            // approximations of `N(mode, cov_scale·H⁻¹)` the draw is
+            // `√cov_scale · L⁻ᵀ ε` (so `Var(L⁻ᵀ ε) = H⁻¹`), where
             // `cov_scale` is the *coefficient-covariance* scale the fit uses
             // for `Vb` — exactly the quantity `summary()`'s conditional Wald
             // SE is built from. This is `σ̂²` for a profiled Gaussian and
@@ -441,37 +321,42 @@ pub(crate) fn laplace_gaussian_fallback(
                     "{rationale}: Cholesky factorisation of the penalised Hessian failed: {err:?}"
                 )
             })?;
-            LaplaceDrawFactor::Precision {
-                lower: chol.lower_triangular(),
-                sqrt_cov_scale,
+            let lower = chol.lower_triangular();
+            // A squared pivot within the rounding of the sum it was subtracted
+            // from is a direction the data and the penalty leave free. Its
+            // variance is unbounded, not a quotient of that rounding.
+            if let Some(free) = lower.rows().into_iter().enumerate().position(|(i, row)| {
+                row[i] * row[i] <= p as f64 * f64::EPSILON * row.dot(&row)
+            }) {
+                return Err(format!(
+                    "{rationale}: the penalised Hessian does not determine coefficient {free} \
+                     given the ones before it, so the posterior has no finite spread along it"
+                ));
+            }
+            let root =
+                back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p)) * sqrt_cov_scale;
+            if fit.covariance_change().is_some() {
+                published(&root.dot(&root.t()), InferenceCovarianceMode::Conditional)?
+            } else {
+                (root, InferenceCovarianceMode::Conditional)
             }
         }
     };
 
-    // `validate_nuts_config` above guarantees `n_samples >= 4`, so the draw
-    // grid is always non-empty and densely filled — no `.max(1)` clamping or
-    // bounds guard is needed.
     let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
-    let mut samples = Array2::<f64>::zeros((n_total, p));
-    let mut eps = Array1::<f64>::zeros(p);
-    let mut delta = Array1::<f64>::zeros(p);
-    for chain in 0..NUTS_CHAINS {
+    let mut normals = Array2::<f64>::zeros((n_total, p));
+    for (chain, mut rows) in normals
+        .axis_chunks_iter_mut(Axis(0), cfg.n_samples)
+        .enumerate()
+    {
         let mut rng = rand::rngs::StdRng::seed_from_u64(chain_stream_seed(
             cfg.seed,
             chain,
             0xA0B7_6C5D_E431_298F,
         ));
-        for draw in 0..cfg.n_samples {
-            let k = chain * cfg.n_samples + draw;
-            for i in 0..p {
-                eps[i] = sample_standard_normal(&mut rng);
-            }
-            factor.apply(&eps, &mut delta);
-            for i in 0..p {
-                samples[(k, i)] = mode[i] + delta[i];
-            }
-        }
+        rows.mapv_inplace(|_| standard_normal(&mut rng));
     }
+    let samples = normals.dot(&coloring.t()) + &mode;
 
     let posterior_mean = samples
         .mean_axis(ndarray::Axis(0))
@@ -487,95 +372,8 @@ pub(crate) fn laplace_gaussian_fallback(
         converged: true,
         warmup_transitions: 0,
         sampler: PosteriorSampler::Laplace,
-        covariance: factor.covariance_source(),
+        covariance,
     })
-}
-
-/// The linear map that turns a standard-normal vector into a zero-mean draw
-/// with the Laplace posterior's covariance, together with the provenance of
-/// that covariance.
-enum LaplaceDrawFactor {
-    /// A published covariance `V = L Lᵀ` (the smoothing-corrected `Vp` or the
-    /// conditional `Vb`) factored directly: `δ = L ε`.
-    Covariance {
-        lower: Array2<f64>,
-        source: InferenceCovarianceMode,
-    },
-    /// `Vb = cov_scale·H⁻¹` through the precision's factor `H = L Lᵀ`:
-    /// `δ = √cov_scale · L⁻ᵀ ε`. Last resort, for a fit that persists no
-    /// covariance matrix; it needs the engine family's scalar scale.
-    Precision {
-        lower: Array2<f64>,
-        sqrt_cov_scale: f64,
-    },
-}
-
-impl LaplaceDrawFactor {
-    /// Factor a published `p × p` covariance, naming which one it is.
-    fn from_covariance(
-        covariance: &Array2<f64>,
-        p: usize,
-        source: InferenceCovarianceMode,
-        rationale: &str,
-    ) -> Result<Self, String> {
-        let label = source.as_str();
-        if covariance.nrows() != p || covariance.ncols() != p {
-            return Err(format!(
-                "{rationale}: {label} covariance is {}x{}, expected {}x{}",
-                covariance.nrows(),
-                covariance.ncols(),
-                p,
-                p
-            ));
-        }
-        let chol = covariance.cholesky(Side::Lower).map_err(|err| {
-            format!("{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}")
-        })?;
-        Ok(Self::Covariance {
-            lower: chol.lower_triangular(),
-            source,
-        })
-    }
-
-    fn apply(&self, eps: &Array1<f64>, delta: &mut Array1<f64>) {
-        match self {
-            Self::Covariance { lower, .. } => {
-                let p = eps.len();
-                for i in 0..p {
-                    let mut acc = 0.0;
-                    for j in 0..=i {
-                        acc += lower[(i, j)] * eps[j];
-                    }
-                    delta[i] = acc;
-                }
-            }
-            Self::Precision {
-                lower,
-                sqrt_cov_scale,
-            } => {
-                back_substitution_lower_transpose_guarded_into(lower, eps, delta);
-                delta.mapv_inplace(|value| value * sqrt_cov_scale);
-            }
-        }
-    }
-
-    fn covariance_source(&self) -> InferenceCovarianceMode {
-        match self {
-            Self::Covariance { source, .. } => *source,
-            Self::Precision { .. } => InferenceCovarianceMode::Conditional,
-        }
-    }
-}
-
-#[inline]
-fn sample_standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
-    // Box-Muller transform — sufficient for posterior-mean-style sampling.
-    // The same construction is used by the NUTS warmup; keeping it in
-    // sync avoids two divergent gaussian RNG paths inside the engine.
-    // `random::<f64>()` lies in [0, 1); its complement lies in (0, 1], so `ln u1` is finite.
-    let u1 = 1.0 - rng.random::<f64>();
-    let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,7 +381,7 @@ enum StandardPosteriorRoute {
     BoundedLatent,
     InequalityTruncated,
     GaussianClosedForm,
-    UnconstrainedNuts,
+    UnconstrainedExact,
 }
 
 fn standard_posterior_route(
@@ -617,7 +415,7 @@ fn standard_posterior_route(
     if gaussian_identity {
         return Ok(StandardPosteriorRoute::GaussianClosedForm);
     }
-    Ok(StandardPosteriorRoute::UnconstrainedNuts)
+    Ok(StandardPosteriorRoute::UnconstrainedExact)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,23 +424,15 @@ enum LaplaceFallbackRoute {
     UnconstrainedGaussian,
 }
 
-/// Whether a model class with no exact NUTS implementation may draw from the
+/// Whether a model class with no exact sampler may draw from the
 /// UNCONSTRAINED Laplace Gaussian, or must draw from the persisted
 /// inequality-truncated posterior instead (#2536).
 ///
 /// This is [`standard_posterior_route`]'s shape (#2438) applied to the fallback
-/// arms of [`sample_saved_model`], and it deliberately does NOT decide on
-/// `constrained_posterior.is_some()` alone.
-///
-/// `gam-custom-family`'s covariance assembly returns `constrained_posterior:
-/// None` for a genuinely CONSTRAINED fit whose ambient posterior precision is
-/// not positive definite — the #2442 decline, whose own comment records that a
-/// consumer cannot tell that state apart from an unconstrained fit. A presence
-/// test would therefore send exactly the hardest constrained fits to the
-/// unconstrained Gaussian: this issue's defect, relocated onto a narrower path
-/// where it would be harder to find. What separates the two states is whether
-/// the model DECLARES a cone, so a declared cone with no persisted identity is
-/// an error rather than a quiet fallback.
+/// arms of [`sample_saved_model`]. A constrained fit whose moments were declined
+/// (#2442) persists its cone with that decline, and the truncated sampler refuses
+/// it by name. A fit whose model DECLARES a cone but persists none is an error
+/// here rather than a quiet fallback to draws outside the cone.
 fn laplace_fallback_route(
     declares_linear_inequality: bool,
     has_link_wiggle: bool,
@@ -710,29 +500,7 @@ fn constrained_laplace_fallback(
     )
     .map_err(|reason| format!("{rationale}: {reason}"))?;
     match route {
-        LaplaceFallbackRoute::InequalityTruncated => {
-            // `sample_standard_truncated` reads the persisted mode, ambient
-            // centre and `Aβ ≥ b` from the geometry and whitens with the fit's
-            // penalised Hessian. Those agree only while the geometry and the
-            // reported coefficient vector share one coordinate frame. The
-            // survival location-scale finalizer composes a finalization gauge
-            // onto the geometry it forwards, so this is a real precondition on
-            // this path and not a formality — and a gauge that rotates without
-            // changing the dimension would produce draws in the wrong
-            // coordinates while every length check still passed. Assert it.
-            let geometry = fit.geometry.as_ref().ok_or_else(|| {
-                format!("{rationale}: a persisted inequality identity requires a coefficient geometry")
-            })?;
-            if !geometry.coefficient_gauge.is_identity() {
-                return Err(format!(
-                    "{rationale}: the fit carries an inequality-truncated posterior in a gauged \
-                     coefficient frame, and the truncated draw is only defined where that frame \
-                     is the one the reported coefficients live in; sampling here would return \
-                     draws in the wrong coordinates, so it is declined rather than approximated"
-                ));
-            }
-            sample_standard_truncated(&fit, cfg)
-        }
+        LaplaceFallbackRoute::InequalityTruncated => sample_standard_truncated(&fit, cfg),
         LaplaceFallbackRoute::UnconstrainedGaussian => {
             laplace_gaussian_fallback(model, cfg, rationale)
         }
@@ -744,7 +512,6 @@ fn sample_standard(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-    mut likelihood: LikelihoodSpec,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
@@ -779,10 +546,10 @@ fn sample_standard(
         declares_linear_inequality,
         model.has_link_wiggle(),
         constrained_posterior.is_some(),
-        likelihood.is_gaussian_identity(),
+        model.likelihood().is_gaussian_identity(),
     )?;
     // Every route but the closed form draws from the Gaussian working
-    // likelihood's own posterior (its Hessian, or NUTS on its log density).
+    // likelihood's own posterior (its Hessian, or its log density).
     // An expectile fit has no such likelihood: its coefficient uncertainty is
     // the published Newey–Powell sandwich, which only the closed form reads.
     if let gam_models::inference::model::FittedEstimator::Expectile { tau } = model.estimator()
@@ -802,7 +569,7 @@ fn sample_standard(
         StandardPosteriorRoute::GaussianClosedForm => {
             return laplace_gaussian_fallback(model, cfg, "standard gaussian posterior");
         }
-        StandardPosteriorRoute::BoundedLatent | StandardPosteriorRoute::UnconstrainedNuts => {}
+        StandardPosteriorRoute::BoundedLatent | StandardPosteriorRoute::UnconstrainedExact => {}
     }
 
     let parsed = parse_formula(&model.formula)?;
@@ -839,35 +606,23 @@ fn sample_standard(
         return sample_standard_bounded(model, cfg, &bounded_columns);
     }
 
-    // Unconstrained non-Gaussian GLM — exact NUTS over the raw design, under
-    // the SAME prior weights the fit optimized (#2245 finding 16).
+    // Unconstrained non-Gaussian GLM: its exact posterior over the raw design, under
+    // the same prior weights the fit optimized (#2245 finding 16).
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
         .try_to_dense_governed("saved standard model HMC design")
         .map_err(|error| error.to_string())?;
     let p = dense_design_hmc.ncols();
-    // Both current dense sampler routes retain one additional n×p design:
-    // NUTS owns an Arc copy and Pólya-Gamma owns its row-scaled workspace.
-    // Reserve that simultaneous copy now and keep the charge through the call.
-    let sampler_design_copy_reservation = MemoryGovernor::global()
-        .try_reserve_dense_f64(
-            dense_design_hmc.nrows(),
-            dense_design_hmc.ncols(),
-            "saved standard model sampler design copy",
-        )
-        .map_err(|error| error.to_string())?;
-    // Refresh the NB overdispersion `theta` from the fit's jointly-estimated
-    // `theta_hat` before sampling. The construction seed stored on the family
-    // spec (`theta: 1.0`) only seeds the inner solve; the NUTS NB log-likelihood
-    // / score (`src/inference/hmc.rs`) reads `theta` straight off this spec, so
-    // leaving the seed in place over-states `Var(y) = μ + μ²/θ` and inflates
-    // every coefficient's posterior SD (#1463 — the HMC sibling of the
-    // replicate-path bug #1124). `theta_fixed` NB carries the user's exact value
-    // in both the spec and the scale metadata, so this refresh is a no-op there.
-    // Mirrors how the replicate path reads `theta_hat` via the canonical
-    // `family_noise_parameter` helper (`negbin_theta().or(seed)`).
-    refresh_negbin_theta_for_sampling(&mut likelihood, fit.likelihood_scale);
+    // The fit records the parameters it estimated (negative-binomial θ, beta φ,
+    // Student-t σ and ν) on its own family; the model's family holds the fitted link.
+    let mut likelihood = model.likelihood();
+    likelihood.response = fit
+        .likelihood_family
+        .as_ref()
+        .ok_or("standard posterior sampling requires the fitted family; refit")?
+        .response
+        .clone();
     if fit.beta.len() != p {
         return Err(format!(
             "standard sample: saved model has {} coefficients but rebuilt design has {} columns",
@@ -894,36 +649,23 @@ fn sample_standard(
     let offset_vec = design
         .compose_offset(base_offset.view(), "saved standard model sampling")
         .map_err(|error| error.to_string())?;
-    // `η = Xβ` exactly when the composed offset is identically zero, and that
-    // is the premise the Pólya-Gamma Gibbs route checks by `offset.is_none()`.
-    // Handing it a zero vector instead of `None` sent every Bernoulli-logit
-    // fit — offset or not — to NUTS, and the documented Gibbs route was dead
-    // (found by #2778's badge test). A genuinely non-zero offset still routes
-    // to NUTS, which carries it through.
-    let offset = offset_vec
-        .iter()
-        .any(|value| *value != 0.0)
-        .then(|| offset_vec.view());
-
-    let result = run_nuts_sampling_flattened_family(
+    let mut result = sample_glm_posterior(
         likelihood,
-        FamilyNutsInputs::Glm(GlmFlatInputs {
-            x: dense_design_hmc.view(),
+        &GlmFlatInputs {
+            x: &dense_design_hmc,
             y: y.view(),
             weights: weights.view(),
             penalty_matrix: penalty.view(),
             mode: fit.beta.view(),
             hessian: explicit_fit_hessian_for_whitening(&fit, p, "saved standard model")?.view(),
             likelihood_scale: fit.likelihood_scale,
-            dispersion: resolved_fit_dispersion(&fit, "standard saved-model NUTS")?,
+            dispersion: resolved_fit_dispersion(&fit, "saved standard model")?,
             firth_bias_reduction: fit.artifacts.firth_bias_reduction,
-            offset,
-        }),
+            offset: Some(offset_vec.view()),
+        },
         cfg,
     )
-    .map_err(|e| format!("NUTS sampling failed: {e}"));
-    drop(sampler_design_copy_reservation);
-    let mut result = result?;
+    .map_err(|e| format!("posterior sampling failed: {e}"))?;
     recolor_to_smoothing_corrected_covariance(
         &mut result,
         fit.beta_covariance(),
@@ -936,11 +678,11 @@ fn sample_standard(
 /// conditional on `ρ̂`, so `sample()` describes the same smoothing-corrected
 /// posterior `summary()` and `predict(se=True)` publish for every family.
 ///
-/// NUTS / Pólya-Gamma Gibbs target `π(β | ρ̂, y)`, whose Laplace covariance is
-/// the published conditional `Vb`. The published corrected `V_c` integrates
-/// over `ρ` — first-order `Vb + J V_ρ Jᵀ`, or the sigma-point cubature
-/// `E_ρ[φH⁻¹] + Cov_ρ[β̂(ρ)]`, which can sit below `Vb` in directions where
-/// the curvature grows with `λ`. Every draw is mapped through the linear
+/// The draws target `π(β | ρ̂, y)`, whose Laplace covariance is the published
+/// conditional `Vb`. The published corrected `V_c` integrates over `ρ`, to first
+/// order `Vb + J V_ρ Jᵀ` or as an average over each smoothing parameter, which can
+/// sit below `Vb` in directions where the curvature grows with `λ`. Every draw is
+/// mapped through the linear
 /// optimal-transport map between the two Gaussians,
 ///
 /// ```text
@@ -1012,12 +754,7 @@ fn recolor_to_smoothing_corrected_covariance(
             .ok_or_else(|| format!("{CONTEXT}: sampler returned no draws"))?;
         let centred = &result.samples - &centre;
         // `T` is symmetric, so `(T (β − β̄))ᵀ` for every row is `(β − β̄)ᵀ T`.
-        result.samples = centred.dot(&transport) + &centre;
-        result.posterior_mean = result
-            .samples
-            .mean_axis(ndarray::Axis(0))
-            .ok_or_else(|| format!("{CONTEXT}: sampler returned no draws"))?;
-        result.posterior_std = result.samples.std_axis(ndarray::Axis(0), 1.0);
+        result.set_samples(centred.dot(&transport) + &centre);
     }
     result.covariance = InferenceCovarianceMode::SmoothingCorrected;
     Ok(())
@@ -1132,6 +869,7 @@ fn sample_standard_truncated(
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
     validate_nuts_config(cfg).map_err(String::from)?;
+    refuse_withheld_covariance(fit, "standard constrained-coefficient posterior")?;
     // Consume the persisted inequality-truncated posterior identity (#2417 /
     // #2419) rather than re-deriving it from the rebuilt design: the reported
     // coefficient vector is the feasible KKT mode, which is NOT the ambient
@@ -1146,8 +884,14 @@ fn sample_standard_truncated(
          inequality-truncated posterior identity; refit with the current schema"
             .to_string()
     })?;
-    let mode = constrained.mode.clone();
-    let center = constrained.unconstrained_center()?.clone();
+    // In the units of the solve, whose tolerance the feasible start answers to.
+    let unit = constrained.coefficient_unit();
+    let mode = &constrained.mode / unit;
+    let center = constrained.unconstrained_center()? / unit;
+    let constraints = gam_problem::LinearInequalityConstraints {
+        a: constrained.constraints.a.clone(),
+        b: &constrained.constraints.b / unit,
+    };
     let p = mode.len();
     if p == 0 {
         return Err(
@@ -1167,61 +911,44 @@ fn sample_standard_truncated(
     let penalized_hessian =
         explicit_fit_hessian_for_whitening(&fit, p, "saved standard constrained model")?;
     let sqrt_cov_scale =
-        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")?;
+        sampling_sqrt_covariance_scale(&fit, "standard constrained-coefficient posterior")? / unit;
 
-    let draws = crate::truncated_gaussian::sample_truncated_gaussian_posterior(
+    let mut draws = sample_truncated_gaussian_posterior(
         &center,
         &mode,
-        &penalized_hessian,
+        penalized_hessian,
         sqrt_cov_scale,
-        &constrained.constraints,
+        &constraints,
         cfg.n_samples,
         chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64),
     )?;
-    // Reflective HMC draws are iid only while no wall is hit; an active
-    // constraint at the mode makes every trajectory reflect, correlating
-    // consecutive draws. Measure the diagnostics on the kept draws instead of
-    // asserting the iid triple. Diagnose the active Markov state before
-    // lifting: a rectangular gauge can add deterministic raw coordinates whose
-    // zero variance has no R-hat.
-    let (rhat, ess) = super::hmc_io::compute_split_rhat_and_ess(&draws.chains);
-    let converged = super::hmc_io::mixing_converged(rhat, ess);
-    let warmup_transitions = draws.warmup_transitions;
-    let active_samples = draws.into_stacked();
+    draws.chains *= unit;
+    // Diagnosed in the active frame the chains move in: a rectangular gauge can
+    // add deterministic raw coordinates, whose zero variance has no R-hat.
+    let mut result = draws.into_result(PosteriorSampler::TruncatedLaplaceHmc);
 
     // Public draws use the saved/raw coefficient order. The persisted
     // inequalities and precision live in the gauge's active frame, so sample
     // there and then apply the exact affine section β_saved = Tθ_active + a.
-    // Identity gauges move the allocation unchanged and remain bit-for-bit.
-    let samples = lift_active_samples_to_saved(active_samples, &geometry.coefficient_gauge)?;
-    let raw_p = samples.ncols();
-    if raw_p != fit.beta.len() {
+    if !geometry.coefficient_gauge.is_identity() {
+        result.set_samples(lift_active_samples_to_saved(
+            &result.samples,
+            &geometry.coefficient_gauge,
+        )?);
+    }
+    if result.samples.ncols() != fit.beta.len() {
         return Err(format!(
-            "standard constrained-coefficient posterior: gauge lifted {raw_p} coefficients but \
+            "standard constrained-coefficient posterior: gauge lifted {} coefficients but \
              the saved fit reports {}",
+            result.samples.ncols(),
             fit.beta.len(),
         ));
     }
-    let posterior_mean = samples
-        .mean_axis(ndarray::Axis(0))
-        .unwrap_or_else(|| Array1::<f64>::zeros(raw_p));
-    let posterior_std = samples.std_axis(ndarray::Axis(0), 1.0);
-
-    Ok(NutsResult {
-        samples,
-        posterior_mean,
-        posterior_std,
-        rhat,
-        ess,
-        converged,
-        warmup_transitions,
-        sampler: PosteriorSampler::TruncatedLaplaceHmc,
-        covariance: InferenceCovarianceMode::Conditional,
-    })
+    Ok(result)
 }
 
 fn lift_active_samples_to_saved(
-    active_samples: Array2<f64>,
+    active_samples: &Array2<f64>,
     gauge: &gam_problem::gauge::Gauge,
 ) -> Result<Array2<f64>, String> {
     gauge
@@ -1234,9 +961,6 @@ fn lift_active_samples_to_saved(
             gauge.reduced_total(),
         ));
     }
-    if gauge.is_identity() {
-        return Ok(active_samples);
-    }
     let mut saved = active_samples.dot(&gauge.t_full.t());
     for mut draw in saved.rows_mut() {
         draw += &gauge.affine_shift;
@@ -1248,6 +972,16 @@ fn lift_active_samples_to_saved(
     Ok(saved)
 }
 
+/// Posterior draws for a one-hazard Royston-Parmar or Weibull fit, from its exact
+/// posterior at the fitted smoothing parameters. Every other survival likelihood
+/// draws from its Laplace law.
+///
+/// The model is rebuilt on the supplied rows as the fit built it: the time basis
+/// centred at the saved anchor, the time wiggle on the baseline offsets alone,
+/// the prior weights, and the user's offset beside the covariate design's own.
+/// A Royston-Parmar fit holds every time coefficient at `≥ 0`, which keeps the
+/// cumulative hazard increasing between and beyond the observed times, so the
+/// chains reflect off that cone.
 fn sample_survival(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -1255,295 +989,157 @@ fn sample_survival(
     training_headers: Option<&Vec<String>>,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
-    let saved_likelihood_mode = require_saved_survival_likelihood_mode(model)?;
-    if matches!(
-        saved_likelihood_mode,
+    let likelihood_mode = require_saved_survival_likelihood_mode(model)?;
+    let weibull = match likelihood_mode {
+        SurvivalLikelihoodMode::Transformation => false,
+        SurvivalLikelihoodMode::Weibull => true,
         SurvivalLikelihoodMode::Latent
-            | SurvivalLikelihoodMode::LatentBinary
-            | SurvivalLikelihoodMode::LocationScale
-    ) {
-        return constrained_laplace_fallback(model, cfg, "survival posterior fallback");
+        | SurvivalLikelihoodMode::LatentBinary
+        | SurvivalLikelihoodMode::LocationScale
+        | SurvivalLikelihoodMode::MarginalSlope => {
+            return constrained_laplace_fallback(model, cfg, "survival posterior fallback");
+        }
+    };
+    if model.survival_cause_count.unwrap_or(1) > 1 {
+        return constrained_laplace_fallback(model, cfg, "competing-risks posterior fallback");
     }
-    // `survival_entry == None` is the right-censored shorthand
-    // `Surv(time, event)`: training synthesized a zero entry column,
-    // and posterior sampling must do the same so artifacts fit with
-    // the shorthand are first-class through `gam sample` /
-    // `model.sample` just like `gam predict` already handles them in
-    // `run_predict_survival`. The resolution flows through the shared
-    // `resolve_saved_survival_time_columns` helper so every consumer
-    // of saved survival metadata applies the same fallback contract.
+    if let Some(spec) = model.survivalspec.as_deref()
+        && !spec.eq_ignore_ascii_case("net")
+    {
+        return Err(format!(
+            "saved survival spec '{spec}' is not supported by the one-hazard survival engine; \
+             refit a net survival model"
+        ));
+    }
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+
+    let n = data.nrows();
     let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
-    let exit_col = time_cols.exit_col;
-    let eventname = model
+    let event_name = model
         .survival_event
         .as_ref()
-        .ok_or_else(|| "survival model missing event column metadata".to_string())?;
-    let event_col = resolve_role_col(col_map, eventname, "event")?;
+        .ok_or("survival model missing event column metadata")?;
+    let event_col = resolve_role_col(col_map, event_name, "event")?;
+    let mut age_entry = Array1::<f64>::zeros(n);
+    let mut age_exit = Array1::<f64>::zeros(n);
+    for i in 0..n {
+        (age_entry[i], age_exit[i]) = normalize_survival_time_pair(
+            time_cols.row_entry_time(data, i),
+            data[[i, time_cols.exit_col]],
+            i,
+        )?;
+    }
+    let event_target = data.column(event_col).mapv(|event| u8::from(event >= 0.5));
+
     let termspec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
         training_headers,
         col_map,
         "resolved_termspec",
     )?;
-    let cov_clipped = model.axis_clip_to_training_ranges(data, col_map);
-    let cov_input = cov_clipped.as_ref().map_or(data, |arr| arr.view());
-    let cov_design = build_term_collection_design(cov_input, &termspec)
-        .map_err(|e| format!("failed to build survival design: {e}"))?;
-    let n = data.nrows();
-    let p_cov = cov_design.design.ncols();
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    let mut event_target = Array1::<u8>::zeros(n);
-    let event_competing = Array1::<u8>::zeros(n);
-    let weights = Array1::<f64>::ones(n);
-    for i in 0..n {
-        let (t0, t1) = normalize_survival_time_pair(
-            time_cols.row_entry_time(data, i),
-            data[[i, exit_col]],
-            i,
-        )?;
-        age_entry[i] = t0;
-        age_exit[i] = t1;
-        event_target[i] = if data[[i, event_col]] >= 0.5 { 1 } else { 0 };
-    }
+    let clipped = model.axis_clip_to_training_ranges(data, col_map);
+    let covariates =
+        build_term_collection_design(clipped.as_ref().map_or(data, |c| c.view()), &termspec)
+            .map_err(|e| format!("failed to build survival design: {e}"))?;
+    let p_cov = covariates.design.ncols();
+
     let time_cfg = load_survival_time_basis_config_from_model(model)?;
-    let time_build = build_survival_time_basis(&age_entry, &age_exit, time_cfg.clone(), None)?;
-    let resolved_time_cfg = resolved_survival_time_basis_config_from_build(
-        &time_build.basisname,
-        time_build.degree,
-        time_build.knots.as_ref(),
-        time_build.keep_cols.as_ref(),
-    )?;
-    let time_anchor_row = if saved_likelihood_mode == SurvivalLikelihoodMode::MarginalSlope {
-        let time_anchor = model
-            .survival_time_anchor
-            .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
-        Some(evaluate_survival_time_basis_row(
-            time_anchor,
-            &resolved_time_cfg,
-        )?)
+    let mut time_build = build_survival_time_basis(&age_entry, &age_exit, time_cfg, None)?;
+    let anchor = model
+        .survival_time_anchor
+        .ok_or("saved survival model missing survival_time_anchor")?;
+    let p_base = time_build.x_exit_time.ncols();
+    if p_base > 0 {
+        let resolved = resolved_survival_time_basis_config_from_build(
+            &time_build.basisname,
+            time_build.degree,
+            time_build.knots.as_ref(),
+            time_build.keep_cols.as_ref(),
+        )?;
+        center_survival_time_designs_at_anchor(
+            &mut time_build.x_entry_time,
+            &mut time_build.x_exit_time,
+            &evaluate_survival_time_basis_row(anchor, &resolved)?,
+        )?;
+    }
+    // A Weibull fit without a time wiggle carries its whole baseline in its
+    // coefficients. The scale and shape it saves describe them.
+    let baseline_cfg = if weibull && !model.has_baseline_time_wiggle() {
+        SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Linear,
+            scale: None,
+            shape: None,
+            rate: None,
+            makeham: None,
+        }
     } else {
-        None
+        saved_survival_runtime_baseline_config(model)?
     };
-    let baseline_cfg = saved_survival_runtime_baseline_config(model)?;
-    let (mut eta_offset_entry, mut eta_offset_exit, mut derivative_offset_exit) =
+    let (mut eta_offset_entry, mut eta_offset_exit, derivative_offset_exit) =
         build_survival_time_offsets_for_likelihood(
             &age_entry,
             &age_exit,
             &baseline_cfg,
-            saved_likelihood_mode,
+            likelihood_mode,
             None,
         )?;
-    if saved_likelihood_mode == SurvivalLikelihoodMode::MarginalSlope {
-        let time_anchor = model
-            .survival_time_anchor
-            .ok_or_else(|| "saved survival model missing survival_time_anchor".to_string())?;
-        add_survival_time_derivative_guard_offset(
-            &age_entry,
-            &age_exit,
-            time_anchor,
-            survival_derivative_guard_for_likelihood(saved_likelihood_mode),
-            &mut eta_offset_entry,
-            &mut eta_offset_exit,
-            &mut derivative_offset_exit,
-        )?;
-    }
-    // A covariate term's inhomogeneous boundary lift contributes to both
-    // cumulative-hazard evaluations. It is independent of time, so it does
-    // not contribute to the time derivative channel.
-    eta_offset_entry += &cov_design.affine_offset;
-    eta_offset_exit += &cov_design.affine_offset;
-    let saved_timewiggle = saved_baseline_timewiggle_components(
+
+    let dense = |design: &gam_linalg::matrix::DesignMatrix, what: &str| {
+        design.try_to_dense_by_chunks(&format!("saved survival {what} design"))
+    };
+    let mut time_entry = dense(&time_build.x_entry_time, "entry-time")?;
+    let mut time_exit = dense(&time_build.x_exit_time, "exit-time")?;
+    let mut time_derivative = dense(&time_build.x_derivative_time, "derivative-time")?;
+    let mut penalties: Vec<(Array2<f64>, std::ops::Range<usize>, usize)> = time_build
+        .penalties
+        .into_iter()
+        .zip(time_build.nullspace_dims)
+        .map(|(matrix, nullspace_dim)| (matrix, 0..p_base, nullspace_dim))
+        .collect();
+    if let Some((entry, exit, derivative)) = saved_baseline_timewiggle_components(
         &eta_offset_entry,
         &eta_offset_exit,
         &derivative_offset_exit,
         model,
-    )?;
-    let p_time = time_build.x_exit_time.ncols();
-    let p_timewiggle = saved_timewiggle
-        .as_ref()
-        .map(|(_, exit, _)| exit.ncols())
-        .unwrap_or(0);
-    let p = p_time
-        .checked_add(p_timewiggle)
-        .and_then(|width| width.checked_add(p_cov))
-        .ok_or_else(|| "saved survival sampler design width overflow".to_string())?;
-    // At peak, the three assembled designs coexist with the three owned copies
-    // inside WorkingModelSurvival. The fit-state model and the NUTS target are
-    // constructed sequentially below, so this is the complete peak of final
-    // n×p design copies. Reserve it atomically before any final assembly.
-    let survival_design_reservation = MemoryGovernor::global()
-        .try_reserve_dense_f64_copies(
-            n,
-            p,
-            SURVIVAL_DESIGN_LIVE_COPIES,
-            "saved survival sampler design live set",
+    )? {
+        let range = p_base..p_base + exit.ncols();
+        penalties.extend(
+            saved_timewiggle_penalties(model, &eta_offset_entry, &eta_offset_exit)?
+                .into_iter()
+                .map(|(matrix, nullspace_dim)| (matrix, range.clone(), nullspace_dim)),
+        );
+        for (time, wiggle) in [
+            (&mut time_entry, entry),
+            (&mut time_exit, exit),
+            (&mut time_derivative, derivative),
+        ] {
+            *time = concatenate![Axis(1), *time, wiggle];
+        }
+    }
+    let p_time = time_exit.ncols();
+    let p = p_time + p_cov;
+    penalties.extend(
+        covariate_penalty_blocks(
+            &covariates.penalties,
+            &covariates.nullspace_dims,
+            p_cov,
+            p_time,
         )
-        .map_err(|error| error.to_string())?;
-    let mut x_entry = Array2::<f64>::zeros((n, p));
-    let mut x_exit = Array2::<f64>::zeros((n, p));
-    let mut x_derivative = Array2::<f64>::zeros((n, p));
-    let row_chunk_target_bytes = ResourcePolicy::default_library().row_chunk_target_bytes;
-    if p_time > 0 {
-        stream_design_into(
-            &time_build.x_entry_time,
-            x_entry.slice_mut(s![.., ..p_time]),
-            row_chunk_target_bytes,
-            "saved survival entry-time design",
-        )?;
-        stream_design_into(
-            &time_build.x_exit_time,
-            x_exit.slice_mut(s![.., ..p_time]),
-            row_chunk_target_bytes,
-            "saved survival exit-time design",
-        )?;
-        stream_design_into(
-            &time_build.x_derivative_time,
-            x_derivative.slice_mut(s![.., ..p_time]),
-            row_chunk_target_bytes,
-            "saved survival derivative-time design",
-        )?;
-        if let Some(anchor_row) = time_anchor_row.as_ref() {
-            if anchor_row.len() != p_time {
-                return Err(format!(
-                    "survival time anchoring column mismatch: design={p_time}, anchor={}",
-                    anchor_row.len(),
-                ));
-            }
-            for mut row in x_entry.slice_mut(s![.., ..p_time]).rows_mut() {
-                row -= &anchor_row.view();
-            }
-            for mut row in x_exit.slice_mut(s![.., ..p_time]).rows_mut() {
-                row -= &anchor_row.view();
-            }
-        }
-    }
-    if let Some((entry_w, exit_w, deriv_w)) = saved_timewiggle.as_ref()
-        && p_timewiggle > 0
-    {
-        x_entry
-            .slice_mut(s![.., p_time..(p_time + p_timewiggle)])
-            .assign(entry_w);
-        x_exit
-            .slice_mut(s![.., p_time..(p_time + p_timewiggle)])
-            .assign(exit_w);
-        x_derivative
-            .slice_mut(s![.., p_time..(p_time + p_timewiggle)])
-            .assign(deriv_w);
-    }
-    if p_cov > 0 {
-        let cov_range = (p_time + p_timewiggle)..(p_time + p_timewiggle + p_cov);
-        stream_design_into(
-            &cov_design.design,
-            x_entry.slice_mut(s![.., cov_range.clone()]),
-            row_chunk_target_bytes,
-            "saved survival covariate design",
-        )?;
-        x_exit
-            .slice_mut(s![.., cov_range.clone()])
-            .assign(&x_entry.slice(s![.., cov_range]));
-    }
-    // The covariate collection's smoothing blocks at the joint range the fit stacked the covariate
-    // columns at. The fit penalizes them after the time stack, so they follow the time and
-    // timewiggle blocks below.
-    let covariate_penalty_specs: Vec<_> = covariate_penalty_blocks(
-        &cov_design.penalties,
-        &cov_design.nullspace_dims,
-        p_cov,
-        p_time + p_timewiggle,
-    )
-    .into_iter()
-    .map(|block| (block.matrix.clone(), block.range, block.nullspace_dim))
-    .collect();
-    // The final assembly now owns every covariate column needed by sampling.
-    // Release the rebuilt term collection before allocating model-owned copies.
-    drop(cov_design);
-    // Each reconstructed penalty is (matrix, coefficient range, nullspace
-    // dimension). Its λ comes only from the saved fit, attached below once the
-    // saved λ vector is known to cover exactly these blocks.
-    let mut penalty_specs = Vec::new();
-    for (idx, s) in time_build.penalties.iter().enumerate() {
-        if s.nrows() == p_time && s.ncols() == p_time {
-            penalty_specs.push((
-                s.clone(),
-                0..p_time,
-                time_build.nullspace_dims.get(idx).copied().unwrap_or(0),
-            ));
-        }
-    }
-    let fit_saved = fit_result_from_saved_model_for_prediction(model)?;
-    if let Some((_, exit_w, _)) = saved_timewiggle.as_ref() {
-        let start = p_time;
-        let end = start + exit_w.ncols();
-        let wiggle_cfg = saved_baseline_timewiggle_spec(model)?.ok_or_else(|| {
-            "saved baseline-timewiggle model missing baseline-timewiggle metadata".to_string()
-        })?;
-        let wiggle_degree = wiggle_cfg.degree;
-        let wiggle_knots =
-            Array1::from_vec(model.baseline_timewiggle_knots.clone().ok_or_else(|| {
-                "saved baseline-timewiggle model missing baseline_timewiggle_knots".to_string()
-            })?);
-        let mut seed = Array1::<f64>::zeros(2 * n);
-        for i in 0..n {
-            seed[i] = eta_offset_entry[i];
-            seed[n + i] = eta_offset_exit[i];
-        }
-        let (primary_order, extra_orders) =
-            split_wiggle_penalty_orders(2, &wiggle_cfg.penalty_orders)?;
-        let mut derivative_orders = Vec::with_capacity(1 + extra_orders.len());
-        derivative_orders.push(primary_order);
-        derivative_orders.extend(extra_orders);
-        // One assembly for the WHOLE order list (gam#2647): the gauge-closure
-        // coordinate is decided from what the assembled set collectively leaves
-        // unpenalized, so a primary-then-append reconstruction here would not
-        // reproduce the penalty topology the fit used.
-        let block = buildwiggle_block_input_from_orders(
-            seed.view(),
-            &wiggle_knots,
-            wiggle_degree,
-            &derivative_orders,
-            wiggle_cfg.double_penalty,
-        )
-        .map_err(|e| format!("baseline-timewiggle penalty reconstruction failed: {e}"))?;
-        for (widx, s) in block.penalties.iter().enumerate() {
-            let s = match s {
-                gam_solve::estimate::PenaltySpec::Block { local, .. } => local,
-                gam_solve::estimate::PenaltySpec::Dense(m) => m,
-            };
-            if s.nrows() == exit_w.ncols() && s.ncols() == exit_w.ncols() {
-                penalty_specs.push((
-                    s.clone(),
-                    start..end,
-                    block.nullspace_dims.get(widx).copied().unwrap_or(0),
-                ));
-            }
-        }
-    }
-    penalty_specs.extend(covariate_penalty_specs);
-    // Wiggle columns and their penalty blocks have been copied into their final
-    // owners; the three source matrices must not overlap the sampler copies.
-    drop(saved_timewiggle);
-    // All time columns and penalty metadata are now represented in the final
-    // assembly. Drop the three source designs before constructing the model.
-    drop(time_build);
-    // The saved λ vector is one entry per penalty block the fit optimized, in
-    // block order, and the reconstruction above rebuilds exactly those blocks.
-    // A length mismatch means the saved model was fitted under a different
-    // penalty set — e.g. a model saved before #2670 carries a trailing
-    // fixed-λ coefficient ridge that no longer exists — and silently assigning
-    // by index would sample from a penalty the fit never used. Refuse; refit.
-    if fit_saved.lambdas.len() != penalty_specs.len() {
+        .into_iter()
+        .map(|block| (block.matrix.clone(), block.range, block.nullspace_dim)),
+    );
+    if fit.lambdas.len() != penalties.len() || fit.beta.len() != p {
         return Err(format!(
-            "saved survival model carries {} smoothing parameter(s) for {} reconstructed \
-             penalty block(s); the saved penalty set does not match the current survival \
-             objective (a fixed-λ coefficient ridge is no longer part of it, #2670). Refit.",
-            fit_saved.lambdas.len(),
-            penalty_specs.len()
+            "the saved survival model has {} smoothing parameters and {} coefficients, but its \
+             specification rebuilds {} penalties and {p} coefficients; refit it",
+            fit.lambdas.len(),
+            fit.beta.len(),
+            penalties.len(),
         ));
     }
-    let penalty_blocks: Vec<PenaltyBlock> = penalty_specs
+    let penalties = penalties
         .into_iter()
-        .zip(fit_saved.lambdas.iter())
+        .zip(&fit.lambdas)
         .map(|((matrix, range, nullspace_dim), &lambda)| PenaltyBlock {
             matrix,
             lambda,
@@ -1551,117 +1147,144 @@ fn sample_survival(
             nullspace_dim,
         })
         .collect();
-    let penalties = PenaltyBlocks::new(penalty_blocks);
-    let survivalspec = match model
-        .survivalspec
-        .as_deref()
-        .unwrap_or("net")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "net" => SurvivalSpec::Net,
-        "crude" => {
-            return Err("saved survival spec 'crude' is not supported by the one-hazard survival engine; refit or export a net survival model for this path"
-                        .to_string());
+
+    // Covariates enter the cumulative hazard at entry and at exit alike, and not
+    // its time derivative.
+    for eta in [&mut eta_offset_entry, &mut eta_offset_exit] {
+        *eta += &covariates.affine_offset;
+        if let Some(offset) = saved_offset(model, data, col_map)? {
+            *eta += &offset;
         }
-        other => {
-            return Err(format!("unsupported saved survival spec '{other}'"));
-        }
-    };
-    let monotonicity = SurvivalMonotonicityPenalty { tolerance: 0.0 };
-    let mut model_surv = royston_parmar::working_model_from_flattened(
-        penalties.clone(),
-        monotonicity,
-        survivalspec,
-        RoystonParmarInputs {
+    }
+    let mut survival = WorkingModelSurvival::from_time_and_covariates(
+        SurvivalTimeCovarInputs {
             age_entry: age_entry.view(),
             age_exit: age_exit.view(),
             event_target: event_target.view(),
-            event_competing: event_competing.view(),
-            weights: weights.view(),
-            x_entry: x_entry.view(),
-            x_exit: x_exit.view(),
-            x_derivative: x_derivative.view(),
-            monotonicity_constraint_rows: None,
-            monotonicity_constraint_offsets: None,
-            eta_offset_entry: Some(eta_offset_entry.view()),
-            eta_offset_exit: Some(eta_offset_exit.view()),
-            derivative_offset_exit: Some(derivative_offset_exit.view()),
+            sampleweight: saved_prior_weights(model, data, col_map)?.view(),
+            time_entry,
+            time_exit,
+            time_derivative,
+            covariates: Arc::new(dense(&covariates.design, "covariate")?),
         },
+        SurvivalBaselineOffsets {
+            eta_entry: eta_offset_entry.view(),
+            eta_exit: eta_offset_exit.view(),
+            derivative_exit: derivative_offset_exit.view(),
+        },
+        PenaltyBlocks::new(penalties),
     )
     .map_err(|e| format!("failed to construct survival model: {e}"))?;
-    if saved_likelihood_mode != SurvivalLikelihoodMode::Weibull {
-        model_surv
-            .set_structural_monotonicity(true, p_time + p_timewiggle)
+    let cone = if weibull || p_time == 0 {
+        None
+    } else {
+        survival
+            .set_structural_monotonicity(p_time)
             .map_err(|e| format!("failed to enable structural monotonicity: {e}"))?;
-    }
-    let beta0 = fit_saved.beta.clone();
-    let survival_hessian_reservation = MemoryGovernor::global()
-        .try_reserve_dense_f64(p, p, "saved survival sampler Hessian")
-        .map_err(|error| error.to_string())?;
-    let hessian = {
-        let state = model_surv
-            .update_state(&beta0)
-            .map_err(|e| format!("failed to evaluate survival state: {e}"))?;
-        match state.hessian {
-            // The survival working state currently produces a dense Hessian.
-            // Move it instead of cloning it through SymmetricMatrix::to_dense.
-            gam_linalg::matrix::SymmetricMatrix::Dense(hessian) => hessian,
-            // Preserve exactness if that implementation becomes sparse: the
-            // p×p reservation above was acquired before this expansion.
-            gam_linalg::matrix::SymmetricMatrix::Sparse(hessian) => {
-                gam_linalg::matrix::SymmetricMatrix::Sparse(hessian).to_dense()
-            }
-        }
+        let mut normals = Array2::<f64>::zeros((p_time, p));
+        normals.diag_mut().fill(1.0);
+        Some(LinearInequalityConstraints::new(normals, Array1::zeros(p_time))?)
     };
-    // The fit-state model owns three n×p copies. Release them before NUTS
-    // constructs its own three copies, keeping the reserved peak at six.
-    drop(model_surv);
-    let result = run_survival_nuts_sampling_flattened(
-        SurvivalFlatInputs {
-            age_entry: age_entry.view(),
-            age_exit: age_exit.view(),
-            event_target: event_target.view(),
-            event_competing: event_competing.view(),
-            weights: weights.view(),
-            x_entry: x_entry.view(),
-            x_exit: x_exit.view(),
-            x_derivative: x_derivative.view(),
-            eta_offset_entry: Some(eta_offset_entry.view()),
-            eta_offset_exit: Some(eta_offset_exit.view()),
-            derivative_offset_exit: Some(derivative_offset_exit.view()),
+
+    // The reference is the Newton expansion at the fit's mode. A cone fit
+    // publishes its posterior mean as the coefficients and keeps the mode beside
+    // them.
+    let mode = fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .map_or(&fit.beta, |law| &law.mode);
+    let hessian = survival
+        .update_state(mode)
+        .map_err(|e| format!("failed to evaluate survival state: {e}"))?
+        .hessian
+        .to_dense();
+    let mut gradient = Array1::<f64>::zeros(p);
+    survival
+        .log_posterior_and_gradient(mode, &mut survival.posterior_workspace(), &mut gradient)
+        .map_err(|e| format!("failed to evaluate survival posterior: {e}"))?;
+    let newton_step = hessian
+        .cholesky(Side::Lower)
+        .map_err(|e| format!("survival posterior curvature at the mode: {e:?}"))?
+        .solvevec(&gradient);
+    let evaluator = || -> LogDensity<'_> {
+        let mut workspace = survival.posterior_workspace();
+        let survival = &survival;
+        Box::new(move |beta, gradient| {
+            survival
+                .log_posterior_and_gradient(beta, &mut workspace, gradient)
+                .ok()
+        })
+    };
+    let draws = sample_reflective_hmc(
+        &GaussianReference {
+            center: &(mode + &newton_step),
+            penalized_hessian: &hessian,
+            sqrt_scale: 1.0,
         },
-        penalties,
-        monotonicity,
-        survivalspec,
-        saved_likelihood_mode != SurvivalLikelihoodMode::Weibull,
-        p_time + p_timewiggle,
-        beta0.view(),
-        hessian.view(),
-        cfg,
-    )
-    .map_err(|e| format!("survival NUTS sampling failed: {e}"));
-    drop(survival_hessian_reservation);
-    drop(survival_design_reservation);
-    let mut result = result?;
-    // The survival NUTS target is `pi(beta | rho-hat, y)` exactly as the standard
-    // family's is, and beta carries no cone here, so the draws take the same
-    // smoothing-parameter correction (#3184). `beta0` above is this fit's own
-    // coefficient vector, so the sampler's coordinates are the frame the fit
-    // published `Vb` and `V_c` in, and the transport is read in that frame.
-    recolor_to_smoothing_corrected_covariance(
-        &mut result,
-        fit_saved.beta_covariance(),
-        fit_saved.beta_covariance_corrected(),
+        mode,
+        cone.as_ref(),
+        Some(&evaluator),
+        cfg.n_samples,
+        chain_stream_seed(cfg.seed, 0, 0x5C8A_31F7_0D6E_92B4),
     )?;
+    let sampler = PosteriorSampler::ReflectiveHmc {
+        accepted: draws.accepted,
+        proposals: cfg.n_samples * NUTS_CHAINS,
+    };
+    let mut result = draws.into_result(sampler);
+    // A linear map of the draws would carry them across the cone's walls, so only
+    // a fit without one takes the smoothing-parameter correction (#3184).
+    if cone.is_none() {
+        recolor_to_smoothing_corrected_covariance(
+            &mut result,
+            fit.beta_covariance(),
+            fit.beta_covariance_corrected(),
+        )?;
+    }
     Ok(result)
+}
+
+/// The time wiggle's penalties on the saved knots, each with its nullspace
+/// dimension, in the fit's order.
+fn saved_timewiggle_penalties(
+    model: &SavedModel,
+    eta_entry: &Array1<f64>,
+    eta_exit: &Array1<f64>,
+) -> Result<Vec<(Array2<f64>, usize)>, String> {
+    let saved = model
+        .saved_baseline_time_wiggle()
+        .map_err(|e| e.to_string())?
+        .ok_or("saved baseline-timewiggle model missing baseline-timewiggle metadata")?;
+    let (primary_order, extra_orders) = split_wiggle_penalty_orders(2, &saved.penalty_orders)?;
+    let orders: Vec<usize> = std::iter::once(primary_order).chain(extra_orders).collect();
+    // The gauge-closure coordinate is decided from what the whole set of orders
+    // leaves unpenalized, so they are assembled in one call (gam#2647).
+    let block = buildwiggle_block_input_from_orders(
+        concatenate![Axis(0), *eta_entry, *eta_exit].view(),
+        &Array1::from_vec(saved.knots),
+        saved.degree,
+        &orders,
+        saved.double_penalty,
+    )
+    .map_err(|e| format!("baseline-timewiggle penalty reconstruction failed: {e}"))?;
+    let width = block.design.ncols();
+    Ok(block
+        .penalties
+        .iter()
+        .enumerate()
+        .map(|(i, penalty)| {
+            (
+                penalty.to_global(width),
+                block.nullspace_dims.get(i).copied().unwrap_or(0),
+            )
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg::matrix::{DenseDesignMatrix, DenseDesignOperator, LinearOperator};
-    use gam_problem::types::LikelihoodScaleMetadata;
 
     /// Draws whose sample mean is `mean` and whose sample covariance is exactly
     /// `covariance`: standard-normal rows, centred and whitened by their own
@@ -1674,7 +1297,7 @@ mod tests {
     ) -> NutsResult {
         let p = mean.len();
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let raw = Array2::from_shape_fn((n_draws, p), |_| sample_standard_normal(&mut rng));
+        let raw = Array2::from_shape_fn((n_draws, p), |_| standard_normal(&mut rng));
         let raw_mean = raw.mean_axis(ndarray::Axis(0)).expect("draws");
         let centred = &raw - &raw_mean;
         let sample_covariance = centred.t().dot(&centred) / (n_draws as f64 - 1.0);
@@ -1691,7 +1314,7 @@ mod tests {
             ess: n_draws as f64,
             converged: true,
             warmup_transitions: 0,
-            sampler: PosteriorSampler::Nuts,
+            sampler: PosteriorSampler::Laplace,
             covariance: InferenceCovarianceMode::Conditional,
         }
     }
@@ -1820,138 +1443,98 @@ mod tests {
             ndarray::array![[1.0, 0.0], [0.0, 2.0], [1.0, -1.0]],
             ndarray::array![0.5, -1.0, 3.0],
         );
-        let saved = lift_active_samples_to_saved(active, &gauge).expect("valid affine sample lift");
+        let saved = lift_active_samples_to_saved(&active, &gauge).expect("valid affine sample lift");
         assert_eq!(saved, ndarray::array![[1.5, 3.0, 2.0], [-2.5, 7.0, -4.0]]);
     }
 
-    struct ChunkOnlySampleDesign {
-        values: Array2<f64>,
-        row_chunk_calls: std::sync::atomic::AtomicUsize,
-        fail_rows: bool,
+    /// A Gaussian location-scale fit of 200 rows, with or without a link wiggle.
+    fn location_scale_payload(wiggle: bool) -> gam_models::inference::model::FittedModelPayload {
+        use gam_models::fit_orchestration::{
+            FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
+        };
+        use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(78);
+        let rows = (0..200)
+            .map(|i| {
+                let x = -2.0 + 4.0 * i as f64 / 199.0;
+                let y = 500.0 * (x.tanh() + 0.2 * standard_normal(&mut rng));
+                vec![format!("{y:.17e}"), format!("{x:.17e}")].into()
+            })
+            .collect();
+        let headers = vec!["y".to_string(), "x".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            noise_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let mut request = materialize("y ~ x", &data, &config).expect("materialize").request;
+        let FitRequest::GaussianLocationScale(location_scale) = &mut request else {
+            panic!("a noise formula makes a Gaussian location-scale request");
+        };
+        location_scale.wiggle = wiggle.then(|| LinkWiggleFormulaSpec {
+            degree: 3,
+            num_internal_knots: 4,
+            penalty_orders: vec![2],
+            double_penalty: true,
+        });
+        let FitResult::GaussianLocationScale(result) = fit_model(request).expect("fit") else {
+            panic!("a Gaussian location-scale request gives such a fit");
+        };
+        payload_for_gaussian_location_scale("y ~ x".to_string(), &data, &config, result)
+            .expect("payload")
     }
 
-    impl LinearOperator for ChunkOnlySampleDesign {
-        fn nrows(&self) -> usize {
-            self.values.nrows()
-        }
-
-        fn ncols(&self) -> usize {
-            self.values.ncols()
-        }
-
-        fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-            self.values.dot(vector)
-        }
-
-        fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-            self.values.t().dot(vector)
-        }
-
-        fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-            if weights.len() != self.nrows() {
-                return Err(format!(
-                    "weight vector has {} entries for {} design rows",
-                    weights.len(),
-                    self.nrows()
-                ));
-            }
-            Ok(Array2::zeros((self.ncols(), self.ncols())))
-        }
-    }
-
-    impl DenseDesignOperator for ChunkOnlySampleDesign {
-        fn row_chunk_into(
-            &self,
-            rows: std::ops::Range<usize>,
-            mut out: ndarray::ArrayViewMut2<'_, f64>,
-        ) -> Result<(), gam_runtime::resource::MatrixMaterializationError> {
-            self.row_chunk_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail_rows {
-                return Err(
-                    gam_runtime::resource::MatrixMaterializationError::MissingRowChunk {
-                        context: "ChunkOnlySampleDesign test refusal",
+    /// The covariance a fit withholds is withheld from its draws, with and without a
+    /// coefficient cone, although both could be drawn from the Hessian it carries.
+    #[test]
+    fn a_withheld_covariance_refuses_draws_with_its_reason_2985() {
+        for wiggle in [false, true] {
+            let mut payload = location_scale_payload(wiggle);
+            let config = NutsConfig { n_samples: 50, seed: 2985 };
+            let draw = |payload| {
+                constrained_laplace_fallback(&SavedModel::from_payload(payload), &config, "draws")
+            };
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            fit.covariance_conditional = None;
+            fit.covariance_corrected = None;
+            draw(payload.clone()).expect("without a record the Hessian serves the draws");
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            fit.artifacts.covariance_declined = Some(
+                gam_solve::model_types::CovarianceDeclined::
+                    BmsGeneratedRegressorResidualRepairChannelUnavailable {
+                        unavailable_channel: "the test took it away".to_string(),
                     },
-                );
-            }
-            out.assign(&self.values.slice(s![rows, ..]));
-            Ok(())
-        }
-
-        fn to_dense(&self) -> Array2<f64> {
-            panic!("stream_design_into must never call to_dense")
+            );
+            let error = draw(payload).expect_err("a withheld covariance gives no draws");
+            assert!(error.contains("the test took it away"), "wiggle {wiggle}: {error}");
         }
     }
 
+    /// A Gaussian location-scale fit is solved on the standardized response and saved in the
+    /// response's units. With a link wiggle its posterior is truncated to nonnegative wiggle
+    /// coefficients, and its draws must come out in the saved units: their mean is the
+    /// published posterior mean, within five Monte Carlo standard errors.
     #[test]
-    fn survival_design_streaming_uses_row_chunks_and_target_slice() {
-        let values = Array2::from_shape_fn((5, 3), |(i, j)| (10 * i + j) as f64);
-        let operator = std::sync::Arc::new(ChunkOnlySampleDesign {
-            values: values.clone(),
-            row_chunk_calls: std::sync::atomic::AtomicUsize::new(0),
-            fail_rows: false,
-        });
-        let design = gam_linalg::matrix::DesignMatrix::Dense(DenseDesignMatrix::from(
-            std::sync::Arc::clone(&operator),
-        ));
-        let mut assembled = Array2::<f64>::from_elem((5, 5), -1.0);
-
-        stream_design_into(
-            &design,
-            assembled.slice_mut(s![.., 1..4]),
-            2 * 3 * std::mem::size_of::<f64>(),
-            "streaming regression",
+    fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
+        let model = SavedModel::from_payload(location_scale_payload(true));
+        let saved = fit_result_from_saved_model_for_prediction(&model).expect("saved fit").beta;
+        let draws = constrained_laplace_fallback(
+            &model,
+            &NutsConfig { n_samples: 2000, seed: 78 },
+            "link-wiggle location-scale draws",
         )
-        .expect("row-chunk assembly succeeds");
-
-        assert_eq!(assembled.slice(s![.., 1..4]), values.view());
-        assert!(assembled.column(0).iter().all(|&value| value == -1.0));
-        assert!(assembled.column(4).iter().all(|&value| value == -1.0));
-        assert_eq!(
-            operator
-                .row_chunk_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            3,
-        );
-    }
-
-    #[test]
-    fn survival_design_streaming_propagates_typed_row_refusal() {
-        let operator = std::sync::Arc::new(ChunkOnlySampleDesign {
-            values: Array2::zeros((2, 2)),
-            row_chunk_calls: std::sync::atomic::AtomicUsize::new(0),
-            fail_rows: true,
-        });
-        let design = gam_linalg::matrix::DesignMatrix::Dense(DenseDesignMatrix::from(operator));
-        let mut assembled = Array2::<f64>::zeros((2, 2));
-
-        let error = stream_design_into(
-            &design,
-            assembled.view_mut(),
-            std::mem::size_of::<f64>(),
-            "streaming refusal regression",
-        )
-        .expect_err("row-chunk refusal must remain fallible");
-
-        assert!(error.contains("streaming refusal regression"));
-        assert!(error.contains("ChunkOnlySampleDesign test refusal"));
-    }
-
-    /// Non-NB families must be completely unaffected by the NB refresh, even when
-    /// the scale metadata happens to carry an NB theta — the match guards on the
-    /// response family, so Poisson/Gamma/etc. are left untouched.
-    #[test]
-    fn refresh_negbin_theta_leaves_non_nb_families_untouched() {
-        let mut poisson = LikelihoodSpec::poisson_log();
-        let before = poisson.response.clone();
-        refresh_negbin_theta_for_sampling(
-            &mut poisson,
-            LikelihoodScaleMetadata::EstimatedNegBinTheta { theta: 9.0 },
-        );
-        assert_eq!(
-            poisson.response, before,
-            "Poisson response must be untouched by the NB theta refresh"
-        );
+        .expect("truncated draws");
+        for (index, &coefficient) in saved.iter().enumerate() {
+            let error = (draws.posterior_mean[index] - coefficient).abs();
+            let bound = 5.0 * draws.posterior_std[index] / draws.ess.sqrt();
+            assert!(
+                error <= bound,
+                "coefficient {index}: draws average {:.6e}, saved {coefficient:.6e}, bound {bound:.2e}",
+                draws.posterior_mean[index]
+            );
+        }
     }
 
     // ---------------------------------------------------------------- #2536
@@ -2030,7 +1613,7 @@ mod tests {
                             LaplaceFallbackRoute::InequalityTruncated,
                             "declares={declares} wiggle={wiggle} persisted={persisted}"
                         ),
-                        (Ok(StandardPosteriorRoute::UnconstrainedNuts), Ok(other)) => assert_eq!(
+                        (Ok(StandardPosteriorRoute::UnconstrainedExact), Ok(other)) => assert_eq!(
                             other,
                             LaplaceFallbackRoute::UnconstrainedGaussian,
                             "the unconstrained state differs only in HOW it draws, not in \

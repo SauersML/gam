@@ -1,214 +1,9 @@
 # Event histories
 
-`gam_event_history` fits shared latent marked counting processes. The Rust
-API is also available as `gam::event_history`; Python exposes
-`gamfit.fit_event_history`.
-
-## Probability model
-
-For subject `i`, mark `d`, and an at-risk indicator `Y_id`,
-
-```text
-lambda_id(t) = Y_id(t) exp(eta0_id(t) + a_d' z_i(t) - m_d(t)).
-```
-
-The latent coordinates are independent stationary unit-variance OU processes,
-shared across marks through their loading vectors. Each mark has its own GAM
-baseline predictor. Smooth genetic-score effects such as `s(time, by=prs)`
-enter that predictor.
-
-This is an exponential-of-linear Gaussian latent model. It is not a positive
-sum of signature intensities, and supplied covariates are not joint measurement
-channels. Missing covariates, genetic effects on latent dynamics, and learned
-disease-triggered state transitions require additional probability-model
-components; this API does not implement those components. Their mathematical
-target is specified in [latent-signatures.md](latent-signatures.md).
-
-Marks can be recurrent, once-only, or terminal. A once-only event removes its
-own mark from the risk set. A terminal event ends follow-up. Covariate changes
-are predictable: an event uses the covariate row in force immediately before
-its time.
-
-The recorded follow-up is the observation window. Pre-entry diagnoses establish
-risk status, but do not by themselves supply a fitted latent entry-state law.
-In particular, they do not justify inventing event-free recurrent exposure
-before entry.
-
-## Reference centring
-
-Without a reference population, `m_d = |a_d|^2 / 2`. Then `exp(eta0)` is
-the mean intensity under the stationary latent prior. It is not generally
-the incidence among the survivors.
-
-With `ReferenceStrata`, the continuous-time model instead uses
-
-```text
-m_d(t) = log E[exp(a_d' z(t)) | alive and still at risk for mark d at t].
-```
-
-For the specified reference covariate profile, the mean intensity among those
-at risk is then `exp(eta0_d(t))`. For one first-occurrence disease without
-competing death, the continuous-time identity is
-
-```text
-S(t) = exp(-integral exp(eta0(s)) ds).
-```
-
-This identity describes the continuous model. Finite numerical steps approximate
-it. Reference evolution uses symmetric OU splitting and a midpoint killing
-equation, evaluated on a grid that includes both reference endpoints. The driver
-certifies that grid the way the fit certifies its latent order and time mesh: at
-the **same coefficients**, it measures how far each finer grid would move the
-penalised mode, to first order, in posterior standard deviations. Halving the
-grid shrinks these moves, so the first two, `d1` and `d2`, estimate the move to
-the limit grid by their geometric tail `d1 + d2/(1 - q)` with `q = d2/d1`, each
-read at the edge of its rounding band. The estimate is a bound only while the
-later moves contract at least that fast, which they need not; the fit log prints
-every move read. A grid is accepted when the tail is within the certificate's
-tolerance. A grid that fails is not refitted one halving at a time: the
-fixed-coefficient moves continue to the first finer grid whose tail is within
-tolerance, and the fit, rank selection included, is repeated once on that grid.
-Moves that are not resolved above their rounding, or a grid past the
-materialisation budget, return a numerical error instead of a certificate. The
-reference law is integrated at the fit's own Gauss-Hermite order, which the
-order check already certifies. The fit log also reports how far the next grid
-moves the log normalisers, in nats; nothing is gated on that number.
-
-The reference law is a differentiable part of the objective. Its sensitivities
-propagate through evolution and interpolation into the likelihood gradient,
-Hessian, and directional Hessian derivatives. There is no solve under a frozen
-normaliser and no compensator argument used to discard its observed score.
-
-The normaliser and risk masses exported with a fit are evaluated at the returned
-coefficient state using that fit's reference grid. Forecasting reads those
-values and uses the same interpolation. `reference_refinements` records, for
-each grid the fit ran on, the move the next grid makes at its fitted
-coefficients; `reference_certificate` records the accepted grid's certificate: its steps to
-the first finer grid whose steps contract, plus that grid's tail estimate.
-Both are in posterior standard deviations.
-
-The reference interval is the cohort's overall follow-up interval. A reference
-forecast outside that interval is rejected. Endpoint clamping does not extend
-the population law. Supporting a longer horizon requires fitting a reference law
-over that horizon.
-
-Reference profiles are positional. `reference_profiles[s]` is the covariate
-row for stratum `s`; training and prediction both use that integer index.
-Strings, booleans, fractional indices, empty profile requests, and out-of-range
-indices are rejected. NumPy arrays are accepted without testing their truth
-value. One profile without explicit strata assigns every subject to stratum
-zero. Unused reference profiles do not reorder assignments.
-
-The baseline's incidence interpretation belongs to the specified reference
-profile and risk set. It does not establish calibration in another population.
-
-## Automatic complexity and numerical inference
-
-The residual covariance statistic is a **proposal heuristic** for an additional
-atom's rate. Products of filtered residual means are not claimed to be the
-exact curvature of the latent-marginal likelihood.
-
-At the proposed rate, the loading boundary curvature is obtained by
-differentiating the computed augmented-factor likelihood. It integrates the
-existing latent process and includes derivatives of reference centring.
-Sampled likelihood profiles along the resulting eigen-directions propose a
-loading prior. Their product is an approximation used to initialise the joint
-fit. Final candidate acceptance compares the joint solver's LAML criterion;
-the reported accepted gain comes from that comparison.
-
-LAML is a Laplace approximation, not exact Bayesian evidence. The rate search,
-the prior choices, and numerical quadrature also affect the comparison.
-Automatic selection is not a guarantee of globally optimal rank. If a proposed
-model cannot be represented or fitted, selection is unresolved: computational
-failure is not evidence against an additional factor.
-
-The latent integral uses adaptive product Gauss-Hermite filtering. Subject
-meshes refine time integration, separately from reference evolution. The
-stationarity checks compare gradients at fixed coefficients, converting their
-discrepancy to a coefficient shift through the fitted posterior covariance.
-The default acceptable shift is `0.05` posterior standard deviations.
-
-At the static boundary, an atom has rate zero. If every atom is static, the
-whole history is integrated on one quadrature grid placed using the mode and
-precision of its latent posterior. Node updates use that same grid, so moving
-a recurrent event within an otherwise constant-exposure interval leaves the
-likelihood and its loading curvature unchanged. Grid placement is differentiated.
-This path uses no transition interpolation; its integration order can therefore
-increase without the transition interpolant's roundoff restriction. Near-zero
-positive rates still require the dynamic solver's convergence checks.
-The rank path reports `proposed_rate` in the data's time unit, so static
-proposals are represented by zero in both Python and JSON output.
-
-The state grid still has `G^K` points. Backward interpolation streams one
-source row at a time, so it no longer allocates the `G^(2K)` all-source kernel.
-This removes that quadratic memory allocation; it does not remove exponential
-state growth or the backward computation's arithmetic cost. This solver is
-appropriate as a small-state numerical reference, not a claim of arbitrary-rank
-biobank scalability.
-
-## Forecasting
-
-`forecast` filters a training history; `forecast_history` takes an independent
-history and covariate table. A cutoff discards later records and never invents
-follow-up beyond a recorded exit. Appending records after a cutoff cannot
-change the forecast at that cutoff.
-
-For reference-centred models, `population_forecast` at a later time conditions
-the reference population on being alive and free of all once-only diagnoses
-at that time. Recurrent events are unobserved and integrated out. At the
-reference origin it begins at the stationary law. Without reference centring,
-the population forecast begins with the stationary prior at the requested start.
-
-Conditioning on absence of *all* once-only diseases differs from conditioning
-only on remaining at risk for one disease. A short-window population forecast
-therefore is not a way to read that disease's marginal baseline.
-`baseline_rates` evaluates `exp(eta0)` directly.
-
-Future terminal survival and mark counts integrate the killed latent process.
-Terminal counts are cumulative incidences, once-only counts are first-event
-probabilities before termination, and recurrent counts are expected numbers of
-events before termination.
-
-### Which parameters a forecast conditions on
-
-`forecast`, `forecast_history`, `population_forecast`, `latent_state` and
-`predictive_pit` integrate the subject's LATENT state and evaluate the global
-parameters -- the baseline coefficients, the loadings and the atom rates -- at
-their fitted values. Each is therefore `P(. | data, theta-hat)`, and the error
-fields beside it bound that window's quadratures at `theta-hat`, not the
-distance to the posterior-predictive probability.
-
-`posterior_predictive_forecast` and its siblings return
-`E_theta[P(. | data, theta)]` instead. The average is a Gauss-Hermite product
-rule over the coefficients' posterior, on the directions its covariance
-resolves; every state of the rule rebuilds its own reference evolution and
-refilters the history at its own coefficients, so no averaged baseline and no
-averaged loading covariance enters a probability. The rule's own error is the
-gap to the same average on the next Gauss-Hermite rung, returned beside every
-probability and refused above the fit's quadrature tolerance. A rule whose
-states do not fit the machine's materialisation budget is refused with its
-direction and point counts named, rather than run on a cheaper rule.
-
-The two differ because the probabilities are nonlinear in the parameters:
-averaging the parameters and then evaluating is not evaluating and then
-averaging. The gap is largest for sparse outcomes and weakly identified
-effects.
-
-### Saving a predictor
-
-A fit's predictor saves and reloads through the shared model envelope, kind
-`event-history`. It carries the frozen schema, the fitted functions and the
-probability law, the reference law, and the coefficient posterior the average
-above integrates over -- and none of the training participants' records. Save,
-reload and forecast reproduce the in-memory forecast bit for bit on the same
-build; another kind of payload, or another version, is refused with a typed
-error and never migrated.
-
-A reloaded predictor serves `forecast_history` and `population_forecast`,
-which bring their own covariate rows. It cannot serve `forecast` by training
-subject index: that names a row of a cohort a predictor does not hold.
-
-## Python example
+Use this when each person can have several kinds of events over time, some of them
+repeatedly, and one of them (such as death) ends follow-up. The model gives each
+kind of event its own rate, and links them through hidden traits that change over
+time and are shared by all of a person's events.
 
 ```python
 import numpy as np
@@ -216,53 +11,84 @@ import pandas as pd
 import gamfit
 
 rng = np.random.default_rng(0)
-n = 200
-ids = [f"s{i}" for i in range(n)]
-prs = rng.standard_normal(n)
-death = rng.exponential(1.0 / 0.15, n)
-disease = rng.exponential(1.0 / (0.25 * np.exp(0.5 * prs)))
-exit_time = np.minimum(death, 4.0)            # death ends follow-up; censored at 4
-subjects = pd.DataFrame({"id": ids, "entry": 0.0, "exit": exit_time})
-diseased = disease < exit_time
-died = death < 4.0
+n = 100
+ids = np.array([f"s{i}" for i in range(n)])
+risk = rng.standard_normal(n)
+death = rng.exponential(1 / 0.15, n)
+disease = rng.exponential(1 / (0.25 * np.exp(0.5 * risk)))
+end = np.minimum(death, 4.0)
+
+subjects = pd.DataFrame({"id": ids, "entry": 0.0, "exit": end})
 events = pd.concat([
-    pd.DataFrame({"id": np.array(ids)[diseased], "time": disease[diseased], "mark": "disease"}),
-    pd.DataFrame({"id": np.array(ids)[died], "time": death[died], "mark": "death"}),
+    pd.DataFrame({"id": ids[disease < end], "time": disease[disease < end], "mark": "disease"}),
+    pd.DataFrame({"id": ids[death < 4.0], "time": death[death < 4.0], "mark": "death"}),
 ]).sort_values(["id", "time"], ignore_index=True)
-covariates = pd.DataFrame({"id": ids, "start": 0.0, "prs": prs})
+covariates = pd.DataFrame({"id": ids, "start": 0.0, "risk": risk})
 
 model = gamfit.fit_event_history(
-    subjects, events, covariates, ["s(time, by=prs)", "s(time)"],
+    subjects, events, covariates,
+    ["s(time, by=risk)", "s(time)"],             # one formula per mark, in order
     marks={"disease": "once", "death": "terminal"},
     reference_profiles=np.array([0]),
 )
-model.reference_refinements
-model.reference_certificate
-model.baseline_rates({"prs": 0.0}, times=[1.0, 2.0])
-model.forecast_history(
-    entry=0.0, exit=2.0, events=[],
-    covariates={"prs": 0.0}, horizons=[3.0], stratum=0,
-)
+print(model.baseline_rates({"risk": 0.0}, times=[1.0, 2.0]))
+print(model.forecast_history(entry=0.0, exit=2.0, events=[], covariates={"risk": 0.0},
+                             horizons=[3.0], stratum=0))
 ```
 
-The reference interval must include the requested horizon.
-Tables have columns `subjects: id, entry, exit`, `events: id, time, mark`,
-and `covariates: id, start, ...`. Categorical covariates retain their labels.
-All declared covariates are required by this conditional model.
+## The tables
 
-## Validation and interpretation
+| Table | Columns |
+| --- | --- |
+| `subjects` | `id`, `entry`, `exit` |
+| `events` | `id`, `time`, `mark`, and `value` if a mark is measured |
+| `covariates` | `id`, `start`, and one column per covariate. Add a row when a value changes. |
 
-The reference regressions compare survival with an independent continuous-time
-solution obtained by inverting a frailty Laplace transform. They also compare
-total derivatives with finite differences of the recomputed objective, including
-the single-disease case whose exact frailty score is zero. A static recurrent
-event regression checks that added-factor curvature is independent of event time.
+A mark is `"recurrent"`, `"once"`, `"terminal"` or `"measured"`.
 
-Predictive PIT spells include censored tails. `pit_uniform_distance` uses
-Kaplan-Meier over event and censored spells on the covered range. It requires
-conditionally independent censoring. A training-data PIT distance is a
-diagnostic, not an externally calibrated goodness-of-fit test.
+Without covariates, leave out the third table and the formulas: every kind of event
+then has one constant rate.
 
-Numerical agreement does not establish external calibration, a uniquely best
-architecture, or superiority over another model. Those require appropriate
-held-out cohorts and explicit evaluation.
+## Laboratory values and other measurements
+
+Declare a mark `"measured"` and give each of its rows a `value`; the other marks
+leave that column empty. A high value then raises the risk of a disease as far as
+the two go together in the data, and a diagnosis tells the model what to expect of
+the next value. `model.measurement_noise` is the spread of the readings around a
+person's true level.
+
+Values with a long tail belong on a log scale. The model takes the times of the
+readings as given, so it cannot use the fact that ill people are measured more often.
+
+## Reading the result
+
+- **Baseline rates.** With `reference_profiles`, the baseline is the event rate
+  among people with that covariate profile who are still alive and at risk. Without
+  it, it is the rate before any selection, which is not what you would observe in
+  survivors.
+- **Forecasts.** `forecast` continues a training subject, `forecast_history` a new
+  one, and `population_forecast` the reference population. They return
+  probabilities for once-only and terminal marks and expected counts for recurrent
+  ones. With `reference_profiles`, horizons must lie within the follow-up of the
+  cohort. For a measured mark, pass a person's readings as `(time, mark, value)`
+  among the `events`.
+- **Uncertainty.** Forecasts and baseline rates are averaged over the uncertainty in
+  the estimated parameters. `survival_sd` and `expected_count_sd` are the standard
+  deviations that remain.
+- **Kinds of events nobody had.** Their rate is estimated as if half an event had
+  happened, so the forecast is small but not zero, and its standard deviation is
+  about as large as the forecast. The same holds for a level of a covariate.
+- **Number of hidden traits.** gamfit adds one at a time for as long as the
+  approximate marginal likelihood improves. The cost grows quickly with each one.
+- **Censoring** has to be unrelated to the future events of a person, given the
+  covariates.
+
+## Saving
+
+`model.save(path)` writes what forecasts need and none of the people's records.
+`gamfit.load(path)` reads it back for `forecast_history`, `population_forecast` and
+`baseline_rates`. `forecast` needs the training data and is not available then.
+
+On the command line, `gam fit-events --save-model model.json` writes the same file and
+`gam forecast-events --model model.json` forecasts from it. `--help` lists the options
+of both.

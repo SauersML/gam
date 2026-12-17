@@ -31,7 +31,8 @@ pd = pytest.importorskip("pandas")
 pytest.importorskip("gamfit._rust")
 
 import gamfit
-from gamfit._response_geometry import ResponseGeometryModel, geometry_exp_map
+from gamfit import ResponseGeometryModel
+from gamfit.manifolds import Sphere
 
 
 def _sphere_frame(n: int = 240, dim: int = 3, seed: int = 3) -> pd.DataFrame:
@@ -48,7 +49,7 @@ def _sphere_frame(n: int = 240, dim: int = 3, seed: int = 3) -> pd.DataFrame:
     tangent[:, 1] = amp * np.sin(1.7 * x)
     if dim > 2:
         tangent[:, 2] = amp * (x**2 - 0.33)
-    y = np.asarray(geometry_exp_map(tangent, geometry="sphere", base=base), dtype=float)
+    y = Sphere(intrinsic_dim=dim - 1).exp(np.tile(base, (n, 1)), tangent)
     y = y + 0.01 * rng.standard_normal(y.shape)
     y /= np.linalg.norm(y, axis=1, keepdims=True)
     cols = {f"y{j}": y[:, j] for j in range(dim)}
@@ -86,7 +87,7 @@ def test_response_geometry_model_save_load_round_trip() -> None:
     assert type(m2) is ResponseGeometryModel
     assert m2.response_geometry == m.response_geometry
     assert m2.response_columns == m.response_columns
-    assert m2.coordinates == m.coordinates
+    assert m2.summary() == m.summary()
 
     got = _predict_matrix(m2, frame, dim)
     assert got.shape == expected.shape

@@ -1,7 +1,7 @@
 //! The text form of a saved model's summary: the one renderer behind
 //! `gam summary MODEL`, Python's `print(model.summary())` and `str(model)`.
 //!
-//! It reads only the [`SummaryPayload`] that `Model.summary().to_dict()`
+//! It reads only the [`SummaryPayload`] that `Model.summary()`
 //! serializes, so the printed report and the dictionary cannot disagree, and
 //! every surface prints the same bytes for the same model. Numbers use
 //! [`crate::report::format_significant`], the `%g` form the other report
@@ -16,10 +16,6 @@ use std::fmt::Write as _;
 /// The legend for the significance stars beside each p-value.
 const SIGNIF_CODES: &str = "Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1";
 
-/// Why a saved model carries no log-likelihood: `SummaryPayload::log_likelihood`
-/// is `None` only at the exact zero-dispersion boundary.
-const NO_LIKELIHOOD_AT_EXACT_FIT: &str = "exact fit: the profiled scale is zero, so no normalized density exists";
-
 /// Decimal places of a p-value printed in fixed notation. A p-value too small
 /// for them to resolve prints in scientific notation instead, with no floor:
 /// every tail is computed directly (never as `1 - CDF`), so it keeps its
@@ -28,6 +24,14 @@ const P_VALUE_DECIMALS: i32 = 4;
 
 /// Render a saved model's summary as the multi-line text report.
 pub fn render_summary_text(summary: &SummaryPayload) -> String {
+    // Only a residual cascade is fitted without the certificate of an iterative solver.
+    let (estimator, convergence) = match &summary.convergence {
+        Some(convergence) => (convergence.estimator.text.clone(), convergence_text(convergence)),
+        None => (
+            "multiresolution residual cascade".to_string(),
+            "exact solve at the global maximum of the restricted likelihood".to_string(),
+        ),
+    };
     let mut out = String::new();
     let mut line = |label: &str, value: String| {
         writeln!(out, "{label}: {value}").expect("writing to a String cannot fail");
@@ -36,13 +40,8 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
     line("Link function", summary.link.clone());
     line("Formula", summary.formula.clone());
     line("Model class", summary.model_class.clone());
-    // The spline scan certifies no optimizer and so names no estimator.
-    if let Some(convergence) = &summary.convergence {
-        line("Estimator", convergence.estimator.text.clone());
-    }
-    if let Some(n) = summary.n_obs {
-        line("n", n.to_string());
-    }
+    line("Estimator", estimator);
+    line("n", summary.n_obs.to_string());
 
     let mut tables = String::new();
     parametric_table(summary, &mut tables);
@@ -80,15 +79,19 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
             format_significant,
         ),
     );
+    let score = criterion_row(summary.reml_score, summary.raw_reml_score, format_significant);
     line(
         "REML score",
-        criterion_row(summary.reml_score, summary.raw_reml_score, format_significant),
+        match summary.reml_score_unavailable {
+            Some(reason) if summary.raw_reml_score.is_some() => format!("{score} ({reason})"),
+            _ => score,
+        },
     );
     line(
         "Log-likelihood",
         summary
             .log_likelihood
-            .map_or_else(|| unavailable(Some(NO_LIKELIHOOD_AT_EXACT_FIT)), format_significant),
+            .map_or_else(|| unavailable(summary.log_likelihood_unavailable), format_significant),
     );
     // The conditional AIC is absent only when the fit has no normalized
     // likelihood, and the corrected one then carries that same reason.
@@ -113,13 +116,7 @@ pub fn render_summary_text(summary: &SummaryPayload) -> String {
     if let Some(source) = summary.coefficient_se_source.as_deref() {
         line("Coefficient covariance", source.to_string());
     }
-    line(
-        "Convergence",
-        summary.convergence.as_ref().map_or_else(
-            || "not applicable (this route solves no optimizer whose termination is certified)".to_string(),
-            convergence_text,
-        ),
-    );
+    line("Convergence", convergence);
     if !summary.notes.is_empty() {
         out.push_str("\n  Notes:");
         for note in &summary.notes {
@@ -369,7 +366,7 @@ mod tests {
         SummaryEstimator, SummaryInformationCriteria, SummaryOuterCertificate,
         SummaryParametricTermRow, SummarySmoothTermRow,
     };
-    use gam_solve::estimate::SmoothPValueUnavailable;
+    use gam_solve::estimate::PValueUnavailable;
 
     fn smooth_row(name: &str, edf: f64, label: Option<&str>) -> SummarySmoothTermRow {
         SummarySmoothTermRow {
@@ -401,15 +398,14 @@ mod tests {
             deviance_explained_unavailable: None,
             scale: Some(0.2525),
             log_likelihood: Some(-70.125),
+            log_likelihood_unavailable: None,
             response_fingerprint: None,
-            n_obs: Some(100),
+            n_obs: 100,
             reml_score: Some(81.75),
             raw_reml_score: Some(80.5),
             reml_score_unavailable: None,
-            null_space_logdet: None,
             null_dim: None,
             edf_total: Some(6.875),
-            edf_rank_bound: Vec::new(),
             information_criteria: SummaryInformationCriteria {
                 aic_conditional: Some(155.5),
                 edf_corrected: Some(7.75),
@@ -448,8 +444,7 @@ mod tests {
             curvature_estimands: Vec::new(),
             basis_checks: Vec::new(),
             covariance_kind: None,
-            covariance_n: None,
-            covariance_flat: None,
+            covariance: None,
             coefficient_se_source: Some("smoothing-corrected".to_string()),
             convergence: Some(SummaryConvergence {
                 certified: true,
@@ -590,7 +585,7 @@ Convergence: certified; inner P-IRLS: Converged after 5 iterations; 7 outer iter
         let mut constrained = smooth_row("s(x2)", 2.5, None);
         constrained.chi_sq = None;
         constrained.p_value = None;
-        constrained.p_value_unavailable = Some(SmoothPValueUnavailable::ShapeConstrained);
+        constrained.p_value_unavailable = Some(PValueUnavailable::ShapeConstrained);
         summary.smooth_terms = vec![smooth_row("s(x1)", 3.2, None), constrained];
         let text = render_summary_text(&summary);
         assert!(

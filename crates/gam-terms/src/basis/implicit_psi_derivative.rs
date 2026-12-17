@@ -137,45 +137,77 @@ impl FixedRowSpaceProjector {
         Ok(())
     }
 
-    /// The row-space correction of a possibly-lazy value design, in the
-    /// ORIGINAL constraint block's coordinates.
+    /// Whether the columns of `design` span the whole constraint block.
     ///
-    /// For `D = X T0`, this returns the `R` with `C R = Q_C Q_C^T D`, so that
+    /// Only then may a smooth delete directions of its coefficients in favour of the block: it
+    /// loses functions the block keeps. A smooth that merely correlates with the block would
+    /// lose functions no other term has (#2747).
     ///
-    /// `D - C R = P_C D`.
+    /// The largest `sin θ` between the two spans decides, the top singular value of
+    /// `Q − X(XᵀX)⁻XᵀQ`. The residual is formed row by row, because `1 − cos²θ` cannot resolve a
+    /// small angle; the Gram of the residual itself can. A contained constant comes out near `κ·ε` and a merely correlated one between
+    /// 0.1 and 1, far on either side of `√ε`.
+    pub fn is_spanned_by(&self, design: &DesignMatrix) -> Result<bool, BasisError> {
+        if self.rank() == 0 {
+            return Ok(true);
+        }
+        if design.ncols() < self.rank() {
+            return Ok(false);
+        }
+        let (cross, gram) = design_cross_and_gram(design, self.range_basis.view())?;
+        let (eigenvalues, eigenvectors) =
+            FaerEigh::eigh(&gram, Side::Lower).map_err(BasisError::LinalgError)?;
+        let top = eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        let floor = top * design.ncols() as f64 * f64::EPSILON;
+        let mut coordinates = fast_atb(&eigenvectors, &cross);
+        for (mut row, &value) in coordinates.rows_mut().into_iter().zip(eigenvalues.iter()) {
+            row *= if value > floor { 1.0 / value } else { 0.0 };
+        }
+        let coefficients = fast_ab(&eigenvectors, &coordinates);
+        let mut gram = Array2::<f64>::zeros((self.rank(), self.rank()));
+        for start in (0..design.nrows()).step_by(DESIGN_CROSS_CHUNK_SIZE) {
+            let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(design.nrows());
+            let chunk = design
+                .try_row_chunk(start..end)
+                .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
+            let range_rows = self.range_basis.slice(s![start..end, ..]);
+            gram += &fast_ata(&(&range_rows - &fast_ab(&chunk, &coefficients)));
+        }
+        let (sines_squared, _) =
+            FaerEigh::eigh(&gram, Side::Lower).map_err(BasisError::LinalgError)?;
+        Ok(sines_squared.iter().all(|&value| value <= f64::EPSILON))
+    }
+
+    /// `(P_C X)ᵀ(P_C X)`, from residuals formed row by row: where the block is contained,
+    /// `XᵀX − XᵀQQᵀX` is a difference of nearly equal numbers.
+    pub(crate) fn complement_gram(
+        &self,
+        design: &DesignMatrix,
+    ) -> Result<Array2<f64>, BasisError> {
+        let range_cross = design_constraint_cross(design, self.range_basis.view())?;
+        let mut gram = Array2::<f64>::zeros((design.ncols(), design.ncols()));
+        for start in (0..design.nrows()).step_by(DESIGN_CROSS_CHUNK_SIZE) {
+            let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(design.nrows());
+            let chunk = design
+                .try_row_chunk(start..end)
+                .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
+            let range_rows = self.range_basis.slice(s![start..end, ..]);
+            gram += &fast_ata(&(&chunk - &range_rows.dot(&range_cross.t())));
+        }
+        Ok(gram)
+    }
+
+    /// The `R` with `C·R = Q_C Q_Cᵀ X`, in the columns of the constraint block as it was given,
+    /// so that `X − C·R = P_C X`.
     ///
-    /// The cross `Q_C^T D` is streamed in bounded row chunks, so an outer-psi
-    /// replay never materializes `n x p`. The caller forms `D - C R` through
-    /// the function predict-time replay forms it with, so the fit's design and
-    /// the saved model's rebuild are one computation (#3001).
+    /// The caller forms `X − C·R` with the function a prediction forms it with, so the design of
+    /// the fit and the saved model's rebuild are one computation (#3001).
     pub(crate) fn row_space_correction(
         &self,
         design: &DesignMatrix,
-        context: &str,
     ) -> Result<Array2<f64>, BasisError> {
-        if design.nrows() != self.nrows() {
-            crate::bail_dim_basis!(
-                "fixed row-space projector has {} rows but value design '{context}' has {}",
-                self.nrows(),
-                design.nrows()
-            );
-        }
-        let p = design.ncols();
-        let rank = self.rank();
-        if rank == 0 {
-            return Ok(Array2::zeros((self.constraint_coordinates.nrows(), p)));
-        }
-
-        let mut range_cross = Array2::<f64>::zeros((rank, p));
-        const CHUNK: usize = 1024;
-        for start in (0..design.nrows()).step_by(CHUNK) {
-            let end = (start + CHUNK).min(design.nrows());
-            let design_chunk = design
-                .try_row_chunk(start..end)
-                .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
-            range_cross += &fast_atb(&self.range_basis.slice(s![start..end, ..]), &design_chunk);
-        }
-        Ok(fast_ab(&self.constraint_coordinates, &range_cross))
+        let range_cross = design_constraint_cross(design, self.range_basis.view())?;
+        Ok(self.constraint_coordinates.dot(&range_cross.t()))
     }
 
     fn project_matrix_owned(&self, mut values: Array2<f64>) -> Array2<f64> {
@@ -316,205 +348,9 @@ pub struct ImplicitDesignPsiDerivative {
     /// design jets are mapped through `I - Q_C Q_C^T`.
     row_projection: Option<Arc<ImplicitRowProjection>>,
 
-    /// Optional exposed-axis to raw-axis linear combinations.
-    /// When present, axis `a` represents Σ_i coeff_i * raw_axis_i.
-    pub(crate) axis_combinations: Option<Vec<Vec<(usize, f64)>>>,
 }
 
 include!("duchon_logarithmic_psi.rs");
-
-/// Streaming design derivative for one per-row latent coordinate `t[n, a]`.
-///
-/// The operator stores the shared latent matrix plus either radial-kernel
-/// ingredients or a precomputed non-radial derivative jet. Individual REML
-/// hyper-directions carry only a flat coordinate index and call
-/// `forward_mul_axis` / `transpose_mul_axis` to expose the corresponding
-/// one-row design derivative on demand.
-pub struct LatentCoordDesignDerivative {
-    pub(crate) provider: Arc<dyn LocalDesignJacobianProvider>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RadialLatentCoordLocalDesignJacobian {
-    pub(crate) latent: Arc<crate::latent::LatentCoordValues>,
-    /// Kernel centers in the STANDARDIZED frame, as `BasisMetadata` stores them.
-    pub(crate) centers: Arc<Array2<f64>>,
-    /// The frame `centers` and `radial_kind` live in, relative to the RAW
-    /// latent coordinates the optimizer moves (#2643).
-    ///
-    /// The realized design is `phi(||t/sigma - c||; ell/sigma)`, so a Jacobian
-    /// with respect to `t` must standardize `t` before forming radii AND carry
-    /// the `1/sigma` chain factor. Both were missing: the operator compared raw
-    /// `t` against standardized centers at an original-units range.
-    pub(crate) input_scale: crate::IsotropicScale,
-    pub(crate) radial_kind: RadialScalarKind,
-    pub(crate) ident_transform: Option<Array2<f64>>,
-    pub(crate) full_ident_transform: Option<Array2<f64>>,
-    pub(crate) n_poly: usize,
-    pub(crate) polynomial_order: Option<DuchonNullspaceOrder>,
-    /// The kernel chart amplitude `α` the forward design ships its kernel
-    /// block under (gam#979): the realized design is `α·φ(||t/σ − c||)`, so
-    /// every coordinate derivative carries `α` too. The amplitude depends on
-    /// the centers and the range only, never on `t`, so for a latent-coordinate
-    /// Jacobian it is a pure scalar. Matérn/thin-plate ship an identity chart
-    /// (`1.0`); the Duchon constructor computes it exactly as the forward does.
-    pub(crate) chart_scale: f64,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct JetLatentCoordLocalDesignJacobian {
-    pub(crate) latent: Arc<crate::latent::LatentCoordValues>,
-    pub(crate) jet: Arc<Array3<f64>>,
-    pub(crate) ident_transform: Option<Array2<f64>>,
-}
-
-impl std::fmt::Debug for LatentCoordDesignDerivative {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LatentCoordDesignDerivative")
-            .field("n_data", &self.n_data())
-            .field("latent_dim", &self.latent_dim())
-            .field("n_axes", &self.n_axes())
-            .field("p_out", &self.p_out())
-            .field("provider", &self.provider)
-            .finish()
-    }
-}
-
-impl Clone for LatentCoordDesignDerivative {
-    fn clone(&self) -> Self {
-        Self {
-            provider: Arc::clone(&self.provider),
-        }
-    }
-}
-
-impl RadialLatentCoordLocalDesignJacobian {
-    pub(crate) fn p_constrained(&self) -> usize {
-        self.ident_transform
-            .as_ref()
-            .map_or(self.centers.nrows(), Array2::ncols)
-    }
-
-    pub(crate) fn p_after_pad(&self) -> usize {
-        self.p_constrained() + self.n_poly
-    }
-
-    pub(crate) fn p_out(&self) -> usize {
-        self.full_ident_transform
-            .as_ref()
-            .map_or(self.p_after_pad(), Array2::ncols)
-    }
-}
-
-impl JetLatentCoordLocalDesignJacobian {
-    pub(crate) fn p_out(&self) -> usize {
-        self.ident_transform
-            .as_ref()
-            .map_or(self.jet.shape()[1], Array2::ncols)
-    }
-}
-
-/// The complete contract a per-row latent / novel-manifold coordinate type must
-/// supply to participate in the REML design-derivative operator surface.
-///
-/// Onboarding a new coordinate type (the SAE / novel-manifold frontier) reduces
-/// to implementing the small set of *required* methods below — the coordinate
-/// geometry (`n_data`, `latent_dim`, `n_axes`) plus the single genuinely-new
-/// payload `local_design_jacobian_row` (the local block ∂(design row)/∂(coord)).
-/// The streaming operator surface consumed by `LatentCoordDerivativeOp` in
-/// `src/solver/reml/mod.rs` — forward matvec, transpose matvec, and dense
-/// materialization, together with the flat-axis → (row, axis) decode — is
-/// inherited as *default* methods and never re-implemented per coordinate type.
-///
-/// This is the close condition for #767: a new coordinate type touches zero
-/// operator-surface code; it provides only its local Jacobian and geometry.
-pub trait LocalDesignJacobianProvider: Send + Sync + std::fmt::Debug {
-    /// Number of data rows `n` the operator spans.
-    fn n_data(&self) -> usize;
-
-    /// Latent coordinate dimension `d` (perturbation axes per row).
-    fn latent_dim(&self) -> usize;
-
-    /// Number of flat hyper-axes `n · d` (one per (row, coordinate-axis) pair).
-    fn n_axes(&self) -> usize;
-
-    /// Number of output-basis columns in each local design-Jacobian row.
-    fn p_out(&self) -> usize;
-
-    /// The only per-coordinate payload: the projected local design-Jacobian row
-    /// ∂(design row `row`)/∂(coordinate axis `axis`) in output-basis columns.
-    fn local_design_jacobian_row(&self, row: usize, axis: usize)
-    -> Result<Array1<f64>, BasisError>;
-
-    /// Decode a flat hyper-axis into its `(row, coordinate axis)`. Row-major over
-    /// `(row, axis)` with stride `latent_dim`; uniform across coordinate types.
-    fn row_axis(&self, flat_axis: usize) -> (usize, usize) {
-        let d = self.latent_dim();
-        (flat_axis / d, flat_axis % d)
-    }
-
-    /// Forward matvec for one flat hyper-axis: place `J_row · u` at `row`.
-    fn forward_mul_axis(
-        &self,
-        flat_axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        assert!(
-            flat_axis < self.n_axes(),
-            "latent-coordinate derivative flat axis out of bounds in forward_mul_axis: flat_axis={flat_axis}, n_axes={}",
-            self.n_axes()
-        );
-        let (row, axis) = self.row_axis(flat_axis);
-        let local_jacobian = self.local_design_jacobian_row(row, axis)?;
-        assert_eq!(
-            u.len(),
-            local_jacobian.len(),
-            "latent-coordinate derivative coefficient length mismatch in forward_mul_axis"
-        );
-        let value = local_jacobian.dot(u);
-        let mut out = Array1::<f64>::zeros(self.n_data());
-        out[row] = value;
-        Ok(out)
-    }
-
-    /// Transpose matvec for one flat hyper-axis: scatter `v[row] · J_rowᵀ`.
-    fn transpose_mul_axis(
-        &self,
-        flat_axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        assert!(
-            flat_axis < self.n_axes(),
-            "latent-coordinate derivative flat axis out of bounds in transpose_mul_axis: flat_axis={flat_axis}, n_axes={}",
-            self.n_axes()
-        );
-        assert_eq!(
-            v.len(),
-            self.n_data(),
-            "latent-coordinate derivative row-adjoint length mismatch in transpose_mul_axis"
-        );
-        let (row, axis) = self.row_axis(flat_axis);
-        let scale = v[row];
-        Ok(self
-            .local_design_jacobian_row(row, axis)?
-            .mapv(|value| scale * value))
-    }
-
-    /// Dense `(n_data × p_out)` materialization of one flat hyper-axis: the local
-    /// Jacobian row placed at `row`, all other rows zero.
-    fn materialize_axis(&self, flat_axis: usize) -> Result<Array2<f64>, BasisError> {
-        assert!(
-            flat_axis < self.n_axes(),
-            "latent-coordinate derivative flat axis out of bounds in materialize_axis: flat_axis={flat_axis}, n_axes={}",
-            self.n_axes()
-        );
-        let (row, axis) = self.row_axis(flat_axis);
-        let projected = self.local_design_jacobian_row(row, axis)?;
-        let mut out = Array2::<f64>::zeros((self.n_data(), projected.len()));
-        out.row_mut(row).assign(&projected);
-        Ok(out)
-    }
-}
 
 /// The rayon chunk size for parallel implicit matvec operations.
 /// Each chunk processes this many data points before reducing.
@@ -526,537 +362,6 @@ pub(crate) const IMPLICIT_MATVEC_PAR_THRESHOLD: usize = 10_000;
 /// Number of lower-triangular center rows per tile when assembling dense
 /// ThinPlate penalty ψ-derivative kernel blocks.
 pub(crate) const THIN_PLATE_PENALTY_PSI_TILE_ROWS: usize = 32;
-
-impl LatentCoordDesignDerivative {
-    pub(crate) fn from_local_design_jacobian_provider(
-        provider: Arc<dyn LocalDesignJacobianProvider>,
-    ) -> Self {
-        Self { provider }
-    }
-
-    /// `input_scale` and `length_scale` are the metadata's own pair: `centers`
-    /// are standardized by `input_scale`, and `length_scale` is the range in
-    /// ORIGINAL units. Taking both, and doing the one conversion here, is what
-    /// stops a caller pairing a standardized center set with an unconverted
-    /// range (#2643); the frame tags make the pairing checkable (#2636).
-    pub fn new_matern(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        centers: Arc<Array2<f64>>,
-        input_scale: crate::IsotropicScale,
-        length_scale: crate::OriginalUnits,
-        nu: MaternNu,
-        include_intercept: bool,
-        ident_transform: Option<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        if latent.latent_dim() != centers.ncols() {
-            crate::bail_dim_basis!(
-                "LatentCoordDesignDerivative Matérn dimension mismatch: latent d={} centers d={}",
-                latent.latent_dim(),
-                centers.ncols()
-            );
-        }
-        let length_scale = input_scale
-            .to_standardized_units(length_scale)
-            .standardized_value();
-        let radial_kind = RadialScalarKind::Matern { length_scale, nu };
-        refuse_latent_kernel_without_collision_gradient(&radial_kind, centers.ncols())?;
-        Ok(Self::from_local_design_jacobian_provider(Arc::new(
-            RadialLatentCoordLocalDesignJacobian {
-                latent,
-                centers,
-                input_scale,
-                radial_kind,
-                ident_transform,
-                full_ident_transform: None,
-                n_poly: usize::from(include_intercept),
-                polynomial_order: None,
-                chart_scale: 1.0,
-            },
-        )))
-    }
-
-    /// See [`Self::new_matern`] for why this takes the metadata's frame pair
-    /// rather than a bare range.
-    pub fn new_duchon(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        centers: Arc<Array2<f64>>,
-        input_scale: crate::IsotropicScale,
-        length_scale: Option<crate::OriginalUnits>,
-        power: f64,
-        nullspace_order: DuchonNullspaceOrder,
-        radial_reparam: Option<&Array2<f64>>,
-        full_ident_transform: Option<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        if latent.latent_dim() != centers.ncols() {
-            crate::bail_dim_basis!(
-                "LatentCoordDesignDerivative Duchon dimension mismatch: latent d={} centers d={}",
-                latent.latent_dim(),
-                centers.ncols()
-            );
-        }
-        let effective_order = duchon_effective_nullspace_order(centers.view(), nullspace_order);
-        let p_order = duchon_p_from_nullspace_order(effective_order);
-        let s_order = power.max(0.0).round() as usize;
-        // The range must reach BOTH the kernel and the partial-fraction
-        // expansion in the standardized frame: `duchon_partial_fraction_coeffs`
-        // is built at `kappa = 1/ell`, so an unconverted range builds the whole
-        // expansion at the wrong kappa, not merely the kernel (#2643).
-        let length_scale =
-            length_scale.map(|ell| input_scale.to_standardized_units(ell).standardized_value());
-        // gam#979: the forward design ships `α·K` with `α = 1/max|K|` over
-        // the center cloud (`duchon_kernel_chart`), so the coordinate Jacobian
-        // must carry the same amplitude; it is computed from the same
-        // standardized centers, range and kernel coefficients the forward uses.
-        let (radial_kind, chart_scale) = if let Some(length_scale) = length_scale {
-            let coeffs = duchon_partial_fraction_coeffs(
-                p_order,
-                s_order,
-                duchon_inverse_length_scale(length_scale, "implicit ψ-derivative Duchon kernel")?,
-            );
-            let chart_scale = duchon_kernel_chart(
-                centers.view(),
-                Some(length_scale),
-                p_order,
-                s_order,
-                centers.ncols(),
-                None,
-                Some(&coeffs),
-                None,
-            )
-            .amplification;
-            (
-                RadialScalarKind::Duchon {
-                    length_scale,
-                    p_order,
-                    s_order,
-                    dim: centers.ncols(),
-                    coeffs,
-                },
-                chart_scale,
-            )
-        } else {
-            let pure_poly_coeff = PolyharmonicBlockCoeff::new(
-                pure_duchon_block_order(p_order, power),
-                centers.ncols(),
-            );
-            let chart_scale = duchon_kernel_chart(
-                centers.view(),
-                None,
-                p_order,
-                s_order,
-                centers.ncols(),
-                None,
-                None,
-                Some(&pure_poly_coeff),
-            )
-            .amplification;
-            (
-                RadialScalarKind::PureDuchon {
-                    block_order: pure_duchon_block_order(p_order, power).max(1.0) as usize,
-                    p_order,
-                    s_order,
-                    dim: centers.ncols(),
-                },
-                chart_scale,
-            )
-        };
-        let mut workspace = BasisWorkspace::default();
-        let mut ident_transform =
-            kernel_constraint_nullspace(centers.view(), effective_order, &mut workspace.cache)?;
-        // The shipped kernel block is `K · Z · V`: after the side-condition
-        // null space `Z` the forward folds the data-metric radial chart `V`
-        // (`BasisMetadata::Duchon::radial_reparam`, frozen at the fit's
-        // reference build) into the kernel transform. A Jacobian projected by
-        // `Z` alone is expressed in a coefficient chart the design does not
-        // use, and the two disagree by the whole rotation (gam#979: measured
-        // as a 38% relative gap on a 2-D control and 170% at the benchmark
-        // shape against the production rebuild).
-        if let Some(v) = radial_reparam {
-            if v.nrows() != ident_transform.ncols() {
-                crate::bail_dim_basis!(
-                    "LatentCoordDesignDerivative Duchon radial chart mismatch: Z has {} columns, V has {} rows",
-                    ident_transform.ncols(),
-                    v.nrows()
-                );
-            }
-            ident_transform = ident_transform.dot(v);
-        }
-        let n_poly = polynomial_block_from_order(centers.view(), effective_order).ncols();
-        refuse_latent_kernel_without_collision_gradient(&radial_kind, centers.ncols())?;
-        Ok(Self::from_local_design_jacobian_provider(Arc::new(
-            RadialLatentCoordLocalDesignJacobian {
-                latent,
-                centers,
-                input_scale,
-                radial_kind,
-                ident_transform: Some(ident_transform),
-                full_ident_transform,
-                n_poly,
-                polynomial_order: Some(effective_order),
-                chart_scale,
-            },
-        )))
-    }
-
-    pub fn new_sphere(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        centers: Arc<Array2<f64>>,
-        penalty_order: usize,
-        ident_transform: Option<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        if latent.latent_dim() != centers.ncols() {
-            crate::bail_dim_basis!(
-                "LatentCoordDesignDerivative sphere dimension mismatch: latent d={} centers d={}",
-                latent.latent_dim(),
-                centers.ncols()
-            );
-        }
-        let raw_jet = sphere_first_derivative_nd(
-            latent.as_matrix().view(),
-            centers.view(),
-            penalty_order,
-            true,
-        )?;
-        let jet = latent.design_gradient_wrt_t_dispatch(
-            crate::latent::InputLocationDerivative::Jet(raw_jet.view()),
-        )?;
-        Self::from_jet(latent, jet, ident_transform)
-    }
-
-    pub fn new_periodic_bspline(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        data_range: (f64, f64),
-        degree: usize,
-        num_basis: usize,
-        ident_transform: Option<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        let raw_jet = periodic_bspline_first_derivative_nd(
-            latent.as_matrix().view(),
-            data_range,
-            degree,
-            num_basis,
-        )?;
-        let jet = latent.design_gradient_wrt_t_dispatch(
-            crate::latent::InputLocationDerivative::Jet(raw_jet.view()),
-        )?;
-        Self::from_jet(latent, jet, ident_transform)
-    }
-
-    pub fn new_tensor_bspline(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        knots_per_axis: Vec<Array1<f64>>,
-        degrees: Vec<usize>,
-        ident_transform: Option<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        let knot_views = knots_per_axis
-            .iter()
-            .map(|knots| knots.view())
-            .collect::<Vec<_>>();
-        let raw_jet =
-            bspline_tensor_first_derivative(latent.as_matrix().view(), &knot_views, &degrees)?;
-        let jet = latent.design_gradient_wrt_t_dispatch(
-            crate::latent::InputLocationDerivative::Jet(raw_jet.view()),
-        )?;
-        Self::from_jet(latent, jet, ident_transform)
-    }
-
-    pub fn new_pca(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        basis_matrix: Arc<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        if latent.latent_dim() != basis_matrix.nrows() {
-            crate::bail_dim_basis!(
-                "LatentCoordDesignDerivative Pca dimension mismatch: latent d={} basis rows={}",
-                latent.latent_dim(),
-                basis_matrix.nrows()
-            );
-        }
-        let mut jet =
-            Array3::<f64>::zeros((latent.n_obs(), basis_matrix.ncols(), basis_matrix.nrows()));
-        for row in 0..latent.n_obs() {
-            for axis in 0..basis_matrix.nrows() {
-                for col in 0..basis_matrix.ncols() {
-                    jet[[row, col, axis]] = basis_matrix[[axis, col]];
-                }
-            }
-        }
-        Self::from_jet(latent, jet, None)
-    }
-
-    pub(crate) fn from_jet(
-        latent: Arc<crate::latent::LatentCoordValues>,
-        jet: Array3<f64>,
-        ident_transform: Option<Array2<f64>>,
-    ) -> Result<Self, BasisError> {
-        if jet.shape()[0] != latent.n_obs() || jet.shape()[2] != latent.latent_dim() {
-            crate::bail_dim_basis!(
-                "LatentCoordDesignDerivative jet shape {:?} does not match latent shape ({}, {}, {})",
-                jet.shape(),
-                latent.n_obs(),
-                jet.shape()[1],
-                latent.latent_dim()
-            );
-        }
-        if let Some(z) = ident_transform.as_ref()
-            && z.nrows() != jet.shape()[1]
-        {
-            crate::bail_dim_basis!(
-                "LatentCoordDesignDerivative identifiability transform has {} rows but derivative jet has {} basis columns",
-                z.nrows(),
-                jet.shape()[1]
-            );
-        }
-        Ok(Self::from_local_design_jacobian_provider(Arc::new(
-            JetLatentCoordLocalDesignJacobian {
-                latent,
-                jet: Arc::new(jet),
-                ident_transform,
-            },
-        )))
-    }
-
-    pub(crate) fn n_data(&self) -> usize {
-        self.provider.n_data()
-    }
-
-    pub(crate) fn latent_dim(&self) -> usize {
-        self.provider.latent_dim()
-    }
-
-    pub fn n_axes(&self) -> usize {
-        self.provider.n_axes()
-    }
-
-    pub fn p_out(&self) -> usize {
-        self.provider.p_out()
-    }
-}
-
-/// Refuse a latent-coordinate kernel whose design row has no gradient at a
-/// center collision.
-///
-/// Latent rows move freely during the joint REML search, and data-derived
-/// centers start on latent rows, so `t = c` is reachable. A kernel with a cone
-/// point at the center (`φ'(0⁺) ≠ 0`) makes the criterion non-differentiable in
-/// `t` there, which no gradient-based latent search can price. The refusal
-/// happens here, when the operator is built, instead of as a panic in the middle
-/// of an outer evaluation.
-fn refuse_latent_kernel_without_collision_gradient(
-    radial_kind: &RadialScalarKind,
-    latent_dim: usize,
-) -> Result<(), BasisError> {
-    if radial_kind.design_gradient_vanishes_at_collision() {
-        return Ok(());
-    }
-    Err(BasisError::DegenerateAtCollision {
-        kernel: "latent-coordinate radial kernel",
-        dim: latent_dim,
-        m: 0.0,
-        message: "this kernel has a cone point at every center (φ'(0⁺) ≠ 0), so the design \
-                  has no gradient in a latent coordinate that reaches a center; choose a kernel \
-                  that is C¹ at the origin (Matérn ν ≥ 3/2, or a Duchon/polyharmonic order with \
-                  2m − d > 1)",
-    })
-}
-
-impl RadialLatentCoordLocalDesignJacobian {
-    pub(crate) fn project_and_pad(
-        &self,
-        raw_knot: &Array1<f64>,
-        raw_poly: &Array1<f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        let constrained = match &self.ident_transform {
-            Some(z) => z.t().dot(raw_knot),
-            None => raw_knot.clone(),
-        };
-        let mut padded = Array1::<f64>::zeros(constrained.len() + self.n_poly);
-        padded
-            .slice_mut(s![..constrained.len()])
-            .assign(&constrained);
-        if self.n_poly > 0 {
-            padded.slice_mut(s![constrained.len()..]).assign(raw_poly);
-        }
-        Ok(match &self.full_ident_transform {
-            Some(zf) => zf.t().dot(&padded),
-            None => padded,
-        })
-    }
-
-    pub(crate) fn kernel_axis_scalar(
-        &self,
-        row: usize,
-        center: usize,
-        axis: usize,
-    ) -> Result<f64, BasisError> {
-        // `centers` and the kernel range are standardized; the latent values
-        // the optimizer moves are raw. Standardize `t` before forming the
-        // radius so all three meet in one frame (#2643).
-        let t_row = self.latent.row(row);
-        let reciprocal = self.input_scale.reciprocal();
-        let mut r2 = 0.0_f64;
-        for a in 0..self.latent.latent_dim() {
-            let delta = t_row[a] * reciprocal - self.centers[[center, a]];
-            r2 += delta * delta;
-        }
-        let r = r2.sqrt();
-        if r == 0.0 {
-            // At a center collision the axis component q · s_axis has norm
-            // |φ'(r)|, so it tends to 0 whenever φ'(0⁺) = 0, even for kernels
-            // whose q = φ'/r itself diverges (r² log r). Only a kernel with a
-            // cone point at the center (φ'(0⁺) ≠ 0) has no gradient there.
-            if self.radial_kind.design_gradient_vanishes_at_collision() {
-                return Ok(0.0);
-            }
-            return Err(BasisError::DegenerateAtCollision {
-                kernel: "RadialScalarKind (design axis)",
-                dim: self.latent.latent_dim(),
-                m: 0.0,
-                message: "the kernel has a cone point at the center (φ'(0⁺) ≠ 0), so the \
-                          design row has no gradient in the latent coordinate at a center \
-                          collision",
-            });
-        }
-        let (_, q, _) = self.radial_kind.eval_design_triplet(r)?;
-        // d/dt α·phi(||t/sigma - c||) = α · q · (t/sigma - c)_axis · (1/sigma):
-        // the axis component is standardized like the radius, the trailing
-        // `reciprocal` is the chain factor for the standardization itself, and
-        // `α` is the kernel chart the shipped design carries (gam#979).
-        Ok(self.chart_scale
-            * q
-            * (t_row[axis] * reciprocal - self.centers[[center, axis]])
-            * reciprocal)
-    }
-
-    pub(crate) fn polynomial_axis_values(&self, row: usize, axis: usize) -> Array1<f64> {
-        let Some(order) = self.polynomial_order else {
-            return Array1::<f64>::zeros(self.n_poly);
-        };
-        let max_degree = match order {
-            DuchonNullspaceOrder::Zero => 0usize,
-            DuchonNullspaceOrder::Linear => 1usize,
-            DuchonNullspaceOrder::Degree(k) => k,
-        };
-        // The realized polynomial block is built on the STANDARDIZED
-        // coordinates, and its constraint nullspace was built on standardized
-        // centers, so the monomials must be evaluated at `t/sigma` and carry
-        // the same `1/sigma` chain factor as the kernel block (#2643).
-        let t_row = self.latent.row(row);
-        let reciprocal = self.input_scale.reciprocal();
-        let exponents = monomial_exponents(self.latent.latent_dim(), max_degree);
-        let mut out = Array1::<f64>::zeros(exponents.len());
-        for (col, alpha) in exponents.iter().enumerate() {
-            let a_axis = alpha[axis];
-            if a_axis == 0 {
-                continue;
-            }
-            let mut value = a_axis as f64 * reciprocal;
-            for a in 0..self.latent.latent_dim() {
-                let exp_a = if a == axis { a_axis - 1 } else { alpha[a] };
-                if exp_a != 0 {
-                    value *= (t_row[a] * reciprocal).powi(exp_a as i32);
-                }
-            }
-            out[col] = value;
-        }
-        out
-    }
-}
-
-impl JetLatentCoordLocalDesignJacobian {
-    pub(crate) fn project_jet(&self, raw_knot: &Array1<f64>) -> Result<Array1<f64>, BasisError> {
-        Ok(match &self.ident_transform {
-            Some(z) => z.t().dot(raw_knot),
-            None => raw_knot.clone(),
-        })
-    }
-}
-
-impl LocalDesignJacobianProvider for LatentCoordDesignDerivative {
-    fn n_data(&self) -> usize {
-        self.provider.n_data()
-    }
-
-    fn latent_dim(&self) -> usize {
-        self.provider.latent_dim()
-    }
-
-    fn n_axes(&self) -> usize {
-        self.provider.n_axes()
-    }
-
-    fn p_out(&self) -> usize {
-        self.provider.p_out()
-    }
-
-    fn local_design_jacobian_row(
-        &self,
-        row: usize,
-        axis: usize,
-    ) -> Result<Array1<f64>, BasisError> {
-        self.provider.local_design_jacobian_row(row, axis)
-    }
-}
-
-impl LocalDesignJacobianProvider for RadialLatentCoordLocalDesignJacobian {
-    fn n_data(&self) -> usize {
-        self.latent.n_obs()
-    }
-
-    fn latent_dim(&self) -> usize {
-        self.latent.latent_dim()
-    }
-
-    fn n_axes(&self) -> usize {
-        self.latent.len()
-    }
-
-    fn p_out(&self) -> usize {
-        Self::p_out(self)
-    }
-
-    fn local_design_jacobian_row(
-        &self,
-        row: usize,
-        axis: usize,
-    ) -> Result<Array1<f64>, BasisError> {
-        let mut raw_knot = Array1::<f64>::zeros(self.centers.nrows());
-        for center in 0..self.centers.nrows() {
-            raw_knot[center] = self.kernel_axis_scalar(row, center, axis)?;
-        }
-        let raw_poly = self.polynomial_axis_values(row, axis);
-        self.project_and_pad(&raw_knot, &raw_poly)
-    }
-}
-
-impl LocalDesignJacobianProvider for JetLatentCoordLocalDesignJacobian {
-    fn n_data(&self) -> usize {
-        self.latent.n_obs()
-    }
-
-    fn latent_dim(&self) -> usize {
-        self.latent.latent_dim()
-    }
-
-    fn n_axes(&self) -> usize {
-        self.latent.len()
-    }
-
-    fn p_out(&self) -> usize {
-        Self::p_out(self)
-    }
-
-    fn local_design_jacobian_row(
-        &self,
-        row: usize,
-        axis: usize,
-    ) -> Result<Array1<f64>, BasisError> {
-        let mut raw_knot = Array1::<f64>::zeros(self.jet.shape()[1]);
-        for basis_col in 0..self.jet.shape()[1] {
-            raw_knot[basis_col] = self.jet[[row, basis_col, axis]];
-        }
-        self.project_jet(&raw_knot)
-    }
-}
 
 impl ImplicitDesignPsiDerivative {
     /// Construct from pre-computed radial jet scalars.
@@ -1142,7 +447,6 @@ impl ImplicitDesignPsiDerivative {
             chart_first: Vec::new(),
             chart_second: Array2::<f64>::zeros((0, 0)),
             row_projection: None,
-            axis_combinations: None,
             logarithmic_correction: None,
         }
     }
@@ -1191,44 +495,19 @@ impl ImplicitDesignPsiDerivative {
         self
     }
 
-    /// `g_a = c + L_a` for an EXPOSED axis: the raw scaling-law share plus the
-    /// chart's first log-jet, combined linearly across raw axes when the
-    /// exposed axis is a combination.
+    /// `g_a = c + L_a`: the raw scaling-law share plus the chart's first log-jet.
     #[inline]
     pub(crate) fn effective_share(&self, axis: usize) -> f64 {
-        let raw_share =
-            |raw: usize| self.psi_scale_share + self.chart_first.get(raw).copied().unwrap_or(0.0);
-        match self.axis_combinations.as_ref() {
-            Some(_) => self
-                .transformed_axis_combination(axis)
-                .iter()
-                .map(|(raw, coeff)| coeff * raw_share(*raw))
-                .sum(),
-            None => raw_share(axis),
-        }
+        self.psi_scale_share + self.chart_first.get(axis).copied().unwrap_or(0.0)
     }
 
-    /// `Λ_ab` for an EXPOSED axis pair (zero without a chart), bilinear across
-    /// raw axes when the exposed axes are combinations.
+    /// `Λ_ab` for an axis pair (zero without a chart).
     #[inline]
     pub(crate) fn chart_lambda(&self, axis_a: usize, axis_b: usize) -> f64 {
         if self.chart_second.is_empty() {
             return 0.0;
         }
-        match self.axis_combinations.as_ref() {
-            Some(_) => {
-                let combo_a = self.transformed_axis_combination(axis_a);
-                let combo_b = self.transformed_axis_combination(axis_b);
-                let mut total = 0.0;
-                for (raw_a, coeff_a) in combo_a {
-                    for (raw_b, coeff_b) in combo_b {
-                        total += coeff_a * coeff_b * self.chart_second[[*raw_a, *raw_b]];
-                    }
-                }
-                total
-            }
-            None => self.chart_second[[axis_a, axis_b]],
-        }
+        self.chart_second[[axis_a, axis_b]]
     }
 
     /// Construct a streaming operator that recomputes (q, t, s_a) on the fly
@@ -1284,7 +563,6 @@ impl ImplicitDesignPsiDerivative {
             chart_first: Vec::new(),
             chart_second: Array2::<f64>::zeros((0, 0)),
             row_projection: None,
-            axis_combinations: None,
             logarithmic_correction: None,
         }
     }
@@ -1335,7 +613,6 @@ impl ImplicitDesignPsiDerivative {
             chart_first: Vec::new(),
             chart_second: Array2::<f64>::zeros((0, 0)),
             row_projection: None,
-            axis_combinations: None,
             logarithmic_correction: None,
         }
     }
@@ -1353,9 +630,7 @@ impl ImplicitDesignPsiDerivative {
 
     /// Number of axes (D).
     pub fn n_axes(&self) -> usize {
-        self.axis_combinations
-            .as_ref()
-            .map_or(self.n_axes, Vec::len)
+        self.n_axes
     }
 
     /// Whether this operator is wired up by a basis whose large-scale path
@@ -1394,27 +669,6 @@ impl ImplicitDesignPsiDerivative {
         } else {
             self.p_after_pad()
         }
-    }
-
-    pub fn append_full_transform(mut self, transform: &Array2<f64>) -> Result<Self, BasisError> {
-        if self.row_projection.is_some() {
-            return Err(BasisError::InvalidInput(
-                "implicit psi coefficient transforms must be composed before the fixed row-space projector is installed"
-                    .to_string(),
-            ));
-        }
-        if transform.nrows() != self.p_out() {
-            crate::bail_dim_basis!(
-                "implicit psi derivative transform has {} rows but operator has {} output columns",
-                transform.nrows(),
-                self.p_out()
-            );
-        }
-        self.full_ident_transform = Some(match self.full_ident_transform.take() {
-            Some(existing) => fast_ab(&existing, transform),
-            None => transform.clone(),
-        });
-        Ok(self)
     }
 
     /// Compose the finished coefficient-space derivative operator with a fixed
@@ -1915,34 +1169,6 @@ impl ImplicitDesignPsiDerivative {
             self.n,
             "implicit psi first transpose row-adjoint length mismatch"
         );
-        if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g = self.effective_share(axis);
-                let raw = self.streaming_accumulate_knot_vector(v, |phi, q, _, sb| {
-                    let s_combo = combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    Self::first_kernel_value(scale, phi, q, s_combo, g)
-                })?;
-                return Ok(raw);
-            }
-            let scale = self.chart_scale;
-            let g = self.effective_share(axis);
-            let raw = self.accumulate_knot_vector(v, |idx| {
-                let s_combo = self.transformed_combo_axis_value_materialized(idx, combo);
-                Self::first_kernel_value(
-                    scale,
-                    self.phi_values[idx],
-                    self.q_values[idx],
-                    s_combo,
-                    g,
-                )
-            });
-            return Ok(raw);
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g = self.effective_share(axis);
@@ -1997,78 +1223,6 @@ impl ImplicitDesignPsiDerivative {
             "implicit psi first forward coefficient length mismatch"
         );
         let u_knot = self.unproject(u);
-        if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g = self.effective_share(axis);
-                return self.streaming_forward_mul(&u_knot, |phi, q, _, sb| {
-                    let s_combo = combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    Self::first_kernel_value(scale, phi, q, s_combo, g)
-                });
-            }
-            let n = self.n;
-            let k = self.n_knots;
-            let scale = self.chart_scale;
-            let g = self.effective_share(axis);
-            if n >= IMPLICIT_MATVEC_PAR_THRESHOLD {
-                let mut result = Array1::<f64>::zeros(n);
-                let n_chunks = n.div_ceil(IMPLICIT_MATVEC_CHUNK_SIZE);
-                let chunk_results: Vec<(usize, Vec<f64>)> = (0..n_chunks)
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * IMPLICIT_MATVEC_CHUNK_SIZE;
-                        let end = (start + IMPLICIT_MATVEC_CHUNK_SIZE).min(n);
-                        let mut local = vec![0.0; end - start];
-                        for i in start..end {
-                            let base = i * k;
-                            let mut val = 0.0;
-                            for j in 0..k {
-                                let idx = base + j;
-                                let s_combo =
-                                    self.transformed_combo_axis_value_materialized(idx, combo);
-                                val += Self::first_kernel_value(
-                                    scale,
-                                    self.phi_values[idx],
-                                    self.q_values[idx],
-                                    s_combo,
-                                    g,
-                                ) * u_knot[j];
-                            }
-                            local[i - start] = val;
-                        }
-                        (start, local)
-                    })
-                    .collect();
-                for (start, vals) in chunk_results {
-                    for (offset, &v) in vals.iter().enumerate() {
-                        result[start + offset] = v;
-                    }
-                }
-                return Ok(result);
-            }
-            let mut result = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                let base = i * k;
-                let mut val = 0.0;
-                for j in 0..k {
-                    let idx = base + j;
-                    let s_combo = self.transformed_combo_axis_value_materialized(idx, combo);
-                    val += Self::first_kernel_value(
-                        scale,
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        s_combo,
-                        g,
-                    ) * u_knot[j];
-                }
-                result[i] = val;
-            }
-            return Ok(result);
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g = self.effective_share(axis);
@@ -2171,45 +1325,6 @@ impl ImplicitDesignPsiDerivative {
             self.n,
             "implicit psi second diagonal transpose row-adjoint length mismatch"
         );
-        if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g = self.effective_share(axis);
-                let lam = self.chart_lambda(axis, axis);
-                let raw = self.streaming_accumulate_knot_vector(v, |phi, q, t, sb| {
-                    let s_combo = combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let overlap_s = Self::transformed_combo_overlap_streaming(combo, combo, sb);
-                    Self::second_kernel_value(
-                        scale, phi, q, t, s_combo, s_combo, overlap_s, g, g, lam,
-                    )
-                })?;
-                return Ok(self.project_and_pad(&raw));
-            }
-            let scale = self.chart_scale;
-            let g = self.effective_share(axis);
-            let lam = self.chart_lambda(axis, axis);
-            let raw = self.accumulate_knot_vector(v, |idx| {
-                let s_combo = self.transformed_combo_axis_value_materialized(idx, combo);
-                let overlap_s = self.transformed_combo_overlap_materialized(idx, combo, combo);
-                Self::second_kernel_value(
-                    scale,
-                    self.phi_values[idx],
-                    self.q_values[idx],
-                    self.t_values[idx],
-                    s_combo,
-                    s_combo,
-                    overlap_s,
-                    g,
-                    g,
-                    lam,
-                )
-            });
-            return Ok(self.project_and_pad(&raw));
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g = self.effective_share(axis);
@@ -2276,51 +1391,6 @@ impl ImplicitDesignPsiDerivative {
             self.n,
             "implicit psi second cross transpose row-adjoint length mismatch"
         );
-        if self.axis_combinations.is_some() {
-            let combo_d = self.transformed_axis_combination(axis_d);
-            let combo_e = self.transformed_axis_combination(axis_e);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g_d = self.effective_share(axis_d);
-                let g_e = self.effective_share(axis_e);
-                let lam = self.chart_lambda(axis_d, axis_e);
-                let raw = self.streaming_accumulate_knot_vector(v, |phi, q, t, sb| {
-                    let s_d = combo_d
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let s_e = combo_e
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let overlap_s = Self::transformed_combo_overlap_streaming(combo_d, combo_e, sb);
-                    Self::second_kernel_value(scale, phi, q, t, s_d, s_e, overlap_s, g_d, g_e, lam)
-                })?;
-                return Ok(self.project_and_pad(&raw));
-            }
-            let scale = self.chart_scale;
-            let g_d = self.effective_share(axis_d);
-            let g_e = self.effective_share(axis_e);
-            let lam = self.chart_lambda(axis_d, axis_e);
-            let raw = self.accumulate_knot_vector(v, |idx| {
-                let s_d = self.transformed_combo_axis_value_materialized(idx, combo_d);
-                let s_e = self.transformed_combo_axis_value_materialized(idx, combo_e);
-                let overlap_s = self.transformed_combo_overlap_materialized(idx, combo_d, combo_e);
-                Self::second_kernel_value(
-                    scale,
-                    self.phi_values[idx],
-                    self.q_values[idx],
-                    self.t_values[idx],
-                    s_d,
-                    s_e,
-                    overlap_s,
-                    g_d,
-                    g_e,
-                    lam,
-                )
-            });
-            return Ok(self.project_and_pad(&raw));
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g_d = self.effective_share(axis_d);
@@ -2390,71 +1460,6 @@ impl ImplicitDesignPsiDerivative {
             "implicit psi second diagonal forward coefficient length mismatch"
         );
         let u_knot = self.unproject(u);
-        if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g = self.effective_share(axis);
-                let lam = self.chart_lambda(axis, axis);
-                return self.streaming_forward_mul(&u_knot, |phi, q, t, sb| {
-                    let s_combo = combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let overlap_s = Self::transformed_combo_overlap_streaming(combo, combo, sb);
-                    Self::second_kernel_value(
-                        scale, phi, q, t, s_combo, s_combo, overlap_s, g, g, lam,
-                    )
-                });
-            }
-            let n = self.n;
-            let k = self.n_knots;
-            let scale = self.chart_scale;
-            let g = self.effective_share(axis);
-            let lam = self.chart_lambda(axis, axis);
-            let compute_row = |i: usize| -> f64 {
-                let base = i * k;
-                let mut val = 0.0;
-                for j in 0..k {
-                    let idx = base + j;
-                    let s_combo = self.transformed_combo_axis_value_materialized(idx, combo);
-                    let overlap_s = self.transformed_combo_overlap_materialized(idx, combo, combo);
-                    val += Self::second_kernel_value(
-                        scale,
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        self.t_values[idx],
-                        s_combo,
-                        s_combo,
-                        overlap_s,
-                        g,
-                        g,
-                        lam,
-                    ) * u_knot[j];
-                }
-                val
-            };
-            if n >= IMPLICIT_MATVEC_PAR_THRESHOLD {
-                let n_chunks = n.div_ceil(IMPLICIT_MATVEC_CHUNK_SIZE);
-                let mut result = Array1::<f64>::zeros(n);
-                let chunk_results: Vec<(usize, Vec<f64>)> = (0..n_chunks)
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * IMPLICIT_MATVEC_CHUNK_SIZE;
-                        let end = (start + IMPLICIT_MATVEC_CHUNK_SIZE).min(n);
-                        let local: Vec<f64> = (start..end).map(compute_row).collect();
-                        (start, local)
-                    })
-                    .collect();
-                for (start, vals) in chunk_results {
-                    for (offset, &value) in vals.iter().enumerate() {
-                        result[start + offset] = value;
-                    }
-                }
-                return Ok(result);
-            }
-            return Ok(Array1::from_vec((0..n).map(compute_row).collect()));
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g = self.effective_share(axis);
@@ -2560,78 +1565,6 @@ impl ImplicitDesignPsiDerivative {
             "implicit psi second cross forward coefficient length mismatch"
         );
         let u_knot = self.unproject(u);
-        if self.axis_combinations.is_some() {
-            let combo_d = self.transformed_axis_combination(axis_d);
-            let combo_e = self.transformed_axis_combination(axis_e);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g_d = self.effective_share(axis_d);
-                let g_e = self.effective_share(axis_e);
-                let lam = self.chart_lambda(axis_d, axis_e);
-                return self.streaming_forward_mul(&u_knot, |phi, q, t, sb| {
-                    let s_d = combo_d
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let s_e = combo_e
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let overlap_s = Self::transformed_combo_overlap_streaming(combo_d, combo_e, sb);
-                    Self::second_kernel_value(scale, phi, q, t, s_d, s_e, overlap_s, g_d, g_e, lam)
-                });
-            }
-            let n = self.n;
-            let k = self.n_knots;
-            let scale = self.chart_scale;
-            let g_d = self.effective_share(axis_d);
-            let g_e = self.effective_share(axis_e);
-            let lam = self.chart_lambda(axis_d, axis_e);
-            let compute_row = |i: usize| -> f64 {
-                let base = i * k;
-                let mut val = 0.0;
-                for j in 0..k {
-                    let idx = base + j;
-                    let s_d = self.transformed_combo_axis_value_materialized(idx, combo_d);
-                    let s_e = self.transformed_combo_axis_value_materialized(idx, combo_e);
-                    let overlap_s =
-                        self.transformed_combo_overlap_materialized(idx, combo_d, combo_e);
-                    val += Self::second_kernel_value(
-                        scale,
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        self.t_values[idx],
-                        s_d,
-                        s_e,
-                        overlap_s,
-                        g_d,
-                        g_e,
-                        lam,
-                    ) * u_knot[j];
-                }
-                val
-            };
-            if n >= IMPLICIT_MATVEC_PAR_THRESHOLD {
-                let n_chunks = n.div_ceil(IMPLICIT_MATVEC_CHUNK_SIZE);
-                let mut result = Array1::<f64>::zeros(n);
-                let chunk_results: Vec<(usize, Vec<f64>)> = (0..n_chunks)
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * IMPLICIT_MATVEC_CHUNK_SIZE;
-                        let end = (start + IMPLICIT_MATVEC_CHUNK_SIZE).min(n);
-                        let local: Vec<f64> = (start..end).map(compute_row).collect();
-                        (start, local)
-                    })
-                    .collect();
-                for (start, vals) in chunk_results {
-                    for (offset, &value) in vals.iter().enumerate() {
-                        result[start + offset] = value;
-                    }
-                }
-                return Ok(result);
-            }
-            return Ok(Array1::from_vec((0..n).map(compute_row).collect()));
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g_d = self.effective_share(axis_d);
@@ -2717,47 +1650,6 @@ impl ImplicitDesignPsiDerivative {
         if self.enforces_dense_materialization_budget() {
             assert_no_dense_derivative_materialization(self.n, self.p_out(), self.n_axes());
         }
-        if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g = self.effective_share(axis);
-                return self.streaming_materialize(|phi, q, _, sb| {
-                    let s_combo = combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    Self::first_kernel_value(scale, phi, q, s_combo, g)
-                });
-            }
-            let n = self.n;
-            let k = self.n_knots;
-            let scale = self.chart_scale;
-            let g = self.effective_share(axis);
-            let mut raw = Array2::<f64>::zeros((n, k));
-            // Each row reads only its own pairs, so rows fill in parallel with
-            // the entries a sequential sweep produces. An n × 0 matrix has an
-            // empty slice, so its unit chunk size fills nothing.
-            raw.as_slice_mut()
-                .expect("a freshly allocated n × k matrix is contiguous")
-                .par_chunks_mut(k.max(1))
-                .enumerate()
-                .for_each(|(i, row)| {
-                    let base = i * k;
-                    for (j, value) in row.iter_mut().enumerate() {
-                        let idx = base + j;
-                        let s_combo = self.transformed_combo_axis_value_materialized(idx, combo);
-                        *value = Self::first_kernel_value(
-                            scale,
-                            self.phi_values[idx],
-                            self.q_values[idx],
-                            s_combo,
-                            g,
-                        );
-                    }
-                });
-            return Ok(self.project_matrix(raw));
-        }
         if self.is_streaming() {
             let scale = self.chart_scale;
             let g = self.effective_share(axis);
@@ -2770,7 +1662,6 @@ impl ImplicitDesignPsiDerivative {
         let scale = self.chart_scale;
         let g = self.effective_share(axis);
         let mut raw = Array2::<f64>::zeros((n, k));
-        // Rows fill in parallel exactly as in the combination arm above.
         raw.as_slice_mut()
             .expect("a freshly allocated n × k matrix is contiguous")
             .par_chunks_mut(k.max(1))
@@ -2805,51 +1696,6 @@ impl ImplicitDesignPsiDerivative {
         );
         if self.enforces_dense_materialization_budget() {
             assert_no_dense_derivative_materialization(self.n, self.p_out(), self.n_axes());
-        }
-        if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g = self.effective_share(axis);
-                let lam = self.chart_lambda(axis, axis);
-                return self.streaming_materialize(|phi, q, t, sb| {
-                    let s_combo = combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let overlap_s = Self::transformed_combo_overlap_streaming(combo, combo, sb);
-                    Self::second_kernel_value(
-                        scale, phi, q, t, s_combo, s_combo, overlap_s, g, g, lam,
-                    )
-                });
-            }
-            let n = self.n;
-            let k = self.n_knots;
-            let scale = self.chart_scale;
-            let g = self.effective_share(axis);
-            let lam = self.chart_lambda(axis, axis);
-            let mut raw = Array2::<f64>::zeros((n, k));
-            for i in 0..n {
-                let base = i * k;
-                for j in 0..k {
-                    let idx = base + j;
-                    let s_combo = self.transformed_combo_axis_value_materialized(idx, combo);
-                    let overlap_s = self.transformed_combo_overlap_materialized(idx, combo, combo);
-                    raw[[i, j]] = Self::second_kernel_value(
-                        scale,
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        self.t_values[idx],
-                        s_combo,
-                        s_combo,
-                        overlap_s,
-                        g,
-                        g,
-                        lam,
-                    );
-                }
-            }
-            return Ok(self.project_matrix(raw));
         }
         if self.is_streaming() {
             let scale = self.chart_scale;
@@ -2917,58 +1763,6 @@ impl ImplicitDesignPsiDerivative {
         );
         if self.enforces_dense_materialization_budget() {
             assert_no_dense_derivative_materialization(self.n, self.p_out(), self.n_axes());
-        }
-        if self.axis_combinations.is_some() {
-            let combo_d = self.transformed_axis_combination(axis_d);
-            let combo_e = self.transformed_axis_combination(axis_e);
-            if self.is_streaming() {
-                let scale = self.chart_scale;
-                let g_d = self.effective_share(axis_d);
-                let g_e = self.effective_share(axis_e);
-                let lam = self.chart_lambda(axis_d, axis_e);
-                return self.streaming_materialize(|phi, q, t, sb| {
-                    let s_d = combo_d
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let s_e = combo_e
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum();
-                    let overlap_s = Self::transformed_combo_overlap_streaming(combo_d, combo_e, sb);
-                    Self::second_kernel_value(scale, phi, q, t, s_d, s_e, overlap_s, g_d, g_e, lam)
-                });
-            }
-            let n = self.n;
-            let k = self.n_knots;
-            let scale = self.chart_scale;
-            let g_d = self.effective_share(axis_d);
-            let g_e = self.effective_share(axis_e);
-            let lam = self.chart_lambda(axis_d, axis_e);
-            let mut raw = Array2::<f64>::zeros((n, k));
-            for i in 0..n {
-                let base = i * k;
-                for j in 0..k {
-                    let idx = base + j;
-                    let s_d = self.transformed_combo_axis_value_materialized(idx, combo_d);
-                    let s_e = self.transformed_combo_axis_value_materialized(idx, combo_e);
-                    let overlap_s =
-                        self.transformed_combo_overlap_materialized(idx, combo_d, combo_e);
-                    raw[[i, j]] = Self::second_kernel_value(
-                        scale,
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        self.t_values[idx],
-                        s_d,
-                        s_e,
-                        overlap_s,
-                        g_d,
-                        g_e,
-                        lam,
-                    );
-                }
-            }
-            return Ok(self.project_matrix(raw));
         }
         if self.is_streaming() {
             let scale = self.chart_scale;
@@ -3064,7 +1858,7 @@ impl ImplicitDesignPsiDerivative {
         deriv_fn: G,
     ) -> Result<Array2<f64>, BasisError>
     where
-        G: Fn(f64, f64, f64, &[f64], usize) -> f64,
+        G: Fn(f64, f64, f64, &[f64], usize) -> f64 + Sync,
     {
         let raw = self.row_chunk_with_kernel_raw(rows, deriv_fn)?;
         Ok(self.project_matrix_rows(raw))
@@ -3081,44 +1875,46 @@ impl ImplicitDesignPsiDerivative {
         deriv_fn: G,
     ) -> Result<Array2<f64>, BasisError>
     where
-        G: Fn(f64, f64, f64, &[f64], usize) -> f64,
+        G: Fn(f64, f64, f64, &[f64], usize) -> f64 + Sync,
     {
-        let mut raw = Array2::<f64>::zeros((rows.end - rows.start, self.n_knots));
-        if let Some(st) = self.streaming.as_ref() {
-            let mut sb = vec![0.0; self.n_axes];
-            if let Some(cache) = st.ensure_triplet_cache() {
-                for (local, i) in rows.enumerate() {
-                    let base = i * self.n_knots;
-                    for j in 0..self.n_knots {
-                        let idx = base + j;
-                        st.fill_s_buf(i, j, &mut sb);
-                        raw[[local, j]] =
-                            deriv_fn(cache.phi[idx], cache.q[idx], cache.t[idx], &sb, idx);
+        let k = self.n_knots;
+        let mut raw = Array2::<f64>::zeros((rows.len(), k));
+        // Taken before the rows go parallel: the cache fills inside a `OnceLock`.
+        let streaming = self
+            .streaming
+            .as_ref()
+            .map(|state| (state, state.ensure_triplet_cache()));
+        raw.as_slice_mut()
+            .expect("a freshly allocated matrix is contiguous")
+            .par_chunks_mut(k.max(1))
+            .enumerate()
+            .try_for_each_init(
+                || vec![0.0; self.n_axes],
+                |components, (local, row)| -> Result<(), BasisError> {
+                    let i = rows.start + local;
+                    for (j, value) in row.iter_mut().enumerate() {
+                        let idx = i * k + j;
+                        *value = match streaming {
+                            None => deriv_fn(
+                                self.phi_values[idx],
+                                self.q_values[idx],
+                                self.t_values[idx],
+                                &[],
+                                idx,
+                            ),
+                            Some((state, Some(cache))) => {
+                                state.fill_s_buf(i, j, components);
+                                deriv_fn(cache.phi[idx], cache.q[idx], cache.t[idx], components, idx)
+                            }
+                            Some((state, None)) => {
+                                let (phi, q, t) = state.compute_pair(i, j, components)?;
+                                deriv_fn(phi, q, t, components, idx)
+                            }
+                        };
                     }
-                }
-            } else {
-                for (local, i) in rows.enumerate() {
-                    for j in 0..self.n_knots {
-                        let (phi, q, t) = st.compute_pair(i, j, &mut sb)?;
-                        raw[[local, j]] = deriv_fn(phi, q, t, &sb, i * self.n_knots + j);
-                    }
-                }
-            }
-        } else {
-            for (local, i) in rows.enumerate() {
-                let base = i * self.n_knots;
-                for j in 0..self.n_knots {
-                    let idx = base + j;
-                    raw[[local, j]] = deriv_fn(
-                        self.phi_values[idx],
-                        self.q_values[idx],
-                        self.t_values[idx],
-                        &[],
-                        idx,
-                    );
-                }
-            }
-        }
+                    Ok(())
+                },
+            )?;
         Ok(raw)
     }
 
@@ -3149,29 +1945,14 @@ impl ImplicitDesignPsiDerivative {
         );
         let scale = self.chart_scale;
         let g = self.effective_share(axis);
-        let mut raw = if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            self.row_chunk_with_kernel_raw(rows.clone(), |phi, q, _, sb, idx| {
-                let s_combo = if sb.is_empty() {
-                    self.transformed_combo_axis_value_materialized(idx, combo)
-                } else {
-                    combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum()
-                };
-                Self::first_kernel_value(scale, phi, q, s_combo, g)
-            })?
-        } else {
-            self.row_chunk_with_kernel_raw(rows.clone(), |phi, q, _, sb, idx| {
-                let s = if sb.is_empty() {
-                    self.axis_components[[idx, axis]]
-                } else {
-                    sb[axis]
-                };
-                Self::first_kernel_value(scale, phi, q, s, g)
-            })?
-        };
+        let mut raw = self.row_chunk_with_kernel_raw(rows.clone(), |phi, q, _, sb, idx| {
+            let s = if sb.is_empty() {
+                self.axis_components[[idx, axis]]
+            } else {
+                sb[axis]
+            };
+            Self::first_kernel_value(scale, phi, q, s, g)
+        })?;
         self.add_logarithmic_correction(ProjectedJetKey::FirstRaw(axis), rows.clone(), &mut raw);
         self.subtract_projected_row_chunk_correction(
             ProjectedJetKey::FirstRaw(axis),
@@ -3194,34 +1975,14 @@ impl ImplicitDesignPsiDerivative {
         let scale = self.chart_scale;
         let g = self.effective_share(axis);
         let lam = self.chart_lambda(axis, axis);
-        let mut chunk = if self.axis_combinations.is_some() {
-            let combo = self.transformed_axis_combination(axis);
-            self.row_chunk_with_kernel(rows.clone(), |phi, q, t, sb, idx| {
-                let s_combo = if sb.is_empty() {
-                    self.transformed_combo_axis_value_materialized(idx, combo)
-                } else {
-                    combo
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum()
-                };
-                let overlap = if sb.is_empty() {
-                    self.transformed_combo_overlap_materialized(idx, combo, combo)
-                } else {
-                    Self::transformed_combo_overlap_streaming(combo, combo, sb)
-                };
-                Self::second_kernel_value(scale, phi, q, t, s_combo, s_combo, overlap, g, g, lam)
-            })?
-        } else {
-            self.row_chunk_with_kernel(rows.clone(), |phi, q, t, sb, idx| {
-                let s = if sb.is_empty() {
-                    self.axis_components[[idx, axis]]
-                } else {
-                    sb[axis]
-                };
-                Self::second_kernel_value(scale, phi, q, t, s, s, s, g, g, lam)
-            })?
-        };
+        let mut chunk = self.row_chunk_with_kernel(rows.clone(), |phi, q, t, sb, idx| {
+            let s = if sb.is_empty() {
+                self.axis_components[[idx, axis]]
+            } else {
+                sb[axis]
+            };
+            Self::second_kernel_value(scale, phi, q, t, s, s, s, g, g, lam)
+        })?;
         self.add_logarithmic_correction(
             ProjectedJetKey::SecondDiagonal(axis),
             rows.clone(),
@@ -3259,48 +2020,19 @@ impl ImplicitDesignPsiDerivative {
         let g_d = self.effective_share(axis_d);
         let g_e = self.effective_share(axis_e);
         let lam = self.chart_lambda(axis_d, axis_e);
-        let mut chunk = if self.axis_combinations.is_some() {
-            let combo_d = self.transformed_axis_combination(axis_d);
-            let combo_e = self.transformed_axis_combination(axis_e);
-            self.row_chunk_with_kernel(rows.clone(), |phi, q, t, sb, idx| {
-                let s_d = if sb.is_empty() {
-                    self.transformed_combo_axis_value_materialized(idx, combo_d)
-                } else {
-                    combo_d
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum()
-                };
-                let s_e = if sb.is_empty() {
-                    self.transformed_combo_axis_value_materialized(idx, combo_e)
-                } else {
-                    combo_e
-                        .iter()
-                        .map(|(raw_axis, coeff)| coeff * sb[*raw_axis])
-                        .sum()
-                };
-                let overlap = if sb.is_empty() {
-                    self.transformed_combo_overlap_materialized(idx, combo_d, combo_e)
-                } else {
-                    Self::transformed_combo_overlap_streaming(combo_d, combo_e, sb)
-                };
-                Self::second_kernel_value(scale, phi, q, t, s_d, s_e, overlap, g_d, g_e, lam)
-            })?
-        } else {
-            self.row_chunk_with_kernel(rows.clone(), |phi, q, t, sb, idx| {
-                let sd = if sb.is_empty() {
-                    self.axis_components[[idx, axis_d]]
-                } else {
-                    sb[axis_d]
-                };
-                let se = if sb.is_empty() {
-                    self.axis_components[[idx, axis_e]]
-                } else {
-                    sb[axis_e]
-                };
-                Self::second_kernel_value(scale, phi, q, t, sd, se, 0.0, g_d, g_e, lam)
-            })?
-        };
+        let mut chunk = self.row_chunk_with_kernel(rows.clone(), |phi, q, t, sb, idx| {
+            let sd = if sb.is_empty() {
+                self.axis_components[[idx, axis_d]]
+            } else {
+                sb[axis_d]
+            };
+            let se = if sb.is_empty() {
+                self.axis_components[[idx, axis_e]]
+            } else {
+                sb[axis_e]
+            };
+            Self::second_kernel_value(scale, phi, q, t, sd, se, 0.0, g_d, g_e, lam)
+        })?;
         self.add_logarithmic_correction(
             ProjectedJetKey::SecondCross(axis_d, axis_e),
             rows.clone(),
@@ -3342,62 +2074,6 @@ impl ImplicitDesignPsiDerivative {
         Ok(())
     }
 
-    pub(crate) fn transformed_axis_combination(&self, axis: usize) -> &[(usize, f64)] {
-        self.axis_combinations
-            .as_ref()
-            .expect("transformed axis combinations")
-            .get(axis)
-            .map(Vec::as_slice)
-            .expect("transformed axis index")
-    }
-
-    #[inline]
-    pub(crate) fn transformed_combo_axis_value_materialized(
-        &self,
-        idx: usize,
-        combo: &[(usize, f64)],
-    ) -> f64 {
-        combo
-            .iter()
-            .map(|(raw_axis, coeff)| coeff * self.axis_components[[idx, *raw_axis]])
-            .sum()
-    }
-
-    #[inline]
-    pub(crate) fn transformed_combo_overlap_streaming(
-        combo_left: &[(usize, f64)],
-        combo_right: &[(usize, f64)],
-        sb: &[f64],
-    ) -> f64 {
-        let mut overlap = 0.0;
-        for &(left_axis, left_coeff) in combo_left {
-            for &(right_axis, right_coeff) in combo_right {
-                if left_axis == right_axis {
-                    overlap += left_coeff * right_coeff * sb[left_axis];
-                }
-            }
-        }
-        overlap
-    }
-
-    #[inline]
-    pub(crate) fn transformed_combo_overlap_materialized(
-        &self,
-        idx: usize,
-        combo_left: &[(usize, f64)],
-        combo_right: &[(usize, f64)],
-    ) -> f64 {
-        let mut overlap = 0.0;
-        for &(left_axis, left_coeff) in combo_left {
-            for &(right_axis, right_coeff) in combo_right {
-                if left_axis == right_axis {
-                    overlap += left_coeff * right_coeff * self.axis_components[[idx, left_axis]];
-                }
-            }
-        }
-        overlap
-    }
-
     /// One first-order kernel-derivative scalar under the chart:
     /// `scale · (q·s + g·φ)` with `g = c + L_a` (gam#979).
     /// A negative `s` is the unambiguous exact-collision marker installed by
@@ -3416,8 +2092,7 @@ impl ImplicitDesignPsiDerivative {
     /// `scale · (t s_a s_b + 2 q·overlap + q (g_b s_a + g_a s_b) + (g_a g_b + Λ_ab) φ)`
     /// — the raw chain rule with the chart's first jets folded into the
     /// effective shares and its second jet as the extra `Λ_ab φ` term
-    /// (gam#979). `overlap` is `s_a` on the diagonal of raw axes and the
-    /// combination overlap otherwise.
+    /// (gam#979). `overlap` is `s_a` on the diagonal and zero otherwise.
     #[inline]
     pub(crate) fn second_kernel_value(
         scale: f64,
@@ -3643,8 +2318,6 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
         return Ok(AnisoBasisPsiDerivatives {
             design_first: Vec::new(),
             design_second_diag: Vec::new(),
-            design_second_cross: Vec::new(),
-            design_second_cross_pairs: Vec::new(),
             penalties_first: vec![Vec::new(); dim],
             penalties_second_diag: vec![Vec::new(); dim],
             penalties_cross_pairs: Vec::new(),
@@ -3692,34 +2365,11 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
     // One set of per-axis scales for the whole sweep (the per-pair form
     // recomputed `d` exponentials and allocated per pair).
     let aniso_scales = aniso_axis_scales(eta);
-    let profile = if nk >= RADIAL_PROFILE_MIN_PAIRS {
-        let mut r_lo = f64::INFINITY;
-        let mut r_hi = 0.0_f64;
-        let mut drb = vec![0.0; dim];
-        let mut cb = vec![0.0; dim];
-        for i in 0..n {
-            for a in 0..dim {
-                drb[a] = data[[i, a]];
-            }
-            for j in 0..k {
-                for a in 0..dim {
-                    cb[a] = centers[[j, a]];
-                }
-                let r = aniso_distance_with_scales(&drb, &cb, &aniso_scales);
-                if r > 0.0 {
-                    r_lo = r_lo.min(r);
-                    r_hi = r_hi.max(r);
-                }
-            }
-        }
-        if r_lo.is_finite() && r_hi > r_lo {
-            radial_profile::RadialProfile::build(&radial_kind, r_lo, r_hi)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let profile = radial_profile::RadialProfile::for_sweep(&radial_kind, nk, || {
+        radial_profile::par_radius_range(n, k, |i, j| {
+            aniso_distance_rows_with_scales(data, i, centers, j, &aniso_scales)
+        })
+    });
     {
         let pp = SendPtr(phi_values.as_mut_ptr());
         let qp = SendPtr(q_values.as_mut_ptr());
@@ -3829,8 +2479,6 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
         return Ok(AnisoBasisPsiDerivatives {
             design_first: Vec::new(),
             design_second_diag: Vec::new(),
-            design_second_cross: Vec::new(),
-            design_second_cross_pairs: Vec::new(),
             penalties_first: vec![Vec::new(); dim],
             penalties_second_diag: vec![Vec::new(); dim],
             penalties_cross_pairs: Vec::new(),
@@ -3849,8 +2497,6 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first: vec![Vec::new(); dim],
         penalties_second_diag: vec![Vec::new(); dim],
         penalties_cross_pairs: Vec::new(),
@@ -3859,25 +2505,20 @@ pub(crate) fn build_aniso_design_psi_derivatives_shared(
     })
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ScalarDesignPsiDerivatives {
-    pub(crate) design_first: Array2<f64>,
-    pub(crate) design_second_diag: Array2<f64>,
-    pub(crate) implicit_operator: Option<ImplicitDesignPsiDerivative>,
-}
-
+/// The design derivatives along one scalar `ψ = log κ`, as an operator that keeps
+/// `(φ, q, t)` of every pair in memory, or recomputes them when they do not fit.
+/// Whoever wants the `n × p` matrices asks it for them.
 pub(crate) fn build_scalar_design_psi_derivatives_shared(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
     fixed_eta: Option<&[f64]>,
-    p_final: usize,
     ident_transform: Option<Array2<f64>>,
     full_ident_transform: Option<Array2<f64>>,
     n_poly: usize,
     radial_kind: RadialScalarKind,
     psi_scale_share: f64,
     chart: DesignKernelChart,
-) -> Result<ScalarDesignPsiDerivatives, BasisError> {
+) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let n = data.nrows();
     let k = centers.nrows();
     let dim = data.ncols();
@@ -3899,12 +2540,7 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
     )?;
 
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let force_operator = radial_kind.is_duchon_family();
-    let dense_derivatives_exceed_budget =
-        should_use_implicit_operators_with_policy(n, p_final, 1, &policy);
-    let operator_only = force_operator || dense_derivatives_exceed_budget;
-    let cache_radial_components = should_cache_implicit_radial_components(n, k, 1, &policy);
-    if operator_only && !cache_radial_components {
+    if !should_cache_implicit_radial_components(n, k, 1, &policy) {
         let metric_eta = fixed_eta
             .map(|eta| eta.to_vec())
             .unwrap_or_else(|| vec![0.0; dim]);
@@ -3918,12 +2554,7 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
             n_poly,
         )
         .with_psi_scale_share(psi_scale_share);
-        let op = install_design_chart(op, &chart_jets);
-        return Ok(ScalarDesignPsiDerivatives {
-            design_first: Array2::<f64>::zeros((0, 0)),
-            design_second_diag: Array2::<f64>::zeros((0, 0)),
-            implicit_operator: Some(op),
-        });
+        return Ok(install_design_chart(op, &chart_jets));
     }
 
     let nk = n.checked_mul(k).ok_or_else(|| {
@@ -3937,42 +2568,19 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
     let cs = IMPLICIT_MATVEC_CHUNK_SIZE;
     let nc = n.div_ceil(cs);
     let first_err: std::sync::Mutex<Option<BasisError>> = std::sync::Mutex::new(None);
-    // Same certified radial-profile amortization as the per-axis sweep
-    // above: one distance-only pre-pass for the radius range, one profile
-    // build, Clenshaw per pair, exact fallback out of range (#979).
     let fixed_scales: Option<Vec<f64>> = fixed_eta.map(aniso_axis_scales);
-    let pair_r = |i: usize, j: usize, drb: &mut [f64], cb: &mut [f64]| -> f64 {
-        if let Some(scales) = fixed_scales.as_deref() {
-            for a in 0..dim {
-                drb[a] = data[[i, a]];
-                cb[a] = centers[[j, a]];
-            }
-            aniso_distance_with_scales(drb, cb, scales)
-        } else {
-            stable_euclidean_norm((0..dim).map(|a| data[[i, a]] - centers[[j, a]]))
-        }
-    };
-    let profile = if nk >= RADIAL_PROFILE_MIN_PAIRS {
-        let mut r_lo = f64::INFINITY;
-        let mut r_hi = 0.0_f64;
-        let mut drb = vec![0.0; dim];
-        let mut cb = vec![0.0; dim];
-        for i in 0..n {
-            for j in 0..k {
-                let r = pair_r(i, j, &mut drb, &mut cb);
-                if r > 0.0 {
-                    r_lo = r_lo.min(r);
-                    r_hi = r_hi.max(r);
-                }
-            }
-        }
-        if r_lo.is_finite() && r_hi > r_lo {
-            radial_profile::RadialProfile::build(&radial_kind, r_lo, r_hi)
-        } else {
-            None
-        }
-    } else {
+    // The low-dimensional hybrid Duchon carriers are exact per pair, so the sweep
+    // below would not read a profile.
+    let exact_scalar_carrier = radial_kind.uses_algebraic_per_axis_collision_carrier();
+    let profile = if exact_scalar_carrier {
         None
+    } else {
+        radial_profile::RadialProfile::for_sweep(&radial_kind, nk, || {
+            radial_profile::par_radius_range(n, k, |i, j| match fixed_scales.as_deref() {
+                Some(scales) => aniso_distance_rows_with_scales(data, i, centers, j, scales),
+                None => euclidean_distance_rows(data, i, centers, j),
+            })
+        })
     };
     {
         let pp = SendPtr(phi_values.as_mut_ptr());
@@ -3981,15 +2589,6 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
         let ap = SendPtr(axis_components.as_mut_ptr());
         let ferr = &first_err;
         let profile_ref = profile.as_ref();
-        let exact_scalar_carrier = matches!(
-            radial_kind,
-            RadialScalarKind::Duchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } if !duchon_hybrid_stable_integral_applies(p_order, s_order, dim)
-        );
         (0..nc).into_par_iter().for_each(move |ci| {
             let start = ci * cs;
             let end = start.saturating_add(cs).min(n);
@@ -4069,21 +2668,7 @@ pub(crate) fn build_scalar_design_psi_derivatives_shared(
         1,
     )
     .with_psi_scale_share(psi_scale_share);
-    let op = install_design_chart(op, &chart_jets);
-
-    if operator_only {
-        return Ok(ScalarDesignPsiDerivatives {
-            design_first: Array2::<f64>::zeros((0, 0)),
-            design_second_diag: Array2::<f64>::zeros((0, 0)),
-            implicit_operator: Some(op),
-        });
-    }
-
-    Ok(ScalarDesignPsiDerivatives {
-        design_first: op.materialize_first(0)?,
-        design_second_diag: op.materialize_second_diag(0)?,
-        implicit_operator: Some(op),
-    })
+    Ok(install_design_chart(op, &chart_jets))
 }
 
 #[cfg(test)]
@@ -4121,7 +2706,7 @@ mod fixed_row_space_value_tests {
             .project_matrix_in_place(&mut expected)
             .expect("dense projection");
         let correction = projector
-            .row_space_correction(&DesignMatrix::from(value.clone()), "unit value")
+            .row_space_correction(&DesignMatrix::from(value.clone()))
             .expect("row-space correction");
         let reconstructed = &value - &constraint.dot(&correction);
         let scale = frobenius(&expected).max(1.0);

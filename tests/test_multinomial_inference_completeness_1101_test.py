@@ -48,7 +48,7 @@ def _fit():
 
 def test_confidence_interval_returns_sane_bounds() -> None:
     model, df = _fit()
-    pred = model.predict(df, interval="confidence", level=0.95)
+    pred = model.predict(df, interval=0.95)
     k = len(model.classes_)
     n = len(df)
     assert pred.mean.shape == (n, k)
@@ -65,6 +65,9 @@ def test_confidence_interval_returns_sane_bounds() -> None:
     assert np.all(lo <= mean + 1e-9) and np.all(hi >= mean - 1e-9)
     # Mean rows still sum to 1.
     assert np.allclose(mean.sum(axis=1), 1.0, atol=1e-6)
+    assert pred.declined == [None] * n
+    assert pred.covariance_source in ("conditional", "smoothing-corrected")
+    assert (pred.classes, pred.level) == (model.classes_, 0.95)
 
 
 def test_smooth_significance_table_is_populated() -> None:
@@ -112,15 +115,15 @@ def test_smooth_significance_table_is_populated() -> None:
 
 def test_posterior_predict_draws_sane_labels() -> None:
     model, df = _fit()
-    draws = model.posterior_predict(df, n_draws=50, seed=7)
+    draws = model.sample_replicates(df, n_draws=50, seed=7)
     assert draws.shape == (50, len(df))
     valid = set(model.classes_)
     assert set(np.unique(draws)).issubset(valid)
     # Deterministic in the seed.
-    draws2 = model.posterior_predict(df, n_draws=50, seed=7)
+    draws2 = model.sample_replicates(df, n_draws=50, seed=7)
     assert np.array_equal(draws, draws2)
     # A different seed changes the draw stream.
-    draws3 = model.posterior_predict(df, n_draws=50, seed=8)
+    draws3 = model.sample_replicates(df, n_draws=50, seed=8)
     assert not np.array_equal(draws, draws3)
     # Replicate class frequencies track the fitted mean probabilities.
     probs = np.asarray(model.predict(df), dtype=float)

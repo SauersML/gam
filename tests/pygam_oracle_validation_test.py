@@ -2,14 +2,10 @@
 
 pyGAM rejects non-finite inputs, out-of-domain responses, mismatched lengths
 and negative weights, and extrapolates a spline linearly. The same contracts
-are checked here on seeded synthetic data. The last test is the guard the
-lane requires: no oracle test may import pyGAM.
+are checked here on seeded synthetic data.
 """
 
 from __future__ import annotations
-
-import re
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -81,8 +77,6 @@ def test_column_length_mismatch_is_rejected() -> None:
     d = _data()
     with pytest.raises(Exception):
         gamfit.fit({"x": d["x"], "y": d["y"][:-1]}, "y ~ s(x)")
-    with pytest.raises(ValueError):
-        gamfit.fit_array(d["x"].reshape(-1, 1), d["y"][:-1], "y ~ s(x0)")
 
 
 # test_GAM_methods::test_input_data_after_fitting (weights)
@@ -127,14 +121,14 @@ def test_extrapolation_is_finite_and_linear(
         assert abs(curve[-1] - curve[0]) > 1e-6
 
 
-# test_utils::test_check_X_numpy2d / fit on an (n, 1) array.
-def test_fit_array_on_column_matrix_matches_table_fit() -> None:
+# test_utils::test_check_X_numpy2d
+def test_fit_on_an_array_matches_table_fit() -> None:
     d = _data()
-    ma = gamfit.fit_array(d["x"].reshape(-1, 1), d["y"], "y ~ s(x0)")
+    ma = gamfit.fit(np.column_stack([d["x"], d["y"]]), "x1 ~ s(x0)")
     mt = gamfit.fit({"x0": d["x"], "y": d["y"]}, "y ~ s(x0)")
     grid = np.linspace(0.05, 0.95, 20)
     np.testing.assert_allclose(
-        np.asarray(ma.predict_array(grid.reshape(-1, 1)), float),
+        np.asarray(ma.predict(grid.reshape(-1, 1)), float),
         np.asarray(mt.predict({"x0": grid}), float),
         rtol=1e-10,
         atol=1e-12,
@@ -150,13 +144,3 @@ def test_pandas_frame_matches_dict_input() -> None:
         np.asarray(gamfit.fit(frame, "y ~ s(x)").predict(frame), float),
         np.asarray(gamfit.fit(d, "y ~ s(x)").predict(d), float),
     )
-
-
-def test_oracle_suite_never_imports_pygam() -> None:
-    """The oracle tests carry recorded expectations; the reference library must
-    never be a test-time dependency."""
-    pattern = re.compile(r"^\s*(import\s+py" r"gam\b|from\s+py" r"gam\b)", re.MULTILINE)
-    files = sorted(Path(__file__).parent.glob("pygam_oracle_*"))
-    assert len(files) >= 5, files
-    offenders = [f.name for f in files if f.is_file() and pattern.search(f.read_text())]
-    assert offenders == []

@@ -71,10 +71,9 @@ gam_linalg::impl_reason_error_boilerplate! {
     }
 }
 
-/// Installed cross-block flex block on the runtime.
+/// The anchor correction a saved model carries.
 ///
-/// `anchor_correction` is the d × k matrix M of
-/// [`gam_identifiability::residual::ResidualBlock`], and
+/// `anchor_correction` is a d × k matrix M, and
 /// `anchor_components` = the per-anchor predict-time tags (the parent
 /// predictor uses them to rebuild `n_row` at predict-time rows). The
 /// post-residualisation row evaluator is
@@ -85,8 +84,7 @@ gam_linalg::impl_reason_error_boilerplate! {
 /// separate rotation matrix is stored on the install state.
 #[derive(Clone, Debug)]
 pub(crate) struct InstalledFlexBlock {
-    /// Anchor correction matrix `M ∈ R^{d × k}` from
-    /// `ResidualBlock::anchor_correction`. The design evaluator subtracts
+    /// Anchor correction matrix `M ∈ R^{d × k}`. The design evaluator subtracts
     /// `n_row · M` per row.
     pub anchor_correction: Array2<f64>,
     /// Per-anchor predict-time tags, in the order the anchors were stacked
@@ -167,8 +165,7 @@ pub struct DeviationRuntime {
     /// Used for constant-tail continuation outside support: the deviation
     /// saturates at this value for all z > right endpoint.
     pub(crate) right_boundary_value_row: Array1<f64>,
-    /// Cross-block installed flex block. `None` until
-    /// `install_compiled_flex_block` is called.
+    /// The anchor correction of a saved model that carries one.
     pub(crate) installed_flex_block: Option<InstalledFlexBlock>,
     /// Stacked parametric-anchor rows at training rows (n × d). Used by
     /// `design_at_training_with_residual` to rebuild `block.design` after
@@ -377,72 +374,6 @@ pub(crate) fn build_quadratic_derivative_bernstein_constraints(
 }
 
 impl DeviationRuntime {
-    /// Absorb the deviation basis into a persistent warm-start key (#3697):
-    /// every span table, the monotonicity rows and floor, the boundary row and
-    /// the installed cross-block anchor. Destructured exhaustively, so a field
-    /// added later cannot silently escape the key.
-    pub(crate) fn fingerprint_into(&self, hasher: &mut gam_runtime::warm_start::Fingerprinter) {
-        let Self {
-            degree,
-            value_span_degree,
-            basis_dim,
-            monotonicity_eps,
-            endpoint_points,
-            span_c0,
-            span_c1,
-            span_c2,
-            span_c3,
-            monotonicity_constraint_rows,
-            right_boundary_value_row,
-            installed_flex_block,
-            anchor_rows_at_training,
-        } = self;
-        hasher.write_usize(*degree);
-        hasher.write_usize(*value_span_degree);
-        hasher.write_usize(*basis_dim);
-        hasher.write_f64(*monotonicity_eps);
-        hasher.write_f64_array1(endpoint_points);
-        hasher.write_f64_array2(span_c0);
-        hasher.write_f64_array2(span_c1);
-        hasher.write_f64_array2(span_c2);
-        hasher.write_f64_array2(span_c3);
-        hasher.write_f64_array2(monotonicity_constraint_rows);
-        hasher.write_f64_array1(right_boundary_value_row);
-        match installed_flex_block {
-            None => hasher.write_bool(false),
-            Some(InstalledFlexBlock {
-                anchor_correction,
-                anchor_components,
-            }) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array2(anchor_correction);
-                hasher.write_usize(anchor_components.len());
-                for component in anchor_components {
-                    match component {
-                        AnchorComponentTag::Parametric { block, ncols } => {
-                            hasher.write_str(match block {
-                                ParametricAnchorBlock::Marginal => "parametric-marginal",
-                                ParametricAnchorBlock::Slope => "parametric-slope",
-                            });
-                            hasher.write_usize(*ncols);
-                        }
-                        AnchorComponentTag::FlexEvaluation { ncols } => {
-                            hasher.write_str("flex-evaluation");
-                            hasher.write_usize(*ncols);
-                        }
-                    }
-                }
-            }
-        }
-        match anchor_rows_at_training {
-            None => hasher.write_bool(false),
-            Some(rows) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array2(rows);
-            }
-        }
-    }
-
     /// Rehydrate the exact post-compilation cubic tables carried by a saved
     /// model for likelihood replay.
     ///
@@ -817,46 +748,9 @@ impl DeviationRuntime {
     // `integrated_derivative_penalty_with_nullity` are also expressed in
     // the new parameterisation.
     //
-    // Used by `install_compiled_flex_block_into_runtime` to
-    // enforce the joint-design identifiability invariant in the W-metric
-    // (W = p(1−p) at training rows). With `A_train` the stacked parametric
-    // anchors and `C_train = span_eval(values)` the candidate basis at the
-    // training rows, the residualised candidate is
-    //
-    //     C̃_train = (I − P_A^{(W)}) C_train,    P_A^{(W)} = A(AᵀWA)⁻¹AᵀW
-    //
-    // and the kept directions are the eigenvectors of `C̃ᵀ W C̃` above the
-    // numerical noise floor. The block-triangular reparameterisation
-    // `Aβ_A + Cβ_C = A(β_A + Bβ_C) + (C − AB)β_C` with `B = (AᵀWA)⁻¹AᵀWC`
-    // means dropping a direction in C̃ drops *exactly* a direction
-    // span(C) shares with span(A) under W, leaving no aliasing in the
-    // joint design `[X_loc | X_slope | A | C·V − N·M]` (full column
-    // rank up to numerical tolerance, so `σ_min(joint H+S) ≥ λ_min(S₊)`
-    // regardless of how β shifts the linear-predictor distribution).
-    //
-    // The old `T = null(A_trainᵀ C_train)` algorithm was wrong: that
-    // null-space is the candidate directions *already* exactly W-orthogonal
-    // to A (Gram = 0), not the directions left after projecting A out.
-    // `null(AᵀC) = ∅` does NOT imply `span(C) ⊆ span(A)` — counterexample
-    // `A = e₁`, `C = e₁ + e₂` has `AᵀC = 1 ≠ 0` (empty null space) yet
-    // `(I − P_A) C = e₂ ≠ 0`. Whenever the anchor is wider than the
-    // candidate (d ≥ p_c) the old test generically returned ∅ even when
-    // the residualised candidate had full rank, prompting a spurious
-    // "fully aliased" hard-error. The current code residualises and keeps
-    // exactly the surviving rank.
-    /// Compose a rank-reveal right-selector and an optional anchor-residual.
-    /// After this call, `design(x)` returns
-    ///   design_row(x) = span_eval(x) · V  −  n_row(x) · installed.anchor_correction
-    /// where V is `right_selector` (applied via right-multiplication into
-    /// `span_c{0..3}`). Only the `design()` path (derivative_order=0) subtracts
-    /// the residual: the anchor argument is a different scalar variable than
-    /// the candidate argument, so d/dx of `n_row(x)` w.r.t. the candidate
-    /// argument is identically zero.
-    pub(crate) fn compose_anchor_orthogonalisation(
-        &mut self,
-        right_selector: &Array2<f64>,
-        installed_flex_block: Option<InstalledFlexBlock>,
-    ) -> Result<(), String> {
+    // The cross-block install picks T as the directions the anchors do not
+    // reproduce in the W-metric.
+    pub(crate) fn select_directions(&mut self, right_selector: &Array2<f64>) -> Result<(), String> {
         let old_dim = self.basis_dim;
         if right_selector.nrows() != old_dim {
             return Err(DeviationRuntimeError::DimensionMismatch {
@@ -888,36 +782,6 @@ impl DeviationRuntime {
             }
             .into());
         }
-        if let Some(ref installed) = installed_flex_block {
-            let d_expected: usize = installed
-                .anchor_components
-                .iter()
-                .map(|c| match c {
-                    AnchorComponentTag::Parametric { ncols, .. } => *ncols,
-                    AnchorComponentTag::FlexEvaluation { ncols } => *ncols,
-                })
-                .sum();
-            if installed.anchor_correction.nrows() != d_expected {
-                return Err(DeviationRuntimeError::DimensionMismatch {
-                    reason: format!(
-                        "DeviationRuntime installed flex block: anchor_correction rows={}, expected sum-of-component-ncols={}",
-                        installed.anchor_correction.nrows(),
-                        d_expected,
-                    ),
-                }
-                .into());
-            }
-            if installed.anchor_correction.ncols() != new_dim {
-                return Err(DeviationRuntimeError::DimensionMismatch {
-                    reason: format!(
-                        "DeviationRuntime installed flex block: anchor_correction cols={}, expected new basis dim {}",
-                        installed.anchor_correction.ncols(),
-                        new_dim,
-                    ),
-                }
-                .into());
-            }
-        }
         self.span_c0 = fast_ab(&self.span_c0, right_selector);
         self.span_c1 = fast_ab(&self.span_c1, right_selector);
         self.span_c2 = fast_ab(&self.span_c2, right_selector);
@@ -932,49 +796,12 @@ impl DeviationRuntime {
         self.monotonicity_constraint_rows =
             fast_ab(&self.monotonicity_constraint_rows, right_selector);
         self.basis_dim = new_dim;
-        self.installed_flex_block = installed_flex_block;
         Ok(())
     }
 
-    /// Accessor for the installed flex block set via
-    /// `install_compiled_flex_block`. Save-time code uses this to snapshot
-    /// the install state into the saved model; predict-time code reconstructs
-    /// the per-row η correction `n_row · anchor_correction · β`.
+    /// The anchor correction a saved model carries, if any.
     pub(crate) fn installed_flex_block(&self) -> Option<&InstalledFlexBlock> {
         self.installed_flex_block.as_ref()
-    }
-
-    /// Install the residual of this block against a non-empty anchor union.
-    ///
-    /// `residual.directions` is the right-selector `V` applied to
-    /// `span_c{0..3}`, `right_boundary_value_row`, and
-    /// `monotonicity_constraint_rows`. `anchor_components` lets the saved-model
-    /// rebuild replay the anchor row map, and `n_train_at_training` is cached for
-    /// `design_at_training_with_residual`.
-    pub(crate) fn install_compiled_flex_block(
-        &mut self,
-        residual: gam_identifiability::residual::ResidualBlock,
-        anchor_components: Vec<AnchorComponentTag>,
-        n_train_at_training: Array2<f64>,
-    ) -> Result<(), String> {
-        self.anchor_rows_at_training = Some(n_train_at_training);
-        self.compose_anchor_orthogonalisation(
-            &residual.directions,
-            Some(InstalledFlexBlock {
-                anchor_correction: residual.anchor_correction,
-                anchor_components,
-            }),
-        )
-    }
-
-    /// Cached parametric-anchor matrix at training rows, installed by
-    /// `install_compiled_flex_block_into_runtime` when the
-    /// runtime is reparameterised against the parametric anchor union.
-    /// Used by per-row link-deviation evaluators that need the row's
-    /// anchor slice to apply `design_with_anchor_rows` correctly. Returns
-    /// `None` for runtimes that have not been reparameterised.
-    pub(crate) fn anchor_rows_at_training(&self) -> Option<&Array2<f64>> {
-        self.anchor_rows_at_training.as_ref()
     }
 
     /// Evaluate `design(values) - anchor_rows · M` where `anchor_rows` is
@@ -1026,7 +853,7 @@ impl DeviationRuntime {
     }
 
     /// Rebuild the training-row design after orthogonalisation, using
-    /// `anchor_rows_at_training` cached at `install_compiled_flex_block` time.
+    /// the replayed `anchor_rows_at_training`.
     pub(crate) fn design_at_training_with_residual(
         &self,
         values: &Array1<f64>,

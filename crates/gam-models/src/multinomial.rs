@@ -1,72 +1,10 @@
-//! Penalized multinomial-logit (softmax) GLM driver — fixed-λ inner solve.
+//! The multinomial-logit (softmax) GAM from a formula: fit, saved model and prediction.
 //!
-//! This is the principled vector-response companion to the scalar PIRLS path:
-//! the inner-loop Newton solver for a multi-class GAM at fixed smoothing
-//! parameters λ, using the canonical multinomial-logit likelihood
-//! ([`MultinomialLogitLikelihood`]) and the existing dense block-Fisher
-//! assembly in [`gam_solve::pirls::dense_block_xtwx`] /
-//! `gam_solve::pirls::dense_block_xtwy`.
-//!
-//! # What this module does
-//!
-//! Solve, for the reference-coded multinomial-logit GAM with `K` classes and
-//! design matrix `X ∈ ℝ^{N×P}`,
-//!
-//! ```text
-//!     β̂ = argmin_β { − log L(β) + ½ Σ_{a=0}^{K-2} λ_a · β_a^T S β_a }
-//! ```
-//!
-//! where `β = [β_0; β_1; …; β_{K-2}]` is the stacked coefficient vector in
-//! output-major order (`β_a ∈ ℝ^P` is the coefficient block for class `a`),
-//! `S ∈ ℝ^{P×P}` is the smoothing penalty matrix (shared across classes,
-//! replicated as `I_{K-1} ⊗ S` over the full parameter space), and `λ_a` is
-//! a per-class smoothing parameter.
-//!
-//! The likelihood uses class `K - 1` as the reference (`η_{K-1} ≡ 0`), so the
-//! softmax gauge is fixed at the η level and no additional sum-to-zero
-//! projection is required.
-//!
-//! # Layering
-//!
-//! * **Fixed-λ inner solve** — [`fit_penalized_multinomial`] is the canonical
-//!   coefficient-space Newton solver at *given* smoothing parameters `λ`,
-//!   built on the shared [`crate::penalized_vector_glm`] engine. Before any
-//!   iteration it decides from the data alone, via
-//!   `certify_multinomial_separation`, whether the penalized likelihood has a
-//!   finite maximizer; if not, it fits the Firth-penalized objective instead.
-//!   The objective it optimized is recorded in
-//!   [`MultinomialFitOutputs::objective`].
-//!
-//! * **REML / LAML smoothing-parameter selection** — [`fit_penalized_multinomial_formula`]
-//!   routes through [`crate::custom_family::fit_custom_family_with_rho_prior`]
-//!   so the per-active-class `λ_a` are selected by the outer REML/LAML loop;
-//!   the caller's `init_lambda` is only a warm-start seed. The multinomial
-//!   [`crate::multinomial_reml::MultinomialFamily`] `CustomFamily`
-//!   impl calls the fixed-λ math above as its inner solve at each ρ trial and
-//!   supplies the dense per-row Hessian block for the outer trace terms.
-//!
-//! * **Formula → design integration** — `build_formula_design_for_multinomial`
-//!   parses the Wilkinson formula and assembles `X` and the per-term `S`
-//!   blocks; the `fit_table` FFI entry point wires the Python
-//!   `gamfit.fit(..., family='multinomial')` entry straight to this path.
-//!
-//! # Convergence
-//!
-//! The damped-Newton-with-backtracking scaffold lives once in the shared
-//! [`crate::penalized_vector_glm`] engine: at each iteration the
-//! assembled penalized Hessian `H + I_{K-1} ⊗ (λ_a S)` is factored via faer's
-//! symmetric-PD-with-fallback path, the full Newton step `δ = −H^{-1} ∇F` is
-//! computed, and accepted with step halving if the objective fails to decrease
-//! (up to a small backtracking budget). Convergence requires both a relative
-//! coefficient step `‖δ‖ / (1 + ‖β‖) ≤ tol` and a fresh first-order score
-//! certificate at the accepted final iterate; failure produces checkpoint
-//! evidence, never coefficients/covariance behind a false flag. This module is
-//! the softmax adapter over that engine: it
-//! supplies the dense `(K-1)×(K-1)` Fisher block, the residual, and the
-//! log-likelihood through [`MultinomialLogitLikelihood`], and owns the
-//! class-count / simplex preconditions. The independent-binomial sibling
-//! [`crate::binomial_multi`] is the same engine with a row-diagonal
-//! Fisher block instead.
+//! Class `K − 1` of `K` is the reference, `η_{K−1} ≡ 0`. Each other class has a coefficient
+//! column of its own over one shared design, stacked as `β = [β_0; …; β_{K−2}]`.
+//! [`fit_penalized_multinomial_formula`] builds the design and the penalties of the terms and
+//! fits [`crate::multinomial_reml::MultinomialFamily`], which selects one `λ` per class and term
+//! by REML/LAML; `init_lambda` is only where that search starts.
 
 use crate::custom_family::{
     BlockwiseFitOptions, CustomFamily, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
@@ -78,36 +16,27 @@ use crate::fit_orchestration::{
 };
 use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor_levels};
 use crate::model_types::EstimationError;
-use crate::multinomial_posterior::softmax_with_reference;
-use crate::multinomial_reml::MultinomialFamily;
-use crate::penalized_vector_glm::{
-    PenalizedVectorGlmInputs, VectorGlmResume, VectorGlmSolve, fit_penalized_vector_glm,
-};
-use crate::vector_response::{
-    MultinomialLogitLikelihood, VectorLikelihood, validate_multinomial_simplex,
-};
+use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
 use gam_data::{
     ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
     project_encoded_to_schema,
 };
-use gam_problem::{
-    FixedLambdaCheckpoint, FixedLambdaResidualKind, FixedLambdaSolverStage, FixedLambdaStallReason,
-    FixedLambdaStationarityEvidence, ResponseColumnKind,
-};
-use gam_solve::estimate::SmoothPValueUnavailable;
+use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
+use gam_problem::ResponseColumnKind;
+use gam_solve::estimate::PValueUnavailable;
 /// The covariance-definition axis, re-exported so a caller of this module's
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
 /// reaching across crates for it.
 pub use gam_solve::model_types::InferenceCovarianceMode;
-use gam_terms::inference::formula_dsl::parse_formula;
-use gam_terms::inference::smooth_test::SmoothTestResult;
+use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
+use gam_terms::inference::smooth_score_test::SmoothTestResult;
 use gam_terms::smooth::{
     PenaltyBlockInfo, TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
 };
 use gam_terms::term_builder::resolve_role_col;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3};
-use opt::{BacktrackConfig, backtracking_line_search};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Formula-adapter penalty calibration for multinomial softmax REML.
@@ -131,9 +60,7 @@ fn multinomial_formula_penalty_scale(n_classes: usize) -> f64 {
 /// The formula path can return a finite saturated mode after the coupled outer
 /// optimizer has selected smoothing parameters, so a logit-magnitude gate would
 /// be wrong here: the penguins arm can legitimately have large fitted logits
-/// while still producing finite probabilities and a usable REML mode. (The
-/// fixed-λ driver [`fit_penalized_multinomial`] does not read logit magnitudes
-/// either: it decides separation from the data before it fits, #4173.)
+/// while still producing finite probabilities and a usable REML mode.
 ///
 /// Only a genuinely NON-FINITE `η` (a NaN/Inf blow-up in the inner linear
 /// algebra) is a real formula-path failure. A finite, even saturated, `η` is
@@ -600,1147 +527,6 @@ impl std::fmt::Display for MultinomialSeparationCertificate {
     }
 }
 
-/// Inputs to [`fit_penalized_multinomial`].
-///
-/// The penalty matrix `S` is shared across classes. The `K` per-class
-/// smoothing parameters enter through the permutation-equivariant class metric
-/// `A(λ)` (#2344), so the penalty on the stacked active-class coefficients is
-/// `A(λ) ⊗ S`.
-#[derive(Debug, Clone)]
-pub struct MultinomialFitInputs<'a> {
-    /// Design matrix `X ∈ ℝ^{N×P}` (one row per observation).
-    pub design: ArrayView2<'a, f64>,
-    /// Categorical response `Y ∈ ℝ^{N×K}`. Each row must be a point on the
-    /// probability simplex (`y_c ≥ 0`, `Σ_c y_c = 1`): a one-hot indicator for
-    /// hard classification, or a label-smoothed probability vector. Rows whose
-    /// mass departs from 1 are rejected — the softmax residual gradient and
-    /// Fisher block are the derivatives of `Σ_c y_c log p_c` only under the
-    /// simplex constraint (see `validate_multinomial_simplex`).
-    pub y_one_hot: ArrayView2<'a, f64>,
-    /// Shared smoothing penalty `S ∈ ℝ^{P×P}` (symmetric, PSD).
-    pub penalty: ArrayView2<'a, f64>,
-    /// Per-class smoothing parameter `λ_c` (length `K`, reference class
-    /// included).
-    pub lambdas: ArrayView1<'a, f64>,
-    /// Optional per-row weights (length `N`); `None` ⇒ uniform 1.0.
-    pub row_weights: Option<ArrayView1<'a, f64>>,
-    /// Optional per-row Fisher-block override, shape `(N, K-1, K-1)` in the
-    /// active-class gauge (the reference class `K-1` is dropped). When `Some`,
-    /// each Newton step on the penalized likelihood uses this block as the
-    /// curvature `W` in place of the analytic softmax Fisher
-    /// `w_n (δ_ab p_a − p_a p_b)`; the gradient/residual path stays analytic, so
-    /// this is a curvature-only override (the research escape-hatch for latent
-    /// multinomial fits, issue #349). Each per-row block must be symmetric, PSD,
-    /// and finite — preconditions the FFI boundary discharges before
-    /// constructing this view. The Firth-penalized objective ignores it: its
-    /// Jeffreys term is defined by the model's own information `I(β)`.
-    pub fisher_w_override: Option<ArrayView3<'a, f64>>,
-    /// Maximum Newton iterations; recommend 50.
-    pub max_iter: usize,
-    /// Relative-step convergence tolerance; recommend 1e-7.
-    pub tol: f64,
-    /// Optional checkpoint emitted by a prior fixed-λ multinomial stall on
-    /// the same design, response, weights, penalty, and lambdas. Its stage
-    /// must be the one the separation check selects for these data:
-    /// `MultinomialNewton` for the penalized likelihood, `MultinomialFirth`
-    /// for the Firth-penalized objective. Any other stage or coefficient shape
-    /// is rejected.
-    pub resume_from: Option<&'a FixedLambdaCheckpoint>,
-}
-
-/// The objective a fixed-λ multinomial fit maximized (#4173).
-///
-/// [`fit_penalized_multinomial`] decides which objective to fit from the data
-/// before it iterates, fits that objective to convergence, and records it
-/// here. The fit's `penalized_neg_log_likelihood` and
-/// `coefficient_covariance` belong to this objective.
-#[derive(Debug, Clone, PartialEq)]
-pub enum MultinomialFixedLambdaObjective {
-    /// `ℓ(β) − ½ θᵀ(A(λ)⊗S)θ`. The data admit a finite maximizer.
-    PenalizedLikelihood,
-    /// `ℓ(β) − ½ θᵀ(A(λ)⊗S)θ + ½ log det I(β)`. The data are (quasi-)separated
-    /// in the null space of the penalty, so the penalized likelihood has no
-    /// finite maximizer.
-    FirthPenalizedLikelihood {
-        /// The separating direction that selected this objective.
-        separation: MultinomialSeparationWitness,
-        /// `log det I(β̂)` of the softmax Fisher information at the returned
-        /// mode.
-        log_det_information: f64,
-    },
-}
-
-impl MultinomialFixedLambdaObjective {
-    /// Stable name of the objective, as reported to Python.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::PenalizedLikelihood => "penalized_likelihood",
-            Self::FirthPenalizedLikelihood { .. } => "firth_penalized_likelihood",
-        }
-    }
-}
-
-/// A penalty-free coefficient direction along which the multinomial likelihood
-/// never decreases and strictly increases on some rows (#4173). See
-/// `certify_multinomial_separation`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MultinomialSeparationWitness {
-    /// Dimension `q` of the null space of `A(λ) ⊗ S`, where the search ran.
-    pub unpenalized_dimension: usize,
-    /// The direction as a `(P, K−1)` coefficient block (column `a` moves
-    /// `β_a`), with unit Frobenius norm and zero penalty.
-    pub direction: Array2<f64>,
-    /// Class-pair margins `x_nᵀ(d_c − d_k)` (observed class `c`, competing
-    /// class `k`) resolved strictly positive.
-    pub strict_margins: usize,
-    /// Margins that are zero within their rounding band: the quasi-separated
-    /// part of the data.
-    pub tied_margins: usize,
-}
-
-/// Outputs of [`fit_penalized_multinomial`].
-#[derive(Debug, Clone)]
-pub struct MultinomialFitOutputs {
-    /// Active-class coefficient block, shape `(P, K-1)` (column `a` is `β_a`).
-    /// The reference class `K - 1` has `β_{K-1} ≡ 0` by construction and is
-    /// not stored.
-    pub coefficients_active: Array2<f64>,
-    /// Fitted probabilities, shape `(N, K)`.
-    pub fitted_probabilities: Array2<f64>,
-    /// Newton iterations executed on [`Self::objective`], including those of a
-    /// resumed checkpoint. Non-convergence is the typed
-    /// [`EstimationError::FixedLambdaNewtonDidNotConverge`] rather than an `Ok`
-    /// with a flag, so every constructed value of this struct is a certified
-    /// converged fit (SPEC: a fit only ever comes from a converged
-    /// optimization).
-    pub iterations: usize,
-    /// The objective the fit maximized, decided from the data before fitting.
-    pub objective: MultinomialFixedLambdaObjective,
-    /// Negative of the maximized objective at the returned `β̂`:
-    /// `−ℓ(β̂) + ½ θ̂ᵀ(A(λ)⊗S)θ̂` for the penalized likelihood, and that minus
-    /// `½ log det I(β̂)` for the Firth-penalized objective.
-    pub penalized_neg_log_likelihood: f64,
-    /// Unpenalized deviance `−2 ℓ(β̂)` for diagnostic reporting.
-    pub deviance: f64,
-    /// Coefficient covariance at the converged `β̂`, shape
-    /// `(P·(K−1))×(P·(K−1))` (#1101). Block-ordered to match the stacked
-    /// active-class coefficient vector `β = [β_0; …; β_{K-2}]`: active class
-    /// `a`'s `P` coefficients occupy rows/cols `a·P .. (a+1)·P`, indexed
-    /// `θ[a·P + i] = β̂[i, a]`. For the penalized likelihood it is the Laplace
-    /// covariance `(XᵀWX + A(λ)⊗S)⁻¹`. For the Firth-penalized objective it is
-    /// `(I(β̂) + A(λ)⊗S)⁻¹`, the inverse of the scoring matrix that objective's
-    /// Newton iteration uses; it leaves out the curvature of the Jeffreys term.
-    /// The logistic-normal moment integrator
-    /// (`crate::multinomial_posterior::integrate_multinomial_design_moments`)
-    /// contracts it on the fixed-λ inner-solve path.
-    pub coefficient_covariance: Array2<f64>,
-}
-
-#[derive(Clone, Copy)]
-struct FirthResume<'a> {
-    coefficients: ArrayView2<'a, f64>,
-    completed_iterations: usize,
-}
-
-fn fixed_lambda_checkpoint_coefficients(
-    checkpoint: &FixedLambdaCheckpoint,
-    expected_stage: FixedLambdaSolverStage,
-    p: usize,
-    m: usize,
-) -> Result<Array2<f64>, EstimationError> {
-    checkpoint.validate().map_err(|reason| {
-        EstimationError::InvalidInput(format!(
-            "multinomial fixed-λ resume checkpoint is invalid: {reason}"
-        ))
-    })?;
-    if checkpoint.stage() != expected_stage {
-        crate::bail_invalid_estim!(
-            "multinomial fixed-λ resume checkpoint stage is {}, but the separation check \
-             selects the {} stage for these data",
-            checkpoint.stage(),
-            expected_stage,
-        );
-    }
-    if checkpoint.rows() != p || checkpoint.cols() != m {
-        crate::bail_invalid_estim!(
-            "multinomial fixed-λ resume checkpoint shape {}x{} does not match P x (K-1) = {p}x{m}",
-            checkpoint.rows(),
-            checkpoint.cols(),
-        );
-    }
-    Array2::from_shape_vec((p, m), checkpoint.values().to_vec()).map_err(|error| {
-        EstimationError::InvalidInput(format!(
-            "multinomial fixed-λ resume checkpoint could not be reshaped: {error}"
-        ))
-    })
-}
-
-/// Decide, from the data alone, whether the fixed-λ penalized multinomial
-/// likelihood has a finite maximizer (#4173).
-///
-/// # Existence
-///
-/// Write `θ ∈ ℝ^{P·M}` for the stacked active-class coefficients
-/// (`θ[a·P+i] = β[i,a]`, `M = K−1`, reference logit `η_{K−1} ≡ 0`) and
-/// `P_λ = A(λ) ⊗ S` for the penalty. The objective
-/// `f(θ) = −ℓ(θ) + ½ θᵀP_λθ` is convex, and its recession function is
-///
-/// ```text
-///   f∞(d) = Σ_n w_n Σ_c y_{nc} (max_k δ_{nk} − δ_{nc})   if P_λ d = 0,
-///   f∞(d) = +∞                                          otherwise,
-/// ```
-///
-/// where `δ_{nk} = x_nᵀ d_k` is the change of row `n`'s class-`k` logit along
-/// `d`, with `δ_{n,K−1} = 0`. Let the columns of `N` be an orthonormal basis of
-/// `ker P_λ` and put `d = N z`. Then `f∞(d) = 0` exactly when `G z ≥ 0`, where
-/// `G` has one row
-///
-/// ```text
-///   g_{nck} = (N_c − N_k)ᵀ x_n     for w_n > 0, y_{nc} > 0, k ≠ c,
-/// ```
-///
-/// and `N_a` is the `P × q` block of `N` for class `a` (`N_{K−1} = 0`). Along
-/// `d`, a row whose margins are all zero keeps its likelihood, and a row with a
-/// positive margin gains likelihood forever. So:
-///
-/// * `G z = 0` is a direction along which `f` is constant (the design does not
-///   identify it);
-/// * `G z ≥ 0` with `G z ≠ 0` is a direction along which `f` decreases
-///   strictly from every point, so `f` has no minimizer;
-/// * if no direction of the second kind exists, every recession direction of
-///   `f` is a direction of constancy, and `f` attains its minimum (Rockafellar,
-///   *Convex Analysis*, Thm 27.1).
-///
-/// By Stiemke's lemma, no direction of the second kind exists exactly when some
-/// `μ > 0` has `Gᵀμ = 0`. The binomial separation check (#3129) is the `K = 2`
-/// case.
-///
-/// # The certificate
-///
-/// Project `t = −Gᵀ𝟙` onto the cone generated by the rows of `G` with the
-/// Lawson–Hanson routine
-/// [`gam_solve::active_set::nonnegative_cone_projection_by_rows`]. Its residual
-/// `r = t − Gᵀλ` lies in the polar cone, so `z = −r` has `G z ≥ 0`. The
-/// residual is also orthogonal to the projection, which gives
-/// `‖z‖² = 𝟙ᵀG z`. So a nonzero `z` separates the data, and `z = 0` gives the
-/// strictly positive combination `Gᵀ(𝟙 + λ) = 0`, so a minimizer exists.
-///
-/// # Resolution
-///
-/// The projection resolves correlations with a unit generator above
-/// `ρ = γ_q‖r‖ + ‖band‖`, the band its own polarity check uses. Each margin
-/// `g·z` is evaluated as the difference of two logit changes
-/// `δ = X·reshape(N z)`, which adds the accumulation band of `|X|·|N|·|z|`. A
-/// margin above `ρ‖g‖` plus that band is strict, one within it is tied, and one
-/// below it fails the certificate. The data are separated when at least one
-/// margin is strict.
-///
-/// `Ok(None)` means that no separation was certified: the penalty null space is
-/// trivial, every margin is tied, or the projection could not be certified. The
-/// caller then fits the penalized likelihood. That fit's own convergence
-/// certificate is the evidence that a maximizer exists, and a stall there is a
-/// typed non-convergence error.
-pub(crate) fn certify_multinomial_separation(
-    design: ArrayView2<'_, f64>,
-    y_one_hot: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    row_weights: Option<ArrayView1<'_, f64>>,
-) -> Result<Option<MultinomialSeparationWitness>, EstimationError> {
-    use gam_linalg::roundoff::{accumulation_band, accumulation_growth};
-
-    let (n_obs, p) = design.dim();
-    let k = y_one_hot.ncols();
-    let m = k - 1;
-    let d = p * m;
-
-    // The assembled penalty A(λ) ⊗ S, block-ordered θ[a·P+i] = β[i,a].
-    let class_metric = crate::penalized_vector_glm::equivariant_class_metric(lambdas, m);
-    let mut assembled = Array2::<f64>::zeros((d, d));
-    for a in 0..m {
-        for b in 0..m {
-            let coefficient = class_metric[[a, b]];
-            if coefficient != 0.0 {
-                assembled
-                    .slice_mut(ndarray::s![a * p..(a + 1) * p, b * p..(b + 1) * p])
-                    .scaled_add(coefficient, &penalty);
-            }
-        }
-    }
-    let kernel = crate::multinomial_reml::measured_penalty_nullspace(&assembled).map_err(
-        |reason| {
-            EstimationError::InvalidInput(format!(
-                "multinomial separation check: the null space of the penalty could not be \
-                 measured: {reason}"
-            ))
-        },
-    )?;
-    let q = kernel.ncols();
-    if q == 0 {
-        return Ok(None);
-    }
-    if kernel.nrows() != d {
-        crate::bail_invalid_estim!(
-            "multinomial separation check: penalty null-space basis has {} rows, expected {d}",
-            kernel.nrows()
-        );
-    }
-
-    // One generator per weighted row, observed class and competing class.
-    let weight = |row: usize| row_weights.as_ref().map_or(1.0, |w| w[row]);
-    let mut generators: Vec<(usize, usize, usize)> = Vec::new();
-    for row in 0..n_obs {
-        if !(weight(row) > 0.0) {
-            continue;
-        }
-        for observed in 0..k {
-            if !(y_one_hot[[row, observed]] > 0.0) {
-                continue;
-            }
-            for other in (0..k).filter(|&other| other != observed) {
-                generators.push((row, observed, other));
-            }
-        }
-    }
-    if generators.is_empty() {
-        return Ok(None);
-    }
-
-    // g_{nck} = (N_c − N_k)ᵀ x_n in the q kernel coordinates.
-    let generator = |index: usize| -> Array1<f64> {
-        let (row, observed, other) = generators[index];
-        let x = design.row(row);
-        let mut g = Array1::<f64>::zeros(q);
-        if observed < m {
-            g += &kernel
-                .slice(ndarray::s![observed * p..(observed + 1) * p, ..])
-                .t()
-                .dot(&x);
-        }
-        if other < m {
-            g -= &kernel
-                .slice(ndarray::s![other * p..(other + 1) * p, ..])
-                .t()
-                .dot(&x);
-        }
-        g
-    };
-    let mut row_norms = Vec::with_capacity(generators.len());
-    let mut target = Array1::<f64>::zeros(q);
-    for index in 0..generators.len() {
-        let g = generator(index);
-        row_norms.push(g.dot(&g).sqrt());
-        target -= &g;
-    }
-
-    // Every margin G z at once, through the logit changes δ = X·reshape(N z),
-    // and the coefficient-space direction N z as a (P, M) block.
-    let reshape = |flat: &Array1<f64>| -> Array2<f64> {
-        let mut block = Array2::<f64>::zeros((p, m));
-        for a in 0..m {
-            for i in 0..p {
-                block[[i, a]] = flat[a * p + i];
-            }
-        }
-        block
-    };
-    let margins_of = |z: &Array1<f64>| -> (Array1<f64>, Array2<f64>) {
-        let direction = reshape(&kernel.dot(z));
-        let logit_change = design.dot(&direction);
-        let class_change =
-            |row: usize, class: usize| if class < m { logit_change[[row, class]] } else { 0.0 };
-        let margins = Array1::from_iter(
-            generators
-                .iter()
-                .map(|&(row, observed, other)| {
-                    class_change(row, observed) - class_change(row, other)
-                }),
-        );
-        (margins, direction)
-    };
-    let row_values = |r: &Array1<f64>| Some(margins_of(r).0);
-    let gather_rows = |ids: &[usize]| -> Option<Array2<f64>> {
-        let mut rows = Array2::<f64>::zeros((ids.len(), q));
-        for (position, &index) in ids.iter().enumerate() {
-            if index >= generators.len() {
-                return None;
-            }
-            rows.row_mut(position).assign(&generator(index));
-        }
-        Some(rows)
-    };
-
-    let Some((multipliers, residual)) = gam_solve::active_set::nonnegative_cone_projection_by_rows(
-        &row_norms,
-        &target,
-        &row_values,
-        &gather_rows,
-    ) else {
-        return Ok(None);
-    };
-
-    // The resolution ρ of the projection, from the multipliers it returned.
-    let passive: Vec<usize> = multipliers.iter().map(|&(index, _)| index).collect();
-    let Some(passive_rows) = gather_rows(&passive) else {
-        return Ok(None);
-    };
-    let mut absolute_sum = target.mapv(f64::abs);
-    for (position, &(_, multiplier)) in multipliers.iter().enumerate() {
-        absolute_sum.scaled_add(multiplier, &passive_rows.row(position).mapv(f64::abs));
-    }
-    let residual_band = absolute_sum
-        .iter()
-        .map(|&sum| accumulation_band(multipliers.len() + 1, sum).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let resolution = accumulation_growth(q) * residual.dot(&residual).sqrt() + residual_band;
-
-    // Classify every margin against its band.
-    let z = residual.mapv(|value| -value);
-    let (margins, direction) = margins_of(&z);
-    let absolute_direction = reshape(&kernel.mapv(f64::abs).dot(&z.mapv(f64::abs)));
-    let absolute_logit_change = design.mapv(f64::abs).dot(&absolute_direction);
-    let evaluation_growth = accumulation_growth(q + p + 2);
-    let mut strict_margins = 0usize;
-    let mut tied_margins = 0usize;
-    for (index, &(row, observed, other)) in generators.iter().enumerate() {
-        let absolute =
-            |class: usize| if class < m { absolute_logit_change[[row, class]] } else { 0.0 };
-        let band = resolution * row_norms[index]
-            + evaluation_growth * (absolute(observed) + absolute(other));
-        let margin = margins[index];
-        if margin > band {
-            strict_margins += 1;
-        } else if margin >= -band {
-            tied_margins += 1;
-        } else {
-            return Ok(None);
-        }
-    }
-    if strict_margins == 0 {
-        return Ok(None);
-    }
-    let norm = direction.iter().map(|value| value * value).sum::<f64>().sqrt();
-    if !(norm.is_finite() && norm > 0.0) {
-        return Ok(None);
-    }
-    Ok(Some(MultinomialSeparationWitness {
-        unpenalized_dimension: q,
-        direction: direction / norm,
-        strict_margins,
-        tied_margins,
-    }))
-}
-
-/// Fit a penalized multinomial-logit GAM at fixed `λ`.
-///
-/// See the module docs for the optimization problem and conventions. Before it
-/// iterates, the driver decides from the data whether the penalized likelihood
-/// has a finite maximizer (`certify_multinomial_separation`). If it does, the
-/// driver fits the penalized likelihood. If the data are (quasi-)separated in
-/// the null space of the penalty, it fits the Firth-penalized objective
-/// instead. Either objective is fitted to convergence, and the fit records
-/// which one it maximized in [`MultinomialFitOutputs::objective`]. This
-/// function is the canonical inner solve: the outer REML/LAML loop, when added,
-/// calls this at each `ρ = log λ` trial.
-pub fn fit_penalized_multinomial(
-    inputs: MultinomialFitInputs<'_>,
-) -> Result<MultinomialFitOutputs, EstimationError> {
-    let MultinomialFitInputs {
-        design,
-        y_one_hot,
-        penalty,
-        lambdas,
-        row_weights,
-        fisher_w_override,
-        max_iter,
-        tol,
-        resume_from,
-    } = inputs;
-
-    // ─────────────────────────────── validation ────────────────────────────
-    // The separation check reads the design, penalty and lambdas before either
-    // solver does, so the geometry every solver relies on is validated here.
-    // The multinomial family also owns the class-count contract (`K ≥ 2`, λ
-    // length `K`), the per-row simplex precondition under which the softmax
-    // residual/Fisher are the exact derivatives of `Σ_c y_c log p_c`, and the
-    // row-weight check the likelihood adapter consumes.
-    let (n_obs, p) = design.dim();
-    if n_obs == 0 || p == 0 {
-        crate::bail_invalid_estim!(
-            "fit_penalized_multinomial: design must be nonempty (got {n_obs}x{p})"
-        );
-    }
-    if design.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("fit_penalized_multinomial: design contains non-finite values");
-    }
-    if penalty.dim() != (p, p) {
-        crate::bail_invalid_estim!(
-            "fit_penalized_multinomial: penalty shape {:?} ≠ (P, P) = ({p}, {p})",
-            penalty.dim()
-        );
-    }
-    if penalty.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("fit_penalized_multinomial: penalty contains non-finite values");
-    }
-    if !(tol.is_finite() && tol > 0.0) {
-        crate::bail_invalid_estim!(
-            "fit_penalized_multinomial: tol must be finite and positive, got {tol}"
-        );
-    }
-    let (y_rows, k) = y_one_hot.dim();
-    if y_rows != n_obs {
-        crate::bail_invalid_estim!(
-            "fit_penalized_multinomial: y rows {y_rows} ≠ design rows {n_obs}"
-        );
-    }
-    if k < 2 {
-        crate::bail_invalid_estim!(
-            "fit_penalized_multinomial: need at least 2 classes (got K={k})"
-        );
-    }
-    let m = k - 1;
-    // #2344: the fixed-λ contract is K per-CLASS lambdas (reference class
-    // included), matching the permutation-equivariant carrier the REML route
-    // selects (1326d0794). K−1 per-CONTRAST lambdas anchored the smoothing to
-    // the arbitrary ALR baseline — relabeling the classes changed the fitted
-    // model. No backcompat shim: K lambdas is the honest contract for nominal
-    // classes.
-    if lambdas.len() != k {
-        crate::bail_invalid_estim!(
-            "fit_penalized_multinomial: lambdas length {} ≠ K = {k} (one λ per class, \
-             reference class included — the permutation-equivariant per-class contract, #2344)",
-            lambdas.len()
-        );
-    }
-    for (index, &lambda) in lambdas.iter().enumerate() {
-        if !(lambda.is_finite() && lambda >= 0.0) {
-            crate::bail_invalid_estim!(
-                "fit_penalized_multinomial: lambdas[{index}] must be finite and ≥ 0 (got {lambda})"
-            );
-        }
-    }
-    if let Some(fw) = fisher_w_override.as_ref() {
-        if fw.dim() != (n_obs, m, m) {
-            crate::bail_invalid_estim!(
-                "fit_penalized_multinomial: fisher_w_override shape {:?} ≠ (N, K-1, K-1) = ({n_obs}, {m}, {m})",
-                fw.dim()
-            );
-        }
-    }
-    if let Some(w) = row_weights.as_ref() {
-        if w.len() != n_obs {
-            crate::bail_invalid_estim!(
-                "fit_penalized_multinomial: row_weights length {} ≠ N = {n_obs}",
-                w.len()
-            );
-        }
-        for (i, &v) in w.iter().enumerate() {
-            if !(v.is_finite() && v >= 0.0) {
-                crate::bail_invalid_estim!(
-                    "fit_penalized_multinomial: row_weights[{i}] must be finite and ≥ 0 (got {v})"
-                );
-            }
-        }
-    }
-    validate_multinomial_simplex(y_one_hot, "fit_penalized_multinomial")?;
-
-    // ───────────────────────── choose the objective ────────────────────────
-    let separation =
-        certify_multinomial_separation(design, y_one_hot, penalty, lambdas, row_weights)?;
-    let stage = if separation.is_some() {
-        FixedLambdaSolverStage::MultinomialFirth
-    } else {
-        FixedLambdaSolverStage::MultinomialNewton
-    };
-    let resumed_coefficients = resume_from
-        .map(|checkpoint| fixed_lambda_checkpoint_coefficients(checkpoint, stage, p, m))
-        .transpose()?;
-    let completed_iterations = resume_from
-        .map(FixedLambdaCheckpoint::completed_iterations)
-        .unwrap_or(0);
-
-    if let Some(separation) = separation {
-        return fit_penalized_multinomial_firth(
-            design,
-            y_one_hot,
-            penalty,
-            lambdas,
-            row_weights,
-            max_iter,
-            tol,
-            separation,
-            resumed_coefficients
-                .as_ref()
-                .map(|coefficients| FirthResume {
-                    coefficients: coefficients.view(),
-                    completed_iterations,
-                }),
-        );
-    }
-
-    // ────────────────────────── likelihood construction ───────────────────
-    let mut likelihood = MultinomialLogitLikelihood::with_classes(k)?;
-    if let Some(w) = row_weights.as_ref() {
-        likelihood = likelihood.with_row_weights(w.to_owned())?;
-    }
-
-    // ─────────────────── shared penalized vector-GLM solve ─────────────────
-    // The softmax Fisher block is dense across the `M = K − 1` active classes;
-    // the engine assembles the coupled `(P·M)×(P·M)` penalized Hessian, runs
-    // the damped Newton loop, and returns the converged `β̂` and `η = X β̂`.
-    let solve = fit_penalized_vector_glm(
-        PenalizedVectorGlmInputs {
-            design,
-            y: y_one_hot,
-            offset: None,
-            penalty,
-            lambdas,
-            fisher_w_override,
-            max_iter,
-            tol,
-            // #2344: the permutation-equivariant per-class metric — the fixed-λ
-            // twin of the REML equivariant carrier (1326d0794). K per-class
-            // lambdas on the centered class functions; reference-free by
-            // construction, collapsing to the shared Centered metric at equal λ.
-            class_penalty_metric:
-                crate::penalized_vector_glm::ClassPenaltyMetric::EquivariantPerClass,
-            resume_from: resumed_coefficients
-                .as_ref()
-                .map(|coefficients| VectorGlmResume {
-                    coefficients: coefficients.view(),
-                    completed_iterations,
-                }),
-        },
-        &likelihood,
-        "fit_penalized_multinomial",
-    )?;
-
-    // SPEC: a fit object must only ever come from a converged optimization. The
-    // data admit a finite maximizer as far as the separation check can resolve,
-    // so a stall here is a typed error carrying its evidence and checkpoint.
-    let fit = match solve {
-        VectorGlmSolve::Converged(fit) => fit,
-        VectorGlmSolve::Stalled(stall) => {
-            return Err(stall.into_nonconvergence_error(
-                FixedLambdaSolverStage::MultinomialNewton,
-                "fit_penalized_multinomial (fixed-λ softmax damped Newton)",
-            )?);
-        }
-    };
-
-    let fitted_probabilities = likelihood.probabilities(fit.eta.view());
-
-    Ok(MultinomialFitOutputs {
-        coefficients_active: fit.coefficients,
-        fitted_probabilities,
-        iterations: fit.iterations,
-        objective: MultinomialFixedLambdaObjective::PenalizedLikelihood,
-        penalized_neg_log_likelihood: -fit.log_likelihood + fit.penalty_term,
-        deviance: -2.0 * fit.log_likelihood,
-        coefficient_covariance: fit.coefficient_covariance,
-    })
-}
-
-/// Fixed-λ Firth-penalized multinomial solve, for data that
-/// [`certify_multinomial_separation`] found (quasi-)separated (#1854, #4173).
-///
-/// On such data the penalized likelihood has no finite maximizer: along the
-/// separating direction the likelihood increases forever and the penalty is
-/// zero, so no smoothing `λ` can bound it. The Jeffreys/Firth term
-/// `½ log det I(β)` on the coupled softmax information supplies the curvature
-/// that bounds exactly those directions.
-///
-/// # The estimator
-///
-/// It maximizes the Firth-penalized objective at the caller's *fixed* `λ`
-///
-/// ```text
-///   ℓ*(β) = Σ_n w_n Σ_c y_{nc} log p_{nc}
-///           − ½ θᵀ (A(λ) ⊗ S) θ
-///           + ½ log det I(β)
-/// ```
-///
-/// where `A(λ)` is the permutation-equivariant class metric (#2344), `I(β)` is
-/// the coupled `(P·M)×(P·M)` softmax Fisher information (block `(a,b)` is
-/// `Σ_n w_n (δ_{ab} p_{na} − p_{na} p_{nb}) x_n x_nᵀ`, block-ordered so
-/// `θ[a·P+i] = β[i,a]`) and `M = K−1` active classes carry the reference-coded
-/// logits (`η_{ref} ≡ 0`). The Jeffreys term diverges to `−∞` as any fitted
-/// probability approaches the simplex boundary (`I → 0`), so the maximizer is
-/// interior and finite on the separated directions.
-///
-/// # The iteration
-///
-/// A Fisher-scoring Newton on `ℓ*`: the ascent direction is
-/// `Δ = (I + A(λ)⊗S)⁻¹ U*`, where `U*` is the Firth-adjusted penalized score
-///
-/// ```text
-///   U*[(c,s)] = Σ_n w_n x_{ns} (y_{nc} − p_{nc})       (data score)
-///             − Σ_b A_{cb} (S β_b)_s                    (smoothing penalty)
-///             + ½ Σ_n w_n x_{ns} h^c_n                  (Firth adjustment)
-/// ```
-///
-/// and the Firth adjustment uses `h^c_n = Σ_{a,b} G^c_{n,ab} Q_{n,ab}` with the
-/// per-row information "hat" `Q_{n,ab} = x_nᵀ [I⁻¹]_{(a,b)} x_n` and the softmax
-/// third-derivative tensor
-/// `G^c_{ab} = δ_{ab} p_a (δ_{ac} − p_c) − p_a p_b (δ_{ac} + δ_{bc} − 2 p_c)`.
-/// This `½ Σ tr(I⁻¹ ∂I/∂β)` is exactly `∇[½ log det I]` (finite-difference
-/// verified). Each step is globalized by backtracking on `ℓ*`, so a step that
-/// would push a probability to the boundary (making `I` non-PD) is rejected and
-/// the fit stays interior. Convergence is the Newton decrement `½ U*ᵀΔ`.
-///
-/// # What the fit reports
-///
-/// `penalized_neg_log_likelihood` is `−ℓ*(β̂)`, the deviance stays the
-/// likelihood's `−2 ℓ(β̂)`, and the covariance is `(I(β̂) + A(λ)⊗S)⁻¹`, which
-/// leaves out the curvature of the Jeffreys term. A curvature override does not
-/// apply here, because the Jeffreys term is defined by the model's own `I(β)`
-/// and its derivatives.
-fn fit_penalized_multinomial_firth(
-    design: ArrayView2<'_, f64>,
-    y_one_hot: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambdas: ArrayView1<'_, f64>,
-    row_weights: Option<ArrayView1<'_, f64>>,
-    max_iter: usize,
-    tol: f64,
-    separation: MultinomialSeparationWitness,
-    resume_from: Option<FirthResume<'_>>,
-) -> Result<MultinomialFitOutputs, EstimationError> {
-    use faer::Side;
-    use gam_linalg::faer_ndarray::{
-        FaerArrayView, array1_to_col_matmut, array2_to_matmut, factorize_symmetricwith_fallback,
-    };
-    use gam_linalg::matrix::FactorizedSystem;
-
-    let n_obs = design.nrows();
-    let p = design.ncols();
-    let k = y_one_hot.ncols();
-    let m = k - 1;
-    let d = p * m;
-
-    // Local softmax likelihood mirroring the caller's row weights, used to map the
-    // fitted η back to probabilities.
-    let mut likelihood = MultinomialLogitLikelihood::with_classes(k)?;
-    if let Some(w) = row_weights.as_ref() {
-        likelihood = likelihood.with_row_weights(w.to_owned())?;
-    }
-    let weight = |row: usize| -> f64 { row_weights.as_ref().map_or(1.0, |w| w[row]) };
-
-    // Probabilities (N, K), active classes 0..M then the pinned reference at M.
-    let probs_at = |beta: &Array2<f64>| -> Array2<f64> {
-        let eta = design.dot(beta);
-        likelihood.probabilities(eta.view())
-    };
-
-    // Coupled softmax Fisher information I (d×d), block-ordered θ[a·P+i] = β[i,a].
-    let assemble_info = |probs: &Array2<f64>| -> Array2<f64> {
-        let mut info = Array2::<f64>::zeros((d, d));
-        for row in 0..n_obs {
-            let w = weight(row);
-            if w == 0.0 {
-                continue;
-            }
-            for a in 0..m {
-                let pa = probs[[row, a]];
-                let ao = a * p;
-                for b in 0..m {
-                    let pb = probs[[row, b]];
-                    let wab = w * (if a == b { pa - pa * pb } else { -pa * pb });
-                    if wab == 0.0 {
-                        continue;
-                    }
-                    let bo = b * p;
-                    for i in 0..p {
-                        let xi = design[[row, i]];
-                        if xi == 0.0 {
-                            continue;
-                        }
-                        let cc = wab * xi;
-                        for j in 0..p {
-                            info[[ao + i, bo + j]] += cc * design[[row, j]];
-                        }
-                    }
-                }
-            }
-        }
-        info
-    };
-
-    // Factor a symmetric matrix and return its inverse and log-determinant, or
-    // refuse. Every matrix inverted here is positive definite wherever the solve
-    // can reach it: the backtracking line search accepts a candidate only when
-    // `spd_logdet` factors its information with this same factorization, and the
-    // penalized Hessian adds a PSD penalty to that information. A matrix that does
-    // not factor is therefore the boundary where log|I| → −∞. Jittering its
-    // diagonal would invent a finite Firth term and a finite covariance for a
-    // point that has neither.
-    let invert_spd = |mat: &Array2<f64>,
-                      context: &str|
-     -> Result<(Array2<f64>, f64), EstimationError> {
-        if let Ok(factor) =
-            factorize_symmetricwith_fallback(FaerArrayView::new(mat).as_ref(), Side::Lower)
-        {
-            let logdet = factor.logdet();
-            if logdet.is_finite() {
-                let mut rhs = Array2::<f64>::eye(d);
-                {
-                    let v = array2_to_matmut(&mut rhs);
-                    factor.solve_in_place(v);
-                }
-                if rhs.iter().all(|x| x.is_finite()) {
-                    let mut inv = Array2::<f64>::zeros((d, d));
-                    for i in 0..d {
-                        for j in 0..d {
-                            inv[[i, j]] = 0.5 * (rhs[[i, j]] + rhs[[j, i]]);
-                        }
-                    }
-                    return Ok((inv, logdet));
-                }
-            }
-        }
-        let max_diag = (0..d).fold(0.0_f64, |acc, i| acc.max(mat[[i, i]].abs()));
-        Err(EstimationError::InvalidInput(format!(
-            "multinomial Firth solve: {context} not invertible (max_diag={max_diag:.3e})"
-        )))
-    };
-
-    // SPD log-determinant only (no ridge): used by the backtracking line search to
-    // reject any candidate that pushes a fitted probability to the simplex
-    // boundary (where I loses positive-definiteness and the Firth term → −∞).
-    let spd_logdet = |mat: &Array2<f64>| -> Option<f64> {
-        factorize_symmetricwith_fallback(FaerArrayView::new(mat).as_ref(), Side::Lower)
-            .ok()
-            .map(|factor| factor.logdet())
-            .filter(|ld| ld.is_finite())
-    };
-
-    // #2344: equivariant per-class penalty ½·Σ_{a,b} A[a,b]·β_aᵀSβ_b, the same
-    // metric the shared vector-GLM engine applies, so both objectives carry the
-    // identical reference-free penalty.
-    let class_metric = crate::penalized_vector_glm::equivariant_class_metric(lambdas, m);
-    let penalty_of = |beta: &Array2<f64>| -> f64 {
-        let mut pen = 0.0_f64;
-        for a in 0..m {
-            let bcol = beta.column(a);
-            for b in 0..m {
-                let coef = class_metric[[a, b]];
-                if coef != 0.0 {
-                    let sbeta = penalty.dot(&beta.column(b));
-                    pen += 0.5 * coef * bcol.dot(&sbeta);
-                }
-            }
-        }
-        pen
-    };
-
-    // Penalized Firth objective ℓ*(β) = ℓ(β) − ½ βᵀ(A⊗S)β + ½ log det I(β)
-    // (MAXIMIZED), given β and the precomputed log det I(β). The likelihood is
-    // the softmax's own weighted log-likelihood, evaluated in log-sum-exp form.
-    let objective = |beta: &Array2<f64>, logdet_info: f64| -> Result<f64, EstimationError> {
-        let ll = likelihood.log_lik(design.dot(beta).view(), y_one_hot)?;
-        Ok(ll - penalty_of(beta) + 0.5 * logdet_info)
-    };
-
-    // Firth-adjusted penalized score U* (length d, block-ordered).
-    let firth_score =
-        |probs: &Array2<f64>, beta: &Array2<f64>, iinv: &Array2<f64>| -> Array1<f64> {
-            let mut u = Array1::<f64>::zeros(d);
-            let mut xn = vec![0.0_f64; p];
-            let mut pa = vec![0.0_f64; m];
-            let mut q = vec![0.0_f64; m * m];
-            for row in 0..n_obs {
-                let w = weight(row);
-                if w == 0.0 {
-                    continue;
-                }
-                for i in 0..p {
-                    xn[i] = design[[row, i]];
-                }
-                for a in 0..m {
-                    pa[a] = probs[[row, a]];
-                }
-                // Data score: U[(a,i)] += w x_{ni} (y_{na} − p_{na}).
-                for a in 0..m {
-                    let resid = y_one_hot[[row, a]] - pa[a];
-                    let ao = a * p;
-                    for i in 0..p {
-                        u[ao + i] += w * xn[i] * resid;
-                    }
-                }
-                // Per-row information hat Q_{ab} = x_nᵀ [I⁻¹]_{(a,b)} x_n.
-                for a in 0..m {
-                    let ao = a * p;
-                    for b in 0..m {
-                        let bo = b * p;
-                        let mut s = 0.0_f64;
-                        for i in 0..p {
-                            let xi = xn[i];
-                            if xi == 0.0 {
-                                continue;
-                            }
-                            let mut inner = 0.0_f64;
-                            for j in 0..p {
-                                inner += iinv[[ao + i, bo + j]] * xn[j];
-                            }
-                            s += xi * inner;
-                        }
-                        q[a * m + b] = s;
-                    }
-                }
-                // Firth adjustment: U[(c,s)] += ½ w x_{ns} h^c_n.
-                for c in 0..m {
-                    let pc = pa[c];
-                    let mut h = 0.0_f64;
-                    for a in 0..m {
-                        for b in 0..m {
-                            let dab = if a == b { 1.0 } else { 0.0 };
-                            let dac = if a == c { 1.0 } else { 0.0 };
-                            let dbc = if b == c { 1.0 } else { 0.0 };
-                            let g =
-                                dab * pa[a] * (dac - pc) - pa[a] * pa[b] * (dac + dbc - 2.0 * pc);
-                            h += g * q[a * m + b];
-                        }
-                    }
-                    let co = c * p;
-                    for s in 0..p {
-                        u[co + s] += 0.5 * w * h * xn[s];
-                    }
-                }
-            }
-            // Smoothing penalty gradient (#2344 equivariant metric):
-            // U[(a,i)] −= Σ_b A[a,b]·(S β_b)_i.
-            for b in 0..m {
-                let sbeta = penalty.dot(&beta.column(b));
-                for a in 0..m {
-                    let coef = class_metric[[a, b]];
-                    if coef == 0.0 {
-                        continue;
-                    }
-                    let ao = a * p;
-                    for i in 0..p {
-                        u[ao + i] -= coef * sbeta[i];
-                    }
-                }
-            }
-            u
-        };
-
-    // Penalized Hessian H = I + A(λ) ⊗ S (#2344 equivariant metric; PSD sum
-    // of rank-1 class projections, so H stays positive definite).
-    let penalized_hessian = |info: &Array2<f64>| -> Array2<f64> {
-        let mut h = info.clone();
-        for a in 0..m {
-            for b in 0..m {
-                let coef = class_metric[[a, b]];
-                if coef == 0.0 {
-                    continue;
-                }
-                let (ao, bo) = (a * p, b * p);
-                for i in 0..p {
-                    for j in 0..p {
-                        h[[ao + i, bo + j]] += coef * penalty[[i, j]];
-                    }
-                }
-            }
-        }
-        h
-    };
-
-    // Solve H Δ = U* for the penalized Hessian, or refuse. H is positive definite
-    // wherever the solve reaches it, for the reason given at `invert_spd`, so a
-    // failed factorization is refused rather than jittered.
-    let solve_spd = |mat: &Array2<f64>,
-                     rhs: &Array1<f64>|
-     -> Result<Array1<f64>, EstimationError> {
-        if let Ok(factor) =
-            factorize_symmetricwith_fallback(FaerArrayView::new(mat).as_ref(), Side::Lower)
-        {
-            let mut sol = rhs.clone();
-            {
-                let v = array1_to_col_matmut(&mut sol);
-                factor.solve_in_place(v);
-            }
-            if sol.iter().all(|x| x.is_finite()) {
-                return Ok(sol);
-            }
-        }
-        Err(EstimationError::InvalidInput(
-            "multinomial Firth solve: penalized Hessian solve failed".to_string(),
-        ))
-    };
-
-    // ─────────────────────────── Firth Newton loop ────────────────────────────
-    let (mut beta, completed_iterations) = match resume_from {
-        Some(resume) => {
-            if resume.coefficients.dim() != (p, m) {
-                crate::bail_invalid_estim!(
-                    "multinomial Firth resume coefficient shape {:?} does not match P x (K-1) = {p}x{m}",
-                    resume.coefficients.dim(),
-                );
-            }
-            (resume.coefficients.to_owned(), resume.completed_iterations)
-        }
-        None => (Array2::<f64>::zeros((p, m)), 0),
-    };
-    let mut iterations = completed_iterations;
-    let mut stall_reason = FixedLambdaStallReason::IterationBudgetExhausted;
-    let mut small_step_reached = false;
-    for it in 0..max_iter {
-        iterations = completed_iterations.checked_add(it + 1).ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "multinomial Firth resume iteration count overflowed usize".to_string(),
-            )
-        })?;
-        let probs = probs_at(&beta);
-        let info = assemble_info(&probs);
-        let (iinv, logdet_info) = invert_spd(&info, "Fisher information")?;
-        let u = firth_score(&probs, &beta, &iinv);
-        let hmat = penalized_hessian(&info);
-        let step_vec = solve_spd(&hmat, &u)?;
-
-        // Newton decrement ½ U*ᵀ H⁻¹ U* = ½ U*ᵀ Δ (≥ 0, scale-aware stop).
-        let decrement = u.dot(&step_vec);
-        if 0.5 * decrement.abs() < tol {
-            break;
-        }
-
-        // Δ as (P, M): delta[i, a] = step_vec[a·P + i].
-        let mut delta = Array2::<f64>::zeros((p, m));
-        for a in 0..m {
-            let ao = a * p;
-            for i in 0..p {
-                delta[[i, a]] = step_vec[ao + i];
-            }
-        }
-
-        // Backtracking line search on ℓ* (ascent) via the shared `opt`
-        // primitive: t₀ = 1, halving up to 60 trials. A candidate whose expected
-        // information `I` is not SPD (boundary) is an INVALID trial (`Ok(None)`),
-        // so the search contracts without consulting the acceptance test, keeping
-        // the iterate interior. A likelihood evaluation that refuses its input is
-        // forwarded as the solve's error.
-        let o0 = objective(&beta, logdet_info)?;
-        let accepted_step = backtracking_line_search::<_, EstimationError>(
-            BacktrackConfig::default(),
-            |step| {
-                let cand = &beta + &(&delta * step);
-                let cand_info = assemble_info(&probs_at(&cand));
-                match spd_logdet(&cand_info) {
-                    Some(cand_logdet) => Ok(Some((objective(&cand, cand_logdet)?, cand))),
-                    None => Ok(None),
-                }
-            },
-            |_, o1| o1 >= o0 - 1e-12,
-        )?;
-        let Some(accepted_step) = accepted_step else {
-            // Backtracking exhausted 60 halvings without an admissible ascent
-            // step. This is convergence ONLY if the iterate is already first-order
-            // stationary; a line-search stall at a non-stationary point is a
-            // solver failure and must be reported as such, never papered over as
-            // `converged = true` (#2066 — SPEC: do not report a non-converged
-            // iterate as success).
-            //
-            // The verdict is the loop's OWN stationarity test — the Newton
-            // decrement `½·Uᵀ H⁻¹ U` against `tol`, the same criterion the top
-            // of the loop uses to break as converged. A true interior mode never
-            // reaches this branch: an infinitesimal step (`step → 0`) leaves the
-            // iterate SPD with `o1 ≈ o0`, so it is accepted; a numerically flat
-            // mode is caught by the `max_step` test below after that accepted
-            // tiny step. Reaching here therefore means Newton still sees a
-            // meaningful ascent direction it cannot realize (boundary / near-
-            // singular Fisher information), i.e. a genuine stall → not converged.
-            stall_reason = FixedLambdaStallReason::LineSearchExhausted;
-            break;
-        };
-
-        let step = accepted_step.step;
-        beta = accepted_step.payload;
-        let max_step = step * delta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        let scale = 1.0 + beta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        if max_step < tol * scale {
-            small_step_reached = true;
-            break;
-        }
-    }
-
-    // ─────────────────────────── final quantities ─────────────────────────────
-    for (idx, &v) in beta.iter().enumerate() {
-        if !v.is_finite() {
-            crate::bail_invalid_estim!(
-                "multinomial Firth solve: non-finite coefficient at flat index {idx} = {v}"
-            );
-        }
-    }
-    let coefficients_active = beta;
-
-    let probs = probs_at(&coefficients_active);
-    let log_likelihood = likelihood.log_lik(design.dot(&coefficients_active).view(), y_one_hot)?;
-    let penalty_term = penalty_of(&coefficients_active);
-
-    // Recompute the Firth score and Newton decrement AT the final accepted
-    // iterate. A tiny backtracked coefficient step is not itself stationarity:
-    // only this fresh first-order certificate may authorize construction of a
-    // fit or its covariance.
-    let info = assemble_info(&probs);
-    let (information_inverse, final_logdet_info) = invert_spd(&info, "final Fisher information")?;
-    let final_score = firth_score(&probs, &coefficients_active, &information_inverse);
-    let hmat = penalized_hessian(&info);
-    let final_step = solve_spd(&hmat, &final_score)?;
-    let final_decrement = 0.5 * final_score.dot(&final_step).abs();
-    if !(final_decrement.is_finite() && final_decrement < tol) {
-        if small_step_reached {
-            stall_reason = FixedLambdaStallReason::StationarityCertificateFailed;
-        }
-        // SPEC: a fit object must only ever come from a converged optimization.
-        // A Firth refit that exhausted its budget (or stalled its line search at
-        // a non-stationary point) is the typed error carrying its evidence — the
-        // covariance below is never computed for an uncertified iterate.
-        let checkpoint = FixedLambdaCheckpoint::new(
-            FixedLambdaSolverStage::MultinomialFirth,
-            coefficients_active.iter().copied().collect(),
-            p,
-            m,
-            iterations,
-        )
-        .map_err(|reason| {
-            EstimationError::InvalidInput(format!(
-                "multinomial Firth solve produced an invalid internal checkpoint: {reason}"
-            ))
-        })?;
-        return Err(EstimationError::FixedLambdaNewtonDidNotConverge {
-            context: "fit_penalized_multinomial (Firth-penalized objective)".to_string(),
-            reason: stall_reason,
-            objective_value: -objective(&coefficients_active, final_logdet_info)?,
-            stationarity: FixedLambdaStationarityEvidence {
-                kind: FixedLambdaResidualKind::NewtonDecrement,
-                residual: final_decrement,
-                bound: tol,
-            },
-            checkpoint,
-        });
-    }
-
-    // Laplace covariance H⁻¹ at the converged mode (block-ordered θ[a·P+i]).
-    // A covariance that cannot be factored at a certified mode is a hard error,
-    // never a silent zero matrix (a zero covariance is a false certainty claim).
-    let (coefficient_covariance, _) = invert_spd(&hmat, "penalized Hessian covariance")?;
-
-    Ok(MultinomialFitOutputs {
-        coefficients_active,
-        fitted_probabilities: probs,
-        iterations,
-        // The objective the solve maximized, ℓ*(β̂), negated.
-        penalized_neg_log_likelihood: -(log_likelihood - penalty_term + 0.5 * final_logdet_info),
-        deviance: -2.0 * log_likelihood,
-        coefficient_covariance,
-        objective: MultinomialFixedLambdaObjective::FirthPenalizedLikelihood {
-            separation,
-            log_det_information: final_logdet_info,
-        },
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Formula-driven multinomial pipeline
 // ---------------------------------------------------------------------------
@@ -1766,9 +552,10 @@ fn fit_penalized_multinomial_firth(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultinomialSavedModel {
-    /// The training formula, verbatim. Stored so Python's `summary()` and
-    /// any round-trip persistence path can echo what was fit.
+    /// The fitted formula, with an automatic `.` term written out.
     pub formula: String,
+    /// Where the fitted model differs from the literal request.
+    pub inference_notes: Vec<String>,
     /// Names of the *training* response levels in canonical order. The last
     /// entry is the reference class (η = 0); the first `K - 1` carry the
     /// active linear-predictor blocks. Class permutations are forbidden:
@@ -2056,6 +843,7 @@ fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> S
             Some(format!("separable {penalized_margins:?}"))
         }
         Some(PenaltySource::TensorGlobalRidge) => Some("ridge".to_string()),
+        Some(PenaltySource::MeasureJetScale { level }) => Some(format!("scale {level}")),
         Some(PenaltySource::Other(s)) => Some(s.clone()),
     };
     match role {
@@ -2392,65 +1180,6 @@ impl MultinomialSavedModel {
         Array2::from_shape_vec((d, d), flat.clone()).ok()
     }
 
-    /// Default posterior-mean class probabilities `E[softmax(η)]`, as the ratio of
-    /// Laplace normalising constants `multinomial_predictive` computes. It neither
-    /// evaluates softmax at the coefficient mode nor integrates it over the
-    /// Gaussian `N(β̂, H⁻¹)`, which that module shows is not an approximation of
-    /// this estimand on a separated fit.
-    pub(crate) fn predict_probabilities(
-        &self,
-        x_new: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        // Second moments cost `K(K+1)/2` extra augmented solves per row and
-        // nothing here reads them, so the mean-only caller does not pay for
-        // them.
-        self.predictive_moments(x_new, false)
-            .map(|moments| moments.class_mean)
-    }
-
-    /// Posterior-mean class probabilities and integrated marginal standard
-    /// deviations at fresh design rows, under the covariance definition this
-    /// model can support — [`Self::predict_probabilities_with_se_in_mode`] with
-    /// `SmoothingCorrected` when the correction is present and `Conditional`
-    /// when it is not.
-    ///
-    /// The DEFAULT is the corrected definition, matching
-    /// `PredictUncertaintyOptions::default()` for every other family
-    /// (`gam-predict`), because `λ̂` is an estimate and a band that conditions on
-    /// it being exact is answering a narrower question than the caller asked.
-    pub fn predict_probabilities_with_se(
-        &self,
-        x_new: ArrayView2<'_, f64>,
-    ) -> Result<(Array2<f64>, Vec<Result<Array1<f64>, MultinomialSpreadDecline>>), EstimationError>
-    {
-        let (mean, standard_error, _) = self.predict_probabilities_with_se_and_source(x_new)?;
-        Ok((mean, standard_error))
-    }
-
-    /// The same pair, plus the covariance definition it was actually built
-    /// from. A caller that cannot tell a conditional band from an unconditional
-    /// one cannot reason about the interval it was handed, so the provenance is
-    /// returned rather than inferred.
-    pub fn predict_probabilities_with_se_and_source(
-        &self,
-        x_new: ArrayView2<'_, f64>,
-    ) -> Result<
-        (
-            Array2<f64>,
-            Vec<Result<Array1<f64>, MultinomialSpreadDecline>>,
-            InferenceCovarianceMode,
-        ),
-        EstimationError,
-    > {
-        let source = if self.smoothing_correction_flat.is_some() {
-            InferenceCovarianceMode::SmoothingCorrected
-        } else {
-            InferenceCovarianceMode::Conditional
-        };
-        let (mean, standard_error) = self.predict_probabilities_with_se_in_mode(x_new, source)?;
-        Ok((mean, standard_error, source))
-    }
-
     /// Posterior-mean class probabilities and their marginal standard
     /// deviations under an explicitly named covariance definition.
     ///
@@ -2478,7 +1207,8 @@ impl MultinomialSavedModel {
     ///     Var_ρ( E[p_c|ρ] ) = gᵀ (J V_ρ Jᵀ) g = gᵀ C g
     /// ```
     ///
-    /// with `C` exactly the matrix [`Self::smoothing_correction`] carries. That
+    /// with `C` to first order the matrix [`Self::smoothing_correction`] carries,
+    /// which is averaged over `ρ`. That
     /// is the response-scale statement of `V_c = V_cond + C`: the same
     /// correction, contracted through the same delta-method Jacobian the rest of
     /// the library uses on the response scale, with no new constant and no new
@@ -2595,6 +1325,7 @@ impl MultinomialSavedModel {
         let mut gram = Array2::<f64>::zeros((m, m));
         // `C x_b` for each active block `b`, reused across `a` and across classes.
         let mut correction_times_x = Array2::<f64>::zeros((m, d));
+        let mut probabilities = vec![0.0_f64; k];
         for row in 0..rows {
             let x = x_new.row(row);
             for b in 0..m {
@@ -2618,7 +1349,7 @@ impl MultinomialSavedModel {
             let eta: Vec<f64> = (0..m)
                 .map(|a| (0..p).map(|i| x[i] * coefficients[[i, a]]).sum::<f64>())
                 .collect();
-            let probabilities = softmax_with_reference(&eta)?;
+            multinomial_logit_probabilities_into(&eta, &mut probabilities);
             for class in 0..k {
                 let jacobian: Vec<f64> = (0..m)
                     .map(|a| {
@@ -2631,6 +1362,11 @@ impl MultinomialSavedModel {
                     for b in 0..m {
                         variance += jacobian[a] * gram[[a, b]] * jacobian[b];
                     }
+                }
+                if !variance.is_finite() {
+                    crate::bail_invalid_estim!(
+                        "the smoothing correction of class {class} is not finite at prediction row {row}"
+                    );
                 }
                 // `C` is PSD by construction (`J V_ρ Jᵀ` with `V_ρ` PSD), so a
                 // negative quadratic form here is round-off on a direction the
@@ -2749,12 +1485,12 @@ impl MultinomialSavedModel {
     ///
     /// The softmax is a known-dispersion family, so every reference law is the
     /// exact weighted `χ²₁` sum. A row the test cannot be formed for carries the
-    /// typed [`SmoothPValueUnavailable`] reason.
+    /// typed [`PValueUnavailable`] reason.
     pub fn smooth_significance(
         &self,
     ) -> Result<Vec<MultinomialSmoothSignificance>, EstimationError> {
         use gam_terms::inference::smooth_score_test::{
-            ScoreTestScale, SmoothScoreTestInput, smooth_score_test_at_working_score,
+            EffectPrior, ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
         };
 
         if self.smooth_term_spans.is_empty() {
@@ -2774,31 +1510,32 @@ impl MultinomialSavedModel {
         })?;
         let (gradient, information) = model.likelihood_gradient_and_information(theta_slice);
         let hessian = &information + &penalty;
-        let working_score = information.dot(&theta) + &gradient;
+        let working_moment = information.dot(&theta) + &gradient;
         let influence = self.coefficient_influence();
         let edf_over = |indices: &mut dyn Iterator<Item = usize>| {
             influence
                 .as_ref()
                 .map(|f| indices.map(|i| f[[i, i]]).sum::<f64>())
         };
-        let test = |beta: ArrayView1<'_, f64>,
-                    hessian: &Array2<f64>,
+        let test = |hessian: &Array2<f64>,
                     information: &Array2<f64>,
-                    working_score: ArrayView1<'_, f64>,
+                    working_moment: ArrayView1<'_, f64>,
                     coeff_range: std::ops::Range<usize>,
                     structural_penalties: &[Array2<f64>]| {
-            smooth_score_test_at_working_score(
-                SmoothScoreTestInput {
-                    beta,
-                    penalized_hessian: hessian,
-                    weighted_gram: information,
-                    coeff_range,
-                    structural_penalties,
-                    scale: ScoreTestScale::Known { covariance_scale: 1.0 },
-                },
-                working_score,
-            )
-            .map_err(SmoothPValueUnavailable::from)
+            smooth_score_test(SmoothScoreTestInput {
+                working_moment,
+                penalized_hessian: hessian,
+                weighted_gram: information,
+                score_gram: information,
+                coeff_range,
+                prior: EffectPrior::Penalties(structural_penalties),
+                // The saved model does not record which spans are random effects,
+                // so a term one of them spans is refused, not misjudged.
+                random_effects: &[],
+                prior_uncertainty: None,
+                scale: ScoreTestScale::Known { covariance_scale: 1.0 },
+            })
+            .map_err(PValueUnavailable::from)
         };
 
         let mut out = Vec::new();
@@ -2812,10 +1549,9 @@ impl MultinomialSavedModel {
                     term_label: span.label.clone(),
                     edf: edf_over(&mut range.clone()),
                     test: test(
-                        theta.view(),
                         &hessian,
                         &information,
-                        working_score.view(),
+                        working_moment.view(),
                         range,
                         &structural,
                     ),
@@ -2845,62 +1581,19 @@ impl MultinomialSavedModel {
                 .iter()
                 .map(|local| kronecker(&class_contrast, local))
                 .collect();
-            let joint_theta = permute_vector(&theta);
-            let joint_score = permute_vector(&working_score);
+            let joint_moment = permute_vector(&working_moment);
             out.push(MultinomialSmoothSignificance {
                 contrast: MultinomialSmoothContrast::Joint,
                 term_label: span.label.clone(),
                 edf: edf_over(&mut term_columns.iter().copied()),
                 test: test(
-                    joint_theta.view(),
                     &permute_matrix(&hessian),
                     &permute_matrix(&information),
-                    joint_score.view(),
+                    joint_moment.view(),
                     d - m * width..d,
                     &joint_structural,
                 ),
             });
-        }
-        Ok(out)
-    }
-
-    /// Draw `n_draws` posterior-predictive replicate class assignments at fresh
-    /// rows (#1101). Each draw independently samples every row's class from
-    /// `Categorical(p_row)` with `p = E[softmax(eta) | data]`, so coefficient
-    /// uncertainty is integrated before adding categorical observation noise.
-    /// The returned `(n_draws, N)` matrix holds class
-    /// INDICES `0..K`, aligned to [`Self::class_levels`]. The draw stream is a
-    /// `StdRng` seeded by `seed`, so `(x_new, n_draws, seed)` reproduce
-    /// bit-identically — the engine for posterior-predictive checks and
-    /// simulation-based calibration. `x_new` must have `self.p_per_class`
-    /// columns (built from the same `resolved_termspec` as fit time).
-    pub fn sample_replicate_classes(
-        &self,
-        x_new: ArrayView2<'_, f64>,
-        n_draws: usize,
-        seed: u64,
-    ) -> Result<Array2<u32>, EstimationError> {
-        use rand::{RngExt, SeedableRng};
-        let probs = self.predict_probabilities(x_new)?;
-        let n = probs.nrows();
-        let k = probs.ncols();
-        let mut out = Array2::<u32>::zeros((n_draws, n));
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        for d in 0..n_draws {
-            for row in 0..n {
-                let u: f64 = rng.random::<f64>();
-                // Inverse-CDF categorical draw over the K simplex weights.
-                let mut acc = 0.0_f64;
-                let mut chosen = k - 1; // numerical fallback = reference class
-                for c in 0..k {
-                    acc += probs[[row, c]];
-                    if u < acc {
-                        chosen = c;
-                        break;
-                    }
-                }
-                out[[d, row]] = chosen as u32;
-            }
         }
         Ok(out)
     }
@@ -3041,106 +1734,44 @@ fn format_g(value: f64, significant: usize) -> String {
     }
 }
 
-/// On-disk `model_class` discriminator for a persisted multinomial model. Kept
-/// as a single constant so every producer / consumer of the envelope agrees on
-/// the tag without a scattered string literal.
-pub const MULTINOMIAL_MODEL_CLASS: &str = "multinomial";
-/// Exact multinomial persistence schema. Version 2 requires the canonical
-/// per-component lambda labels and training-table provenance; version 3 adds
-/// each smooth term's structural penalties, which the score test of
-/// [`MultinomialSavedModel::smooth_significance`] is referred to (#3569); version 4
-/// replaces the training column names by the training schema.
-/// Successful deserialization therefore yields a complete current model
-/// without repair.
-pub(crate) const MULTINOMIAL_MODEL_FORMAT_VERSION: u32 = 4;
+/// The kind of a saved multinomial model.
+pub const SAVED_MULTINOMIAL_KIND: &str = "multinomial";
+/// The version of its saved form. Every change of [`MultinomialSavedModel`] raises it.
+const SAVED_MULTINOMIAL_VERSION: u64 = 6;
 
-/// Round-trip persistence envelope for a fitted multinomial model. The
-/// `model_class` discriminator lets a loader tell a multinomial payload apart
-/// from the scalar `FittedModel` JSON before deserialising the whole struct.
-///
-/// This is the single definition of the multinomial on-disk format, shared by
-/// the Python FFI (`fit_multinomial_formula` / `predict_multinomial_formula`)
-/// and the `gam` CLI (`gam fit --family multinomial` / `gam predict`), so a
-/// model persisted by one surface loads in the other.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MultinomialModelEnvelope {
-    pub model_class: String,
-    pub format_version: u32,
-    pub saved: MultinomialSavedModel,
+impl MultinomialSavedModel {
+    /// The columns a prediction reads.
+    pub fn prediction_required_columns(&self) -> Result<BTreeSet<String>, String> {
+        let parsed = parse_formula(&self.formula).map_err(|error| error.to_string())?;
+        let mut columns = BTreeSet::new();
+        parsed_term_column_names(&parsed.terms, &mut columns);
+        Ok(columns)
+    }
+
+    /// The saved document of this model.
+    pub fn to_saved_bytes(&self) -> Result<Vec<u8>, SavedModelError> {
+        self.validate().map_err(inconsistent)?;
+        saved_model_text(SAVED_MULTINOMIAL_KIND, SAVED_MULTINOMIAL_VERSION, self)
+            .map(String::into_bytes)
+    }
+
+    /// The model in a saved document.
+    pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, SavedModelError> {
+        let model: Self =
+            read_saved_model_bytes(bytes, SAVED_MULTINOMIAL_KIND, SAVED_MULTINOMIAL_VERSION)?;
+        model.validate().map_err(inconsistent)?;
+        Ok(model)
+    }
 }
 
-impl MultinomialModelEnvelope {
-    /// Wrap a fitted model with the canonical `model_class` tag.
-    pub fn new(saved: MultinomialSavedModel) -> Result<Self, EstimationError> {
-        saved.validate()?;
-        Ok(Self {
-            model_class: MULTINOMIAL_MODEL_CLASS.to_string(),
-            format_version: MULTINOMIAL_MODEL_FORMAT_VERSION,
-            saved,
-        })
-    }
-
-    /// Serialize to the canonical JSON byte payload.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, EstimationError> {
-        self.saved.validate()?;
-        serde_json::to_vec(self).map_err(|err| {
-            EstimationError::InvalidInput(format!("failed to serialize multinomial model: {err}"))
-        })
-    }
-
-    /// Parse an envelope from JSON bytes, validating the `model_class`
-    /// discriminator so a non-multinomial payload is rejected with a clear
-    /// error rather than silently mis-predicted.
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, EstimationError> {
-        // Gate on the envelope header (`model_class` + `format_version`) *before*
-        // deserializing the versioned `saved` body. The header parse ignores the
-        // body, so a payload that predates a field which has since become
-        // required (e.g. `saved.formula`) is rejected on the version gate rather
-        // than on whatever inner field is now missing — the version check is the
-        // contract that tells a caller their payload is stale, and it must fire
-        // first regardless of how the body schema has since evolved.
-        #[derive(Deserialize)]
-        struct EnvelopeHeader {
-            #[serde(default)]
-            model_class: Option<String>,
-            #[serde(default)]
-            format_version: Option<u32>,
-        }
-        let header: EnvelopeHeader = serde_json::from_slice(bytes).map_err(|err| {
-            EstimationError::InvalidInput(format!("failed to deserialize multinomial model: {err}"))
-        })?;
-        match header.model_class.as_deref() {
-            Some(MULTINOMIAL_MODEL_CLASS) => {}
-            other => {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial model: model_class = {other:?}, expected {MULTINOMIAL_MODEL_CLASS:?}",
-                )));
-            }
-        }
-        match header.format_version {
-            Some(MULTINOMIAL_MODEL_FORMAT_VERSION) => {}
-            Some(version) => {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial model: format_version = {version}, expected {MULTINOMIAL_MODEL_FORMAT_VERSION}",
-                )));
-            }
-            None => {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial model: format_version is absent (unversioned payload), expected {MULTINOMIAL_MODEL_FORMAT_VERSION}",
-                )));
-            }
-        }
-        let envelope: Self = serde_json::from_slice(bytes).map_err(|err| {
-            EstimationError::InvalidInput(format!("failed to deserialize multinomial model: {err}"))
-        })?;
-        envelope.saved.validate()?;
-        Ok(envelope)
+fn inconsistent(error: EstimationError) -> SavedModelError {
+    SavedModelError::Inconsistent {
+        reason: error.to_string().into(),
     }
 }
 
 #[cfg(test)]
-mod multinomial_persistence_contract_tests {
+mod format_g_tests {
     use super::*;
 
     #[test]
@@ -3155,17 +1786,6 @@ mod multinomial_persistence_contract_tests {
         assert_eq!(format_g(0.00001, 4), "1e-05");
         assert_eq!(format_g(0.0, 6), "0");
         assert_eq!(format_g(f64::NAN, 4), "nan");
-    }
-
-    #[test]
-    fn unversioned_payload_is_rejected() {
-        let payload = br#"{"model_class":"multinomial","saved":{}}"#;
-        let error = MultinomialModelEnvelope::from_json_bytes(payload)
-            .expect_err("unversioned multinomial persistence must not be guessed");
-        assert!(
-            error.to_string().contains("format_version"),
-            "unexpected persistence error: {error}"
-        );
     }
 }
 
@@ -3191,7 +1811,7 @@ pub struct MultinomialSmoothSignificance {
     /// only: the test does not use it.
     pub edf: Option<f64>,
     /// The score test, or why this row has none.
-    pub test: Result<SmoothTestResult, SmoothPValueUnavailable>,
+    pub test: Result<SmoothTestResult, PValueUnavailable>,
 }
 
 /// `A ⊗ B` for dense matrices.
@@ -3273,6 +1893,17 @@ fn build_formula_design_for_multinomial(
             "multinomial fit: failed to parse formula {formula:?}: {err}"
         ))
     })?;
+    crate::fit_orchestration::reject_survival_only_terms_for_nonsurvival(&parsed)
+        .and_then(|()| {
+            crate::fit_orchestration::reject_survival_only_config_for_nonsurvival(config)
+        })
+        .and_then(|()| {
+            crate::fit_orchestration::reject_unrealized_precision_priors(
+                config,
+                "the multinomial family",
+            )
+        })
+        .map_err(|err| EstimationError::InvalidInput(err.to_string()))?;
     // The softmax link is fixed and has no deviation to fit, so every link
     // spelling and a `linkwiggle(...)` are refused here, for every frontend,
     // rather than parsed and never read (gam#3298).
@@ -3288,6 +1919,8 @@ fn build_formula_design_for_multinomial(
              fixed and has no deviation to fit"
         );
     }
+    crate::fit_orchestration::check_smooths(&parsed, config)
+        .map_err(|err| EstimationError::InvalidInput(String::from(err)))?;
     let col_map = data.column_map();
     let y_col = resolve_role_col(&col_map, &parsed.response, "response")
         .map_err(|err| EstimationError::InvalidInput(format!("multinomial fit: {err}")))?;
@@ -3299,12 +1932,14 @@ fn build_formula_design_for_multinomial(
         &col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )
     .map_err(|err| {
         EstimationError::InvalidInput(format!("multinomial fit: build termspec: {err}"))
     })?;
+    TermCollectionSpec::refuse_constrained_terms("a multinomial fit", [&spec])
+        .map_err(EstimationError::InvalidInput)?;
     let design = build_term_collection_design(data.values.view(), &spec).map_err(|err| {
         EstimationError::InvalidInput(format!("multinomial fit: build design: {err}"))
     })?;
@@ -3414,11 +2049,13 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
             "slope_formula/z_column is not supported for the multinomial family"
         );
     }
-    if config.transformation_normal {
-        crate::bail_invalid_estim!("transformation_normal conflicts with the multinomial family");
-    }
     if config.expectile_tau.is_some() {
         crate::bail_invalid_estim!("expectile_tau requires the expectile family");
+    }
+    if config.negative_binomial_theta.is_some() {
+        crate::bail_invalid_estim!(
+            "negative_binomial_theta requires the negative-binomial family"
+        );
     }
     if config.firth {
         crate::bail_invalid_estim!(
@@ -3478,7 +2115,7 @@ fn resolve_multinomial_row_weights(
 /// The categorical response column is recognised via the dataset schema
 /// (`ColumnKindTag::Categorical`); reference class = last level. Returns a
 /// [`MultinomialSavedModel`] that can be serialised to bytes for the Python
-/// wrapper or used in-process for `predict_probabilities`.
+/// wrapper or used in-process for prediction.
 /// Everything [`fit_penalized_multinomial_formula`] constructs BEFORE the REML
 /// solve: the family (unbiased criterion, Jeffreys disarmed), the per-class
 /// block specs with seeded `initial_log_lambdas`, the calibrated solver
@@ -3529,8 +2166,7 @@ pub(crate) fn penalized_multinomial_formula_parts(
     let (raw_spec, design, y_col, response_name, y_kind) =
         build_formula_design_for_multinomial(formula, data, config)?;
     // Freeze the data-derived basis state (B-spline knot vectors, by-factor
-    // level sets, spatial centers, joint-null rotations, residualization
-    // charts) from the fit design back onto the spec. The raw geometry spec
+    // level sets, spatial centers, residualization charts) from the fit design back onto the spec. The raw geometry spec
     // records only *which* columns and *what kind* of basis each smooth uses;
     // the actual column count and basis evaluation depend on quantities the
     // builder derives from the training data (knot placement, the distinct
@@ -3587,61 +2223,56 @@ pub(crate) fn penalized_multinomial_formula_parts(
     // diagnostics are all invariant — only the conditioning of `H` changes.
     // Fitted coefficients are mapped back to raw units at repack below, so the
     // saved model and the (raw-design) predict path are untouched. Penalized
-    // columns are left alone (a penalty makes the rescaling non-equivalent),
-    // and nothing is touched when explicit coefficient bounds/constraints
-    // exist (those are stated in raw units).
+    // columns are left alone (a penalty makes the rescaling non-equivalent).
     // #2612: the RAW design, before the parametric standardization below, is the
     // basis the saved coefficients and the predict-time rebuild both live in, so
     // it is the one the posterior-predictive ratio must evaluate the likelihood
     // in. Snapshot it here rather than un-standardizing later: an inverse map
     // applied to a matrix is a second source of truth for the same rows.
     let raw_training_design = x_dense.clone();
-    let parametric_standardization: Vec<(usize, f64, f64)> =
-        if design.coefficient_lower_bounds.is_some() || design.linear_constraints.is_some() {
-            Vec::new()
-        } else {
-            let p_total = x_dense.ncols();
-            let mut penalized = vec![false; p_total];
-            for bp in &design.penalties {
-                for col in bp.col_range.clone() {
-                    if col < p_total {
-                        penalized[col] = true;
-                    }
+    let parametric_standardization: Vec<(usize, f64, f64)> = {
+        let p_total = x_dense.ncols();
+        let mut penalized = vec![false; p_total];
+        for bp in &design.penalties {
+            for col in bp.col_range.clone() {
+                if col < p_total {
+                    penalized[col] = true;
                 }
             }
-            let has_intercept = !design.intercept_range.is_empty();
-            let n_rows = x_dense.nrows().max(1) as f64;
-            let mut standardized = Vec::new();
-            for (_, range) in &design.linear_ranges {
-                for col in range.clone() {
-                    if col >= p_total || penalized[col] {
-                        continue;
-                    }
-                    let column = x_dense.column(col);
-                    let mean = column.sum() / n_rows;
-                    let var = column.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n_rows;
-                    let scale = var.sqrt();
-                    // Skip numerically constant columns. A spread inside the column
-                    // mean's own rounding band `γ_{n+1}·max|x|` is arithmetic, not
-                    // variation: there is no conditioning to gain, and the back-map
-                    // would divide by rounding.
-                    let magnitude = column.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                    let spread_resolution =
-                        gam_linalg::roundoff::accumulation_growth(x_dense.nrows() + 1) * magnitude;
-                    if !(scale.is_finite() && scale > spread_resolution) {
-                        continue;
-                    }
-                    // Centering shifts mass onto the intercept; without one the
-                    // shift is not representable, so scale only.
-                    let center = if has_intercept { mean } else { 0.0 };
-                    for v in x_dense.column_mut(col).iter_mut() {
-                        *v = (*v - center) / scale;
-                    }
-                    standardized.push((col, center, scale));
+        }
+        let has_intercept = !design.intercept_range.is_empty();
+        let n_rows = x_dense.nrows().max(1) as f64;
+        let mut standardized = Vec::new();
+        for (_, range) in &design.linear_ranges {
+            for col in range.clone() {
+                if col >= p_total || penalized[col] {
+                    continue;
                 }
+                let column = x_dense.column(col);
+                let mean = column.sum() / n_rows;
+                let var = column.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n_rows;
+                let scale = var.sqrt();
+                // Skip numerically constant columns. A spread inside the column
+                // mean's own rounding band `γ_{n+1}·max|x|` is arithmetic, not
+                // variation: there is no conditioning to gain, and the back-map
+                // would divide by rounding.
+                let magnitude = column.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                let spread_resolution =
+                    gam_linalg::roundoff::accumulation_growth(x_dense.nrows() + 1) * magnitude;
+                if !(scale.is_finite() && scale > spread_resolution) {
+                    continue;
+                }
+                // Centering shifts mass onto the intercept; without one the
+                // shift is not representable, so scale only.
+                let center = if has_intercept { mean } else { 0.0 };
+                for v in x_dense.column_mut(col).iter_mut() {
+                    *v = (*v - center) / scale;
+                }
+                standardized.push((col, center, scale));
             }
-            standardized
-        };
+        }
+        standardized
+    };
     // Preserve the per-smooth-term penalty block structure (#561): each smooth
     // term `t` contributes its own `P × P` penalty component (`Blockwise` with
     // `total_dim = P`, the term's local `S_t` embedded at its `col_range`), and
@@ -3867,15 +2498,22 @@ fn multinomial_joint_penalty_operator(
 pub fn fit_penalized_multinomial_formula(
     request: &MultinomialFitRequest<'_>,
 ) -> Result<MultinomialSavedModel, EstimationError> {
-    if let std::borrow::Cow::Owned(kept) =
-        crate::fit_orchestration::drop_zero_weight_rows(request.data, request.config)
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-    {
-        return fit_penalized_multinomial_formula(&MultinomialFitRequest {
-            data: &kept,
-            ..*request
-        });
-    }
+    let invalid = |error: crate::fit_orchestration::WorkflowError| {
+        EstimationError::InvalidInput(error.to_string())
+    };
+    let rows = crate::fit_orchestration::drop_zero_weight_rows(request.data, request.config)
+        .map_err(invalid)?;
+    let automatic = crate::fit_orchestration::expand_automatic_fit_formula(
+        request.formula,
+        &rows,
+        request.config,
+    )
+    .map_err(invalid)?;
+    let request = &MultinomialFitRequest {
+        data: &rows,
+        formula: &automatic.formula,
+        ..*request
+    };
     let PenalizedMultinomialFormulaParts {
         family,
         blocks,
@@ -4614,18 +3252,13 @@ pub fn fit_penalized_multinomial_formula(
             continue;
         }
         let width = col_end - col_start;
-        let local = if bp.local.dim() == (width, width) {
-            bp.local.clone()
-        } else {
-            match &bp.op {
-                Some(op) if op.dim() == width => op.as_dense(),
-                _ => crate::bail_invalid_estim!(
-                    "multinomial penalty {pen_idx} on columns {col_start}..{col_end} is neither a \
-                     {width}x{width} block nor an operator of that dimension"
-                ),
-            }
-        };
-        let structural: Vec<f64> = local.iter().copied().collect();
+        if bp.local.dim() != (width, width) {
+            crate::bail_invalid_estim!(
+                "multinomial penalty {pen_idx} on columns {col_start}..{col_end} is not a \
+                 {width}x{width} block"
+            );
+        }
+        let structural: Vec<f64> = bp.local.iter().copied().collect();
         if let Some(span) = smooth_term_spans
             .iter_mut()
             .find(|s| s.col_start == col_start && s.col_end == col_end)
@@ -4692,6 +3325,7 @@ pub fn fit_penalized_multinomial_formula(
 
     Ok(MultinomialSavedModel {
         formula: formula.to_string(),
+        inference_notes: automatic.notes,
         class_levels: class_levels.clone(),
         reference_class_index: class_levels.len() - 1,
         resolved_termspec: spec,
@@ -4722,17 +3356,17 @@ pub fn fit_penalized_multinomial_formula(
     })
 }
 
-/// Replay the saved termspec to build the predict-time dense design `X` on a
-/// fresh dataset. Columns are matched **by name** and factor levels **by label**,
-/// so the predict frame need not reproduce the training column order, carry the
-/// response column, or hold every training level. A level the fit has not seen is
-/// refused, except in a `group()` term, where it has no deviation.
-/// Shared by every multinomial predict path (probabilities, SE bands, and the
-/// posterior-predictive replicate draws).
-fn build_multinomial_predict_design(
+/// Visits the predict-time design of `data` in blocks of rows, so a long table holds one block of
+/// it at a time. Every multinomial predict path reads its rows here.
+///
+/// Columns are matched **by name** and factor levels **by label**, so the predict frame need not
+/// reproduce the training column order, carry the response column, or hold every training level. A
+/// level the fit has not seen is refused, except in a `group()` term, where it has no deviation.
+fn for_each_predict_design_block(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
-) -> Result<Array2<f64>, EstimationError> {
+    mut visit: impl FnMut(std::ops::Range<usize>, ArrayView2<'_, f64>) -> Result<(), EstimationError>,
+) -> Result<(), EstimationError> {
     // Only the columns a term reads are taken and encoded: the response and any
     // other column of the new table may be absent or hold anything (issue #803).
     let schema = &model.training_schema;
@@ -4785,29 +3419,40 @@ fn build_multinomial_predict_design(
     {
         return Err(refuse(unseen));
     }
-    let design = build_term_collection_design(frame.values.view(), &realigned).map_err(|err| {
-        EstimationError::InvalidInput(format!(
-            "multinomial predict: rebuild design from saved termspec: {err}"
-        ))
-    })?;
-    if design.affine_offset.iter().any(|value| *value != 0.0) {
-        crate::bail_invalid_estim!(
-            "multinomial predict does not support non-zero smooth anchors: the saved \
-             reference-coded softmax has no per-class affine offset channel"
-        );
+    let rows = frame.values.nrows();
+    let block_rows = gam_runtime::resource::prediction_chunk_rows(
+        model.p_per_class * model.n_active_classes,
+        model.n_active_classes,
+        rows,
+    );
+    for start in (0..rows).step_by(block_rows) {
+        let block = start..(start + block_rows).min(rows);
+        let values = frame.values.slice(ndarray::s![block.clone(), ..]);
+        let design = build_term_collection_design(values, &realigned).map_err(|err| {
+            EstimationError::InvalidInput(format!(
+                "multinomial predict: rebuild design from saved termspec: {err}"
+            ))
+        })?;
+        if design.affine_offset.iter().any(|value| *value != 0.0) {
+            crate::bail_invalid_estim!(
+                "multinomial predict does not support non-zero smooth anchors: the saved \
+                 reference-coded softmax has no per-class affine offset channel"
+            );
+        }
+        let x_dense = design
+            .design
+            .try_to_dense_by_chunks("multinomial predict design")
+            .map_err(EstimationError::InvalidInput)?;
+        if x_dense.ncols() != model.p_per_class {
+            crate::bail_invalid_estim!(
+                "multinomial predict: predict design has {} cols, saved model expects {}",
+                x_dense.ncols(),
+                model.p_per_class
+            );
+        }
+        visit(block, x_dense.view())?;
     }
-    let x_dense = design
-        .design
-        .try_to_dense_by_chunks("multinomial predict design")
-        .map_err(EstimationError::InvalidInput)?;
-    if x_dense.ncols() != model.p_per_class {
-        crate::bail_invalid_estim!(
-            "multinomial predict: predict design has {} cols, saved model expects {}",
-            x_dense.ncols(),
-            model.p_per_class
-        );
-    }
-    Ok(x_dense)
+    Ok(())
 }
 
 /// Replay the saved termspec to build the predict-time design on a fresh
@@ -4826,17 +3471,20 @@ pub fn predict_multinomial_formula(
     data: &EncodedDataset,
 ) -> Result<Array2<f64>, EstimationError> {
     model.validate()?;
-    let x_dense = build_multinomial_predict_design(model, data)?;
-    model.predict_probabilities(x_dense.view())
+    let mut mean = Array2::<f64>::zeros((data.values.nrows(), model.class_levels.len()));
+    for_each_predict_design_block(model, data, |block, design| {
+        // The mean alone skips the `K(K+1)/2` augmented solves per row of the second moments.
+        let moments = model.predictive_moments(design, false)?;
+        mean.slice_mut(ndarray::s![block, ..]).assign(&moments.class_mean);
+        Ok(())
+    })?;
+    Ok(mean)
 }
 
-/// Draw `n_draws` posterior-predictive replicate class-label assignments for a
-/// saved multinomial model on fresh data (#1101). Rebuilds the predict design
-/// exactly as [`predict_multinomial_formula`], then samples each row's class
-/// from `Categorical(E[softmax(η) | data])` (see
-/// [`MultinomialSavedModel::sample_replicate_classes`]). Returns an
-/// `(n_draws, N)` matrix of class INDICES `0..K` aligned to `model.class_levels`,
-/// deterministic in `seed`.
+/// Draw `n_draws` posterior-predictive class assignments for every row of `data` (#1101): each from
+/// `Categorical(E[softmax(η) | data])`, so coefficient uncertainty is integrated before the
+/// categorical noise is added. Returns an `(n_draws, N)` matrix of indices into
+/// `model.class_levels`, deterministic in `seed`.
 pub fn posterior_predict_multinomial_formula(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -4844,25 +3492,26 @@ pub fn posterior_predict_multinomial_formula(
     seed: u64,
 ) -> Result<Array2<u32>, EstimationError> {
     if n_draws == 0 {
-        crate::bail_invalid_estim!("multinomial posterior_predict: n_draws must be >= 1");
+        crate::bail_invalid_estim!("multinomial replicates: n_draws must be >= 1");
     }
-    model.validate()?;
-    let x_dense = build_multinomial_predict_design(model, data)?;
-    model.sample_replicate_classes(x_dense.view(), n_draws, seed)
-}
-
-/// Predict posterior-mean class probabilities and integrated marginal
-/// standard deviations for a saved multinomial model on fresh data, under the
-/// best covariance definition the model can support (see
-/// [`MultinomialSavedModel::predict_probabilities_with_se`]). Each row's standard
-/// errors are `Ok`, or `Err` carrying why that row has none (#1082).
-pub fn predict_multinomial_formula_with_se(
-    model: &MultinomialSavedModel,
-    data: &EncodedDataset,
-) -> Result<(Array2<f64>, Vec<Result<Array1<f64>, MultinomialSpreadDecline>>), EstimationError> {
-    model.validate()?;
-    let x_dense = build_multinomial_predict_design(model, data)?;
-    model.predict_probabilities_with_se(x_dense.view())
+    use rand::{RngExt, SeedableRng};
+    let probabilities = predict_multinomial_formula(model, data)?;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut draws = Array2::<u32>::zeros((n_draws, probabilities.nrows()));
+    for mut draw in draws.rows_mut() {
+        for (chosen, row) in draw.iter_mut().zip(probabilities.rows()) {
+            // The first class whose cumulative probability passes the draw; the reference class
+            // takes what rounding leaves over.
+            let uniform: f64 = rng.random();
+            let mut cumulative = 0.0;
+            let passed = row.iter().position(|&probability| {
+                cumulative += probability;
+                uniform < cumulative
+            });
+            *chosen = passed.unwrap_or(row.len() - 1) as u32;
+        }
+    }
+    Ok(draws)
 }
 
 /// Why one prediction row has no publishable posterior standard deviation (#1082).
@@ -4932,8 +3581,7 @@ pub struct MultinomialPredictionIntervals {
     pub mean_upper: Array2<f64>,
     pub level: f64,
     /// Exactly which posterior covariance definition the spread — and therefore
-    /// the band — was built from. The multinomial's counterpart of
-    /// `PredictUncertaintyResult::covariance_source`; see
+    /// the band — was built from; see
     /// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
     pub covariance_source: InferenceCovarianceMode,
     /// Per-row `|Σ_c E[p_c(x)] − 1|` before renormalisation, the predictive's
@@ -4946,10 +3594,9 @@ pub struct MultinomialPredictionIntervals {
     pub declined: Vec<Option<MultinomialIntervalDecline>>,
 }
 
-/// Build a central posterior interval around the integrated logistic-normal
-/// posterior mean class probability. Both centre and spread come from the same
-/// deterministic posterior integral; no plug-in/delta quantity enters the
-/// centre.
+/// Build a central posterior interval around the posterior mean class
+/// probability. Centre and spread come from the same posterior
+/// ([`crate::multinomial_predictive`]); no plug-in quantity enters the centre.
 ///
 /// # The band is built on the log-odds scale, not on the probability scale
 ///
@@ -4998,49 +3645,49 @@ pub fn predict_multinomial_formula_with_intervals_in_mode(
         );
     }
     model.validate()?;
-    let x_dense = build_multinomial_predict_design(model, data)?;
-    let spread = model.predictive_spread_in_mode(x_dense.view(), covariance_source)?;
     let z = gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level)
         .map_err(EstimationError::InvalidInput)?;
     // A `(1 − α)` interval cannot be certified on a row whose missing predictive
     // mass exceeds `α`; that row declines alone, and every other row publishes.
     let alpha = 1.0 - level;
-    let (rows, k) = spread.mean.dim();
-    let mut standard_error = Array2::<f64>::from_elem((rows, k), f64::NAN);
-    let mut mean_lower = Array2::<f64>::from_elem((rows, k), f64::NAN);
-    let mut mean_upper = Array2::<f64>::from_elem((rows, k), f64::NAN);
-    let mut declined = Vec::with_capacity(rows);
-    for (row, spread_row) in spread.standard_error.iter().enumerate() {
-        let mass_defect = spread.mass_defect[row];
-        let decline = match spread_row {
-            Err(spread_decline) => Some(MultinomialIntervalDecline::SpreadDeclined(*spread_decline)),
-            Ok(deviation) => {
-                if mass_defect > alpha {
+    let rows = data.values.nrows();
+    let unpublished = Array2::<f64>::from_elem((rows, model.class_levels.len()), f64::NAN);
+    let mut out = MultinomialPredictionIntervals {
+        mean: unpublished.clone(),
+        standard_error: unpublished.clone(),
+        mean_lower: unpublished.clone(),
+        mean_upper: unpublished,
+        level,
+        covariance_source,
+        mass_defect: Array1::zeros(rows),
+        declined: Vec::with_capacity(rows),
+    };
+    for_each_predict_design_block(model, data, |block, design| {
+        let spread = model.predictive_spread_in_mode(design, covariance_source)?;
+        out.mean.slice_mut(ndarray::s![block.clone(), ..]).assign(&spread.mean);
+        out.mass_defect.slice_mut(ndarray::s![block.clone()]).assign(&spread.mass_defect);
+        for (row, deviations) in block.zip(&spread.standard_error) {
+            let mass_defect = out.mass_defect[row];
+            out.declined.push(match deviations {
+                Err(decline) => Some(MultinomialIntervalDecline::SpreadDeclined(*decline)),
+                Ok(_) if mass_defect > alpha => {
                     Some(MultinomialIntervalDecline::MassDefectExceedsAlpha { mass_defect, alpha })
-                } else {
-                    for class in 0..k {
-                        standard_error[[row, class]] = deviation[class];
+                }
+                Ok(deviations) => {
+                    for (class, &deviation) in deviations.iter().enumerate() {
                         let (lower, upper) =
-                            log_odds_interval(spread.mean[[row, class]], deviation[class], z);
-                        mean_lower[[row, class]] = lower;
-                        mean_upper[[row, class]] = upper;
+                            log_odds_interval(out.mean[[row, class]], deviation, z);
+                        out.standard_error[[row, class]] = deviation;
+                        out.mean_lower[[row, class]] = lower;
+                        out.mean_upper[[row, class]] = upper;
                     }
                     None
                 }
-            }
-        };
-        declined.push(decline);
-    }
-    Ok(MultinomialPredictionIntervals {
-        mean: spread.mean,
-        standard_error,
-        mean_lower,
-        mean_upper,
-        level,
-        covariance_source,
-        mass_defect: spread.mass_defect,
-        declined,
-    })
+            });
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// `expit(logit(m) ± z·sd/(m(1−m)))`, the monotone-transform central interval
@@ -5079,225 +3726,8 @@ fn log_odds_interval(mean: f64, standard_error: f64, z: f64) -> (f64, f64) {
 }
 
 #[cfg(test)]
-mod fisher_override_tests {
+mod formula_fit_tests {
     use super::*;
-
-    use ndarray::Array3;
-
-    fn toy() -> (Array2<f64>, Array2<f64>, Array2<f64>, Array1<f64>) {
-        let n = 15;
-        let p = 2;
-        let k = 3;
-        let design =
-            Array2::<f64>::from_shape_fn(
-                (n, p),
-                |(i, j)| {
-                    if j == 0 { 1.0 } else { ((i + 2) as f64).cos() }
-                },
-            );
-        let mut y = Array2::<f64>::zeros((n, k));
-        for i in 0..n {
-            y[[i, i % k]] = 1.0;
-        }
-        let penalty = Array2::<f64>::eye(p);
-        // #2344: K per-class lambdas (reference class included).
-        let lambdas = Array1::<f64>::from_elem(k, 0.5);
-        (design, y, penalty, lambdas)
-    }
-
-    #[test]
-    fn fisher_override_none_reproduces_analytic() {
-        // Issue #349: None override is exactly the analytic fit.
-        let (design, y, penalty, lambdas) = toy();
-        let mk = |over: Option<ndarray::ArrayView3<'_, f64>>| {
-            fit_penalized_multinomial(MultinomialFitInputs {
-                design: design.view(),
-                y_one_hot: y.view(),
-                penalty: penalty.view(),
-                lambdas: lambdas.view(),
-                row_weights: None,
-                fisher_w_override: over,
-                max_iter: 50,
-                tol: 1.0e-9,
-                resume_from: None,
-            })
-            .expect("fit must succeed")
-        };
-        let a = mk(None);
-        let b = mk(None);
-        for (x, z) in a
-            .coefficients_active
-            .iter()
-            .zip(b.coefficients_active.iter())
-        {
-            assert_eq!(x, z);
-        }
-    }
-
-    #[test]
-    fn exhausted_fixed_lambda_budget_is_typed_error_not_fit() {
-        let (design, y, penalty, lambdas) = toy();
-        let error = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 0,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect_err("a zero-budget Newton solve must not mint a multinomial fit");
-        assert!(matches!(
-            error,
-            EstimationError::FixedLambdaNewtonDidNotConverge {
-                objective_value,
-                checkpoint,
-                ..
-            } if objective_value.is_finite()
-                && checkpoint.stage() == FixedLambdaSolverStage::MultinomialNewton
-                && checkpoint.completed_iterations() == 0
-        ));
-    }
-
-    #[test]
-    fn fixed_lambda_checkpoint_resume_matches_uninterrupted_solve() {
-        let (design, y, penalty, lambdas) = toy();
-        let interrupted = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 1,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect_err("one Newton step must leave this coupled fit uncertified");
-        let checkpoint = match interrupted {
-            EstimationError::FixedLambdaNewtonDidNotConverge { checkpoint, .. } => checkpoint,
-            other => panic!("unexpected interruption error: {other}"),
-        };
-        assert_eq!(
-            checkpoint.stage(),
-            FixedLambdaSolverStage::MultinomialNewton
-        );
-        assert_eq!(checkpoint.completed_iterations(), 1);
-
-        let resumed = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 49,
-            tol: 1.0e-9,
-            resume_from: Some(&checkpoint),
-        })
-        .expect("resumed multinomial solve must converge");
-        let uninterrupted = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 50,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect("uninterrupted multinomial solve must converge");
-
-        assert_eq!(resumed.iterations, uninterrupted.iterations);
-        assert_eq!(
-            resumed.coefficients_active,
-            uninterrupted.coefficients_active
-        );
-        assert_eq!(
-            resumed.penalized_neg_log_likelihood,
-            uninterrupted.penalized_neg_log_likelihood,
-        );
-        assert_eq!(
-            resumed.coefficient_covariance,
-            uninterrupted.coefficient_covariance,
-        );
-    }
-
-    #[test]
-    fn fisher_override_wrong_shape_is_rejected() {
-        let (design, y, penalty, lambdas) = toy();
-        let n = design.nrows();
-        let m = y.ncols(); // K, not K-1 — deliberately wrong
-        let bad = Array3::<f64>::zeros((n, m, m));
-        let err = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: Some(bad.view()),
-            max_iter: 50,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect_err("wrong active-block shape must error");
-        assert!(format!("{err}").contains("fisher_w_override shape"));
-    }
-
-    /// A curvature override enters the Newton model only through its quadratic
-    /// form, so an asymmetric block fits exactly as its symmetric part does, and
-    /// the fit does not depend on which triangle the Hessian factorization reads
-    /// (#2469). Negative control: a different symmetric part moves the fit.
-    #[test]
-    fn fisher_override_is_consumed_through_its_symmetric_part_2469() {
-        let (design, y, penalty, lambdas) = toy();
-        let n = design.nrows();
-        let fit = |over: &Array3<f64>| {
-            fit_penalized_multinomial(MultinomialFitInputs {
-                design: design.view(),
-                y_one_hot: y.view(),
-                penalty: penalty.view(),
-                lambdas: lambdas.view(),
-                row_weights: None,
-                fisher_w_override: Some(over.view()),
-                max_iter: 50,
-                tol: 1.0e-9,
-                resume_from: None,
-            })
-            .expect("override fit must converge")
-        };
-        // Dyadic entries, so (W + Wᵀ)/2 of the skewed block rounds to the
-        // symmetric block exactly and the two fits must agree bit for bit.
-        let symmetric = Array3::from_shape_fn((n, 2, 2), |(_, a, b)| {
-            if a == b { 0.25 } else { -0.125 }
-        });
-        let skew = Array3::from_shape_fn((n, 2, 2), |(row, a, b)| match (a, b) {
-            (0, 1) => 0.0625 * (row as f64 + 1.0),
-            (1, 0) => -0.0625 * (row as f64 + 1.0),
-            _ => 0.0,
-        });
-        let asymmetric = &symmetric + &skew;
-        let from_symmetric = fit(&symmetric);
-        let from_asymmetric = fit(&asymmetric);
-        assert_eq!(
-            from_asymmetric.coefficients_active,
-            from_symmetric.coefficients_active
-        );
-        assert_eq!(from_asymmetric.iterations, from_symmetric.iterations);
-        assert_eq!(
-            from_asymmetric.coefficient_covariance,
-            from_symmetric.coefficient_covariance
-        );
-
-        let other_symmetric = symmetric.mapv(|value| 2.0 * value);
-        assert_ne!(
-            fit(&other_symmetric).coefficient_covariance,
-            from_symmetric.coefficient_covariance
-        );
-    }
 
     #[test]
     fn formula_penalty_scale_tracks_softmax_fisher_curvature() {
@@ -5313,98 +3743,6 @@ mod fisher_override_tests {
             multinomial_formula_penalty_scale(5) < multinomial_formula_penalty_scale(3),
             "active-class Fisher curvature decreases as the simplex gains classes"
         );
-    }
-
-    #[test]
-    fn fixed_lambda_multinomial_firth_keeps_complete_separation_finite() {
-        // #1854 / #4173: complete softmax separation is decided from the data
-        // before any Newton step, and the fit then maximizes the Firth-penalized
-        // objective (`½ log|I(β)|` added to the likelihood) so it stays finite.
-        // The class regions are cleanly separated by `x`, so the unpenalized MLE
-        // is at infinity; the Firth fit must converge to a finite mode, say that
-        // it is a Firth fit, and recover the region structure.
-        let n = 90;
-        let design = Array2::<f64>::from_shape_fn((n, 2), |(row, col)| match col {
-            0 => 1.0,
-            _ => -3.0 + 6.0 * (row as f64) / ((n - 1) as f64),
-        });
-        let mut y = Array2::<f64>::zeros((n, 3));
-        for row in 0..n {
-            let x = design[[row, 1]];
-            let class = if x < -1.0 {
-                0
-            } else if x > 1.0 {
-                1
-            } else {
-                2
-            };
-            y[[row, class]] = 1.0;
-        }
-        let penalty = Array2::<f64>::zeros((2, 2));
-        // #2344: K per-class lambdas (reference class included); K = 3 here.
-        let lambdas = Array1::<f64>::zeros(3);
-        let out = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 80,
-            tol: 1.0e-12,
-            resume_from: None,
-        })
-        .expect("Firth/Jeffreys prior keeps the separated multinomial fit finite (#1854)");
-        assert!(
-            matches!(
-                out.objective,
-                MultinomialFixedLambdaObjective::FirthPenalizedLikelihood { .. }
-            ),
-            "separated data must be fit under the Firth objective, got {:?}",
-            out.objective
-        );
-        // Every coefficient is finite — the whole point of the Firth prior on the
-        // separated (unpenalized) logit directions.
-        for &b in out.coefficients_active.iter() {
-            assert!(
-                b.is_finite(),
-                "Firth-penalized coefficients must be finite, got {b}"
-            );
-        }
-        // Fitted probabilities remain a valid simplex per row.
-        for row in 0..n {
-            let mut mass = 0.0_f64;
-            for c in 0..3 {
-                let p = out.fitted_probabilities[[row, c]];
-                assert!(
-                    p.is_finite() && (0.0..=1.0 + 1e-9).contains(&p),
-                    "row {row} class {c} probability {p} out of [0,1]"
-                );
-                mass += p;
-            }
-            assert!(
-                (mass - 1.0).abs() < 1e-6,
-                "row {row} probabilities must sum to 1, got {mass}"
-            );
-        }
-        // The finite fit still recovers the separated structure: on a clearly
-        // interior representative of each region the predicted class is correct.
-        let predict = |x: f64| -> usize {
-            let mut eta = [0.0_f64; 3];
-            for a in 0..2 {
-                eta[a] = out.coefficients_active[[0, a]] + out.coefficients_active[[1, a]] * x;
-            }
-            let mut best = 0usize;
-            for c in 1..3 {
-                if eta[c] > eta[best] {
-                    best = c;
-                }
-            }
-            best
-        };
-        assert_eq!(predict(-2.5), 0, "deep-left region should predict class 0");
-        assert_eq!(predict(2.5), 1, "deep-right region should predict class 1");
-        assert_eq!(predict(0.0), 2, "central region should predict class 2");
     }
 
     #[test]
@@ -5707,994 +4045,6 @@ mod fisher_override_tests {
         );
     }
 
-    #[test]
-    fn scaled_fisher_override_changes_first_step() {
-        // Curvature scaled by 4× shrinks the first Newton step relative to the
-        // analytic fit, so a single-iteration fit must differ.
-        let (design, y, penalty, lambdas) = toy();
-        let n = design.nrows();
-        let m = y.ncols() - 1;
-        // #2344: toy() now carries K per-class lambdas for the multinomial
-        // ENTRY; the direct Centered-metric ENGINE calls below read
-        // M = lambdas.len(), so hand them the M-length shared-lambda vector.
-        let engine_lambdas = Array1::<f64>::from_elem(m, lambdas[0]);
-        // Analytic block at β = 0: p_a = 1/K = 1/3, so diag = p_a(1−p_a),
-        // off-diag = −p_a p_b. Scale that exact block by 4.
-        let pk = 1.0 / (y.ncols() as f64);
-        let mut over = Array3::<f64>::zeros((n, m, m));
-        for row in 0..n {
-            for a in 0..m {
-                for b in 0..m {
-                    let analytic = if a == b { pk * (1.0 - pk) } else { -pk * pk };
-                    over[[row, a, b]] = 4.0 * analytic;
-                }
-            }
-        }
-        let likelihood =
-            MultinomialLogitLikelihood::with_classes(y.ncols()).expect("test class count is valid");
-        let scaled = fit_penalized_vector_glm(
-            PenalizedVectorGlmInputs {
-                design: design.view(),
-                y: y.view(),
-                offset: None,
-                penalty: penalty.view(),
-                lambdas: engine_lambdas.view(),
-                fisher_w_override: Some(over.view()),
-                max_iter: 1,
-                tol: 1.0e-9,
-                class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Centered,
-                resume_from: None,
-            },
-            &likelihood,
-            "multinomial scaled-curvature first-step test",
-        )
-        .expect("scaled-curvature engine step must be finite");
-        let analytic = fit_penalized_vector_glm(
-            PenalizedVectorGlmInputs {
-                design: design.view(),
-                y: y.view(),
-                offset: None,
-                penalty: penalty.view(),
-                lambdas: engine_lambdas.view(),
-                fisher_w_override: None,
-                max_iter: 1,
-                tol: 1.0e-9,
-                class_penalty_metric: crate::penalized_vector_glm::ClassPenaltyMetric::Centered,
-                resume_from: None,
-            },
-            &likelihood,
-            "multinomial analytic-curvature first-step test",
-        )
-        .expect("analytic-curvature engine step must be finite");
-        let checkpoint_coefficients = |solve| match solve {
-            VectorGlmSolve::Converged(fit) => fit.coefficients,
-            VectorGlmSolve::Stalled(stall) => stall.coefficients,
-        };
-        let scaled = checkpoint_coefficients(scaled);
-        let analytic = checkpoint_coefficients(analytic);
-        let differs = scaled
-            .iter()
-            .zip(analytic.iter())
-            .any(|(a, b)| (a - b).abs() > 1.0e-6);
-        assert!(differs, "scaled curvature must change the first step");
-    }
-
-    /// #1101 regression: the fixed-λ inner solve now surfaces the joint Laplace
-    /// coefficient covariance `H⁻¹`, and the multinomial predictor derives
-    /// finite delta-method per-class probability standard errors from it. Before
-    /// this change `MultinomialFitOutputs` carried NO covariance at all, so the
-    /// covariance-dimension / predictor assertions below could not even compile
-    /// (fail-before). Asserts, with un-weakened bounds:
-    ///   1. covariance is `(P·(K−1))²`, all-finite, symmetric, and PSD (every
-    ///      diagonal ≥ 0 and `vᵀΣv ≥ 0` on probe vectors);
-    ///   2. the delta-method per-class probability SEs are finite and within
-    ///      `[0, 1]` (a probability SE can never exceed the unit interval);
-    ///   3. predicted probabilities are finite, in `[0, 1]`, and each row sums
-    ///      to 1 (simplex).
-    #[test]
-    fn covariance_and_delta_method_se_are_finite_and_wellformed_1101() {
-        let (design, y, penalty, lambdas) = toy();
-        let p = design.ncols();
-        let k = y.ncols();
-        let m = k - 1;
-        let d = p * m;
-
-        let fit = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 50,
-            tol: 1.0e-9,
-            resume_from: None,
-        })
-        .expect("fit must succeed");
-        // (1) Covariance shape, finiteness, symmetry.
-        let cov = &fit.coefficient_covariance;
-        assert_eq!(
-            cov.dim(),
-            (d, d),
-            "covariance must be (P·(K−1))² = ({d},{d})"
-        );
-        for &v in cov.iter() {
-            assert!(v.is_finite(), "covariance entry must be finite (got {v})");
-        }
-        for i in 0..d {
-            for j in 0..d {
-                let asym = (cov[[i, j]] - cov[[j, i]]).abs();
-                assert!(
-                    asym <= 1e-9 * (1.0 + cov[[i, j]].abs()),
-                    "covariance must be symmetric at ({i},{j}): |Σ_ij − Σ_ji| = {asym:.3e}"
-                );
-            }
-        }
-        // PSD: diagonal ≥ 0 and quadratic forms on deterministic probe vectors
-        // (unit axes and the all-ones vector) are non-negative. `H = XᵀWX + λS`
-        // with W PSD (softmax Fisher) and S PSD (identity here) is positive
-        // definite, so its inverse is PD; these probes must all be positive.
-        for i in 0..d {
-            assert!(
-                cov[[i, i]] >= 0.0,
-                "covariance diagonal[{i}] must be ≥ 0 (got {})",
-                cov[[i, i]]
-            );
-        }
-        let mut probes: Vec<Vec<f64>> = Vec::new();
-        for i in 0..d {
-            let mut e = vec![0.0_f64; d];
-            e[i] = 1.0;
-            probes.push(e);
-        }
-        probes.push(vec![1.0_f64; d]);
-        for v in &probes {
-            let mut q = 0.0_f64;
-            for i in 0..d {
-                for j in 0..d {
-                    q += v[i] * cov[[i, j]] * v[j];
-                }
-            }
-            assert!(q >= -1e-9, "covariance must be PSD: vᵀΣv = {q:.3e} < 0");
-        }
-
-        // (2) & (3) Delta-method SEs and simplex probabilities on the training
-        // design (any P-column matrix in the fitted basis works).
-        let moments = crate::multinomial_posterior::integrate_multinomial_design_moments(
-            fit.coefficients_active.view(),
-            fit.coefficient_covariance.view(),
-            design.view(),
-            &crate::multinomial_posterior::MultinomialPosteriorIntegrationControl::default(),
-        )
-        .expect("logistic-normal softmax moments must succeed");
-        let (probs, prob_se) = (moments.class_mean, moments.class_standard_deviation);
-        let n = design.nrows();
-        assert_eq!(probs.dim(), (n, k));
-        assert_eq!(prob_se.dim(), (n, k));
-        for row in 0..n {
-            let mut rowsum = 0.0_f64;
-            for c in 0..k {
-                let pc = probs[[row, c]];
-                assert!(
-                    pc.is_finite() && (0.0..=1.0).contains(&pc),
-                    "prob[{row},{c}]={pc}"
-                );
-                rowsum += pc;
-                let se = prob_se[[row, c]];
-                assert!(
-                    se.is_finite(),
-                    "prob_se[{row},{c}] must be finite (got {se})"
-                );
-                assert!(
-                    (0.0..=1.0).contains(&se),
-                    "prob_se[{row},{c}] must be in [0,1] (got {se})"
-                );
-            }
-            assert!(
-                (rowsum - 1.0).abs() < 1e-9,
-                "row {row} probabilities must sum to 1 (got {rowsum})"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod separation_firth_tests {
-    //! Regressions for #1854 and #4173: the fixed-λ multinomial driver decides
-    //! from the data, before it iterates, whether the penalized likelihood has a
-    //! finite maximizer. On (quasi-)separated data it fits the Firth-penalized
-    //! objective to convergence and says so; on overlapping data it never does.
-    use super::*;
-
-    /// Unweighted multinomial log-likelihood `Σ_n Σ_c y_nc log p_nc` and the
-    /// coupled softmax Fisher information (block-ordered `θ[a·P+i] = β[i,a]`) of
-    /// a coefficient block, computed from scratch in log-sum-exp form.
-    fn log_likelihood_and_information(
-        design: &Array2<f64>,
-        y: &Array2<f64>,
-        beta: &Array2<f64>,
-    ) -> (f64, Array2<f64>) {
-        let (n, p) = design.dim();
-        let k = y.ncols();
-        let m = k - 1;
-        let mut log_likelihood = 0.0_f64;
-        let mut information = Array2::<f64>::zeros((p * m, p * m));
-        for row in 0..n {
-            let mut eta = vec![0.0_f64; k];
-            for a in 0..m {
-                for i in 0..p {
-                    eta[a] += design[[row, i]] * beta[[i, a]];
-                }
-            }
-            let top = eta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let log_normalizer = top + eta.iter().map(|e| (e - top).exp()).sum::<f64>().ln();
-            let probs: Vec<f64> = eta.iter().map(|e| (e - log_normalizer).exp()).collect();
-            for c in 0..k {
-                if y[[row, c]] != 0.0 {
-                    log_likelihood += y[[row, c]] * (eta[c] - log_normalizer);
-                }
-            }
-            for a in 0..m {
-                for b in 0..m {
-                    let w = if a == b {
-                        probs[a] - probs[a] * probs[b]
-                    } else {
-                        -probs[a] * probs[b]
-                    };
-                    for i in 0..p {
-                        for j in 0..p {
-                            information[[a * p + i, b * p + j]] +=
-                                w * design[[row, i]] * design[[row, j]];
-                        }
-                    }
-                }
-            }
-        }
-        (log_likelihood, information)
-    }
-
-    /// `log det` of a positive-definite matrix by a plain Cholesky factorization.
-    fn cholesky_log_det(mat: &Array2<f64>) -> f64 {
-        let d = mat.nrows();
-        let mut lower = Array2::<f64>::zeros((d, d));
-        let mut log_det = 0.0_f64;
-        for j in 0..d {
-            let mut diag = mat[[j, j]];
-            for t in 0..j {
-                diag -= lower[[j, t]] * lower[[j, t]];
-            }
-            assert!(diag > 0.0, "information must be positive definite, pivot {diag}");
-            lower[[j, j]] = diag.sqrt();
-            log_det += 2.0 * lower[[j, j]].ln();
-            for i in (j + 1)..d {
-                let mut value = mat[[i, j]];
-                for t in 0..j {
-                    value -= lower[[i, t]] * lower[[j, t]];
-                }
-                lower[[i, j]] = value / lower[[j, j]];
-            }
-        }
-        log_det
-    }
-
-    fn assert_close(actual: f64, expected: f64, what: &str) {
-        assert!(
-            (actual - expected).abs() <= 1e-9 * (1.0 + expected.abs()),
-            "{what}: got {actual}, expected {expected}"
-        );
-    }
-
-    /// One-hot response from a class list.
-    fn one_hot(classes: &[usize], k: usize) -> Array2<f64> {
-        let mut y = Array2::<f64>::zeros((classes.len(), k));
-        for (row, &class) in classes.iter().enumerate() {
-            y[[row, class]] = 1.0;
-        }
-        y
-    }
-
-    /// Intercept-plus-slope design on the given covariate values.
-    fn line_design(xs: &[f64]) -> Array2<f64> {
-        Array2::from_shape_fn((xs.len(), 2), |(row, col)| if col == 0 { 1.0 } else { xs[row] })
-    }
-
-    fn fit_at_fixed_lambda(
-        design: &Array2<f64>,
-        y: &Array2<f64>,
-        penalty: &Array2<f64>,
-        lambdas: &Array1<f64>,
-    ) -> MultinomialFitOutputs {
-        fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 300,
-            tol: 1e-10,
-            resume_from: None,
-        })
-        .expect("fixed-λ multinomial fit must converge")
-    }
-
-    /// A perfectly linearly separable 3-class problem with an UNPENALIZED design
-    /// (`S = 0`), so no smoothing `λ` can bound the saturated logits — only the
-    /// Firth prior `½ log det I(β)` keeps the estimate finite. The unbiased MLE
-    /// here runs `|η| → ∞` (separation), which is exactly the #1854 trigger.
-    fn separated_three_class() -> (Array2<f64>, Array2<f64>, Array2<f64>, Array1<f64>) {
-        let n = 21;
-        let p = 2; // intercept + ordering covariate x
-        let k = 3;
-        let mut design = Array2::<f64>::zeros((n, p));
-        let mut y = Array2::<f64>::zeros((n, k));
-        for i in 0..n {
-            let x = -3.0 + 6.0 * (i as f64) / ((n - 1) as f64);
-            design[[i, 0]] = 1.0;
-            design[[i, 1]] = x;
-            let cls = if x < -1.0 {
-                0
-            } else if x < 1.0 {
-                1
-            } else {
-                2
-            };
-            y[[i, cls]] = 1.0;
-        }
-        // S = 0: no smoothing direction can bound the separated logits.
-        let penalty = Array2::<f64>::zeros((p, p));
-        // #2344: K per-class lambdas (reference class included).
-        let lambdas = Array1::<f64>::from_elem(k, 1.0);
-        (design, y, penalty, lambdas)
-    }
-
-    #[test]
-    fn separation_engages_firth_finite_converged_fit() {
-        let (design, y, penalty, lambdas) = separated_three_class();
-        let out = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 300,
-            tol: 1e-10,
-            resume_from: None,
-        })
-        .expect("separated multinomial must engage Firth and return a fit, not error");
-
-        assert_eq!(out.objective.name(), "firth_penalized_likelihood");
-        assert!(
-            out.coefficients_active.iter().all(|v| v.is_finite()),
-            "all coefficients must be finite under the Firth prior"
-        );
-        assert!(out.deviance.is_finite(), "deviance must be finite");
-
-        // The runaway MLE would drive fitted probabilities to the {0,1} boundary;
-        // the Firth prior keeps them strictly interior.
-        for v in out.fitted_probabilities.iter() {
-            assert!(
-                *v > 0.0 && *v < 1.0,
-                "Firth fit must stay interior, got p={v}"
-            );
-        }
-
-        // Perfect separation ⇒ every training row classified to its true class.
-        let n = design.nrows();
-        let k = y.ncols();
-        for i in 0..n {
-            let mut best = 0usize;
-            for c in 1..k {
-                if out.fitted_probabilities[[i, c]] > out.fitted_probabilities[[i, best]] {
-                    best = c;
-                }
-            }
-            let truth = (0..k)
-                .find(|&c| y[[i, c]] == 1.0)
-                .expect("one-hot truth class");
-            assert_eq!(best, truth, "row {i} misclassified under separation");
-        }
-    }
-
-    #[test]
-    fn separation_firth_returns_finite_wellshaped_covariance() {
-        // Distinct angle: the Firth separation path must also expose a finite,
-        // correctly-shaped (P·M × P·M) Laplace coefficient covariance — the
-        // downstream SE machinery consumes it. A runaway MLE would have a
-        // singular (non-invertible) information here.
-        let (design, y, penalty, lambdas) = separated_three_class();
-        let p = design.ncols();
-        let k = y.ncols();
-        let m = k - 1;
-        let out = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 300,
-            tol: 1e-10,
-            resume_from: None,
-        })
-        .expect("separated multinomial must return a Firth fit");
-
-        assert_eq!(
-            out.coefficient_covariance.dim(),
-            (p * m, p * m),
-            "covariance must be P·M square"
-        );
-        assert!(
-            out.coefficient_covariance.iter().all(|v| v.is_finite()),
-            "Firth covariance entries must be finite"
-        );
-        // A genuine Laplace covariance is PSD ⇒ non-negative diagonal.
-        for i in 0..(p * m) {
-            assert!(
-                out.coefficient_covariance[[i, i]] >= -1e-9,
-                "covariance diagonal must be non-negative, got {}",
-                out.coefficient_covariance[[i, i]]
-            );
-        }
-    }
-
-    #[test]
-    fn firth_solver_rejects_a_truncated_iterate() {
-        // #2066 / SPEC 20 (convergence honesty): the Firth Newton loop may only
-        // construct a fit after certifying stationarity. Before the fix a
-        // truncated solve returned coefficients and covariance behind a false
-        // `converged` flag; now budget exhaustion is a typed error carrying the
-        // iteration count and objective evidence.
-        //
-        // Angle: run the SAME separated problem that converges under a full
-        // budget (`separation_engages_firth_finite_converged_fit`) but starve the
-        // iteration budget so it provably cannot reach the interior Firth mode.
-        // The honest outcome is a typed error, not an inspectable fit.
-        let (design, y, penalty, lambdas) = separated_three_class();
-        let witness = certify_multinomial_separation(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-        )
-        .expect("separation check")
-        .expect("separated data");
-
-        let truncated = fit_penalized_multinomial_firth(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-            1, // one Newton iteration — far from the separated mode
-            1e-12,
-            witness.clone(),
-            None,
-        )
-        .expect_err("a one-iteration Firth solve must not mint a fit");
-        let checkpoint = match truncated {
-            EstimationError::FixedLambdaNewtonDidNotConverge {
-                objective_value,
-                stationarity,
-                checkpoint,
-                ..
-            } => {
-                assert!(objective_value.is_finite());
-                assert_eq!(stationarity.kind, FixedLambdaResidualKind::NewtonDecrement);
-                assert_eq!(checkpoint.stage(), FixedLambdaSolverStage::MultinomialFirth);
-                assert_eq!(checkpoint.completed_iterations(), 1);
-                checkpoint
-            }
-            other => panic!("unexpected Firth interruption error: {other}"),
-        };
-
-        let resumed = fit_penalized_multinomial(MultinomialFitInputs {
-            design: design.view(),
-            y_one_hot: y.view(),
-            penalty: penalty.view(),
-            lambdas: lambdas.view(),
-            row_weights: None,
-            fisher_w_override: None,
-            max_iter: 299,
-            tol: 1e-10,
-            resume_from: Some(&checkpoint),
-        })
-        .expect("Firth checkpoint must resume to the certified mode");
-
-        // Contrast: with a full budget the same problem does reach stationarity
-        // and returns the convergence-only result type.
-        let uninterrupted = fit_penalized_multinomial_firth(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-            300,
-            1e-10,
-            witness,
-            None,
-        )
-        .expect("multinomial Firth solve must converge under a full budget");
-        assert_eq!(resumed.iterations, uninterrupted.iterations);
-        assert_eq!(resumed.objective, uninterrupted.objective);
-        assert_eq!(
-            resumed.coefficients_active,
-            uninterrupted.coefficients_active
-        );
-        assert_eq!(
-            resumed.penalized_neg_log_likelihood,
-            uninterrupted.penalized_neg_log_likelihood,
-        );
-        assert_eq!(
-            resumed.coefficient_covariance,
-            uninterrupted.coefficient_covariance,
-        );
-    }
-    #[test]
-    fn separable_data_select_firth_before_fitting_and_report_its_objective() {
-        // #4173: the objective is chosen from the data before any Newton step,
-        // and the fit reports the objective it maximized.
-        let (design, y, penalty, lambdas) = separated_three_class();
-        let (n, p) = design.dim();
-        let k = y.ncols();
-        let m = k - 1;
-        let witness = certify_multinomial_separation(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-        )
-        .expect("separation check")
-        .expect("classes ordered along x are separated");
-        // S = 0, so the whole coefficient space is penalty-free.
-        assert_eq!(witness.unpenalized_dimension, p * m);
-        assert!(witness.strict_margins > 0);
-
-        // The witness separates: along it no observed class loses to another
-        // class on any row, and some row's observed class gains.
-        let logit_change = design.dot(&witness.direction);
-        let change = |row: usize, class: usize| {
-            if class < m { logit_change[[row, class]] } else { 0.0 }
-        };
-        let mut largest_margin = 0.0_f64;
-        for row in 0..n {
-            let observed = (0..k).find(|&c| y[[row, c]] == 1.0).expect("one-hot row");
-            for other in (0..k).filter(|&c| c != observed) {
-                let margin = change(row, observed) - change(row, other);
-                assert!(margin >= -1e-12, "row {row}: witness margin {margin} < 0");
-                largest_margin = largest_margin.max(margin);
-            }
-        }
-        assert!(largest_margin > 0.1, "witness must separate, largest margin {largest_margin}");
-
-        let out = fit_at_fixed_lambda(&design, &y, &penalty, &lambdas);
-        assert_eq!(out.objective.name(), "firth_penalized_likelihood");
-        let MultinomialFixedLambdaObjective::FirthPenalizedLikelihood {
-            separation,
-            log_det_information,
-        } = &out.objective
-        else {
-            panic!("separated data must be fit under the Firth objective, got {:?}", out.objective);
-        };
-        assert_eq!(separation, &witness, "the fit records the witness that selected it");
-
-        // The reported quantities are the Firth objective at the returned mode,
-        // recomputed from scratch. S = 0, so ℓ*(β) = ℓ(β) + ½ log det I(β).
-        let firth_objective = |beta: &Array2<f64>| -> f64 {
-            let (log_likelihood, information) = log_likelihood_and_information(&design, &y, beta);
-            log_likelihood + 0.5 * cholesky_log_det(&information)
-        };
-        let (log_likelihood, information) =
-            log_likelihood_and_information(&design, &y, &out.coefficients_active);
-        let log_det = cholesky_log_det(&information);
-        assert_close(*log_det_information, log_det, "log det I(β̂)");
-        assert_close(
-            out.penalized_neg_log_likelihood,
-            -(log_likelihood + 0.5 * log_det),
-            "penalized_neg_log_likelihood = −ℓ*(β̂)",
-        );
-        assert_close(out.deviance, -2.0 * log_likelihood, "deviance = −2ℓ(β̂)");
-
-        // β̂ maximizes the reported objective: every coordinate perturbation
-        // lowers ℓ*. The plain likelihood, in contrast, still rises along the
-        // separating direction, so it is not the objective this fit maximized.
-        let at_mode = firth_objective(&out.coefficients_active);
-        let step = 1e-3;
-        for i in 0..p {
-            for a in 0..m {
-                for sign in [-1.0, 1.0] {
-                    let mut moved = out.coefficients_active.clone();
-                    moved[[i, a]] += sign * step;
-                    let value = firth_objective(&moved);
-                    assert!(
-                        value < at_mode,
-                        "ℓ* must fall off its mode along ({i},{a},{sign}): {value} ≥ {at_mode}"
-                    );
-                }
-            }
-        }
-        let pushed = &out.coefficients_active + &witness.direction;
-        let (pushed_log_likelihood, _) = log_likelihood_and_information(&design, &y, &pushed);
-        assert!(
-            pushed_log_likelihood > log_likelihood,
-            "the likelihood must keep rising along the separating direction"
-        );
-    }
-
-    #[test]
-    fn non_separable_data_never_select_firth() {
-        // Every covariate value carries every class, so any direction that
-        // favors a row's observed class disfavors another row's observed class
-        // at the same logits. The penalized likelihood has a finite maximizer and
-        // the driver must fit it, never the Firth objective.
-        let xs = [
-            -1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0,
-        ];
-        let classes: [usize; 15] = [0, 0, 1, 2, 0, 1, 2, 1, 1, 0, 2, 2, 2, 0, 1];
-        let design = line_design(&xs);
-        let y = one_hot(&classes, 3);
-        let penalty = Array2::<f64>::zeros((2, 2));
-        let lambdas = Array1::<f64>::from_elem(3, 1.0);
-
-        let witness = certify_multinomial_separation(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-        )
-        .expect("separation check");
-        assert!(witness.is_none(), "overlapping data must not be separated: {witness:?}");
-
-        let out = fit_at_fixed_lambda(&design, &y, &penalty, &lambdas);
-        assert_eq!(out.objective, MultinomialFixedLambdaObjective::PenalizedLikelihood);
-        assert_eq!(out.objective.name(), "penalized_likelihood");
-
-        // S = 0, so the reported objective is −ℓ(β̂), recomputed from scratch,
-        // and β̂ maximizes ℓ.
-        let log_likelihood_at =
-            |beta: &Array2<f64>| log_likelihood_and_information(&design, &y, beta).0;
-        let log_likelihood = log_likelihood_at(&out.coefficients_active);
-        assert_close(
-            out.penalized_neg_log_likelihood,
-            -log_likelihood,
-            "penalized_neg_log_likelihood = −ℓ(β̂)",
-        );
-        assert_close(out.deviance, -2.0 * log_likelihood, "deviance = −2ℓ(β̂)");
-        let step = 1e-3;
-        for i in 0..2 {
-            for a in 0..2 {
-                for sign in [-1.0, 1.0] {
-                    let mut moved = out.coefficients_active.clone();
-                    moved[[i, a]] += sign * step;
-                    assert!(
-                        log_likelihood_at(&moved) < log_likelihood,
-                        "ℓ must fall off its maximizer along ({i},{a},{sign})"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn quasi_separated_data_select_firth_with_tied_margins() {
-        // Class 0 fills x < 0 and class 1 fills x > 0, while x = 0 carries all
-        // three classes. Every separating direction leaves the logits at x = 0
-        // equal, so the three x = 0 rows contribute six tied margins, and the
-        // data are quasi-separated rather than completely separated.
-        let xs = [-3.0, -2.0, -1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0];
-        let classes: [usize; 9] = [0, 0, 0, 0, 1, 2, 1, 1, 1];
-        let design = line_design(&xs);
-        let y = one_hot(&classes, 3);
-        let penalty = Array2::<f64>::zeros((2, 2));
-        let lambdas = Array1::<f64>::from_elem(3, 1.0);
-
-        let witness = certify_multinomial_separation(
-            design.view(),
-            y.view(),
-            penalty.view(),
-            lambdas.view(),
-            None,
-        )
-        .expect("separation check")
-        .expect("quasi-separated data must be certified separated");
-        assert!(witness.strict_margins > 0);
-        assert!(
-            witness.tied_margins >= 6,
-            "the x = 0 rows must tie, got {} tied margins",
-            witness.tied_margins
-        );
-        // The logits at x = 0 do not move along the witness.
-        for a in 0..2 {
-            assert!(
-                witness.direction[[0, a]].abs() < 1e-10,
-                "intercept of class {a} moves along the witness: {}",
-                witness.direction[[0, a]]
-            );
-        }
-
-        let out = fit_at_fixed_lambda(&design, &y, &penalty, &lambdas);
-        let MultinomialFixedLambdaObjective::FirthPenalizedLikelihood {
-            log_det_information,
-            ..
-        } = out.objective
-        else {
-            panic!("quasi-separated data must be fit under the Firth objective");
-        };
-        assert!(out.coefficients_active.iter().all(|v| v.is_finite()));
-        for v in out.fitted_probabilities.iter() {
-            assert!(*v > 0.0 && *v < 1.0, "Firth fit must stay interior, got p={v}");
-        }
-        let (log_likelihood, information) =
-            log_likelihood_and_information(&design, &y, &out.coefficients_active);
-        let log_det = cholesky_log_det(&information);
-        assert_close(log_det_information, log_det, "log det I(β̂)");
-        assert_close(
-            out.penalized_neg_log_likelihood,
-            -(log_likelihood + 0.5 * log_det),
-            "penalized_neg_log_likelihood = −ℓ*(β̂)",
-        );
-    }
-}
-
-#[cfg(test)]
-mod reference_class_invariance_tests {
-    //! Regression for #1587: a penalized multinomial-logit GAM fit must be
-    //! invariant to which class is the (arbitrary) softmax reference/baseline.
-    //!
-    //! The production REML path (`fit_penalized_multinomial_formula`) reference-
-    //! codes the `K` classes (the last sorted label is the baseline) and, with
-    //! the legacy `Diagonal` penalty metric, penalizes only the `K−1`
-    //! reference-anchored ALR contrasts `½ Σ_a λ_a β_aᵀ S β_a`. Relabeling the
-    //! response so a *different* class sorts last penalizes a different frame of
-    //! log-odds contrasts, so the predicted probabilities drift (~1e-2 absolute)
-    //! even though they are mathematically independent of the reference choice.
-    //!
-    //! This test fits the SAME 3-class softmax sample under three cyclic
-    //! relabelings — each making a different original class the baseline —
-    //! realigns the predicted probability columns back to the original class
-    //! identities, and asserts the cross-labeling drift is below `1e-3`
-    //! (the defect is ~1e-2; refitting the same labeling twice agrees to
-    //! ~1e-12). It is the Rust-level sibling of
-    //! `tests/bug_hunt_multinomial_fit_depends_on_reference_class_test.py`.
-
-    use super::*;
-    use gam_data::load_dataset_projected;
-    use std::fmt::Write as _;
-    use std::fs;
-    use tempfile::tempdir;
-
-    /// Deterministic `splitmix64` → `[0,1)` uniform stream (no external RNG dep;
-    /// the only requirement is a well-distributed, reproducible draw).
-    struct SplitMix64(u64);
-    impl SplitMix64 {
-        fn next_u64(&mut self) -> u64 {
-            gam_linalg::utils::splitmix64(&mut self.0)
-        }
-        fn unit(&mut self) -> f64 {
-            // 53-bit mantissa uniform in [0, 1).
-            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-        }
-    }
-
-    /// Draw a clean 3-class softmax regression sample (the issue's generator).
-    /// Returns `(x, class)` with integer classes `0/1/2`.
-    fn sample_classes(seed: u64, n: usize) -> (Vec<f64>, Vec<usize>) {
-        let mut rng = SplitMix64(seed.wrapping_add(0x1234_5678));
-        let mut x = Vec::with_capacity(n);
-        let mut cls = Vec::with_capacity(n);
-        for _ in 0..n {
-            let xi = -2.0 + 4.0 * rng.unit();
-            let eta = [0.5 + 0.8 * xi, -0.3 - 0.5 * xi, 0.0];
-            let mut p = [eta[0].exp(), eta[1].exp(), eta[2].exp()];
-            let s: f64 = p.iter().sum();
-            for v in &mut p {
-                *v /= s;
-            }
-            // Inverse-CDF draw into one of the 3 classes.
-            let u = rng.unit();
-            let c = if u < p[0] {
-                0
-            } else if u < p[0] + p[1] {
-                1
-            } else {
-                2
-            };
-            x.push(xi);
-            cls.push(c);
-        }
-        (x, cls)
-    }
-
-    /// Build an `EncodedDataset` with columns `x` (numeric) and `y`
-    /// (categorical, from the given string labels) by round-tripping a CSV.
-    fn dataset_xy(
-        dir: &std::path::Path,
-        tag: &str,
-        x: &[f64],
-        y: &[String],
-    ) -> gam_data::EncodedDataset {
-        let path = dir.join(format!("data_{tag}.csv"));
-        let mut csv = String::from("x,y\n");
-        for (xi, yi) in x.iter().zip(y.iter()) {
-            writeln!(csv, "{xi},{yi}").unwrap();
-        }
-        fs::write(&path, csv).expect("write training csv");
-        load_dataset_projected(&path, &["x".to_string(), "y".to_string()])
-            .expect("load training dataset")
-    }
-
-    /// Fit `y ~ s(x)` under the relabeling `name_map` (original class `c` gets
-    /// label `name_map[c]`), predict on `grid`, and return the predicted
-    /// probabilities **realigned to the original class order** 0/1/2, shape
-    /// `(grid.len(), 3)`.
-    fn fit_predict_aligned(
-        dir: &std::path::Path,
-        tag: &str,
-        x: &[f64],
-        cls: &[usize],
-        name_map: [&str; 3],
-        grid: &[f64],
-    ) -> Array2<f64> {
-        let labels: Vec<String> = cls.iter().map(|&c| name_map[c].to_string()).collect();
-        let train = dataset_xy(dir, tag, x, &labels);
-        let config = FitConfig::default();
-        let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
-            init_lambda: 1.0,
-            max_iter: usize::MAX,
-            tol: 1e-6,
-            ..MultinomialFitRequest::new(&train, "y ~ s(x)", &config)
-        })
-        .expect("multinomial formula fit must succeed");
-
-        // Predict on the grid. The categorical `y` column is not needed for
-        // prediction, but the schema is simplest if we supply a dummy.
-        let grid_y: Vec<String> = grid.iter().map(|_| name_map[0].to_string()).collect();
-        let grid_ds = dataset_xy(dir, &format!("{tag}_grid"), grid, &grid_y);
-        let probs = predict_multinomial_formula(&model, &grid_ds)
-            .expect("multinomial predict must succeed");
-
-        // `model.class_levels` is the sorted label order; the column for original
-        // class `c` is at the rank of `name_map[c]` among the sorted labels.
-        let mut sorted: Vec<&str> = name_map.to_vec();
-        sorted.sort_unstable();
-        let col_of_orig: Vec<usize> = (0..3)
-            .map(|c| sorted.iter().position(|l| *l == name_map[c]).unwrap())
-            .collect();
-        // Sanity: the model's class_levels must match the sorted labels.
-        assert_eq!(
-            model.class_levels,
-            sorted.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            "class_levels must be the sorted label order"
-        );
-        let n = grid.len();
-        let mut aligned = Array2::<f64>::zeros((n, 3));
-        for r in 0..n {
-            for c in 0..3 {
-                aligned[[r, c]] = probs[[r, col_of_orig[c]]];
-            }
-        }
-        aligned
-    }
-
-    fn max_abs_diff(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(p, q)| (p - q).abs())
-            .fold(0.0_f64, f64::max)
-    }
-
-    /// #2579 diagnostic (zz_measure): print the λ that
-    /// `multinomial_fit_is_invariant_to_reference_class_1587` actually selects
-    /// in each of its three labelings.
-    ///
-    /// The `#1587` gate asserts that predicted probabilities are invariant to
-    /// the reference class. On penguins every one of the sixteen selected λ is
-    /// railed at `exp(EFFECTIVE_DF_CEILING) = 162754.79141900392` to the last
-    /// bit, and all-λ-equal is invariant TRIVIALLY. If this fixture's λ are
-    /// likewise all pinned to that same wall, the gate is currently satisfied by
-    /// railing rather than by the `M⊗S_t` symmetry it was written to protect —
-    /// which means any fix that frees λ (i.e. the `#2579` fix, teaching
-    /// `effective_df_floor_rho_upper_bounds` the joint bundle) will trip it for
-    /// a reason that is not a regression in the symmetry. Prints only; never
-    /// asserts a bound.
-    #[test]
-    fn zz_measure_2579_reference_class_gate_lambdas() {
-        let td = tempdir().expect("tempdir");
-        let dir = td.path();
-        let (x, cls) = sample_classes(0, 300);
-
-        for (tag, name_map) in [
-            ("abc", ["A", "B", "C"]),
-            ("bca", ["B", "C", "A"]),
-            ("cab", ["C", "A", "B"]),
-        ] {
-            let labels: Vec<String> = cls.iter().map(|&c| name_map[c].to_string()).collect();
-            let train = dataset_xy(dir, tag, &x, &labels);
-            let config = FitConfig::default();
-            let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
-                init_lambda: 1.0,
-                max_iter: usize::MAX,
-                tol: 1e-6,
-                ..MultinomialFitRequest::new(&train, "y ~ s(x)", &config)
-            })
-            .expect("multinomial formula fit must succeed");
-
-            // "Railed" is bit-equality with the wall, exactly as the
-            // `EFFECTIVE_DF_CEILING` doc defines it.
-            let strongest = model
-                .lambdas
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            let railed = model.lambdas.iter().filter(|l| **l == strongest).count();
-            eprintln!(
-                "#2579 gate-lambda probe [{tag}]: n_lambda={} at_strongest={}/{} \
-                 per_block={:?}",
-                model.lambdas.len(),
-                railed,
-                model.lambdas.len(),
-                model.lambdas_per_block
-            );
-            for (i, l) in model.lambdas.iter().enumerate() {
-                eprintln!(
-                    "#2579 gate-lambda probe [{tag}]:   lambda[{i}] = {l:.17e}  ln = {:.12}  \
-                     railed = {}",
-                    l.ln(),
-                    *l == strongest
-                );
-            }
-        }
-    }
-
-    // gam#1587: now that the reference-symmetric centered `M⊗S_t` joint penalty
-    // is wired through the custom-family outer REML loop (per-eval
-    // `JointPenaltyBundle` + outer penalty_coords/logdet/operator), the
-    // production multinomial fit is invariant to the arbitrary reference class,
-    // so this guard runs by default (the opt-in skip attribute it carried while
-    // the fix was pending is also forbidden by the build.rs ban-scanner). It is
-    // an end-to-end fit guard (a handful of full softmax `y ~ s(x)` fits) —
-    // slower than a unit test but a true production-path regression.
-    #[test]
-    fn multinomial_fit_is_invariant_to_reference_class_1587() {
-        let td = tempdir().expect("tempdir");
-        let dir = td.path();
-        // The reference-class drift is STRUCTURAL (it does not shrink with n, see
-        // the issue table), so a modest n exposes it just as cleanly as n=900
-        // while keeping this an affordable CI guard.
-        let (x, cls) = sample_classes(0, 300);
-        let grid: Vec<f64> = (0..7).map(|i| -1.5 + 3.0 * (i as f64) / 6.0).collect();
-
-        // Three labelings that each make a DIFFERENT original class the baseline
-        // (the class whose label sorts LAST is the reference K−1):
-        //   ["A","B","C"] → ref = class 2
-        //   ["B","C","A"] → ref = class 1
-        //   ["C","A","B"] → ref = class 0
-        let a = fit_predict_aligned(dir, "abc", &x, &cls, ["A", "B", "C"], &grid);
-        let b = fit_predict_aligned(dir, "bca", &x, &cls, ["B", "C", "A"], &grid);
-        let c = fit_predict_aligned(dir, "cab", &x, &cls, ["C", "A", "B"], &grid);
-
-        // Refitting the SAME labeling twice must agree to ~machine precision —
-        // this isolates optimizer noise from the structural reference drift.
-        let a2 = fit_predict_aligned(dir, "abc2", &x, &cls, ["A", "B", "C"], &grid);
-        let refit_noise = max_abs_diff(&a, &a2);
-        assert!(
-            refit_noise < 1e-6,
-            "refitting the same labeling must be deterministic (got {refit_noise:.3e})"
-        );
-
-        let drift = max_abs_diff(&a, &b)
-            .max(max_abs_diff(&a, &c))
-            .max(max_abs_diff(&b, &c));
-        assert!(
-            drift < 1e-3,
-            "predicted probabilities must be invariant to the reference class; \
-             cross-labeling drift = {drift:.3e} (refit noise = {refit_noise:.3e})"
-        );
-    }
 }
 
 #[cfg(test)]

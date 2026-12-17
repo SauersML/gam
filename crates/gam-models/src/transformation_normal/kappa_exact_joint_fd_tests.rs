@@ -39,18 +39,13 @@ use gam_terms::smooth::{
 /// everything `fit_transformation_normal`'s `make_family` closure captures.
 struct CtnKappaFixture {
     data: Array2<f64>,
-    response: Array1<f64>,
     weights: Array1<f64>,
     offset: Array1<f64>,
     boot_spec: TermCollectionSpec,
     spatial_terms: Vec<usize>,
     rho_dim: usize,
     config: TransformationNormalConfig,
-    resp_val: Array2<f64>,
-    resp_deriv: Array2<f64>,
-    resp_penalties: Vec<Array2<f64>>,
-    resp_knots: Array1<f64>,
-    resp_transform: Array2<f64>,
+    basis: Arc<ResponseBasis>,
 }
 
 /// Deterministic, non-symmetric covariate cloud in `d` dimensions and a
@@ -126,7 +121,6 @@ fn build_fixture_with_penalties(
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -147,24 +141,18 @@ fn build_fixture_with_penalties(
         ),
         ..base_config
     };
-    let (resp_val, resp_deriv, resp_penalties, resp_knots, resp_transform) =
-        build_response_basis(&response, &config).expect("response basis");
+    let basis = Arc::new(build_response_basis(&response, &config).expect("response basis"));
     let spatial_terms = spatial_length_scale_term_indices(&boot_spec);
     assert_eq!(spatial_terms, vec![0], "the Duchon term must enroll one κ axis");
     let mut fixture = CtnKappaFixture {
         data,
-        response,
         weights,
         offset,
         boot_spec,
         spatial_terms,
         rho_dim: 0,
         config,
-        resp_val,
-        resp_deriv,
-        resp_penalties,
-        resp_knots,
-        resp_transform,
+        basis,
     };
     // The ρ dimension is whatever the family's own penalty layout says it is
     // (covariate, response, double), read off a probe family over the
@@ -185,17 +173,11 @@ impl CtnKappaFixture {
         let effective_offset = cov_design
             .compose_offset(self.offset.view(), "transformation-normal FD gate")
             .map_err(|error| error.to_string())?;
-        TransformationNormalFamily::from_prebuilt_response_basis(
-            &self.response,
-            self.resp_val.clone(),
-            self.resp_deriv.clone(),
-            self.resp_penalties.clone(),
-            self.resp_knots.clone(),
-            self.config.response_degree,
-            self.resp_transform.clone(),
+        TransformationNormalFamily::new(
+            Arc::clone(&self.basis),
             &self.weights,
             &effective_offset,
-            cov_design.design.clone(),
+            &cov_design.design,
             cov_design
                 .penalties
                 .iter()
@@ -239,7 +221,7 @@ impl CtnKappaFixture {
         .expect("transformation exact geometry")
     }
 
-    /// One criterion evaluation at `theta`, from `anchor` — the coefficient
+    /// One criterion evaluation at `theta` on its `geometry`, from `anchor` — the coefficient
     /// mode the probe restarts from. `fit_transformation_normal` freezes the
     /// mode selected at the first derivative-bearing evaluation as the branch
     /// anchor and restarts every later trial from it, because the finite-
@@ -250,12 +232,12 @@ impl CtnKappaFixture {
     /// at the ladder's base point, exactly as the optimizer's branch does.
     fn evaluate(
         &self,
+        geometry: &TransformationExactGeometryCache,
         theta: &Array1<f64>,
         options: &BlockwiseFitOptions,
         anchor: Option<&CustomFamilyWarmStart>,
         eval_mode: gam_problem::EvalMode,
     ) -> CustomFamilyJointHyperModeSelection {
-        let geometry = self.geometry_at(theta);
         let rho = theta.slice(s![..self.rho_dim]).to_owned();
         evaluate_custom_family_joint_hyper_best_mode_shared(
             &geometry.family,
@@ -353,15 +335,21 @@ fn ctn_kappa_fd_driver(
     for (probe, theta) in probes {
         // Cold start ONCE per probe, then anchor the whole ladder to the mode
         // that evaluation converged to.
-        let analytic =
-            fixture.evaluate(theta, &options, None, gam_problem::EvalMode::ValueAndGradient);
+        let geometry = fixture.geometry_at(theta);
+        let analytic = fixture.evaluate(
+            &geometry,
+            theta,
+            &options,
+            None,
+            gam_problem::EvalMode::ValueAndGradient,
+        );
         let anchor = analytic.result.warm_start.clone();
         let cost_an = analytic.result.objective;
         let grad_an = analytic.result.gradient.clone();
         assert!(cost_an.is_finite(), "{label} {probe}: analytic cost not finite");
         assert_eq!(grad_an.len(), theta_dim, "{label} {probe}: gradient dimension");
         let cost_value_path = fixture
-            .evaluate(theta, &options, Some(&anchor), gam_problem::EvalMode::ValueOnly)
+            .evaluate(&geometry, theta, &options, Some(&anchor), gam_problem::EvalMode::ValueOnly)
             .result
             .objective;
         eprintln!(
@@ -378,8 +366,11 @@ fn ctn_kappa_fd_driver(
                 |t| {
                     let mut probe_theta = theta.clone();
                     probe_theta[j] += t;
+                    // Only ψ moves the geometry; the optimizer's cache is keyed by it alone.
+                    let moved = is_psi.then(|| fixture.geometry_at(&probe_theta));
                     fixture
                         .evaluate(
+                            moved.as_ref().unwrap_or(&geometry),
                             &probe_theta,
                             &options,
                             Some(&anchor),
@@ -524,7 +515,7 @@ const CTN_16D_ROWS: usize = 700;
 
 /// The benchmark's own shape: sixteen PC axes, 24 farthest-point centers, and
 /// enough rows that the row-center sweeps take the certified radial-profile
-/// path. This is the chart `gam fit --transformation-normal` runs in
+/// path. This is the chart `gam fit --family transformation-normal` runs in
 /// `bench/large_scale`, where the shipped binary's line searches fail.
 #[test]
 fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9_16d() {
@@ -728,7 +719,7 @@ fn ctn_monotonicity_cone_psi_rate_matches_central_differences_3171() {
 /// `coupled_rows` and the same `p_left`, so row for row and column for column the cone gate
 /// grades exactly one identity:
 ///
-///     `cov_first_axis_row_chunk`  ==  `d/dψ` of the rows `covariate_dense_arc` materializes,
+///     `covariate_first`  ==  `d/dψ` of the rows `covariate_rows` holds,
 ///
 /// contracted against two fixed vector pairs. Nothing on the cone side can move it. This gate
 /// grades the same two objects ENTRY BY ENTRY, so a red cone gate has an attribution.
@@ -757,8 +748,7 @@ fn ctn_covariate_psi_jet_matches_the_realized_design_3171() {
         fixture
             .geometry_at(theta)
             .family
-            .covariate_dense_arc()
-            .expect("CTN covariate rows")
+            .covariate_rows
             .as_ref()
             .clone()
     };
@@ -776,14 +766,9 @@ fn ctn_covariate_psi_jet_matches_the_realized_design_3171() {
         .design_derivative(0)
         .expect("the CTN ψ axis moves a block's covariate design");
     assert_eq!(axis_block, 0, "the CTN covariate design is block 0's");
-    let op = deriv
-        .implicit_operator
-        .as_ref()
-        .and_then(|op| op.as_any().downcast_ref::<TensorKroneckerPsiOperator>())
-        .expect("CTN tensor psi derivatives stay operator-backed");
-    let n_rows = geometry.family.response_val_basis.nrows();
-    let analytic = op
-        .cov_first_axis_row_chunk(deriv.implicit_axis, 0..n_rows)
+    let analytic = TensorKroneckerPsiOperator::of(deriv)
+        .expect("CTN tensor psi derivatives stay operator-backed")
+        .covariate_first(deriv.implicit_axis)
         .expect("CTN covariate first-axis rows");
     let value = rows_at(&theta);
     assert_eq!(
@@ -828,7 +813,7 @@ fn ctn_covariate_psi_jet_matches_the_realized_design_3171() {
 
     let frobenius = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
     let scale = frobenius(&measured).max(f64::MIN_POSITIVE);
-    let rel_gap = frobenius(&(&analytic - &measured)) / scale;
+    let rel_gap = frobenius(&(&*analytic - &measured)) / scale;
     let rel_uncertainty = frobenius(&uncertainty) / scale;
     let norm_ratio = frobenius(&analytic) / scale;
     // Worst single entry too: a Frobenius gap is dominated by whatever carries the norm, and

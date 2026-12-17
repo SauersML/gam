@@ -1,160 +1,247 @@
-//! GLM working-vector updates: the family-dispatched `update_glmvectors*`
-//! entry points and the working-weight / Newton-curvature derivatives w.r.t.
-//! `\eta`.
+//! The GLM working state: one row rule per response family and inverse link,
+//! and the working vectors and `\eta`-derivatives read from it.
 
 use super::*;
+use ndarray::Zip;
 
-#[derive(Clone, Copy, Default)]
-struct CertifiedBernoulliRow {
-    geometry: WorkingBernoulliGeometry,
-    jet: MixtureInverseLinkJet,
+/// One certified PIRLS row.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WorkingRow {
+    pub(crate) mu: f64,
+    /// Fisher working weight `W`.
+    pub(crate) weight: f64,
+    /// Working response.
+    pub(crate) z: f64,
+    /// `dW/d\eta`.
+    pub(crate) c: f64,
+    /// `d^2W/d\eta^2`.
+    pub(crate) d: f64,
+    /// `d\mu/d\eta`, `d^2\mu/d\eta^2` and `d^3\mu/d\eta^3`.
+    pub(crate) link: [f64; 3],
 }
 
-#[inline]
-fn certify_bernoulli_row(
-    inverse_link: &InverseLink,
-    row: usize,
-    eta: f64,
-    y: f64,
-    prior_weight: f64,
-) -> Result<CertifiedBernoulliRow, EstimationError> {
-    if matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)) {
-        let jet5 = logit_inverse_link_jet5(eta);
-        let geometry = bernoulli_logit_geometry_from_jet(row, eta, y, prior_weight, jet5)?;
-        Ok(CertifiedBernoulliRow {
-            geometry,
-            jet: MixtureInverseLinkJet {
-                mu: jet5.mu,
-                d1: jet5.d1,
-                d2: jet5.d2,
-                d3: jet5.d3,
-            },
-        })
-    } else {
-        let jet = standard_inverse_link_jet(inverse_link, eta)?;
-        let omm = crate::mixture_link::inverse_link_complement_for_inverse_link(
-            inverse_link,
-            eta,
-            jet.mu,
-        );
-        let geometry = bernoulli_geometry_from_jet(row, eta, y, prior_weight, jet, omm)?;
-        Ok(CertifiedBernoulliRow { geometry, jet })
+impl WorkingRow {
+    /// A row that carries no information at `eta`.
+    #[inline]
+    pub(crate) fn weightless(eta: f64, mu: f64, link: [f64; 3]) -> Self {
+        Self { mu, weight: 0.0, z: eta, c: 0.0, d: 0.0, link }
     }
 }
 
-fn certify_bernoulli_rows(
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    inverse_link: &InverseLink,
-    priorweights: ArrayView1<f64>,
-) -> Result<Vec<CertifiedBernoulliRow>, EstimationError> {
-    super::par_certified_rows(eta.len(), |i| {
-        certify_bernoulli_row(inverse_link, i, eta[i], y[i], priorweights[i])
-    })
+/// The exact row map of a response family under an inverse link, with its
+/// nuisance scale resolved.
+pub(crate) enum WorkingRowRule<'a> {
+    Bernoulli(&'a InverseLink),
+    /// Gaussian identity. A fixed dispersion enters the weight as `1/\phi`; a
+    /// profiled one leaves it at the prior weight.
+    Identity { inv_phi: f64 },
+    LogLink(LogLinkRule),
+    Generic { cell: EdmCell, phi: f64 },
+    BetaLogit { phi: f64 },
+    StudentT(StudentTScale),
 }
 
-/// Scatter certified Bernoulli rows into the PIRLS working vectors, and into
-/// the working-derivative buffers when the caller supplied them.
-fn scatter_certified_bernoulli_rows(
-    certified: &[CertifiedBernoulliRow],
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) {
-    if let Some(mut derivs) = derivatives {
-        let WorkingSlices {
-            mu: mu_s,
-            weights: weights_s,
-            z: z_s,
-        } = working_slices(mu, weights, z);
-        let WorkingDerivSlices {
-            c: c_s,
-            d: d_s,
-            dmu: dmu_s,
-            d2: d2_s,
-            d3: d3_s,
-        } = working_deriv_slices(&mut derivs);
-        mu_s.par_iter_mut()
-            .zip(weights_s.par_iter_mut())
-            .zip(z_s.par_iter_mut())
-            .zip(c_s.par_iter_mut())
-            .zip(d_s.par_iter_mut())
-            .zip(dmu_s.par_iter_mut())
-            .zip(d2_s.par_iter_mut())
-            .zip(d3_s.par_iter_mut())
-            .zip(certified.par_iter())
-            .for_each(
-                |((((((((mu_o, w_o), z_o), c_o), d_o), dmu_o), d2_o), d3_o), row)| {
-                    *mu_o = row.geometry.mu;
-                    *w_o = row.geometry.weight;
-                    *z_o = row.geometry.z;
-                    *c_o = row.geometry.c;
-                    *d_o = row.geometry.d;
-                    *dmu_o = row.jet.d1;
-                    *d2_o = row.jet.d2;
-                    *d3_o = row.jet.d3;
-                },
-            );
-    } else {
-        let WorkingSlices {
-            mu: mu_s,
-            weights: weights_s,
-            z: z_s,
-        } = working_slices(mu, weights, z);
-        mu_s.par_iter_mut()
-            .zip(weights_s.par_iter_mut())
-            .zip(z_s.par_iter_mut())
-            .zip(certified.par_iter())
-            .for_each(|(((mu_o, w_o), z_o), row)| {
-                *mu_o = row.geometry.mu;
-                *w_o = row.geometry.weight;
-                *z_o = row.geometry.z;
+impl<'a> WorkingRowRule<'a> {
+    pub(crate) fn new(
+        likelihood: &GlmLikelihoodSpec,
+        inverse_link: &'a InverseLink,
+    ) -> Result<Self, EstimationError> {
+        let response = &likelihood.spec.response;
+        if let Some(cell) = EdmCell::classify(response, inverse_link) {
+            return Ok(Self::Generic { cell, phi: fixed_glm_dispersion(likelihood)? });
+        }
+        let invalid = |error: gam_problem::InvalidLikelihoodScale| {
+            EstimationError::InvalidInput(error.to_string())
+        };
+        Ok(match *response {
+            ResponseFamily::Binomial => Self::Bernoulli(inverse_link),
+            ResponseFamily::Gaussian => {
+                let phi = fixed_glm_dispersion(likelihood)?;
+                let inv_phi = 1.0 / phi;
+                if !(inv_phi.is_finite() && inv_phi > 0.0) {
+                    crate::bail_invalid_estim!(
+                        "Gaussian reciprocal dispersion is not representable for phi={phi}: {inv_phi:?}"
+                    );
+                }
+                Self::Identity { inv_phi }
+            }
+            ResponseFamily::StudentT { .. } => {
+                Self::StudentT(StudentTScale::from_likelihood(likelihood)?)
+            }
+            ResponseFamily::Beta { .. } => Self::BetaLogit {
+                phi: likelihood.resolved_beta_precision().map_err(invalid)?,
+            },
+            ResponseFamily::Poisson => Self::LogLink(LogLinkRule::Poisson),
+            ResponseFamily::Gamma => Self::LogLink(LogLinkRule::Gamma {
+                shape: likelihood.resolved_gamma_shape().map_err(invalid)?,
+            }),
+            ResponseFamily::Tweedie { p } => {
+                if !is_valid_tweedie_power(p) {
+                    crate::bail_invalid_estim!(
+                        "Tweedie variance power must be finite and strictly between 1 and 2; got {p}"
+                    );
+                }
+                Self::LogLink(LogLinkRule::Tweedie { p, phi: fixed_glm_dispersion(likelihood)? })
+            }
+            ResponseFamily::NegativeBinomial { .. } => {
+                Self::LogLink(LogLinkRule::NegativeBinomial {
+                    theta: likelihood.resolved_negbin_theta().map_err(invalid)?,
+                })
+            }
+            ResponseFamily::InverseGaussian => Self::LogLink(LogLinkRule::InverseGaussian {
+                phi: fixed_glm_dispersion(likelihood)?,
+            }),
+            ResponseFamily::RoystonParmar => crate::bail_invalid_estim!(
+                "RoystonParmar is survival-specific and not a GLM IRLS family"
+            ),
+        })
+    }
+
+    fn row(&self, row: usize, y: f64, eta: f64, prior_weight: f64) -> Result<WorkingRow, EstimationError> {
+        let prior_weight = certified_prior_weight(row, eta, prior_weight)?;
+        match self {
+            Self::Bernoulli(InverseLink::Standard(StandardLink::Logit)) => {
+                bernoulli_logit_row(row, eta, y, prior_weight)
+            }
+            Self::Bernoulli(link) => {
+                let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(link, eta)?;
+                let one_minus_mu =
+                    crate::mixture_link::inverse_link_complement_for_inverse_link(link, eta, jet.mu);
+                bernoulli_row_from_jet(row, eta, y, prior_weight, jet, one_minus_mu)
+            }
+            Self::Identity { inv_phi } => {
+                require_finite_eta("standard identity inverse link", eta)?;
+                let link = [1.0, 0.0, 0.0];
+                if prior_weight == 0.0 {
+                    return Ok(WorkingRow::weightless(eta, eta, link));
+                }
+                let z = finite_row_value(row, "identity-link response", eta, y)?;
+                Ok(WorkingRow { mu: eta, weight: prior_weight * inv_phi, z, c: 0.0, d: 0.0, link })
+            }
+            Self::LogLink(rule) => rule.row(row, eta, y, prior_weight),
+            Self::Generic { cell, phi } => cell.fisher_row(*phi, row, y, eta, prior_weight),
+            Self::BetaLogit { phi } => exact_beta_logit_row(row, eta, y, prior_weight, *phi),
+            Self::StudentT(scale) => scale.working_row(row, y, eta, prior_weight),
+        }
+    }
+
+    /// `[W, W′, W″, W‴]` of one row's observed information `W = −ℓ″` and its
+    /// `η`-derivatives. A finite `W <= 0` is a valid row: away from the
+    /// canonical link the residual can flip its sign.
+    pub(crate) fn observed_row(
+        &self,
+        row: usize,
+        y: f64,
+        eta: f64,
+        prior_weight: f64,
+    ) -> Result<[f64; 4], EstimationError> {
+        let prior_weight = certified_prior_weight(row, eta, prior_weight)?;
+        if prior_weight == 0.0 {
+            return Ok([0.0; 4]);
+        }
+        let jet = match self {
+            Self::Bernoulli(InverseLink::Standard(StandardLink::Logit)) => {
+                let jet = logit_inverse_link_jet5(eta);
+                [jet.d1, jet.d2, jet.d3, jet.d4].map(|value| prior_weight * value)
+            }
+            Self::Bernoulli(link) => {
+                let [w, c, d, e, _] =
+                    bernoulli_observed_information_jet(link, eta, y, 1.0, prior_weight)?;
+                [w, c, d, e]
+            }
+            Self::Identity { inv_phi } => [prior_weight * inv_phi, 0.0, 0.0, 0.0],
+            Self::LogLink(rule) => rule.observed_information(y, eta, prior_weight),
+            Self::Generic { cell, phi } => cell.observed_row(*phi, row, y, eta, prior_weight)?,
+            Self::BetaLogit { phi } => {
+                beta_logit_observed_information(y, eta, *phi).map(|value| prior_weight * value)
+            }
+            Self::StudentT(scale) => {
+                scale.observed_information(row, y, eta)?.map(|value| prior_weight * value)
+            }
+        };
+        finite_row_value(row, "observed Hessian weight", eta, jet[0])?;
+        finite_row_value(row, "observed Hessian dW/deta", eta, jet[1])?;
+        finite_row_value(row, "observed Hessian d2W/deta2", eta, jet[2])?;
+        Ok(jet)
+    }
+
+    /// Every row, or the error of the first row whose geometry is not
+    /// representable.
+    pub(crate) fn rows(
+        &self,
+        y: ArrayView1<f64>,
+        eta: &Array1<f64>,
+        priorweights: ArrayView1<f64>,
+    ) -> Result<Vec<WorkingRow>, EstimationError> {
+        match self {
+            Self::LogLink(LogLinkRule::Poisson) => certify_responses(
+                &y,
+                &priorweights,
+                &format!("Poisson response requires {}", gam_problem::POISSON_RESPONSE_SUPPORT_REQUIREMENT),
+                gam_problem::is_poisson_response,
+            ),
+            Self::LogLink(LogLinkRule::Tweedie { .. }) => certify_responses(
+                &y,
+                &priorweights,
+                "Tweedie response must be finite and non-negative",
+                valid_tweedie_response,
+            ),
+            Self::LogLink(LogLinkRule::NegativeBinomial { .. }) => {
+                certify_count_responses(&y, &priorweights, "negative-binomial")
+            }
+            Self::BetaLogit { .. } => certify_responses(
+                &y,
+                &priorweights,
+                "beta-regression response must be finite and strictly inside (0, 1)",
+                valid_beta_response,
+            ),
+            _ => Ok(()),
+        }
+        .map_err(EstimationError::InvalidInput)?;
+        super::par_certified_rows(eta.len(), |i| self.row(i, y[i], eta[i], priorweights[i]))
+    }
+
+    /// Fill the working vectors. They keep their contents when a row is refused.
+    pub(crate) fn fill(
+        &self,
+        y: ArrayView1<f64>,
+        eta: &Array1<f64>,
+        priorweights: ArrayView1<f64>,
+        mu: &mut Array1<f64>,
+        weights: &mut Array1<f64>,
+        z: &mut Array1<f64>,
+        derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
+    ) -> Result<(), EstimationError> {
+        let rows = self.rows(y, eta, priorweights)?;
+        Zip::from(mu).and(weights).and(z).and(&rows).par_for_each(|mu, weight, z, row| {
+            *mu = row.mu;
+            *weight = row.weight;
+            *z = row.z;
+        });
+        if let Some(derivatives) = derivatives {
+            derivatives.fill(&rows);
+        }
+        Ok(())
+    }
+}
+
+impl WorkingDerivativeBuffersMut<'_> {
+    fn fill(self, rows: &[WorkingRow]) {
+        Zip::from(self.c)
+            .and(self.d)
+            .and(self.dmu_deta)
+            .and(self.d2mu_deta2)
+            .and(self.d3mu_deta3)
+            .and(rows)
+            .par_for_each(|c, d, dmu, d2mu, d3mu, row| {
+                *c = row.c;
+                *d = row.d;
+                [*dmu, *d2mu, *d3mu] = row.link;
             });
     }
 }
 
-pub(crate) fn update_glmvectors(
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    inverse_link: &InverseLink,
-    priorweights: ArrayView1<f64>,
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) -> Result<(), EstimationError> {
-    let link = inverse_link.link_function();
-    match link {
-        LinkFunction::Logit
-        | LinkFunction::Probit
-        | LinkFunction::CLogLog
-        | LinkFunction::LogLog
-        | LinkFunction::Cauchit
-        | LinkFunction::Sas
-        | LinkFunction::BetaLogistic => {
-            let certified = certify_bernoulli_rows(y, eta, inverse_link, priorweights)?;
-            scatter_certified_bernoulli_rows(&certified, mu, weights, z, derivatives);
-            Ok(())
-        }
-        LinkFunction::Identity => {
-            write_identityworking_state(y, eta, priorweights, mu, weights, z, derivatives)
-        }
-        LinkFunction::Log => {
-            write_poisson_log_working_state(y, eta, priorweights, mu, weights, z, derivatives)
-        }
-        // A reciprocal-power or square-root link's Fisher weight depends on
-        // the variance function, which only the likelihood knows.
-        LinkFunction::Inverse | LinkFunction::InverseSquared | LinkFunction::Sqrt => {
-            crate::bail_invalid_estim!(
-                "the {link:?} link's working state is family-specific; route it through the likelihood's IRLS update"
-            )
-        }
-    }
-}
-
-/// Family-dispatched GLM vector update helper.
-#[inline]
+/// The working vectors of `likelihood` under its own inverse link.
 pub fn update_glmvectors_by_family(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
@@ -164,22 +251,16 @@ pub fn update_glmvectors_by_family(
     weights: &mut Array1<f64>,
     z: &mut Array1<f64>,
 ) -> Result<(), EstimationError> {
-    likelihood.irls_update(y, eta, priorweights, mu, weights, z, None)
+    WorkingRowRule::new(likelihood, &likelihood.spec.link)?
+        .fill(y, eta, priorweights, mu, weights, z, None)
 }
 
-/// Compute first/second eta derivatives of the exact PIRLS working curvature
-/// `W(eta)` on the same represented inverse-link surface as `update_glmvectors`.
+/// `(dW/d\eta, d^2W/d\eta^2, d\mu/d\eta, d^2\mu/d\eta^2, d^3\mu/d\eta^3)` of
+/// the working weight at `eta`.
 ///
-/// Math note:
-/// - `c[i]` and `d[i]` are classical derivatives of the diagonal PIRLS
-///   curvature W_i(eta):
-///     c_i = dW_i/dη_i,  d_i = d²W_i/dη_i².
-/// - For canonical GLM families, these are the per-observation carriers of
-///   higher likelihood derivatives (`-ℓ'''(η_i)` and `-ℓ''''(η_i)`) expressed
-///   through the working-curvature map W(η).
-/// - They are load-bearing in exact outer derivatives:
-///   `c` enters dH/dρ (outer gradient), and `d` enters d²H/dρ² (outer Hessian).
-/// Any row for which the exact carriers are not representable is refused.
+/// `dW/d\eta` enters `dH/d\rho` (outer gradient) and `d^2W/d\eta^2` enters
+/// `d^2H/d\rho^2` (outer Hessian). For a canonical link they are minus the third
+/// and fourth derivatives of the row log-likelihood.
 pub(crate) fn computeworkingweight_derivatives_from_eta(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
@@ -196,311 +277,16 @@ pub(crate) fn computeworkingweight_derivatives_from_eta(
     ),
     EstimationError,
 > {
-    let n = eta.len();
-    let mut c = Array1::<f64>::zeros(n);
-    let mut d = Array1::<f64>::zeros(n);
-    let mut dmu_deta = Array1::<f64>::zeros(n);
-    let mut d2mu_deta2 = Array1::<f64>::zeros(n);
-    let mut d3mu_deta3 = Array1::<f64>::zeros(n);
-    if let Some(cell) = GenericEdmCell::classify(&likelihood.spec.response, inverse_link) {
-        write_generic_edm_eta_curvature(
-            cell,
-            fixed_glm_dispersion(likelihood)?,
-            eta,
-            priorweights,
-            WorkingDerivativeBuffersMut {
-                c: &mut c,
-                d: &mut d,
-                dmu_deta: &mut dmu_deta,
-                d2mu_deta2: &mut d2mu_deta2,
-                d3mu_deta3: &mut d3mu_deta3,
-            },
-        )?;
-        return Ok((c, d, dmu_deta, d2mu_deta2, d3mu_deta3));
+    let rows = WorkingRowRule::new(likelihood, inverse_link)?.rows(y, eta, priorweights)?;
+    let [mut c, mut d, mut dmu_deta, mut d2mu_deta2, mut d3mu_deta3] =
+        std::array::from_fn(|_| Array1::zeros(rows.len()));
+    WorkingDerivativeBuffersMut {
+        c: &mut c,
+        d: &mut d,
+        dmu_deta: &mut dmu_deta,
+        d2mu_deta2: &mut d2mu_deta2,
+        d3mu_deta3: &mut d3mu_deta3,
     }
-    if let Some((standard, exponent)) = reciprocal_power_link(inverse_link) {
-        let family = match likelihood.spec.response {
-            ResponseFamily::Gaussian => PowerVarianceEdm::Gaussian,
-            ResponseFamily::Gamma => PowerVarianceEdm::Gamma,
-            ResponseFamily::InverseGaussian => PowerVarianceEdm::InverseGaussian,
-            ref other => crate::bail_invalid_estim!(
-                "the {standard:?} link is not legal for the {other:?} family"
-            ),
-        };
-        write_reciprocal_link_eta_curvature(
-            family,
-            standard,
-            exponent,
-            fixed_glm_dispersion(likelihood)?,
-            eta,
-            priorweights,
-            WorkingDerivativeBuffersMut {
-                c: &mut c,
-                d: &mut d,
-                dmu_deta: &mut dmu_deta,
-                d2mu_deta2: &mut d2mu_deta2,
-                d3mu_deta3: &mut d3mu_deta3,
-            },
-        )?;
-        return Ok((c, d, dmu_deta, d2mu_deta2, d3mu_deta3));
-    }
-    match &likelihood.spec.response {
-        ResponseFamily::Gaussian => {
-            dmu_deta.fill(1.0);
-        }
-        ResponseFamily::InverseGaussian => {
-            log_link_working_state::write_log_link_eta_curvature(
-                &inverse_gaussian_log_link_rule(fixed_glm_dispersion(likelihood)?),
-                eta,
-                priorweights,
-                WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut dmu_deta,
-                    d2mu_deta2: &mut d2mu_deta2,
-                    d3mu_deta3: &mut d3mu_deta3,
-                },
-            )?;
-        }
-        ResponseFamily::StudentT { .. } => {
-            // The EM weight `(ν+1)/(A + r²)` depends on the response, so this
-            // is the one family whose working-weight jet needs `y`.
-            let scale = StudentTScale::from_likelihood(likelihood)?;
-            let (mut mu, mut weights, mut z) =
-                (Array1::zeros(n), Array1::zeros(n), Array1::zeros(n));
-            write_student_t_working_state(
-                y,
-                eta,
-                priorweights,
-                &scale,
-                &mut mu,
-                &mut weights,
-                &mut z,
-                Some(WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut dmu_deta,
-                    d2mu_deta2: &mut d2mu_deta2,
-                    d3mu_deta3: &mut d3mu_deta3,
-                }),
-            )?;
-        }
-        ResponseFamily::Poisson => {
-            log_link_working_state::write_log_link_eta_curvature(
-                &log_link_working_state::LogLinkRule {
-                    weight: log_link_working_state::WorkingWeight::PoissonIdentity,
-                    curvature: log_link_working_state::WorkingCurvature::Proportional {
-                        c_ratio: 1.0,
-                        d_ratio: 1.0,
-                    },
-                },
-                eta,
-                priorweights,
-                WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut dmu_deta,
-                    d2mu_deta2: &mut d2mu_deta2,
-                    d3mu_deta3: &mut d3mu_deta3,
-                },
-            )?;
-        }
-        ResponseFamily::Tweedie { p } => {
-            let p = *p;
-            let phi = fixed_glm_dispersion(likelihood)?;
-            if !is_valid_tweedie_power(p) {
-                crate::bail_invalid_estim!(
-                    "Tweedie variance power must be finite and strictly between 1 and 2; got {p}",
-                    p = p
-                );
-            }
-            if !(phi.is_finite() && phi > 0.0) {
-                crate::bail_invalid_estim!(
-                    "Tweedie dispersion phi must be finite and > 0; got {phi}",
-                    phi = phi
-                );
-            }
-            let exponent = 2.0 - p;
-            log_link_working_state::write_log_link_eta_curvature(
-                &log_link_working_state::LogLinkRule {
-                    weight: log_link_working_state::WorkingWeight::PowerVariance { p, phi },
-                    curvature: log_link_working_state::WorkingCurvature::Proportional {
-                        c_ratio: exponent,
-                        d_ratio: exponent * exponent,
-                    },
-                },
-                eta,
-                priorweights,
-                WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut dmu_deta,
-                    d2mu_deta2: &mut d2mu_deta2,
-                    d3mu_deta3: &mut d3mu_deta3,
-                },
-            )?;
-        }
-        ResponseFamily::NegativeBinomial { theta, .. } => {
-            let theta = *theta;
-            if !valid_negbin_theta(theta) {
-                crate::bail_invalid_estim!(
-                    "negative-binomial theta must be finite and > 0; got {theta}",
-                    theta = theta
-                );
-            }
-            log_link_working_state::write_log_link_eta_curvature(
-                &log_link_working_state::LogLinkRule {
-                    weight: log_link_working_state::WorkingWeight::NegativeBinomial { theta },
-                    curvature: log_link_working_state::WorkingCurvature::NegativeBinomial { theta },
-                },
-                eta,
-                priorweights,
-                WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut dmu_deta,
-                    d2mu_deta2: &mut d2mu_deta2,
-                    d3mu_deta3: &mut d3mu_deta3,
-                },
-            )?;
-        }
-        ResponseFamily::Beta { phi } => {
-            let phi = *phi;
-            if !valid_beta_phi(phi) {
-                crate::bail_invalid_estim!("beta-regression phi must be finite and > 0; got {phi}");
-            }
-            let certified: Vec<ExactBetaLogitRow> = super::par_certified_rows(eta.len(), |i| {
-                exact_beta_logit_row(i, eta[i], None, priorweights[i], phi)
-            })?;
-            let c_s = c.as_slice_mut().expect("c must be contiguous");
-            let d_s = d.as_slice_mut().expect("d must be contiguous");
-            let dmu_s = dmu_deta
-                .as_slice_mut()
-                .expect("dmu_deta must be contiguous");
-            let d2_s = d2mu_deta2
-                .as_slice_mut()
-                .expect("d2mu_deta2 must be contiguous");
-            let d3_s = d3mu_deta3
-                .as_slice_mut()
-                .expect("d3mu_deta3 must be contiguous");
-            c_s.par_iter_mut()
-                .zip(d_s.par_iter_mut())
-                .zip(dmu_s.par_iter_mut())
-                .zip(d2_s.par_iter_mut())
-                .zip(d3_s.par_iter_mut())
-                .zip(certified.par_iter())
-                .for_each(|(((((c_o, d_o), dmu_o), d2_o), d3_o), row)| {
-                    *c_o = row.c;
-                    *d_o = row.d;
-                    *dmu_o = row.dmu;
-                    *d2_o = row.d2mu;
-                    *d3_o = row.d3mu;
-                });
-        }
-        ResponseFamily::Gamma => {
-            // The Gamma log-link Fisher weight is independent of η, so the
-            // working-curvature carriers `c`/`d` vanish identically (the kernel
-            // returns `(0, 0)`); only the link jet is written here.
-            log_link_working_state::write_log_link_eta_curvature(
-                &log_link_working_state::LogLinkRule {
-                    weight: log_link_working_state::WorkingWeight::Constant { factor: 1.0 },
-                    curvature: log_link_working_state::WorkingCurvature::Proportional {
-                        c_ratio: 0.0,
-                        d_ratio: 0.0,
-                    },
-                },
-                eta,
-                priorweights,
-                WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut dmu_deta,
-                    d2mu_deta2: &mut d2mu_deta2,
-                    d3mu_deta3: &mut d3mu_deta3,
-                },
-            )?;
-        }
-        ResponseFamily::Binomial => {
-            let certified: Vec<CertifiedBernoulliRow> = super::par_certified_rows(eta.len(), |i| {
-                let jet = if matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)) {
-                    let jet = logit_inverse_link_jet5(eta[i]);
-                    MixtureInverseLinkJet {
-                        mu: jet.mu,
-                        d1: jet.d1,
-                        d2: jet.d2,
-                        d3: jet.d3,
-                    }
-                } else {
-                    standard_inverse_link_jet(inverse_link, eta[i])?
-                };
-                certify_bernoulli_row(inverse_link, i, eta[i], jet.mu, priorweights[i])
-            })?;
-            let c_s = c.as_slice_mut().expect("c must be contiguous");
-            let d_s = d.as_slice_mut().expect("d must be contiguous");
-            let dmu_s = dmu_deta
-                .as_slice_mut()
-                .expect("dmu_deta must be contiguous");
-            let d2_s = d2mu_deta2
-                .as_slice_mut()
-                .expect("d2mu_deta2 must be contiguous");
-            let d3_s = d3mu_deta3
-                .as_slice_mut()
-                .expect("d3mu_deta3 must be contiguous");
-            c_s.par_iter_mut()
-                .zip(d_s.par_iter_mut())
-                .zip(dmu_s.par_iter_mut())
-                .zip(d2_s.par_iter_mut())
-                .zip(d3_s.par_iter_mut())
-                .zip(certified.par_iter())
-                .for_each(|(((((c_o, d_o), dmu_o), d2_o), d3_o), row)| {
-                    *c_o = row.geometry.c;
-                    *d_o = row.geometry.d;
-                    *dmu_o = row.jet.d1;
-                    *d2_o = row.jet.d2;
-                    *d3_o = row.jet.d3;
-                });
-        }
-        ResponseFamily::RoystonParmar => {
-            crate::bail_invalid_estim!(
-                "RoystonParmar is survival-specific and not a GLM IRLS family"
-            );
-        }
-    }
+    .fill(&rows);
     Ok((c, d, dmu_deta, d2mu_deta2, d3mu_deta3))
 }
-
-// General noncanonical observed-information weight corrections
-//
-// For an exponential-dispersion family with noncanonical link g, where
-// h(η) = g⁻¹(η) is the inverse link and μ = h(η):
-//
-// Notation (all evaluated at a single observation):
-//   h₁ = h'(η),  h₂ = h''(η),  h₃ = h'''(η),  h₄ = h''''(η)
-//   V  = V(μ),   V₁ = V'(μ),   V₂ = V''(μ),    V₃ = V'''(μ)
-//   φ  = dispersion parameter
-//   pw = prior weight for this observation
-//
-// Fisher (expected) weight and its first two η-derivatives:
-//   w_F = h₁² / (φV)
-//   c_F = (2 h₁ h₂ V − h₁³ V₁) / (φ V²)
-//   d_F = ∂c_F/∂η   (derived below)
-//
-// The observed weight subtracts a (y−μ)-dependent correction:
-//   B   = (h₂ V − h₁² V₁) / (φ V²)
-//   w_obs = w_F − (y−μ) · B
-//
-// First η-derivative of B:
-//   B_η = (h₃ V² − 3 h₁ h₂ V V₁ − h₁³ V V₂ + 2 h₁³ V₁²) / (φ V³)
-//
-// Observed c (∂w_obs/∂η):
-//   c_obs = c_F + h₁·B − (y−μ)·B_η
-//
-// Second η-derivative of B:
-//   B_ηη = ∂B_η/∂η  (full expression in code below)
-//
-// Observed d (∂²w_obs/∂η²):
-//   d_obs = d_F + h₂·B + 2 h₁·B_η − (y−μ)·B_ηη
-//
-// This function unifies all per-link hardcoded c/d computations: given the
-// inverse-link jet (h₁…h₄) and the variance-function jet (V…V₃), it returns
-// (w_obs, c_obs, d_obs) without any family- or link-specific dispatch.

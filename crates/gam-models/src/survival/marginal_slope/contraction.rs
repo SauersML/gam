@@ -1,173 +1,38 @@
-//! Rigid primary-tower contractions and cache helpers used to assemble
-//! higher-order curvature.
+//! Per-row primary derivatives of the rigid rows and the cache helpers that
+//! assemble curvature from them.
 
 use super::*;
 
-use gam_math::jet_scalar::{JetScalar, OneSeed, TwoSeed};
-
 impl SurvivalMarginalSlopeFamily {
-    /// Resolve one rigid row's inputs and primaries, then evaluate its primary
-    /// tower into `out` through [`Self::write_primary_tower`].
-    pub(crate) fn write_row_primary_tower<
-        const P: usize,
-        G: SlopeRowGeometry<P>,
-        S: JetScalar<P>,
-    >(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        context: &str,
-        out: &mut S,
-    ) -> Result<(), String> {
-        let inputs = rigid_row_inputs(self, block_states, row, context)?;
-        let primaries = rigid_row_kernel_primaries::<P, G>(self, block_states, row)?;
-        Self::write_primary_tower::<P, G, S>(&primaries, &inputs, out)
-    }
-
-    /// Evaluate one rigid row's primary tower, at the order `S` carries, into `out`.
+    /// Evaluate one admitted rigid row's likelihood derivatives of total order
+    /// `order` into `out`; read through [`rigid_row_derivative`].
     ///
-    /// The one place a primary tower is seeded and evaluated (build.rs refuses a
-    /// tower seed anywhere else in this module's production code). The row
-    /// program keeps all of [`rigid_row_nll`]'s jet intermediates in this
-    /// function's own frame: 64 KiB for the four-primary frames and 276 KiB for
-    /// the six-primary follow-up frame. Inlined into a Rayon closure, that frame
-    /// can be inlined on into the recursive split helper and reserved again at
-    /// every split level, which is how a 2 MiB default worker overflowed
-    /// (gam#2967). Out of line it exists once per thread, at the leaf, and the
-    /// tower leaves through `out`, so the caller holds a pointer rather than a
-    /// tower-sized return slot.
+    /// Out of line on purpose (gam#2967): inlined into a Rayon closure, the row
+    /// program's frame would be reserved again at every split level.
     #[inline(never)]
-    pub(crate) fn write_primary_tower<const P: usize, G: SlopeRowGeometry<P>, S: JetScalar<P>>(
+    pub(crate) fn write_primary_tower<const P: usize, G: SlopeRowGeometry<P>>(
+        order: usize,
         primaries: &[f64; P],
         inputs: &RigidRowInputs,
-        out: &mut S,
+        out: &mut G::Derivative,
     ) -> Result<(), String> {
-        let vars: [S; P] = std::array::from_fn(|a| S::variable(primaries[a], a));
-        *out = rigid_row_nll::<P, G, _>(&vars, inputs)?;
+        let [neg_eta0, neg_eta1, rate] = rigid_row_admission_witnesses::<P, G>(primaries, inputs);
+        validate_rigid_row_admission::<P, G>(
+            primaries[PRIMARY_QD1],
+            inputs,
+            neg_eta0,
+            neg_eta1,
+            rate,
+        )?;
+        let neg_etas = [neg_eta0, neg_eta1];
+        *out = match order {
+            3 => G::row_derivative::<4>(primaries, inputs, neg_etas),
+            4 => G::row_derivative::<5>(primaries, inputs, neg_etas),
+            5 => G::row_derivative::<6>(primaries, inputs, neg_etas),
+            6 => G::row_derivative::<7>(primaries, inputs, neg_etas),
+            _ => Err(format!("a rigid row has no likelihood derivative list of order {order}")),
+        }?;
         Ok(())
-    }
-
-    /// Evaluate the single-source rigid row program once through order three.
-    ///
-    /// Three of the four rigid primaries are affine, so static sparsity retains
-    /// only the ten potentially nonzero third-order channels. The resulting
-    /// tower is independent of the directions later contracted into it.
-    pub(crate) fn build_row_primary_third_tower<const P: usize, G: SlopeRowGeometry<P>>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-    ) -> Result<G::Tower3, String> {
-        let mut tower = G::Tower3::constant(0.0);
-        self.write_row_primary_tower::<P, G, _>(
-            row,
-            block_states,
-            "survival marginal-slope rigid row helper third",
-            &mut tower,
-        )?;
-        Ok(tower)
-    }
-
-    /// Contract a previously evaluated sparse row tower with one direction,
-    /// preserving the dense tower's exact accumulation order.
-    pub(crate) fn contract_row_primary_third_tower<const P: usize, G: SlopeRowGeometry<P>>(
-        tower: &G::Tower3,
-        dir: &Array1<f64>,
-    ) -> Result<[[f64; P]; P], String> {
-        if dir.len() != P {
-            return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
-                reason: format!(
-                    "survival rigid third contracted: dir length {} != primary dimension {P}",
-                    dir.len()
-                ),
-            }
-            .into());
-        }
-        let mut dir_arr = [0.0_f64; P];
-        dir_arr.copy_from_slice(dir.as_slice().ok_or_else(|| {
-            "survival rigid third contracted: non-contiguous direction".to_string()
-        })?);
-        Ok(tower3_third_contracted(tower.t3(), &dir_arr))
-    }
-
-    /// Build one rigid row's third-order directional contraction without
-    /// materializing the full third tensor. Single-axis callers retain this
-    /// cheaper directional scalar; only multi-axis callers build a shared tower.
-    pub(crate) fn row_primary_third_contracted_tower<const P: usize, G: SlopeRowGeometry<P>>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir: ArrayView1<'_, f64>,
-    ) -> Result<[[f64; P]; P], String> {
-        let inputs = rigid_row_inputs(
-            self,
-            block_states,
-            row,
-            "survival marginal-slope rigid row helper third",
-        )?;
-        let primaries = rigid_row_kernel_primaries::<P, G>(self, block_states, row)?;
-        Self::rigid_third_contracted_at::<P, G>(&primaries, &inputs, dir)
-    }
-
-    /// `Σ_c ℓ_{abc} dir_c` of the rigid row program at a resolved primary point.
-    pub(crate) fn rigid_third_contracted_at<const P: usize, G: SlopeRowGeometry<P>>(
-        primaries: &[f64; P],
-        inputs: &RigidRowInputs,
-        dir: ArrayView1<'_, f64>,
-    ) -> Result<[[f64; P]; P], String> {
-        if dir.len() != P {
-            return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
-                reason: format!(
-                    "survival rigid third contracted: dir length {} != primary dimension {P}",
-                    dir.len()
-                ),
-            }
-            .into());
-        }
-        let vars: [OneSeed<P>; P] =
-            std::array::from_fn(|a| OneSeed::seed_direction(primaries[a], a, dir[a]));
-        Ok(rigid_row_nll::<P, G, _>(&vars, inputs)?.contracted_third())
-    }
-
-    /// Build the row's fourth-order contracted tensor
-    /// `T[a][b] = d_ea d_eb d_dir_u d_dir_v NLL_i` from the single-source rigid
-    /// row NLL at the packed `TwoSeed<4>` bidirectional scalar (no dense `t4`).
-    pub(crate) fn row_primary_fourth_contracted_tower<const P: usize, G: SlopeRowGeometry<P>>(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir_u: ArrayView1<'_, f64>,
-        dir_v: ArrayView1<'_, f64>,
-    ) -> Result<[[f64; P]; P], String> {
-        let inputs = rigid_row_inputs(
-            self,
-            block_states,
-            row,
-            "survival marginal-slope rigid row helper fourth",
-        )?;
-        let primaries = rigid_row_kernel_primaries::<P, G>(self, block_states, row)?;
-        Self::rigid_fourth_contracted_at::<P, G>(&primaries, &inputs, dir_u, dir_v)
-    }
-
-    /// `Σ_{cd} ℓ_{abcd} u_c v_d` of the rigid row program at a resolved primary point.
-    pub(crate) fn rigid_fourth_contracted_at<const P: usize, G: SlopeRowGeometry<P>>(
-        primaries: &[f64; P],
-        inputs: &RigidRowInputs,
-        dir_u: ArrayView1<'_, f64>,
-        dir_v: ArrayView1<'_, f64>,
-    ) -> Result<[[f64; P]; P], String> {
-        if dir_u.len() != P || dir_v.len() != P {
-            return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
-                reason: format!(
-                    "survival rigid fourth contracted: dir lengths ({},{}) != primary dimension {P}",
-                    dir_u.len(),
-                    dir_v.len()
-                ),
-            }
-            .into());
-        }
-        let vars: [TwoSeed<P>; P] =
-            std::array::from_fn(|a| TwoSeed::seed(primaries[a], a, dir_u[a], dir_v[a]));
-        Ok(rigid_row_nll::<P, G, _>(&vars, inputs)?.contracted_fourth())
     }
 
     /// Compute per-row primary gradient and Hessian from the direct symbolic
@@ -229,30 +94,6 @@ impl SurvivalMarginalSlopeFamily {
         Ok((nll, grad, hess))
     }
 
-    pub(crate) fn build_eval_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<EvalCache, String> {
-        let row_bases = (0..self.n)
-            .into_par_iter()
-            .map(|row| {
-                let (_, gradient, hessian) =
-                    self.compute_row_primary_gradient_hessian_uncached(row, block_states)?;
-                Ok(RowPrimaryBase { gradient, hessian })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(EvalCache { row_bases })
-    }
-
-    pub(crate) fn row_primary_gradient_hessian<'a>(
-        &self,
-        row: usize,
-        cache: &'a EvalCache,
-    ) -> (&'a Array1<f64>, &'a Array2<f64>) {
-        let base = &cache.row_bases[row];
-        (&base.gradient, &base.hessian)
-    }
-
     pub(crate) fn offset_channel_geometry(
         &self,
         block_states: &[ParameterBlockState],
@@ -269,7 +110,7 @@ impl SurvivalMarginalSlopeFamily {
                     if self.weights[row] <= 0.0 {
                         return Ok((row, 0.0, 0.0, 0.0, [[0.0; 3]; 3]));
                     }
-                    let q_geom = self.row_dynamic_q_geometry(row, block_states)?;
+                    let q_geom = self.row_dynamic_q_values(row, block_states)?;
                     let (gradient, hessian) = if let Some(primary) = primary.as_ref() {
                         let (_, gradient, hessian) = self
                             .compute_row_flex_primary_gradient_hessian_exact(
@@ -392,28 +233,3 @@ impl SurvivalMarginalSlopeFamily {
     }
 }
 
-impl SurvivalMarginalSlopeFamily {
-    pub(crate) fn row_primary_third_contracted(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        dir: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        // Batched path delegating to the shared jet helper. The stack tensor is
-        // then copied once into Array2 at the API boundary.
-        fn to_array<const P: usize>(r: [[f64; P]; P]) -> Array2<f64> {
-            let mut out = Array2::<f64>::zeros((P, P));
-            for a in 0..P {
-                for b in 0..P {
-                    out[[a, b]] = r[a][b];
-                }
-            }
-            out
-        }
-        in_slope_frame!(self, P, Frame, {
-            Ok(to_array(
-                self.row_primary_third_contracted_tower::<P, Frame>(row, block_states, dir)?,
-            ))
-        })
-    }
-}

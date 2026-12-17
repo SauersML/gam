@@ -93,7 +93,7 @@ fn unit_score_covariance() -> ScoreCovarianceField {
 }
 
 fn no_spatial_joint_setup(rho_dim: usize) -> ExactJointHyperSetup {
-    let no_kappa = SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
+    let no_kappa = gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // No block owns these coordinates, so the representable log-strength range
     // is their only domain.
     ExactJointHyperSetup::new(
@@ -361,7 +361,7 @@ impl PooledPilotFixture {
 }
 
 /// gam#4250: the pilot slope becomes part of the model (the slope block's
-/// offset, the frailty gate, the absorber columns and the saved baseline), so
+/// offset, the frailty gate and the saved baseline), so
 /// it must be a certified root of the pooled score, not the lowest probe of a
 /// capped search. At the returned slope the pooled score is zero to the
 /// rounding of its own sum, or it changes sign across the adjacent floats, so
@@ -473,13 +473,12 @@ fn make_closed_form_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -950,14 +949,8 @@ fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
         name: format!("dummy_{idx}"),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((1, cols)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(Array1::zeros(cols)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1071,19 +1064,18 @@ fn test_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 3)))).into(),
         score_warp,
         link_dev,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
 /// A two-row spec over `score_dim` latent scores, optionally carrying a
 /// score-warp flex block, with every other anchored-frame boundary absent: a
-/// static slope, no time wiggle, no CTN influence absorber and no declared law.
+/// static slope, no time wiggle and no declared law.
 /// So `anchored_kernel_unavailable_reason` answers only about the score count
 /// and the flex block.
 fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTermSpec {
@@ -1137,10 +1129,51 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
             monotonicity_eps: 1e-4,
         }),
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     }
+}
+
+/// On a score with two values a warp only moves the distance between them, which the
+/// slope does already, so the fit drops the warp and names it. A third value is
+/// something the slope cannot follow. Judged on raw basis values, where the slope
+/// block is a column of ones, the first warp counted as new.
+#[test]
+fn a_score_warp_on_a_two_valued_score_is_the_slope_and_is_named() {
+    let dropped = |nodes: &[f64]| {
+        let n = 12 * nodes.len();
+        let spec = SurvivalMarginalSlopeTermSpec {
+            event_target: Array1::from_shape_fn(n, |row| (row % 5 % 2) as f64),
+            weights: Array1::ones(n),
+            z: Array2::from_shape_fn((n, 1), |(row, _)| nodes[row % nodes.len()]),
+            ..flex_gate_spec(1, true)
+        };
+        let grid = crate::bms::EmpiricalZGrid::new(
+            nodes.to_vec(),
+            vec![1.0 / nodes.len() as f64; nodes.len()],
+            "the score's own law",
+        )
+        .expect("grid");
+        let measure = crate::bms::LatentMeasureKind::GlobalEmpirical { grid };
+        let z = spec.z.column(0).to_owned();
+        let time = Array2::from_shape_fn((n, 2), |(row, col)| {
+            if col == 0 { 1.0 } else { row as f64 / n as f64 - 0.5 }
+        });
+        let rigid = NonRigidPilot {
+            marginal_index: time.column(1).mapv(|time| 1.3 * time - 0.2),
+            slope: Array1::from_elem(n, 0.8),
+            location_beta: Array1::zeros(2),
+            slope_beta: Array1::zeros(1),
+        };
+        let designs = [&DesignMatrix::from(time), &DesignMatrix::from(Array2::ones((n, 1)))];
+        let pilot = fit_problem::FlexPilot::new(&spec, &measure, &z, &rigid, designs, 1.0)
+            .expect("the calibrated pilot");
+        let extra = fit_problem::ExtraBlocks::prepare(&spec, pilot).expect("the score warp");
+        assert!(extra.score_warp.is_some());
+        extra.dropped.iter().map(|block| block.candidate_label).collect::<Vec<_>>()
+    };
+    assert_eq!(dropped(&[-1.0, 1.0]), ["score_warp"]);
+    assert!(dropped(&[-1.0, 0.25, 1.0]).is_empty());
 }
 
 /// gam#2948: the anchored-frame gate admits a score-warp flex block on ONE
@@ -1216,7 +1249,6 @@ fn validate_spec_rejects_coordinate_cone_without_guard_offset() {
         slope_offset: Array1::zeros(2),
         score_warp: None,
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     };
@@ -1282,7 +1314,6 @@ fn validate_spec_accepts_learned_gaussian_shift_sigma() {
         slope_offset: Array1::zeros(2),
         score_warp: None,
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     };
@@ -1331,7 +1362,7 @@ fn exact_survival_callbacks_lock_the_family_owned_coefficient_chart() {
     use crate::custom_family::BlockEffectiveJacobian;
 
     let one = Arc::new(Array2::<f64>::ones((2, 1)));
-    let time = TimeBlockJacobian::new(Arc::clone(&one), Arc::clone(&one), Arc::clone(&one));
+    let time = TimeBlockJacobian::new(Arc::clone(&one), Arc::clone(&one), Arc::clone(&one), None);
     let marginal = MarginalBlockJacobian::new(Arc::clone(&one));
     let family = test_family(None, None);
     let slope = SlopeBlockJacobian::new(
@@ -1344,273 +1375,6 @@ fn exact_survival_callbacks_lock_the_family_owned_coefficient_chart() {
     assert!(time.locks_raw_width_reduction());
     assert!(marginal.locks_raw_width_reduction());
     assert!(slope.locks_raw_width_reduction());
-}
-
-// ── Single-source block-layout parity (#428) ─────────────────────────
-//
-// `HessBlock` + `BlockHessianAccumulator::block_view` are the one place
-// the 5×5 block layout and its transpose relationships live. Every
-// assembler (`to_dense`, `diagonal`, operator `mul_vec`, operator
-// `bilinear`) is driven by them. These tests pin that machinery against a
-// *separately hand-written* fifteen-block scatter so a layout or
-// transpose regression in the shared helpers cannot hide behind itself.
-
-/// Build contiguous block slices for the given per-block widths. A flex
-/// block with width 0 is absent (`None`) and consumes no coordinates,
-/// exactly mirroring how `block_slices` lays out optional deviation blocks.
-fn parity_make_slices(
-    pt: usize,
-    pm: usize,
-    pg: usize,
-    ph: usize,
-    pw: usize,
-    pi: usize,
-) -> BlockSlices {
-    let mut cursor = 0usize;
-    let mut take = |n: usize| {
-        let r = cursor..cursor + n;
-        cursor += n;
-        r
-    };
-    let time = take(pt);
-    let marginal = take(pm);
-    let slope = take(pg);
-    let score_warp = (ph > 0).then(|| take(ph));
-    let link_dev = (pw > 0).then(|| take(pw));
-    let influence = (pi > 0).then(|| take(pi));
-    let total = cursor;
-    BlockSlices {
-        time,
-        marginal,
-        slope,
-        score_warp,
-        link_dev,
-        influence,
-        total,
-    }
-}
-
-/// A genuinely-symmetric block (diagonal blocks of a Hessian are symmetric
-/// by construction), with a per-block `tag` so cross-block contamination
-/// is detectable.
-fn parity_sym(n: usize, tag: f64) -> Array2<f64> {
-    Array2::from_shape_fn((n, n), |(i, j)| {
-        tag + (i as f64 + j as f64) * 0.5 + (i as f64) * (j as f64) * 0.0625
-    })
-}
-
-/// A general (non-symmetric) off-diagonal block, distinct per `tag` and
-/// deliberately asymmetric in (i, j) so a missing/extra transpose shows up.
-fn parity_gen(rows: usize, cols: usize, tag: f64) -> Array2<f64> {
-    Array2::from_shape_fn((rows, cols), |(i, j)| {
-        tag + (i as f64) * 0.5 + (j as f64) * 0.125
-    })
-}
-
-fn parity_filled_accumulator(
-    pt: usize,
-    pm: usize,
-    pg: usize,
-    ph: usize,
-    pw: usize,
-    pi: usize,
-) -> BlockHessianAccumulator {
-    BlockHessianAccumulator {
-        h_tt: parity_sym(pt, 1.0),
-        h_mm: parity_sym(pm, 2.0),
-        h_gg: parity_sym(pg, 3.0),
-        h_hh: parity_sym(ph, 4.0),
-        h_ww: parity_sym(pw, 5.0),
-        h_ii: parity_sym(pi, 6.0),
-        h_tm: parity_gen(pt, pm, 10.0),
-        h_tg: parity_gen(pt, pg, 11.0),
-        h_th: parity_gen(pt, ph, 12.0),
-        h_tw: parity_gen(pt, pw, 13.0),
-        h_ti: parity_gen(pt, pi, 20.0),
-        h_mg: parity_gen(pm, pg, 14.0),
-        h_mh: parity_gen(pm, ph, 15.0),
-        h_mw: parity_gen(pm, pw, 16.0),
-        h_mi: parity_gen(pm, pi, 21.0),
-        h_gh: parity_gen(pg, ph, 17.0),
-        h_gw: parity_gen(pg, pw, 18.0),
-        h_gi: parity_gen(pg, pi, 22.0),
-        h_hw: parity_gen(ph, pw, 19.0),
-        h_hi: parity_gen(ph, pi, 23.0),
-        h_wi: parity_gen(pw, pi, 24.0),
-    }
-}
-
-/// Independent dense oracle: scatter the fifteen stored blocks by hand,
-/// placing each off-diagonal block in its upper position and its explicit
-/// transpose in the mirror position. Deliberately avoids `block_view`,
-/// `range_of`, and `for_each_offdiagonal_pair`.
-fn parity_reference_dense(acc: &BlockHessianAccumulator, sl: &BlockSlices) -> Array2<f64> {
-    let mut out = Array2::zeros((sl.total, sl.total));
-    out.slice_mut(s![sl.time.clone(), sl.time.clone()])
-        .assign(&acc.h_tt);
-    out.slice_mut(s![sl.marginal.clone(), sl.marginal.clone()])
-        .assign(&acc.h_mm);
-    out.slice_mut(s![sl.slope.clone(), sl.slope.clone()])
-        .assign(&acc.h_gg);
-    if let Some(h) = &sl.score_warp {
-        out.slice_mut(s![h.clone(), h.clone()]).assign(&acc.h_hh);
-    }
-    if let Some(w) = &sl.link_dev {
-        out.slice_mut(s![w.clone(), w.clone()]).assign(&acc.h_ww);
-    }
-    if let Some(i) = &sl.influence {
-        out.slice_mut(s![i.clone(), i.clone()]).assign(&acc.h_ii);
-    }
-    let mut place =
-        |r: std::ops::Range<usize>, c: std::ops::Range<usize>, m: ArrayView2<'_, f64>| {
-            out.slice_mut(s![r.clone(), c.clone()]).assign(&m);
-            out.slice_mut(s![c, r]).assign(&m.t());
-        };
-    place(sl.time.clone(), sl.marginal.clone(), acc.h_tm.view());
-    place(sl.time.clone(), sl.slope.clone(), acc.h_tg.view());
-    place(sl.marginal.clone(), sl.slope.clone(), acc.h_mg.view());
-    if let Some(h) = &sl.score_warp {
-        place(sl.time.clone(), h.clone(), acc.h_th.view());
-        place(sl.marginal.clone(), h.clone(), acc.h_mh.view());
-        place(sl.slope.clone(), h.clone(), acc.h_gh.view());
-    }
-    if let Some(w) = &sl.link_dev {
-        place(sl.time.clone(), w.clone(), acc.h_tw.view());
-        place(sl.marginal.clone(), w.clone(), acc.h_mw.view());
-        place(sl.slope.clone(), w.clone(), acc.h_gw.view());
-    }
-    if let (Some(h), Some(w)) = (&sl.score_warp, &sl.link_dev) {
-        place(h.clone(), w.clone(), acc.h_hw.view());
-    }
-    if let Some(i) = &sl.influence {
-        place(sl.time.clone(), i.clone(), acc.h_ti.view());
-        place(sl.marginal.clone(), i.clone(), acc.h_mi.view());
-        place(sl.slope.clone(), i.clone(), acc.h_gi.view());
-        if let Some(h) = &sl.score_warp {
-            place(h.clone(), i.clone(), acc.h_hi.view());
-        }
-        if let Some(w) = &sl.link_dev {
-            place(w.clone(), i.clone(), acc.h_wi.view());
-        }
-    }
-    out
-}
-
-const PARITY_LAYOUTS: [(usize, usize, usize, usize, usize, usize); 7] = [
-    (2, 3, 2, 4, 3, 0), // full flex, no absorber
-    (2, 3, 2, 0, 0, 0), // rigid: no flex blocks
-    (2, 3, 2, 4, 0, 0), // score-warp only
-    (2, 3, 2, 0, 3, 0), // link-deviation only
-    (2, 3, 2, 0, 0, 5), // absorber only (no flex)
-    (2, 3, 2, 4, 3, 5), // full flex + absorber (#461)
-    (2, 3, 2, 4, 0, 5), // score-warp + absorber
-];
-
-#[test]
-fn block_to_dense_matches_hand_scatter_bit_exact() {
-    for (pt, pm, pg, ph, pw, pi) in PARITY_LAYOUTS {
-        let sl = parity_make_slices(pt, pm, pg, ph, pw, pi);
-        let acc = parity_filled_accumulator(pt, pm, pg, ph, pw, pi);
-        let got = acc.to_dense(&sl);
-        let want = parity_reference_dense(&acc, &sl);
-        assert_eq!(
-            got,
-            want,
-            "to_dense diverged from hand scatter for layout {:?}",
-            (pt, pm, pg, ph, pw)
-        );
-    }
-}
-
-#[test]
-fn block_diagonal_matches_dense_diagonal_bit_exact() {
-    for (pt, pm, pg, ph, pw, pi) in PARITY_LAYOUTS {
-        let sl = parity_make_slices(pt, pm, pg, ph, pw, pi);
-        let acc = parity_filled_accumulator(pt, pm, pg, ph, pw, pi);
-        let got = acc.diagonal(&sl);
-        let want = parity_reference_dense(&acc, &sl).diag().to_owned();
-        assert_eq!(
-            got,
-            want,
-            "diagonal diverged from dense diagonal for layout {:?}",
-            (pt, pm, pg, ph, pw)
-        );
-    }
-}
-
-#[test]
-fn block_operator_matvec_matches_dense_gemv() {
-    for (pt, pm, pg, ph, pw, pi) in PARITY_LAYOUTS {
-        let sl = parity_make_slices(pt, pm, pg, ph, pw, pi);
-        let acc = parity_filled_accumulator(pt, pm, pg, ph, pw, pi);
-        let dense = parity_reference_dense(&acc, &sl);
-        let v = Array1::from_shape_fn(sl.total, |i| (i as f64 * 0.37).sin());
-        let op = acc.into_operator(sl.clone());
-        let got = op.mul_vec(&v);
-        let want = dense.dot(&v);
-        assert_relative_eq!(
-            got.as_slice().unwrap(),
-            want.as_slice().unwrap(),
-            max_relative = 1e-12,
-            epsilon = 1e-12
-        );
-    }
-}
-
-#[test]
-fn block_operator_bilinear_matches_dense_quadratic_form() {
-    for (pt, pm, pg, ph, pw, pi) in PARITY_LAYOUTS {
-        let sl = parity_make_slices(pt, pm, pg, ph, pw, pi);
-        let acc = parity_filled_accumulator(pt, pm, pg, ph, pw, pi);
-        let dense = parity_reference_dense(&acc, &sl);
-        let v = Array1::from_shape_fn(sl.total, |i| (i as f64 * 0.37).sin());
-        let u = Array1::from_shape_fn(sl.total, |i| (i as f64 * 0.53).cos());
-        let want = v.dot(&dense.dot(&u));
-        let op = acc.into_operator(sl.clone());
-        let got = op.bilinear(&v, &u);
-        assert_relative_eq!(got, want, max_relative = 1e-12, epsilon = 1e-12);
-    }
-}
-
-#[test]
-fn block_operator_dense_matches_accumulator_dense_bit_exact() {
-    for (pt, pm, pg, ph, pw, pi) in PARITY_LAYOUTS {
-        let sl = parity_make_slices(pt, pm, pg, ph, pw, pi);
-        let acc = parity_filled_accumulator(pt, pm, pg, ph, pw, pi);
-        let direct = acc.to_dense(&sl);
-        let op = acc.into_operator(sl.clone());
-        let via_op = op.to_dense();
-        assert_eq!(
-            direct,
-            via_op,
-            "operator to_dense diverged from accumulator to_dense for layout {:?}",
-            (pt, pm, pg, ph, pw)
-        );
-    }
-}
-
-#[test]
-fn block_view_is_transpose_symmetric_across_present_pairs() {
-    for (pt, pm, pg, ph, pw, pi) in PARITY_LAYOUTS {
-        let sl = parity_make_slices(pt, pm, pg, ph, pw, pi);
-        let acc = parity_filled_accumulator(pt, pm, pg, ph, pw, pi);
-        for a in HessBlock::ALL {
-            if sl.range_of(a).is_none() {
-                continue;
-            }
-            for b in HessBlock::ALL {
-                if sl.range_of(b).is_none() {
-                    continue;
-                }
-                let ab = acc.block_view(a, b).to_owned();
-                let ba_t = acc.block_view(b, a).t().to_owned();
-                assert_eq!(
-                    ab, ba_t,
-                    "block_view({a:?},{b:?}) != block_view({b:?},{a:?})^T"
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -1637,13 +1401,12 @@ fn exact_flex_row_matches_rigid_closed_form_without_deviations() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -1660,7 +1423,7 @@ fn exact_flex_row_matches_rigid_closed_form_without_deviations() {
         },
     ];
     let q_geom = family
-        .row_dynamic_q_geometry(0, &block_states)
+        .row_dynamic_q_values(0, &block_states)
         .expect("row geometry");
     let primary = flex_primary_slices(&family);
     let (nll_exact, grad_exact, hess_exact) = family
@@ -1909,8 +1672,7 @@ impl gam_math::jet_tower::RowProgram<4> for SurvivalMarginalSlopeRigidNllProgram
         let qd1 = p[2];
         let g = p[3];
 
-        // c(g) = sqrt(1 + (s_f g)^2)  — K=1 covariance_ones = 1, exactly the
-        // shared MultiDirJet `one_plus_b2 -> sqrt` composition.
+        // c(g) = sqrt(1 + (s_f g)^2), for one score with unit variance.
         let observed_g = g.scale(s_f);
         let one_plus_b2 = observed_g.mul(&observed_g).add(&S::constant(1.0));
         let c = one_plus_b2.compose_unary(unary_derivatives_sqrt(one_plus_b2.value()));
@@ -1992,218 +1754,12 @@ fn oracle_rigid_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
-    }
-}
-
-/// #932 dedicated correctness oracle for the rigid family-direction
-/// lowerings (`rigid_family_direction_terms` /
-/// `rigid_family_direction_beta_drift` in `eval_family.rs`) — previously the
-/// only jet-derived production lowerings of this family covered solely
-/// transitively (through the ψ-terms integration tests).
-///
-/// The Dual2-over-`Order2` output must equal a central finite-difference
-/// witness of the direct symbolic order-2 lowering (`rigid_row_order2`, a
-/// different code path from the nested-dual instantiation) along the
-/// quadratic primary path `p(t) = p + t·first + (t²/2)·second`:
-/// the first channel is `d/dt|₀` and the second channel is `d²/dt²|₀` of
-/// every (objective, gradient, Hessian) entry. The beta-drift lowering must
-/// equal a central FD over realizable block-state shifts (marginal-η,
-/// slope-η, and time-β directions) of the first-channel terms themselves,
-/// pinning the `OneSeed::eps` wiring end-to-end through the production
-/// helper.
-#[test]
-fn rigid_family_direction_terms_match_fd_witness_932() {
-    use super::row_kernel::{rigid_row_inputs, rigid_row_kernel_primaries, rigid_row_order2};
-
-    let n = 5;
-    let z = [0.4, -1.1, 0.0, 0.7, -0.3];
-    let weights = [1.0, 0.8, 1.3, 0.9, 1.1];
-    let event = [1.0, 0.0, 0.0, 1.0, 1.0];
-    let g_eta = array![0.2, -0.5, 0.35, -0.15, 0.6];
-    let marginal_eta = array![0.1, -0.2, 0.05, 0.12, -0.08];
-
-    let first = [0.3_f64, -0.6, 0.4, 0.7];
-    let second = [-0.2_f64, 0.5, 0.1, -0.3];
-
-    let close = |label: &str, got: f64, want: f64, band_scale: f64| {
-        let band = band_scale * got.abs().max(want.abs()).max(1.0);
-        assert!(
-            got.is_finite() && want.is_finite() && (got - want).abs() <= band,
-            "{label}: production={got:+.12e} fd={want:+.12e} band={band:.3e}"
-        );
-    };
-
-    for frailty in [None, Some(0.6_f64)] {
-        let family = oracle_rigid_family(n, &z, &weights, &event, frailty);
-        let beta_time = array![0.85];
-        let block_states = vec![
-            ParameterBlockState {
-                beta: beta_time.clone(),
-                eta: Array1::zeros(n),
-            },
-            ParameterBlockState {
-                beta: Array1::zeros(0),
-                eta: marginal_eta.clone(),
-            },
-            ParameterBlockState {
-                beta: Array1::zeros(0),
-                eta: g_eta.clone(),
-            },
-        ];
-
-        for row in 0..n {
-            let (terms_first, terms_second) = family
-                .rigid_family_direction_terms::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-                    row,
-                    &block_states,
-                    first,
-                    second,
-                )
-                .expect("family-direction terms");
-
-            let p = rigid_row_kernel_primaries::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-                &family,
-                &block_states,
-                row,
-            )
-            .expect("primaries");
-            let inputs = rigid_row_inputs(&family, &block_states, row, "family-direction oracle")
-                .expect("row inputs");
-            let at = |t: f64| -> (f64, [f64; 4], [[f64; 4]; 4]) {
-                let shifted: [f64; 4] =
-                    std::array::from_fn(|a| p[a] + t * first[a] + 0.5 * t * t * second[a]);
-                rigid_row_order2::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(&shifted, &inputs)
-                    .expect("shifted symbolic row")
-            };
-
-            // First channel: d/dt at 0 (central, h=1e-6).
-            let h1 = 1.0e-6;
-            let (plus_v, plus_g, plus_h) = at(h1);
-            let (minus_v, minus_g, minus_h) = at(-h1);
-            close(
-                &format!("row {row} first objective"),
-                terms_first.objective,
-                (plus_v - minus_v) / (2.0 * h1),
-                1.0e-7,
-            );
-            for a in 0..4 {
-                close(
-                    &format!("row {row} first gradient[{a}]"),
-                    terms_first.gradient[a],
-                    (plus_g[a] - minus_g[a]) / (2.0 * h1),
-                    1.0e-7,
-                );
-                for b in 0..4 {
-                    close(
-                        &format!("row {row} first hessian[{a},{b}]"),
-                        terms_first.hessian[[a, b]],
-                        (plus_h[a][b] - minus_h[a][b]) / (2.0 * h1),
-                        1.0e-7,
-                    );
-                }
-            }
-
-            // Second channel: d²/dt² at 0 (central, h=1e-4).
-            let h2 = 1.0e-4;
-            let (p2v, p2g, p2h) = at(h2);
-            let (m2v, m2g, m2h) = at(-h2);
-            let (zv, zg, zh) = at(0.0);
-            close(
-                &format!("row {row} second objective"),
-                terms_second.objective,
-                (p2v - 2.0 * zv + m2v) / (h2 * h2),
-                5.0e-5,
-            );
-            for a in 0..4 {
-                close(
-                    &format!("row {row} second gradient[{a}]"),
-                    terms_second.gradient[a],
-                    (p2g[a] - 2.0 * zg[a] + m2g[a]) / (h2 * h2),
-                    5.0e-5,
-                );
-                for b in 0..4 {
-                    close(
-                        &format!("row {row} second hessian[{a},{b}]"),
-                        terms_second.hessian[[a, b]],
-                        (p2h[a][b] - 2.0 * zh[a][b] + m2h[a][b]) / (h2 * h2),
-                        5.0e-5,
-                    );
-                }
-            }
-
-            // Beta-drift channel: for each realizable block-state direction,
-            // production `OneSeed::eps` must equal the central FD of the
-            // first-channel terms across the shifted states.
-            let probes: [(&str, usize, [f64; 4]); 3] = [
-                ("marginal-eta", 1, [1.0, 1.0, 0.0, 0.0]),
-                ("slope-eta", 2, [0.0, 0.0, 0.0, 1.0]),
-                (
-                    "time-beta",
-                    0,
-                    [
-                        family.design_entry.dot_row(row, &array![1.0]),
-                        family.design_exit.dot_row(row, &array![1.0]),
-                        family.design_derivative_exit.dot_row(row, &array![1.0]),
-                        0.0,
-                    ],
-                ),
-            ];
-            for (label, block, beta_dir) in probes {
-                let drift = family
-                    .rigid_family_direction_beta_drift::<
-                        STATIC_SLOPE_PRIMARIES,
-                        StaticSlopeGeometry,
-                    >(row, &block_states, first, beta_dir)
-                    .expect("family-direction beta drift");
-                let hs = 1.0e-5;
-                let shifted_terms = |s: f64| {
-                    let mut states = block_states.clone();
-                    if block == 0 {
-                        states[0].beta[0] += s;
-                    } else {
-                        states[block].eta[row] += s;
-                    }
-                    family
-                        .rigid_family_direction_terms::<
-                            STATIC_SLOPE_PRIMARIES,
-                            StaticSlopeGeometry,
-                        >(row, &states, first, [0.0; STATIC_SLOPE_PRIMARIES])
-                        .expect("shifted family-direction terms")
-                        .0
-                };
-                let plus = shifted_terms(hs);
-                let minus = shifted_terms(-hs);
-                close(
-                    &format!("row {row} {label} drift objective"),
-                    drift.objective,
-                    (plus.objective - minus.objective) / (2.0 * hs),
-                    1.0e-6,
-                );
-                for a in 0..4 {
-                    close(
-                        &format!("row {row} {label} drift gradient[{a}]"),
-                        drift.gradient[a],
-                        (plus.gradient[a] - minus.gradient[a]) / (2.0 * hs),
-                        1.0e-6,
-                    );
-                    for b in 0..4 {
-                        close(
-                            &format!("row {row} {label} drift hessian[{a},{b}]"),
-                            drift.hessian[[a, b]],
-                            (plus.hessian[[a, b]] - minus.hessian[[a, b]]) / (2.0 * hs),
-                            1.0e-6,
-                        );
-                    }
-                }
-            }
-        }
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -2328,13 +1884,12 @@ fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2359,7 +1914,7 @@ fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
         },
     ];
     let q_geom = family
-        .row_dynamic_q_geometry(0, &block_states)
+        .row_dynamic_q_values(0, &block_states)
         .expect("row geometry");
     let primary = flex_primary_slices(&family);
     let (nll_exact, grad_exact, hess_exact) = family
@@ -2478,13 +2033,12 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         // ZERO deviation coefficients: the flex calculus runs in full, but the
         // primary NLL reduces to the rigid closed form so the rigid Tower4 is the
@@ -2544,7 +2098,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
         // ── Third-order: D_dir H over the (q0,q1,qd1,g) block ───────────────
         for d4 in &dirs4 {
             let flex_full = family
-                .row_flex_primary_third_contracted_exact(0, &block_states, &embed(d4))
+                .flex_row_third(0, &block_states, &embed(d4))
                 .expect("flex third contracted at zero deviation");
             let rigid = program_third_contracted(&program, 0, d4).expect("rigid third");
             let scale = rigid
@@ -2570,7 +2124,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
         {
             let d4 = &dirs4[0];
             let flex_full = family
-                .row_flex_primary_third_contracted_exact(0, &block_states, &embed(d4))
+                .flex_row_third(0, &block_states, &embed(d4))
                 .expect("flex third contracted (tripwire)");
             let rigid = program_third_contracted(&program, 0, d4).expect("rigid third (tripwire)");
             // (q0, g) cross block — the marginal↔slope coupling.
@@ -2591,7 +2145,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
             let du = &dirs4[iu];
             let dv = &dirs4[iv];
             let flex_full = family
-                .row_flex_primary_fourth_contracted_exact(0, &block_states, &embed(du), &embed(dv))
+                .flex_row_fourth(0, &block_states, &embed(du), &embed(dv))
                 .expect("flex fourth contracted at zero deviation");
             let rigid = program_fourth_contracted(&program, 0, du, dv).expect("rigid fourth");
             let scale = rigid
@@ -2678,13 +2232,12 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let primary = flex_primary_slices(&family);
     let p = primary.total;
@@ -3024,7 +2577,7 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     };
 
     let q_geom = family
-        .row_dynamic_q_geometry(0, &block_states)
+        .row_dynamic_q_values(0, &block_states)
         .expect("diagnostic q geometry");
     let (_, _, prod_hess) = family
         .compute_row_flex_primary_gradient_hessian_exact(0, &block_states, &q_geom, &primary)
@@ -3038,10 +2591,8 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     // gam#1454 regression: the BASE intercept Hessian must match an independent
     // gradient-FD witness at [g, w0] BEFORE the directional third is even asked
     // — the owner's decisive localizer (a base mismatch means the directional
-    // third merely inherits it). The base f_aa/f_au moving-boundary a-axis flux
-    // (first_full.rs `moving_density_boundary_flux_a`) closes this; if it
-    // regresses, this fires pointing at the base Hessian rather than the
-    // directional chain.
+    // third merely inherits it). If the moving edges' share of it regresses, this
+    // fires pointing at the base Hessian rather than the directional chain.
     {
         let want = witness_h_gw;
         let got = prod_hess[[gi, wi0]];
@@ -3057,7 +2608,7 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     // Contract along the slope axis g; check cross blocks touching the
     // deviation coordinates (the channels Arm A cannot reach).
     let third = family
-        .row_flex_primary_third_contracted_exact(0, &block_states, &unit(gi))
+        .flex_row_third(0, &block_states, &unit(gi))
         .expect("production third contracted (nonzero deviation)");
     let third_checks = [(q0i, hi0), (gi, wi0), (hi0, wi0), (q0i, wi0)];
     for &(u, v) in &third_checks {
@@ -3083,7 +2634,7 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
 
     // ── Fourth order: production D_u D_v H[p,q] vs witness ∂⁴ ────────────────
     let fourth = family
-        .row_flex_primary_fourth_contracted_exact(0, &block_states, &unit(gi), &unit(wi0))
+        .flex_row_fourth(0, &block_states, &unit(gi), &unit(wi0))
         .expect("production fourth contracted (nonzero deviation)");
     let fourth_checks = [(q0i, gi), (q0i, hi0), (gi, hi0)];
     for &(u, v) in &fourth_checks {
@@ -3123,13 +2674,12 @@ fn link_flex_family_supports_second_order_exact_outer_path() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_blockspec(1),
@@ -3180,13 +2730,12 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
         slope_layout: (DesignMatrix::from(Array2::ones((n, 1)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = |slope: &Array1<f64>| {
         vec![
@@ -3230,75 +2779,6 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
 }
 
 #[test]
-fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
-    let marginal_design = array![[0.7, -0.2]];
-    let marginal_beta = array![0.35, -0.1];
-    let slope_beta = array![0.2];
-    let sigma = 0.65;
-    let family = SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n: 1,
-        entry_at_origin: Arc::new(Array1::from_elem(1, false)),
-        event: Arc::new(array![1.0]),
-        weights: Arc::new(array![1.0]),
-        z: Arc::new(array![0.15].insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: Some(sigma),
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
-        design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_derivative_exit: DesignMatrix::from(Array2::ones((1, 1))),
-        offset_entry: Arc::new(array![0.05]),
-        offset_exit: Arc::new(array![0.15]),
-        derivative_offset_exit: Arc::new(array![0.9]),
-        marginal_design: DesignMatrix::from(marginal_design.clone()),
-        slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
-        score_warp: None,
-        link_dev: None,
-        influence_absorber: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
-    };
-    let block_states = vec![
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-        ParameterBlockState {
-            beta: marginal_beta.clone(),
-            eta: marginal_design.dot(&marginal_beta),
-        },
-        ParameterBlockState {
-            beta: slope_beta.clone(),
-            eta: slope_beta.clone(),
-        },
-    ];
-    let specs = vec![
-        dummy_blockspec(1),
-        dummy_blockspec(marginal_design.ncols()),
-        dummy_blockspec(1),
-    ];
-
-    let terms = family
-        .sigma_exact_joint_psi_terms(&block_states, &specs)
-        .expect("sigma psi terms should evaluate analytically")
-        .expect("sigma psi terms should be present");
-    assert!(terms.objective_psi.is_finite());
-    assert_eq!(
-        terms.score_psi.len(),
-        block_slices(&family, &block_states).total
-    );
-    assert!(terms.score_psi.iter().all(|value| value.is_finite()));
-    assert!(terms.hessian_psi_operator.is_some());
-}
-
-#[test]
 fn censored_rows_still_reject_invalid_time_derivative() {
     let family = SurvivalMarginalSlopeFamily {
         jeffreys_armed: true,
@@ -3333,13 +2813,12 @@ fn censored_rows_still_reject_invalid_time_derivative() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3407,13 +2886,12 @@ fn exact_newton_evaluation_propagates_invalid_rows() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3483,12 +2961,11 @@ fn time_constraints_use_exact_derivative_guard_rows() {
         .expect("time derivative guard constraints"),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3497,14 +2974,7 @@ fn time_constraints_use_exact_derivative_guard_rows() {
             [0.0, 0.0]
         ])),
         offset: Array1::zeros(2),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // `block_linear_constraints` expresses its rows in the coefficient basis of
     // block `block_idx`, so it needs that block's state to check the width.
@@ -3571,13 +3041,12 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3585,14 +3054,7 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
 
     // Same parallel-array precondition as above: block 0 must carry state.
@@ -3647,13 +3109,12 @@ fn time_block_max_feasible_step_uses_synthesized_qd1_rows() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.4, 7.0],
@@ -3715,12 +3176,11 @@ fn coupled_qd1_guard_limits_time_step_before_post_update_projection() {
         time_linear_constraints: Some(constraints),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.6, 0.6],
@@ -3795,12 +3255,11 @@ fn timewiggle_tail_step_is_clipped_before_it_can_flip_derivative() {
         time_linear_constraints: Some(constraints),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.0, 0.5],
@@ -3864,12 +3323,11 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
         .expect("combined time constraints"),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3877,14 +3335,7 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
             1.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let err = family
         .post_update_block_beta(
@@ -3945,13 +3396,12 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3959,14 +3409,7 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let current = array![0.4, 7.0];
     // qd1 at current = 1.0·0.4 + 0.0·7.0 + 1e-6 ≈ 0.4 (feasible)
@@ -4031,26 +3474,18 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[0.0]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // current qd1 = -1.0 + 1e-6 < guard → infeasible.
     let err = family
@@ -4105,7 +3540,6 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: time_derivative_guard_constraints(
             &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
                 1.0, 0.0
@@ -4118,7 +3552,7 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![
         ParameterBlockState {
@@ -4196,13 +3630,12 @@ fn mixed_blockwise_exact_newton_preserves_sparse_block_hessians() {
         slope_layout: (DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0], [0.5]]))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -4246,16 +3679,6 @@ fn mixed_blockwise_exact_newton_preserves_sparse_block_hessians() {
     ));
 }
 
-/// Closed-form test family with `gaussian_frailty_sd` set so the sigma-aware
-/// joint psi paths fire. Same pseudo-random row layout as
-/// `make_closed_form_test_family` so half-row subsamples remain
-/// representative.
-fn make_sigma_aware_closed_form_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
-    let mut family = make_closed_form_test_family(n);
-    family.gaussian_frailty_sd = Some(0.6);
-    family
-}
-
 fn rel_diff_array1_survival(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
     let mut max = 0.0f64;
     for i in 0..a.len() {
@@ -4279,218 +3702,8 @@ fn rel_diff_array2_survival(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
     max
 }
 
-#[test]
-fn survival_sigma_psi_terms_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_closed_form_test_family(n);
-    let states = closed_form_block_states(&family, 0.25);
-    let specs = vec![dummy_blockspec(0), dummy_blockspec(0), dummy_blockspec(0)];
-
-    let baseline = family
-        .sigma_exact_joint_psi_terms(&states, &specs)
-        .expect("baseline psi terms")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_full)
-        .expect("with full mask")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi - baseline.objective_psi)
-        / baseline.objective_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let score_rel = rel_diff_array1_survival(&with_full.score_psi, &baseline.score_psi);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-}
-
-#[test]
-fn survival_sigma_psi_terms_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_closed_form_test_family(n);
-    let states = closed_form_block_states(&family, 0.25);
-    let specs = vec![dummy_blockspec(0), dummy_blockspec(0), dummy_blockspec(0)];
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_half)
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_raw)
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi;
-    let obj_rel = ((scaled.objective_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let exp_score = &raw.score_psi * factor;
-    let score_rel = rel_diff_array1_survival(&scaled.score_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-}
-
-#[test]
-fn survival_sigma_psi_second_order_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_closed_form_test_family(n);
-    let states = closed_form_block_states(&family, 0.25);
-
-    let baseline = family
-        .sigma_exact_joint_psisecond_order_terms(&states)
-        .expect("baseline")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_full)
-        .expect("with full mask")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi_psi - baseline.objective_psi_psi)
-        / baseline.objective_psi_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let score_rel = rel_diff_array1_survival(&with_full.score_psi_psi, &baseline.score_psi_psi);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn survival_sigma_psi_second_order_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_closed_form_test_family(n);
-    let states = closed_form_block_states(&family, 0.25);
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_half)
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_raw)
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi_psi;
-    let obj_rel = ((scaled.objective_psi_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let exp_score = &raw.score_psi_psi * factor;
-    let score_rel = rel_diff_array1_survival(&scaled.score_psi_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn survival_sigma_psihessian_directional_derivative_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_closed_form_test_family(n);
-    let states = closed_form_block_states(&family, 0.25);
-    let slices = block_slices(&family, &states);
-    let d_beta_flat = Array1::<f64>::zeros(slices.total);
-
-    let baseline = family
-        .sigma_exact_joint_psihessian_directional_derivative(&states, &d_beta_flat)
-        .expect("baseline")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(
-            &states,
-            &d_beta_flat,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-
-    let rel = rel_diff_array2_survival(&with_full, &baseline);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
-#[test]
-fn survival_sigma_psihessian_directional_derivative_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_closed_form_test_family(n);
-    let states = closed_form_block_states(&family, 0.25);
-    let slices = block_slices(&family, &states);
-    let d_beta_flat = Array1::<f64>::zeros(slices.total);
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(
-            &states,
-            &d_beta_flat,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(
-            &states,
-            &d_beta_flat,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw * factor;
-    let rel = rel_diff_array2_survival(&scaled, &exp);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
 /// Multi-row test family with non-empty marginal/slope designs but no
-/// score_warp / link_dev / time_wiggle. Drives the rigid block path of
-/// `psi_terms_inner` so we can subsample-check Horvitz-Thompson scaling.
+/// score_warp / link_dev / time_wiggle.
 fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
     let event: Array1<f64> =
         Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
@@ -4536,13 +3749,12 @@ fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(slope_design)).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -4618,262 +3830,6 @@ fn make_rigid_baseline_psi_test_family(
     (family, layout)
 }
 
-fn make_flex_baseline_psi_test_fixture() -> (
-    SurvivalMarginalSlopeFamily,
-    Vec<ParameterBlockState>,
-    Vec<ParameterBlockSpec>,
-    crate::custom_family::CustomFamilyHyperLayout,
-) {
-    let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
-    let (knots, degree, wiggle_width) = standard_test_time_wiggle();
-    let time_width = 1 + wiggle_width;
-    let age_entry = array![0.25];
-    let age_exit = array![1.15];
-    let baseline_config = crate::survival::construction::SurvivalBaselineConfig {
-        target: crate::survival::construction::SurvivalBaselineTarget::GompertzMakeham,
-        scale: None,
-        shape: Some(0.08),
-        rate: Some(0.22),
-        makeham: Some(0.04),
-    };
-    let geometry = Arc::new(
-        crate::survival::construction::build_survival_marginal_slope_baseline_geometry(
-            &age_entry,
-            &age_exit,
-            &baseline_config,
-        )
-        .expect("build FLEX baseline geometry")
-        .expect("Gompertz-Makeham has a nonlinear baseline chart"),
-    );
-    let mut entry_design = Array2::zeros((1, time_width));
-    let mut exit_design = Array2::zeros((1, time_width));
-    let mut derivative_design = Array2::zeros((1, time_width));
-    entry_design[[0, 0]] = 0.25;
-    exit_design[[0, 0]] = 0.45;
-    derivative_design[[0, 0]] = 0.15;
-    let marginal_design = array![[0.30]];
-    let slope_design = array![[0.40]];
-    let family_hyper =
-        SurvivalMarginalSlopeFamilyHyperState::new(Some(Arc::clone(&geometry)), None)
-            .expect("install FLEX baseline family coordinates");
-    let family = SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n: 1,
-        entry_at_origin: Arc::new(Array1::from_elem(1, false)),
-        event: Arc::new(array![1.0]),
-        weights: Arc::new(array![0.9]),
-        z: Arc::new(array![0.2].insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper,
-        derivative_guard: 1e-6,
-        design_entry: DesignMatrix::from(entry_design),
-        design_exit: DesignMatrix::from(exit_design.clone()),
-        design_derivative_exit: DesignMatrix::from(derivative_design),
-        offset_entry: Arc::new(geometry.offset_entry.clone()),
-        offset_exit: Arc::new(geometry.offset_exit.clone()),
-        derivative_offset_exit: Arc::new(geometry.derivative_offset_exit.clone()),
-        marginal_design: DesignMatrix::from(marginal_design.clone()),
-        slope_layout: DesignMatrix::from(slope_design.clone()).into(),
-        score_warp: Some(score_runtime.clone()),
-        link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: Some(knots),
-        time_wiggle_degree: Some(degree),
-        time_wiggle_ncols: wiggle_width,
-        intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
-    };
-
-    let mut beta_time = Array1::zeros(time_width);
-    beta_time[0] = 0.10;
-    for local in 0..wiggle_width {
-        beta_time[1 + local] = 0.006 + 0.002 * local as f64;
-    }
-    let beta_marginal = array![0.12];
-    let beta_slope = array![0.20];
-    let beta_score =
-        Array1::from_iter((0..score_runtime.basis_dim()).map(|axis| 0.004 * (1.0 + axis as f64)));
-    let beta_link =
-        Array1::from_iter((0..link_runtime.basis_dim()).map(|axis| -0.003 + 0.001 * axis as f64));
-    let states = vec![
-        ParameterBlockState {
-            eta: exit_design.dot(&beta_time) + geometry.offset_exit.clone(),
-            beta: beta_time,
-        },
-        ParameterBlockState {
-            eta: marginal_design.dot(&beta_marginal),
-            beta: beta_marginal,
-        },
-        ParameterBlockState {
-            eta: slope_design.dot(&beta_slope),
-            beta: beta_slope,
-        },
-        ParameterBlockState {
-            beta: beta_score,
-            eta: Array1::zeros(1),
-        },
-        ParameterBlockState {
-            beta: beta_link,
-            eta: Array1::zeros(1),
-        },
-    ];
-    let derivative_blocks = vec![
-        Vec::new(),
-        vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-            None,
-            array![[0.17]],
-            Array2::zeros((1, 1)),
-            None,
-            None,
-            None,
-            None,
-        )],
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
-    let mut values = vec![0.0];
-    values.extend(geometry.theta.iter().copied());
-    let layout = crate::custom_family::CustomFamilyHyperLayout::new(
-        derivative_blocks,
-        (0..geometry.theta.len()).collect(),
-        Array1::from_vec(values),
-    )
-    .expect("build FLEX baseline/design hyper layout");
-    let specs = states
-        .iter()
-        .map(|state| dummy_blockspec(state.beta.len()))
-        .collect();
-    (family, states, specs, layout)
-}
-
-fn assert_psi_first_terms_match(
-    direct: &ExactNewtonJointPsiTerms,
-    workspace: &ExactNewtonJointPsiTerms,
-) {
-    assert_close(
-        direct.objective_psi,
-        workspace.objective_psi,
-        1e-13,
-        "baseline first objective direct/workspace",
-    );
-    assert!(
-        rel_diff_array1_survival(&direct.score_psi, &workspace.score_psi) < 1e-13,
-        "baseline first score direct/workspace mismatch",
-    );
-    let direct_hessian = direct
-        .hessian_psi_operator
-        .as_ref()
-        .expect("direct baseline Hessian operator")
-        .to_dense();
-    let workspace_hessian = workspace
-        .hessian_psi_operator
-        .as_ref()
-        .expect("workspace baseline Hessian operator")
-        .to_dense();
-    assert!(
-        rel_diff_array2_survival(&direct_hessian, &workspace_hessian) < 1e-13,
-        "baseline first Hessian direct/workspace mismatch",
-    );
-}
-
-fn assert_psi_second_terms_match(
-    direct: &ExactNewtonJointPsiSecondOrderTerms,
-    workspace: &ExactNewtonJointPsiSecondOrderTerms,
-) {
-    assert_close(
-        direct.objective_psi_psi,
-        workspace.objective_psi_psi,
-        1e-13,
-        "baseline pair objective direct/workspace",
-    );
-    assert!(
-        rel_diff_array1_survival(&direct.score_psi_psi, &workspace.score_psi_psi) < 1e-13,
-        "baseline pair score direct/workspace mismatch",
-    );
-    let direct_hessian = direct
-        .hessian_psi_psi_operator
-        .as_ref()
-        .expect("direct baseline-pair Hessian operator")
-        .to_dense();
-    let workspace_hessian = workspace
-        .hessian_psi_psi_operator
-        .as_ref()
-        .expect("workspace baseline-pair Hessian operator")
-        .to_dense();
-    assert!(
-        rel_diff_array2_survival(&direct_hessian, &workspace_hessian) < 1e-13,
-        "baseline pair Hessian direct/workspace mismatch",
-    );
-}
-
-#[test]
-fn rigid_baseline_dispatch_matches_direct_and_owned_workspace_without_fd() {
-    let (family, hyper_layout) = make_rigid_baseline_psi_test_family(12);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let specs = vec![dummy_blockspec(0), dummy_blockspec(1), dummy_blockspec(1)];
-    let workspace = family
-        .exact_newton_joint_psi_workspace_with_options(
-            &states,
-            &specs,
-            &hyper_layout,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("construct rigid baseline workspace")
-        .expect("rigid baseline workspace is available");
-
-    for axis in 0..hyper_layout.len() {
-        let direct = family
-            .exact_newton_joint_psi_terms(&states, &specs, &hyper_layout, axis)
-            .expect("direct rigid baseline first terms")
-            .expect("direct rigid baseline first terms available");
-        let owned = workspace
-            .first_order_terms(axis)
-            .expect("workspace rigid baseline first terms")
-            .expect("workspace rigid baseline first terms available");
-        assert_psi_first_terms_match(&direct, &owned);
-    }
-
-    let axis = 0;
-    let other_axis = usize::from(hyper_layout.len() > 1);
-    let direct_pair = family
-        .exact_newton_joint_psisecond_order_terms(&states, &specs, &hyper_layout, axis, other_axis)
-        .expect("direct rigid baseline pair terms")
-        .expect("direct rigid baseline pair terms available");
-    let owned_pair = workspace
-        .second_order_terms(axis, other_axis)
-        .expect("workspace rigid baseline pair terms")
-        .expect("workspace rigid baseline pair terms available");
-    assert_psi_second_terms_match(&direct_pair, &owned_pair);
-
-    let direction = array![0.17, -0.09];
-    let direct_drift = family
-        .exact_newton_joint_psihessian_directional_derivative(
-            &states,
-            &specs,
-            &hyper_layout,
-            axis,
-            &direction,
-        )
-        .expect("direct rigid baseline Hessian drift")
-        .expect("direct rigid baseline Hessian drift available");
-    let owned_drift = workspace
-        .hessian_directional_derivative(axis, &direction)
-        .expect("workspace rigid baseline Hessian drift")
-        .expect("workspace rigid baseline Hessian drift available");
-    let gam_problem::DriftDerivResult::Dense(owned_drift) = owned_drift else {
-        panic!("rigid baseline workspace drift must preserve the dense exact carrier");
-    };
-    assert!(
-        rel_diff_array2_survival(&direct_drift, &owned_drift) < 1e-13,
-        "baseline Hessian drift direct/workspace mismatch",
-    );
-}
-
 /// gam#2930: the one-pass contraction `⟨W, ∂_θ H²[e_a, e_b]⟩` along a baseline-chart coordinate
 /// is the contraction with `W` of the workspace's column-by-column `{∂_θ H²[e_b, e_a]}`, to
 /// roundoff, on every chart axis.
@@ -4929,125 +3885,6 @@ fn rigid_baseline_contracted_trace_hessian_psi_matches_column_contraction_2930()
     }
 }
 
-#[test]
-fn flex_timewiggle_baseline_public_workspace_owns_family_and_design_pairs_without_fd() {
-    let (family, states, specs, hyper_layout) = make_flex_baseline_psi_test_fixture();
-    assert!(family.flex_active());
-    assert!(family.flex_timewiggle_active());
-    assert!(family.score_warp.is_some());
-    assert!(family.link_dev.is_some());
-    let slices = block_slices(&family, &states);
-    let dimension = slices.total;
-    let workspace = family
-        .exact_newton_joint_psi_workspace_with_options(
-            &states,
-            &specs,
-            &hyper_layout,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("construct FLEX baseline workspace")
-        .expect("FLEX baseline workspace is available");
-    let design_axis = 0;
-    let baseline_axis = hyper_layout.design_axis_count();
-    let other_baseline_axis = baseline_axis + 1;
-
-    let first = workspace
-        .first_order_terms(baseline_axis)
-        .expect("FLEX baseline first callback")
-        .expect("FLEX baseline first terms are present");
-    assert_eq!(first.score_psi.len(), dimension);
-    // gam#3061: the ζ composition serves this frame's chart terms with a dense θ Hessian.
-    assert!(family.timewiggle_zeta_available());
-    assert!(
-        first.hessian_psi_operator.is_none(),
-        "the ζ composition publishes a dense baseline θ Hessian"
-    );
-    let first_hessian = first.hessian_psi.clone();
-    assert!(first_hessian.iter().any(|value| *value != 0.0));
-    assert_eq!(first_hessian.dim(), (dimension, dimension));
-    assert!(first.score_psi.iter().all(|value| value.is_finite()));
-    assert!(first_hessian.iter().all(|value| value.is_finite()));
-
-    let baseline_pair = workspace
-        .second_order_terms(baseline_axis, other_baseline_axis)
-        .expect("FLEX baseline-pair callback")
-        .expect("FLEX baseline-pair terms are present");
-    assert_eq!(baseline_pair.score_psi_psi.len(), dimension);
-    // gam#3304: the ζ composition serves chart pairs with a dense θθ Hessian too.
-    assert!(
-        baseline_pair.hessian_psi_psi_operator.is_none(),
-        "the ζ composition publishes a dense baseline-pair Hessian"
-    );
-    let baseline_pair_hessian = baseline_pair.hessian_psi_psi.clone();
-    assert_eq!(baseline_pair_hessian.dim(), (dimension, dimension));
-    assert!(
-        baseline_pair
-            .score_psi_psi
-            .iter()
-            .all(|value| value.is_finite())
-    );
-
-    let beta_direction =
-        Array1::from_iter((0..dimension).map(|axis| -0.025 + 0.006 * (axis % 7) as f64));
-    let drift = workspace
-        .hessian_directional_derivative(baseline_axis, &beta_direction)
-        .expect("FLEX baseline Hessian-drift callback")
-        .expect("FLEX baseline Hessian drift is present");
-    let gam_problem::DriftDerivResult::Dense(drift) = drift else {
-        panic!("FLEX baseline workspace drift must preserve the dense exact carrier");
-    };
-    assert_eq!(drift.dim(), (dimension, dimension));
-    assert!(drift.iter().all(|value| value.is_finite()));
-    assert!(drift.iter().any(|value| *value != 0.0));
-
-    // This is the large-scale family×design seam: the global design axis is a
-    // real DesignPenalty manifest entry, not a coefficient direction.  The
-    // workspace must route it through X_psi beta + X_psi Jet3 seeding and
-    // return the complete fixed-beta pair.
-    let mixed = workspace
-        .second_order_terms(baseline_axis, design_axis)
-        .expect("FLEX baseline-by-design callback")
-        .expect("FLEX baseline-by-design terms are present");
-    assert_eq!(mixed.score_psi_psi.len(), dimension);
-    assert!(mixed.objective_psi_psi.is_finite());
-    assert!(mixed.score_psi_psi.iter().all(|value| value.is_finite()));
-    assert!(
-        mixed.score_psi_psi.iter().any(|value| value.abs() > 1e-12),
-        "active FLEX/timewiggle baseline-by-design score must not collapse to zero"
-    );
-    assert!(
-        mixed.hessian_psi_psi_operator.is_none(),
-        "the ζ composition publishes a dense baseline-by-design Hessian"
-    );
-    let mixed_hessian = mixed.hessian_psi_psi.clone();
-    assert_eq!(mixed_hessian.dim(), (dimension, dimension));
-    assert!(mixed_hessian.iter().all(|value| value.is_finite()));
-    assert!(mixed_hessian.iter().any(|value| *value != 0.0));
-}
-
-/// Derivative blocks with a single ψ on the marginal block (block_idx=1).
-/// `x_psi` has shape (n, 1) so the test family gets a per-row psi map.
-fn block_psi_test_marginal_derivative_blocks(
-    n: usize,
-) -> Vec<Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>> {
-    let x_psi = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.4 + 0.3 * (((i * 41 + 13) % n) as f64) / (n as f64)
-    });
-    vec![
-        Vec::new(),
-        vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-            None,
-            x_psi,
-            Array2::zeros((1, 1)),
-            None,
-            None,
-            None,
-            None,
-        )],
-        Vec::new(),
-    ]
-}
-
 /// Derivative blocks with one ψ on marginal (block 1) and one on slope
 /// (block 2), so second-order terms can mix.
 fn block_psi_test_dual_derivative_blocks(
@@ -5081,526 +3918,6 @@ fn block_psi_test_dual_derivative_blocks(
         )],
     ]
 }
-
-#[test]
-fn survival_psi_terms_inner_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-
-    let baseline = family
-        .psi_terms_inner(&states, &derivative_blocks, 0, None)
-        .expect("baseline psi terms")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 0, None, &opts_full)
-        .expect("with full mask")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi - baseline.objective_psi)
-        / baseline.objective_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let score_rel = rel_diff_array1_survival(&with_full.score_psi, &baseline.score_psi);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-}
-
-#[test]
-fn survival_psi_terms_inner_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 0, None, &opts_half)
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 0, None, &opts_raw)
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi;
-    let obj_rel = ((scaled.objective_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let exp_score = &raw.score_psi * factor;
-    let score_rel = rel_diff_array1_survival(&scaled.score_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-}
-
-#[test]
-fn survival_psi_terms_inner_batched_matches_per_axis() {
-    // The batched first-order ψ row pass shares the per-row primary
-    // gradient/Hessian across axes; this asserts it produces the same
-    // ExactNewtonJointPsiTerms (objective, score, Hessian-operator action)
-    // as K serial calls to `psi_terms_inner_with_options`.
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_dual_derivative_blocks(n);
-    let opts = BlockwiseFitOptions::default();
-
-    let per_axis_0 = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 0, None, &opts)
-        .expect("per-axis 0")
-        .expect("some");
-    let per_axis_1 = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 1, None, &opts)
-        .expect("per-axis 1")
-        .expect("some");
-
-    let batched = family
-        .psi_terms_inner_batched_with_options(&states, &derivative_blocks, &[0, 1], None, &opts)
-        .expect("batched")
-        .expect("batched simple-spatial path returned None unexpectedly");
-    assert_eq!(batched.len(), 2, "batched should yield one term per axis");
-
-    let per_axis = [&per_axis_0, &per_axis_1];
-    for (i, (lhs, rhs)) in per_axis.iter().zip(batched.iter()).enumerate() {
-        let obj_rel =
-            ((rhs.objective_psi - lhs.objective_psi) / lhs.objective_psi.abs().max(1.0)).abs();
-        assert!(
-            obj_rel < 1e-12,
-            "axis {i} objective_psi rel {obj_rel} (per-axis={}, batched={})",
-            lhs.objective_psi,
-            rhs.objective_psi,
-        );
-        let score_rel = rel_diff_array1_survival(&rhs.score_psi, &lhs.score_psi);
-        assert!(score_rel < 1e-12, "axis {i} score_psi rel {score_rel}");
-
-        let op_a = lhs
-            .hessian_psi_operator
-            .as_ref()
-            .expect("per-axis Hessian operator");
-        let op_b = rhs
-            .hessian_psi_operator
-            .as_ref()
-            .expect("batched Hessian operator");
-        assert_eq!(op_a.dim(), op_b.dim(), "axis {i} operator dim mismatch");
-        let dim = op_a.dim();
-        let probe = Array1::from_shape_fn(dim, |j| {
-            ((j as i64 * 37 + 11).rem_euclid(7)) as f64 * 0.1 - 0.3
-        });
-        let a = op_a.mul_vec(&probe);
-        let b = op_b.mul_vec(&probe);
-        let op_rel = rel_diff_array1_survival(&a, &b);
-        assert!(op_rel < 1e-12, "axis {i} Hessian-action rel {op_rel}");
-    }
-}
-
-#[test]
-fn survival_psi_terms_inner_batched_subsample_matches_per_axis() {
-    // Same equivalence under a half-row Horvitz-Thompson mask, exercising
-    // the per-row weight branch of the batched fast path.
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_dual_derivative_blocks(n);
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let mut opts = BlockwiseFitOptions::default();
-    opts.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
-        even_mask, n, 0xC0FFEE,
-    )));
-
-    let per_axis_0 = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 0, None, &opts)
-        .expect("per-axis 0")
-        .expect("some");
-    let per_axis_1 = family
-        .psi_terms_inner_with_options(&states, &derivative_blocks, 1, None, &opts)
-        .expect("per-axis 1")
-        .expect("some");
-
-    let batched = family
-        .psi_terms_inner_batched_with_options(&states, &derivative_blocks, &[0, 1], None, &opts)
-        .expect("batched")
-        .expect("batched simple-spatial path returned None under subsample");
-    assert_eq!(batched.len(), 2);
-
-    let per_axis = [&per_axis_0, &per_axis_1];
-    for (i, (lhs, rhs)) in per_axis.iter().zip(batched.iter()).enumerate() {
-        let obj_rel =
-            ((rhs.objective_psi - lhs.objective_psi) / lhs.objective_psi.abs().max(1.0)).abs();
-        assert!(
-            obj_rel < 1e-12,
-            "axis {i} subsample objective_psi rel {obj_rel}"
-        );
-        let score_rel = rel_diff_array1_survival(&rhs.score_psi, &lhs.score_psi);
-        assert!(
-            score_rel < 1e-12,
-            "axis {i} subsample score_psi rel {score_rel}"
-        );
-
-        let op_a = lhs.hessian_psi_operator.as_ref().unwrap();
-        let op_b = rhs.hessian_psi_operator.as_ref().unwrap();
-        let dim = op_a.dim();
-        let probe = Array1::from_shape_fn(dim, |j| {
-            ((j as i64 * 41 + 5).rem_euclid(11)) as f64 * 0.07 - 0.4
-        });
-        let a = op_a.mul_vec(&probe);
-        let b = op_b.mul_vec(&probe);
-        let op_rel = rel_diff_array1_survival(&a, &b);
-        assert!(
-            op_rel < 1e-12,
-            "axis {i} subsample Hessian-action rel {op_rel}"
-        );
-    }
-}
-
-#[test]
-fn survival_psi_second_order_terms_inner_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_dual_derivative_blocks(n);
-
-    let baseline = family
-        .psi_second_order_terms_inner(&states, &derivative_blocks, 0, 1, None)
-        .expect("baseline psi second-order")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .psi_second_order_terms_inner_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            None,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi_psi - baseline.objective_psi_psi)
-        / baseline.objective_psi_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let score_rel = rel_diff_array1_survival(&with_full.score_psi_psi, &baseline.score_psi_psi);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn survival_psi_second_order_terms_inner_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_dual_derivative_blocks(n);
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .psi_second_order_terms_inner_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            None,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .psi_second_order_terms_inner_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            None,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi_psi;
-    let obj_rel = ((scaled.objective_psi_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let exp_score = &raw.score_psi_psi * factor;
-    let score_rel = rel_diff_array1_survival(&scaled.score_psi_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn survival_psi_hessian_directional_derivative_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .psi_hessian_directional_derivative(&states, &derivative_blocks, 0, &d_beta_flat)
-        .expect("baseline psi-Hessian directional derivative")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .psi_hessian_directional_derivative_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &opts_full,
-        )
-        .expect("with full mask")
-        .expect("some");
-
-    let rel = rel_diff_array2_survival(&with_full, &baseline);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
-#[test]
-fn survival_psi_hessian_directional_derivative_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .psi_hessian_directional_derivative_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .psi_hessian_directional_derivative_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw * factor;
-    let rel = rel_diff_array2_survival(&scaled, &exp);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
-#[test]
-fn survival_psi_workspace_hessian_directional_derivative_is_operator_and_matches_dense() {
-    let n = 40usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let specs = vec![dummy_blockspec(0), dummy_blockspec(1), dummy_blockspec(1)];
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let dense = family
-        .psi_hessian_directional_derivative_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("dense drift")
-        .expect("dense drift available");
-    let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
-        derivative_blocks,
-        Vec::new(),
-        Array1::zeros(1),
-    )
-    .expect("build typed design-hyper layout");
-    let workspace = family
-        .exact_newton_joint_psi_workspace_with_options(
-            &states,
-            &specs,
-            &hyper_layout,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("workspace")
-        .expect("workspace available");
-    let result = workspace
-        .hessian_directional_derivative(0, &d_beta_flat)
-        .expect("workspace drift")
-        .expect("workspace drift available");
-
-    let gam_problem::DriftDerivResult::Operator(op) = result else {
-        panic!("survival psi drift should use operator representation");
-    };
-    assert_eq!(op.dim(), dense.nrows());
-    let operator_dense = op.to_dense();
-    let rel = rel_diff_array2_survival(&operator_dense, &dense);
-    assert!(rel < 1e-12, "operator/dense drift rel {rel}");
-}
-
-#[test]
-fn survival_psi_hessian_directional_derivative_operator_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .psi_hessian_directional_derivative_operator_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("baseline operator")
-        .expect("some");
-    let baseline_dense = baseline.to_dense();
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .psi_hessian_directional_derivative_operator_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &opts_full,
-        )
-        .expect("with full mask")
-        .expect("some");
-    let with_full_dense = with_full.to_dense();
-
-    let rel = rel_diff_array2_survival(&with_full_dense, &baseline_dense);
-    assert!(rel < 1e-12, "operator drift rel {}", rel);
-}
-
-#[test]
-fn survival_psi_hessian_directional_derivative_operator_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .psi_hessian_directional_derivative_operator_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-    let scaled_dense = scaled.to_dense();
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .psi_hessian_directional_derivative_operator_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-    let raw_dense = raw.to_dense();
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw_dense * factor;
-    let rel = rel_diff_array2_survival(&scaled_dense, &exp);
-    assert!(rel < 1e-12, "operator drift rel {}", rel);
-}
-
-// ── Phase 7: joint-Hessian flex-no-wiggle directional-derivative
-// operator subsample tests. The flex-no-wiggle helpers are the path
-// taken by the joint-Hessian workspace's `directional_derivative_operator`
-// when `effective_flex_active(states)` is true and timewiggle is off.
-// We exercise the helpers directly through a flex-active fixture so the
-// outer subsample threading is verified end-to-end.
 
 fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
     let score_runtime = test_deviation_runtime();
@@ -5647,13 +3964,12 @@ fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(slope_design)).into(),
         score_warp: Some(score_runtime),
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -5696,96 +4012,7 @@ fn flex_no_wiggle_test_block_states(
     ]
 }
 
-#[test]
-fn survival_jointhessian_flex_no_wiggle_operator_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 40usize;
-    let family = make_flex_no_wiggle_test_family(n);
-    let states = flex_no_wiggle_test_block_states(&family);
-    assert!(family.effective_flex_active(&states).unwrap());
-    assert!(!family.flex_timewiggle_active());
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .exact_newton_joint_hessian_directional_derivative_operator_flex_no_wiggle_with_options(
-            &states,
-            &d_beta_flat,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("baseline operator");
-    let baseline_dense = baseline.to_dense();
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_hessian_directional_derivative_operator_flex_no_wiggle_with_options(
-            &states,
-            &d_beta_flat,
-            &opts_full,
-        )
-        .expect("with full mask");
-    let with_full_dense = with_full.to_dense();
-
-    let rel = rel_diff_array2_survival(&with_full_dense, &baseline_dense);
-    assert!(
-        rel < 1e-10,
-        "joint Hessian flex-no-wiggle dH operator drift rel {}",
-        rel
-    );
-}
-
-/// #979 flex hot path: the build-once all-axes directional-derivative sweep
-/// (`..._flex_no_wiggle_all_axes`) must reproduce calling the single-direction
-/// routine once per coordinate axis. The all-axes path hoists the
-/// direction-independent per-row geometry (intercept solves, cached partitions,
-/// base timepoints) out of the per-axis loop; this asserts the optimization
-/// changes only the cost, never the result. The two paths feed the same per-row
-/// assemblers but run independent rayon reductions, so equality is to a tight
-/// relative tolerance (the same convention the other flex-no-wiggle operator
-/// tests use), not bit-for-bit.
-#[test]
-fn survival_jointhessian_flex_no_wiggle_all_axes_matches_per_axis() {
-    let n = 40usize;
-    let family = make_flex_no_wiggle_test_family(n);
-    let states = flex_no_wiggle_test_block_states(&family);
-    assert!(family.effective_flex_active(&states).unwrap());
-    assert!(!family.flex_timewiggle_active());
-    let slices = block_slices(&family, &states);
-    let p = slices.total;
-    assert!(p >= 2, "test family must exercise multiple axes, got p={p}");
-
-    let all_axes = family
-        .exact_newton_joint_hessian_directional_derivative_flex_no_wiggle_all_axes(&states)
-        .expect("all-axes sweep");
-    assert_eq!(all_axes.len(), p);
-
-    for axis_idx in 0..p {
-        let mut axis = Array1::<f64>::zeros(p);
-        axis[axis_idx] = 1.0;
-        let per_axis = family
-            .exact_newton_joint_hessian_directional_derivative_flex_no_wiggle(&states, &axis)
-            .expect("per-axis directional derivative");
-        let batched = &all_axes[axis_idx];
-        assert_eq!(batched.dim(), per_axis.dim());
-        let rel = rel_diff_array2_survival(batched, &per_axis);
-        assert!(
-            rel < 1e-10,
-            "axis {axis_idx}: build-once all-axes path diverged from per-axis sweep, rel {rel}"
-        );
-    }
-}
-
-/// #932. The flex no-wiggle arm pulls its jet-derived primary tower back into coefficient
-/// space by hand (`accumulate_directional_joint_hessian_row` over the dynamic q geometry,
-/// with the identity-block crosses). Its other tests compare the build-once sweep with the
-/// per-axis route and the subsampled operator with the dense one, so the β-directional
-/// derivatives themselves were never checked against the object they differentiate. This
-/// applies the time-wiggle gate to this arm: `D_β H[v]` against a resolving central
+/// #932. On forty rows, whose scores cross the warp's cells: `D_β H[v]` against a resolving central
 /// difference of the dense joint Hessian, and `D²_β H[u, v]` against a resolving central
 /// difference of `D_β H[v]` along `u`. Small nonzero score-warp coefficients make the warp
 /// columns carry curvature.
@@ -5883,54 +4110,6 @@ fn flex_no_wiggle_beta_hessian_directional_derivatives_match_finite_difference_9
             .expect("displaced D_beta H[v]")
             .expect("the flex arm publishes D_beta H")
     });
-}
-
-/// gam#2893: the build-once flex third contraction reads the absorbed-influence offset
-/// `o_infl[row] = Z̃_infl[row,:]·γ` exactly as the single-direction route does. The base used to
-/// drop it and contract every directional timepoint at `o_infl = 0`, so with an influence absorber
-/// the build-once Jeffreys sweeps computed a different contraction from the per-axis one.
-#[test]
-fn survival_flex_third_contraction_from_base_reads_influence_offset_2893() {
-    let n = 40usize;
-    let mut family = make_flex_no_wiggle_test_family(n);
-    family.influence_absorber = Some(Array2::from_shape_fn((n, 2), |(i, j)| {
-        0.3 * (((i * (7 + 4 * j) + 3 * j + 1) % n) as f64 / n as f64 - 0.5)
-    }));
-    let mut states = flex_no_wiggle_test_block_states(&family);
-    states.push(ParameterBlockState {
-        beta: array![0.4, -0.3],
-        eta: Array1::zeros(n),
-    });
-    assert!(family.effective_flex_active(&states).unwrap());
-    let primary = flex_primary_slices(&family);
-    let direction =
-        Array1::from_shape_fn(primary.total, |i| ((i * 5 + 2) % 7) as f64 / 7.0 - 0.4);
-    let mut max_offset = 0.0_f64;
-    for row in [0usize, 7, 19, 33] {
-        let offset = family
-            .influence_index_offset(row, &states)
-            .expect("influence offset");
-        max_offset = max_offset.max(offset.abs());
-        let exact = family
-            .row_flex_primary_third_contracted_exact(row, &states, &direction)
-            .expect("exact third contraction");
-        let base = family
-            .build_row_flex_third_base_with_states(row, &states, &primary)
-            .expect("third-order base");
-        let from_base = family
-            .row_flex_third_contract_from_base(&base, &direction)
-            .expect("build-once third contraction");
-        let rel = rel_diff_array2_survival(&from_base, &exact);
-        assert!(
-            rel < 1e-12,
-            "row {row} (o_infl={offset:.3e}): build-once third contraction diverged from the \
-             exact route, rel {rel:e}"
-        );
-    }
-    assert!(
-        max_offset > 0.0,
-        "the fixture must carry a nonzero influence offset"
-    );
 }
 
 /// Block states of the flex no-wiggle fixture at a flat β (marginal, slope, score warp),
@@ -6049,23 +4228,18 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
     let states = flex_no_wiggle_states_at_beta(&family, &beta);
     assert!(family.effective_flex_active(&states).unwrap());
     let primary = flex_primary_slices(&family);
-    let slices = block_slices(&family, &states);
     let direction = Array1::from_shape_fn(beta.len(), |i| ((i * 5 + 2) % 7) as f64 / 7.0 - 0.4);
     let u = Array1::from_shape_fn(primary.total, |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
     let v = Array1::from_shape_fn(primary.total, |i| ((i * 3 + 1) % 13) as f64 / 13.0 - 0.5);
     for row in [0usize, 7, 19] {
-        let q_geom = family.row_dynamic_q_geometry(row, &states).expect("q geometry");
         let w = family
-            .row_primary_direction_from_flat_dynamic_with_q_geometry(
-                row, &states, &slices, &q_geom, &direction,
-            )
+            .row_composition(&states)
+            .and_then(|composition| Ok(composition.row(row, 1)?.primary_jacobian().dot(&direction)))
             .expect("primary image of the direction");
-        let base = family
-            .build_row_flex_fifth_base_with_states(row, &states, &primary)
-            .expect("fifth-order row base");
         let axes = family
-            .row_flex_fifth_contract_all_primary_axes_from_base(&base, &u, &v)
-            .expect("fifth contraction");
+            .flex_row_at_states::<5>(row, &states)
+            .expect("fifth-order row")
+            .fifth_axes(&u, &v);
         let mut analytic = Array2::<f64>::zeros((primary.total, primary.total));
         for (axis, &weight) in w.iter().enumerate() {
             analytic.scaled_add(weight, &axes[axis]);
@@ -6076,12 +4250,7 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
         );
         assert_matches_ridders_2893(&format!("row {row}"), &analytic, &|t| {
             family
-                .row_flex_primary_fourth_contracted_exact(
-                    row,
-                    &flex_no_wiggle_states_at_beta(&family, &(&beta + &(&direction * t))),
-                    &u,
-                    &v,
-                )
+                .flex_row_fourth(row, &flex_no_wiggle_states_at_beta(&family, &(&beta + &(&direction * t))), &u, &v)
                 .expect("fourth contraction")
         });
     }
@@ -6092,8 +4261,8 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
 /// q0, q1 and qd1 cannot be moved through block states one axis at a time. Without a time
 /// wiggle the primary map is linear, so moving β along `d` moves the primaries along `J d`,
 /// and `J d` carries q-axis components. This checks
-/// `row_flex_primary_fourth_contracted_exact(u, J d)` against a Ridders-certified central
-/// difference of `row_flex_primary_third_contracted_exact(u)` along `d`, at nonzero
+/// `flex_row_fourth(u, J d)` against a Ridders-certified central
+/// difference of `flex_row_third(u)` along `d`, at nonzero
 /// score-warp coefficients, on three rows. It fails if the image of `d` leaves the q axes
 /// still, so it cannot pass on the g/h/w components alone.
 #[test]
@@ -6103,15 +4272,12 @@ fn survival_flex_fourth_contraction_matches_differenced_third_along_q_axes_932()
     let states = flex_no_wiggle_states_at_beta(&family, &beta);
     assert!(family.effective_flex_active(&states).unwrap());
     let primary = flex_primary_slices(&family);
-    let slices = block_slices(&family, &states);
     let direction = Array1::from_shape_fn(beta.len(), |i| ((i * 5 + 2) % 7) as f64 / 7.0 - 0.4);
     let u = Array1::from_shape_fn(primary.total, |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
     for row in [0usize, 7, 19] {
-        let q_geom = family.row_dynamic_q_geometry(row, &states).expect("q geometry");
         let image = family
-            .row_primary_direction_from_flat_dynamic_with_q_geometry(
-                row, &states, &slices, &q_geom, &direction,
-            )
+            .row_composition(&states)
+            .and_then(|composition| Ok(composition.row(row, 1)?.primary_jacobian().dot(&direction)))
             .expect("primary image of the direction");
         let q_mass = image[primary.q0].abs() + image[primary.q1].abs() + image[primary.qd1].abs();
         assert!(
@@ -6119,7 +4285,7 @@ fn survival_flex_fourth_contraction_matches_differenced_third_along_q_axes_932()
             "row {row}: the direction's primary image must move q0, q1 or qd1 (|image_q| = {q_mass:.3e})"
         );
         let analytic = family
-            .row_flex_primary_fourth_contracted_exact(row, &states, &u, &image)
+            .flex_row_fourth(row, &states, &u, &image)
             .expect("fourth contraction");
         assert!(
             analytic.iter().any(|value| value.abs() > 1e-8),
@@ -6127,150 +4293,87 @@ fn survival_flex_fourth_contraction_matches_differenced_third_along_q_axes_932()
         );
         assert_matches_ridders_2893(&format!("row {row}"), &analytic, &|t| {
             family
-                .row_flex_primary_third_contracted_exact(
-                    row,
-                    &flex_no_wiggle_states_at_beta(&family, &(&beta + &(&direction * t))),
-                    &u,
-                )
+                .flex_row_third(row, &flex_no_wiggle_states_at_beta(&family, &(&beta + &(&direction * t))), &u)
                 .expect("third contraction")
         });
     }
 }
 
-/// gam#2893: the build-once flex no-wiggle sweep of `D²_β H[u, e_a]` reproduces the single-direction
-/// second directional derivative on every coefficient axis.
+/// A full mask of unit weights reproduces the unsampled joint derivatives, and a half mask scales its
+/// own unit-weight sums by the inverse inclusion probability, on every joint derivative that reads
+/// the outer score subsample. The batched first-order ψ pass is the per-axis one.
 #[test]
-fn flex_no_wiggle_all_axes_second_directional_derivative_matches_single_axis_2893() {
-    let family = make_flex_no_wiggle_test_family(40);
-    let beta = flex_no_wiggle_beta(&family);
-    let states = flex_no_wiggle_states_at_beta(&family, &beta);
-    let u = Array1::from_shape_fn(beta.len(), |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
-    let swept = family
-        .exact_newton_joint_hessian_second_directional_derivative_flex_no_wiggle_all_axes(&states, &u)
-        .expect("build-once all-axes second sweep");
-    assert_eq!(swept.len(), beta.len());
-    let single: Vec<Array2<f64>> = (0..beta.len())
-        .map(|index| {
-            let mut axis = Array1::<f64>::zeros(beta.len());
-            axis[index] = 1.0;
-            family
-                .exact_newton_joint_hessiansecond_directional_derivative(&states, &u, &axis)
-                .expect("single-axis D2_beta H")
-                .expect("flex publishes D2_beta H")
-        })
-        .collect();
-    let scale = single
-        .iter()
-        .flat_map(|matrix| matrix.iter())
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    assert!(
-        scale > 1e-8,
-        "D2_beta H[u, e_a] must be nonzero on this fixture"
-    );
-    for (index, (swept_axis, single_axis)) in swept.iter().zip(single.iter()).enumerate() {
-        let gap = (swept_axis - single_axis)
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        assert!(
-            gap <= 1e-10 * scale,
-            "axis {index}: build-once sweep vs single axis: gap {gap:e}, scale {scale:e}"
-        );
-    }
-}
-
-/// gam#2893: the flex no-wiggle joint third information derivative `D³H[u, v, e_a]`, served
-/// by the Jeffreys hook, matches a Ridders-certified central difference of the build-once
-/// `{D²H[v, e_a]}` sweep along `u` on every coefficient axis.
-#[test]
-fn survival_flex_joint_third_information_matches_differenced_second_directional_2893() {
-    let family = make_flex_no_wiggle_test_family(40);
-    let beta = flex_no_wiggle_beta(&family);
-    let states = flex_no_wiggle_states_at_beta(&family, &beta);
-    let score_dim = beta.len() - 2;
-    let specs = vec![
-        dummy_blockspec(0),
-        dummy_blockspec(1),
-        dummy_blockspec(1),
-        dummy_blockspec(score_dim),
-    ];
-    assert!(family.jeffreys_third_information_derivative().is_some());
-    let u = Array1::from_shape_fn(beta.len(), |i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.45);
-    let v = Array1::from_shape_fn(beta.len(), |i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5);
-    let axes = family
-        .jeffreys_third_information_derivative()
-        .expect("the family exposes its third information derivative")
-        .third_directional_all_axes(&states, &specs, &u, &v)
-        .expect("third information derivative")
-        .expect("flex without a time wiggle publishes the third information derivative");
-    assert_eq!(axes.len(), beta.len());
-    assert!(
-        axes.iter().any(|matrix| matrix.iter().any(|value| value.abs() > 1e-8)),
-        "the joint third information derivative must be nonzero on this fixture"
-    );
-    // Mixed partials commute: `D³H[u, v, e_a] = D_u D²H[v, e_a]`. One Ridders ladder along u of the
-    // build-once `{D²H[v, e_a]}` sweep grades every axis in four displaced passes instead of four per
-    // axis; flex_no_wiggle_all_axes_second_directional_derivative_matches_single_axis_2893 grades that
-    // sweep against the single-direction routine.
-    assert_all_match_ridders_2893("D3H[u, v, e_a]", &axes, &|t| {
-        family
-            .exact_newton_joint_hessian_second_directional_derivative_flex_no_wiggle_all_axes(
-                &flex_no_wiggle_states_at_beta(&family, &(&beta + &(&u * t))),
-                &v,
-            )
-            .expect("displaced D2_beta H[v, e_a] sweep")
-    });
-}
-
-#[test]
-fn survival_jointhessian_flex_no_wiggle_operator_subsample_half_scales_correctly() {
+fn joint_derivatives_follow_the_outer_score_subsample() {
     use crate::outer_subsample::OuterScoreSubsample;
     let n = 40usize;
-    let family = make_flex_no_wiggle_test_family(n);
-    let states = flex_no_wiggle_test_block_states(&family);
-    assert!(family.effective_flex_active(&states).unwrap());
-    assert!(!family.flex_timewiggle_active());
-    let slices = block_slices(&family, &states);
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
+    let rigid = make_block_psi_test_family(n);
+    let states = block_psi_test_block_states(&rigid, 0.15, 0.25);
+    let blocks = block_psi_test_dual_derivative_blocks(n);
+    let direction = array![0.05, -0.04];
+    let mut frail = make_block_psi_test_family(n);
+    frail.gaussian_frailty_sd = Some(0.6);
+    let flex = make_flex_no_wiggle_test_family(n);
+    let flex_states = flex_no_wiggle_test_block_states(&flex);
+    let mut flex_direction = Array1::<f64>::zeros(block_slices(&flex, &flex_states).total);
+    flex_direction.slice_mut(s![..2]).assign(&direction);
 
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_hessian_directional_derivative_operator_flex_no_wiggle_with_options(
-            &states,
-            &d_beta_flat,
-            &opts_half,
-        )
-        .expect("scaled");
-    let scaled_dense = scaled.to_dense();
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_hessian_directional_derivative_operator_flex_no_wiggle_with_options(
-            &states,
-            &d_beta_flat,
-            &opts_raw,
-        )
-        .expect("raw");
-    let raw_dense = raw.to_dense();
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw_dense * factor;
-    let rel = rel_diff_array2_survival(&scaled_dense, &exp);
-    assert!(
-        rel < 1e-10,
-        "joint Hessian flex-no-wiggle dH operator HT rel {}",
-        rel
-    );
+    let flat = |(value, gradient, hessian): JointTerms| -> Array1<f64> {
+        std::iter::once(value).chain(gradient).chain(hessian).collect()
+    };
+    let sums = |subsample: Option<OuterScoreSubsample>| -> Vec<(&'static str, Array1<f64>)> {
+        let options = BlockwiseFitOptions {
+            outer_score_subsample: subsample.map(Arc::new),
+            ..BlockwiseFitOptions::default()
+        };
+        let psi = rigid.psi_workspace_at(&states, &blocks, &options);
+        let terms = |terms: ExactNewtonJointPsiTerms| {
+            flat((terms.objective_psi, terms.score_psi, terms.hessian_psi))
+        };
+        let pair = psi.second_order_terms(0, 1).expect("ψ pair terms").expect("ψ pair terms");
+        let batched = psi.first_order_terms_all().expect("ψ terms").expect("ψ terms");
+        let single: Vec<_> = (0..2)
+            .map(|axis| terms(psi.first_order_terms(axis).expect("ψ terms").expect("ψ terms")))
+            .collect();
+        for (batched, single) in batched.into_iter().map(terms).zip(&single) {
+            let gap = rel_diff_array1_survival(&batched, single);
+            assert!(gap < 1e-12, "batched ψ terms vs per-axis ψ terms: gap {gap:e}");
+        }
+        let drift = psi.hessian_drift(0, &direction).expect("ψ drift").expect("ψ drift");
+        let sigma = |second| frail.sigma_joint_terms(&states, second, &options).expect("log-sigma terms");
+        let sigma_drift = frail
+            .sigma_joint_hessian_drift(&states, &direction, &options)
+            .expect("log-sigma drift");
+        let flex_drift = flex
+            .row_composition(&flex_states)
+            .and_then(|flex| flex.axis_terms(JointAxis::Coefficients(&flex_direction), &options))
+            .expect("flexible D_beta H")
+            .expect("flexible D_beta H");
+        vec![
+            ("ψ terms", single.into_iter().flatten().collect()),
+            (
+                "ψ pair terms",
+                flat((pair.objective_psi_psi, pair.score_psi_psi, pair.hessian_psi_psi)),
+            ),
+            ("ψ drift", drift.into_iter().collect()),
+            ("log-sigma terms", flat(sigma(false))),
+            ("log-sigma second-order terms", flat(sigma(true))),
+            ("log-sigma drift", sigma_drift.into_iter().collect()),
+            ("flexible coefficient derivative", flat(flex_drift)),
+        ]
+    };
+    let compare = |what: &str, got: &[(&str, Array1<f64>)], want: &[(&str, Array1<f64>)], factor: f64| {
+        for ((label, got), (_, want)) in got.iter().zip(want) {
+            assert!(want.iter().any(|value| value.abs() > 1e-8), "{label} must be nonzero");
+            let gap = rel_diff_array1_survival(got, &(want * factor));
+            assert!(gap < 1e-10, "{label} under {what}: gap {gap:e}");
+        }
+    };
+    let everything = OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF);
+    compare("a full mask", &sums(Some(everything)), &sums(None), 1.0);
+    let even: Vec<usize> = (0..n).step_by(2).collect();
+    let scaled = OuterScoreSubsample::from_uniform_inclusion_mask(even.clone(), n, 0xCAFE);
+    let raw = OuterScoreSubsample::with_uniform_weight(even, n / 2, 0, 1.0);
+    compare("a half mask", &sums(Some(scaled)), &sums(Some(raw)), 2.0);
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -6369,13 +4472,12 @@ fn flex_contraction_fixture_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
@@ -6465,10 +4567,9 @@ fn perturb_flex_ghw_block_states(
 }
 
 /// #932-2 / #1454: the production fourth contraction
-/// `D_u D_v H = row_flex_primary_fourth_contracted_exact` is the single-source
-/// jet path (`flex_jet` `flex_timepoint_inputs_generic` at `Jet4`). It is checked
+/// `D_u D_v H = flex_row_fourth` reads the row's expansion of order four. It is checked
 /// here against an INDEPENDENT scalar finite difference of the production THIRD
-/// contraction `D_u H = row_flex_primary_third_contracted_exact` along the second
+/// contraction `D_u H = flex_row_third` along the second
 /// direction `v` (g/h/w axes), re-solving the moving-boundary intercept exactly at
 /// every perturbed point. The third contraction is
 /// itself pinned to the same FD ground truth by
@@ -6502,7 +4603,7 @@ fn flex_production_fourth_contraction_matches_scalar_fd_witness() {
                 }
             }
             let production = family
-                .row_flex_primary_fourth_contracted_exact(0, &block_states, dir_u, &dir_v)
+                .flex_row_fourth(0, &block_states, dir_u, &dir_v)
                 .unwrap_or_else(|err| {
                     panic!(
                         "{} / {u_label}->{v_label}: production fourth contraction failed: {err}",
@@ -6521,7 +4622,7 @@ fn flex_production_fourth_contraction_matches_scalar_fd_witness() {
             let third_at = |step: f64| -> ndarray::Array2<f64> {
                 let bs = perturb_flex_ghw_block_states(&block_states, &primary, &dir_v, step);
                 family
-                    .row_flex_primary_third_contracted_exact(0, &bs, dir_u)
+                    .flex_row_third(0, &bs, dir_u)
                     .unwrap_or_else(|err| {
                         panic!(
                             "{} / {u_label}->{v_label}: perturbed third contraction failed: {err}",
@@ -6595,13 +4696,12 @@ fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMargin
         slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -6652,137 +4752,6 @@ fn validate_time_qd1_accepts_scaled_boundary_overshoot_rejects_real_violation() 
     );
 }
 
-/// Fill every one of the 15 cross-block matrices of a
-/// `BlockHessianAccumulator` with distinct, deterministic values keyed by
-/// (block-pair, local-row, local-col) so that a transposed or mis-placed
-/// block is impossible to miss in the dense/operator parity assertions.
-fn fill_block_hessian_accumulator(
-    p_t: usize,
-    p_m: usize,
-    p_g: usize,
-    p_h: usize,
-    p_w: usize,
-) -> BlockHessianAccumulator {
-    let mut acc = BlockHessianAccumulator::new(p_t, p_m, p_g, p_h, p_w, 0);
-    // Per-pair base offsets keep the diagonal blocks symmetric (required
-    // for a valid Hessian) while making the off-diagonal blocks distinct
-    // and asymmetric, so `to_dense` must place each transpose correctly.
-    let sym = |m: &mut Array2<f64>, base: f64| {
-        let (r, c) = m.dim();
-        for i in 0..r {
-            for j in 0..c {
-                m[[i, j]] = base + (i.min(j) as f64) * 0.5 + (i.max(j) as f64) * 0.25;
-            }
-        }
-    };
-    sym(&mut acc.h_tt, 1.0);
-    sym(&mut acc.h_mm, 2.0);
-    sym(&mut acc.h_gg, 3.0);
-    sym(&mut acc.h_hh, 4.0);
-    sym(&mut acc.h_ww, 5.0);
-    let rect = |m: &mut Array2<f64>, base: f64| {
-        let (r, c) = m.dim();
-        for i in 0..r {
-            for j in 0..c {
-                m[[i, j]] = base + (i as f64) * 1.0 + (j as f64) * 0.1;
-            }
-        }
-    };
-    rect(&mut acc.h_tm, 10.0);
-    rect(&mut acc.h_tg, 20.0);
-    rect(&mut acc.h_th, 30.0);
-    rect(&mut acc.h_tw, 40.0);
-    rect(&mut acc.h_mg, 50.0);
-    rect(&mut acc.h_mh, 60.0);
-    rect(&mut acc.h_mw, 70.0);
-    rect(&mut acc.h_gh, 80.0);
-    rect(&mut acc.h_gw, 90.0);
-    rect(&mut acc.h_hw, 100.0);
-    acc
-}
-
-fn full_block_slices(p_t: usize, p_m: usize, p_g: usize, p_h: usize, p_w: usize) -> BlockSlices {
-    let time = 0..p_t;
-    let marginal = time.end..time.end + p_m;
-    let slope = marginal.end..marginal.end + p_g;
-    let score_warp = slope.end..slope.end + p_h;
-    let link_dev = score_warp.end..score_warp.end + p_w;
-    let total = link_dev.end;
-    BlockSlices {
-        time,
-        marginal,
-        slope,
-        score_warp: Some(score_warp),
-        link_dev: Some(link_dev),
-        influence: None,
-        total,
-    }
-}
-
-/// Parity guard for issue #428: the dense and operator block-Hessian
-/// assembly are now one storage abstraction with a single scatter, so
-/// `BlockHessianOperator` (the operator wrapping the accumulator) must
-/// agree *exactly* with the dense scatter — to_dense, matvec, and the
-/// bilinear form — across the full five-block layout (time, marginal,
-/// slope, score_warp, link_dev) that the directional-derivative path
-/// produces. Any future reintroduction of a second, divergent block
-/// layout would break this test.
-#[test]
-fn block_hessian_dense_operator_parity_all_five_blocks() {
-    let (p_t, p_m, p_g, p_h, p_w) = (3usize, 2, 2, 3, 2);
-    let slices = full_block_slices(p_t, p_m, p_g, p_h, p_w);
-    let acc = fill_block_hessian_accumulator(p_t, p_m, p_g, p_h, p_w);
-
-    // The dense reference scatter (single source of truth).
-    let dense = acc.to_dense(&slices);
-    assert_eq!(dense.dim(), (slices.total, slices.total));
-
-    // The full block Hessian must be symmetric: each off-diagonal block
-    // appears with its transpose at the mirrored location.
-    for i in 0..slices.total {
-        for j in 0..slices.total {
-            assert_relative_eq!(dense[[i, j]], dense[[j, i]], max_relative = 1e-12);
-        }
-    }
-
-    // Operator densification must equal the dense scatter bit-for-bit:
-    // both now route through `BlockHessianAccumulator::to_dense`.
-    let op = acc.into_operator(slices.clone());
-    let op_dense = op.to_dense();
-    assert_eq!(op_dense.dim(), dense.dim());
-    for i in 0..slices.total {
-        for j in 0..slices.total {
-            assert_eq!(
-                op_dense[[i, j]],
-                dense[[i, j]],
-                "operator/dense mismatch at ({i}, {j})",
-            );
-        }
-    }
-
-    // Matvec parity: operator.mul_vec(v) == dense.dot(v) for arbitrary v,
-    // including the directional-derivative use (the operator is exactly
-    // what the operator-variant directional path returns).
-    let v: Array1<f64> =
-        Array1::from_iter((0..slices.total).map(|k| 0.7 + (k as f64) * 0.31 - 0.05 * k as f64));
-    let u: Array1<f64> = Array1::from_iter((0..slices.total).map(|k| -1.3 + (k as f64) * 0.17));
-    let mv = op.mul_vec(&v);
-    let dense_mv = dense.dot(&v);
-    for k in 0..slices.total {
-        assert_relative_eq!(mv[k], dense_mv[k], max_relative = 1e-12);
-    }
-    // The view-based matvec must match the owned one exactly.
-    let mv_view = op.mul_vec_view(v.view());
-    for k in 0..slices.total {
-        assert_eq!(mv_view[k], mv[k]);
-    }
-
-    // Bilinear parity: operator.bilinear(v, u) == vᵀ · dense · u.
-    let bil = op.bilinear(&v, &u);
-    let dense_bil = v.dot(&dense.dot(&u));
-    assert_relative_eq!(bil, dense_bil, max_relative = 1e-12);
-}
-
 #[test]
 fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
     use gam_math::jet_tower::program_third_contracted;
@@ -6820,13 +4789,12 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         };
         let sd = score_runtime.basis_dim();
         let ld = link_runtime.basis_dim();
@@ -6863,7 +4831,7 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
     // Flex Hessian at a primary point (q0,q1,qd1,g).
     let flex_hess = |q0: f64, q1: f64, qd1: f64, g: f64| -> Array2<f64> {
         let (fam, bs) = make(q0, q1, qd1, g);
-        let qg = fam.row_dynamic_q_geometry(0, &bs).unwrap();
+        let qg = fam.row_dynamic_q_values(0, &bs).unwrap();
         let pr = flex_primary_slices(&fam);
         let (_, _, h) = fam
             .compute_row_flex_primary_gradient_hessian_exact(0, &bs, &qg, &pr)
@@ -6882,7 +4850,7 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
 
     // Production flex third-contracted.
     let flex_third = family
-        .row_flex_primary_third_contracted_exact(0, &bs, &dirvec)
+        .flex_row_third(0, &bs, &dirvec)
         .unwrap();
 
     // Independent FD of flex Hessian along dir4 (central, Richardson).
@@ -6944,9 +4912,8 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
     }
 }
 
-/// gnomon#2337: the survival dense Hessian closes its row-chunk Grams on parallel
-/// workers and adds them in chunk order, so the assembled Hessian is the same bits
-/// whatever the worker count. `n` spans three 8,192-row Gram chunks.
+/// gnomon#2337: the survival dense Hessian folds its rows over a length-only
+/// tree, so the assembled Hessian is the same bits whatever the worker count.
 #[test]
 fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
     use crate::row_kernel::{RowKernel, RowSet};
@@ -7060,29 +5027,9 @@ fn rigid_survival_dense_overrides_match_generic_on_every_row_set_3035() {
     }
 }
 
-/// gam#979 build-once equality contract for the rigid survival marginal-slope
-/// kernel.
-///
-/// The inner-Newton Jeffreys/Firth term needs, each cycle, the directional
-/// derivative of the joint Hessian for every canonical axis `e_a` (and the
-/// outer-REML `H_Φ` drift needs the second-directional analogue). Before this
-/// fix the rigid survival kernel implemented NEITHER
-/// `directional_derivative_all_axes_dense_override` NOR its second-order
-/// sibling, so `row_kernel_directional_derivative_all_axes` fell into the
-/// generic per-axis fall-back — `p` independent full-data sweeps, each
-/// rebuilding the per-row `Tower4<4>` for every row (`n·p` tower evaluations).
-/// That redundant tower rebuild is the survival #979 hot path.
-///
-/// The new overrides build each row's tower ONCE and contract every axis off
-/// that single build. A batched override is only a valid optimisation if it is
-/// bit-for-bit what the per-axis sweep returns. This gate builds a
-/// representative rigid fixture (non-trivial time / marginal / slope designs,
-/// `n = 300` rows so the `ARROW_ROW_CHUNK = 256` chunked reduction spans more
-/// than one tile, mixed event / censored, with and without Gaussian frailty so
-/// the probit scale ≠ 1) and asserts, for EVERY coefficient axis, that the
-/// build-once override equals the per-axis sweep to machine precision — the
-/// exact contract a wrong override would silently violate while corrupting
-/// survival derivatives.
+/// gam#979: the all-axes directional derivatives equal the per-axis sweeps for
+/// every coefficient axis, with and without Gaussian frailty, on enough rows for
+/// the chunked reduction to span more than one tile.
 #[test]
 fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
     use crate::row_kernel::{
@@ -7825,7 +5772,6 @@ fn survival_contracted_trace_hessian_directional_derivatives_match_fd_2894() {
     }
 }
 
-
 /// gam#979 Jeffreys wide-p contracted-trace-Hessian FD verification (survival
 /// twin of the BMS gate `bernoulli_jeffreys_contracted_trace_hessian_matches_fd_of_trace`).
 ///
@@ -7942,17 +5888,16 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
     // that no achievable `h` removes. So the FD can only catch an O(1) formula
     // blunder; it cannot pin the assembly.
     //
-    // This block pins the hook's FULL assembly (`primary_trace_weight`
-    // W-projection + full-`t4` contraction + `add_pullback_hessian`) to machine
+    // This block pins the hook's FULL assembly (projection of `W`, trace of the
+    // fourth derivatives, pullback) to machine
     // precision with NO finite-difference truncation, using the identity
     //     uᵀ · (∇²_β tr(W·H)) · u  ==  tr(W · ∂²H/∂β_u²).
     // The right-hand side is built by
     // `exact_newton_joint_hessiansecond_directional_derivative` — the rank-1
     // `fourth_contracted` second-directional path that the outer-REML Jeffreys
-    // drift already relies on. It shares neither `primary_trace_weight` nor the
-    // direct full-`t4` read with the hook: it assembles the whole `∂²H` matrix
-    // first and contracts `W` in COEFFICIENT space, whereas the hook projects
-    // `W` into PRIMARY space per row before contracting `t4`. Their agreement
+    // drift already relies on. It assembles the whole `∂²H` matrix first and
+    // contracts `W` in COEFFICIENT space, whereas the hook projects `W` into
+    // PRIMARY space per row before contracting. Their agreement
     // therefore validates that the primary-space trace projection and the
     // Jacobian pullback commute with the coefficient-space trace. Both sides are
     // exact (no `h`), so the tolerance is tight (1e-9), and this — not the FD —
@@ -8005,10 +5950,9 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
         // `f⁽⁸⁾` large enough (≳1e11 on the fixture's high-magnitude directions,
         // e.g. direction 0 at analytic≈1.06e3) that even the extrapolated FD
         // floors near ~3e-4 relative — a pure truncation artifact, not an
-        // analytic error. The EXACT correctness of the contracted-trace tower is
-        // pinned to machine precision by `survival_sparse_tower4_full_t4_matches_
-        // dense_oracle_979` (dense-oracle agreement to 1e-9); this FD gate only
-        // guards against an O(1) formula blunder, for which 1e-3 is ample.
+        // analytic error. The fourth derivatives themselves are compared with the
+        // dense tower beside `rigid_row_derivative`; this FD gate only guards
+        // against an O(1) formula blunder, for which 1e-3 is ample.
         assert!(
             rel < 1e-3,
             "direction {idx}: survival contracted trace-Hessian FD mismatch: \
@@ -8022,8 +5966,10 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
 /// completion it replaces, at the issue's repro scale (`matern(...,
 /// centers≈20)` ⇒ `p_marginal = p_slope = 20`, total `p = 41`).
 ///
-/// This is the mechanism behind the #979 rescope. Without the hook the exact
-/// Firth/Jeffreys second-order completion takes the generic pairwise fallback, which costs
+/// This is the mechanism behind the #979 rescope: before the hook the exact
+/// Firth/Jeffreys second-order completion never ran at this size (the inner
+/// Newton under-modelled curvature near a Firth-active mode ⇒ the near-separation
+/// crawl / 2400 s large_scale timeouts), because the generic pairwise fallback costs
 /// `p(p+1)/2` full-data row-streamed second-directional Hessian passes
 /// (`O(n·p⁴)`) — "hundreds of passes" at production p, far too slow to run every
 /// endgame cycle. The hook produces the identical completion in ONE `O(n·p²)`
@@ -8187,146 +6133,6 @@ fn survival_jeffreys_contracted_trace_hook_beats_pairwise_979() {
         "pairwise",
     );
     gate.finish();
-}
-
-/// gam#979 isolation gate: does `SurvivalMarginalSlopeRowKernel`'s
-/// static-sparsity `SparseTower4<STATIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>` build the SAME full
-/// `t4` (all 256 entries, not just the 3 `fourth_contracted(u,v)` direction
-/// pairs `rigid_row_kernel_agrees_with_jet_tower_program_all_channels`
-/// checks) as the dense `Tower4<4>` oracle, on the EXACT fixture/row the
-/// contracted-trace-Hessian FD gate above exercises?
-///
-/// My `contracted_trace_hessian` hook is the FIRST production consumer to
-/// read `t4[a][b][c][d]` directly for every `(a,b)` pair (a genuine
-/// non-rank-1 bilinear contraction against a full 4×4 weight matrix,
-/// `Σ_ab w_row[a,b]·t4[a][b][c][d]`) rather than through a single
-/// `fourth_contracted(u, v)` rank-1 direction pair — every prior consumer
-/// only ever exercised the latter. This test empirically checks whether that
-/// previously-untested full-tensor read path agrees with the dense oracle,
-/// independent of whether the contracted-trace-Hessian FD gate above passes
-/// or fails.
-#[test]
-fn survival_sparse_tower4_full_t4_matches_dense_oracle_979() {
-    use super::row_kernel::{
-        SparseTower4, rigid_row_inputs, rigid_row_kernel_primaries, rigid_row_nll,
-    };
-    use super::slope_geometry::{RIGID_LINEAR_MASK, STATIC_SLOPE_PRIMARIES};
-    use gam_math::jet_scalar::JetScalar;
-    use gam_math::jet_tower::program_full_tower;
-
-    let n = 120usize;
-    let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.29).sin() * 0.9).collect();
-    let weights: Vec<f64> = (0..n).map(|r| 0.6 + 0.4 * ((r % 5) as f64) / 5.0).collect();
-    let event: Vec<f64> = (0..n).map(|r| ((r % 3 == 0) as u8) as f64).collect();
-
-    let p_m = 2usize;
-    let p_g = 2usize;
-    let marginal_design = Array2::from_shape_fn((n, p_m), |(r, j)| {
-        0.2 + 0.05 * (r as f64).cos() + 0.11 * (j as f64) - 0.013 * (r as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, p_g), |(r, j)| {
-        0.1 + 0.07 * (r as f64).sin() - 0.09 * (j as f64) + 0.004 * (r as f64) / (n as f64)
-    });
-
-    let mut family = oracle_rigid_family(n, &z, &weights, &event, None);
-    family.marginal_design = DesignMatrix::from(marginal_design.clone());
-    family
-        .slope_layout
-        .replace_coefficient_design(DesignMatrix::from(slope_design.clone()));
-
-    let beta_time = array![0.6];
-    let beta_marginal = array![0.18, -0.12];
-    let beta_slope = array![-0.2, 0.13];
-    let marginal_eta = marginal_design.dot(&beta_marginal);
-    let slope_eta = slope_design.dot(&beta_slope);
-    let block_states = vec![
-        ParameterBlockState {
-            beta: beta_time.clone(),
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: beta_marginal.clone(),
-            eta: marginal_eta.clone(),
-        },
-        ParameterBlockState {
-            beta: beta_slope.clone(),
-            eta: slope_eta.clone(),
-        },
-    ];
-    let probit_scale = family.probit_frailty_scale();
-
-    let mut primaries = Vec::with_capacity(n);
-    for row in 0..n {
-        let q0 = family.design_entry.dot_row(row, &beta_time)
-            + family.offset_entry[row]
-            + marginal_eta[row];
-        let q1 = family.design_exit.dot_row(row, &beta_time)
-            + family.offset_exit[row]
-            + marginal_eta[row];
-        let qd1 = family.design_derivative_exit.dot_row(row, &beta_time)
-            + family.derivative_offset_exit[row];
-        let g = slope_eta[row];
-        primaries.push([q0, q1, qd1, g]);
-    }
-    let program = SurvivalMarginalSlopeRigidNllProgram {
-        primaries,
-        z: z.clone(),
-        w: weights.clone(),
-        d: event.clone(),
-        probit_scale,
-    };
-
-    let mut max_abs_gap = 0.0_f64;
-    let mut max_rel_gap = 0.0_f64;
-    for row in 0..n {
-        let dense = program_full_tower(&program, row).expect("dense tower4 oracle");
-
-        let p = rigid_row_kernel_primaries::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-            &family,
-            &block_states,
-            row,
-        )
-        .expect("primaries");
-        let inputs = rigid_row_inputs(
-            &family,
-            &block_states,
-            row,
-            "sparse-vs-dense t4 isolation test",
-        )
-        .expect("rigid row inputs");
-        let vars: [SparseTower4<STATIC_SLOPE_PRIMARIES, RIGID_LINEAR_MASK>;
-            STATIC_SLOPE_PRIMARIES] = std::array::from_fn(|a| SparseTower4::variable(p[a], a));
-        let sparse =
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                .expect("sparse tower4");
-
-        for a in 0..4 {
-            for b in 0..4 {
-                for c in 0..4 {
-                    for d in 0..4 {
-                        let dv = dense.t4[a][b][c][d];
-                        let sv = sparse.t4[a][b][c][d];
-                        let abs_gap = (dv - sv).abs();
-                        let rel_gap = abs_gap / dv.abs().max(1.0);
-                        if abs_gap > max_abs_gap {
-                            max_abs_gap = abs_gap;
-                        }
-                        if rel_gap > max_rel_gap {
-                            max_rel_gap = rel_gap;
-                        }
-                        assert!(
-                            rel_gap < 1e-9,
-                            "row {row} t4[{a}][{b}][{c}][{d}]: sparse={sv:.12e} dense={dv:.12e} \
-                             abs_gap={abs_gap:e} rel_gap={rel_gap:e}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    println!(
-        "[979 isolation] full t4 max_abs_gap={max_abs_gap:e} max_rel_gap={max_rel_gap:e} over {n} rows"
-    );
 }
 
 // ── #2352 ports: slope block-jacobian production contract ────────────────
@@ -8644,13 +6450,12 @@ fn make_timewiggle_test_family(
         slope_layout,
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(timewiggle_test_knots()),
         time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
         time_wiggle_ncols: TIMEWIGGLE_TEST_NCOLS,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -8660,7 +6465,7 @@ fn make_timewiggle_test_family(
 /// The marginal block's `eta` is NOT a placeholder and must equal
 /// `marginal_design · beta_marginal`. `row_dynamic_q_values` reads the marginal
 /// contribution to `h0`/`h1` from `block_states[1].eta[row]`, whereas
-/// `row_dynamic_q_gradient` differentiates through the marginal DESIGN. The two
+/// the row composition differentiates through the marginal DESIGN. The two
 /// agree only for states whose `eta` is in sync with `beta` — which production
 /// states always are, and which a hand-built fixture must reproduce or the two
 /// routines silently disagree. A zeros `eta` here makes `q` independent of
@@ -8705,19 +6510,12 @@ fn timewiggle_scalars(
 
 /// gam#2473. At nonzero β the timewiggle block Jacobians no longer derive
 /// `∂q/∂β` themselves: `981c3174d` moved that derivation into the family's
-/// canonical `row_dynamic_q_gradient` and left the blocks scaling the rows the
+/// canonical row composition and left the blocks scaling the rows the
 /// family publishes on `family_scalars`. This gate pins the derivation at its
 /// new home — the rows `current_identifiability_family_scalars` hands out must
 /// equal central differences of the family's own forward `q` at the same
 /// nonzero β, in both the time and marginal directions and on all three
 /// channels (`q0`, `q1`, `qd1`).
-///
-/// It lives in-crate because the derivation does. The two integration gates in
-/// `tests/basis_smooth/optimization/effective_jacobian_at_timewiggle.rs`
-/// construct the callbacks without a family at all, so the only
-/// `timewiggle_primary_rows` reachable from outside this crate are ones the
-/// test derives itself — and checking those against the test's own `q` says
-/// nothing about the derivation production runs.
 #[test]
 fn timewiggle_primary_rows_match_finite_differences_of_q_2473() {
     let n = 4usize;
@@ -8837,7 +6635,7 @@ fn timewiggle_primary_rows_match_finite_differences_of_q_2473() {
     }
 }
 
-/// gam#2473, the `K > 1` arm the two integration gates cannot reach.
+/// gam#2473, the `K > 1` arm.
 ///
 /// At `K = 1` the pre-`981c3174d` `c_i = sqrt(1 + (s·g)²)` and the current
 /// `c_i = sqrt(1 + s²·gᵀΣg)` coincide for `Σ = [1]`, so a `P_G = 1` gate stays
@@ -8861,7 +6659,10 @@ fn current_scalars_use_the_vector_covariance_scale_at_k_two_2473() {
         .unwrap()
         .materialize_identity(DesignMatrix::from(slope_design.clone()), &slope_offset)
         .unwrap();
-    let family = make_timewiggle_test_family(n, p_base, p_m, layout, z, covariance);
+    let mut family = make_timewiggle_test_family(n, p_base, p_m, layout, z, covariance);
+    // A per-score slope is not fitted beside a time wiggle.
+    (family.time_wiggle_knots, family.time_wiggle_degree) = (None, None);
+    family.time_wiggle_ncols = 0;
 
     let beta_time = Array1::from_iter((0..p_time).map(|j| 0.12 - 0.04 * j as f64));
     let beta_marginal = Array1::from_iter((0..p_m).map(|j| 0.07 + 0.03 * j as f64));
@@ -8891,6 +6692,57 @@ fn current_scalars_use_the_vector_covariance_scale_at_k_two_2473() {
              gate cannot see the drift it exists to catch (row {row})",
         );
     }
+}
+
+/// On a law compressed from the scores, moving one score also moves the nodes every row is
+/// anchored on, and `rigid_score_zeta_sensitivity` is the whole derivative of the β-score
+/// (gam#2484). Without the law's compression record it refuses.
+#[test]
+fn score_sensitivity_follows_the_law_compressed_from_the_scores_2484() {
+    let n = 40;
+    let at = |scores: &Array1<f64>| {
+        let mut family = make_block_psi_test_family(n);
+        family.z = Arc::new(scores.clone().insert_axis(Axis(1)));
+        family.gaussian_frailty_sd = Some(0.6);
+        family.entry_at_origin = Arc::new(Array1::from_shape_fn(n, |row| row % 4 == 0));
+        let build = crate::bms::empirical_measure_sensitivity::build_empirical_z_grid_with_alpha(
+            scores.view(),
+            family.weights.view(),
+            9,
+            "law compressed from the test scores",
+        )
+        .expect("compress the scores");
+        let kind = crate::bms::LatentMeasureKind::GlobalEmpirical { grid: build.grid.clone() };
+        family.latent_law = SurvivalLatentLaw::from_kind(&kind, n).expect("law").map(Arc::new);
+        let states = block_psi_test_block_states(&family, 0.3, 1.4);
+        (family, states, build)
+    };
+    let score = |scores: &Array1<f64>| {
+        let (family, states, _) = at(scores);
+        let composition = family.row_composition(&states).expect("composition");
+        composition.joint_gradient().expect("gradient").1
+    };
+    let scores = make_block_psi_test_family(n).z.column(0).mapv(|z| (1.3 * z).exp() - 1.2);
+    let (family, states, build) = at(&scores);
+    let (sensitivity, influence) = family
+        .rigid_score_zeta_sensitivity(&states, 2, Some(&build))
+        .expect("the law's record makes it differentiable");
+    assert!(influence.is_some_and(|influence| influence.dim() == (n, 2)));
+    let h = 1e-4;
+    for row in 0..n {
+        let moved = |step: f64| {
+            let mut scores = scores.clone();
+            scores[row] += step;
+            score(&scores)
+        };
+        let difference = (moved(h) - moved(-h)) / (2.0 * h);
+        for a in 0..2 {
+            let label = format!("d(score_{a})/dζ_{row}");
+            let tolerance = 1e-5 * (1.0 + difference[a].abs());
+            assert_close(sensitivity[[row, a]], difference[a], tolerance, &label);
+        }
+    }
+    assert!(family.rigid_score_zeta_sensitivity(&states, 2, None).is_err());
 }
 
 /// `rigid_row_primary_mixed_in_z` must equal a central finite difference of the
@@ -9083,215 +6935,84 @@ fn time_penalties_are_seeded_against_the_part_they_act_on_3061() {
     assert!(refused.contains("couples the base columns"), "{refused}");
 }
 
-/// #932 single-source pin, restored (#2818): the SPECIALIZED rigid-row
-/// contractions must equal the INDEPENDENT dense `Tower4<4>`'s own contractions
-/// on the exact inputs the release measurement is taken at, and — in release —
-/// must be measurably faster than that dense tower.
-///
-/// ─── What was deleted, and what it cost ───
-///
-/// `c0a21b554` deleted this gate because it no longer compiled, and it no longer
-/// compiled because `d484a091a` had deleted `Tower4::third_contracted` and
-/// `Tower4::fourth_contracted` from `gam-math` — two `pub` Rust-library methods
-/// whose only callers were tests, so no symbol for them appears in the CLI or
-/// pyffi binary and the sweep's criterion held vacuously. `program_full_tower`,
-/// `rigid_row_nll`, `RigidRowInputs` and `SurvivalMarginalSlopeRigidNllProgram`
-/// were all untouched: only the two-line contraction of the dense tensor went.
-///
-/// The rebuild therefore performs that contraction here, from the `pub` `t3` /
-/// `t4` fields, in the DEFINITIONAL full-nest form
-/// `out[a][b] = Σ_c t3[a][b][c]·u[c]` / `Σ_{c,d} t4[a][b][c][d]·u[c]·v[d]`.
-/// That is strictly better than what was lost: the oracle no longer routes
-/// through a shared helper that the code under test could have been co-wrong
-/// with, and the gate now owns nothing a symbol-table sweep can name.
+/// #932: a contracted third or fourth derivative of a rigid row costs less from
+/// its derivative list than from the dense `Tower4` it equals.
+#[cfg(not(debug_assertions))]
 #[test]
-fn release_measure_rigid_contracted_towers_vs_generic_tower_932() {
-    use super::row_kernel::{RigidRowInputs, rigid_row_nll};
-    use gam_math::jet_scalar::{OneSeed, TwoSeed};
-    use gam_math::jet_tower::program_full_tower;
+fn release_measure_rigid_contractions_vs_generic_tower_932() {
+    use gam_math::jet_tower::Tower4;
     use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 
-    // The dense tower's contractions, written from its `pub` tensors. Closures,
-    // not `fn`s: a reachability sweep computed from a stripped symbol table is
-    // vacuously true of any test-only item, which is what orphaned this gate.
-    let dense_third = |tower: &gam_math::jet_tower::Tower4<4>, dir: &[f64; 4]| {
-        let mut out = [[0.0_f64; 4]; 4];
-        for a in 0..4 {
-            for b in 0..4 {
-                let mut acc = 0.0;
-                for c in 0..4 {
-                    acc += tower.t3[a][b][c] * dir[c];
-                }
-                out[a][b] = acc;
-            }
-        }
-        out
-    };
-    let dense_fourth = |tower: &gam_math::jet_tower::Tower4<4>, u: &[f64; 4], v: &[f64; 4]| {
-        let mut out = [[0.0_f64; 4]; 4];
-        for a in 0..4 {
-            for b in 0..4 {
-                let mut acc = 0.0;
-                for c in 0..4 {
-                    for d in 0..4 {
-                        acc += tower.t4[a][b][c][d] * u[c] * v[d];
-                    }
-                }
-                out[a][b] = acc;
-            }
-        }
-        out
-    };
-
-    // One ordinary interior row per event branch (censored / event are
-    // distinct live derivative stacks).
-    let cases: [[f64; 8]; 2] = [
-        [-0.7, 0.4, 0.8, -0.3, 0.6, 1.0, 0.0, 0.75],
-        [0.2, -0.5, 1.4, 0.9, -1.1, 0.8, 1.0, 1.0],
-    ];
     let dir_u = [0.7_f64, -1.3, 0.4, 0.6];
     let dir_v = [-0.4_f64, 0.6, 1.1, -0.2];
-
-    // Non-vacuity: the parity assertions below must be judged against a tower
-    // that is genuinely third- and fourth-order live. A fixture whose t3/t4
-    // contractions were numerically zero would agree with anything.
-    let mut max_dense_third = 0.0_f64;
-    let mut max_dense_fourth = 0.0_f64;
-
-    let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("RIGID-CONTRACTED-932"));
-    for &[q0, q1, qd1, g, z, w, d, probit_scale] in &cases {
+    let mut gate = SpeedGate::open("RIGID-CONTRACTED-932");
+    // One interior row per event branch, whose derivative stacks differ.
+    for (point, z_sum, di, probit_scale) in [
+        ([-0.7, 0.4, 0.8, -0.3], 0.6, 0.0, 0.75),
+        ([0.2, -0.5, 1.4, 0.9], -1.1, 1.0, 1.0),
+    ] {
         let inputs = RigidRowInputs {
             row: 0,
-            wi: w,
-            wi_entry: w,
-            di: d,
-            z_sum: z,
+            wi: 1.0,
+            wi_entry: 1.0,
+            di,
+            z_sum,
             covariance_ones: 1.0,
             probit_scale,
             qd1_lower: 1.0e-8,
             anchor: None,
         };
-        let mut program = SurvivalMarginalSlopeRigidNllProgram {
-            primaries: vec![[q0, q1, qd1, g]],
-            z: vec![z],
-            w: vec![w],
-            d: vec![d],
-            probit_scale,
+        // The nudge moves the slope primary, so no evaluation is loop-invariant.
+        let nudged = |nudge: f64| [point[0], point[1], point[2], point[3] + nudge];
+        let tower = |nudge: f64| {
+            let point = nudged(nudge);
+            let vars: [Tower4<4>; 4] = std::array::from_fn(|a| {
+                gam_math::jet_scalar::JetScalar::variable(point[a], a)
+            });
+            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
+                .expect("dense tower")
         };
-
-        // Parity pin on the exact benchmarked inputs: the specialized
-        // contractions must equal the dense tower's contractions.
-        let dense = program_full_tower(&program, 0).expect("dense tower");
-        let third_vars: [OneSeed<4>; 4] =
-            std::array::from_fn(|a| OneSeed::seed_direction([q0, q1, qd1, g][a], a, dir_u[a]));
-        let third =
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&third_vars, &inputs)
-                .expect("specialized third")
-                .contracted_third();
-        let fourth_vars: [TwoSeed<4>; 4] =
-            std::array::from_fn(|a| TwoSeed::seed([q0, q1, qd1, g][a], a, dir_u[a], dir_v[a]));
-        let fourth =
-            rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&fourth_vars, &inputs)
-                .expect("specialized fourth")
-                .contracted_fourth();
-        let dense_third_row = dense_third(&*dense, &dir_u);
-        let dense_fourth_row = dense_fourth(&*dense, &dir_u, &dir_v);
-        for a in 0..4 {
-            for b in 0..4 {
-                max_dense_third = max_dense_third.max(dense_third_row[a][b].abs());
-                max_dense_fourth = max_dense_fourth.max(dense_fourth_row[a][b].abs());
-                let band = 1e-11 * third[a][b].abs().max(dense_third_row[a][b].abs()).max(1.0);
-                assert!(
-                    (third[a][b] - dense_third_row[a][b]).abs() <= band,
-                    "event={d:.0} third[{a}][{b}]: specialized {:+.15e} vs dense {:+.15e}",
-                    third[a][b],
-                    dense_third_row[a][b],
-                );
-                let band = 1e-11
-                    * fourth[a][b]
-                        .abs()
-                        .max(dense_fourth_row[a][b].abs())
-                        .max(1.0);
-                assert!(
-                    (fourth[a][b] - dense_fourth_row[a][b]).abs() <= band,
-                    "event={d:.0} fourth[{a}][{b}]: specialized {:+.15e} vs dense {:+.15e}",
-                    fourth[a][b],
-                    dense_fourth_row[a][b],
-                );
-            }
-        }
-
-        let Some(gate) = gate.as_mut() else {
-            continue;
+        let list = |nudge: f64, order: usize| {
+            rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
+                order,
+                &nudged(nudge),
+                &inputs,
+            )
+            .expect("derivative list")
         };
-        // The nudge perturbs the slope primary, so no tower evaluation is
-        // loop-invariant across calls.
         let third = paired_interleaved(
             15,
             20_000,
-            0x9320_C0_03 ^ (d.to_bits() >> 60),
-            |perturbation| {
-                let perturbed_g = g + perturbation;
-                let vars: [OneSeed<4>; 4] = std::array::from_fn(|a| {
-                    OneSeed::seed_direction([q0, q1, qd1, perturbed_g][a], a, dir_u[a])
-                });
-                let t =
-                    rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                        .expect("specialized third")
-                        .contracted_third();
+            0x9320_C003 ^ (di.to_bits() >> 60),
+            |nudge| {
+                let t = list(nudge, 3).contract(&dir_u).matrix();
                 t[0][0] + t[3][3]
             },
-            |perturbation| {
-                program.primaries[0][3] = g + perturbation;
-                let tower = program_full_tower(&program, 0).expect("dense tower");
-                let t = dense_third(&*tower, &dir_u);
-                t[0][0] + t[3][3]
+            |nudge| {
+                let t3 = tower(nudge).t3;
+                (0..4).map(|c| (t3[0][0][c] + t3[3][3][c]) * dir_u[c]).sum()
             },
         );
-        gate.faster(
-            &format!("order=3 event={d:.0}"),
-            &third,
-            "production",
-            "generic_tower",
-        );
+        gate.faster(&format!("order=3 event={di:.0}"), &third, "production", "generic_tower");
         let fourth = paired_interleaved(
             15,
             20_000,
-            0x9320_C0_04 ^ (d.to_bits() >> 60),
-            |perturbation| {
-                let perturbed_g = g + perturbation;
-                let vars: [TwoSeed<4>; 4] = std::array::from_fn(|a| {
-                    TwoSeed::seed([q0, q1, qd1, perturbed_g][a], a, dir_u[a], dir_v[a])
-                });
-                let t =
-                    rigid_row_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(&vars, &inputs)
-                        .expect("specialized fourth")
-                        .contracted_fourth();
+            0x9320_C004 ^ (di.to_bits() >> 60),
+            |nudge| {
+                let t = list(nudge, 4).contract(&dir_u).contract(&dir_v).matrix();
                 t[0][0] + t[3][3]
             },
-            |perturbation| {
-                program.primaries[0][3] = g + perturbation;
-                let tower = program_full_tower(&program, 0).expect("dense tower");
-                let t = dense_fourth(&*tower, &dir_u, &dir_v);
-                t[0][0] + t[3][3]
+            |nudge| {
+                let t4 = tower(nudge).t4;
+                (0..16)
+                    .map(|i| (i / 4, i % 4))
+                    .map(|(c, d)| (t4[0][0][c][d] + t4[3][3][c][d]) * dir_u[c] * dir_v[d])
+                    .sum()
             },
         );
-        gate.faster(
-            &format!("order=4 event={d:.0}"),
-            &fourth,
-            "production",
-            "generic_tower",
-        );
+        gate.faster(&format!("order=4 event={di:.0}"), &fourth, "production", "generic_tower");
     }
-    assert!(
-        max_dense_third > 1e-3 && max_dense_fourth > 1e-3,
-        "the fixture's dense third/fourth contractions are numerically dead \
-         (max|third|={max_dense_third:.3e}, max|fourth|={max_dense_fourth:.3e}), so the \
-         parity assertions above would agree with anything"
-    );
-    if let Some(gate) = gate {
-        gate.finish();
-    }
+    gate.finish();
 }
 
 /// The dense joint Hessian, and the default Jeffreys information built on it,
@@ -9379,13 +7100,12 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: cache,
-            flex_jet_arenas: new_flex_jet_arena_pool(),
+            taylor_layout: SharedTaylorLayout::default(),
         }
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
@@ -9656,48 +7376,6 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
     }
 }
 
-/// gam#2926: the closed-form certificate scores each anchor's defining equation,
-/// which is offset-free. With a CTN Stage-1 influence absorber installed and a
-/// nonzero offset `o_infl` on every row, the certificate's anchors are exactly the
-/// ones the same rows have with no absorber.
-#[test]
-fn closed_form_certificate_anchors_exclude_the_influence_offset_2926() {
-    let n = 8;
-    let family = make_flex_no_wiggle_test_family(n);
-    let block_states = flex_no_wiggle_test_block_states(&family);
-    let law = normal_quantile_law(401);
-
-    let mut absorbed = make_flex_no_wiggle_test_family(n);
-    absorbed.influence_absorber = Some(Array2::from_shape_fn((n, 1), |(row, _)| {
-        0.3 + 0.1 * row as f64
-    }));
-    // The absorber is the trailing block, after the score-warp block.
-    let mut absorbed_states = block_states.clone();
-    let mut influence = block_states[3].clone();
-    influence.beta = array![0.7];
-    absorbed_states.push(influence);
-
-    for row in 0..n {
-        let offset = absorbed
-            .influence_index_offset(row, &absorbed_states)
-            .expect("absorber offset");
-        assert!(
-            offset.abs() > 0.1,
-            "fixture invariant: row {row} must carry a nonzero absorber offset, got {offset}"
-        );
-        let plain = family
-            .closed_form_certificate_anchors(row, &block_states, &law)
-            .expect("certificate anchors without an absorber");
-        let with_absorber = absorbed
-            .closed_form_certificate_anchors(row, &absorbed_states, &law)
-            .expect("certificate anchors with an absorber");
-        assert_eq!(
-            plain, with_absorber,
-            "row {row}: the certificate must score the offset-free anchor, whatever o_infl = {offset}"
-        );
-    }
-}
-
 /// gam#2971: a survival event row's likelihood keeps its value and its slope as
 /// the row's link-deviation argument `u = a₁ + g·z` crosses the support's right
 /// end. The event density carries `ln χ₁`, `χ₁ = 1 + w′(u)`, and outside the
@@ -9756,13 +7434,12 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
@@ -9778,16 +7455,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     };
     let neglog = |q1: f64| -> f64 {
         family
-            .row_neglog_flex_value_from_parts(
-                0,
-                q0v,
-                q1,
-                qd1v,
-                gv,
-                Some(&beta_h),
-                Some(&beta_w),
-                0.0,
-            )
+            .row_neglog_flex_value_from_parts(0, q0v, q1, qd1v, gv, Some(&beta_h), Some(&beta_w))
             .expect("row neglog")
     };
 
@@ -9869,104 +7537,4 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
          bound={:.3e}",
         left_slope_est + right_slope_est
     );
-}
-
-/// #3697: a persistent warm-start key hit returns the cached mode,
-/// log-likelihood, penalty and log-determinants without re-evaluating them, so
-/// every field that changes the likelihood must move the family fingerprint.
-/// Each variant below differs from the base family in exactly one field that
-/// the fingerprint used to skip; all of them used to share the base key.
-#[test]
-fn warm_start_fingerprint_moves_with_every_likelihood_field_3697() {
-    let n = 12;
-    let base = make_closed_form_test_family(n);
-    let specs = [ParameterBlockSpec {
-        name: "time".to_string(),
-        design: DesignMatrix::from(Array2::zeros((n, 1))),
-        offset: Array1::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: Some(Array1::zeros(1)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }];
-    let options = BlockwiseFitOptions::default();
-    let key = |family: &SurvivalMarginalSlopeFamily| {
-        family
-            .persistent_warm_start_fingerprint(&specs, &options)
-            .expect("a family whose designs hash has a warm-start key")
-    };
-    let column = |value: f64| DesignMatrix::from(Array2::from_elem((n, 1), value));
-    let law = {
-        let grid = crate::test_support::skewed_grid();
-        let grid = crate::bms::EmpiricalZGrid::new(
-            grid.nodes.clone(),
-            grid.weights.clone(),
-            "gam#3697 warm-start key law",
-        )
-        .expect("a valid law");
-        Arc::new(
-            SurvivalLatentLaw::from_kind(
-                &crate::bms::LatentMeasureKind::GlobalEmpirical { grid },
-                n,
-            )
-            .expect("materialise the law")
-            .expect("an empirical law is a law"),
-        )
-    };
-
-    let base_key = key(&base);
-    assert_eq!(key(&base.clone()), base_key, "the key is a pure function of the family");
-
-    let mut variants: Vec<(&str, SurvivalMarginalSlopeFamily)> = Vec::new();
-    let mut vary = |label, edit: &dyn Fn(&mut SurvivalMarginalSlopeFamily)| {
-        let mut family = base.clone();
-        edit(&mut family);
-        variants.push((label, family));
-    };
-    vary("entry_at_origin", &|f| {
-        let mut at_origin = Array1::from_elem(n, false);
-        at_origin[0] = true;
-        f.entry_at_origin = Arc::new(at_origin);
-    });
-    vary("score_covariance", &|f| {
-        f.score_covariance = ScoreCovarianceField::pooled(
-            MarginalSlopeCovariance::diagonal(array![2.0]).unwrap(),
-        );
-    });
-    vary("design_entry", &|f| f.design_entry = column(1.0));
-    vary("design_exit", &|f| f.design_exit = column(1.0));
-    vary("design_derivative_exit", &|f| f.design_derivative_exit = column(1.0));
-    vary("marginal_design ones", &|f| f.marginal_design = column(1.0));
-    vary("marginal_design twos", &|f| f.marginal_design = column(2.0));
-    vary("slope_layout", &|f| f.slope_layout = column(1.0).into());
-    vary("influence_absorber", &|f| {
-        f.influence_absorber = Some(Array2::from_elem((n, 1), 0.5));
-    });
-    vary("time_linear_constraints", &|f| {
-        f.time_linear_constraints = Some(LinearInequalityConstraints {
-            a: array![[1.0]],
-            b: array![0.0],
-        });
-    });
-    vary("time_wiggle_knots", &|f| f.time_wiggle_knots = Some(array![0.0, 1.0]));
-    vary("time_wiggle_degree", &|f| f.time_wiggle_degree = Some(3));
-    vary("time_wiggle_ncols", &|f| f.time_wiggle_ncols = 2);
-    vary("jeffreys_armed", &|f| f.jeffreys_armed = !f.jeffreys_armed);
-    vary("latent_law", &|f| f.latent_law = Some(Arc::clone(&law)));
-
-    let mut seen = vec![("base", base_key)];
-    for (label, family) in &variants {
-        let variant_key = key(family);
-        for (other, other_key) in &seen {
-            assert_ne!(
-                &variant_key, other_key,
-                "changing {label} left the warm-start key equal to that of {other}"
-            );
-        }
-        seen.push((*label, variant_key));
-    }
 }

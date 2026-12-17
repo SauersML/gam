@@ -1,4 +1,4 @@
-//! First two moments of the constrained (truncated) Laplace posterior.
+//! The posterior of a fit whose coefficients satisfy `Aβ ≥ b`.
 //!
 //! # What the posterior is when inequality constraints are active
 //!
@@ -38,9 +38,9 @@
 //!   `null(A)`;
 //! * `u ~ N(A β_unc − b, W)`.
 //!
-//! Feasibility is exactly `u ≥ 0`, which constrains ONLY `u`. Because `t` is
-//! independent of `u`, conditioning leaves `t` untouched, so the truncated
-//! moments are exactly
+//! Feasibility is `u ≥ 0` and what the rows beside `A` ask of `u` (below), which
+//! constrains ONLY `u`. Because `t` is independent of `u`, conditioning leaves `t`
+//! untouched, so the truncated moments are exactly
 //!
 //! ```text
 //! E_π[β]   = β_unc + G·(E[u] − E_untrunc[u])
@@ -48,7 +48,7 @@
 //! ```
 //!
 //! with `(E[u], Cov[u])` the first two moments of the `q`-dimensional Gaussian
-//! `N(A β_unc − b, W)` restricted to the orthant `u ≥ 0`.
+//! `N(A β_unc − b, W)` restricted to that region.
 //!
 //! # Why the two obvious answers are both wrong
 //!
@@ -85,56 +85,22 @@
 //! double-precision resolution, a bound read off `f64::EPSILON` rather than
 //! tuned.
 //!
-//! # Which rows the answer is built from
+//! # More rows than directions
 //!
-//! There is a second cut, and it is about independence rather than tightness. A
-//! shape constraint is normally imposed at every data row — a monotone survival
-//! baseline arrives as one derivative-guard row per observed exit time — so the
-//! system can carry far more rows than the coefficient block has columns, and
-//! `W = A Σ Aᵀ` is then rank-deficient by construction. Its `q × q` inverse is
-//! not a quantity double precision has.
-//!
-//! So the correction is built on a RETAINED FACE. Rows are walked in ascending
-//! standardized slack and one joins only while its constraint normal is
-//! independent enough of those already accepted for the lift `G = Σ Aᵀ W⁻¹` to
-//! be solved to the accuracy the moments are reported to; the assembled face is
-//! then checked as a whole, because per-row independence is necessary and not
-//! sufficient, and its least independent row is dropped until the check passes.
-//!
-//! The two halves of that cut cost different amounts, and it is worth being
-//! exact about which is which.
-//!
-//! * The PER-ROW floor is nearly free. A row it refuses lies within `O(θ)` of
-//!   the span of the rows already accepted, with `θ` below `5e-7` radians at
-//!   the floor, and the accepted row it is nearly parallel to has the SMALLER
-//!   standardized slack because the walk is ordered by slack — so its wall is
-//!   the binding one and the refused row imposes nothing new. The exception is
-//!   a row ANTI-parallel to an accepted one, which carries no new direction
-//!   while genuinely halving the support; that one is kept, as the far wall of
-//!   a two-sided bound, rather than dropped.
-//!
-//! * The WHOLE-FACE check is not free, and no `O(θ)` argument covers it. It
-//!   fires exactly when every row cleared the floor and the face is still worse
-//!   conditioned than any of its rows, and the direction it then drops can sit
-//!   at a genuinely resolvable angle — `pivot/diagonal = 1e-3` is `θ ≈ 0.03`
-//!   radians, not `5e-7`. What is dropped there is a real constraint, and the
-//!   reported truncation is the one carried by the retained face.
-//!
-//! That trade is deliberate and it is the honest one available. The moments are
-//! computed for a BOX in the retained coordinates; a face that kept mutually
-//! dependent rows would cut the same region along diagonals, which is a general
-//! polyhedron and not something `box_truncated_moments` computes — and the lift
-//! that carries the answer back out of those coordinates cannot be formed at
-//! all when `W` is numerically singular. The alternatives are therefore a
-//! subset-truncated posterior or none, not a subset-truncated posterior or an
-//! exact one. Which rows survived is reported (`log::debug!`) whenever the
-//! whole-face check dropped anything, so the choice is visible on the fit that
-//! made it rather than inferable from this file.
+//! A shape constraint can bring far more rows than the coefficients have directions: a
+//! derivative bound at every observed exit time, or the `2k(k − 1)` differences of a `k × k`
+//! surface that rises both ways, all of which meet where the surface is flat. `W = A Σ Aᵀ` over
+//! all of them is singular, so the coordinates `u` are as many independent rows as have a lift
+//! `G = Σ Aᵀ W⁻¹` to the accuracy the moments are reported to. Every other row the law reaches
+//! is linear in `u` up to a part without posterior spread, `a·β − b = c·u − t` with `c = a·G`,
+//! and stays as the wall `c·u ≥ t` ([`ConstrainedPosteriorCorrection::walls`]). The far side of
+//! a two-sided bound is the wall `−u_k ≥ −upper`. Without these walls the mean of a surface
+//! fitted to falling data lies outside its constraints. Neighbouring rows of a derivative bound
+//! ask nearly the same, so of many walls only those are kept that hold the moments.
 
-use gam_math::probability::{
-    normal_cdf_and_pdf, normal_logsf, signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
-    standard_normal_quantile_from_log_cdf,
-};
+use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
+use crate::estimate::ParametricColumnConditioning;
+use crate::strength_average::{AveragedCorrection, Walls};
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -149,19 +115,19 @@ fn log1mexp_of_log_removed_mass(d: f64) -> f64 {
     }
     gam_math::probability::log1mexp_positive(-d)
 }
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Zip};
-use std::sync::OnceLock;
-use rayon::prelude::*;
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
 mod boundary_mode;
 pub use boundary_mode::{BoundaryModeApproximation, BoundaryModeCertificate, BoundaryModeRefusal};
-mod cone_normalizer;
-pub use cone_normalizer::{
-    ConeCoordinateMotion, ConeDriftWeight, ConeFirstOrder, ConeNormalizer, ConeNormalizerRefusal,
-    ConePairMotion, OrthantLogMass,
-};
+mod orthant_rule;
+use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
+mod projection;
+pub use projection::ConstrainedProjectionLaw;
+mod projection_mixture;
+pub use projection_mixture::NormalMixture;
 mod cone_laplace;
+mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
     ConeRowMotion,
@@ -172,50 +138,58 @@ pub use cone_laplace::{
 /// to how the constraint rows happen to be scaled.
 ///
 /// The target is set by what the number is FOR. The cubature resolves `Δ`, the
-/// variance the truncation removes, and the reported variance is `Σ − GΔGᵀ`
-/// with the removed part never exceeding the total. A relative error `ε` in `Δ`
-/// therefore moves a reported variance by at most `ε` relative, and a reported
-/// standard error by at most `ε/2`. At `1e-3` no reported interval half-width
-/// can move in its fourth significant digit — far below the Laplace
-/// approximation's own error, and far below any resolution a credible interval
-/// carries. Demanding more is not free: the orthant integrand is unbounded at
+/// variance the truncation removes, on the scale of the variance before it, and
+/// the reported variance is `Σ − GΔGᵀ`. Where the share `v` of a variance is
+/// left, an error `ε` moves the reported variance by `ε/v` of itself and the
+/// reported standard error by half of that. At `3e-3` that is 0.15 % of an
+/// interval's width where the constraints remove little, and 1.5 % where they
+/// leave a tenth of the variance. A credible interval is not known to that
+/// resolution. Demanding more is not free: at `1e-3` a rising smooth with 101
+/// functions took 14 times as long. The orthant integrand is unbounded at
 /// the cube boundary (the second moment grows like `log 1/(1−x)`), so the
 /// quasi-Monte-Carlo rate is closer to `N⁻¹` than the `N⁻²` a bounded
 /// integrand would give, and every extra digit costs two decades of nodes.
 ///
 /// What is certified to this accuracy is the replicate STANDARD ERROR of every
-/// moment entry ([`certified_orthant_moments`]): the spread of
+/// moment entry ([`orthant_rule::certified_orthant_moments`]): the spread of
 /// [`ORTHANT_MOMENT_REPLICATES`] independently shifted lattices around their
 /// pooled estimate, measured in the same metric. That is the estimator's own
 /// error at the node count it stopped at, which is what an accuracy claim about
 /// a cubature is a statement about.
-const ORTHANT_MOMENT_RELATIVE_TOLERANCE: f64 = 1e-3;
+const ORTHANT_MOMENT_RELATIVE_TOLERANCE: f64 = 3e-3;
 
-/// Nodes per replicate lattice at the first pass. Each subsequent pass EXTENDS
-/// every replicate to twice its length — the Kronecker sequence is a prefix
-/// sequence, so refinement reuses every node already evaluated — until the
-/// replicate standard error is within [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
-/// This is a starting point rather than a budget.
-const ORTHANT_MOMENT_INITIAL_POINTS: usize = 1 << 11;
+/// Nodes per replicate lattice at the first pass. Each later pass EXTENDS every
+/// replicate, reusing every node already evaluated, until the replicate standard
+/// error is within the accuracy asked for. This is a starting point rather than a
+/// budget.
+const ORTHANT_MOMENT_INITIAL_POINTS: usize = 1 << 9;
 
 /// Number of independently shifted replicate lattices the certificate is read
 /// from. Each replicate is the same Kronecker lattice under a deterministic
 /// shift, so the replicates are distinct equidistributed point sets whose
-/// spread is the estimator's error at the current node count; eight of them
-/// give the standard error seven degrees of freedom while keeping the smallest
-/// certified run at `8 × 2^11` nodes.
-const ORTHANT_MOMENT_REPLICATES: usize = 8;
+/// spread is the estimator's error at the current node count.
+///
+/// The certificate is the LARGEST standard error over the `O(q²)` moment entries,
+/// so it reads the upper tail of a `χ` on `replicates − 1` degrees of freedom, and
+/// on seven that tail decides the node count: on the 120-row face of #979 the
+/// largest of 7380 entries reads 1.6 times the largest true standard error,
+/// which costs 2.5 times the nodes. On 31 degrees of freedom it reads 1.3 times.
+const ORTHANT_MOMENT_REPLICATES: usize = 32;
+
+/// Replicate lattices of a [`ConstrainedPosteriorJointRule`]. Fewer than the moments'
+/// own: its consumers keep one accumulator per replicate for every row they predict,
+/// and the lattice converges faster than the replicates average.
+const JOINT_RULE_REPLICATES: usize = 8;
 
 /// Total node count, over all replicates, past which the cubature refuses
 /// rather than keep doubling. The refusal names the proposal's measured
 /// efficiency, because that is what this bound is about: a proposal whose
 /// effective sample size is `e` of its nodes reaches a standard error of
 /// `ORTHANT_MOMENT_RELATIVE_TOLERANCE` in about `1/(e·ε²)` nodes, so `2^25`
-/// is where a proposal at roughly 3% efficiency certifies. The ordered,
+/// is where a proposal at roughly 0.3% efficiency certifies. The ordered,
 /// saddle-point-tilted rule runs at 25% on the hardest production face
-/// measured (#979) and certifies there in about `2^22` nodes; a face that
-/// needs more than eight times that is one whose proposal has collapsed, and
-/// a collapsed proposal is reported, not run to exhaustion. Silently reporting
+/// measured (#979); a face that needs `2^25` is one whose proposal has
+/// collapsed, and a collapsed proposal is reported, not run to exhaustion. Silently reporting
 /// the last iterate would ship an uncertified number into every interval built
 /// from the fit.
 const ORTHANT_MOMENT_MAXIMUM_POINTS: usize = 1 << 25;
@@ -237,35 +211,13 @@ pub struct ConstrainedPosteriorCorrection {
     /// `E[u] − E_untrunc[u]`, `q`: how far truncation moves the posterior mean
     /// in constraint-normal coordinates. Positive componentwise for a
     /// half-line coordinate — the posterior mean is interior even when the mode
-    /// is not — and of either sign for a coordinate that also carries an upper
-    /// limit, where the far face pulls the mean back down.
+    /// is not — and of either sign where a wall pulls the mean back down.
     pub normal_mean_shift: Array1<f64>,
     /// Indices, into the caller's constraint system, of the rows retained.
     pub rows: Vec<usize>,
-    /// Upper limit on each retained coordinate: `u_k ≤ normal_upper_limits[k]`,
-    /// with `f64::INFINITY` where the coordinate is a half-line.
-    ///
-    /// A two-sided coefficient bound `l ≤ β_j ≤ u` arrives as two rows whose
-    /// normals are exactly anti-parallel. The second carries no constraint-normal
-    /// DIRECTION the first does not already carry, so the rank filter drops it —
-    /// correctly, as a direction. It is still a constraint, and this is where it
-    /// is kept (#2523).
-    ///
-    /// `#[serde(default)]` with an empty vector reading as "every retained
-    /// coordinate is a half-line" is the encoding of a model saved before upper
-    /// limits existed, which is exactly what those models meant. Live
-    /// constructions always carry one entry per retained row.
-    ///
-    /// `+∞` is the COMMON case here — every one-sided shape or box constraint
-    /// contributes one — and JSON has no literal for it. Without an explicit
-    /// codec `serde_json` writes the entry as `null` and `Vec<f64>` then refuses
-    /// its own output on the way back in, which made every shape-constrained fit
-    /// that retains a face unloadable (#2601). `serde_extended_real::vec_f64`
-    /// makes `null` mean `+∞` in both directions; that is byte-identical to what
-    /// was already being written, so models saved before the codec existed read
-    /// back with the meaning they always had.
-    #[serde(default, with = "gam_problem::serde_extended_real::vec_f64")]
-    pub normal_upper_limits: Vec<f64>,
+    /// What the other rows the law reaches ask of the retained ones: `walls.a · u ≥ walls.b`,
+    /// beside `u ≥ 0`. A row that these leave without a say in the moments is not among them.
+    pub walls: LinearInequalityConstraints,
 }
 
 impl ConstrainedPosteriorCorrection {
@@ -388,13 +340,13 @@ impl ConstrainedPosteriorCorrection {
         let (eigenvalues, eigenvectors) = truncated_normal
             .eigh(faer::Side::Lower)
             .map_err(|error| format!("truncated constraint-normal covariance eigendecomposition: {error:?}"))?;
-        // The cubature certifies `Δ` to `ORTHANT_MOMENT_RELATIVE_TOLERANCE`
-        // relative to the PRE-TRUNCATION scale, so that same band — carried on
+        // The cubature certifies `Δ` relative to the PRE-TRUNCATION scale, so that same band — carried on
         // the largest pre-truncation variance, times the face dimension the
         // certificate is stated over — is the resolution at which an eigenvalue
         // of `C = W − Δ` can be called negative.
         let pre_truncation_scale = (0..q).fold(0.0_f64, |worst, index| worst.max(w[[index, index]]));
-        let negative_floor = -ORTHANT_MOMENT_RELATIVE_TOLERANCE * (q as f64) * pre_truncation_scale;
+        let negative_floor =
+            -ORTHANT_MOMENT_RELATIVE_TOLERANCE * (q as f64) * pre_truncation_scale;
         let mut normal_factor = Array2::<f64>::zeros((q, q));
         for index in 0..q {
             let eigenvalue = eigenvalues[index];
@@ -455,40 +407,9 @@ impl ConstrainedPosteriorCorrection {
         diagonal
     }
 
-    /// The absolute per-coefficient uncertainty this correction contributes to
-    /// `diag(Σ − GΔGᵀ)`.
-    ///
-    /// `Δ` is a cubature result, not an exact quantity: it is certified to
-    /// `ORTHANT_MOMENT_RELATIVE_TOLERANCE` relative (`certify_removed_variance`),
-    /// and `(GΔGᵀ)_ii = g_iᵀ Δ g_i` is monotone in `Δ` in the PSD order, so a
-    /// relative error `ε` in `Δ` moves the removed variance by at most
-    /// `ε · (GΔGᵀ)_ii`. That product — and NOT the floating-point backward error
-    /// of the subtraction — is the resolution at which `diag(Σ − GΔGᵀ)` can be
-    /// read.
-    ///
-    /// This accessor exists so that `ORTHANT_MOMENT_RELATIVE_TOLERANCE` is
-    /// declared once and converted into a consumer-facing allowance once. #2705
-    /// group A is fits refused because the consumer (`se_from_covariance`,
-    /// budget `16·n·eps` ≈ 1e-14 relative) and the producer (this cubature,
-    /// budget 1e-3 relative) hold two independent budgets for one number, ~11
-    /// orders apart, with nothing carrying the producer's across the boundary.
-    pub(crate) fn diagonal_uncertainty(&self) -> Array1<f64> {
-        self.removed_variance_diagonal() * ORTHANT_MOMENT_RELATIVE_TOLERANCE
-    }
-
     /// `E_π[β] = β_unc + G·(E[u] − E_untrunc[u])`.
     pub fn posterior_mean(&self, unconstrained_center: &Array1<f64>) -> Array1<f64> {
         unconstrained_center + &self.lift.dot(&self.normal_mean_shift)
-    }
-
-    /// Upper limit per retained coordinate, materializing the legacy encoding of
-    /// [`Self::normal_upper_limits`].
-    pub fn upper_limits(&self) -> Vec<f64> {
-        if self.normal_upper_limits.is_empty() {
-            vec![f64::INFINITY; self.rows.len()]
-        } else {
-            self.normal_upper_limits.clone()
-        }
     }
 }
 
@@ -533,6 +454,7 @@ impl ConePropernessEvidence {
                     ));
                 }
                 if certificate.reduced.iter().any(|value| !value.is_finite())
+                    || !certificate.minimum_rounding.is_finite()
                     || certificate
                         .copositive_minimum
                         .is_some_and(|value| !value.is_finite())
@@ -544,29 +466,13 @@ impl ConePropernessEvidence {
                 let total = |inertia: crate::cone_reduction::Inertia| {
                     inertia.positive + inertia.zero + inertia.negative
                 };
-                if total(certificate.ambient_inertia) != ambient_dimension
-                    || total(certificate.reduced_inertia) != constraint_count
+                if total(certificate.reduced_inertia) != constraint_count
                     || total(certificate.lineality_inertia)
                         != ambient_dimension.saturating_sub(constraint_count)
                 {
                     return Err(format!(
                         "cone properness inertia dimensions disagree with ambient p={ambient_dimension} and face q={constraint_count}"
                     ));
-                }
-                if certificate.ambient_inertia.positive
-                    != certificate.reduced_inertia.positive
-                        + certificate.lineality_inertia.positive
-                    || certificate.ambient_inertia.zero
-                        != certificate.reduced_inertia.zero
-                            + certificate.lineality_inertia.zero
-                    || certificate.ambient_inertia.negative
-                        != certificate.reduced_inertia.negative
-                            + certificate.lineality_inertia.negative
-                {
-                    return Err(
-                        "cone properness certificate violates Haynsworth inertia additivity"
-                            .to_string(),
-                    );
                 }
                 if certificate
                     .copositive_minimizer
@@ -631,7 +537,6 @@ impl ConePosteriorMomentDecline {
         let properness = match crate::cone_reduction::cone_properness_certificate(
             precision,
             constraints.a.view(),
-            f64::EPSILON.sqrt(),
         ) {
             Ok(certificate) => ConePropernessEvidence::Certificate(certificate),
             Err(reason) => ConePropernessEvidence::CertificationFailed { reason },
@@ -713,7 +618,35 @@ pub enum ConstrainedPosteriorMomentStatus {
     },
 }
 
-/// Persisted identity of an inequality-truncated Laplace posterior.
+/// The rows of `Aβ ≥ b` that hold one coefficient alone: `s·β_j ≥ b` as `(j, s, b)`.
+pub struct CoefficientBounds(Vec<(usize, f64, f64)>);
+
+impl CoefficientBounds {
+    pub fn of(constraints: &LinearInequalityConstraints) -> Self {
+        let alone = |(row, &bound): (ArrayView1<'_, f64>, &f64)| {
+            let mut entries = row.iter().enumerate().filter(|(_, value)| **value != 0.0);
+            match (entries.next(), entries.next()) {
+                (Some((index, value)), None) => {
+                    Some((index, value.signum(), bound / value.abs()))
+                }
+                _ => None,
+            }
+        };
+        Self(constraints.a.outer_iter().zip(&constraints.b).filter_map(alone).collect())
+    }
+
+    /// Put a coefficient that rounding left outside its bound onto it. What is non-negative
+    /// under the constraints, as a hazard is, would come out below zero.
+    pub fn hold(&self, coefficients: &mut Array1<f64>) {
+        for &(index, sign, bound) in &self.0 {
+            if sign * coefficients[index] < bound {
+                coefficients[index] = sign * bound;
+            }
+        }
+    }
+}
+
+/// Persisted identity of an inequality-constrained Laplace posterior.
 ///
 /// `mode` is always the feasible optimizer solution. When moments are
 /// available, the ambient centre and correction define the posterior-mean
@@ -740,9 +673,27 @@ pub struct ConstrainedPosteriorGeometry {
     /// `None` when no mean was published and on geometry saved before it existed.
     #[serde(default)]
     pub mode_log_likelihood: Option<f64>,
+    /// One coefficient unit of the solve, in the units of `mode`.
+    #[serde(default = "unscaled")]
+    coefficient_unit: f64,
+}
+
+fn unscaled() -> f64 {
+    1.0
 }
 
 impl ConstrainedPosteriorGeometry {
+    /// One coefficient unit of the solve this posterior comes from. The solver's
+    /// tolerances are absolute in it.
+    pub fn coefficient_unit(&self) -> f64 {
+        self.coefficient_unit
+    }
+
+    /// The violation of a unit-norm constraint row the solver accepts as feasible.
+    pub fn feasibility_tolerance(&self) -> f64 {
+        crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * self.coefficient_unit
+    }
+
     pub fn with_moments(
         constraints: LinearInequalityConstraints,
         mode: Array1<f64>,
@@ -756,6 +707,7 @@ impl ConstrainedPosteriorGeometry {
             correction,
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
         }
     }
 
@@ -771,6 +723,7 @@ impl ConstrainedPosteriorGeometry {
             correction: None,
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
         }
     }
 
@@ -793,6 +746,7 @@ impl ConstrainedPosteriorGeometry {
                 approximation,
             },
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
         }
     }
 
@@ -804,6 +758,20 @@ impl ConstrainedPosteriorGeometry {
             ConstrainedPosteriorMomentStatus::Available
             | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
             ConstrainedPosteriorMomentStatus::Declined(decline) => Some(decline),
+        }
+    }
+
+    /// Whether a constraint holds the mode: the fit without the constraints breaks one of them,
+    /// or has no optimum at all, as under the boundary-mode law.
+    pub fn holds_the_mode(&self) -> bool {
+        match &self.unconstrained_center {
+            Some(center) => {
+                self.constraints.a.dot(center).iter().zip(&self.constraints.b).any(|(at, b)| at < b)
+            }
+            None => matches!(
+                self.moment_status,
+                ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. }
+            ),
         }
     }
 
@@ -845,16 +813,32 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
-    pub(crate) fn available_parts_mut(
-        &mut self,
-    ) -> Option<(&mut Array1<f64>, Option<&mut ConstrainedPosteriorCorrection>)> {
-        match &self.moment_status {
-            ConstrainedPosteriorMomentStatus::Available => Some((
-                self.unconstrained_center.as_mut()?,
-                self.correction.as_mut(),
-            )),
-            ConstrainedPosteriorMomentStatus::Declined(_)
-            | ConstrainedPosteriorMomentStatus::BoundaryApproximation { .. } => None,
+    /// The same posterior in units `scale` times smaller. `locate` maps a coefficient
+    /// vector, by `scale` and by a shift that no constraint row reads.
+    pub(crate) fn rescale(&mut self, scale: f64, locate: impl Fn(&mut Array1<f64>)) {
+        self.coefficient_unit *= scale;
+        self.constraints.b *= scale;
+        locate(&mut self.mode);
+        if let Some(center) = self.unconstrained_center.as_mut() {
+            locate(center);
+        }
+        if let Some(correction) = self.correction.as_mut() {
+            correction.removed_normal_variance *= scale * scale;
+            correction.normal_mean_shift *= scale;
+            correction.walls.b *= scale;
+        }
+    }
+
+    /// The same posterior for the coefficients of the original columns, from the one
+    /// for the conditioned columns a standard fit solves in.
+    pub(crate) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
+        self.constraints.a = conditioning.right_multiply_by_m_inv(&self.constraints.a);
+        self.mode = conditioning.backtransform_beta(&self.mode);
+        if let Some(center) = self.unconstrained_center.as_mut() {
+            *center = conditioning.backtransform_beta(center);
+        }
+        if let Some(correction) = self.correction.as_mut() {
+            correction.lift = conditioning.left_multiply_by_m(&correction.lift);
         }
     }
 
@@ -865,14 +849,17 @@ impl ConstrainedPosteriorGeometry {
             return Ok(approximation.mean.clone());
         }
         let center = self.unconstrained_center()?;
-        Ok(self
-            .correction()?
-            .map(|correction| correction.posterior_mean(center))
-            .unwrap_or_else(|| center.clone()))
+        let mut mean = match self.correction()? {
+            Some(correction) => correction.posterior_mean(center),
+            None => center.clone(),
+        };
+        CoefficientBounds::of(&self.constraints).hold(&mut mean);
+        Ok(mean)
     }
 
-    /// The slope `Σ⁻¹(ĉ − β̂)` of the log density at the mode, for `Σ = scale·precision⁻¹`. It is
-    /// zero unless the constraints hold the mode away from the centre.
+    /// The slope of the log density that this law keeps when its Gaussian widens, for
+    /// `Σ = scale·precision⁻¹`: `Σ⁻¹(ĉ − β̂)` at the mode, which is zero unless the constraints
+    /// hold the mode away from the centre.
     pub fn slope_at_mode(
         &self,
         precision: &Array2<f64>,
@@ -899,7 +886,7 @@ impl ConstrainedPosteriorGeometry {
     /// `ĉ + C·g`. Keeping `ĉ` would flatten the density at the mode and leave the law too wide
     /// beside an active constraint.
     ///
-    /// The truncation is taken again, because a lift derived from another covariance is not a
+    /// The moments are taken again, because a lift derived from another covariance is not a
     /// projector for this one (#2705).
     pub fn under(
         &self,
@@ -927,6 +914,52 @@ impl ConstrainedPosteriorGeometry {
         let normals = ambient.dot(&self.constraints.a.t());
         let law = self.under(normals.view(), &correction.dot(slope))?;
         Ok((ambient, law))
+    }
+
+    /// What averaging over the smoothing parameters adds to `conditional`, the covariance of this
+    /// conditional law's Gaussian. `average` is given the constraints as [`Walls`], or nothing where
+    /// no draw meets one, neither of this law nor of the one that the average widens.
+    pub fn averaged_correction(
+        &self,
+        conditional: &Array2<f64>,
+        average: impl Fn(Option<&Walls>) -> Result<Option<AveragedCorrection>, String>,
+    ) -> Result<Option<AveragedCorrection>, String> {
+        let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
+        if out_of_reach(self) {
+            let Some(added) = average(None)? else {
+                return Ok(None);
+            };
+            let unmoved = Array1::zeros(conditional.nrows());
+            let widened = self.smoothing_corrected(conditional, &added.matrix, &unmoved);
+            if widened.is_ok_and(|(_, law)| out_of_reach(&law)) {
+                return Ok(Some(added));
+            }
+        }
+        average(Some(&self.walls()?))
+    }
+
+    fn walls(&self) -> Result<Walls, String> {
+        let acts_on = |column: ArrayView1<'_, f64>| column.iter().any(|entry| *entry != 0.0);
+        let constrained: Vec<bool> =
+            self.constraints.a.columns().into_iter().map(acts_on).collect();
+        let (touched, others): (Vec<usize>, Vec<usize>) =
+            (0..constrained.len()).partition(|&column| constrained[column]);
+        let face = crate::active_set::active_face(&self.mode, &self.constraints)
+            .ok_or("the constraints and their mode have different lengths")?;
+        let along = crate::active_set::free_basis_of_rows(&face.a_active.select(Axis(1), &touched))
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Array2::eye(touched.len()));
+        let moving = along.ncols();
+        let mut free = Array2::<f64>::zeros((constrained.len(), moving + others.len()));
+        for (row, &column) in along.rows().into_iter().zip(&touched) {
+            for (place, &entry) in row.iter().enumerate() {
+                free[[column, place]] = entry;
+            }
+        }
+        for (place, &column) in others.iter().enumerate() {
+            free[[column, moving + place]] = 1.0;
+        }
+        Ok(Walls { mode: self.mode.clone(), constrained, free })
     }
 
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
@@ -1021,19 +1054,23 @@ impl ConstrainedPosteriorGeometry {
             if correction.removed_normal_variance.dim() != (q, q)
                 || correction.normal_mean_shift.len() != q
                 || correction.rows.len() != q
+                || correction.walls.a.dim() != (correction.walls.b.len(), q)
             {
                 return Err(format!(
-                    "constrained posterior normal geometry is inconsistent: lift={}x{q}, removed={:?}, mean={}, rows={}",
+                    "constrained posterior normal geometry is inconsistent: lift={}x{q}, \
+                     removed={:?}, mean={}, rows={}, walls={:?} with {} bounds",
                     correction.lift.nrows(),
                     correction.removed_normal_variance.dim(),
                     correction.normal_mean_shift.len(),
-                    correction.rows.len()
+                    correction.rows.len(),
+                    correction.walls.a.dim(),
+                    correction.walls.b.len()
                 ));
             }
             let mut unique_rows = correction.rows.clone();
             unique_rows.sort_unstable();
             unique_rows.dedup();
-            if unique_rows.len() != q
+            if unique_rows.len() != correction.rows.len()
                 || unique_rows
                     .iter()
                     .any(|&row| row >= self.constraints.a.nrows())
@@ -1049,342 +1086,67 @@ impl ConstrainedPosteriorGeometry {
                 .iter()
                 .chain(correction.removed_normal_variance.iter())
                 .chain(correction.normal_mean_shift.iter())
+                .chain(&correction.walls.a)
+                .chain(&correction.walls.b)
                 .any(|value| !value.is_finite())
             {
                 return Err(
                     "constrained posterior correction contains a non-finite value".to_string()
                 );
             }
-            if !correction.normal_upper_limits.is_empty()
-                && correction.normal_upper_limits.len() != q
-            {
-                return Err(format!(
-                    "constrained posterior carries {} upper limits for {q} retained rows",
-                    correction.normal_upper_limits.len()
-                ));
-            }
-            // `+∞` is the half-line coordinate and is admissible; anything at or
-            // below the wall would make the retained region empty.
-            if correction
-                .normal_upper_limits
-                .iter()
-                .any(|limit| !(*limit > 0.0))
-            {
-                return Err(format!(
-                    "constrained posterior upper limits must be positive, got {:?}",
-                    correction.normal_upper_limits
-                ));
-            }
         }
         Ok(())
     }
 }
 
-/// Every scalar projection `cᵀβ` of one inequality-truncated Gaussian posterior,
-/// prepared once and read for many contrasts.
+/// One low-discrepancy rule over the coordinates and the tangent of an inequality-truncated
+/// Gaussian, served a replicate lattice at a time (#2679). It integrates a nonlinear functional
+/// of `β` over that law.
 ///
-/// `ambient_covariance` is the pre-truncation covariance `Σ` in the active
-/// coefficient frame and a contrast `c` defines the scalar `cᵀβ`. The
-/// decomposition in this module makes the projection
+/// The moment-matched normal has an error no work removes, since the image of a truncated law
+/// is not normal, and it puts mass outside the constraints. A Gaussian tensor rule inside every
+/// node of the truncated cubature is exact and costs the product of both node counts at each
+/// evaluation point.
 ///
-/// ```text
-/// cᵀβ = cᵀβ_unc + cᵀt + (Gᵀc)ᵀ(u - E_untrunc[u]),
-/// ```
+/// This rule has dimension `q + tangent_dimension`. Its first `q` coordinates run the map, tilt
+/// and weights of the module's own cubature, so at equal node counts a replicate has the
+/// `u`-marginal of that replicate of the certified moments, bit for bit. The others carry
+/// standard normals for the tangent, without the accuracy a Gauss–Hermite tensor rule has on a
+/// smooth integrand.
 ///
-/// where `cᵀt` is an independent scalar Gaussian and `u` is the retained
-/// orthant-truncated Gaussian. An interval therefore comes from the quantiles
-/// of that convolution, not from `posterior_mean ± z·posterior_sd`.
-///
-/// Only `c` varies between the rows of a prediction. The centre, the retained
-/// normals' centre, covariance and walls, and the certified cubature over `u`
-/// are properties of the fit — and the cubature's certificate is decided on
-/// the replicates' spread in the moments of `u`, not on any contrast, so the
-/// node set that certifies one row is the node set every row reads. It is built
-/// once, on the first contrast that needs it; a law that rebuilt it per row paid
-/// a million-node cubature for every prediction row.
-pub struct ConstrainedProjectionLaw<'a> {
-    ambient_covariance: &'a Array2<f64>,
-    unconstrained_center: &'a Array1<f64>,
-    /// `max_i |Σ_ii|`, the scale the ambient-variance floor is stated in.
-    covariance_scale: f64,
-    truncation: Option<ProjectionTruncation<'a>>,
-}
-
-/// The retained constraint-normal coordinates `u` of a truncated law.
-struct ProjectionTruncation<'a> {
-    correction: &'a ConstrainedPosteriorCorrection,
-    normal_center: Array1<f64>,
-    normal_covariance: Array2<f64>,
-    upper_limits: Vec<f64>,
-    nodes: OnceLock<Result<NormalNodes, String>>,
-}
-
-/// The decomposition of one projection, in one place: the equal-tailed interval
-/// reads it, and it is exactly the kind of derivation that is individually
-/// reasonable and quietly different when written twice (#2385).
-struct ProjectionDecomposition {
-    ambient_mean: f64,
-    ambient_variance: f64,
-    /// `None` exactly when the geometry carries no correction: the truncation
-    /// is invisible at f64 resolution and the projection is the ambient normal.
-    truncated: Option<TruncatedProjection>,
-}
-
-struct TruncatedProjection {
-    /// `E_π[cᵀβ]`.
-    posterior_mean: f64,
-    /// `Gᵀc`: how a displacement of `u` moves the projection.
-    projection_lift: Array1<f64>,
-    /// `Var(cᵀt)`, the tangent component that stays Gaussian and independent of
-    /// `u`. Exactly zero when `c` is carried entirely by the retained
-    /// constraint normals, which is the case a product cone on one block gives.
-    residual_variance: f64,
-}
-
-impl<'a> ConstrainedProjectionLaw<'a> {
-    pub fn new(
-        ambient_covariance: &'a Array2<f64>,
-        geometry: &'a ConstrainedPosteriorGeometry,
-    ) -> Result<Self, String> {
-        let p = ambient_covariance.nrows();
-        if ambient_covariance.ncols() != p {
-            return Err(format!(
-                "constrained projection needs a square ambient covariance, got {:?}",
-                ambient_covariance.dim()
-            ));
-        }
-        geometry.validate_for_dimension(p)?;
-        if ambient_covariance.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "constrained projection received a non-finite covariance or contrast".to_string(),
-            );
-        }
-        let unconstrained_center = geometry.unconstrained_center()?;
-        let covariance_scale = ambient_covariance
-            .diag()
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0, f64::max);
-        let truncation = match geometry.correction()? {
-            None => None,
-            Some(correction) => {
-                let q = correction.rows.len();
-                let mut normal_center = Array1::<f64>::zeros(q);
-                let mut normal_covariance = Array2::<f64>::zeros((q, q));
-                let mut sigma_a = Array2::<f64>::zeros((p, q));
-                for (position, &row) in correction.rows.iter().enumerate() {
-                    let a = geometry.constraints.a.row(row);
-                    normal_center[position] =
-                        a.dot(unconstrained_center) - geometry.constraints.b[row];
-                    sigma_a
-                        .column_mut(position)
-                        .assign(&ambient_covariance.dot(&a));
-                }
-                for i in 0..q {
-                    let ai = geometry.constraints.a.row(correction.rows[i]);
-                    for j in 0..=i {
-                        let value = ai.dot(&sigma_a.column(j));
-                        normal_covariance[[i, j]] = value;
-                        normal_covariance[[j, i]] = value;
-                    }
-                }
-                let upper_limits = correction.upper_limits();
-                if upper_limits.len() != q {
-                    return Err(format!(
-                        "constrained projection: {q} retained rows carry {} upper limits",
-                        upper_limits.len()
-                    ));
-                }
-                Some(ProjectionTruncation {
-                    correction,
-                    normal_center,
-                    normal_covariance,
-                    upper_limits,
-                    nodes: OnceLock::new(),
-                })
-            }
-        };
-        Ok(Self {
-            ambient_covariance,
-            unconstrained_center,
-            covariance_scale,
-            truncation,
-        })
-    }
-
-    fn decompose(&self, contrast: ArrayView1<'_, f64>) -> Result<ProjectionDecomposition, String> {
-        let p = self.ambient_covariance.nrows();
-        if contrast.len() != p {
-            return Err(format!(
-                "constrained projection needs a {p}x{p} ambient covariance, got {:?}",
-                self.ambient_covariance.dim()
-            ));
-        }
-        if contrast.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "constrained projection received a non-finite covariance or contrast".to_string(),
-            );
-        }
-
-        let ambient_mean = contrast.dot(self.unconstrained_center);
-        let sigma_c = self.ambient_covariance.dot(&contrast);
-        let ambient_variance = contrast.dot(&sigma_c);
-        let contrast_scale = contrast.dot(&contrast);
-        let variance_floor =
-            (p.max(1) as f64) * f64::EPSILON * self.covariance_scale * contrast_scale;
-        if ambient_variance < -variance_floor || !ambient_variance.is_finite() {
-            return Err(format!(
-                "constrained projection has invalid ambient variance {ambient_variance:.6e}"
-            ));
-        }
-        let ambient_variance = ambient_variance.max(0.0);
-
-        let Some(truncation) = &self.truncation else {
-            return Ok(ProjectionDecomposition {
-                ambient_mean,
-                ambient_variance,
-                truncated: None,
-            });
-        };
-        let q = truncation.normal_center.len();
-        let correction = truncation.correction;
-        let projection_lift = correction.lift.t().dot(&contrast);
-        let normal_component_variance =
-            projection_lift.dot(&truncation.normal_covariance.dot(&projection_lift));
-        let residual_variance = ambient_variance - normal_component_variance;
-        // Both variances are rounded quadratic forms of one quantity. `cᵀ(Σc)` is two
-        // `p`-term inner products, within `γ_{2p}·|c|ᵀ|Σ||c|`; `lᵀ(Wl)` is two `q`-term
-        // ones on a lift `l = Gᵀc` that is itself a `p`-term inner product per entry,
-        // whose rounding enters the square twice, within `γ_{2q + 2p}·|l|ᵀ|W||l|`. A
-        // contrast carried entirely by the retained normals differs by no more than
-        // that, and the gam#3229 fixture measured such a lift at `1 − ulp` with a
-        // residual `1.5e-16` against the former `p·ε·max = 1.47e-16` floor, which
-        // sent an exact half-normal node through the orthant cubature.
-        let abs_ambient = {
-            let abs_contrast = contrast.mapv(f64::abs);
-            abs_contrast.dot(&self.ambient_covariance.mapv(f64::abs).dot(&abs_contrast))
-        };
-        let abs_normal = {
-            let abs_lift = projection_lift.mapv(f64::abs);
-            abs_lift.dot(&truncation.normal_covariance.mapv(f64::abs).dot(&abs_lift))
-        };
-        let residual_floor = gam_linalg::roundoff::accumulation_growth(2 * p) * abs_ambient
-            + gam_linalg::roundoff::accumulation_growth(2 * q + 2 * p) * abs_normal;
-        if residual_variance < -residual_floor || !residual_variance.is_finite() {
-            return Err(format!(
-                "constrained projection decomposition produced residual variance \
-                 {residual_variance:.6e} from ambient {ambient_variance:.6e}"
-            ));
-        }
-        // The residual is a difference of two roundings of one variance, known
-        // only to `residual_floor` on EITHER side of zero. A contrast carried
-        // entirely by the retained normals can land a few ulps above zero (a
-        // one-row lift `σ²/√σ²/√σ²` rounds to `1 − ulp` at some `σ²`), and a
-        // positive roundoff residual would send its exact closed-form law
-        // through the certified orthant nodes instead (#3229).
-        let residual_variance = if residual_variance <= residual_floor {
-            0.0
-        } else {
-            residual_variance
-        };
-        let posterior_mean = ambient_mean + projection_lift.dot(&correction.normal_mean_shift);
-        Ok(ProjectionDecomposition {
-            ambient_mean,
-            ambient_variance,
-            truncated: Some(TruncatedProjection {
-                posterior_mean,
-                projection_lift,
-                residual_variance,
-            }),
-        })
-    }
-}
-
-/// A single low-discrepancy rule over the constraint-normal AND tangent
-/// coordinates of an inequality-truncated Gaussian, served one replicate lattice
-/// at a time.
-///
-/// Why this exists (#2679). A consumer that integrates a nonlinear functional
-/// of `β` over this posterior has, until now, had two options, and both are
-/// wrong for a different reason:
-///
-/// * Integrate the moment-matched NORMAL. Its error is a FLOOR — the
-///   pushforward of a cone-truncated joint is not normal for `q > 1`, so
-///   matching two moments cannot be improved by any amount of extra work — and
-///   it puts a measurable fraction of its mass outside the cone.
-/// * Nest a Gaussian tensor rule inside every node of the truncated cubature.
-///   That is exact, and it costs `nodes × outer × inner` evaluations per
-///   evaluation point, which is not a production integration rule.
-///
-/// This is the third option: ONE rule in dimension `q + tangent_dimension`. The
-/// first `q` lattice coordinates run the same separation-of-variables map, tilt
-/// and weighting the module's own cubature uses — so the `u`-marginal of a
-/// replicate is bit-identical to that replicate of the certified moments at equal
-/// node counts — and the remaining coordinates carry standard normals for the
-/// tangent. The per-evaluation-point cost is the node count, with no factor of
-/// the cubature's node count in it.
-///
-/// The price is real and is the caller's to gate: a lattice rule on the smooth
-/// tangent block does not have the spectral accuracy of the Gauss-Hermite tensor
-/// rule it replaces, and a consumer must measure itself against a reference built
-/// from the DENSITY rather than from this rule. What the rule supplies for its
-/// consumer's own certificate is its replicates (#2917). Every replicate is the
-/// lattice under its own deterministic shift, and the Kronecker sequence is a
-/// prefix sequence, so a consumer extends each replicate from `N` to `2N` nodes by
-/// visiting `N..2N` alone and certifies its integrand on the spread of the
-/// replicate estimates at the node count it stopped at, as the module's own
-/// moments are certified. Comparing consecutive doublings of one lattice cannot
-/// see bias, which is why this module retired that rule.
+/// A consumer certifies its integrand on the spread of the replicates (#2917). Each is the
+/// lattice under a deterministic shift of its own and a prefix sequence, so it grows from `N`
+/// to `2N` nodes by visiting `N..2N` alone. Comparing consecutive doublings of one lattice
+/// cannot see its bias.
 pub struct ConstrainedPosteriorJointRule {
     rule: OrthantRule,
 }
 
 impl ConstrainedPosteriorJointRule {
+    /// The rule of a law with these constraint normals and `tangent_dimension`
+    /// independent standard-normal coordinates. With no constraint normal the law
+    /// is an ordinary Gaussian: every node has unit weight and only its tangent
+    /// coordinates.
     pub fn new(
         normal_center: &Array1<f64>,
         normal_covariance: &Array2<f64>,
-        upper_limits: &[f64],
+        walls: &LinearInequalityConstraints,
         tangent_dimension: usize,
     ) -> Result<Self, String> {
-        let q = normal_center.len();
-        if q == 0 {
-            return Err("joint constrained cubature needs at least one constraint normal".to_string());
-        }
-        if normal_covariance.dim() != (q, q) || upper_limits.len() != q {
-            return Err(format!(
-                "joint constrained cubature geometry mismatch: centre={q}, covariance={:?}, \
-                 upper limits={}",
-                normal_covariance.dim(),
-                upper_limits.len()
-            ));
-        }
-        if upper_limits.iter().any(|limit| !(*limit > 0.0)) {
-            return Err(format!(
-                "joint constrained cubature: every upper limit must sit strictly above its wall, \
-                 got {upper_limits:?}"
-            ));
-        }
-        Ok(Self {
-            rule: OrthantRule::new(normal_center, upper_limits, normal_covariance, tangent_dimension)?,
-        })
+        let rule = OrthantRule::with_tangent(
+            normal_center,
+            walls,
+            normal_covariance,
+            tangent_dimension,
+            JOINT_RULE_REPLICATES,
+        )?;
+        Ok(Self { rule })
     }
 
     /// Independently shifted replicate lattices the rule carries. A certificate
     /// read from their spread has one degree of freedom fewer.
     pub fn replicates(&self) -> usize {
-        ORTHANT_MOMENT_REPLICATES
-    }
-
-    /// Nodes per replicate at a certified consumer's first pass: a starting point,
-    /// not a budget.
-    pub fn initial_points(&self) -> usize {
-        ORTHANT_MOMENT_INITIAL_POINTS
-    }
-
-    /// Nodes over all replicates past which a certified consumer refuses rather
-    /// than keep doubling, as the module's own moments do.
-    pub fn maximum_points(&self) -> usize {
-        ORTHANT_MOMENT_MAXIMUM_POINTS
+        self.rule.replicates()
     }
 
     /// The relative accuracy the law's constraint-normal moments are certified to.
@@ -1397,8 +1159,8 @@ impl ConstrainedPosteriorJointRule {
     /// Visit nodes `first..last` of replicate lattice `replicate`.
     ///
     /// Each visit hands over the node's UNNORMALIZED log weight, its
-    /// constraint-normal coordinates `u = Aβ − b` on the retained rows — inside
-    /// `[0, upper]` by construction, so a consumer puts exactly zero mass on
+    /// constraint-normal coordinates `u = Aβ − b` on the retained rows — non-negative
+    /// and inside the walls by construction, so a consumer puts no mass on
     /// coefficient vectors the fit excluded — and its `tangent_dimension`
     /// independent standard-normal coordinates. A node whose feasible mass
     /// underflowed is not visited. The first error `visit` returns is returned, and
@@ -1408,170 +1170,19 @@ impl ConstrainedPosteriorJointRule {
         replicate: usize,
         first: usize,
         last: usize,
-        visit: impl FnMut(f64, &Array1<f64>, &[f64]) -> Result<(), String>,
+        mut visit: impl FnMut(f64, &Array1<f64>, &[f64]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut visitor = JointNodeVisitor { visit, error: None };
-        self.rule.accumulate(&mut visitor, replicate, first, last)?;
-        visitor.error.map_or(Ok(()), Err)
-    }
-}
-
-/// Sink that hands each node of the joint rule to a caller's closure.
-struct JointNodeVisitor<F> {
-    visit: F,
-    /// The first error the closure returned. No node after it is visited.
-    error: Option<String>,
-}
-
-impl<F: FnMut(f64, &Array1<f64>, &[f64]) -> Result<(), String>> OrthantNodeSink
-    for JointNodeVisitor<F>
-{
-    fn push(&mut self, log_weight: f64, point: &Array1<f64>) {
-        self.push_joint(log_weight, point, &[]);
-    }
-
-    fn push_joint(&mut self, log_weight: f64, point: &Array1<f64>, tangent: &[f64]) {
-        if self.error.is_none()
-            && let Err(error) = (self.visit)(log_weight, point, tangent)
-        {
-            self.error = Some(error);
-        }
-    }
-}
-
-/// Equal-tailed interval for one linear projection of an inequality-truncated
-/// Gaussian posterior.
-///
-/// `ambient_covariance` is the pre-truncation covariance `Σ` in the active
-/// coefficient frame and `contrast` defines the scalar `cᵀβ`.  The affine
-/// shift of a saved coefficient gauge is deliberately not accepted here:
-/// callers add that deterministic shift to both returned endpoints. A caller
-/// with many contrasts of one law prepares a [`ConstrainedProjectionLaw`] once
-/// and reads [`ConstrainedProjectionLaw::equal_tailed_intervals`].
-pub fn constrained_projection_equal_tailed_interval(
-    ambient_covariance: &Array2<f64>,
-    geometry: &ConstrainedPosteriorGeometry,
-    contrast: &Array1<f64>,
-    level: f64,
-) -> Result<(f64, f64), String> {
-    let intervals = ConstrainedProjectionLaw::new(ambient_covariance, geometry)?
-        .equal_tailed_intervals(contrast.view().insert_axis(ndarray::Axis(0)), level)?;
-    Ok(intervals[0])
-}
-
-impl ProjectionTruncation<'_> {
-    /// The certified node set over `u`, built on first use and shared by every
-    /// contrast after it.
-    fn certified_nodes(&self) -> Result<&NormalNodes, String> {
-        self.nodes
-            .get_or_init(|| {
-                NormalNodes::certified(&self.normal_center, &self.normal_covariance, &self.upper_limits)
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-}
-
-impl ConstrainedProjectionLaw<'_> {
-
-    /// Equal-tailed intervals for the projections `contrasts.row(r)ᵀβ`, one per
-    /// row, at `level`.
-    ///
-    /// The quantiles of every row whose projection keeps a tangent residual are
-    /// settled together against the one cached node set
-    /// (`settle_mixture_quantiles`).
-    pub fn equal_tailed_intervals(
-        &self,
-        contrasts: ArrayView2<'_, f64>,
-        level: f64,
-    ) -> Result<Vec<(f64, f64)>, String> {
-        if !(level.is_finite() && level > 0.0 && level < 1.0) {
-            return Err(format!(
-                "constrained projection interval level must lie in (0, 1), got {level}"
-            ));
-        }
-        let alpha = 0.5 * (1.0 - level);
-        let z = standard_normal_quantile(1.0 - alpha)
-            .map_err(|error| format!("constrained projection normal quantile: {error}"))?;
-        let mut intervals = vec![(f64::NAN, f64::NAN); contrasts.nrows()];
-        let mut mixtures = Vec::new();
-        for (row, contrast) in contrasts.outer_iter().enumerate() {
-            let decomposition = self.decompose(contrast)?;
-            let ambient_mean = decomposition.ambient_mean;
-            let ambient_variance = decomposition.ambient_variance;
-            let Some(truncated) = decomposition.truncated else {
-                let sd = ambient_variance.sqrt();
-                intervals[row] = (ambient_mean - z * sd, ambient_mean + z * sd);
-                continue;
-            };
-            let truncation = self
-                .truncation
-                .as_ref()
-                .expect("a truncated decomposition comes from a truncated law");
-            let TruncatedProjection {
-                posterior_mean,
-                projection_lift,
-                residual_variance,
-            } = truncated;
-            if truncation.normal_center.len() == 1
-                && residual_variance == 0.0
-                && projection_lift[0] != 0.0
-            {
-                let scalar_quantile = |probability: f64| -> Result<f64, String> {
-                    let normal_probability = if projection_lift[0] > 0.0 {
-                        probability
-                    } else {
-                        1.0 - probability
-                    };
-                    let value = scalar_truncated_quantile(
-                        truncation.normal_center[0],
-                        truncation.normal_covariance[[0, 0]],
-                        truncation.upper_limits[0],
-                        normal_probability,
-                    )?;
-                    Ok(ambient_mean + projection_lift[0] * (value - truncation.normal_center[0]))
-                };
-                intervals[row] = (scalar_quantile(alpha)?, scalar_quantile(1.0 - alpha)?);
-                continue;
+        let mut point = Array1::<f64>::zeros(self.rule.dimension());
+        self.rule.for_each_block(replicate, first, last, |block| {
+            for (node, &log_weight) in block.log_weight().iter().enumerate() {
+                if log_weight == f64::NEG_INFINITY {
+                    continue;
+                }
+                point.assign(&block.point().column(node));
+                visit(log_weight, &point, &block.tangent().column(node).to_vec())?;
             }
-            let nodes = truncation.certified_nodes()?;
-            if residual_variance == 0.0 {
-                intervals[row] = nodes.step_quantiles(&projection_lift, ambient_mean, alpha);
-                continue;
-            }
-            // Start each quantile at the moment-matched normal's, the point the
-            // Newton iteration then corrects.
-            let residual_sd = residual_variance.sqrt();
-            let scale = ambient_variance.sqrt().max(residual_sd);
-            let spread = (projection_lift.dot(&nodes.covariance.dot(&projection_lift))
-                + residual_variance)
-                .sqrt();
-            mixtures.push(MixtureProjection {
-                row,
-                ambient_mean,
-                projection_lift,
-                residual_sd,
-                quantiles: [
-                    MixtureQuantile::new(alpha, posterior_mean - z * spread, scale),
-                    MixtureQuantile::new(1.0 - alpha, posterior_mean + z * spread, scale),
-                ],
-            });
-        }
-        if !mixtures.is_empty() {
-            let truncation = self
-                .truncation
-                .as_ref()
-                .expect("a mixture projection comes from a truncated law");
-            settle_mixture_quantiles(truncation.certified_nodes()?, &mut mixtures)?;
-            for mixture in &mixtures {
-                let [lower, upper] = &mixture.quantiles;
-                intervals[mixture.row] = (
-                    lower.value.expect("settled quantile"),
-                    upper.value.expect("settled quantile"),
-                );
-            }
-        }
-        Ok(intervals)
+            Ok(())
+        })
     }
 }
 
@@ -1643,9 +1254,9 @@ fn scalar_truncated_quantile(
 /// * `unconstrained_center` — `β_unc = β̂ − Σ·∇ℓ_p(β̂)`.
 /// * `constraints` — `A β ≥ b`.
 ///
-/// `None` is returned when every row's standardized slack exceeds the
-/// resolution horizon, which includes the case of a fit whose constraints are
-/// all inactive. Callers must then report `Σ` unchanged, bit for bit.
+/// `None` is returned when no row is within reach of a draw, which
+/// includes the case of a fit whose constraints are all inactive. Callers must then
+/// report `Σ` unchanged, bit for bit.
 pub fn constrained_posterior_correction_from_covariance(
     covariance: &Array2<f64>,
     unconstrained_center: &Array1<f64>,
@@ -1681,815 +1292,296 @@ pub fn constrained_posterior_correction(
     unconstrained_center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
-    let p = sigma_times_constraint_transpose.nrows();
-    if sigma_times_constraint_transpose.ncols() != constraints.a.nrows() {
-        return Err(format!(
-            "constrained posterior correction: the constraint system has {} rows but \
-             Sigma·Aᵀ has {} columns",
-            constraints.a.nrows(),
-            sigma_times_constraint_transpose.ncols()
-        ));
-    }
-    if unconstrained_center.len() != p {
-        return Err(format!(
-            "constrained posterior correction: Sigma·Aᵀ has {p} rows but the centre has \
-             length {}",
-            unconstrained_center.len()
-        ));
-    }
-    if constraints.a.ncols() != p {
-        return Err(format!(
-            "constrained posterior correction: Sigma·Aᵀ has {p} rows but the constraint \
-             system has {} columns",
-            constraints.a.ncols()
-        ));
-    }
-
-    let (mut candidates, mut slack_rows) = constraint_face_candidates(
+    let mut rows = constraint_face_candidates(
         sigma_times_constraint_transpose,
         unconstrained_center,
         constraints,
     )?;
-    // A row far inside its wall under the UNTRUNCATED Gaussian is not far inside
-    // it under the truncated one: moving the binding rows' coordinates to their
-    // truncated means carries every row correlated with them along. So the rows
-    // left out are judged again at the mean the truncation produced, and one it
-    // brought within reach of its wall joins the face.
-    //
-    // The judgement is exact. A Gaussian truncated to a convex set concentrates at
-    // least as tightly as the Gaussian itself, `P(aᵀβ ≤ E[aᵀβ] − t·sd) ≤ e^{−t²/2}`
-    // with `sd` the untruncated deviation, so a row whose truncated mean clears its
-    // wall by `√(−2 ln ε)` deviations removes less than `ε` of the mass and moves
-    // no moment at double precision. The candidate set only grows, so the loop ends.
-    let clearance = (-2.0 * f64::EPSILON.ln()).sqrt();
-    loop {
-        let Some(correction) =
-            correction_over_candidates(&candidates, unconstrained_center, constraints)?
-        else {
+    if rows.first().is_some_and(|(_, slack, _)| *slack < 0.0) {
+        measure_from_mode(&mut rows, unconstrained_center, constraints)?;
+    }
+    within_reach(rows, |near, others| {
+        let Some(face) = retained_face(near, constraints)? else {
             return Ok(None);
         };
-        let mean = unconstrained_center + &correction.lift.dot(&correction.normal_mean_shift);
-        let (reached, clear): (Vec<_>, Vec<_>) =
-            slack_rows.into_iter().partition(|(row_index, _, sigma_row)| {
-                let row = constraints.a.row(*row_index);
-                let slack = row.dot(&mean) - constraints.b[*row_index];
-                !(slack >= clearance * row.dot(sigma_row).sqrt())
-            });
-        if reached.is_empty() {
-            return Ok(Some(correction));
-        }
-        log::debug!(
-            "[CONSTRAINED-FACE] the truncation of {} candidate row(s) carried {} further row(s) \
-             to their walls; rebuilding the face with them",
-            candidates.len(),
-            reached.len()
-        );
-        candidates.extend(reached);
-        candidates.sort_by(by_standardized_slack);
-        slack_rows = clear;
-    }
-}
-
-/// The correction of the posterior truncated by `candidates` alone, `None` when
-/// there are none.
-fn correction_over_candidates(
-    candidates: &[(usize, f64, Array1<f64>)],
-    unconstrained_center: &Array1<f64>,
-    constraints: &LinearInequalityConstraints,
-) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-
-    // The retention floor is the accuracy the retained face must deliver, and
-    // it asks for exactly the accuracy this module reports its moments to. It
-    // is necessary and not sufficient (see [`assemble_retained_face`]), so when
-    // the assembled face's lift misses the identity that defines it, a row has
-    // to come out and the face has to be rebuilt.
-    //
-    // THE LADDER IS INDEXED BY THE FACE, NOT BY A FLOOR (#2714). Two rules have
-    // been tried here and both failed for the same underlying reason — the
-    // quantity being searched over was a real number that only stands in for
-    // the face:
-    //
-    // 1. `demanded_accuracy /= departure/tolerance` read its step size off the
-    //    PER-ROW error model `departure ≈ ε·diagonal/pivot`, which holds only
-    //    when the face is no worse conditioned than its worst row — i.e. never,
-    //    in the only case the ladder runs in. One pass could carry the floor
-    //    from `1e-3` past every intermediate face to below `f64::EPSILON`.
-    //
-    // 2. Stepping to `max_r d_r`, with `d_r = (k+1)·ε·diagonal_r/pivot_r` the
-    //    floor at which accepted row `r` drops, is exact in real arithmetic —
-    //    the test becomes `pivot > pivot` — and is NOT exact in floating point.
-    //    `d_r` is a rounded quotient and the retention test recomputes
-    //    `(k+1)·ε·diagonal_r/d_r`, a second rounded quotient; that round trip
-    //    lands strictly below `pivot_r` for about 5% of `(k, diagonal, pivot)`
-    //    triples, so the row the step was aimed at is retained, the rebuilt
-    //    face is bit-identical, `max_r d_r` recomputes to the value it already
-    //    has, and the walk stops descending. Inverting a floating-point
-    //    comparison to name the next face cannot be made reliable by rounding
-    //    the quotient the other way either: the retention test is the
-    //    definition of the face, and only the test can decide it.
-    //
-    // So the walk carries the face itself. A rejected face names the accepted
-    // row whose `pivot/diagonal` is smallest — the most nearly dependent one,
-    // which is both the row rule 2 was trying to reach and the row that
-    // contributes least constraint information — and that row is EXCLUDED by
-    // index, together with any opposite face folded into it, before the face is
-    // rebuilt at the unchanged floor. What leaves is a DIRECTION, not a row:
-    // promoting an excluded row's anti-parallel partner in its place would
-    // report the slacker of two walls as a one-sided bound.
-    //
-    // Termination is now structural rather than numerical. The excluded set
-    // gains at least one row per pass, never re-adds one (an excluded row is
-    // skipped before it can be accepted or folded), and is a subset of the
-    // candidates — so there are at most `candidates.len()` passes; the first
-    // unexcluded row always clears the floor (`accepted = 0` makes
-    // `pivot = diagonal` and the floor `ε·diagonal/1e-3`), so a nonempty
-    // unexcluded set always yields a nonempty face; and the last such face is a
-    // single row, whose `1×1` lift is exact and whose departure gate cannot
-    // fail. No float comparison is inverted anywhere on that argument.
-    //
-    // Excluding at the UNCHANGED floor is also strictly less lossy than rule 2,
-    // which tightened the floor for every surviving row as a side effect of
-    // dropping one. Every face rule 2 could reach is still reachable here — run
-    // the walk excluding precisely the rows that floor rejected, and each
-    // surviving row clears the looser floor a fortiori — while faces that only
-    // a tighter floor would have destroyed are kept.
-    let demanded_accuracy = ORTHANT_MOMENT_RELATIVE_TOLERANCE;
-    let mut first_pass = true;
-    let mut faces_tried = 0usize;
-    let mut ladder: Vec<LadderRung> = Vec::new();
-    let mut excluded: Vec<usize> = Vec::new();
-    let mut last_refused: Option<RefusedFace> = None;
-    while excluded.len() <= candidates.len() {
-        let Some(face) = assemble_retained_face(
-            candidates,
-            demanded_accuracy,
-            constraints,
-            unconstrained_center,
-            &excluded,
-        )?
-        else {
-            if first_pass {
-                return Ok(None);
-            }
-            report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-            return Err(format!(
-                "no constraint face survives the accuracy its own lift must deliver: excluding \
-                 {} of {} candidate row(s) at the retention floor {demanded_accuracy:.3e} left \
-                 no retained row after {faces_tried} face(s){}",
-                excluded.len(),
-                candidates.len(),
-                render_ladder(&ladder, candidates.len())
-            ));
-        };
-        first_pass = false;
-        faces_tried += 1;
-        // `G = Σ Aᵀ W⁻¹` solved through the factor built above, one column of
-        // `Gᵀ` at a time: `W Gᵀ_col = (Σ Aᵀ)ᵀ_col`.
-        let lift = cholesky_solve_right(&face.factor, &face.sigma_at)?;
-        let departure = lift_identity_departure(&lift, constraints, &face.rows)?;
-        ladder.push(LadderRung {
-            excluded: excluded.len(),
-            retained: face.rows.len(),
-            departure,
-        });
-        if departure > ORTHANT_MOMENT_RELATIVE_TOLERANCE {
-            last_refused = Some(RefusedFace {
-                rows: face.rows.clone(),
-                w: face.w.clone(),
-            });
-            if face.rows.len() == 1 {
-                report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-                return Err(format!(
-                    "a single retained constraint row still misses the identity that defines \
-                     its lift: max|A G - I| = {departure:.6e} exceeds \
-                     {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}, which one row cannot be \
-                     ill-conditioned enough to cause{}",
-                    render_ladder(&ladder, candidates.len())
-                ));
-            }
-            // Drop the most nearly dependent accepted DIRECTION — that row and
-            // any opposite face folded into it — and rebuild. A face with two
-            // or more rows always names one, so the empty case is a statement
-            // about `assemble_retained_face`, not a fallback.
-            if face.least_independent_direction.is_empty() {
-                report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-                return Err(format!(
-                    "the constraint face misses the identity that defines its lift \
-                     (max|A G - I| = {departure:.6e} against \
-                     {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}) over {} retained row(s), and \
-                     names no least-independent direction to drop, after {faces_tried} \
-                     face(s){}",
-                    face.rows.len(),
-                    render_ladder(&ladder, candidates.len())
-                ));
-            }
-            excluded.extend_from_slice(&face.least_independent_direction);
-            continue;
-        }
-
-        let q = face.rows.len();
-        let mut normal_center = Array1::<f64>::zeros(q);
-        for (position, &row_index) in face.rows.iter().enumerate() {
-            normal_center[position] =
-                constraints.a.row(row_index).dot(unconstrained_center) - constraints.b[row_index];
-        }
-
-        let (normal_mean, normal_covariance) =
-            box_truncated_moments(&normal_center, &face.upper, &face.w)?;
-
-        let mut removed = &face.w - &normal_covariance;
+        let walls = walls_on_face(&face, near, unconstrained_center, constraints)?;
+        let normal_center = constraints.a.select(Axis(0), &face.rows).dot(unconstrained_center)
+            - constraints.b.select(Axis(0), &face.rows);
+        let walls = holding_walls(&normal_center, walls, &face.w)?;
+        let (mean, covariance) = truncated_moments(&normal_center, &walls, &face.w)?;
+        let mut removed = &face.w - &covariance;
         gam_linalg::matrix::symmetrize_in_place(&mut removed);
         certify_removed_variance(&removed, &face.w)?;
-
-        if !excluded.is_empty() {
-            // The walk ran, so the reported truncation is carried by a SUBSET
-            // of the rows the user asked for. That is a fact about the answer,
-            // not about the solve — the dropped rows are within `O(θ)` of the
-            // span of the retained ones, but "within `O(θ)`" is a claim the
-            // reader is entitled to see stated on their own fit.
-            log::debug!(
-                "[CONSTRAINED-FACE] {} of {} candidate constraint row(s) retained after \
-                 dropping {} nearly dependent direction(s) over {faces_tried} face(s); the \
-                 retained lift satisfies its identity to {departure:.3e}",
-                face.rows.len(),
-                candidates.len(),
-                excluded.len()
-            );
-        }
-
-        return Ok(Some(ConstrainedPosteriorCorrection {
-            lift,
+        let correction = ConstrainedPosteriorCorrection {
+            lift: face.lift,
             removed_normal_variance: removed,
-            normal_mean_shift: normal_mean - normal_center,
+            normal_mean_shift: mean - normal_center,
             rows: face.rows,
-            normal_upper_limits: face.upper,
-        }));
-    }
-    report_terminal_refusal(last_refused.as_ref(), &ladder, excluded.len());
-    Err(format!(
-        "the constraint-normal lift never reached the accuracy it is certified to: \
-         {faces_tried} constraint face(s) were tried and every candidate row was excluded. \
-         The walk drops one accepted direction per pass and a single-row face's lift is \
-         exact, so this says the single-row face was never reached — which it must be.{}",
-        render_ladder(&ladder, candidates.len())
-    ))
+            walls,
+        };
+        let mean = correction.posterior_mean(unconstrained_center);
+        standardize_slack(others, &mean, constraints)?;
+        Ok(Some(correction))
+    })
 }
 
-/// Print the evidence a terminal refusal of the retention walk rests on: the
-/// last face it refused, at full precision, and the trail that got there.
-fn report_terminal_refusal(
-    last_refused: Option<&RefusedFace>,
-    ladder: &[LadderRung],
-    excluded: usize,
-) {
-    let Some(face) = last_refused else {
-        return;
-    };
-    let departure = ladder.last().map_or(f64::NAN, |rung| rung.departure);
-    log_refused_face(face, departure, excluded);
-}
-
-/// One rung of the retention walk: how many rows had been excluded when it ran,
-/// the face that produced, and how far that face's lift missed the identity
-/// that defines it.
+/// The rows of `taken` beside the retained `face`, as walls on its coordinates.
 ///
-/// Recorded because every terminal refusal in this walk is a statement about a
-/// TRAJECTORY — "the walk never reached a face whose lift is accurate" — and a
-/// message that reports only its last rung cannot be told apart from one that
-/// took a single wrong step. #2714's witness reached the terminal message after
-/// exactly one rung under the pre-`92332c45c` rule, and the message said
-/// nothing that would have distinguished that from forty.
-struct LadderRung {
-    excluded: usize,
-    retained: usize,
-    departure: f64,
-}
-
-/// Render the ladder trail for a terminal message, newest rung last.
-///
-/// The walk can take one pass per candidate row, and a message carrying two
-/// hundred rungs is one nobody reads, so the ends are printed and the middle is
-/// counted. The ends are what carry the diagnosis: the first rung is the face
-/// the retention floor produced on its own and the last is the one the walk
-/// died on. The middle is not summarizable beyond its count — the RETAINED
-/// count is not monotone, because excluding a nearly dependent row raises the
-/// pivots of the rows after it and can admit ones the floor had refused — but
-/// the `excluded` column is, and it is the walk's actual index.
-fn render_ladder(ladder: &[LadderRung], candidates: usize) -> String {
-    const SHOWN_AT_EACH_END: usize = 4;
-    let mut rendered = format!(" [walk over {candidates} candidate row(s):");
-    let render_rung = |rung: &LadderRung, into: &mut String| {
-        into.push_str(&format!(
-            " (excluded={} retained={} departure={:.3e})",
-            rung.excluded, rung.retained, rung.departure
-        ));
-    };
-    if ladder.len() <= 2 * SHOWN_AT_EACH_END + 1 {
-        for rung in ladder {
-            render_rung(rung, &mut rendered);
-        }
-    } else {
-        for rung in &ladder[..SHOWN_AT_EACH_END] {
-            render_rung(rung, &mut rendered);
-        }
-        rendered.push_str(&format!(
-            " ... {} further rung(s) ...",
-            ladder.len() - 2 * SHOWN_AT_EACH_END
-        ));
-        for rung in &ladder[ladder.len() - SHOWN_AT_EACH_END..] {
-            render_rung(rung, &mut rendered);
-        }
-    }
-    rendered.push(']');
-    rendered
-}
-
-/// Emit a refused face itself, at full precision, on the diagnostic channel.
-///
-/// Called ONLY from the walk's terminal error paths, not per rung. Dropping
-/// rows is the walk working, not the walk failing — a `q × q` matrix printed on
-/// every rung would be a megabyte of warnings for a correction that then
-/// succeeds — while a terminal refusal is unreproducible without the face,
-/// because the walk's decisions are a function of `W` alone and the fit that
-/// produced `W` costs three quarters of an hour to reach this line on the
-/// #2714 witness. Printing it there turns that refusal into a unit fixture.
-fn log_refused_face(face: &RefusedFace, departure: f64, excluded: usize) {
-    if !log::log_enabled!(log::Level::Debug) {
-        return;
-    }
-    let q = face.rows.len();
-    let mut rendered = String::new();
-    for i in 0..q {
-        for j in 0..q {
-            rendered.push_str(&format!("{:.17e},", face.w[[i, j]]));
-        }
-    }
-    log::debug!(
-        "[CONSTRAINED-FACE] refused excluded={excluded} departure={departure:.6e} \
-         q={q} rows={:?} w=[{rendered}]",
-        face.rows
-    );
-}
-
-/// The last face the walk refused, kept so a terminal error can print it.
-///
-/// Only `rows` and `W` are retained: they are what makes the refusal
-/// reproducible, and keeping the whole [`RetainedFace`] alive across a pass
-/// would hold its `p × q` block and its factor for a walk that may run once per
-/// candidate row.
-struct RefusedFace {
-    rows: Vec<usize>,
-    w: Array2<f64>,
-}
-
-/// The constraint rows that move a moment of the untruncated Gaussian, in the
-/// order the rank filter walks them, and the rows that do not:
-/// `(row index, standardized slack, Σ a_row)`.
-///
-/// A row whose infeasible mass `Φ̄(s)` is below `f64::EPSILON` cannot by itself
-/// change any moment at double precision, so the horizon is read off the machine
-/// epsilon rather than chosen. The other rows' truncation can still carry it to
-/// its wall, which is why the rows beyond the horizon are returned as well.
-///
-/// The order is by standardized slack, and that is a STATISTICAL choice which
-/// stays: two near-parallel rows with different offsets are not the same
-/// constraint, and the tighter one dominates, so retaining the slacker of a pair
-/// would quietly relax the constraint by a multiple of its own standard
-/// deviation. Ordering by pivot magnitude instead would reveal the face's
-/// conditioning but pay exactly that cost — which is why
-/// [`assemble_retained_face`]'s per-row floor is necessary and not sufficient,
-/// and why the caller has to check the assembled face.
-///
-/// Named and extracted so a test can build the same candidate list the
-/// production walk builds, rather than a second implementation of it.
-fn constraint_face_candidates(
-    sigma_times_constraint_transpose: ArrayView2<'_, f64>,
-    unconstrained_center: &Array1<f64>,
+/// With `c = a·G` a row is `a·β − b = c·u − t + r·(β − β_unc)`, where `r = a − c·A` is
+/// uncorrelated with `u` and all but free of spread. The row is taken at the mean of that part.
+fn walls_on_face(
+    face: &RetainedFace,
+    taken: &[RowNearFace],
+    center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
-) -> Result<(Vec<(usize, f64, Array1<f64>)>, Vec<(usize, f64, Array1<f64>)>), String> {
-    let slack_horizon = -standard_normal_quantile(f64::EPSILON)
-        .map_err(|error| format!("resolution horizon for the constraint slack: {error}"))?;
-    let mut candidates: Vec<(usize, f64, Array1<f64>)> = Vec::new();
-    let mut slack_rows: Vec<(usize, f64, Array1<f64>)> = Vec::new();
-    for row_index in 0..constraints.a.nrows() {
-        let row = constraints.a.row(row_index).to_owned();
-        let sigma_row = sigma_times_constraint_transpose
-            .column(row_index)
-            .to_owned();
-        let variance = row.dot(&sigma_row);
-        if !(variance.is_finite() && variance > 0.0) {
-            // The constraint normal has no posterior spread at all: the fit
-            // cannot move along it, so the truncation removes nothing.
-            continue;
-        }
-        let slack = (row.dot(unconstrained_center) - constraints.b[row_index]) / variance.sqrt();
-        if !slack.is_finite() {
-            return Err(format!(
-                "constraint row {row_index} produced a non-finite standardized slack"
-            ));
-        }
-        if slack < slack_horizon {
-            candidates.push((row_index, slack, sigma_row));
-        } else {
-            slack_rows.push((row_index, slack, sigma_row));
+) -> Result<LinearInequalityConstraints, String> {
+    let rows = constraints.a.select(Axis(0), &face.rows);
+    let bounds = constraints.b.select(Axis(0), &face.rows);
+    let sizes = rows.mapv(f64::abs);
+    let (mut slopes, mut heights) = (Vec::new(), Vec::new());
+    for (index, _, _) in taken.iter().filter(|(index, _, _)| !face.rows.contains(index)) {
+        let row = constraints.a.row(*index);
+        let slope = row.dot(&face.lift);
+        // What is left of `r` after rounding would meet a centre that may lie anywhere.
+        let size = slope.mapv(f64::abs).dot(&sizes) + row.mapv(f64::abs);
+        let mut rest = &row - &slope.dot(&rows);
+        let terms = 2 * (row.len() + face.rows.len());
+        rest.zip_mut_with(&size, |rest, &size| {
+            if rest.abs() <= gam_linalg::roundoff::accumulation_band(terms, size) {
+                *rest = 0.0;
+            }
+        });
+        let height = constraints.b[*index] - slope.dot(&bounds) - rest.dot(center);
+        // `u ≥ 0` implies a wall that rises with every coordinate from at most zero.
+        if height > 0.0 || slope.iter().any(|&slope| slope < 0.0) {
+            slopes.extend(slope);
+            heights.push(height);
         }
     }
-    candidates.sort_by(by_standardized_slack);
-    Ok((candidates, slack_rows))
+    let slopes = Array2::from_shape_vec((heights.len(), face.rows.len()), slopes)
+        .map_err(|error| error.to_string())?;
+    LinearInequalityConstraints::new(slopes, Array1::from_vec(heights))
 }
 
-/// The order the rank filter walks candidate rows in: ascending standardized
-/// slack, ties by row index. Slacks are finite by construction.
-fn by_standardized_slack(
-    left: &(usize, f64, Array1<f64>),
-    right: &(usize, f64, Array1<f64>),
-) -> std::cmp::Ordering {
-    left.1.total_cmp(&right.1).then_with(|| left.0.cmp(&right.0))
+/// Measure `rows` from the mode under all of them, the feasible point nearest to `center` in
+/// the metric `Σ⁻¹`.
+fn measure_from_mode(
+    rows: &mut [RowNearFace],
+    center: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Result<(), String> {
+    let Some(face) = retained_face(rows, constraints)? else {
+        return Ok(());
+    };
+    // The point `center + G·L·s` is `|s|` away and a row changes there by its loadings times `s`.
+    // The unit is the largest distance, so the solver's tolerance is relative.
+    let unit = rows.iter().fold(1.0_f64, |unit, (_, slack, _)| unit.max(slack.abs()));
+    let missing = |(row, _, _): &RowNearFace| {
+        (constraints.b[*row] - constraints.a.row(*row).dot(center)) / unit
+    };
+    let region = LinearInequalityConstraints::new(face.loadings, rows.iter().map(missing).collect())?;
+    let origin = Array1::<f64>::zeros(face.rows.len());
+    let nearest = crate::active_set::solve_quadratic_with_linear_constraints(
+        &Array2::eye(origin.len()),
+        &origin,
+        &origin,
+        &region,
+        None,
+    )
+    .map_err(|error| format!("the mode of a constrained posterior: {error}"))?
+    .0;
+    let mode = center + &face.lift.dot(&face.factor.dot(&(nearest * unit)));
+    standardize_slack(rows, &mode, constraints)
 }
 
-/// One assembled constraint face: the retained rows in acceptance order, the
-/// lower Cholesky factor of `W = A Σ Aᵀ` built while retaining them, `W` itself,
-/// and the `Σ Aᵀ` block restricted to those rows.
+/// Independent rows among the ones taken, the coordinates of the law.
 struct RetainedFace {
     rows: Vec<usize>,
-    factor: Array2<f64>,
+    /// `W = A Σ Aᵀ` over them, and its lower Cholesky factor `L`.
     w: Array2<f64>,
-    sigma_at: Array2<f64>,
-    /// Upper limit per retained coordinate, `f64::INFINITY` for a half-line.
-    upper: Vec<f64>,
-    /// The retained row whose `pivot/diagonal` is smallest, together with every
-    /// refused row whose far wall was folded into it. Empty for an empty face.
-    ///
-    /// `pivot/diagonal` is the squared sine of the angle between a row's
-    /// constraint normal and the span of the rows accepted before it, in the
-    /// `Σ` metric, so the minimizer is the retained row that is most nearly
-    /// dependent on the others — the one carrying the least constraint
-    /// information and the most of the face's ill-conditioning. It is what the
-    /// retention walk drops when the assembled face's lift misses its own
-    /// identity, and it is reported BY INDEX so that decision is a set
-    /// operation rather than the inversion of a floating-point comparison
-    /// (#2714).
-    ///
-    /// The FOLDED rows travel with it because the walk drops a DIRECTION, not a
-    /// row. A row anti-parallel to an accepted one is refused as a direction and
-    /// keeps its wall as that row's upper limit (see
-    /// [`record_opposed_face_limit`]); if the accepted row is then dropped for
-    /// being nearly dependent, its opposite face is the same nearly dependent
-    /// direction and is no more liftable. Leaving it behind would let the next
-    /// pass accept it in the dropped row's place — with the SLACKER of the two
-    /// walls, since the walk is ordered by slack, and with nothing to fold its
-    /// own far wall into — turning a two-sided bound into a one-sided one on
-    /// the wrong side.
-    ///
-    /// The first accepted row has an empty forward-substitution column, hence
-    /// `pivot == diagonal` and a ratio of exactly `1`, which is the maximum the
-    /// ratio can take; combined with the walk's tie-break toward the later (and
-    /// therefore slacker) row, that makes the tightest wall the one row a face
-    /// of two or more can never drop.
-    least_independent_direction: Vec<usize>,
+    factor: Array2<f64>,
+    /// What each taken row reads of `s` where the retained ones read `L·s`.
+    loadings: Array2<f64>,
+    /// `G = Σ Aᵀ W⁻¹`.
+    lift: Array2<f64>,
 }
 
-/// Greedy pivoted-Cholesky rank filter on `W = A Σ Aᵀ`, walking the candidates
-/// in their slack order and skipping any whose constraint-row index appears in
-/// `excluded`.
+/// As many independent rows of `taken` as have a lift to the accuracy the moments are reported
+/// to. `None` without rows.
 ///
-/// The factor is built incrementally here and handed back, so the face is
-/// factorized exactly once: a second factorization of the same `W` under a
-/// different guard would let one matrix be judged by two standards, and near the
-/// retention floor those two standards disagree.
+/// This is the Cholesky factorization of all rows' covariance, pivoted on the share of a row's
+/// variance that the rows before it leave free; of equal shares the nearest row comes first.
+/// The other rows are then combinations of the retained ones with coefficients of order one.
+/// Taken by distance alone, the first rows of a dense grid are neighbours, the coefficients
+/// reach 3e5 on 40 rows over 5 coefficients (1.1 by pivots), and moments right to
+/// 3e-3 in the retained rows say nothing about the others.
 ///
-/// `excluded` is the caller's record of the rows its previous faces already
-/// judged too nearly dependent to lift accurately. It is a plain index list
-/// rather than a set because it is walked once per candidate and never holds
-/// more entries than the face had rows.
-fn assemble_retained_face(
-    candidates: &[(usize, f64, Array1<f64>)],
-    demanded_accuracy: f64,
+/// The lift is solved through the factor and loses `ε / share` of its accuracy, which ends the
+/// walk where a row is within `3e-7` radians of the span of the others. The face can be worse
+/// conditioned than its last row, which then leaves until `A G = I` holds (#2714). The lift of
+/// a single row is exact.
+fn retained_face(
+    taken: &[RowNearFace],
     constraints: &LinearInequalityConstraints,
-    unconstrained_center: &Array1<f64>,
-    excluded: &[usize],
 ) -> Result<Option<RetainedFace>, String> {
-    let columns = constraints.a.ncols();
-    // Each of `cross[k]`, `W_kk` and `diagonal` is one length-`p` inner product
-    // of a constraint row against a `Σ` column, so each carries the standard
-    // `γ_p ≈ p·ε` dot-product rounding; the anti-parallel test below compares
-    // two products of such quantities, which propagates to about `4(p+1)ε`.
-    // Nothing here is fitted to a fixture: it is the resolution at which "the
-    // same direction, reversed" stops being decidable in double precision.
-    let antiparallel_tolerance = 4.0 * (columns as f64 + 1.0) * f64::EPSILON;
-    let mut rows: Vec<usize> = Vec::new();
-    let mut least_independent: Option<(usize, f64)> = None;
-    let mut sigma_a_columns: Vec<Array1<f64>> = Vec::new();
-    let mut upper: Vec<f64> = Vec::new();
-    // Per accepted position, the refused rows whose far wall was folded into
-    // it. Parallel to `rows` and `upper`.
-    let mut folded: Vec<Vec<usize>> = Vec::new();
-    let mut w_accepted = Array2::<f64>::zeros((0, 0));
-    let mut factor = Array2::<f64>::zeros((0, 0));
-    for (row_index, _, sigma_row) in candidates {
-        if excluded.contains(row_index) {
-            continue;
-        }
-        let row = constraints.a.row(*row_index);
-        let accepted = rows.len();
-        let diagonal = row.dot(sigma_row);
-        let mut cross = Array1::<f64>::zeros(accepted);
-        for (position, column) in sigma_a_columns.iter().enumerate() {
-            cross[position] = row.dot(column);
-        }
-        // Forward-substitute the new column through the accepted factor.
-        let mut new_column = Array1::<f64>::zeros(accepted);
-        for i in 0..accepted {
-            let mut sum = cross[i];
-            for k in 0..i {
-                sum -= factor[[i, k]] * new_column[k];
-            }
-            new_column[i] = sum / factor[[i, i]];
-        }
-        let pivot = diagonal - new_column.dot(&new_column);
-        // `pivot / diagonal` is the squared sine of the angle between this row's
-        // constraint normal and the span of the rows accepted before it, in the
-        // `Σ` metric. The lift `G = Σ Aᵀ W⁻¹` is solved through this same factor,
-        // so its relative error grows like `ε · diagonal / pivot`. A floor at the
-        // bare DETECTABILITY limit — `pivot ≈ ε · diagonal`, i.e. "reject only a
-        // row that is dependent to the last bit" — therefore retains rows whose
-        // lift carries no correct digits: measured 1.3e-2 relative error against
-        // an exact rational reference at `pivot = 2 ε · diagonal`.
-        //
-        // So the floor is the one that keeps the retained face's own numerical
-        // error under the accuracy demanded of it, and dropping instead costs
-        // `O(θ)` with `θ` the angle between the two normals — below `5e-7`
-        // radians at the first pass's floor — so a dropped row imposes no
-        // constraint the retained one does not already impose.
-        //
-        // This is necessary and NOT sufficient, which is why the caller checks
-        // the assembled face and excludes its least independent row when it
-        // falls short: `min pivot / diagonal` is the smallest pivot of the
-        // correlation matrix and bounds its smallest eigenvalue only when the
-        // elimination is ordered by pivot magnitude. This walk is ordered by
-        // slack, so every row can clear the floor while the face as a whole
-        // does not.
-        let rank_floor = (accepted + 1) as f64 * f64::EPSILON * diagonal / demanded_accuracy;
-        if !(pivot.is_finite() && pivot > rank_floor) {
-            // Redundant AS A DIRECTION. That is not the same as redundant as a
-            // CONSTRAINT, and the two come apart exactly at an anti-parallel
-            // row: `l ≤ β_j ≤ u` arrives as `e_jᵀβ ≥ l` and `−e_jᵀβ ≥ −u`, and
-            // the second adds no constraint-normal direction while halving the
-            // support. Dropping it reports a one-sided posterior for a
-            // two-sided bound (#2523).
-            //
-            // A row PARALLEL to an accepted one is genuinely implied, and the
-            // slack ordering is what makes that true rather than hoped: rows are
-            // walked by ascending standardized slack and `sd` scales with the
-            // row, so the accepted row's `slack/sd` is the smaller, which is
-            // exactly the statement that its wall is the binding one. Those
-            // still drop, unchanged.
-            if let Some(position) = record_opposed_face_limit(
-                *row_index,
-                &cross,
-                diagonal,
-                &AcceptedFace {
-                    w_accepted: &w_accepted,
-                    rows: &rows,
-                    constraints,
-                    unconstrained_center,
-                    antiparallel_tolerance,
-                },
-                &mut upper,
-            )? {
-                folded[position].push(*row_index);
-            }
-            continue;
-        }
-        let mut grown = Array2::<f64>::zeros((accepted + 1, accepted + 1));
-        grown
-            .slice_mut(ndarray::s![..accepted, ..accepted])
-            .assign(&factor);
-        for i in 0..accepted {
-            grown[[accepted, i]] = new_column[i];
-        }
-        grown[[accepted, accepted]] = pivot.sqrt();
-        factor = grown;
-
-        let mut grown_w = Array2::<f64>::zeros((accepted + 1, accepted + 1));
-        grown_w
-            .slice_mut(ndarray::s![..accepted, ..accepted])
-            .assign(&w_accepted);
-        for i in 0..accepted {
-            grown_w[[accepted, i]] = cross[i];
-            grown_w[[i, accepted]] = cross[i];
-        }
-        grown_w[[accepted, accepted]] = diagonal;
-        w_accepted = grown_w;
-
-        rows.push(*row_index);
-        sigma_a_columns.push(sigma_row.clone());
-        upper.push(f64::INFINITY);
-        folded.push(Vec::new());
-        // The independence ratio of the row just accepted. `diagonal > 0` is
-        // guaranteed by `constraint_face_candidates`, and `pivot > rank_floor > 0`
-        // by the branch above, so the ratio is a finite positive number and the
-        // comparison never sees a NaN.
-        //
-        // `<=` keeps the LAST minimizer, and the rows arrive in ascending slack
-        // order, so a tie is broken toward the slacker row. That matters at the
-        // one tie that is structural rather than accidental: the first accepted
-        // row has an empty `new_column`, hence `pivot == diagonal` and a ratio
-        // of exactly `1`, so on a face whose rows are all mutually orthogonal
-        // in the `Σ` metric every ratio is `1` and a `<` rule would drop the
-        // TIGHTEST wall.
-        let independence = pivot / diagonal;
-        if least_independent.is_none_or(|(_, best)| independence <= best) {
-            least_independent = Some((rows.len() - 1, independence));
-        }
-    }
-    if rows.is_empty() {
+    if taken.is_empty() {
         return Ok(None);
     }
-
-    let q = rows.len();
-    let p = sigma_a_columns[0].len();
-    let mut sigma_at = Array2::<f64>::zeros((p, q));
-    for (position, column) in sigma_a_columns.iter().enumerate() {
-        sigma_at.column_mut(position).assign(column);
-    }
-    let least_independent_direction = match least_independent {
-        Some((position, _)) => {
-            let mut direction = vec![rows[position]];
-            direction.extend_from_slice(&folded[position]);
-            direction
+    let order: Vec<usize> = taken.iter().map(|(row, _, _)| *row).collect();
+    let normals = constraints.a.select(Axis(0), &order);
+    let variance: Array1<f64> =
+        taken.iter().zip(normals.rows()).map(|((_, _, reach), normal)| normal.dot(reach)).collect();
+    let mut free = variance.clone();
+    let mut pivots: Vec<usize> = Vec::new();
+    let (mut crossed, mut columns) = (Vec::<Array1<f64>>::new(), Vec::<Array1<f64>>::new());
+    loop {
+        let share = |row: usize| free[row] / variance[row];
+        let next = (1..taken.len()).fold(0, |best, row| if share(row) > share(best) { row } else { best });
+        let floor = (pivots.len() + 1) as f64 * f64::EPSILON / ORTHANT_MOMENT_RELATIVE_TOLERANCE;
+        if !(share(next) > floor) {
+            break;
         }
-        None => Vec::new(),
+        let own = free[next].sqrt();
+        let cross = normals.dot(&taken[next].2);
+        let mut column = cross.clone();
+        for before in &columns {
+            column.scaled_add(-before[next], before);
+        }
+        column /= own;
+        column[next] = own;
+        for &settled in &pivots {
+            column[settled] = 0.0;
+        }
+        free.zip_mut_with(&column, |free, part| *free -= part * part);
+        free[next] = 0.0;
+        pivots.push(next);
+        crossed.push(cross);
+        columns.push(column);
+    }
+    let stacked = |axis: Axis, vectors: Vec<ArrayView1<'_, f64>>| {
+        ndarray::stack(axis, &vectors).map_err(|error| error.to_string())
     };
-    Ok(Some(RetainedFace {
-        rows,
-        factor,
-        w: w_accepted,
-        sigma_at,
-        upper,
-        least_independent_direction,
-    }))
-}
-
-/// The accepted face an anti-parallel test reads: the retained rows with their
-/// `W` block, the constraint system those rows index into, the centre the walls
-/// are measured from, and the correlation at which two normals count as opposed.
-///
-/// These five never vary independently at the call site — they all describe one
-/// accepted face — so they travel as one borrow rather than as five parameters
-/// whose covariance the signature does not state.
-struct AcceptedFace<'a> {
-    w_accepted: &'a Array2<f64>,
-    rows: &'a [usize],
-    constraints: &'a LinearInequalityConstraints,
-    unconstrained_center: &'a Array1<f64>,
-    antiparallel_tolerance: f64,
-}
-
-/// Keep the far wall of a two-sided bound that the rank filter has just refused
-/// as a direction.
-///
-/// The refused row `a_r` carries no constraint-normal direction beyond the
-/// accepted ones. When it is the OPPOSITE face of one of them — `a_r = −γ a_k`
-/// for some `γ > 0`, up to a remainder with no posterior variance — it still
-/// bounds that coordinate, from above:
-///
-/// ```text
-/// a_rᵀβ ≥ b_r   ⟺   a_kᵀβ ≤ (ν − b_r)/γ   ⟺   u_k ≤ δ/γ,
-/// ```
-///
-/// with `u_k = a_kᵀβ − b_k`, `ν = (a_r + γ a_k)ᵀβ` (almost surely constant,
-/// precisely because its posterior variance is the pivot that just failed) and
-/// `δ = (a_rᵀβ_unc − b_r) + γ(a_kᵀβ_unc − b_k)`.
-///
-/// The test is run in the `Σ` metric on quantities the filter has already
-/// formed: `a_r = −γ a_k` makes the correlation `cross_k/√(W_kk·diagonal)`
-/// exactly `−1`, and `γ = −cross_k/W_kk`. Running it in that metric rather than
-/// on the raw rows is not a convenience — two rows that differ by a direction
-/// with no posterior spread impose the same constraint on this posterior, and
-/// the `Σ` metric is what sees that.
-///
-/// Rows that are refused for any other reason are left dropped, which is what
-/// they were before. That is a narrower repair than "every dependent row", and
-/// deliberately so: a row depending on two or more accepted normals at once cuts
-/// the face along a diagonal, which no per-coordinate limit can represent.
-///
-/// Returns the accepted POSITION the wall was folded into, so the caller can
-/// keep the pair together: the folded row is the opposite face of that accepted
-/// row's direction, and if the retention walk later drops the direction the far
-/// wall has to go with it rather than be promoted in its place (#2714).
-fn record_opposed_face_limit(
-    row_index: usize,
-    cross: &Array1<f64>,
-    diagonal: f64,
-    face: &AcceptedFace<'_>,
-    upper: &mut [f64],
-) -> Result<Option<usize>, String> {
-    let mut opposed: Option<(usize, f64, f64)> = None;
-    for position in 0..face.rows.len() {
-        let w_kk = face.w_accepted[[position, position]];
-        let scale = (w_kk * diagonal).sqrt();
-        if !(scale.is_finite() && scale > 0.0) {
-            continue;
+    loop {
+        let q = pivots.len();
+        let rows: Vec<usize> = pivots.iter().map(|&row| order[row]).collect();
+        let loadings = stacked(Axis(1), columns[..q].iter().map(|column| column.view()).collect())?;
+        let factor = loadings.select(Axis(0), &pivots);
+        let reach = stacked(Axis(0), pivots.iter().map(|&row| taken[row].2.view()).collect())?;
+        let lift =
+            gam_linalg::triangular::cholesky_solve_matrix(factor.view(), reach.view()).reversed_axes();
+        let identity = constraints.a.select(Axis(0), &rows).dot(&lift) - Array2::<f64>::eye(q);
+        if q == 1 || identity.iter().all(|off| off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE) {
+            let w = Array2::from_shape_fn((q, q), |(i, j)| crossed[i.min(j)][pivots[i.max(j)]]);
+            return Ok(Some(RetainedFace { rows, w, factor, loadings, lift }));
         }
-        let correlation = cross[position] / scale;
-        if correlation + 1.0 > face.antiparallel_tolerance {
-            continue;
-        }
-        let gamma = -cross[position] / w_kk;
-        if !(gamma.is_finite() && gamma > 0.0) {
-            continue;
-        }
-        // Two accepted rows cannot both be anti-parallel to this one without
-        // being parallel to each other, which the filter already refused; take
-        // the most opposed and let the identity gate catch a face that is not.
-        if opposed.is_none_or(|(_, best, _)| correlation < best) {
-            opposed = Some((position, correlation, gamma));
-        }
+        pivots.pop();
     }
-    let Some((position, _, gamma)) = opposed else {
-        return Ok(None);
+}
+
+/// `(row index, standardized slack, Σ a_row)`.
+type RowNearFace = (usize, f64, Array1<f64>);
+
+/// The largest probability of an event that moves no moment by more than
+/// [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
+///
+/// Where `P(|X| > t) ≤ 2 exp(−t²/2)`, an event of probability `δ` holds at most
+/// `∫ min(δ, P(X² > s)) ds = δ·(2 + 2 ln(2/δ))` of `E X²`, and less of `E|X|`. The two
+/// steps approach the root from below.
+fn negligible_probability() -> f64 {
+    let step = |probability: f64| {
+        ORTHANT_MOMENT_RELATIVE_TOLERANCE / (2.0 + 2.0 * (2.0 / probability).ln())
     };
-    let accepted_row = face.rows[position];
-    let delta = (face.constraints.a.row(row_index).dot(face.unconstrained_center)
-        - face.constraints.b[row_index])
-        + gamma
-            * (face.constraints.a.row(accepted_row).dot(face.unconstrained_center)
-                - face.constraints.b[accepted_row]);
-    let limit = delta / gamma;
-    if !(limit.is_finite() && limit > 0.0) {
-        return Err(format!(
-            "constraint rows {accepted_row} and {row_index} bound the same coefficient \
-             direction from opposite sides with no width between them (upper limit \
-             {limit:.6e} above the lower wall): the retained region is empty or a single \
-             point, which is an equality constraint and not a posterior this module can \
-             report moments for"
-        ));
-    }
-    if limit < upper[position] {
-        upper[position] = limit;
-    }
-    Ok(Some(position))
+    step(step(ORTHANT_MOMENT_RELATIVE_TOLERANCE.powi(2)))
 }
 
-/// `max |A G - I|` over the retained rows.
+/// How many of `rows`, the nearest first, a law reaches: it violates any of the others
+/// with no more than the [`negligible_probability`].
+fn reached(rows: &[RowNearFace]) -> usize {
+    let negligible = negligible_probability();
+    let mut violated = 0.0;
+    rows.iter()
+        .rposition(|(_, slack, _)| {
+            violated += (-0.5 * slack.max(0.0).powi(2)).exp();
+            violated > negligible
+        })
+        .map_or(0, |last| last + 1)
+}
+
+/// The correction by the rows its own law reaches.
 ///
-/// `G = Σ Aᵀ W⁻¹` satisfies `A G = I` on those rows EXACTLY, because
-/// `A (Σ Aᵀ) = W` by construction of `W`. The departure from that identity is
-/// therefore not a modelling approximation: it is precisely the accuracy the
-/// retained face's conditioning destroyed, measured on the object that is
-/// actually used rather than on a proxy for it. Across a sweep of near-parallel
-/// constraint normals it tracked the true error in `G` — against an exact
-/// rational reference — to three significant digits at every angle.
-fn lift_identity_departure(
-    lift: &Array2<f64>,
+/// Conditioning a Gaussian on a convex set leaves it as log-concave as it was, so a row's value
+/// keeps the tail `exp(−t²/2)` around its mean, `t` in standard deviations of the Gaussian. The
+/// mean of the law depends on the rows, and many of them together move it by several of
+/// these, so the rows left out are judged again from the mean the others give.
+///
+/// `rows` start in the order of their distance from a feasible point. `correct` takes the
+/// moments under the first of them and measures the others from the mean it finds.
+fn within_reach(
+    mut rows: Vec<RowNearFace>,
+    correct: impl Fn(
+        &[RowNearFace],
+        &mut [RowNearFace],
+    ) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
+) -> Result<Option<ConstrainedPosteriorCorrection>, String> {
+    let mut near = reached(&rows);
+    loop {
+        let (taken, others) = rows.split_at_mut(near);
+        let correction = correct(taken, others)?;
+        let more = if correction.is_some() { reached(others) } else { 0 };
+        if more == 0 {
+            return Ok(correction);
+        }
+        near += more;
+    }
+}
+
+/// Measure `rows` from `location` in their standard deviations, and sort them.
+fn standardize_slack(
+    rows: &mut [RowNearFace],
+    location: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
-    rows: &[usize],
-) -> Result<f64, String> {
-    let q = rows.len();
-    let mut departure = 0.0_f64;
-    for (i, &row_index) in rows.iter().enumerate() {
-        let row = constraints.a.row(row_index);
-        for j in 0..q {
-            let entry = row.dot(&lift.column(j));
-            let target = if i == j { 1.0 } else { 0.0 };
-            let deviation = (entry - target).abs();
-            if !deviation.is_finite() {
-                return Err(format!(
-                    "the constraint-normal lift is not finite at retained row {row_index}, \
-                     constraint-normal coordinate {j}"
-                ));
-            }
-            departure = departure.max(deviation);
+) -> Result<(), String> {
+    for (index, slack, sigma_row) in rows.iter_mut() {
+        let row = constraints.a.row(*index);
+        let distance = row.dot(location) - constraints.b[*index];
+        *slack = distance / row.dot(sigma_row).sqrt();
+        if !slack.is_finite() {
+            return Err(format!("constraint row {index} produced a non-finite standardized slack"));
         }
     }
-    Ok(departure)
+    rows.sort_by(|left, right| left.1.total_cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    Ok(())
 }
 
-/// Solve `X W = B` for `X` given the lower Cholesky factor `L` of the symmetric
-/// `W = L Lᵀ`, i.e. return `B W⁻¹`. `W` is symmetric so `X = (W⁻¹ Bᵀ)ᵀ`.
-///
-/// The triangular solves themselves belong to `gam_linalg::triangular`, which
-/// owns the dense scalar Cholesky kernel (#4544). This keeps only the shape
-/// check and the transpose that turns a right-solve into the owner's
-/// left-solve; the owner walks the same rows in the same order, so every entry
-/// is the one the hand-rolled loop produced.
-fn cholesky_solve_right(factor: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, String> {
-    let q = factor.nrows();
-    if b.ncols() != q {
+/// The constraint rows with posterior spread, in the order of their distance from `location`.
+fn constraint_face_candidates(
+    sigma_times_constraint_transpose: ArrayView2<'_, f64>,
+    location: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Result<Vec<RowNearFace>, String> {
+    let p = location.len();
+    if sigma_times_constraint_transpose.dim() != (p, constraints.a.nrows())
+        || constraints.a.ncols() != p
+    {
         return Err(format!(
-            "constraint-normal solve: factor is {q}x{q} but the right-hand side has {} columns",
-            b.ncols()
+            "constrained posterior correction: Sigma·Aᵀ is {:?} for {:?} constraint rows and \
+             {p} coefficients",
+            sigma_times_constraint_transpose.dim(),
+            constraints.a.dim()
         ));
     }
-    Ok(
-        gam_linalg::triangular::cholesky_solve_matrix(factor.view(), b.t())
-            .t()
-            .to_owned(),
-    )
+    let mut candidates: Vec<RowNearFace> = Vec::new();
+    for (index, row) in constraints.a.outer_iter().enumerate() {
+        let sigma_row = sigma_times_constraint_transpose.column(index).to_owned();
+        let variance = row.dot(&sigma_row);
+        // The fit cannot move along a normal without posterior spread, so its row removes
+        // nothing.
+        if variance.is_finite() && variance > 0.0 {
+            candidates.push((index, 0.0, sigma_row));
+        }
+    }
+    standardize_slack(&mut candidates, location, constraints)?;
+    Ok(candidates)
 }
 
 /// Refuse a correction that is not a genuine variance REMOVAL. `Δ = W − Cov[u]`
@@ -2531,1770 +1623,23 @@ fn certify_removed_variance(removed: &Array2<f64>, w: &Array2<f64>) -> Result<()
     Ok(())
 }
 
-/// First two moments of `u ~ N(mean, covariance)` restricted to the box
-/// `0 ≤ u ≤ upper`, where `upper_i = f64::INFINITY` makes coordinate `i` the
-/// half-line the orthant is built from.
+/// Mean and variance of `N(mean, variance)` restricted to `[0, upper]`, where
+/// `upper = f64::INFINITY` is the half-line.
 ///
-/// One dimension has the closed form and is evaluated exactly. Higher
-/// dimensions use the Genz separation-of-variables transformation, under which
-/// EVERY moment is an integral of the same integrand over the unit cube — so a
-/// single cubature delivers the normalizing probability, the mean and the second
-/// moment together, instead of the `O(q²)` separate orthant probabilities the
-/// Tallis face/edge recursion would need. The transformation is already a
-/// product of intervals; a finite upper limit changes only where each interval
-/// ends, which is why a box costs the same cubature as an orthant.
-///
-/// The rule itself — integration order, saddle-point tilt, replicate lattices
-/// and the certificate that stops it — is [`OrthantRule`] and
-/// [`certified_orthant_moments`].
-fn box_truncated_moments(
-    mean: &Array1<f64>,
-    upper: &[f64],
-    covariance: &Array2<f64>,
-) -> Result<(Array1<f64>, Array2<f64>), String> {
-    let q = mean.len();
-    if covariance.nrows() != q || covariance.ncols() != q {
-        return Err(format!(
-            "truncated moments: mean has length {q} but the covariance is {}x{}",
-            covariance.nrows(),
-            covariance.ncols()
-        ));
-    }
-    if upper.len() != q {
-        return Err(format!(
-            "truncated moments: mean has length {q} but {} upper limits were supplied",
-            upper.len()
-        ));
-    }
-    if upper.iter().any(|limit| !(*limit > 0.0)) {
-        return Err(format!(
-            "truncated moments: every upper limit must sit strictly above its wall, got {upper:?}"
-        ));
-    }
-    if q == 1 {
-        return scalar_truncated_moments(mean[0], covariance[[0, 0]], upper[0]);
-    }
-    let rule = OrthantRule::new(mean, upper, covariance, 0)?;
-    let mut sinks: Vec<OrthantAccumulator> = (0..ORTHANT_MOMENT_REPLICATES)
-        .map(|_| OrthantAccumulator::new(q))
-        .collect();
-    let certified = certified_orthant_moments(&rule, covariance, &mut sinks)?;
-    log::trace!(
-        "[orthant-cubature] q={q} certified at {} nodes over {ORTHANT_MOMENT_REPLICATES} \
-         replicate lattices: replicate standard error {:.3e} (target \
-         {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}), proposal efficiency {:.3}%, tilt {}",
-        certified.nodes,
-        certified.error,
-        100.0 * certified.efficiency,
-        rule.tilt_status
-    );
-    Ok((certified.mean, certified.covariance))
-}
-
-/// The moments a certified run of the orthant rule delivers, with the
-/// evidence the certificate rests on.
-struct CertifiedOrthantMoments {
-    mean: Array1<f64>,
-    covariance: Array2<f64>,
-    /// Largest replicate standard error over every moment entry, in the
-    /// pre-truncation metric `sd_i = sqrt(W_ii)`.
-    error: f64,
-    /// Nodes evaluated over all replicate lattices.
-    nodes: usize,
-    /// Pooled effective sample size as a fraction of `nodes`.
-    efficiency: f64,
-}
-
-/// A sink that can be run as one replicate of the certified driver: it folds
-/// nodes like any sink and exposes the moment accumulator the certificate is
-/// read from.
-trait ReplicateSink: OrthantNodeSink + Send {
-    fn accumulator(&self) -> &OrthantAccumulator;
-}
-
-impl ReplicateSink for OrthantAccumulator {
-    fn accumulator(&self) -> &OrthantAccumulator {
-        self
-    }
-}
-
-/// Run `rule` on every replicate lattice until the replicate standard error of
-/// every moment entry is within [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
-///
-/// One sink per replicate; each receives the nodes of its own shifted
-/// lattice, so `sinks.len()` is the replicate count and the certificate has
-/// `sinks.len() − 1` degrees of freedom. The replicates run in parallel and
-/// each is accumulated sequentially, so the result does not depend on the
-/// thread count.
-///
-/// The stopping rule this replaces compared the moments of consecutive
-/// doublings of ONE lattice and stopped when no entry had moved by more than
-/// the tolerance. That rule cannot see bias: a proposal whose weights are
-/// dominated by a handful of nodes moves slowly between doublings while being
-/// nowhere near the answer ([`OrthantRule`] records the case that motivated
-/// this), and a positive integrand under-sampled reads as converging from
-/// below. Independent replicates measure the spread the estimator actually
-/// has at the current node count, which is the quantity a certificate is a
-/// statement about.
-fn certified_orthant_moments<S: ReplicateSink>(
-    rule: &OrthantRule,
-    covariance: &Array2<f64>,
-    sinks: &mut [S],
-) -> Result<CertifiedOrthantMoments, String> {
-    let q = rule.dimension();
-    let replicates = sinks.len();
-    if replicates < 2 {
-        return Err(format!(
-            "the orthant certificate needs at least two replicate lattices, got {replicates}"
-        ));
-    }
-    if covariance.dim() != (q, q) {
-        return Err(format!(
-            "orthant certificate: the rule has {q} coordinates but the covariance is {:?}",
-            covariance.dim()
-        ));
-    }
-    let scale: Vec<f64> = (0..q).map(|i| covariance[[i, i]].sqrt()).collect();
-    let mut evaluated = 0usize;
-    loop {
-        let target = if evaluated == 0 {
-            ORTHANT_MOMENT_INITIAL_POINTS
-        } else {
-            evaluated * 2
-        };
-        sinks
-            .par_iter_mut()
-            .enumerate()
-            .try_for_each(|(replicate, sink)| rule.accumulate(sink, replicate, evaluated, target))?;
-        evaluated = target;
-        let nodes = evaluated * replicates;
-        let mut per_replicate = Vec::with_capacity(replicates);
-        for sink in sinks.iter() {
-            per_replicate.push(sink.accumulator().moments()?);
-        }
-        let parts: Vec<&OrthantAccumulator> = sinks.iter().map(ReplicateSink::accumulator).collect();
-        let pooled = OrthantAccumulator::pooled(&parts)?;
-        let (mean, pooled_covariance) = pooled.moments()?;
-        let error = replicate_error(&per_replicate, &scale);
-        let efficiency = pooled.effective_sample_size() / nodes as f64;
-        if error <= ORTHANT_MOMENT_RELATIVE_TOLERANCE {
-            return Ok(CertifiedOrthantMoments {
-                mean,
-                covariance: pooled_covariance,
-                error,
-                nodes,
-                efficiency,
-            });
-        }
-        if nodes >= ORTHANT_MOMENT_MAXIMUM_POINTS {
-            return Err(rule.refusal(covariance, error, nodes, efficiency));
-        }
-    }
-}
-
-/// Replicate standard error of every moment entry, in the pre-truncation metric,
-/// maximized over the entries.
-///
-/// Each replicate is one shifted lattice's estimate of the same moments, so
-/// the spread of the replicate estimates is the spread of the estimator at
-/// this node count. The mean entries are measured against `sd_i` and the
-/// covariance entries against `sd_i·sd_j`, exactly the metric the tolerance
-/// is stated in.
-fn replicate_error(per_replicate: &[(Array1<f64>, Array2<f64>)], scale: &[f64]) -> f64 {
-    let replicates = per_replicate.len() as f64;
-    let q = scale.len();
-    let mut worst = 0.0f64;
-    for i in 0..q {
-        let mean_i = per_replicate.iter().map(|(m, _)| m[i]).sum::<f64>() / replicates;
-        let spread_i = per_replicate
-            .iter()
-            .map(|(m, _)| (m[i] - mean_i) * (m[i] - mean_i))
-            .sum::<f64>()
-            / (replicates - 1.0);
-        worst = worst.max((spread_i / replicates).sqrt() / scale[i]);
-        for j in 0..=i {
-            let mean_ij = per_replicate.iter().map(|(_, c)| c[[i, j]]).sum::<f64>() / replicates;
-            let spread_ij = per_replicate
-                .iter()
-                .map(|(_, c)| (c[[i, j]] - mean_ij) * (c[[i, j]] - mean_ij))
-                .sum::<f64>()
-                / (replicates - 1.0);
-            worst = worst.max((spread_ij / replicates).sqrt() / (scale[i] * scale[j]));
-        }
-    }
-    worst
-}
-
-/// Running log-scaled first and second moment accumulator for the cubature.
-///
-/// Node weights span hundreds of decades between a barely-truncated face and a
-/// deeply pinned one, so the accumulators carry an explicit log scale and are
-/// rescaled whenever a heavier node arrives. Accumulating the weights directly
-/// would underflow the whole face to zero and leave the normalized moments as
-/// `0/0`.
-struct OrthantAccumulator {
-    log_scale: f64,
-    weight_sum: f64,
-    /// `Σ w²` on the same log scale (squared), for the effective sample size.
-    weight_square_sum: f64,
-    weighted_mean: Array1<f64>,
-    weighted_second: Array2<f64>,
-}
-
-trait OrthantNodeSink {
-    fn push(&mut self, log_weight: f64, point: &Array1<f64>);
-
-    /// Same node, with the TANGENT block of the joint rule attached.
-    ///
-    /// `tangent` holds the standard-normal coordinates drawn from the lattice
-    /// dimensions past the constraint-normal block, and is empty whenever the
-    /// caller asked for none. The default drops them, so every sink that only
-    /// wants the truncated marginal is unaffected — and with
-    /// `tangent_dimension = 0` the arithmetic reaching [`Self::push`] is
-    /// bit-identical to the rule before the joint block existed, because the
-    /// Kronecker generator of a larger dimension has the smaller one as its
-    /// exact prefix.
-    fn push_joint(&mut self, log_weight: f64, point: &Array1<f64>, tangent: &[f64]) {
-        // A sink that never asked for a tangent block must never be handed
-        // one. Dropping the coordinates instead would make a joint rule read as
-        // a marginal rule with the same node count, which is a wrong answer
-        // that looks exactly like a right one.
-        assert!(
-            tangent.is_empty(),
-            "a sink with no joint tangent block was handed {} tangent coordinates",
-            tangent.len()
-        );
-        self.push(log_weight, point);
-    }
-}
-
-impl OrthantAccumulator {
-    fn new(q: usize) -> Self {
-        Self {
-            log_scale: f64::NEG_INFINITY,
-            weight_sum: 0.0,
-            weight_square_sum: 0.0,
-            weighted_mean: Array1::zeros(q),
-            weighted_second: Array2::zeros((q, q)),
-        }
-    }
-
-    fn rescale_to(&mut self, log_scale: f64) {
-        if log_scale > self.log_scale {
-            let rescale = (self.log_scale - log_scale).exp();
-            self.weight_sum *= rescale;
-            self.weight_square_sum *= rescale * rescale;
-            self.weighted_mean *= rescale;
-            self.weighted_second *= rescale;
-            self.log_scale = log_scale;
-        }
-    }
-
-    fn push(&mut self, log_weight: f64, point: &Array1<f64>) {
-        self.rescale_to(log_weight);
-        let weight = (log_weight - self.log_scale).exp();
-        self.weight_sum += weight;
-        self.weight_square_sum += weight * weight;
-        for (i, &point_i) in point.iter().enumerate() {
-            // `w·p_i·p_j` is `(w·p_i)·p_j`, so hoisting `w·p_i` keeps every
-            // entry's arithmetic, and the row update runs over contiguous views.
-            let weighted_point = weight * point_i;
-            self.weighted_mean[i] += weighted_point;
-            let mut row = self.weighted_second.row_mut(i);
-            Zip::from(row.slice_mut(ndarray::s![..=i]))
-                .and(point.slice(ndarray::s![..=i]))
-                .for_each(|second, &point_j| *second += weighted_point * point_j);
-        }
-    }
-
-    /// The accumulator that would have resulted from folding every node of
-    /// every part into one sink, formed on the parts' common log scale.
-    fn pooled(parts: &[&OrthantAccumulator]) -> Result<Self, String> {
-        let Some(first) = parts.first() else {
-            return Err("pooling orthant accumulators needs at least one part".to_string());
-        };
-        let q = first.weighted_mean.len();
-        let mut pooled = Self::new(q);
-        for part in parts {
-            if part.weighted_mean.len() != q {
-                return Err(format!(
-                    "pooling orthant accumulators of different widths ({q} and {})",
-                    part.weighted_mean.len()
-                ));
-            }
-            if !part.log_scale.is_finite() {
-                continue;
-            }
-            pooled.rescale_to(part.log_scale);
-            let factor = (part.log_scale - pooled.log_scale).exp();
-            pooled.weight_sum += factor * part.weight_sum;
-            pooled.weight_square_sum += factor * factor * part.weight_square_sum;
-            pooled.weighted_mean.scaled_add(factor, &part.weighted_mean);
-            pooled.weighted_second.scaled_add(factor, &part.weighted_second);
-        }
-        Ok(pooled)
-    }
-
-    /// `(Σw)² / Σw²`: the number of equally weighted nodes this weight set is
-    /// worth.
-    fn effective_sample_size(&self) -> f64 {
-        if !(self.weight_square_sum > 0.0) {
-            return 0.0;
-        }
-        self.weight_sum * self.weight_sum / self.weight_square_sum
-    }
-
-    fn moments(&self) -> Result<(Array1<f64>, Array2<f64>), String> {
-        if !(self.weight_sum.is_finite() && self.weight_sum > 0.0) {
-            return Err(format!(
-                "orthant cubature accumulated no feasible mass (weight sum {:?}); the \
-                 constraint face has no representable interior",
-                self.weight_sum
-            ));
-        }
-        let q = self.weighted_mean.len();
-        let mean = &self.weighted_mean / self.weight_sum;
-        let mut covariance = Array2::<f64>::zeros((q, q));
-        for i in 0..q {
-            for j in 0..=i {
-                let centered = self.weighted_second[[i, j]] / self.weight_sum - mean[i] * mean[j];
-                covariance[[i, j]] = centered;
-                covariance[[j, i]] = centered;
-            }
-        }
-        Ok((mean, covariance))
-    }
-}
-
-impl OrthantNodeSink for OrthantAccumulator {
-    fn push(&mut self, log_weight: f64, point: &Array1<f64>) {
-        OrthantAccumulator::push(self, log_weight, point);
-    }
-}
-
-/// One affine wall, already expressed in the cubature's own standardized
-/// coordinates.
-///
-/// The box ceiling the cubature already carries is a wall whose normal is a
-/// single coordinate, so it constrains that coordinate directly. A general wall
-/// `aᵀu ≤ c` does not: after `u = mean + L z` it reads `(Lᵀa)ᵀz ≤ c − aᵀmean`,
-/// which constrains the LAST coordinate its transformed normal touches, given
-/// the ones drawn before it. That is the whole difference between the two, and
-/// it is why the limit has to be computed per node rather than once per
-/// coordinate.
-///
-/// `pivot` is that last touched coordinate. The wall says nothing about any
-/// coordinate before it and must not be consulted there.
-#[derive(Clone, Debug)]
-pub struct StandardizedCeiling {
-    /// `Lᵀa`, in the cubature's standardized coordinates.
-    coefficients: Array1<f64>,
-    /// `c − aᵀmean`.
-    bound: f64,
-    pivot: usize,
-}
-
-impl StandardizedCeiling {
-    /// Build the standardized form of `normal · u ≤ bound` for the law
-    /// `u ~ N(mean, L Lᵀ)`.
-    ///
-    /// Refuses a wall whose transformed normal vanishes: such a wall constrains
-    /// no coordinate of the cubature and is either redundant or infeasible, and
-    /// the two cannot be told apart from the normal alone.
-    pub fn new(
-        normal: &Array1<f64>,
-        bound: f64,
-        mean: &Array1<f64>,
-        factor: ArrayView2<'_, f64>,
-    ) -> Result<Self, String> {
-        let q = mean.len();
-        if normal.len() != q {
-            return Err(format!(
-                "affine ceiling: the normal has length {} but the law has {q} coordinates",
-                normal.len()
-            ));
-        }
-        let mut coefficients = Array1::<f64>::zeros(q);
-        // Each coefficient is an inner product of `q − j` products, known only to
-        // the rounding band of its own summands (#2469). A coefficient inside that
-        // band is not resolved from zero; one above it carries the wall whatever
-        // the other coordinates' magnitudes are.
-        let mut bands = Array1::<f64>::zeros(q);
-        for j in 0..q {
-            let mut total = 0.0;
-            let mut magnitude = 0.0;
-            for k in j..q {
-                let term = factor[[k, j]] * normal[k];
-                total += term;
-                magnitude += term.abs();
-            }
-            coefficients[j] = total;
-            bands[j] = gam_linalg::roundoff::accumulation_band(q - j, magnitude);
-        }
-        let scale = coefficients
-            .iter()
-            .fold(0.0f64, |worst, value| worst.max(value.abs()));
-        if !(scale.is_finite() && scale > 0.0) {
-            return Err(format!(
-                "affine ceiling: the standardized normal vanished (scale {scale:?}); the wall \
-                 constrains no cubature coordinate"
-            ));
-        }
-        let pivot = (0..q)
-            .rev()
-            .find(|j| coefficients[*j].abs() > bands[*j])
-            .ok_or_else(|| {
-                "affine ceiling: no standardized coefficient is resolved above its rounding band"
-                    .to_string()
-            })?;
-        let offset = normal.dot(mean);
-        if !(bound - offset).is_finite() {
-            return Err(format!(
-                "affine ceiling: the standardized bound is not finite (bound {bound:?}, \
-                 offset {offset:?})"
-            ));
-        }
-        Ok(Self {
-            coefficients,
-            bound: bound - offset,
-            pivot,
-        })
-    }
-
-    /// The wall's limit on coordinate `pivot` given the coordinates before it,
-    /// as `(lower, upper)` additions — a positive pivot coefficient caps the
-    /// coordinate from above, a negative one raises its floor.
-    fn limit(&self, z: &Array1<f64>) -> (f64, f64) {
-        let mut remaining = self.bound;
-        for j in 0..self.pivot {
-            remaining -= self.coefficients[j] * z[j];
-        }
-        let coefficient = self.coefficients[self.pivot];
-        let limit = remaining / coefficient;
-        if coefficient > 0.0 {
-            (f64::NEG_INFINITY, limit)
-        } else {
-            (limit, f64::INFINITY)
-        }
-    }
-}
-
-/// Log mass, mean and wall sensitivity of a standard normal restricted to
-/// `[low, high]`, with `high = +∞` the half-line.
-struct TruncatedStandardNormal {
-    /// `ln P(low ≤ Z ≤ high)`.
-    log_mass: f64,
-    /// `E[Z | low ≤ Z ≤ high] = (φ(low) − φ(high)) / P`.
-    mean: f64,
-    /// `d mean / dt` when BOTH walls move by `t`: `mean² − (low·φ(low) −
-    /// high·φ(high)) / P`, which is `ρ(ρ − low)` on the half-line with
-    /// `ρ = φ/Φ̄` the normal hazard.
-    mean_wall_derivative: f64,
-    /// Rounding `mean` carries from its own formation. Each density term is
-    /// `exp(ln φ(t) − ln P)`, so the exponent's absolute rounding — three
-    /// operations over `½t²`, `ln √(2π)` and `|ln P|` (`ln P` is itself read to
-    /// its magnitude's rounding) — is the term's RELATIVE error, plus the `exp`.
-    /// Far in a tail `½t²` dominates, and the mean is resolved to
-    /// `ε·t²/2` of itself, not to `ε`.
-    mean_band: f64,
-}
-
-/// Relative rounding of `exp(ln φ(t) − log_mass)`: the exponent's absolute
-/// rounding, which `exp` turns into a relative one, and the `exp`'s own.
-fn density_ratio_relative_band(t: f64, log_mass: f64) -> f64 {
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
-    gam_linalg::roundoff::accumulation_band(3, 0.5 * t * t + LOG_SQRT_2PI + log_mass.abs())
-        + gam_linalg::roundoff::accumulation_growth(1)
-}
-
-/// `ln φ(t)`; `−∞` at `t = ±∞`, which is the limit `φ` has there.
-fn standard_normal_log_density(t: f64) -> f64 {
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
-    -0.5 * t * t - LOG_SQRT_2PI
-}
-
-/// The conditional law every coordinate of the separation of variables draws
-/// from, evaluated entirely through the upper tail so a wall thirty standard
-/// deviations out is as exact as one at the origin.
-///
-/// A slab in the lower tail is reflected onto the upper tail first — both of
-/// its endpoint tails are otherwise within rounding of one and the slab's mass
-/// would be their cancellation — and the reflection maps the mean to its
-/// negative and leaves the wall derivative unchanged.
-///
-/// `None` when the interval carries no representable mass: the tail underflowed
-/// the log, or the walls crossed.
-fn truncated_standard_normal(low: f64, high: f64) -> Option<TruncatedStandardNormal> {
-    if !high.is_finite() {
-        let log_mass = normal_logsf(low);
-        if !log_mass.is_finite() {
-            return None;
-        }
-        let mean = (standard_normal_log_density(low) - log_mass).exp();
-        // A wall at `−∞` truncates nothing: mean `0`, and no sensitivity to a
-        // wall that is not there.
-        let (mean_wall_derivative, mean_band) = if low.is_finite() {
-            (mean * (mean - low), mean.abs() * density_ratio_relative_band(low, log_mass))
-        } else {
-            (0.0, 0.0)
-        };
-        return Some(TruncatedStandardNormal {
-            log_mass,
-            mean,
-            mean_wall_derivative,
-            mean_band,
-        });
-    }
-    if !(high > low) {
-        return None;
-    }
-    let reflect = low + high < 0.0;
-    let (a, b) = if reflect { (-high, -low) } else { (low, high) };
-    let log_tail_a = normal_logsf(a);
-    let log_tail_b = normal_logsf(b);
-    if !log_tail_a.is_finite() {
-        return None;
-    }
-    let log_mass = log_tail_a + log1mexp_of_log_removed_mass(log_tail_b - log_tail_a);
-    if !log_mass.is_finite() {
-        return None;
-    }
-    let density_a = (standard_normal_log_density(a) - log_mass).exp();
-    let density_b = (standard_normal_log_density(b) - log_mass).exp();
-    let reflected_mean = density_a - density_b;
-    let mean_wall_derivative =
-        reflected_mean * reflected_mean - (a * density_a - b * density_b);
-    // The two density terms round independently; the difference adds one more.
-    let mean_band = density_a * density_ratio_relative_band(a, log_mass)
-        + if b.is_finite() { density_b * density_ratio_relative_band(b, log_mass) } else { 0.0 }
-        + gam_linalg::roundoff::accumulation_band(1, density_a + density_b);
-    Some(TruncatedStandardNormal {
-        log_mass,
-        mean: if reflect { -reflected_mean } else { reflected_mean },
-        mean_wall_derivative,
-        mean_band,
-    })
-}
-
-/// The constraint-normal coordinates of one face, in the order the separation
-/// of variables integrates them, with the Cholesky factor of the covariance in
-/// that order.
-///
-/// # Why the order is not the caller's
-///
-/// The Genz transformation draws coordinate `i` from the standard normal
-/// conditioned on the coordinates before it and weights the node by that
-/// conditional interval's mass. Which coordinates come first therefore decides
-/// how much the later walls swing from node to node, and with correlated
-/// normals the swing decides everything: on the face #979 produces (120 rows,
-/// correlations to 0.96) the order the retention walk delivers — ascending
-/// standardized slack — gives an estimator whose effective sample size is 0.02%
-/// of its nodes untilted and 0.65% at the exact saddle-point tilt, while the
-/// order below gives 0.65% untilted and 25% tilted. Same nodes, same
-/// arithmetic, a thousandfold in efficiency.
-///
-/// # The order
-///
-/// Gibson, Glasbey and Elston's greedy rule, as Botev's `cholperm`: with the
-/// coordinates already placed held at the conditional truncated MEANS of their
-/// own draws, place next the remaining coordinate whose conditional interval
-/// carries the least mass. The most constraining wall is integrated first, and
-/// every later wall is measured given the walls that constrain it most. The
-/// Cholesky factor is built column by column in the same sweep — the
-/// conditional variances the rule needs are exactly the pivots — so the face is
-/// factorized once, in the order it is integrated in.
-struct OrderedFace {
-    /// `order[position]` is the caller's index of the coordinate integrated at
-    /// `position`.
-    order: Vec<usize>,
-    /// Centre, upper limits and lower Cholesky factor, all in integration order.
-    mean: Array1<f64>,
-    upper: Vec<f64>,
-    factor: Array2<f64>,
-}
-
-fn ordered_face(
-    mean: &Array1<f64>,
-    upper: &[f64],
-    covariance: &Array2<f64>,
-) -> Result<OrderedFace, String> {
-    let q = mean.len();
-    let mut order: Vec<usize> = (0..q).collect();
-    let mut permuted_covariance = covariance.clone();
-    let mut permuted_mean = mean.clone();
-    let mut permuted_upper = upper.to_vec();
-    let mut factor = Array2::<f64>::zeros((q, q));
-    // Conditional truncated mean of each placed coordinate's standardized draw.
-    let mut placed = Array1::<f64>::zeros(q);
-    for position in 0..q {
-        let mut best: Option<(usize, f64)> = None;
-        for candidate in position..q {
-            let mut conditional_variance = permuted_covariance[[candidate, candidate]];
-            for k in 0..position {
-                conditional_variance -= factor[[candidate, k]] * factor[[candidate, k]];
-            }
-            if !(conditional_variance.is_finite() && conditional_variance > 0.0) {
-                return Err(format!(
-                    "the constraint-normal covariance is not positive definite: coordinate {} \
-                     has conditional variance {conditional_variance:.3e} given {position} \
-                     retained coordinate(s)",
-                    order[candidate]
-                ));
-            }
-            let conditional_sd = conditional_variance.sqrt();
-            let mut conditional_mean = permuted_mean[candidate];
-            for k in 0..position {
-                conditional_mean += factor[[candidate, k]] * placed[k];
-            }
-            let low = -conditional_mean / conditional_sd;
-            let high = if permuted_upper[candidate].is_finite() {
-                (permuted_upper[candidate] - conditional_mean) / conditional_sd
-            } else {
-                f64::INFINITY
-            };
-            let log_mass = truncated_standard_normal(low, high)
-                .map_or(f64::NEG_INFINITY, |law| law.log_mass);
-            if best.is_none_or(|(_, current)| log_mass < current) {
-                best = Some((candidate, log_mass));
-            }
-        }
-        let (pick, _) = best.expect("a non-empty candidate range always yields a pick");
-        if pick != position {
-            order.swap(position, pick);
-            permuted_mean.swap(position, pick);
-            permuted_upper.swap(position, pick);
-            for k in 0..q {
-                let swapped = permuted_covariance[[position, k]];
-                permuted_covariance[[position, k]] = permuted_covariance[[pick, k]];
-                permuted_covariance[[pick, k]] = swapped;
-            }
-            for k in 0..q {
-                let swapped = permuted_covariance[[k, position]];
-                permuted_covariance[[k, position]] = permuted_covariance[[k, pick]];
-                permuted_covariance[[k, pick]] = swapped;
-            }
-            for k in 0..position {
-                let swapped = factor[[position, k]];
-                factor[[position, k]] = factor[[pick, k]];
-                factor[[pick, k]] = swapped;
-            }
-        }
-        let mut pivot = permuted_covariance[[position, position]];
-        for k in 0..position {
-            pivot -= factor[[position, k]] * factor[[position, k]];
-        }
-        if !(pivot.is_finite() && pivot > 0.0) {
-            return Err(format!(
-                "the constraint-normal covariance is not positive definite at coordinate {} \
-                 (pivot {pivot:.3e})",
-                order[position]
-            ));
-        }
-        let diagonal = pivot.sqrt();
-        factor[[position, position]] = diagonal;
-        for i in (position + 1)..q {
-            let mut value = permuted_covariance[[i, position]];
-            for k in 0..position {
-                value -= factor[[i, k]] * factor[[position, k]];
-            }
-            factor[[i, position]] = value / diagonal;
-        }
-        let mut conditional_mean = permuted_mean[position];
-        for k in 0..position {
-            conditional_mean += factor[[position, k]] * placed[k];
-        }
-        let low = -conditional_mean / diagonal;
-        let high = if permuted_upper[position].is_finite() {
-            (permuted_upper[position] - conditional_mean) / diagonal
-        } else {
-            f64::INFINITY
-        };
-        // A coordinate whose conditional mass underflowed is placed at its
-        // wall: that is where all of its representable mass sits.
-        placed[position] = truncated_standard_normal(low, high).map_or(low, |law| law.mean);
-    }
-    Ok(OrderedFace {
-        order,
-        mean: permuted_mean,
-        upper: permuted_upper,
-        factor,
-    })
-}
-
-/// How the tilt solve ended, carried into the certificate's log line and into
-/// a refusal so a reader sees which proposal was actually run.
-#[derive(Clone, Debug)]
-enum TiltStatus {
-    /// Newton reached the saddle point.
-    Converged { iterations: usize, residual: f64 },
-    /// Newton did not reach it and the rule runs untilted — still an unbiased
-    /// estimator, only a less efficient one.
-    Untilted { reason: String },
-}
-
-impl std::fmt::Display for TiltStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TiltStatus::Converged {
-                iterations,
-                residual,
-            } => write!(
-                f,
-                "converged to the saddle point in {iterations} Newton step(s) (residual {residual:.1e})"
-            ),
-            TiltStatus::Untilted { reason } => write!(f, "untilted ({reason})"),
-        }
-    }
-}
-
-/// Solve `A x = b` for a dense square `A` (row-major, `n × n`) by Gaussian
-/// elimination with partial pivoting. `None` when a pivot vanishes or the
-/// arithmetic leaves the finite range.
-fn solve_dense_square(mut a: Vec<f64>, n: usize, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    if a.len() != n * n || b.len() != n {
-        return None;
-    }
-    for column in 0..n {
-        let mut pivot_row = column;
-        let mut pivot_magnitude = a[column * n + column].abs();
-        for row in (column + 1)..n {
-            let magnitude = a[row * n + column].abs();
-            if magnitude > pivot_magnitude {
-                pivot_magnitude = magnitude;
-                pivot_row = row;
-            }
-        }
-        if !(pivot_magnitude.is_finite() && pivot_magnitude > 0.0) {
-            return None;
-        }
-        if pivot_row != column {
-            for k in 0..n {
-                a.swap(column * n + k, pivot_row * n + k);
-            }
-            b.swap(column, pivot_row);
-        }
-        let pivot = a[column * n + column];
-        for row in (column + 1)..n {
-            let multiplier = a[row * n + column] / pivot;
-            if multiplier == 0.0 {
-                continue;
-            }
-            for k in (column + 1)..n {
-                a[row * n + k] -= multiplier * a[column * n + k];
-            }
-            b[row] -= multiplier * b[column];
-        }
-    }
-    let mut x = vec![0.0f64; n];
-    for row in (0..n).rev() {
-        let mut total = b[row];
-        for k in (row + 1)..n {
-            total -= a[row * n + k] * x[k];
-        }
-        x[row] = total / a[row * n + row];
-        if !x[row].is_finite() {
-            return None;
-        }
-    }
-    Some(x)
-}
-
-/// Exponential tilt of the separation-of-variables proposal, at the saddle
-/// point of the log-weight.
-///
-/// ## Why a tilt at all
-///
-/// The Genz estimator draws `z_i` from the standard normal truncated to its
-/// conditional interval and weights the node by that interval's mass. When the
-/// constraint normals are CORRELATED, the interval depends strongly on the
-/// coordinates drawn before it, so the product of masses swings from node to
-/// node and the estimator degenerates into plain Monte Carlo with an effective
-/// sample size far below its node count. Drawing `z_i ~ N(μ_i, 1)` truncated to
-/// the same interval and reweighting by `exp(μ_i²/2 − μ_i z_i)` leaves the
-/// estimator EXACTLY unbiased for any `μ`, so the tilt is a pure conditioning
-/// decision carrying no correctness risk — only variance.
-///
-/// ## Which tilt
-///
-/// The weight is `exp ψ(z; μ)` with
-///
-/// ```text
-/// ψ(z, μ) = Σ_i [ ln P_i(z_<i, μ_i) + μ_i²/2 − μ_i z_i ],
-/// ```
-///
-/// `P_i` the mass of coordinate `i`'s conditional interval under the tilted
-/// law. Botev's minimax tilt (JRSS-B 2017) is the `μ` that minimizes the
-/// maximum of `ψ` over `z`: the saddle point, where with `ρ_i` the interval's
-/// truncated mean (the normal hazard on a half-line)
-///
-/// ```text
-/// (A)   z_i  =  μ_i + ρ_i                        for every i,
-/// (B)   μ_k  =  Σ_{i>k} ρ_i · L_ik / L_ii         for k < q,   μ_q = 0.
-/// ```
-///
-/// (A) places each coordinate at the conditional mean its own tilted law would
-/// give; (B) sets each tilt to cancel, to first order, the movement that
-/// coordinate induces in every LATER wall — the correlation-driven fluctuation
-/// that destroys the effective sample size.
-///
-/// ## How it is solved, and how it was solved before
-///
-/// `ψ` is concave in `z` (a log-concave mass composed with an affine map) and
-/// convex in `μ`, so the saddle point is unique and the stationarity system
-/// (A)+(B) has a nonsingular symmetric Jacobian. It is solved by Newton's
-/// method on that system with the analytic Jacobian and a backtracking line
-/// search on the residual.
-///
-/// The previous solver alternated (A) as a forward sweep with (B) as a damped
-/// backward sweep. Alternating a maximization with a minimization is not a
-/// contraction near a saddle, and on the face #979 produces (120 rows,
-/// conditional standard deviations down to 0.4% of the marginal ones, so
-/// `L_ik/L_ii` reaches the hundreds) the sweep DIVERGED: its update norm went
-/// 6.5 → 1.6e2 → 3.1e4 → 1.1e8 → NaN in five passes, the non-finite tilt was
-/// discarded, and the production rule silently ran untilted at 0.02% effective
-/// sample size — which is the whole mechanism behind that face's refusal. On
-/// the same face Newton reaches the saddle in a few dozen steps.
-///
-/// ## Two-sided coordinates
-///
-/// A coordinate with a finite upper limit has an interval mass, not a tail
-/// mass; its truncated mean `(φ(a) − φ(b))/P` and the wall derivative that
-/// enters the Jacobian are the interval forms [`truncated_standard_normal`]
-/// carries, so a box face is tilted the same way an orthant is. The previous
-/// solver refused to tilt any face with a finite limit.
-///
-/// Returns the tilt with `μ_q = 0` and the solve's status; on a failed solve the
-/// tilt is `None` and the status names why, so the certificate can report which
-/// proposal actually ran.
-fn saddle_point_tilt(
-    mean: &Array1<f64>,
-    upper: &[f64],
-    factor: &Array2<f64>,
-) -> (Option<Array1<f64>>, TiltStatus) {
-    let q = mean.len();
-    if q == 0 || factor.dim() != (q, q) || upper.len() != q {
-        return (
-            None,
-            TiltStatus::Untilted {
-                reason: "the face geometry is inconsistent".to_string(),
-            },
-        );
-    }
-    for i in 0..q {
-        if !(factor[[i, i]] > 0.0) {
-            return (
-                None,
-                TiltStatus::Untilted {
-                    reason: format!("Cholesky pivot {i} is not positive"),
-                },
-            );
-        }
-    }
-    let diagonal: Vec<f64> = (0..q).map(|i| factor[[i, i]]).collect();
-    let unknowns = 2 * q - 1;
-    // Residual of the stationarity system at `v = (z, μ_1..μ_{q−1})`, with the
-    // truncated means `ρ` and wall derivatives `D` the Jacobian reuses.
-    // The residual's entries, the truncated means and wall derivatives the
-    // Jacobian reuses, and the band each entry's own evaluation carries. The band
-    // travels with the residual because only the loop that forms an entry can see
-    // the magnitudes it accumulated and cancelled.
-    let residual = |v: &[f64]| -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
-        let (z, mu) = v.split_at(q);
-        let tilt_at = |i: usize| if i + 1 < q { mu[i] } else { 0.0 };
-        let mut rho = vec![0.0f64; q];
-        let mut wall_derivative = vec![0.0f64; q];
-        // Rounding each wall carries, which `ρ[i]` inherits scaled by the wall
-        // derivative the same call returns.
-        let mut wall_band = vec![0.0f64; q];
-        let mut mean_band = vec![0.0f64; q];
-        for i in 0..q {
-            let mut bound = -mean[i];
-            let mut bound_magnitude = mean[i].abs();
-            for j in 0..i {
-                let term = factor[[i, j]] * z[j];
-                bound -= term;
-                bound_magnitude += term.abs();
-            }
-            let low = bound / diagonal[i] - tilt_at(i);
-            // `low` costs `i` products and `i` subtractions to reach `bound`, one
-            // division, and the tilt subtraction.
-            wall_band[i] = gam_linalg::roundoff::accumulation_band(
-                2 * i + 2,
-                bound_magnitude / diagonal[i] + tilt_at(i).abs(),
-            );
-            let high = if upper[i].is_finite() {
-                low + upper[i] / diagonal[i]
-            } else {
-                f64::INFINITY
-            };
-            let law = truncated_standard_normal(low, high)?;
-            rho[i] = law.mean;
-            wall_derivative[i] = law.mean_wall_derivative;
-            mean_band[i] = law.mean_band;
-        }
-        let mut f = vec![0.0f64; unknowns];
-        let mut band = vec![0.0f64; unknowns];
-        for i in 0..q {
-            f[i] = z[i] - tilt_at(i) - rho[i];
-            // The entry is exactly zero at the root, so what is left there is the
-            // arithmetic that formed it, denominated in the SUMMANDS and not in
-            // the vanishing difference: the two subtractions over these three
-            // magnitudes, plus `ρ[i]`'s own formation. `ρ[i]` is the truncated
-            // mean `E[Z | low ≤ Z ≤ high]`, which moves with its wall at exactly
-            // the `mean_wall_derivative` the same call returns, so the wall's
-            // rounding reaches the entry scaled by that derivative.
-            band[i] = gam_linalg::roundoff::accumulation_band(
-                2,
-                z[i].abs() + tilt_at(i).abs() + rho[i].abs(),
-            ) + wall_derivative[i].abs() * wall_band[i]
-                + mean_band[i];
-        }
-        for k in 0..(q - 1) {
-            let mut coupling = 0.0;
-            let mut coupling_magnitude = mu[k].abs();
-            // Each `ρ[i]` enters scaled by `L_ik/L_ii`, so its own rounding and its
-            // wall's reach the entry at that scale.
-            let mut inherited = 0.0;
-            for i in (k + 1)..q {
-                let scale = factor[[i, k]] / diagonal[i];
-                let term = rho[i] * scale;
-                coupling += term;
-                coupling_magnitude += term.abs();
-                inherited += scale.abs() * (mean_band[i] + wall_derivative[i].abs() * wall_band[i]);
-            }
-            f[q + k] = mu[k] - coupling;
-            // Two multiplies and one addition per coupled row, and the final
-            // subtraction, over the same magnitude sum.
-            band[q + k] = gam_linalg::roundoff::accumulation_band(
-                3 * (q - k - 1) + 1,
-                coupling_magnitude,
-            ) + inherited;
-        }
-        if f.iter().any(|value| !value.is_finite()) {
-            return None;
-        }
-        Some((f, rho, wall_derivative, band))
-    };
-    let infinity_norm = |f: &[f64]| f.iter().fold(0.0f64, |worst, value| worst.max(value.abs()));
-
-    let mut v = vec![0.0f64; unknowns];
-    let Some((mut f, _, mut wall_derivative, mut evaluation_band)) = residual(&v) else {
-        return (
-            None,
-            TiltStatus::Untilted {
-                reason: "the untilted rule has no representable conditional mass at the origin"
-                    .to_string(),
-            },
-        );
-    };
-    const MAX_NEWTON_STEPS: usize = 200;
-    for iteration in 0..=MAX_NEWTON_STEPS {
-        let norm = infinity_norm(&f);
-        // The stationarity system is solved when its residual is inside the band
-        // the residual's OWN evaluation leaves. Every entry is a cancelling
-        // difference that is exactly zero at the root, so what a converged
-        // iterate reads is the accumulation of the summands it differenced —
-        // `accumulation_band` at those magnitudes, formed beside each entry. A
-        // bar denominated in `1 + max|v|` measures the ITERATE, which is not the
-        // quantity being driven to zero and shares none of its units.
-        let band = infinity_norm(&evaluation_band);
-        if norm <= band {
-            let mut tilt = Array1::<f64>::zeros(q);
-            for k in 0..(q - 1) {
-                tilt[k] = v[q + k];
-            }
-            return (
-                Some(tilt),
-                TiltStatus::Converged {
-                    iterations: iteration,
-                    residual: norm,
-                },
-            );
-        }
-        if iteration == MAX_NEWTON_STEPS {
-            break;
-        }
-        // Jacobian of the residual, symmetric: it is minus the Hessian of ψ.
-        let mut jacobian = vec![0.0f64; unknowns * unknowns];
-        for i in 0..q {
-            jacobian[i * unknowns + i] += 1.0;
-            for j in 0..i {
-                jacobian[i * unknowns + j] += wall_derivative[i] * factor[[i, j]] / diagonal[i];
-            }
-            if i + 1 < q {
-                jacobian[i * unknowns + q + i] = -(1.0 - wall_derivative[i]);
-            }
-        }
-        for k in 0..(q - 1) {
-            let row = q + k;
-            jacobian[row * unknowns + row] += 1.0;
-            for j in 0..q {
-                let mut value = 0.0;
-                for i in (k.max(j) + 1)..q {
-                    value += wall_derivative[i] * factor[[i, j]] * factor[[i, k]]
-                        / (diagonal[i] * diagonal[i]);
-                }
-                jacobian[row * unknowns + j] = value;
-            }
-            for j in (k + 1)..(q - 1) {
-                jacobian[row * unknowns + q + j] += wall_derivative[j] * factor[[j, k]] / diagonal[j];
-            }
-        }
-        let negated: Vec<f64> = f.iter().map(|value| -value).collect();
-        let Some(step) = solve_dense_square(jacobian, unknowns, negated) else {
-            return (
-                None,
-                TiltStatus::Untilted {
-                    reason: format!("the saddle-point Jacobian is singular at Newton step {iteration}"),
-                },
-            );
-        };
-        // Backtracking on the residual norm: the Jacobian is nonsingular, so a
-        // stationary point of the residual norm is a root, and monotone descent
-        // of the norm cannot stall short of one.
-        let mut alpha = 1.0f64;
-        let mut accepted = false;
-        loop {
-            let trial: Vec<f64> = v
-                .iter()
-                .zip(step.iter())
-                .map(|(value, delta)| value + alpha * delta)
-                .collect();
-            // Halve until the step no longer moves the iterate: past that point every
-            // trial is the point already judged, so the search has stalled (#2469).
-            if trial == v {
-                break;
-            }
-            if let Some((trial_f, _, trial_derivative, trial_band)) = residual(&trial)
-                && infinity_norm(&trial_f) <= (1.0 - opt::constants::ARMIJO_C1 * alpha) * norm
-            {
-                v = trial;
-                f = trial_f;
-                wall_derivative = trial_derivative;
-                // The band belongs to the residual it was formed beside, so it
-                // travels with it: the next iteration judges this `f` against
-                // this evaluation's rounding, not the previous one's.
-                evaluation_band = trial_band;
-                accepted = true;
-                break;
-            }
-            alpha *= 0.5;
-        }
-        if !accepted {
-            return (
-                None,
-                TiltStatus::Untilted {
-                    reason: format!(
-                        "the saddle-point line search stalled at Newton step {iteration} \
-                         (residual {norm:.3e})"
-                    ),
-                },
-            );
-        }
-    }
-    (
-        None,
-        TiltStatus::Untilted {
-            reason: format!(
-                "the saddle point was not reached in {MAX_NEWTON_STEPS} Newton steps (residual \
-                 {:.3e})",
-                infinity_norm(&f)
-            ),
-        },
-    )
-}
-
-/// The cubature rule for one constraint face: the integration order, the
-/// factor, the tilt and the lattices, built once and evaluated on any node
-/// range by any sink.
-///
-/// Nodes come from a tent-periodized Kronecker lattice. Replicate `r` is the
-/// same lattice under a deterministic shift — the fractional square roots of
-/// the next block of primes — so the replicates are distinct equidistributed
-/// point sets whose spread measures the estimator's error, while everything
-/// stays table-free and seed-free: the whole rule is a function of the face
-/// geometry alone and regenerates identically wherever it is evaluated.
-struct OrthantRule {
-    face: OrderedFace,
-    /// Per-coordinate tilt in integration order, `None` for the untilted rule.
-    tilt: Option<Array1<f64>>,
-    tilt_status: TiltStatus,
-    /// `(ORTHANT_MOMENT_REPLICATES + 1)` blocks of `q + tangent_dimension`
-    /// entries: the lattice generator, then one shift per replicate.
-    generator: Vec<f64>,
-    tangent_dimension: usize,
-    /// One affine wall in integration-order standardized coordinates.
-    ceiling: Option<StandardizedCeiling>,
-}
-
-impl OrthantRule {
-    fn new(
-        mean: &Array1<f64>,
-        upper: &[f64],
-        covariance: &Array2<f64>,
-        tangent_dimension: usize,
-    ) -> Result<Self, String> {
-        let q = mean.len();
-        if q == 0 {
-            return Err("the orthant rule needs at least one constraint normal".to_string());
-        }
-        if covariance.dim() != (q, q) || upper.len() != q {
-            return Err(format!(
-                "orthant rule geometry mismatch: centre={q}, covariance={:?}, upper limits={}",
-                covariance.dim(),
-                upper.len()
-            ));
-        }
-        let face = ordered_face(mean, upper, covariance)?;
-        let (tilt, tilt_status) = saddle_point_tilt(&face.mean, &face.upper, &face.factor);
-        if let TiltStatus::Untilted { reason } = &tilt_status {
-            log::trace!("[orthant-cubature] q={q} runs untilted: {reason}");
-        }
-        Ok(Self::from_face(face, tilt, tilt_status, tangent_dimension))
-    }
-
-    fn from_face(
-        face: OrderedFace,
-        tilt: Option<Array1<f64>>,
-        tilt_status: TiltStatus,
-        tangent_dimension: usize,
-    ) -> Self {
-        let dimension = face.mean.len() + tangent_dimension;
-        let generator = kronecker_generator((ORTHANT_MOMENT_REPLICATES + 1) * dimension);
-        Self {
-            face,
-            tilt,
-            tilt_status,
-            generator,
-            tangent_dimension,
-            ceiling: None,
-        }
-    }
-
-    fn dimension(&self) -> usize {
-        self.face.mean.len()
-    }
-
-    fn replicate_shift(&self, replicate: usize) -> Result<&[f64], String> {
-        let dimension = self.dimension() + self.tangent_dimension;
-        let start = (replicate + 1) * dimension;
-        self.generator
-            .get(start..start + dimension)
-            .ok_or_else(|| {
-                format!(
-                    "the orthant rule carries {ORTHANT_MOMENT_REPLICATES} replicate lattices; \
-                     replicate {replicate} does not exist"
-                )
-            })
-    }
-
-    /// Evaluate nodes `first..last` of replicate lattice `replicate` and fold
-    /// them into `sink`, in the CALLER's coordinate order.
-    fn accumulate<S: OrthantNodeSink>(
-        &self,
-        sink: &mut S,
-        replicate: usize,
-        first: usize,
-        last: usize,
-    ) -> Result<(), String> {
-        let q = self.dimension();
-        let dimension = q + self.tangent_dimension;
-        let base = &self.generator[..dimension];
-        let shift = self.replicate_shift(replicate)?;
-        let mean = &self.face.mean;
-        let upper = &self.face.upper;
-        let factor = &self.face.factor;
-        let mut z = Array1::<f64>::zeros(q);
-        let mut conditional_bound = Array1::<f64>::zeros(q);
-        let mut ordered_point = Array1::<f64>::zeros(q);
-        let mut point = Array1::<f64>::zeros(q);
-        let mut tangent = vec![0.0f64; self.tangent_dimension];
-        for node in first..last {
-            let offset = node as f64 + 0.5;
-            let mut log_weight = 0.0f64;
-            for i in 0..q {
-                // Everything below runs in the TILTED coordinate `z_i − μ_i`:
-                // the conditional interval shifts down by `μ_i` and the
-                // arithmetic is untouched, so a zero tilt is bit-identical to
-                // the untilted rule.
-                let mu = self.tilt.as_ref().map_or(0.0, |tilt| tilt[i]);
-                let mut bound = -mean[i];
-                // In index order over contiguous views: the same subtractions,
-                // in the same order, without a bounds check per entry.
-                Zip::from(factor.row(i).slice(ndarray::s![..i]))
-                    .and(z.slice(ndarray::s![..i]))
-                    .for_each(|&l_ij, &z_j| bound -= l_ij * z_j);
-                conditional_bound[i] = bound;
-                let mut wall = bound / factor[[i, i]] - mu;
-                // The affine wall, if it pivots here, is a second candidate
-                // limit on the SAME interval. Merging it before the interval is
-                // resolved is what keeps one path through the reflection and
-                // the mass: from here down, an affine-bounded coordinate and a
-                // box-bounded one are the same arithmetic on the same
-                // `[wall, ceiling]`.
-                let mut affine_ceiling = f64::INFINITY;
-                if let Some(wall_rule) = &self.ceiling
-                    && wall_rule.pivot == i
-                {
-                    let (raised, capped) = wall_rule.limit(&z);
-                    if raised - mu > wall {
-                        wall = raised - mu;
-                    }
-                    affine_ceiling = capped - mu;
-                }
-                let (lattice, _) = folded_lattice_coordinate(offset, base[i], shift[i]);
-                if !upper[i].is_finite() && !affine_ceiling.is_finite() {
-                    let log_tail = normal_logsf(wall);
-                    if !log_tail.is_finite() {
-                        // The remaining feasible mass along this coordinate
-                        // underflowed to zero: the node contributes nothing and
-                        // cannot be renormalized, so drop it rather than
-                        // propagate a NaN.
-                        log_weight = f64::NEG_INFINITY;
-                        break;
-                    }
-                    log_weight += log_tail;
-                    // `Φ̄(z_i) = (1 − x_i)·Φ̄(lower)` inverted on the upper tail,
-                    // so a deeply pinned coordinate never forms `1 − Φ(·)` in
-                    // probability space. Both factors can round to one (an
-                    // inactive coordinate at the very edge of the lattice
-                    // cell), which would ask for `Φ̄⁻¹(1)`; the smallest
-                    // representable log-probability answers that with the
-                    // far-left endpoint, which is what the region actually is
-                    // there.
-                    let log_fraction = (1.0 - lattice).max(f64::MIN_POSITIVE).ln();
-                    let log_upper_tail = log_fraction + log_tail;
-                    let resolved = if log_upper_tail < 0.0 {
-                        log_upper_tail
-                    } else {
-                        -f64::MIN_POSITIVE
-                    };
-                    let shifted = -standard_normal_quantile_from_log_cdf(resolved)
-                        .map_err(|error| format!("orthant cubature coordinate {i}: {error}"))?;
-                    z[i] = shifted + mu;
-                    // Likelihood ratio of the standard normal to the tilted
-                    // one: `φ(z)/φ(z − μ) = exp(μ²/2 − μ z)`. Zero tilt adds
-                    // zero.
-                    log_weight += 0.5 * mu * mu - mu * z[i];
-                    continue;
-                }
-
-                // Bounded coordinate. The conditional interval is
-                // `[wall, ceiling]` and `ceiling − wall = upper_i / L_ii`
-                // exactly, so the width never goes through a subtraction of
-                // two conditional means. The affine limit is an independent
-                // candidate and the tighter one wins.
-                let boxed = if upper[i].is_finite() {
-                    wall + upper[i] / factor[[i, i]]
-                } else {
-                    f64::INFINITY
-                };
-                let ceiling = boxed.min(affine_ceiling);
-                if !(ceiling > wall) {
-                    // The two walls have crossed: this node's feasible interval
-                    // is empty, which is a property of the region and not a
-                    // failure.
-                    log_weight = f64::NEG_INFINITY;
-                    break;
-                }
-                // Reflect an interval that sits in the LOWER tail. Both `Φ̄`
-                // values are then within rounding of one and their difference
-                // — the interval's entire mass — would be computed as a
-                // cancellation between them. Under `z ↦ −z` the same interval
-                // is `[−ceiling, −wall]` with both endpoints in the upper tail,
-                // where `Φ̄` is evaluated directly. This is the regime a
-                // two-sided bound reaches whenever the unconstrained fit lands
-                // beyond the far wall, which is exactly when such a bound is
-                // worth declaring.
-                let reflect = wall + ceiling < 0.0;
-                let (low, high) = if reflect {
-                    (-ceiling, -wall)
-                } else {
-                    (wall, ceiling)
-                };
-                let log_tail_low = normal_logsf(low);
-                let log_tail_high = normal_logsf(high);
-                if !log_tail_low.is_finite() {
-                    log_weight = f64::NEG_INFINITY;
-                    break;
-                }
-                // `removed ≤ 0` is the log of the fraction of the half-line's
-                // mass that the far wall takes away.
-                let removed = log_tail_high - log_tail_low;
-                let log_mass = log_tail_low + log1mexp_of_log_removed_mass(removed);
-                if !log_mass.is_finite() {
-                    // The slab is narrower than double precision can resolve at
-                    // this conditional position; it carries no representable
-                    // mass.
-                    log_weight = f64::NEG_INFINITY;
-                    break;
-                }
-                log_weight += log_mass;
-                // `Φ̄(z) = Φ̄(low)·(1 − x(1 − e^removed))`: the same upper-tail
-                // inversion as the half-line, with the retained fraction
-                // shortened to the slab.
-                let retained = (-lattice * (-removed.exp_m1())).ln_1p();
-                let log_upper_tail = log_tail_low + retained;
-                let resolved = if log_upper_tail < 0.0 {
-                    log_upper_tail
-                } else {
-                    -f64::MIN_POSITIVE
-                };
-                let sampled = -standard_normal_quantile_from_log_cdf(resolved)
-                    .map_err(|error| format!("truncated cubature coordinate {i}: {error}"))?;
-                // The inversion is exact in probability space, so an excursion
-                // past either endpoint is rounding in `Φ̄⁻¹` alone; the node
-                // belongs to the interval by construction and is placed there.
-                let clamped = sampled.clamp(low, high);
-                z[i] = if reflect { -clamped } else { clamped } + mu;
-                log_weight += 0.5 * mu * mu - mu * z[i];
-            }
-            if !log_weight.is_finite() {
-                continue;
-            }
-            // `conditional_bound[i]` was accumulated as `−mean_i − L_i0 z_0 − …`,
-            // term by term in the order `mean_i + L_i0 z_0 + …` would be, and
-            // rounding commutes with negation, so it is that partial sum negated
-            // (up to the sign of an exact zero). Adding `L_ii z_i` completes the
-            // ordered coordinate without a second pass over the factor row.
-            for i in 0..q {
-                ordered_point[i] = factor[[i, i]] * z[i] - conditional_bound[i];
-            }
-            for (position, &original) in self.face.order.iter().enumerate() {
-                point[original] = ordered_point[position];
-            }
-            // Tangent block. The tent fold is measure preserving on the unit
-            // interval, so the folded coordinate is still uniform and `Φ⁻¹` of
-            // it is still standard normal. Both tails are inverted from the
-            // SMALL side's own logarithm — the upper side is `|2·frac − 1|`
-            // exactly, formed without a subtraction — so a coordinate at
-            // either end of the cell never goes through `1 − Φ`.
-            for (slot, tangent_value) in tangent.iter_mut().enumerate() {
-                let (lattice, upper_side) =
-                    folded_lattice_coordinate(offset, base[q + slot], shift[q + slot]);
-                *tangent_value = if lattice <= 0.5 {
-                    standard_normal_quantile_from_log_cdf(lattice.max(f64::MIN_POSITIVE).ln())
-                        .map_err(|error| {
-                            format!("joint cubature tangent coordinate {slot}: {error}")
-                        })?
-                } else {
-                    -standard_normal_quantile_from_log_cdf(
-                        upper_side.max(f64::MIN_POSITIVE).ln(),
-                    )
-                    .map_err(|error| format!("joint cubature tangent coordinate {slot}: {error}"))?
-                };
-            }
-            sink.push_joint(log_weight, &point, &tangent);
-        }
-        Ok(())
-    }
-
-    /// The refusal a face earns when the certificate is not reached within
-    /// [`ORTHANT_MOMENT_MAXIMUM_POINTS`]: the error it did reach, the
-    /// efficiency of the proposal that ran, which tilt ran, and the two
-    /// geometric properties that govern this integrand's difficulty — how deep
-    /// the walls sit in standardized units and how correlated the normals are.
-    fn refusal(&self, covariance: &Array2<f64>, error: f64, nodes: usize, efficiency: f64) -> String {
-        let q = self.dimension();
-        let depth: Vec<f64> = (0..q)
-            .map(|position| {
-                let original = self.face.order[position];
-                -self.face.mean[position] / covariance[[original, original]].sqrt()
-            })
-            .collect();
-        let depth_min = depth.iter().copied().fold(f64::INFINITY, f64::min);
-        let depth_max = depth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut corr_max: f64 = 0.0;
-        for i in 0..q {
-            for j in 0..i {
-                let denominator = (covariance[[i, i]] * covariance[[j, j]]).sqrt();
-                if denominator > 0.0 {
-                    corr_max = corr_max.max((covariance[[i, j]] / denominator).abs());
-                }
-            }
-        }
-        let mut original_mean = Array1::<f64>::zeros(q);
-        for (position, &original) in self.face.order.iter().enumerate() {
-            original_mean[original] = self.face.mean[position];
-        }
-        log::trace!(
-            "[orthant-face] q={q} mean={:?} covariance={:?}",
-            original_mean.as_slice().map(<[f64]>::to_vec),
-            covariance.as_slice().map(<[f64]>::to_vec),
-        );
-        format!(
-            "truncated moments for a {q}-dimensional constraint face did not reach the certified \
-             accuracy: the replicate standard error {error:.3e} still exceeds \
-             {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e} at {nodes} cubature nodes over \
-             {ORTHANT_MOMENT_REPLICATES} replicate lattices; the proposal's effective sample size \
-             is {:.4}% of its nodes and its tilt {} (wall depth {depth_min:.2}..{depth_max:.2} \
-             sd, max |correlation| between constraint normals {corr_max:.3})",
-            100.0 * efficiency,
-            self.tilt_status
-        )
-    }
-}
-
-/// One coordinate of the tent-periodized, shifted Kronecker lattice, as
-/// `(folded, 1 − folded)` with the second formed without a subtraction.
-///
-/// The raw sequence leaves the integrand non-periodic across the cube face,
-/// which costs the lattice rule most of its rate; folding `x ↦ 1 − |2x − 1|`
-/// preserves the uniform measure and periodizes it.
-fn folded_lattice_coordinate(offset: f64, generator: f64, shift: f64) -> (f64, f64) {
-    let raw = offset * generator + shift;
-    let fractional = raw - raw.floor();
-    let upper_side = (2.0 * fractional - 1.0).abs();
-    (1.0 - upper_side, upper_side)
-}
-
-/// The certified orthant cubature over the retained constraint normals `u`, kept
-/// node by node so every scalar projection of the law reads the same nodes.
-struct NormalNodes {
-    /// `u − E_untrunc[u]` at each node, one row per node, replicate lattices in
-    /// order.
-    displacement: Array2<f64>,
-    /// Node weights normalized on one common scale over the pooled replicates:
-    /// the pooled law is the union of the replicate lattices' nodes, exactly as
-    /// the pooled moments are the union's moments.
-    weight: Array1<f64>,
-    /// Certified covariance of `u`, from the same run.
-    covariance: Array2<f64>,
-}
-
-struct NormalNodeAccumulator<'a> {
-    moments: OrthantAccumulator,
-    normal_center: &'a Array1<f64>,
-    displacement: Vec<f64>,
-    log_weight: Vec<f64>,
-}
-
-impl ReplicateSink for NormalNodeAccumulator<'_> {
-    fn accumulator(&self) -> &OrthantAccumulator {
-        &self.moments
-    }
-}
-
-impl OrthantNodeSink for NormalNodeAccumulator<'_> {
-    fn push(&mut self, log_weight: f64, point: &Array1<f64>) {
-        self.moments.push(log_weight, point);
-        self.displacement.extend(
-            point
-                .iter()
-                .zip(self.normal_center.iter())
-                .map(|(&value, &center)| value - center),
-        );
-        self.log_weight.push(log_weight);
-    }
-}
-
-impl NormalNodes {
-    fn certified(
-        mean: &Array1<f64>,
-        covariance: &Array2<f64>,
-        upper: &[f64],
-    ) -> Result<Self, String> {
-        let q = mean.len();
-        if covariance.dim() != (q, q) || upper.len() != q {
-            return Err(format!(
-                "truncated projection geometry mismatch: mean={q}, covariance={:?}, \
-                 upper limits={}",
-                covariance.dim(),
-                upper.len()
-            ));
-        }
-        // The nodes are read off the same certified run that produces the
-        // moments: one sink per replicate lattice, every node kept, and the
-        // certificate decided on the replicates' moment spread exactly as
-        // `box_truncated_moments` decides it. Nothing in that decision depends
-        // on which projection is read afterwards.
-        let rule = OrthantRule::new(mean, upper, covariance, 0)?;
-        let mut sinks: Vec<NormalNodeAccumulator<'_>> = (0..ORTHANT_MOMENT_REPLICATES)
-            .map(|_| NormalNodeAccumulator {
-                moments: OrthantAccumulator::new(q),
-                normal_center: mean,
-                displacement: Vec::new(),
-                log_weight: Vec::new(),
-            })
-            .collect();
-        let certified = certified_orthant_moments(&rule, covariance, &mut sinks).map_err(
-            |error| format!("orthant projection for a {q}-dimensional constraint face: {error}"),
-        )?;
-        let max_log_weight = sinks
-            .iter()
-            .flat_map(|sink| sink.log_weight.iter().copied())
-            .fold(f64::NEG_INFINITY, f64::max);
-        if !max_log_weight.is_finite() {
-            return Err(
-                "orthant projection cubature accumulated no finite node weight".to_string(),
-            );
-        }
-        let weight_sum = sinks
-            .iter()
-            .flat_map(|sink| sink.log_weight.iter())
-            .map(|log_weight| (log_weight - max_log_weight).exp())
-            .sum::<f64>();
-        if !(weight_sum.is_finite() && weight_sum > 0.0) {
-            return Err(format!(
-                "orthant projection cubature has invalid normalized weight sum {weight_sum:?}"
-            ));
-        }
-        let node_count = sinks.iter().map(|sink| sink.log_weight.len()).sum::<usize>();
-        let mut displacement = Vec::with_capacity(node_count * q);
-        let mut weight = Vec::with_capacity(node_count);
-        for sink in sinks {
-            displacement.extend(sink.displacement);
-            weight.extend(
-                sink.log_weight
-                    .into_iter()
-                    .map(|log_weight| (log_weight - max_log_weight).exp() / weight_sum),
-            );
-        }
-        let displacement = Array2::from_shape_vec((node_count, q), displacement)
-            .map_err(|error| format!("orthant projection node layout: {error}"))?;
-        Ok(Self {
-            displacement,
-            weight: Array1::from(weight),
-            covariance: certified.covariance,
-        })
-    }
-
-    /// `m_i = ambient_mean + liftᵀ(u_i − E_untrunc[u])` over nodes `range`: the
-    /// projection's conditional mean at each node.
-    fn conditional_means(
-        &self,
-        range: std::ops::Range<usize>,
-        lift: &Array1<f64>,
-        ambient_mean: f64,
-    ) -> Array1<f64> {
-        self.displacement
-            .slice(ndarray::s![range, ..])
-            .dot(lift)
-            .mapv_into(|value| ambient_mean + value)
-    }
-
-    /// Both equal-tailed quantiles of a projection with no tangent residual. Its
-    /// law is the node set itself, a step CDF, so each quantile is the first
-    /// node, in value order, whose cumulative weight reaches the probability.
-    fn step_quantiles(&self, lift: &Array1<f64>, ambient_mean: f64, alpha: f64) -> (f64, f64) {
-        let means = self.conditional_means(0..self.weight.len(), lift, ambient_mean);
-        let mut ordered: Vec<(f64, f64)> = means
-            .iter()
-            .copied()
-            .zip(self.weight.iter().copied())
-            .collect();
-        ordered.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
-        let quantile = |probability: f64| {
-            let mut cumulative = 0.0;
-            for &(value, weight) in &ordered {
-                cumulative += weight;
-                if cumulative >= probability {
-                    return value;
-                }
-            }
-            ordered.last().expect("a certified node set is non-empty").0
-        };
-        (quantile(alpha), quantile(1.0 - alpha))
-    }
-}
-
-/// One projection whose law is the node mixture `Σ_i w_i N(m_i, s²)`: the
-/// orthant nodes convolved with the independent tangent residual.
-struct MixtureProjection {
-    /// Where the endpoints go.
-    row: usize,
-    ambient_mean: f64,
-    projection_lift: Array1<f64>,
-    residual_sd: f64,
-    /// Lower and upper equal-tailed quantiles.
-    quantiles: [MixtureQuantile; 2],
-}
-
-/// Safeguarded Newton iteration for one quantile of a node mixture.
-///
-/// The mixture CDF is smooth and strictly increasing, and its derivative is the
-/// mixture density, which the same pass over the nodes returns, so Newton from
-/// the moment-matched normal quantile converges quadratically. Every pass also
-/// tightens a bracket `[lower, upper]` around the root; a Newton step that leaves
-/// it, or that fails to halve the step before it, is replaced by bisection, and
-/// an unbracketed side is approached by doubling steps. The iteration stops at
-/// the resolution `√ε·max(ambient sd, residual sd)`, which is the resolution the
-/// quantile is stated at.
-struct MixtureQuantile {
-    probability: f64,
-    point: f64,
-    lower: f64,
-    upper: f64,
-    previous_step: f64,
-    expansion: f64,
-    resolution: f64,
-    value: Option<f64>,
-}
-
-impl MixtureQuantile {
-    fn new(probability: f64, start: f64, scale: f64) -> Self {
-        Self {
-            probability,
-            point: start,
-            lower: f64::NEG_INFINITY,
-            upper: f64::INFINITY,
-            previous_step: f64::INFINITY,
-            expansion: scale,
-            resolution: f64::EPSILON.sqrt() * scale,
-            value: None,
-        }
-    }
-
-    /// Fold the mixture's CDF and density at `self.point` into the bracket and
-    /// choose the next point, or settle the quantile.
-    fn advance(&mut self, cdf: f64, density: f64) -> Result<(), String> {
-        let point = self.point;
-        if cdf == self.probability {
-            self.value = Some(point);
-            return Ok(());
-        }
-        let below = cdf < self.probability;
-        if below {
-            self.lower = point;
-        } else {
-            self.upper = point;
-        }
-        if self.upper - self.lower <= self.resolution {
-            self.value = Some(self.lower + 0.5 * (self.upper - self.lower));
-            return Ok(());
-        }
-        let newton = point - (cdf - self.probability) / density;
-        let newton = if density > 0.0 && newton.is_finite() {
-            Some(newton)
-        } else {
-            None
-        };
-        let unbracketed = if below {
-            self.upper == f64::INFINITY
-        } else {
-            self.lower == f64::NEG_INFINITY
-        };
-        let next = if unbracketed {
-            match newton {
-                Some(newton) if (newton - point).abs() < self.expansion => newton,
-                _ => {
-                    let direction = if below { 1.0 } else { -1.0 };
-                    let next = point + direction * self.expansion;
-                    self.expansion *= 2.0;
-                    next
-                }
-            }
-        } else {
-            match newton {
-                Some(newton)
-                    if newton > self.lower
-                        && newton < self.upper
-                        && (newton - point).abs() <= 0.5 * self.previous_step =>
-                {
-                    newton
-                }
-                _ => self.lower + 0.5 * (self.upper - self.lower),
-            }
-        };
-        if !next.is_finite() {
-            return Err(format!(
-                "orthant projection quantile could not bracket probability {}",
-                self.probability
-            ));
-        }
-        let step = (next - point).abs();
-        if step <= self.resolution || next == self.lower || next == self.upper {
-            self.value = Some(next);
-            return Ok(());
-        }
-        self.previous_step = step;
-        self.point = next;
-        Ok(())
-    }
-}
-
-/// Settle every quantile of `projections` against the one cached node set.
-///
-/// Rows are independent, so they settle in parallel, and each row forms its
-/// conditional means `m_i` once and then iterates both of its quantiles to
-/// convergence over them. A pass sums over the nodes in their fixed order, so
-/// an endpoint does not depend on the thread count or on which other rows
-/// share the batch.
-fn settle_mixture_quantiles(
-    nodes: &NormalNodes,
-    projections: &mut [MixtureProjection],
-) -> Result<(), String> {
-    projections.par_iter_mut().try_for_each(|projection| {
-        let means = nodes.conditional_means(
-            0..nodes.weight.len(),
-            &projection.projection_lift,
-            projection.ambient_mean,
-        );
-        let scale = projection.residual_sd;
-        loop {
-            let open: Vec<usize> = (0..projection.quantiles.len())
-                .filter(|&side| projection.quantiles[side].value.is_none())
-                .collect();
-            if open.is_empty() {
-                return Ok(());
-            }
-            let points: Vec<f64> = open
-                .iter()
-                .map(|&side| projection.quantiles[side].point)
-                .collect();
-            let mut sums = vec![(0.0, 0.0); open.len()];
-            for (&mean, &weight) in means.iter().zip(nodes.weight.iter()) {
-                for (sum, &point) in sums.iter_mut().zip(points.iter()) {
-                    let (phi_cdf, phi_pdf) = normal_cdf_and_pdf((point - mean) / scale);
-                    sum.0 += weight * phi_cdf;
-                    sum.1 += weight * phi_pdf;
-                }
-            }
-            for (&side, &(cdf, density)) in open.iter().zip(sums.iter()) {
-                projection.quantiles[side].advance(cdf, density / scale)?;
-            }
-        }
-    })
-}
-
-/// Closed-form moments of `N(mean, variance)` restricted to `[0, upper]`.
-///
-/// `upper = f64::INFINITY` is the half-line, and takes the inverse-Mills branch
-/// unchanged — a one-sided bound is not routed through the two-sided formula and
-/// then hoped to agree with itself.
+/// Three positive sums over the distance `d` from the truncated law's own mode, in
+/// standard deviations: a wall when the centre lies beyond it, else the centre. The
+/// closed form `1 + α·m − m²` with the inverse Mills ratio `m` loses `α⁴·ε` of the
+/// variance at a wall `α` deviations away, and all of it past `α ≈ 1e4`.
 fn scalar_truncated_moments(
     mean: f64,
     variance: f64,
     upper: f64,
 ) -> Result<(Array1<f64>, Array2<f64>), String> {
+    /// `e^{−40}` of the density at the mode is below the rounding of the sums.
+    const NEGLIGIBLE_LOG_DENSITY: f64 = 40.0;
     if !(variance.is_finite() && variance > 0.0) {
         return Err(format!(
             "scalar truncated moments need a positive finite variance, got {variance:?}"
-        ));
-    }
-    let sd = variance.sqrt();
-    // `alpha` is the truncation point in standardized units; the feasible half
-    // is `z ≥ alpha`, and `mills` is the inverse Mills ratio `φ(α)/Φ̄(α)`
-    // obtained on the numerically stable `Φ` branch by reflection.
-    let alpha = -mean / sd;
-    if !upper.is_finite() {
-        let mills = signed_probit_logcdf_and_mills_ratio(-alpha).1;
-        if !(mills.is_finite() && mills >= 0.0) {
-            return Err(format!(
-                "scalar truncated moments: inverse Mills ratio at {alpha} is {mills:?}"
-            ));
-        }
-        let truncated_mean = mean + sd * mills;
-        let truncated_variance = variance * (1.0 + alpha * mills - mills * mills);
-        if !(truncated_variance.is_finite() && truncated_variance >= 0.0) {
-            return Err(format!(
-                "scalar truncated moments produced variance {truncated_variance:?} at \
-                 standardized truncation point {alpha}"
-            ));
-        }
-        return Ok((
-            Array1::from_elem(1, truncated_mean),
-            Array2::from_elem((1, 1), truncated_variance),
         ));
     }
     if !(upper > 0.0) {
@@ -4302,177 +1647,89 @@ fn scalar_truncated_moments(
             "scalar truncated moments need the upper limit above the wall, got {upper:?}"
         ));
     }
-    let beta = (upper - mean) / sd;
-    // Reflect so the retained interval sits in the upper tail: every difference
-    // below is then between two directly-evaluated tail quantities instead of
-    // between two numbers within rounding of one.
-    let reflect = alpha + beta < 0.0;
-    let (low, high, centre) = if reflect {
-        (-beta, -alpha, -mean)
-    } else {
-        (alpha, beta, mean)
-    };
-    let log_tail_low = normal_logsf(low);
-    let log_tail_high = normal_logsf(high);
-    let log_mass = log_tail_low + log1mexp_of_log_removed_mass(log_tail_high - log_tail_low);
-    if !log_mass.is_finite() {
+    let sd = variance.sqrt();
+    let mode = mean.clamp(0.0, upper);
+    let slope = (mode - mean) / sd;
+    // `|slope|·d + ½d²` reaches the negligible level here.
+    let reach = 2.0 * NEGLIGIBLE_LOG_DENSITY
+        / (slope.abs() + (slope * slope + 2.0 * NEGLIGIBLE_LOG_DENSITY).sqrt());
+    let low = (-mode / sd).max(-reach);
+    let width = ((upper - mode) / sd).min(reach) - low;
+    // `d = low + width·logistic(π·sinh t)` makes the integrand vanish doubly
+    // exponentially at both walls.
+    let [mass, first, second] = crate::quadrature::settled_trapezoid(-3.0, 3.0, |t: f64| {
+        let s = std::f64::consts::PI * t.sinh();
+        let share = gam_math::special::logistic(s);
+        let d = low + width * share;
+        let weight = (-d * (slope + 0.5 * d)).exp()
+            * share
+            * gam_math::special::logistic(-s)
+            * t.cosh();
+        [weight, weight * d, weight * d * d]
+    });
+    let shift = first / mass;
+    let truncated_mean = mode + sd * shift;
+    let truncated_variance = variance * (second / mass - shift * shift);
+    if !(truncated_mean.is_finite() && truncated_variance.is_finite() && truncated_variance >= 0.0) {
         return Err(format!(
-            "scalar truncated moments: the interval [0, {upper:.6e}] around mean {mean:.6e} \
-             with standard deviation {sd:.6e} carries no representable mass"
-        ));
-    }
-    // `φ(high)/φ(low) = exp(½(low² − high²))`, factored as a difference of
-    // squares so the exponent is not the cancellation of two large numbers. The
-    // reflection above makes it non-positive.
-    let log_density_ratio = 0.5 * (low - high) * (low + high);
-    let density_ratio = log_density_ratio.exp();
-    let scale = (-0.5 * low * low - 0.5 * (2.0 * std::f64::consts::PI).ln() - log_mass).exp();
-    let first = scale * -log_density_ratio.exp_m1();
-    let second = scale * (low - high * density_ratio);
-    let truncated_mean = centre + sd * first;
-    let truncated_variance = variance * (1.0 + second - first * first);
-    if !(truncated_variance.is_finite() && truncated_variance >= 0.0) {
-        return Err(format!(
-            "scalar truncated moments produced variance {truncated_variance:?} on the \
-             standardized interval [{low}, {high}]"
+            "scalar truncated moments of N({mean:.6e}, {variance:.6e}) on [0, {upper:.6e}] are \
+             mean {truncated_mean:?} and variance {truncated_variance:?}"
         ));
     }
     Ok((
-        Array1::from_elem(1, if reflect { -truncated_mean } else { truncated_mean }),
+        Array1::from_elem(1, truncated_mean),
         Array2::from_elem((1, 1), truncated_variance),
     ))
-}
-
-
-/// Kronecker (Richtmyer) lattice generator `α_i = frac(√p_i)` over the primes.
-/// Deterministic and table-free: the sequence is reproduced from the primes
-/// themselves, so the reported covariance does not depend on a stored vector of
-/// magic direction numbers or on any random seed.
-fn kronecker_generator(dimension: usize) -> Vec<f64> {
-    let mut generator = Vec::with_capacity(dimension);
-    let mut candidate = 2u64;
-    while generator.len() < dimension {
-        if is_prime(candidate) {
-            let root = (candidate as f64).sqrt();
-            generator.push(root - root.floor());
-        }
-        candidate += 1;
-    }
-    generator
-}
-
-fn is_prime(value: u64) -> bool {
-    if value < 2 {
-        return false;
-    }
-    let mut divisor = 2u64;
-    while divisor * divisor <= value {
-        if value % divisor == 0 {
-            return false;
-        }
-        divisor += 1;
-    }
-    true
-}
-
-/// Test-only views of the rule: the estimator the module ran before the ordering
-/// and the saddle point existed, an affine ceiling in the caller's frame, the
-/// integration order, and a gap metric between two moment sets.
-#[cfg(test)]
-mod tests_orthant_rule_support {
-    use super::*;
-
-    impl OrthantRule {
-        /// The rule in the caller's coordinate order and without a tilt: the
-        /// estimator the module ran before the ordering and the saddle point
-        /// existed. Kept so the tests can measure both against it.
-        pub(super) fn in_given_order_untilted(
-            mean: &Array1<f64>,
-            upper: &[f64],
-            covariance: &Array2<f64>,
-        ) -> Result<Self, String> {
-            let q = mean.len();
-            let factor = gam_linalg::triangular::cholesky_factor_in_place(
-                covariance.view(),
-                gam_linalg::triangular::CholeskyGuard::FiniteStrict,
-            )
-            .ok_or_else(|| {
-                "the constraint-normal covariance is not numerically positive definite".to_string()
-            })?;
-            let face = OrderedFace {
-                order: (0..q).collect(),
-                mean: mean.clone(),
-                upper: upper.to_vec(),
-                factor,
-            };
-            Ok(Self::from_face(
-                face,
-                None,
-                TiltStatus::Untilted {
-                    reason: "test rule".to_string(),
-                },
-                0,
-            ))
-        }
-
-        /// Intersect the region with the affine wall `normal · u ≤ bound`, given in
-        /// the caller's coordinates.
-        pub(super) fn with_affine_ceiling(mut self, normal: &Array1<f64>, bound: f64) -> Result<Self, String> {
-            let q = self.dimension();
-            if normal.len() != q {
-                return Err(format!(
-                    "affine ceiling: the normal has length {} but the face has {q} coordinates",
-                    normal.len()
-                ));
-            }
-            let mut permuted = Array1::<f64>::zeros(q);
-            for (position, &original) in self.face.order.iter().enumerate() {
-                permuted[position] = normal[original];
-            }
-            self.ceiling = Some(StandardizedCeiling::new(
-                &permuted,
-                bound,
-                &self.face.mean,
-                self.face.factor.view(),
-            )?);
-            Ok(self)
-        }
-
-        /// The caller's index of the coordinate integrated at `position`.
-        pub(super) fn original_index(&self, position: usize) -> usize {
-            self.face.order[position]
-        }
-    }
-
-    /// Largest gap between two moment sets, measured in the pre-truncation scale
-    /// `sd_i = sqrt(W_ii)` so the comparison does not depend on how the constraint
-    /// rows happen to be scaled. The tests score one rule against another with it.
-    pub(super) fn moment_relative_change(
-        previous: &(Array1<f64>, Array2<f64>),
-        current: &(Array1<f64>, Array2<f64>),
-        w: &Array2<f64>,
-    ) -> f64 {
-        let q = current.0.len();
-        let mut worst = 0.0f64;
-        for i in 0..q {
-            let sd_i = w[[i, i]].sqrt();
-            worst = worst.max((current.0[i] - previous.0[i]).abs() / sd_i);
-            for j in 0..q {
-                let sd_j = w[[j, j]].sqrt();
-                worst =
-                    worst.max((current.1[[i, j]] - previous.1[[i, j]]).abs() / (sd_i * sd_j));
-            }
-        }
-        worst
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_math::probability::normal_cdf;
-    use ndarray::array;
+    use gam_math::probability::{normal_cdf, standard_normal_quantile};
+    use ndarray::{Axis, array};
 
+    /// Far outside its bound, a coefficient's mean is nearer to the bound than its centre is
+    /// resolved, and comes out on either side of it.
+    #[test]
+    fn a_mean_never_rounds_past_the_bound_of_its_coefficient() {
+        let covariance = array![[1.0, 0.3], [0.3, 2.0]];
+        for sign in [1.0, -1.0] {
+            let constraints = LinearInequalityConstraints::new(array![[3.0 * sign, 0.0]], array![0.0])
+                .expect("one bound");
+            let mut rounded = 0;
+            for step in 1..100 {
+                let center = array![-1.37e8 * sign * f64::from(step).sqrt(), 1.0];
+                let correction = constrained_posterior_correction_from_covariance(
+                    &covariance,
+                    &center,
+                    &constraints,
+                )
+                .expect("the moments of one bound")
+                .expect("a binding bound");
+                rounded += usize::from(sign * correction.posterior_mean(&center)[0] < 0.0);
+                let mean = ConstrainedPosteriorGeometry::with_moments(
+                    constraints.clone(),
+                    array![0.0, 1.0],
+                    center,
+                    Some(correction),
+                )
+                .posterior_mean()
+                .expect("a mean");
+                assert!(sign * mean[0] >= 0.0, "step {step}, sign {sign}: {:e}", mean[0]);
+            }
+            assert!(rounded > 0, "sign {sign}: no centre rounds past the bound");
+        }
+    }
+
+    fn equal_tailed_interval(
+        covariance: &Array2<f64>,
+        geometry: &ConstrainedPosteriorGeometry,
+        contrast: &Array1<f64>,
+        level: f64,
+    ) -> Result<(f64, f64), String> {
+        let law = ConstrainedProjectionLaw::new(covariance, geometry)?;
+        Ok(law.equal_tailed_intervals(contrast.view().insert_axis(Axis(0)), level)?[0])
+    }
 
     /// Independent reference: Simpson quadrature of `N(mean, variance)`
     /// restricted to `[0, ∞)`, with the density rescaled by its value at the
@@ -4553,14 +1810,22 @@ mod tests {
                 deep[[0, 0]]
             );
         }
-        // ...and it does head to zero like sigma^2/alpha^2, which is the ONLY
-        // limit in which the active-face answer becomes correct.
-        let (_, at_eight) = scalar_truncated_moments(-8.0, 1.0, f64::INFINITY).expect("deep tail");
-        assert!(
-            at_eight[[0, 0]] * 64.0 > 0.9 && at_eight[[0, 0]] * 64.0 < 1.0,
-            "variance times alpha^2 should approach one from below, got {}",
-            at_eight[[0, 0]] * 64.0
-        );
+        // Deeper, against the asymptotic series, whose next terms are below rounding. The
+        // closed form in the inverse Mills ratio has no correct digit left at 1e4.
+        for depth in [1e3, 1e4, 1e5, 1e6] {
+            for upper in [1.0, f64::INFINITY] {
+                let (mean, variance) =
+                    scalar_truncated_moments(-depth, 1.0, upper).expect("deep wall");
+                let square = depth.powi(-2);
+                let relative_mean = mean[0] * depth / (1.0 - 2.0 * square + 10.0 * square * square);
+                let relative_variance = variance[[0, 0]] * depth * depth
+                    / (1.0 - 6.0 * square + 50.0 * square * square);
+                assert!(
+                    (relative_mean - 1.0).abs() < 1e-11 && (relative_variance - 1.0).abs() < 1e-11,
+                    "depth {depth:e}, upper {upper}: {relative_mean} and {relative_variance}"
+                );
+            }
+        }
 
         // Constraint far away: the moments relax back to the untruncated ones,
         // but only to the order of the tail mass the constraint still removes —
@@ -4608,8 +1873,9 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
         };
-        let (lower, upper) = constrained_projection_equal_tailed_interval(
+        let (lower, upper) = equal_tailed_interval(
             &covariance,
             &geometry,
             &array![1.0],
@@ -4653,19 +1919,27 @@ mod tests {
                 &center,
                 &constraints,
             )
-            .expect("correction")
-            .expect("finite lower truncation");
-            let posterior_variance =
-                1.0 - correction.removed_variance_diagonal()[0];
+            .expect("correction");
+            let mass_below_bound = normal_cdf(-center_value);
+            // A wall five deviations away holds 3e-7 of the law and is left out.
+            let tolerance = match &correction {
+                Some(_) => 2e-8,
+                None => mass_below_bound,
+            };
+            assert_eq!(correction.is_none(), center_value == 5.0, "centre {center_value}");
+            assert!(tolerance <= negligible_probability(), "centre {center_value}");
+            let posterior_variance = 1.0
+                - correction.as_ref().map_or(0.0, |cut| cut.removed_variance_diagonal()[0]);
             let geometry = ConstrainedPosteriorGeometry {
                 constraints: constraints.clone(),
                 mode: array![center_value.max(0.0)],
                 unconstrained_center: Some(center),
-                correction: Some(correction),
+                correction,
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
-                };
-            let (lower, upper) = constrained_projection_equal_tailed_interval(
+                coefficient_unit: 1.0,
+            };
+            let (lower, upper) = equal_tailed_interval(
                 &covariance,
                 &geometry,
                 &array![1.0],
@@ -4673,14 +1947,13 @@ mod tests {
             )
             .expect("equal-tailed interval");
 
-            let mass_below_bound = normal_cdf(-center_value);
             let retained_mass = 1.0 - mass_below_bound;
             let truncated_cdf = |value: f64| {
                 (normal_cdf(value - center_value) - mass_below_bound) / retained_mass
             };
             assert!(
-                (truncated_cdf(lower) - alpha).abs() < 2e-8
-                    && (truncated_cdf(upper) - (1.0 - alpha)).abs() < 2e-8,
+                (truncated_cdf(lower) - alpha).abs() < tolerance
+                    && (truncated_cdf(upper) - (1.0 - alpha)).abs() < tolerance,
                 "centre {center_value}: endpoints [{lower}, {upper}] do not enclose exact \
                  posterior mass 0.95"
             );
@@ -4741,6 +2014,11 @@ mod tests {
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("correction")
                 .expect("active walls");
+        assert_eq!(
+            correction.rows.len(),
+            2,
+            "both walls must be retained for a two-dimensional face"
+        );
         let geometry = ConstrainedPosteriorGeometry {
             constraints: constraints.clone(),
             mode: array![-0.05, -0.05, 0.1],
@@ -4748,6 +2026,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
         };
         let contrasts = array![
             [1.0, 0.0, 0.0],
@@ -4758,8 +2037,6 @@ mod tests {
         ];
         let level = 0.95;
         let law = ConstrainedProjectionLaw::new(&covariance, &geometry).expect("projection law");
-        let retained = law.truncation.as_ref().expect("truncated law").normal_center.len();
-        assert_eq!(retained, 2, "both walls must be retained for a two-dimensional face");
         let batched = law
             .equal_tailed_intervals(contrasts.view(), level)
             .expect("batched intervals");
@@ -4783,7 +2060,7 @@ mod tests {
         }
 
         for (row, contrast) in contrasts.outer_iter().enumerate() {
-            let single = constrained_projection_equal_tailed_interval(
+            let single = equal_tailed_interval(
                 &covariance,
                 &geometry,
                 &contrast.to_owned(),
@@ -4883,511 +2160,314 @@ mod tests {
         );
     }
 
-    /// The retention floor is necessary and NOT sufficient, so the assembled
-    /// face has to be checked and the floor raised until it delivers. Because
-    /// the filter walks candidates in slack order rather than in pivot order —
-    /// a statistical choice, since two near-parallel rows with different offsets
-    /// are not the same constraint and the tighter one dominates — its per-row
-    /// pivots do not reveal the assembled face's conditioning. Every pivot can
-    /// clear the floor while the face as a whole does not.
-    ///
-    /// A Vandermonde face in clustered nodes is the sharp case: seven rows whose
-    /// effective rank is five, all well inside the slack horizon so nothing is
-    /// dropped for statistical reasons. Measured `max|A G − I|` on the face this
-    /// fixture produces:
-    ///
-    /// * bare detectability floor, no check — `3.26e-1`, 326× the accuracy this
-    ///   module reports its moments to;
-    /// * one pass at the derived floor — `1.21e-1`, still 121× over;
-    /// * the floor raised by the amount it missed by — `3.53e-5`, inside, in two
-    ///   passes.
-    ///
-    /// So this gate fails on the shipped filter, fails on a single-pass floor
-    /// change, and passes only when the realized lift governs the retained face.
+    /// A row close to the truncated mean enters although it is far from the centre: forty
+    /// independent bounds move the mean of their sum by five standard deviations.
     #[test]
-    fn the_retained_face_satisfies_the_identity_that_defines_its_lift() {
-        const ROWS: usize = 7;
-        const DIMENSION: usize = 8;
-        const DEGREE: usize = 5;
-        const SPACING: f64 = 1.0e-2;
-
-        let mut a = Array2::<f64>::zeros((ROWS, DIMENSION));
-        for row in 0..ROWS {
-            let node = row as f64 * SPACING;
-            for power in 0..DEGREE {
-                a[[row, power]] = node.powi(power as i32);
-            }
-        }
-        let constraints = LinearInequalityConstraints::new(a.clone(), Array1::<f64>::zeros(ROWS))
-            .expect("clustered Vandermonde rows");
-
-        // Place the centre so every row sits at ~7 standardized units of slack:
-        // inside the resolution horizon, so each row is a genuine candidate and
-        // nothing is dropped for being statistically irrelevant, while the
-        // truncation itself is nearly invisible — which keeps this gate a
-        // statement about the lift rather than about the cubature.
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 7.0;
-        for row in 0..ROWS {
-            let normal = a.row(row);
-            let slack = normal.dot(&center) / normal.dot(&normal).sqrt();
-            assert!(
-                slack < 8.12 && slack > 6.0,
-                "row {row} must be a candidate inside the resolution horizon, got slack {slack}"
-            );
-        }
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("clustered Vandermonde face")
-                .expect("an active face inside the horizon");
-
-        assert!(
-            correction.rows.len() < ROWS,
-            "the fixture must exercise the filter: all {ROWS} rows were retained"
-        );
-        assert!(
-            correction.rows.len() >= 2,
-            "the face must not collapse to a single row, or the identity below is vacuous: \
-             retained {:?}",
-            correction.rows
-        );
-
-        let mut departure = 0.0_f64;
-        for (i, &row_index) in correction.rows.iter().enumerate() {
-            for j in 0..correction.rows.len() {
-                let entry = a.row(row_index).dot(&correction.lift.column(j));
-                let target = if i == j { 1.0 } else { 0.0 };
-                departure = departure.max((entry - target).abs());
-            }
-        }
-        assert!(
-            departure <= ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-            "the reported lift must satisfy A·G = I, the identity it is defined by, to the \
-             accuracy this module certifies its moments to: max|A G - I| = {departure:e} on \
-             the retained rows {:?}",
-            correction.rows
-        );
-    }
-
-    /// The retained-face walk and its oracle, sharing one face assembler.
-    ///
-    /// `excluded` is the set of constraint-row indices held out of the greedy
-    /// walk. Returns the retained rows and whether their lift satisfies the
-    /// identity that defines it, or `None` when the exclusion leaves no face.
-    fn face_at_exclusion(
-        candidates: &[(usize, f64, Array1<f64>)],
-        constraints: &LinearInequalityConstraints,
-        center: &Array1<f64>,
-        excluded: &[usize],
-    ) -> Option<(Vec<usize>, bool)> {
-        let face = assemble_retained_face(
-            candidates,
-            ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-            constraints,
-            center,
-            excluded,
-        )
-        .expect("face assembly")?;
-        let lift = cholesky_solve_right(&face.factor, &face.sigma_at).expect("lift solve");
-        let departure =
-            lift_identity_departure(&lift, constraints, &face.rows).expect("identity departure");
-        Some((face.rows, departure <= ORTHANT_MOMENT_RELATIVE_TOLERANCE))
-    }
-
-    /// #2714: the walk must return the LARGEST admissible face, and it must
-    /// reach it by a rule that terminates.
-    ///
-    /// Two earlier rules searched a REAL NUMBER — the retention floor — where
-    /// the object being chosen is a SET of rows, and both failed on that:
-    ///
-    /// * `demanded_accuracy /= departure/tolerance` stepped by a factor read off
-    ///   a per-row error model the filter itself documents as not tight, so it
-    ///   skipped faces and could leave the loop in one pass;
-    /// * stepping to `max_r (k+1)·ε·diagonal_r/pivot_r` is exact in real
-    ///   arithmetic and not in floating point — see
-    ///   `the_floor_round_trip_retains_the_row_it_was_aimed_at_2714`, which
-    ///   measures the round trip directly.
-    ///
-    /// The oracle here is brute force over EVERY exclusion set, which is the
-    /// full family the walk searches (128 of them at `ROWS = 7`), rather than
-    /// the floor-indexed subfamily the previous version of this test swept.
-    /// Both sides use the SAME `constraint_face_candidates` /
-    /// `assemble_retained_face`, so this compares search strategies over one
-    /// face family rather than two implementations of the face.
-    #[test]
-    fn the_walk_returns_the_largest_admissible_face_2714() {
-        const ROWS: usize = 7;
-        const DIMENSION: usize = 8;
-        const DEGREE: usize = 5;
-        const SPACING: f64 = 1.0e-2;
-
-        let mut a = Array2::<f64>::zeros((ROWS, DIMENSION));
-        for row in 0..ROWS {
-            let node = row as f64 * SPACING;
-            for power in 0..DEGREE {
-                a[[row, power]] = node.powi(power as i32);
-            }
-        }
-        let constraints = LinearInequalityConstraints::new(a.clone(), Array1::<f64>::zeros(ROWS))
-            .expect("clustered Vandermonde rows");
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 7.0;
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("clustered Vandermonde face")
-                .expect("an active face inside the horizon");
-
+    fn a_row_the_law_moves_towards_is_taken_up() {
+        const BOUNDS: usize = 40;
+        let sum = Array2::from_elem((1, BOUNDS), -1.0);
+        let rows = ndarray::concatenate![Axis(0), Array2::<f64>::eye(BOUNDS), sum];
+        let mut bounds = Array1::<f64>::zeros(BOUNDS + 1);
+        // The half-normal sum has mean `40·√(2/π) = 31.9` and standard deviation `3.8`.
+        bounds[BOUNDS] = -36.0;
+        let constraints = LinearInequalityConstraints::new(rows, bounds).expect("rows");
+        let center = Array1::<f64>::zeros(BOUNDS);
+        let covariance = Array2::<f64>::eye(BOUNDS);
         let sigma_at = covariance.dot(&constraints.a.t());
-        let (candidates, _) = constraint_face_candidates(sigma_at.view(), &center, &constraints)
+        let candidates = constraint_face_candidates(sigma_at.view(), &center, &constraints)
             .expect("candidate rows");
-        let candidate_rows: Vec<usize> = candidates.iter().map(|(row, _, _)| *row).collect();
-
-        let mut admissible_faces: Vec<Vec<usize>> = Vec::new();
-        let mut distinct_faces: Vec<Vec<usize>> = Vec::new();
-        for mask in 0..(1u32 << candidate_rows.len()) {
-            let excluded: Vec<usize> = candidate_rows
-                .iter()
-                .enumerate()
-                .filter(|(position, _)| mask & (1 << position) != 0)
-                .map(|(_, row)| *row)
-                .collect();
-            let Some((rows, admissible)) =
-                face_at_exclusion(&candidates, &constraints, &center, &excluded)
-            else {
-                continue;
+        assert_eq!(reached(&candidates), BOUNDS, "5.7 deviations from the centre");
+        let taken = std::cell::Cell::new(0);
+        let correction = within_reach(candidates, |near, others| {
+            taken.set(near.len());
+            let rows: Vec<usize> = near.iter().map(|(row, _, _)| *row).take(BOUNDS).collect();
+            let correction = ConstrainedPosteriorCorrection {
+                lift: Array2::eye(BOUNDS),
+                removed_normal_variance: Array2::zeros((BOUNDS, BOUNDS)),
+                normal_mean_shift: Array1::from_elem(BOUNDS, (2.0 / std::f64::consts::PI).sqrt()),
+                rows,
+                walls: ceilings(&[f64::INFINITY; BOUNDS]),
             };
-            if !distinct_faces.contains(&rows) {
-                distinct_faces.push(rows.clone());
-            }
-            if admissible && !admissible_faces.contains(&rows) {
-                admissible_faces.push(rows);
-            }
-        }
-        let largest = admissible_faces
-            .iter()
-            .map(Vec::len)
-            .max()
-            .expect("some exclusion set must yield a face satisfying its own identity");
-
-        // Non-vacuity: the fixture has to make the walk WORK. If the unexcluded
-        // face were already admissible, or if only one face existed, this test
-        // would pass on a walk that never ran.
-        assert!(
-            distinct_faces.len() >= 3,
-            "#2714: the exclusion sweep saw only {} distinct face(s), so the fixture does not \
-             exercise a walk: {distinct_faces:?}",
-            distinct_faces.len()
-        );
-        let (unexcluded, unexcluded_admissible) =
-            face_at_exclusion(&candidates, &constraints, &center, &[])
-                .expect("the unexcluded face");
-        assert!(
-            !unexcluded_admissible,
-            "#2714: the unexcluded face {unexcluded:?} already satisfies its own lift identity, \
-             so the walk is not exercised"
-        );
-        assert!(
-            unexcluded.len() > largest,
-            "#2714: the unexcluded face {unexcluded:?} is no larger than the {largest}-row \
-             answer, so nothing had to be dropped"
-        );
-
-        // The walk's face must BE one of the admissible faces — this is what
-        // says it returned a face it can actually lift — and it must be one of
-        // the largest, which is what says it stopped dropping as soon as it
-        // could. Asserting membership plus size rather than equality with one
-        // enumerated face is deliberate: several distinct faces reach the
-        // maximum, so an equality would be pinning the oracle's enumeration
-        // order, not a property of the walk.
-        assert!(
-            admissible_faces.contains(&correction.rows),
-            "#2714: the walk returned {:?}, which is not among the {} faces whose lift satisfies \
-             its own identity: {admissible_faces:?}",
-            correction.rows,
-            admissible_faces.len()
-        );
-        assert_eq!(
-            correction.rows.len(),
-            largest,
-            "#2714: the walk returned the {}-row face {:?} where an admissible face of {largest} \
-             rows exists. Dropping the least independent accepted row is the step that reaches \
-             the largest one; stepping a retention floor cannot, because the floor is a proxy \
-             for the face and the proxy is not injective.",
-            correction.rows.len(),
-            correction.rows
-        );
-        // And among the largest, the one the SLACK ordering asks for: the walk
-        // opens on the tightest candidate row and only ever drops rows that are
-        // nearly dependent on rows already accepted, so the binding wall cannot
-        // be the row that leaves. An enumeration over exclusion sets has no
-        // such preference — on this fixture it also reaches a maximum-size face
-        // that drops the tightest row — so this is the assertion that separates
-        // the walk from "any largest face".
-        assert_eq!(
-            correction.rows.first(),
-            candidate_rows.first(),
-            "#2714: the walk returned {:?}, which does not retain the tightest candidate row \
-             {:?}. The slack ordering is the reason a dropped row imposes no constraint the \
-             retained ones do not; dropping the binding wall would relax the posterior by a \
-             multiple of its own standard deviation.",
-            correction.rows,
-            candidate_rows.first()
-        );
+            let mean = correction.posterior_mean(&center);
+            standardize_slack(others, &mean, &constraints)?;
+            Ok(Some(correction))
+        });
+        assert!(correction.expect("the walk ends").is_some());
+        assert_eq!(taken.get(), BOUNDS + 1);
     }
 
-    /// The production entry point on the geometry #2714's witness actually has:
-    /// far MORE constraint rows than the coefficient block has columns, so
-    /// `W = A Σ Aᵀ` is structurally rank-deficient and the retention walk is the
-    /// only thing between the fit and a face it can lift.
-    ///
-    /// A shape-constrained survival fit imposes its monotonicity guard at every
-    /// observed exit time — one constraint row per data row, on a time block of
-    /// a few coefficients — and the rows are near-collinear because adjacent
-    /// times give near-identical derivative-basis rows. This fixture is that
-    /// shape with the data removed: 40 Vandermonde rows at closely spaced nodes
-    /// on 5 columns, identity covariance, every row within the resolution
-    /// horizon of its wall. Nothing here is a recorded spectrum; the geometry
-    /// is written down and the numbers follow from it.
-    ///
-    /// The old retention ladder PANICS on this input. Its step
-    /// `d ← max_r (k+1)·ε·diagonal_r/pivot_r` retains the row it was aimed at
-    /// on pass 26, rebuilds a bit-identical face, recomputes the same step, and
-    /// trips `assert!(next < demanded_accuracy)` — which is why this test's
-    /// primary assertion is that the call RETURNS. `constrained_posterior_correction`
-    /// is reached from the terminal geometry of every constrained fit, so a
-    /// panic there is a panic in a library, on data.
+    /// Two walls at each of many close points of a quartic, far more rows than it has
+    /// coefficients: the lift satisfies the identity that defines it, every other row is a small
+    /// combination of the retained ones, and the mean lies between all the walls (#2714, #2523).
     #[test]
-    fn a_rank_deficient_constraint_system_still_yields_a_liftable_face_2714() {
-        const ROWS: usize = 40;
+    fn walls_at_many_close_points_hold_the_mean_between_them() {
         const DIMENSION: usize = 5;
-        const SPACING: f64 = 2.0e-2;
-
-        let mut a = Array2::<f64>::zeros((ROWS, DIMENSION));
-        for row in 0..ROWS {
-            let node = row as f64 * SPACING;
-            for power in 0..DIMENSION {
-                a[[row, power]] = node.powi(power as i32);
+        for (points, spacing) in [(7, 1.0e-2), (40, 2.0e-2)] {
+            let a = Array2::from_shape_fn((2 * points, DIMENSION), |(row, power)| {
+                let side = if row < points { 1.0 } else { -1.0 };
+                side * ((row % points) as f64 * spacing).powi(power as i32)
+            });
+            let b = Array1::from_shape_fn(2 * points, |row| if row < points { 0.0 } else { -3.0 });
+            let constraints = LinearInequalityConstraints::new(a, b).expect("two walls a point");
+            let covariance = Array2::<f64>::eye(DIMENSION);
+            let mut center = Array1::<f64>::zeros(DIMENSION);
+            center[0] = 1.0;
+            let correction =
+                constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                    .expect("the moments between the walls")
+                    .expect("walls within reach");
+            let q = correction.rows.len();
+            assert!((2..=DIMENSION).contains(&q), "{:?}", correction.rows);
+            let identity =
+                constraints.a.select(Axis(0), &correction.rows).dot(&correction.lift) - Array2::<f64>::eye(q);
+            for off in &identity {
+                assert!(off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE, "{identity}");
+            }
+            for slope in &correction.walls.a {
+                assert!(slope.abs() < 3.0, "{points} points, slope {slope}: {:?}", correction.rows);
+            }
+            let mean = correction.posterior_mean(&center);
+            for (row, slack) in (constraints.a.dot(&mean) - &constraints.b).iter().enumerate() {
+                assert!(*slack > 0.0, "{points} points, row {row} is {slack} at {mean}");
             }
         }
-        let constraints = LinearInequalityConstraints::new(a, Array1::<f64>::zeros(ROWS))
-            .expect("clustered Vandermonde rows");
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        // Every row's value at the centre is its constant term, so every row
-        // sits one unit above its wall in unscaled units and inside the
-        // resolution horizon once divided by its own spread: all 40 are
-        // candidates, against 5 columns.
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 1.0;
-
-        let sigma_at = covariance.dot(&constraints.a.t());
-        let (candidates, _) = constraint_face_candidates(sigma_at.view(), &center, &constraints)
-            .expect("candidate rows");
-        assert!(
-            candidates.len() > DIMENSION,
-            "#2714: the fixture must be rank-deficient to exercise the walk, and it offers only \
-             {} candidate row(s) against {DIMENSION} columns",
-            candidates.len()
-        );
-        let (unexcluded, unexcluded_admissible) =
-            face_at_exclusion(&candidates, &constraints, &center, &[])
-                .expect("the unexcluded face");
-        assert!(
-            !unexcluded_admissible,
-            "#2714: the unexcluded face {unexcluded:?} already satisfies its own lift identity, \
-             so the walk never runs and this fixture asserts nothing"
-        );
-
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("a rank-deficient constraint system must still produce a face")
-                .expect("an active face inside the horizon");
-
-        // The face it settled on has to satisfy the identity that DEFINES the
-        // lift, recomputed here from the returned `lift` rather than from the
-        // walk's own bookkeeping.
-        let departure = lift_identity_departure(&correction.lift, &constraints, &correction.rows)
-            .expect("identity departure of the returned lift");
-        assert!(
-            departure <= ORTHANT_MOMENT_RELATIVE_TOLERANCE,
-            "#2714: the returned {}-row face {:?} misses the identity that defines its lift by \
-             {departure:.6e}, above {ORTHANT_MOMENT_RELATIVE_TOLERANCE:.1e}",
-            correction.rows.len(),
-            correction.rows
-        );
-        assert!(
-            correction.rows.len() < unexcluded.len(),
-            "#2714: the walk returned {:?}, which is not smaller than the inadmissible \
-             unexcluded face {unexcluded:?} — so it accepted a face it had already rejected",
-            correction.rows
-        );
-        assert_eq!(
-            correction.rows.first(),
-            candidates.first().map(|(row, _, _)| row),
-            "#2714: the walk dropped the tightest candidate row"
-        );
     }
 
-    /// #2714: the walk drops a DIRECTION, and a two-sided bound is one
-    /// direction.
-    ///
-    /// A row anti-parallel to an accepted one is refused as a direction and
-    /// keeps its wall as that row's upper limit (#2523), so a two-sided bound
-    /// reaches the moments as one retained row carrying a finite `upper`. If
-    /// the retention walk then drops that row for being nearly dependent and
-    /// leaves its partner in the candidate pool, the next pass accepts the
-    /// PARTNER in its place — with a full half-line and nothing to fold its own
-    /// far wall into, because the row that carried it is excluded. The bound
-    /// silently becomes one-sided, and on the wrong side: the walk is ordered
-    /// by ascending slack, so the row that leaves is the tighter wall.
-    ///
-    /// The fixture is the rank-deficient geometry with every row given an
-    /// opposite face, and the assertion is the invariant rather than one
-    /// hand-picked pair: NO retained row may report an infinite upper limit,
-    /// because every candidate direction in this system is two-sided.
+    /// A bound at each of 20,000 directions is a round cone, `β₀ ≥ |(β₁, β₂)|`. A standard normal
+    /// draw inside it has a uniform cosine to the axis and an independent length, which gives the
+    /// moments in closed form, and a few of the rows are enough to hold them.
     #[test]
-    fn dropping_a_direction_takes_its_opposite_face_with_it_2714() {
-        const NODES: usize = 40;
-        const DIMENSION: usize = 5;
-        const SPACING: f64 = 2.0e-2;
-        // The far wall, in the same units as the near one. Every row's value at
-        // the centre is `1`, so `3` leaves a two-unit-wide feasible slab in
-        // every constraint-normal direction — wide enough that the region is
-        // not near-empty and narrow enough that the far wall is inside the
-        // resolution horizon and therefore a live candidate.
-        const FAR_WALL: f64 = 3.0;
-
-        let mut a = Array2::<f64>::zeros((2 * NODES, DIMENSION));
-        let mut b = Array1::<f64>::zeros(2 * NODES);
-        for node in 0..NODES {
-            let position = node as f64 * SPACING;
-            for power in 0..DIMENSION {
-                let entry = position.powi(power as i32);
-                a[[node, power]] = entry;
-                a[[NODES + node, power]] = -entry;
-            }
-            b[node] = 0.0;
-            b[NODES + node] = -FAR_WALL;
-        }
-        let constraints =
-            LinearInequalityConstraints::new(a, b).expect("two-sided Vandermonde slabs");
-        let covariance = Array2::<f64>::eye(DIMENSION);
-        let mut center = Array1::<f64>::zeros(DIMENSION);
-        center[0] = 1.0;
-
-        let sigma_at = covariance.dot(&constraints.a.t());
-        let (candidates, _) = constraint_face_candidates(sigma_at.view(), &center, &constraints)
-            .expect("candidate rows");
-        assert_eq!(
-            candidates.len(),
-            2 * NODES,
-            "#2714: both walls of every slab must be candidates, or the fixture is not \
-             two-sided where the walk runs"
-        );
-        let (unexcluded, unexcluded_admissible) =
-            face_at_exclusion(&candidates, &constraints, &center, &[])
-                .expect("the unexcluded face");
-        assert!(
-            !unexcluded_admissible,
-            "#2714: the unexcluded face {unexcluded:?} already satisfies its own lift identity, \
-             so no direction is ever dropped and this fixture asserts nothing"
-        );
-
+    fn a_bound_at_very_many_points_keeps_few_walls_and_the_moments_of_all() {
+        const ROWS: usize = 20_000;
+        let a = Array2::from_shape_fn((ROWS, 3), |(row, column)| {
+            let angle = 2.0 * std::f64::consts::PI * row as f64 / ROWS as f64;
+            [1.0, angle.cos(), angle.sin()][column]
+        });
+        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(ROWS)).expect("a cone");
+        let covariance = Array2::<f64>::eye(3);
+        let center = Array1::<f64>::zeros(3);
         let correction =
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("a two-sided rank-deficient system must still produce a face")
-                .expect("an active face inside the horizon");
+                .expect("the moments of the cone")
+                .expect("binding rows");
+        let walls = correction.walls.b.len();
+        assert!((10..500).contains(&walls), "{walls} walls of {ROWS}");
 
-        // Non-vacuity: the folding has to have happened at all.
-        assert_eq!(
-            correction.normal_upper_limits.len(),
-            correction.rows.len(),
-            "#2714: one upper limit per retained row"
-        );
-        for (position, &row) in correction.rows.iter().enumerate() {
+        let edge = std::f64::consts::FRAC_1_SQRT_2;
+        let along = 2.0 * (2.0 / std::f64::consts::PI).sqrt() * (1.0 + edge) / 2.0;
+        let along_square = 1.0 + edge + edge * edge;
+        let across_square = (3.0 - along_square) / 2.0;
+        let mean = correction.posterior_mean(&center);
+        let truncated = correction.apply_to_covariance(&covariance);
+        for (name, got, want) in [
+            ("mean along the axis", mean[0], along),
+            ("mean across", mean[1], 0.0),
+            ("mean across", mean[2], 0.0),
+            ("variance along the axis", truncated[[0, 0]], along_square - along * along),
+            ("variance across", truncated[[1, 1]], across_square),
+            ("variance across", truncated[[2, 2]], across_square),
+            ("covariance", truncated[[0, 1]], 0.0),
+        ] {
             assert!(
-                correction.normal_upper_limits[position].is_finite(),
-                "#2714: retained row {row} reports an infinite upper limit on a system where \
-                 EVERY direction is two-sided. Its opposite face was left in the candidate pool \
-                 when the direction that carried the fold was dropped, so a two-sided bound is \
-                 being reported as a half-line: rows {:?}, limits {:?}",
-                correction.rows,
-                correction.normal_upper_limits
-            );
-        }
-        // And the near wall is the one that survived: every retained row is a
-        // NEAR wall (index below `NODES`), never the far wall promoted in its
-        // place.
-        for &row in &correction.rows {
-            assert!(
-                row < NODES,
-                "#2714: the walk retained far-wall row {row}, which sits at slack {FAR_WALL} \
-                 against the near wall's 1 — the slacker of the pair replaced the binding one: \
-                 {:?}",
-                correction.rows
+                (got - want).abs() < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                "{name}: {got} against {want} with {walls} walls"
             );
         }
     }
 
-    /// The measurement that kills the retention-floor step (#2714), stated as a
-    /// property of `f64` rather than as a story about one fit.
-    ///
-    /// The previous rule named the next face by the floor `d_r =
-    /// (k+1)·ε·diagonal/pivot` at which accepted row `r` drops, because the
-    /// retention test `pivot > (k+1)·ε·diagonal/d` then reads `pivot > pivot`.
-    /// It does not: both sides are ROUNDED quotients, and the round trip lands
-    /// strictly below `pivot` often enough to be reached by any fit. When it
-    /// does, the rebuilt face is bit-identical, the recomputed step is the value
-    /// the floor already has, and the walk stops descending — which the old code
-    /// caught with a debug assertion, i.e. by panicking inside a library.
-    ///
-    /// The sweep is over the same three quantities the filter forms, across the
-    /// magnitudes a penalized posterior actually produces. A single surviving
-    /// triple is enough to refute the step rule; the count is reported so a
-    /// change in the arithmetic cannot silently make this vacuous.
+    /// Upper limits on coordinates that are non-negative anyway, as walls; `∞` is none.
+    pub(super) fn ceilings(upper: &[f64]) -> LinearInequalityConstraints {
+        let finite: Vec<usize> = (0..upper.len()).filter(|&k| upper[k].is_finite()).collect();
+        LinearInequalityConstraints {
+            a: Array2::from_shape_fn((finite.len(), upper.len()), |(wall, k)| {
+                if finite[wall] == k { -1.0 } else { 0.0 }
+            }),
+            b: finite.iter().map(|&k| -upper[k]).collect(),
+        }
+    }
+
+    /// How often each rank falls on each cell when a `side × side` table is filled in every
+    /// order that increases along rows and columns.
+    fn count_rankings(
+        side: usize,
+        filled: &mut Vec<usize>,
+        placed: &mut Vec<usize>,
+        counts: &mut Array2<f64>,
+    ) {
+        if placed.len() == side * side {
+            for (rank, &cell) in placed.iter().enumerate() {
+                counts[[cell, rank]] += 1.0;
+            }
+        }
+        for row in 0..side {
+            if filled[row] < side && (row == 0 || filled[row - 1] > filled[row]) {
+                placed.push(row * side + filled[row]);
+                filled[row] += 1;
+                count_rankings(side, filled, placed, counts);
+                filled[row] -= 1;
+                placed.pop();
+            }
+        }
+    }
+
+    /// A surface that rises both ways has `2k(k − 1)` rows over `k² − 1` directions, and they all
+    /// meet where it is flat. Independent standard normal coefficients conditioned on them are
+    /// `k²` ranked draws in one of the orders the rows allow, each as likely as the others, so
+    /// the moments follow from those of the order statistics.
     #[test]
-    fn the_floor_round_trip_retains_the_row_it_was_aimed_at_2714() {
-        let mut retained = 0usize;
-        let mut exact_stalls = 0usize;
-        let mut examined = 0usize;
-        for accepted in 0..12usize {
-            for diagonal_exponent in -8i32..=4 {
-                for pivot_decades in 1..=15i32 {
-                    for tweak in 0..64u32 {
-                        let diagonal = 10.0_f64.powi(diagonal_exponent)
-                            * (1.0 + f64::from(tweak) / 64.0);
-                        let pivot = diagonal * 10.0_f64.powi(-pivot_decades);
-                        let scale = (accepted + 1) as f64 * f64::EPSILON * diagonal;
-                        let step = scale / pivot;
-                        let rebuilt_floor = scale / step;
-                        examined += 1;
-                        if pivot > rebuilt_floor {
-                            retained += 1;
-                            // The face is then unchanged, so the next step is
-                            // recomputed from the same three numbers.
-                            if scale / pivot == step {
-                                exact_stalls += 1;
-                            }
-                        }
+    fn a_corner_with_more_rows_than_directions_has_the_law_of_ranked_draws() {
+        for side in [2, 3, 4] {
+            let cells = side * side;
+            let mut pairs = Vec::new();
+            for cell in 0..cells {
+                if cell % side + 1 < side {
+                    pairs.push((cell + 1, cell));
+                }
+                if cell + side < cells {
+                    pairs.push((cell + side, cell));
+                }
+            }
+            let a = Array2::from_shape_fn((pairs.len(), cells), |(row, cell)| {
+                f64::from(u8::from(pairs[row].0 == cell)) - f64::from(u8::from(pairs[row].1 == cell))
+            });
+            let constraints = LinearInequalityConstraints::new(a, Array1::zeros(pairs.len()))
+                .expect("a rising surface");
+            let covariance = Array2::<f64>::eye(cells);
+            let center = Array1::<f64>::zeros(cells);
+            let correction =
+                constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                    .expect("the moments of the corner")
+                    .expect("binding rows");
+            assert_eq!(correction.rows.len(), cells - 1);
+            assert_eq!(correction.walls.b.len(), pairs.len() + 1 - cells);
+
+            let mut counts = Array2::<f64>::zeros((cells, cells));
+            count_rankings(side, &mut vec![0; side], &mut Vec::new(), &mut counts);
+            let orders = counts.row(0).sum();
+            // Order statistics of `cells` draws, by the trapezoid rule.
+            let mut moments = Array2::<f64>::zeros((cells, 3));
+            for step in -900..=900 {
+                let x = f64::from(step) * 0.01;
+                for rank in 0..cells {
+                    let density = normal_cdf(x).powi(rank as i32)
+                        * normal_cdf(-x).powi((cells - 1 - rank) as i32)
+                        * (-0.5 * x * x).exp();
+                    for power in 0..3 {
+                        moments[[rank, power]] += density * x.powi(power as i32);
                     }
                 }
             }
+            let mean = correction.posterior_mean(&center);
+            let truncated = correction.apply_to_covariance(&covariance);
+            for cell in 0..cells {
+                let over_ranks = |power: usize| {
+                    (0..cells)
+                        .map(|rank| counts[[cell, rank]] / orders * moments[[rank, power]] / moments[[rank, 0]])
+                        .sum::<f64>()
+                };
+                let (first, second) = (over_ranks(1), over_ranks(2));
+                assert!(
+                    (mean[cell] - first).abs() < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                    "side {side}, cell {cell}: mean {} against {first}",
+                    mean[cell]
+                );
+                assert!(
+                    (truncated[[cell, cell]] - (second - first * first)).abs()
+                        < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE,
+                    "side {side}, cell {cell}: variance {} against {}",
+                    truncated[[cell, cell]],
+                    second - first * first
+                );
+            }
         }
-        assert!(
-            retained > 0,
-            "#2714: the floor round trip never retained the row it was aimed at across \
-             {examined} triples, which would make this refutation vacuous"
-        );
-        assert_eq!(
-            retained, exact_stalls,
-            "#2714: {retained} of {examined} triples retained the row the step was aimed at, and \
-             {exact_stalls} of those recompute the same step. Every retention IS a stall — the \
-             face is bit-identical, so the step is a function of unchanged inputs — and the old \
-             rule's descent assertion fires on each one."
-        );
+    }
+
+    /// The same surface fitted to steeply falling data. The mean has to rise both ways, which it
+    /// did not when only independent rows were kept, and the cubature has to certify it.
+    #[test]
+    fn a_surface_against_its_data_keeps_a_mean_inside_every_row() {
+        const SIDE: usize = 5;
+        const CELLS: usize = SIDE * SIDE;
+        let mut rows = Vec::new();
+        for cell in 0..CELLS {
+            for (inside, next) in [(cell % SIDE + 1 < SIDE, cell + 1), (cell + SIDE < CELLS, cell + SIDE)] {
+                if inside {
+                    let mut row = [0.0; CELLS];
+                    row[next] = 1.0;
+                    row[cell] = -1.0;
+                    rows.push(row);
+                }
+            }
+        }
+        let a = Array2::from_shape_fn((rows.len(), CELLS), |(row, cell)| rows[row][cell]);
+        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(rows.len())).expect("rows");
+        // Neighbours share half their spread, and the data fall by twelve deviations each way.
+        let covariance = Array2::from_shape_fn((CELLS, CELLS), |(one, two)| {
+            let apart = (one / SIDE).abs_diff(two / SIDE) + (one % SIDE).abs_diff(two % SIDE);
+            0.5_f64.powi(apart as i32)
+        });
+        let center =
+            Array1::from_shape_fn(CELLS, |cell| -3.0 * (cell / SIDE + cell % SIDE) as f64);
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the cubature certifies the corner")
+                .expect("binding rows");
+        let mean = correction.posterior_mean(&center);
+        for (row, slack) in constraints.a.dot(&mean).iter().enumerate() {
+            assert!(*slack > 0.0, "row {row} is {slack} at the mean");
+        }
+    }
+
+    /// A row across two coordinates that cuts their corner off, against the density on a grid.
+    #[test]
+    fn a_wall_across_two_coordinates_cuts_the_corner_off() {
+        let covariance = array![[1.0, 0.5], [0.5, 1.0]];
+        let center = array![-0.3, 0.4];
+        let constraints = LinearInequalityConstraints::new(
+            array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            array![0.0, 0.0, 1.5],
+        )
+        .expect("a cut corner");
+        let correction =
+            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
+                .expect("the moments of a cut corner")
+                .expect("binding rows");
+        let precision = array![[4.0, -2.0], [-2.0, 4.0]] / 3.0;
+        let simpson = |k: usize, last: usize| match k {
+            0 => 1.0,
+            k if k == last => 1.0,
+            k => 2.0 + 2.0 * (k % 2) as f64,
+        };
+        // Along each coordinate from its lowest feasible value; the first one's grid has a node
+        // where that of the second bends.
+        let (coarse, fine) = (600, 600);
+        let mut sums = [0.0_f64; 6];
+        for i in 0..=coarse {
+            let x = 7.5 * i as f64 / coarse as f64;
+            let from = (1.5 - x).max(0.0);
+            for j in 0..=fine {
+                let y = from + 8.0 * j as f64 / fine as f64;
+                let away = array![x, y] - &center;
+                let weight = simpson(i, coarse) * simpson(j, fine)
+                    * (-0.5 * away.dot(&precision.dot(&away))).exp();
+                for (sum, value) in sums.iter_mut().zip([1.0, x, y, x * x, x * y, y * y]) {
+                    *sum += weight * value;
+                }
+            }
+        }
+        let [mass, x, y, xx, xy, yy] = sums;
+        let (x, y) = (x / mass, y / mass);
+        let mean = correction.posterior_mean(&center);
+        let truncated = correction.apply_to_covariance(&covariance);
+        for (name, got, want) in [
+            ("first mean", mean[0], x),
+            ("second mean", mean[1], y),
+            ("first variance", truncated[[0, 0]], xx / mass - x * x),
+            ("covariance", truncated[[0, 1]], xy / mass - x * y),
+            ("second variance", truncated[[1, 1]], yy / mass - y * y),
+        ] {
+            assert!((got - want).abs() < 4e-3, "{name}: {got} against {want}");
+        }
     }
 
     /// The cubature must reproduce the closed form when the orthant factorizes
@@ -5401,7 +2481,7 @@ mod tests {
         let mean = array![-0.5, 0.25, -1.5];
         let covariance = array![[2.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]];
         let (moment_mean, moment_covariance) =
-            box_truncated_moments(&mean, &vec![f64::INFINITY; mean.len()], &covariance)
+            truncated_moments(&mean, &ceilings(&[f64::INFINITY; 3]), &covariance)
                 .expect("independent orthant");
         for i in 0..3 {
             let (exact_mean, exact_variance) =
@@ -5562,6 +2642,38 @@ mod tests {
         }
     }
 
+    /// More rows than directions, around a centre at `(−50, 3)` with correlation `−0.9`.
+    /// The corner `β₀ ≥ 0`, `β₁ ≥ 0` implies the third row, which the centre violates by more
+    /// than the second. In the second row's place it leaves `β₁` a mean of `−42` under
+    /// `β₀ + β₁ ≥ −44`, and one below zero under `β₀ + β₁ ≥ 0`, which touches the corner.
+    #[test]
+    fn a_row_violated_at_the_centre_only_does_not_displace_a_binding_one() {
+        let covariance = array![[1.0, -0.9], [-0.9, 1.0]];
+        let center = array![-50.0, 3.0];
+        for (sum_at_least, implied) in [(-44.0, 2), (0.0, 0)] {
+            let mut rows = vec![([1.0, 0.0], 0.0), ([0.0, 1.0], 0.0)];
+            rows.insert(implied, ([1.0, 1.0], sum_at_least));
+            let constraints = LinearInequalityConstraints {
+                a: Array2::from_shape_fn((3, 2), |(row, column)| rows[row].0[column]),
+                b: Array1::from_shape_fn(3, |row| rows[row].1),
+            };
+            let correction = constrained_posterior_correction_from_covariance(
+                &covariance,
+                &center,
+                &constraints,
+            )
+            .expect("the moments of the corner")
+            .expect("two binding rows");
+            assert_eq!(correction.rows.len(), 2);
+            // Along either edge of the corner the density falls like `exp(−gx)`, with
+            // `g = −Σ⁻¹c = (249.0, 221.1)`.
+            let mean = &center + &correction.lift.dot(&correction.normal_mean_shift);
+            for (value, rate) in mean.iter().zip([47.3 / 0.19, 42.0 / 0.19]) {
+                assert!((value * rate - 1.0).abs() < 1e-3, "{mean} against 1/{rate}");
+            }
+        }
+    }
+
     /// A duplicated constraint row must not make `W` singular.
     #[test]
     fn redundant_rows_are_dropped_by_the_rank_filter() {
@@ -5676,14 +2788,11 @@ mod tests {
         (mean + sd * m1, variance * (m2 - m1 * m1))
     }
 
-    /// The defect: a row that is anti-parallel to an accepted one carries no new
-    /// constraint-normal DIRECTION and is still a constraint. It must survive as
-    /// the coordinate's upper limit rather than be dropped as redundant.
+    /// A row anti-parallel to an accepted one has no direction of its own and is still a
+    /// constraint: the far wall of its coordinate.
     ///
-    /// The fixture is the one measured on #2523 — `Σ = I`, `0 ≤ β₀ ≤ 2`, ambient
-    /// centre `0.6` — where both walls sit far inside the resolution horizon
-    /// (`0.6` and `1.4` standardized against `8.126`), so neither is discarded
-    /// as statistically irrelevant.
+    /// With `Σ = I`, `0 ≤ β₀ ≤ 2` and the centre at `0.6`, a draw reaches both walls, at `0.6`
+    /// and `1.4` standard deviations.
     #[test]
     fn two_sided_coefficient_bound_keeps_its_far_wall_2523() {
         let columns = 3;
@@ -5703,12 +2812,11 @@ mod tests {
             1,
             "the anti-parallel row adds no direction, so exactly one is retained"
         );
-        let limits = correction.upper_limits();
-        assert_eq!(limits.len(), 1);
+        assert_eq!(correction.walls.a, array![[-1.0]]);
         assert!(
-            (limits[0] - 2.0).abs() < 1e-12,
-            "the far wall of [0, 2] must arrive as the coordinate's upper limit, got {}",
-            limits[0]
+            (correction.walls.b[0] + 2.0).abs() < 1e-12,
+            "the far wall of [0, 2] must stay in the law, got {:?}",
+            correction.walls
         );
 
         // The retained law is now `u ~ N(0.6, 1)` on `[0, 2]`, not on `[0, ∞)`.
@@ -5738,12 +2846,12 @@ mod tests {
         );
     }
 
-    /// Control for the test above: push the far wall past the resolution horizon
+    /// Control for the test above: push the far wall out of reach
     /// and the answer must return to the half-line one BIT FOR BIT. A coordinate
     /// with no reachable upper limit is not merely close to the old arithmetic,
     /// it takes it.
     #[test]
-    fn a_far_wall_beyond_the_horizon_restores_the_half_line_answer_exactly() {
+    fn a_far_wall_out_of_reach_restores_the_half_line_answer_exactly() {
         let columns = 3;
         let covariance = Array2::<f64>::eye(columns);
         let centre = array![0.6, 0.0, 0.0];
@@ -5767,8 +2875,8 @@ mod tests {
 
         assert_eq!(two_sided.rows.len(), 1);
         assert_eq!(
-            two_sided.upper_limits(),
-            vec![f64::INFINITY],
+            two_sided.walls.b.len(),
+            0,
             "a wall 39.4 standard deviations away is not a candidate at all"
         );
         assert_eq!(
@@ -5782,81 +2890,27 @@ mod tests {
         );
     }
 
-    /// A retained face whose coordinates are half-lines must SURVIVE
-    /// persistence (#2601).
-    ///
-    /// `+∞` is the value an unbounded upper limit takes — not a sentinel, not a
-    /// defect — and JSON has no literal for it. Before the extended-real codec,
-    /// `serde_json` wrote each one as `null` and `Vec<f64>` refused its own
-    /// output on the way back in with `invalid type: null, expected f64`, so
-    /// every shape-constrained fit that retained a face produced a model that
-    /// could not be loaded. The failure surfaced at LOAD, arbitrarily far from
-    /// the fit, and named neither the field nor the fit.
-    ///
-    /// This is the type-level guard: whatever the fit produces, a correction
-    /// carrying infinite, finite, and mixed limits must come back bit-for-bit.
+    /// A correction reloads as it was, with and without walls (#2601).
     #[test]
-    fn a_half_line_upper_limit_survives_the_json_round_trip_2601() {
-        for limits in [
-            vec![f64::INFINITY; 3],
-            vec![2.5, f64::INFINITY, 1e300],
-            Vec::new(),
-        ] {
-            let q = limits.len().max(1);
-            let correction = ConstrainedPosteriorCorrection {
-                lift: Array2::<f64>::zeros((4, q)),
-                removed_normal_variance: Array2::<f64>::eye(q),
-                normal_mean_shift: Array1::<f64>::zeros(q),
-                rows: (0..q).collect(),
-                normal_upper_limits: limits.clone(),
-            };
-            let json = serde_json::to_string(&correction).expect("serialize correction");
+    fn a_correction_survives_the_json_round_trip_2601() {
+        let covariance = Array2::<f64>::eye(3);
+        for (far, walls) in [(2.0, 1), (40.0, 0)] {
+            let correction = constrained_posterior_correction_from_covariance(
+                &covariance,
+                &array![0.6, 0.0, 0.0],
+                &two_sided_bound_rows(0.0, far, 3),
+            )
+            .expect("a correction")
+            .expect("an active lower bound corrects the posterior");
+            assert_eq!(correction.walls.b.len(), walls);
+            assert!(gam_problem::ensure_serialized_floats_are_finite(&correction).is_ok());
+            let json = serde_json::to_string(&correction).expect("serialize");
             let back: ConstrainedPosteriorCorrection =
-                serde_json::from_str(&json).unwrap_or_else(|e| {
-                    panic!("a correction with limits {limits:?} must reload: {e}\n{json}")
-                });
-            assert_eq!(
-                back.normal_upper_limits, limits,
-                "upper limits must round-trip bit for bit"
-            );
-            assert_eq!(back.upper_limits(), correction.upper_limits());
+                serde_json::from_str(&json).expect("a correction must reload");
+            assert_eq!(back.walls.a, correction.walls.a);
+            assert_eq!(back.walls.b, correction.walls.b);
+            assert_eq!(back.normal_mean_shift, correction.normal_mean_shift);
         }
-    }
-
-    /// The end-to-end shape of the same defect: a correction produced by the
-    /// solver (not hand-built) must reload. `Σ = I` with a lower bound only
-    /// gives exactly the `+∞`-limit face that #2601's `[concave]` fit produced.
-    #[test]
-    fn a_solver_produced_half_line_correction_reloads_2601() {
-        let columns = 3;
-        let covariance = Array2::<f64>::eye(columns);
-        let centre = array![0.6, 0.0, 0.0];
-        let mut lower_only = Array2::<f64>::zeros((1, columns));
-        lower_only[[0, 0]] = 1.0;
-        let correction = constrained_posterior_correction_from_covariance(
-            &covariance,
-            &centre,
-            &LinearInequalityConstraints::new(lower_only, array![0.0]).expect("lower wall"),
-        )
-        .expect("one-sided correction")
-        .expect("an active lower bound corrects the posterior");
-        assert_eq!(
-            correction.normal_upper_limits,
-            vec![f64::INFINITY],
-            "precondition: a half-line coordinate carries an infinite upper limit"
-        );
-
-        let json = serde_json::to_string(&correction).expect("serialize");
-        let back: ConstrainedPosteriorCorrection =
-            serde_json::from_str(&json).expect("a solver-produced correction must reload");
-        assert_eq!(back.normal_upper_limits, vec![f64::INFINITY]);
-
-        // And the structural write-side guard must NOT mistake the legitimate
-        // half-line for the defect it exists to catch.
-        assert!(
-            gam_problem::ensure_serialized_floats_are_finite(&correction).is_ok(),
-            "an unbounded upper limit is a value, not a non-finite defect"
-        );
     }
 
     /// The regime a two-sided bound is declared FOR: the unconstrained fit lands
@@ -5878,27 +2932,18 @@ mod tests {
         .expect("overshooting correction")
         .expect("both walls bind");
 
-        let limits = correction.upper_limits();
-        assert!(
-            (limits[0] - 2.0).abs() < 1e-12,
-            "the slab is two units wide, got {}",
-            limits[0]
-        );
         let reported_mean = -2.0 + correction.normal_mean_shift[0];
         let reported_variance = 1.0 - correction.removed_normal_variance[[0, 0]];
         assert!(
-            reported_mean > 0.0 && reported_mean < limits[0],
-            "the posterior mean of a law supported on [0, {}] cannot sit outside it, \
-             got {reported_mean}",
-            limits[0]
+            reported_mean > 0.0 && reported_mean < 2.0,
+            "the posterior mean of a law supported on [0, 2] cannot sit outside it, \
+             got {reported_mean}"
         );
         // Popoviciu: any law on an interval of width `w` has variance at most
-        // `w²/4`. A one-sided answer here would report ~0.06 on a coordinate the
-        // box confines to at most 1.0, so this separates them.
+        // `w²/4`.
         assert!(
-            reported_variance > 0.0 && reported_variance <= limits[0] * limits[0] / 4.0,
-            "variance {reported_variance} exceeds the width bound for [0, {}]",
-            limits[0]
+            reported_variance > 0.0 && reported_variance <= 1.0,
+            "variance {reported_variance} exceeds the width bound for [0, 2]"
         );
         let (expected_mean, expected_variance) = quadrature_box_moments(-2.0, 1.0, 2.0);
         assert!(
@@ -5984,7 +3029,7 @@ mod tests {
         let covariance = Array2::from_diag(&array![1.0, 0.5, 2.0]);
         let upper = vec![1.5, 0.8, f64::INFINITY];
         let (cubature_mean, cubature_covariance) =
-            box_truncated_moments(&mean, &upper, &covariance).expect("box moments");
+            truncated_moments(&mean, &ceilings(&upper), &covariance).expect("box moments");
         for i in 0..mean.len() {
             let (reference_mean, reference_variance) =
                 scalar_truncated_moments(mean[i], covariance[[i, i]], upper[i])
@@ -6046,7 +3091,7 @@ mod tests {
         let mean = array![depth, depth];
         let covariance = Array2::<f64>::eye(2);
         let upper = vec![2.0, 2.0];
-        let (cubature_mean, cubature_covariance) = box_truncated_moments(&mean, &upper, &covariance)
+        let (cubature_mean, cubature_covariance) = truncated_moments(&mean, &ceilings(&upper), &covariance)
             .expect("a slab deep in a tail still carries mass");
         let (reference_mean, reference_variance) = quadrature_box_moments(depth, 1.0, 2.0);
         // The density rises across the whole slab, so the mean sits near the far
@@ -6058,12 +3103,12 @@ mod tests {
         );
         for i in 0..2 {
             assert!(
-                (cubature_mean[i] - reference_mean).abs() < 1e-3,
+                (cubature_mean[i] - reference_mean).abs() < ORTHANT_MOMENT_RELATIVE_TOLERANCE,
                 "coordinate {i} mean {} against the Simpson reference {reference_mean}",
                 cubature_mean[i]
             );
             assert!(
-                (cubature_covariance[[i, i]] - reference_variance).abs() < 1e-3,
+                (cubature_covariance[[i, i]] - reference_variance).abs() < ORTHANT_MOMENT_RELATIVE_TOLERANCE,
                 "coordinate {i} variance {} against the Simpson reference {reference_variance}",
                 cubature_covariance[[i, i]]
             );
@@ -6148,21 +3193,13 @@ mod tests {
                  Simpson CDF is {recovered}"
             );
         }
-        // The span is bracketed rather than merely bounded below, because a
-        // degenerate rule can be increasing and interior and still useless, and
-        // a rule with the wrong scale can be wide.
+        // A degenerate rule can be increasing and interior and still useless, and one with the
+        // wrong scale can be wide, so the span is bracketed.
         //
-        // The bracket is derived, not chosen. Across a slab this far into a
-        // tail the Gaussian log-density is very nearly linear, with slope
-        // `(mean - x)/variance` — steepest at the near wall, shallowest at the
-        // far one. An exponential law of rate `λ` puts its 1%-99% span at
-        // `ln(99)/λ`, so the true span must sit between the values those two
-        // slopes give. At `mean = 12`, `variance = 1`, `upper = 2` that is
-        // `[ln(99)/12, ln(99)/10] = [0.3829, 0.4595]`, and the rule returns
-        // 0.4453. The first version of this assertion used `0.25 * upper`, a
-        // guess, and it was wrong in the direction that would have made the
-        // test reject a correct answer — the span is set by the density's
-        // steepness, not by the width of the box.
+        // This far into a tail the Gaussian log-density is nearly linear across the slab, with
+        // slope `(mean − x)/variance`, steepest at the near wall. An exponential law of rate
+        // `λ` puts its 1 % to 99 % span at `ln(99)/λ`, so the true span lies between the values
+        // of the two slopes: `[ln(99)/12, ln(99)/10] = [0.3829, 0.4595]` here.
         let first = scalar_truncated_quantile(mean, variance, upper, 0.01).expect("low");
         let last = scalar_truncated_quantile(mean, variance, upper, 0.99).expect("high");
         let span = last - first;
@@ -6220,8 +3257,9 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
         };
-        let (low, high) = constrained_projection_equal_tailed_interval(
+        let (low, high) = equal_tailed_interval(
             &covariance,
             &geometry,
             &array![1.0, 0.0],
@@ -6236,299 +3274,18 @@ mod tests {
     }
 }
 
-/// Coverage gate for #2417.
+/// Coverage of four intervals of a constrained fit against a known truth (#2417). Each cell
+/// simulates from a constrained model, refits with the production solver, and counts how often
+/// a nominal 95 % interval holds the truth:
 ///
-/// The estimand is settled by COVERAGE against a known truth, not by the two
-/// fit paths agreeing: two paths agreeing on a wrong covariance is not
-/// progress. Each cell simulates from a known constrained model, refits with
-/// the production constrained-quadratic solver, and measures what fraction of
-/// nominal-95% intervals actually contain the truth under four procedures:
+/// * **full space** `Σ = φH⁻¹` around the constrained mode, without the active geometry;
+/// * **active face** `Z(ZᵀHZ)⁻¹Zᵀ` around the mode, as the blockwise path reports it and by its
+///   rule for a tight row (`scaled slack ≤ ACTIVE_SET_WORKING_FACE_TOL`);
+/// * **truncated** `Σ − G(W − Cov[u])Gᵀ` around the mode;
+/// * **truncated, mean-centred**, the same covariance around the posterior mean.
 ///
-/// * **full space** `Σ = φH⁻¹` centred at the constrained mode — what the PIRLS
-///   path reported before this change, with no reference to the active geometry;
-/// * **active face** `Z(ZᵀHZ)⁻¹Zᵀ` centred at the mode — what the blockwise path
-///   reports, reproduced here with the SAME tightness predicate it uses
-///   (`scaled slack ≤ ACTIVE_SET_WORKING_FACE_TOL`, `covariance.rs:1583-1592`);
-/// * **truncated** `Σ − G(W − Cov[u])Gᵀ` centred at the mode — what this module
-///   computes and what the fit now reports;
-/// * **truncated, mean-centred** — the same covariance around the truncated
-///   posterior MEAN rather than the mode. Not what the fit ships (moving the
-///   reported coefficients is out of scope for #2417); measured so the size of
-///   the mode-vs-mean effect is on the record rather than asserted.
-///
-/// Among procedures that reach nominal coverage, expected interval length is
-/// the tie-break.
-#[cfg(test)]
-mod orthant_tilt_2601_tests {
-    use super::tests_orthant_rule_support::moment_relative_change;
-    use super::*;
-
-    /// The face that #2601's `monotone_decreasing` fit actually produces,
-    /// captured from the failing fit rather than guessed at.
-    ///
-    /// `y ~ s(x, shape=monotone_decreasing)` on 300 rows of clean increasing
-    /// linear data — the `[monotone_decreasing]` parametrisation of
-    /// `test_gaussian_reml_fit_all_shape_constraints_do_not_panic`. All eleven
-    /// monotonicity coordinates are active.
-    ///
-    ///   wall depth   -0.66 .. +2.65 sd   (mild; two walls are on the FEASIBLE side)
-    ///   max |corr|    0.691
-    ///   corr eigenvalues 0.144 .. 1.920
-    pub(super) fn refusing_face() -> (Array1<f64>, Array2<f64>) {
-        let mean = Array1::from_vec(vec![
-            -1.73263658148929162e-01, -1.61028415044015161e-01, -1.53745491056003519e-01,
-            -1.14020228922959738e-01, -1.13372022294778579e-01, -5.68386260921473555e-02,
-            -2.01787006225858517e-02, 7.79317061445884696e-04, 1.73520774327455551e-03,
-            2.00473386863282976e-02, 4.22790949294645502e-02,
-        ]);
-        let w = Array2::from_shape_vec(
-            (11, 11),
-            vec![
-                4.28613165678045412e-03, -6.40620724624387243e-04, -6.68752057617351208e-04,
-                -5.83957865274831135e-04, -5.55233848052857893e-04, -7.90532734874588739e-04,
-                -8.09846363272953844e-04, -2.35978352506513071e-04, -4.59953354398140966e-04,
-                -2.40276816847910670e-04, -4.66860409610777736e-04, -6.40620724624387243e-04,
-                4.30519348418363125e-03, -5.77958088890881253e-04, -7.08255560103122385e-04,
-                -6.52329255706248488e-04, -4.23821703180157501e-04, -7.53554384768477959e-04,
-                -1.29045376459765944e-04, -2.55856263721782311e-04, -3.25781213177120355e-04,
-                -6.88688636712164021e-04, -6.68752057617351208e-04, -5.77958088890881253e-04,
-                4.33564940679504254e-03, -6.74857893211149419e-04, -6.22390211789637811e-04,
-                -7.39567533429216599e-04, -4.59996677084055332e-04, -3.33480282492368946e-04,
-                -7.09611827680745955e-04, -1.43809374573677527e-04, -2.85910172307334801e-04,
-                -5.83957865274831135e-04, -7.08255560103122385e-04, -6.74857893211149419e-04,
-                4.23561983569142528e-03, -3.68170739599590739e-04, -2.42878795544258373e-04,
-                -6.65817316820568449e-04, -7.99047220448408411e-05, -1.55911037671571136e-04,
-                -1.76197943321878327e-04, -2.51754204620259080e-04, -5.55233848052857893e-04,
-                -6.52329255706248488e-04, -6.22390211789637811e-04, -3.68170739599590739e-04,
-                4.29588162752489629e-03, -7.57152955247313302e-04, -2.80188801979815898e-04,
-                -2.28980327675770300e-04, -3.66373527157145380e-04, -9.83175770979363879e-05,
-                -1.94759571987295659e-04, -7.90532734874588739e-04, -4.23821703180157501e-04,
-                -7.39567533429216599e-04, -2.42878795544258373e-04, -7.57152955247313302e-04,
-                4.82590971142383366e-03, -2.30789443520484135e-04, 5.11092628516201207e-04,
-                4.74012818803116673e-04, -1.01494286876908989e-04, -2.04446376075374456e-04,
-                -8.09846363272953844e-04, -7.53554384768477959e-04, -4.59996677084055332e-04,
-                -6.65817316820568449e-04, -2.80188801979815898e-04, -2.30789443520484135e-04,
-                4.97201788205004890e-03, -9.74102815703460092e-05, -1.93235956110176968e-04,
-                5.67517929096417986e-04, 5.90297796785945318e-04, -2.35978352506513071e-04,
-                -1.29045376459765944e-04, -3.33480282492368946e-04, -7.99047220448408411e-05,
-                -2.28980327675770300e-04, 5.11092628516201207e-04, -9.74102815703460092e-05,
-                1.15689169020833748e-03, 1.48276767553545967e-03, -4.51194193048010442e-05,
-                -9.11302898497036765e-05, -4.59953354398140966e-04, -2.55856263721782311e-04,
-                -7.09611827680745955e-04, -1.55911037671571136e-04, -3.66373527157145380e-04,
-                4.74012818803116673e-04, -1.93235956110176968e-04, 1.48276767553545967e-03,
-                4.05500634945223787e-03, -8.98171912603273025e-05, -1.81408583551147815e-04,
-                -2.40276816847910670e-04, -3.25781213177120355e-04, -1.43809374573677527e-04,
-                -1.76197943321878327e-04, -9.83175770979363879e-05, -1.01494286876908989e-04,
-                5.67517929096417986e-04, -4.51194193048010442e-05, -8.98171912603273025e-05,
-                1.17935427809862667e-03, 1.52706063180176217e-03, -4.66860409610777736e-04,
-                -6.88688636712164021e-04, -2.85910172307334801e-04, -2.51754204620259080e-04,
-                -1.94759571987295659e-04, -2.04446376075374456e-04, 5.90297796785945318e-04,
-                -9.11302898497036765e-05, -1.81408583551147815e-04, 1.52706063180176217e-03,
-                4.14230573743777988e-03,
-            ],
-        )
-        .expect("11x11 captured constraint-normal covariance");
-        (mean, w)
-    }
-
-    /// Effective sample size of the self-normalized node weights, as a fraction
-    /// of the nodes evaluated, and the decades the weights span. This is the
-    /// quantity that decides whether the estimator is a cubature or a Monte
-    /// Carlo draw wearing one's clothes.
-    pub(super) fn weight_efficiency(rule: &OrthantRule, nodes: usize) -> (f64, f64) {
-        struct WeightSpy {
-            inner: OrthantAccumulator,
-            log_weights: Vec<f64>,
-        }
-        impl OrthantNodeSink for WeightSpy {
-            fn push(&mut self, log_weight: f64, point: &Array1<f64>) {
-                self.log_weights.push(log_weight);
-                self.inner.push(log_weight, point);
-            }
-        }
-        let mut spy = WeightSpy {
-            inner: OrthantAccumulator::new(rule.dimension()),
-            log_weights: Vec::new(),
-        };
-        rule.accumulate(&mut spy, 0, 0, nodes).expect("orthant nodes");
-        let finite: Vec<f64> = spy
-            .log_weights
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
-        let hi = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let lo = finite.iter().copied().fold(f64::INFINITY, f64::min);
-        let sum: f64 = finite.iter().map(|v| (v - hi).exp()).sum();
-        let sum_sq: f64 = finite.iter().map(|v| (2.0 * (v - hi)).exp()).sum();
-        (
-            (sum * sum / sum_sq) / nodes as f64,
-            (hi - lo) / std::f64::consts::LN_10,
-        )
-    }
-
-    /// The mechanism, measured on the real face: in the caller's order and
-    /// without the tilt the node weights span 26 decades and 99% of the
-    /// evaluated nodes contribute nothing; ordered and tilted they span a few
-    /// decades and most nodes count.
-    ///
-    /// This is the assertion that would catch a regression of #2601 mechanism 3
-    /// from the direction the convergence test cannot see. A future change that
-    /// broke the tilt but left the tolerance reachable by brute force would pass
-    /// a convergence check and fail this one.
-    #[test]
-    fn the_tilt_turns_a_monte_carlo_draw_back_into_a_cubature_2601() {
-        let (mean, w) = refusing_face();
-        let q = mean.len();
-        let upper = vec![f64::INFINITY; q];
-
-        let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
-        let (untilted_ess, untilted_decades) = weight_efficiency(&previous, 1 << 16);
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { .. }),
-            "this face is tilted: {}",
-            rule.tilt_status
-        );
-        let (tilted_ess, tilted_decades) = weight_efficiency(&rule, 1 << 16);
-
-        println!(
-            "MEASURE2601 caller-order untilted ess={:.4}% over {:.1} decades; \
-             ordered tilted ess={:.4}% over {:.1} decades ({})",
-            100.0 * untilted_ess,
-            untilted_decades,
-            100.0 * tilted_ess,
-            tilted_decades,
-            rule.tilt_status
-        );
-        assert!(
-            untilted_ess < 0.05,
-            "precondition: the untilted proposal wastes the node budget on this \
-             face (ess {:.4}% of nodes)",
-            100.0 * untilted_ess
-        );
-        assert!(
-            tilted_ess > 0.5,
-            "the tilt must make most nodes count; got ess {:.4}% of nodes over \
-             {tilted_decades:.1} decades of weight",
-            100.0 * tilted_ess
-        );
-        assert!(
-            tilted_decades < 5.0,
-            "the tilted weights must be nearly flat; got {tilted_decades:.1} decades"
-        );
-    }
-
-    /// The behaviour #2601 mechanism 3 reports: this face must produce moments,
-    /// and they must be the RIGHT moments.
-    ///
-    /// Correctness is scored against the caller-order UNTILTED rule carried far
-    /// past the production cap. That is an independent proposal — a different
-    /// estimator of the same integral — so agreement is evidence about the
-    /// answer rather than about one estimator's self-consistency. The band is
-    /// set by the reference's own error (~1.3e-2 at 2^20, measured), not by what
-    /// the production rule happens to produce.
-    #[test]
-    fn the_face_that_refuses_2601_produces_the_right_moments() {
-        let (mean, w) = refusing_face();
-        let q = mean.len();
-        let upper = vec![f64::INFINITY; q];
-
-        // Pin the geometry, so a future capture that drifts cannot silently
-        // inherit the conclusion drawn from this one.
-        let sd: Vec<f64> = (0..q).map(|i| f64::sqrt(w[[i, i]])).collect();
-        let depth: Vec<f64> = (0..q).map(|i| -mean[i] / sd[i]).collect();
-        let depth_min = depth.iter().copied().fold(f64::INFINITY, f64::min);
-        let depth_max = depth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut corr_max = 0.0f64;
-        for i in 0..q {
-            for j in 0..i {
-                corr_max = corr_max.max(f64::abs(w[[i, j]] / (sd[i] * sd[j])));
-            }
-        }
-        assert!(
-            depth_max < 3.0 && depth_min < 0.0,
-            "the refusing face is MILD in depth ({depth_min:.2}..{depth_max:.2} sd), \
-             which is what rules depth out as the cause"
-        );
-        assert!(
-            corr_max > 0.6,
-            "the refusing face is strongly correlated (max |corr| = {corr_max:.3}), \
-             which is the regime that fails"
-        );
-
-        let (produced_mean, produced_cov) =
-            box_truncated_moments(&mean, &upper, &w).expect("the face #2601 reports must produce moments");
-
-        let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
-        let mut reference = OrthantAccumulator::new(q);
-        previous
-            .accumulate(&mut reference, 0, 0, 1 << 20)
-            .expect("untilted reference nodes");
-        let truth = reference.moments().expect("reference moments");
-        let gap = moment_relative_change(&(produced_mean, produced_cov), &truth, &w);
-        println!("MEASURE2601 gap vs caller-order untilted 2^20 reference: {gap:.3e}");
-        assert!(
-            gap < 3.0e-2,
-            "the certified rule must agree with an INDEPENDENT untilted reference; \
-             gap {gap:.3e} (the reference's own error at 2^20 is ~1.3e-2)"
-        );
-    }
-
-    /// Before/after across the synthetic sweep that first identified
-    /// correlation as the driver: every face the caller-order untilted rule
-    /// could not resolve, the ordered tilted one resolves — and the ones it
-    /// already resolved it resolves no slower.
-    ///
-    /// The sweep is what rules out tail depth: an 11-dimensional face FOUR
-    /// standard deviations deep converges in 16k nodes when the constraint
-    /// normals are uncorrelated, while correlation at ANY depth, including
-    /// 0.5 sd, does not converge at 2^20 without the tilt.
-    #[test]
-    fn the_tilt_resolves_every_correlated_face_the_sweep_could_not() {
-        for &q in &[4usize, 8, 11] {
-            for &c in &[0.5_f64, 1.0, 2.0, 4.0] {
-                for &corr in &[0.0_f64, 0.6, 0.9] {
-                    let mut w = Array2::<f64>::zeros((q, q));
-                    for i in 0..q {
-                        for j in 0..q {
-                            w[[i, j]] = corr.powi((i as i32 - j as i32).abs());
-                        }
-                    }
-                    let mean = Array1::<f64>::from_elem(q, -c);
-                    let upper = vec![f64::INFINITY; q];
-                    let previous =
-                        OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
-                    let (ess, decades) = weight_efficiency(&previous, 1 << 14);
-                    let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-                    let (tilted_ess, tilted_decades) = weight_efficiency(&rule, 1 << 14);
-                    let outcome = box_truncated_moments(&mean, &upper, &w);
-                    println!(
-                        "MEASURE2601 q={q} depth={c} corr={corr} \
-                         ess {:.2}%->{:.2}% decades {decades:.1}->{tilted_decades:.1} {} ({})",
-                        100.0 * ess,
-                        100.0 * tilted_ess,
-                        if outcome.is_ok() { "converged" } else { "REFUSED" },
-                        rule.tilt_status
-                    );
-                    assert!(
-                        outcome.is_ok(),
-                        "q={q} depth={c} corr={corr} must converge: {:?}",
-                        outcome.err()
-                    );
-                    assert!(
-                        tilted_ess >= ess * 0.9,
-                        "the tilt must never make a face WORSE: q={q} depth={c} \
-                         corr={corr} ess {:.4}% -> {:.4}%",
-                        100.0 * ess,
-                        100.0 * tilted_ess
-                    );
-                }
-            }
-        }
-    }
-}
-
+/// Of the procedures that reach the nominal coverage the one with the shorter intervals is
+/// better.
 #[cfg(test)]
 mod coverage_gate_tests {
     use super::*;
@@ -6974,232 +3731,6 @@ mod coverage_gate_tests {
 
 }
 
-
-#[cfg(test)]
-mod affine_ceiling_tests {
-    use super::*;
-    use gam_math::probability::normal_cdf;
-    use ndarray::array;
-
-    /// Run the cubature over `{u >= 0}` intersected with an optional affine
-    /// wall `normal · u ≤ bound`, and return the log mass.
-    ///
-    /// The rule is taken in the caller's order and untilted, so the box and
-    /// affine paths below see bit-identical nodes and the comparison between
-    /// them is about their arithmetic alone.
-    fn log_mass(
-        mean: &Array1<f64>,
-        sd: &Array1<f64>,
-        wall: Option<(&Array1<f64>, f64)>,
-        upper: &[f64],
-        nodes: usize,
-    ) -> Option<f64> {
-        let q = mean.len();
-        let mut covariance = Array2::<f64>::zeros((q, q));
-        for i in 0..q {
-            covariance[[i, i]] = sd[i] * sd[i];
-        }
-        let mut rule =
-            OrthantRule::in_given_order_untilted(mean, upper, &covariance).expect("rule");
-        if let Some((normal, bound)) = wall {
-            rule = rule.with_affine_ceiling(normal, bound).expect("ceiling");
-        }
-        let mut accumulator = OrthantAccumulator::new(q);
-        rule.accumulate(&mut accumulator, 0, 0, nodes).expect("cubature");
-        // The accumulator carries its scale separately so a face spanning
-        // hundreds of decades never underflows; the mass is that scale times the
-        // accumulated sum, averaged over the nodes evaluated.
-        if !(accumulator.weight_sum.is_finite() && accumulator.weight_sum > 0.0) {
-            return None;
-        }
-        Some(accumulator.log_scale + accumulator.weight_sum.ln() - (nodes as f64).ln())
-    }
-
-    fn diagonal_factor(sd: &Array1<f64>) -> Array2<f64> {
-        let q = sd.len();
-        let mut factor = Array2::<f64>::zeros((q, q));
-        for i in 0..q {
-            factor[[i, i]] = sd[i];
-        }
-        factor
-    }
-
-    #[test]
-    fn a_coordinate_normal_reproduces_the_box_it_is_the_degenerate_case_of() {
-        // The box ceiling and an affine wall whose normal is a single
-        // coordinate describe the SAME region. They are computed differently on
-        // purpose — the box keeps its subtraction-free width — so this asserts
-        // they agree, which is the property that lets one arithmetic path serve
-        // both.
-        let mean = array![0.35, -0.20];
-        let sd = array![1.0, 0.8];
-        let factor = diagonal_factor(&sd);
-        let width = 1.4;
-
-        let boxed = log_mass(&mean, &sd, None, &[width, f64::INFINITY], 1 << 14)
-            .expect("box mass");
-        let normal = array![1.0, 0.0];
-        let wall = StandardizedCeiling::new(&normal, width, &mean, factor.view())
-            .expect("coordinate wall");
-        let affine = log_mass(
-            &mean,
-            &sd,
-            Some((&normal, width)),
-            &[f64::INFINITY, f64::INFINITY],
-            1 << 14,
-        )
-        .expect("affine mass");
-        assert_eq!(wall.pivot, 0, "a normal touching only coordinate 0 pivots there");
-        assert!(
-            (boxed - affine).abs() < 1e-12,
-            "box {boxed:.15} and affine {affine:.15} describe the same region"
-        );
-    }
-
-    #[test]
-    fn an_affine_ceiling_removes_the_mass_it_should() {
-        // Region: {u >= 0} ∩ {u0 + u1 <= c}, a triangle. With independent
-        // coordinates the answer is a one-dimensional integral, which Simpson
-        // resolves to far better than the cubature's own tolerance — an
-        // independent reference rather than a second run of the same rule.
-        let mean = array![0.4, -0.3];
-        let sd = array![0.9, 1.1];
-        let factor = diagonal_factor(&sd);
-        let bound = 1.6;
-        let normal = array![1.0, 1.0];
-        let wall = StandardizedCeiling::new(&normal, bound, &mean, factor.view())
-            .expect("sum wall");
-        assert_eq!(wall.pivot, 1, "a wall touching both coordinates pivots on the last");
-
-        let got = log_mass(
-            &mean,
-            &sd,
-            Some((&normal, bound)),
-            &[f64::INFINITY, f64::INFINITY],
-            1 << 16,
-        )
-        .expect("triangle mass");
-
-        // Simpson over u0 in [0, bound] of  φ((u0−m0)/s0)/s0 · P(0 ≤ u1 ≤ bound−u0)
-        let panels = 4000usize;
-        let step = bound / panels as f64;
-        let density = |x: f64| {
-            let z = (x - mean[0]) / sd[0];
-            (-0.5 * z * z).exp() / (sd[0] * (2.0 * std::f64::consts::PI).sqrt())
-        };
-        let inner = |x: f64| {
-            let hi = (bound - x - mean[1]) / sd[1];
-            let lo = -mean[1] / sd[1];
-            if hi <= lo {
-                0.0
-            } else {
-                normal_cdf(hi) - normal_cdf(lo)
-            }
-        };
-        let integrand = |x: f64| density(x) * inner(x);
-        let mut total = integrand(0.0) + integrand(bound);
-        for k in 1..panels {
-            let x = k as f64 * step;
-            total += integrand(x) * if k % 2 == 0 { 2.0 } else { 4.0 };
-        }
-        let reference = (total * step / 3.0).ln();
-        assert!(
-            (got - reference).abs() < 5e-4,
-            "cubature {got:.12} against the Simpson reference {reference:.12}"
-        );
-
-        // ... and the wall must actually bite: the same region without it is
-        // strictly larger. A ceiling that changed nothing would pass the check
-        // above just as well.
-        let unbounded = log_mass(
-            &mean,
-            &sd,
-            None,
-            &[f64::INFINITY, f64::INFINITY],
-            1 << 16,
-        )
-        .expect("unbounded mass");
-        assert!(
-            unbounded > got + 0.05,
-            "the wall removed {:.4} nats, which is not enough to call it active",
-            unbounded - got
-        );
-    }
-
-    #[test]
-    fn a_wall_that_crosses_the_orthant_leaves_no_mass() {
-        // `u0 + u1 <= -1` is disjoint from the closed orthant, so every node's
-        // interval is empty and the cubature reports no feasible mass rather
-        // than a small wrong one.
-        let mean = array![0.2, 0.1];
-        let sd = array![1.0, 1.0];
-        let normal = array![1.0, 1.0];
-        assert!(
-            log_mass(&mean, &sd, Some((&normal, -1.0)), &[f64::INFINITY, f64::INFINITY], 1 << 10)
-                .is_none(),
-            "an empty region reports no mass"
-        );
-    }
-
-    #[test]
-    fn a_vanishing_normal_is_refused_rather_than_pivoted_arbitrarily() {
-        let mean = array![0.0, 0.0];
-        let factor = diagonal_factor(&array![1.0, 1.0]);
-        let message = StandardizedCeiling::new(&array![0.0, 0.0], 1.0, &mean, factor.view())
-            .expect_err("a zero normal constrains nothing");
-        assert!(
-            message.contains("vanished"),
-            "the refusal must say the normal vanished, got: {message}"
-        );
-        let mismatched = StandardizedCeiling::new(&array![1.0], 1.0, &mean, factor.view())
-            .expect_err("a normal of the wrong length is refused");
-        assert!(mismatched.contains("length"), "got: {mismatched}");
-    }
-
-    #[test]
-    fn the_pivot_follows_the_factor_not_just_the_normal() {
-        // `Lᵀa` is what decides the pivot, so a normal touching only coordinate
-        // 0 can still reach earlier coordinates through a dense factor — but
-        // never a LATER one, because L is lower triangular. This pins the
-        // direction of the transform, which a transpose slip would invert.
-        let mean = array![0.0, 0.0, 0.0];
-        let mut factor = Array2::<f64>::zeros((3, 3));
-        factor[[0, 0]] = 1.0;
-        factor[[1, 0]] = 0.7;
-        factor[[1, 1]] = 1.0;
-        factor[[2, 0]] = 0.3;
-        factor[[2, 1]] = 0.4;
-        factor[[2, 2]] = 1.0;
-        let wall = StandardizedCeiling::new(&array![0.0, 0.0, 1.0], 2.0, &mean, factor.view())
-            .expect("last-coordinate normal");
-        assert_eq!(wall.pivot, 2);
-        let early = StandardizedCeiling::new(&array![1.0, 0.0, 0.0], 2.0, &mean, factor.view())
-            .expect("first-coordinate normal");
-        assert_eq!(
-            early.pivot, 0,
-            "a normal on coordinate 0 cannot reach a later coordinate through a lower-triangular factor"
-        );
-    }
-
-    /// #2469: the pivot is the last coefficient resolved above its own inner
-    /// product's rounding band. With `L = diag(1e20, 1)` and `a = (1, 1)`,
-    /// `Lᵀa = (1e20, 1)`. The last coefficient is one exact product, so the wall
-    /// constrains coordinate 1. The `8·ε·max|Lᵀa|` floor this replaced (≈1.8e5)
-    /// called it zero and pivoted on coordinate 0.
-    #[test]
-    fn the_pivot_is_read_at_each_coefficient_rounding_band_not_the_largest_2469() {
-        let mean = array![0.0, 0.0];
-        let factor = diagonal_factor(&array![1.0e20, 1.0]);
-        let wall = StandardizedCeiling::new(&array![1.0, 1.0], 1.0, &mean, factor.view())
-            .expect("both coordinates are touched");
-        assert_eq!(wall.pivot, 1);
-        let tail_only = StandardizedCeiling::new(&array![1.0, 0.0], 1.0, &mean, factor.view())
-            .expect("an exactly-zero last coefficient leaves coordinate 0");
-        assert_eq!(tail_only.pivot, 0);
-    }
-}
-
-
 #[cfg(test)]
 mod projection_law_2446_tests {
     use super::*;
@@ -7332,7 +3863,6 @@ mod projection_law_2446_tests {
 
         // `A = I`, so the constraint-normal coordinate IS the coefficient
         // vector and `W = Σ`, `E_untrunc[u] = centre`.
-        let upper_limits = correction.upper_limits();
         let normal_center = Array1::from_vec(
             correction
                 .rows
@@ -7359,7 +3889,7 @@ mod projection_law_2446_tests {
 
         const POINTS: usize = 1 << 13;
         let rule =
-            ConstrainedPosteriorJointRule::new(&normal_center, &normal_covariance, &upper_limits, 1)
+            ConstrainedPosteriorJointRule::new(&normal_center, &normal_covariance, &correction.walls, 1)
                 .expect("joint rule on a retained two-row face");
         // Replicate 0 as `(log weight, u, t)`, normalized below over the nodes visited.
         let mut joint: Vec<(f64, Array1<f64>, f64)> = Vec::with_capacity(POINTS);
@@ -7475,370 +4005,5 @@ mod projection_law_2446_tests {
              moment-matched normal: joint error {joint_error:.3e} vs normal error \
              {normal_error:.3e} against reference {reference:.12e}"
         );
-    }
-}
-
-
-#[cfg(test)]
-mod orthant_rule_979_tests {
-    use super::orthant_tilt_2601_tests::weight_efficiency;
-    use super::tests_orthant_rule_support::moment_relative_change;
-    use super::*;
-    use gam_math::probability::{normal_cdf, normal_pdf};
-    use ndarray::array;
-
-    #[derive(serde::Deserialize)]
-    struct FaceReference {
-        mean: Vec<f64>,
-        variance: Vec<f64>,
-        mean_standard_error: Vec<f64>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct FaceFixture {
-        mean: Vec<f64>,
-        covariance: Vec<Vec<f64>>,
-        reference: FaceReference,
-    }
-
-    /// The face the large-scale smoke CTN fit produces (#979): 120 retained
-    /// rows of the Khatri-Rao monotonicity cone `ψ(x_i)ᵀA[k,:] ≥ 0`, captured
-    /// from the `[orthant-face]` refusal of the shipped rule on 2026-09-02.
-    ///
-    ///   wall depth        -0.87 .. +3.60 sd   (79 rows have the ambient centre infeasible)
-    ///   max |corr|         0.961
-    ///   corr eigenvalues   1.9e-7 .. 18.6      (65 of 120 below 0.1)
-    ///
-    /// The reference moments are an exact Hamiltonian Monte Carlo run on the
-    /// same truncated Gaussian — a different algorithm with no separation of
-    /// variables in it — with its own batch-means standard error carried.
-    fn face_979() -> (Array1<f64>, Array2<f64>, FaceReference) {
-        let fixture: FaceFixture =
-            serde_json::from_str(include_str!("constrained_posterior_face_979.json"))
-                .expect("the #979 face fixture parses");
-        let q = fixture.mean.len();
-        let mean = Array1::from_vec(fixture.mean);
-        let mut covariance = Array2::<f64>::zeros((q, q));
-        for (i, row) in fixture.covariance.iter().enumerate() {
-            for (j, value) in row.iter().enumerate() {
-                covariance[[i, j]] = *value;
-            }
-        }
-        (mean, covariance, fixture.reference)
-    }
-
-    fn face_geometry(mean: &Array1<f64>, w: &Array2<f64>) -> (Vec<f64>, f64, f64, f64) {
-        let q = mean.len();
-        let sd: Vec<f64> = (0..q).map(|i| w[[i, i]].sqrt()).collect();
-        let depth: Vec<f64> = (0..q).map(|i| -mean[i] / sd[i]).collect();
-        let depth_min = depth.iter().copied().fold(f64::INFINITY, f64::min);
-        let depth_max = depth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut corr_max = 0.0f64;
-        for i in 0..q {
-            for j in 0..i {
-                corr_max = corr_max.max((w[[i, j]] / (sd[i] * sd[j])).abs());
-            }
-        }
-        (sd, depth_min, depth_max, corr_max)
-    }
-
-    /// The refusal that failed the large-scale bench, and its repair, on the
-    /// face itself: the rule that shipped collapses to a Monte Carlo draw at
-    /// 0.02% efficiency and could not certify at 2^20 nodes; the ordered,
-    /// saddle-point-tilted rule runs at ~25% efficiency, certifies, and agrees
-    /// with an exact HMC reference to within both estimators' errors.
-    #[test]
-    fn the_979_face_is_certified_and_matches_an_independent_reference() {
-        let (mean, w, reference) = face_979();
-        let q = mean.len();
-        assert_eq!(q, 120, "the captured face has 120 retained rows");
-        let upper = vec![f64::INFINITY; q];
-        let (sd, depth_min, depth_max, corr_max) = face_geometry(&mean, &w);
-        assert!(
-            depth_min < -0.5 && depth_max > 3.0 && corr_max > 0.9,
-            "the fixture must be the deep, correlated face it was captured as \
-             (depth {depth_min:.2}..{depth_max:.2}, max |corr| {corr_max:.3})"
-        );
-
-        let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
-        let (previous_ess, previous_decades) = weight_efficiency(&previous, 1 << 14);
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        let (ess, decades) = weight_efficiency(&rule, 1 << 14);
-        println!(
-            "MEASURE979 caller-order untilted ess={:.4}% over {previous_decades:.0} decades; \
-             ordered tilted ess={:.2}% over {decades:.0} decades; tilt {}",
-            100.0 * previous_ess,
-            100.0 * ess,
-            rule.tilt_status
-        );
-        assert!(
-            previous_ess < 1e-3,
-            "precondition: the shipped rule collapses on this face (ess {:.4}%)",
-            100.0 * previous_ess
-        );
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { .. }),
-            "the saddle point must be reached on this face: {}",
-            rule.tilt_status
-        );
-        assert!(
-            ess > 0.10,
-            "the ordered tilted rule must keep at least a tenth of its nodes; got {:.3}%",
-            100.0 * ess
-        );
-
-        let (moments_mean, moments_cov) =
-            box_truncated_moments(&mean, &upper, &w).expect("the #979 face certifies");
-        let mut worst_mean_gap = 0.0f64;
-        let mut worst_variance_gap = 0.0f64;
-        for i in 0..q {
-            // Both estimators carry an error: the reference its batch-means
-            // standard error, this rule its certified replicate error. Three of
-            // each, added, is the band a genuine disagreement has to exceed.
-            let band = 3.0 * (reference.mean_standard_error[i] + ORTHANT_MOMENT_RELATIVE_TOLERANCE * sd[i]);
-            let gap = (moments_mean[i] - reference.mean[i]).abs();
-            worst_mean_gap = worst_mean_gap.max(gap / sd[i]);
-            assert!(
-                gap <= band.max(0.01 * sd[i]),
-                "coordinate {i}: certified mean {} against the HMC reference {} (gap {:.3e} sd, \
-                 band {:.3e} sd)",
-                moments_mean[i],
-                reference.mean[i],
-                gap / sd[i],
-                band / sd[i]
-            );
-            assert!(
-                moments_mean[i] > 0.0,
-                "coordinate {i}: the truncated mean is interior, got {}",
-                moments_mean[i]
-            );
-            let variance_gap = (moments_cov[[i, i]] - reference.variance[i]).abs() / reference.variance[i];
-            worst_variance_gap = worst_variance_gap.max(variance_gap);
-            assert!(
-                variance_gap < 0.05,
-                "coordinate {i}: certified variance {} against the HMC reference {} \
-                 (relative gap {variance_gap:.3e})",
-                moments_cov[[i, i]],
-                reference.variance[i]
-            );
-        }
-        println!(
-            "MEASURE979 worst mean gap vs HMC {worst_mean_gap:.3e} sd, worst variance gap \
-             {worst_variance_gap:.3e} relative"
-        );
-    }
-
-    /// The saddle point is a root of the stationarity system, on both captured
-    /// faces, at the accuracy Newton certifies.
-    #[test]
-    fn the_saddle_point_is_stationary_on_the_captured_faces() {
-        let (mean, w, _) = face_979();
-        let upper = vec![f64::INFINITY; mean.len()];
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        match rule.tilt_status {
-            TiltStatus::Converged {
-                iterations,
-                residual,
-            } => {
-                println!("MEASURE979 saddle: {iterations} Newton steps, residual {residual:.3e}");
-                assert!(residual < 1e-8, "residual {residual:.3e}");
-                assert!(iterations < 200, "{iterations} Newton steps");
-            }
-            TiltStatus::Untilted { reason } => panic!("the #979 face must be tilted: {reason}"),
-        }
-        let (mean, w) = super::orthant_tilt_2601_tests::refusing_face();
-        let upper = vec![f64::INFINITY; mean.len()];
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
-            "the #2601 face must be tilted: {}",
-            rule.tilt_status
-        );
-    }
-
-    /// A two-sided coordinate is tilted like any other: the previous solver
-    /// refused any face with a finite upper limit.
-    #[test]
-    fn a_box_face_is_tilted() {
-        let mean = array![-1.5, -0.8, 0.3];
-        let w = array![[1.0, 0.7, 0.4], [0.7, 1.0, 0.6], [0.4, 0.6, 1.0]];
-        let upper = vec![1.0, f64::INFINITY, 2.5];
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        assert!(
-            matches!(rule.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
-            "a box face reaches its saddle point: {}",
-            rule.tilt_status
-        );
-        let tilt = rule.tilt.as_ref().expect("tilted");
-        assert!(
-            tilt.iter().any(|value| value.abs() > 1e-3),
-            "a face with infeasible ambient centre carries a nonzero tilt, got {tilt:?}"
-        );
-        let untilted = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
-        let (plain, _) = weight_efficiency(&untilted, 1 << 14);
-        let (tilted, _) = weight_efficiency(&rule, 1 << 14);
-        assert!(
-            tilted >= plain * 0.9,
-            "the tilt must not make the box face worse: {plain:.4} -> {tilted:.4}"
-        );
-    }
-
-    /// The interval law the ordering and the saddle point read, against the
-    /// textbook forms evaluated directly through `Φ` and `φ`, and its wall
-    /// derivative against a central difference of its own mean.
-    #[test]
-    fn the_truncated_standard_normal_matches_its_closed_forms() {
-        let direct = |low: f64, high: f64| -> (f64, f64) {
-            let mass = normal_cdf(high) - normal_cdf(low);
-            ((normal_pdf(low) - normal_pdf(high)) / mass, mass.ln())
-        };
-        for &(low, high) in &[
-            (1.5, f64::INFINITY),
-            (-0.5, 1.2),
-            (-3.0, -1.0),
-            (0.2, 0.9),
-            (-2.0, f64::INFINITY),
-        ] {
-            let law = truncated_standard_normal(low, high).expect("representable");
-            let (mean, log_mass) = if high.is_finite() {
-                direct(low, high)
-            } else {
-                (normal_pdf(low) / (1.0 - normal_cdf(low)), (1.0 - normal_cdf(low)).ln())
-            };
-            assert!(
-                (law.mean - mean).abs() < 1e-12 * (1.0 + mean.abs()),
-                "[{low}, {high}] mean {} vs direct {mean}",
-                law.mean
-            );
-            assert!(
-                (law.log_mass - log_mass).abs() < 1e-12 * (1.0 + log_mass.abs()),
-                "[{low}, {high}] log mass {} vs direct {log_mass}",
-                law.log_mass
-            );
-            let h = 1e-5;
-            let up = truncated_standard_normal(low + h, high + h).expect("shifted");
-            let down = truncated_standard_normal(low - h, high - h).expect("shifted");
-            let difference = (up.mean - down.mean) / (2.0 * h);
-            assert!(
-                (law.mean_wall_derivative - difference).abs() < 1e-7,
-                "[{low}, {high}] wall derivative {} vs central difference {difference}",
-                law.mean_wall_derivative
-            );
-        }
-        // Reflection: the slab `[−3, −1]` is the mirror of `[1, 3]`.
-        let left = truncated_standard_normal(-3.0, -1.0).expect("left slab");
-        let right = truncated_standard_normal(1.0, 3.0).expect("right slab");
-        assert!((left.mean + right.mean).abs() < 1e-14);
-        assert!((left.log_mass - right.log_mass).abs() < 1e-14);
-        assert!((left.mean_wall_derivative - right.mean_wall_derivative).abs() < 1e-12);
-        // Deep tail: the half-line at 30 sd has the Mills mean `30 + 1/30 − …`
-        // and a finite log mass; nothing here goes through `1 − Φ`.
-        let deep = truncated_standard_normal(30.0, f64::INFINITY).expect("deep half-line");
-        assert!(deep.log_mass.is_finite() && deep.log_mass < -400.0, "{}", deep.log_mass);
-        assert!((deep.mean - 30.033).abs() < 1e-3, "{}", deep.mean);
-        assert!(deep.mean_wall_derivative > 0.99 && deep.mean_wall_derivative < 1.0);
-        // A wall at −∞ truncates nothing.
-        let none = truncated_standard_normal(f64::NEG_INFINITY, f64::INFINITY).expect("whole line");
-        assert_eq!(none.log_mass, 0.0);
-        assert_eq!(none.mean, 0.0);
-        assert_eq!(none.mean_wall_derivative, 0.0);
-        // Crossed walls carry no mass.
-        assert!(truncated_standard_normal(1.0, 0.5).is_none());
-    }
-
-    /// The ordering places the least probable coordinate first and factorizes
-    /// the covariance it reorders.
-    #[test]
-    fn the_ordering_integrates_the_most_constraining_coordinate_first() {
-        let mean = array![2.0, -1.0, 0.5];
-        let w = array![[1.0, 0.5, 0.25], [0.5, 1.0, 0.5], [0.25, 0.5, 1.0]];
-        let face = ordered_face(&mean, &[f64::INFINITY; 3], &w).expect("ordered");
-        assert_eq!(
-            face.order[0], 1,
-            "the coordinate with the least marginal mass (mean −1) goes first, got {:?}",
-            face.order
-        );
-        for i in 0..3 {
-            for j in 0..3 {
-                let mut product = 0.0;
-                for k in 0..3 {
-                    product += face.factor[[i, k]] * face.factor[[j, k]];
-                }
-                let expected = w[[face.order[i], face.order[j]]];
-                assert!(
-                    (product - expected).abs() < 1e-12,
-                    "L Lᵀ at ({i},{j}) = {product} against the reordered covariance {expected}"
-                );
-            }
-            assert_eq!(face.mean[i], mean[face.order[i]]);
-        }
-        // Every node the rule produces comes back in the caller's order: with
-        // independent coordinates the marginal truncated means are exact and
-        // must land on the coordinate they belong to.
-        let diagonal = Array2::from_diag(&array![1.0, 4.0, 0.25]);
-        let mean = array![-0.5, 1.0, -2.0];
-        let upper = vec![f64::INFINITY; 3];
-        let rule = OrthantRule::new(&mean, &upper, &diagonal, 0).expect("rule");
-        assert_ne!(rule.original_index(0), 0, "the diagonal face is reordered");
-        let (moments_mean, _) = box_truncated_moments(&mean, &upper, &diagonal).expect("moments");
-        for i in 0..3 {
-            let (exact, _) =
-                scalar_truncated_moments(mean[i], diagonal[[i, i]], f64::INFINITY).expect("scalar");
-            assert!(
-                (moments_mean[i] - exact[0]).abs() < 2.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE * diagonal[[i, i]].sqrt(),
-                "coordinate {i}: {} vs exact {}",
-                moments_mean[i],
-                exact[0]
-            );
-        }
-    }
-
-    /// The pooled accumulator is the accumulator of the union of the nodes.
-    #[test]
-    fn pooled_accumulators_are_the_union_of_their_nodes() {
-        let (mean, w) = super::orthant_tilt_2601_tests::refusing_face();
-        let q = mean.len();
-        let upper = vec![f64::INFINITY; q];
-        let rule = OrthantRule::new(&mean, &upper, &w, 0).expect("rule");
-        let mut single = OrthantAccumulator::new(q);
-        let mut parts: Vec<OrthantAccumulator> = (0..4).map(|_| OrthantAccumulator::new(q)).collect();
-        for (replicate, part) in parts.iter_mut().enumerate() {
-            rule.accumulate(part, replicate, 0, 1 << 10).expect("part");
-            rule.accumulate(&mut single, replicate, 0, 1 << 10).expect("single");
-        }
-        let views: Vec<&OrthantAccumulator> = parts.iter().collect();
-        let pooled = OrthantAccumulator::pooled(&views).expect("pooled");
-        let (pooled_mean, pooled_cov) = pooled.moments().expect("pooled moments");
-        let (single_mean, single_cov) = single.moments().expect("single moments");
-        assert!(moment_relative_change(&(pooled_mean, pooled_cov), &(single_mean, single_cov), &w) < 1e-12);
-        assert!(
-            (pooled.effective_sample_size() - single.effective_sample_size()).abs()
-                < 1e-9 * single.effective_sample_size()
-        );
-    }
-
-    /// The dense solve the saddle point runs on, against a system with a known
-    /// solution, including a row that needs a pivot swap.
-    #[test]
-    fn the_dense_solve_recovers_a_known_solution() {
-        let n = 4;
-        let a = vec![
-            0.0, 2.0, 1.0, -1.0, //
-            3.0, 1.0, -2.0, 0.5, //
-            1.0, -1.0, 4.0, 2.0, //
-            -2.0, 0.5, 1.0, 3.0,
-        ];
-        let x = [1.5, -2.0, 0.25, 3.0];
-        let mut b = vec![0.0; n];
-        for i in 0..n {
-            for j in 0..n {
-                b[i] += a[i * n + j] * x[j];
-            }
-        }
-        let solved = solve_dense_square(a, n, b).expect("nonsingular");
-        for i in 0..n {
-            assert!((solved[i] - x[i]).abs() < 1e-12, "{solved:?} vs {x:?}");
-        }
-        assert!(solve_dense_square(vec![1.0, 2.0, 2.0, 4.0], 2, vec![1.0, 2.0]).is_none());
     }
 }

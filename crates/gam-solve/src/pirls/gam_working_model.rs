@@ -1,6 +1,6 @@
 //! The concrete GLM `WorkingModel`: `GamWorkingModel` assembles the working
 //! response/weights, the penalized Hessian, and the curvature arrays, and
-//! implements the `WorkingModel` trait (update / candidate-screen). Carries the
+//! implements the `WorkingModel` trait (update / trial evaluation). Carries the
 //! `GamModelFinalState` snapshot.
 //!
 //! No stabilization ridge is added to the penalized Hessian (#2901 V22, SPEC
@@ -8,10 +8,21 @@
 //! coefficient-space ridge and no magic constant.
 
 use super::*;
-// `Unbind::unbound()` maps a faer bound sparse column index back to `usize`
-// for dense-matrix indexing (see also newton_solve.rs). Imported directly at
-// the call site rather than via the pirls prelude re-export (#2306/build).
-use faer::Unbind;
+use gam_linalg::pairwise_reduce::{
+    deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
+};
+use gam_linalg::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
+/// Rows of an elementwise product that one task takes. A core multiplies this
+/// many in the time it takes to wake another one.
+const PRODUCT_ROWS_PER_TASK: usize = 16_384;
+
+fn size_buffer(buffer: &mut Array1<f64>, n: usize) {
+    if buffer.len() != n {
+        *buffer = Array1::zeros(n);
+    }
+}
 
 fn augmented_root_represents_working_system(
     curvature: HessianCurvatureKind,
@@ -28,7 +39,8 @@ fn augmented_root_represents_working_system(
 
 pub(crate) struct GamWorkingModel<'a> {
     pub(crate) x_original: DesignMatrix,
-    pub(crate) coordinate_design: WorkingCoordinateDesign,
+    /// `Qs` when the iteration runs in the penalty's coordinates, nothing when in the design's.
+    pub(crate) transform: Option<WorkingReparamTransform>,
     pub(crate) offset: Array1<f64>,
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) priorweights: ArrayView1<'a, f64>,
@@ -49,53 +61,16 @@ pub(crate) struct GamWorkingModel<'a> {
     pub(crate) last_dmu_deta: Array1<f64>,
     pub(crate) last_d2mu_deta2: Array1<f64>,
     pub(crate) last_d3mu_deta3: Array1<f64>,
-    pub(crate) last_penalty_term: f64,
-    pub(crate) x_original_csr: Option<SparseRowMat<usize, f64>>,
-    /// Whether the Gamma dispersion shape has been estimated and frozen for the
-    /// duration of this inner P-IRLS solve. The shape (= 1/φ) is a nuisance
-    /// scale that multiplies both the working weight (`w = shape·prior`) and the
-    /// reported deviance (`2·shape·Σ wᵢ dᵢ`). Re-estimating it per inner Newton/LM
-    /// iterate moves the product φ·λ that the penalized argmin β̂ depends on, so
-    /// the LM gain ratio compares two different objectives and the solve stalls.
-    /// The shape is therefore estimated once from the warm-start η on the first
-    /// curvature build and held fixed; it refreshes naturally across *outer*
-    /// iterations because a fresh `GamWorkingModel` is built per inner solve.
-    /// See issue #511 (regression of #359).
-    pub(crate) gamma_shape_locked: bool,
-    /// Whether the Beta-regression precision `phi` has been estimated and frozen
-    /// for the duration of this inner P-IRLS solve. Like the Gamma shape, `phi`
-    /// is a nuisance scale entering the working weight `w ∝ (1+phi)` and the
-    /// variance `Var(y)=mu(1-mu)/(1+phi)`; re-estimating it per Newton/LM iterate
-    /// moves the penalized argmin, so it is estimated once from the warm-start η
-    /// and held fixed within the inner solve, refreshing across outer iterations
-    /// (a fresh working model is built per inner solve). Issue #567.
-    pub(crate) beta_phi_locked: bool,
-    /// Whether the Tweedie dispersion `phi` has been estimated and frozen for the
-    /// duration of this inner P-IRLS solve. Like the Gamma shape, `phi` is a
-    /// nuisance scale entering only the working weight (`prior·μ^{2−p}/phi`) and
-    /// not the working response, so re-estimating it per Newton/LM iterate would
-    /// move the product `φ·λ` the penalized argmin β̂ depends on and stall the LM
-    /// gain ratio. It is therefore estimated once from the warm-start η and held
-    /// fixed within the inner solve, refreshing across outer iterations (a fresh
-    /// working model is built per inner solve). Issue #771.
-    pub(crate) tweedie_phi_locked: bool,
-    /// Whether the Gaussian (non-identity link) or inverse Gaussian dispersion
-    /// `phi` has been estimated and frozen for this inner P-IRLS solve. `phi`
-    /// scales the whole data term (`W ∝ prior/φ`, score `∝ 1/φ`), so, like the
-    /// Tweedie `phi`, it is estimated once from the warm-start η and held fixed
-    /// within the inner solve so the product `φ·λ` stays a stationary target.
-    pub(crate) dispersion_phi_locked: bool,
-    /// Whether the Negative-Binomial overdispersion `theta` has been estimated
-    /// and frozen for the duration of this inner P-IRLS solve. `theta` enters the
-    /// working weight `W = μθ/(θ+μ)` (the NB2 Fisher information) and the working
-    /// response, so — like the Beta precision, and unlike the scale-free Gamma
-    /// shape — re-estimating it per Newton/LM iterate would move the penalized
-    /// argmin β̂ and stall the LM gain ratio. It is therefore estimated once from
-    /// the warm-start η and held fixed within the inner solve, refreshing across
-    /// outer iterations (a fresh working model is built per inner solve). The
-    /// converged-η joint refresh in `loop_driver` re-arms this lock so the
-    /// reported `theta` is exactly the ML estimate at the reported η. Issue #802.
-    pub(crate) negbin_theta_locked: bool,
+    /// The objective at the point the row arrays were last evaluated at.
+    last_rows: CandidateRows,
+    /// `S_λ` for a model that solves in sparse storage.
+    sparse_penalty: Option<SparseColMat<usize, f64>>,
+    /// Whether an estimated scale (Gamma shape, Beta precision, dispersion, negative-binomial `θ`)
+    /// already has its value for this solve. The scale is part of the objective: estimated anew at
+    /// every step it would move the minimum itself, the gain ratio would compare two objectives and
+    /// the solve would stall (#511). So the first evaluation estimates it, and
+    /// `loop_driver::settle_scale` does so again at the converged predictor of the reported fit.
+    pub(crate) scale_held: bool,
     /// Frozen-weight first-Fisher-step data-fit Gram `XᵀWX` (#1111 / #1033
     /// mechanism (c)), in the same *original* (conditioned `x_fit`) frame
     /// `penalized_hessian` forms `compute_xtwx_blas(self.x_original, ...)` in,
@@ -105,9 +80,6 @@ pub(crate) struct GamWorkingModel<'a> {
     /// most once per inner solve (the first `penalized_hessian` build at the
     /// warm β); later iterations restream the true moving `W`.
     pub(crate) glm_first_step_gram: Option<Array2<f64>>,
-    /// Set once the frozen-W first-step Gram has been consumed, so subsequent
-    /// inner iterations restream `XᵀWX` from the (moving) working weights.
-    pub(crate) glm_first_step_gram_consumed: bool,
     /// β-independent (design-only) factor of the Firth/Jeffreys operator,
     /// memoized for the lifetime of this inner P-IRLS solve (#1575). The design
     /// and prior weights are constant across the inner Newton iterations while
@@ -123,10 +95,17 @@ pub(crate) struct GamWorkingModel<'a> {
     /// the row-space score operands prevents the inner and outer Jeffreys
     /// geometries from diverging.
     pub(crate) last_firth_hessian: Option<Array2<f64>>,
+    /// Whether the penalty has to stay in root form in a solve
+    /// ([`PirlsPenalty::requires_root_solve`]).
+    stiff_penalty: bool,
+    /// The undamped root of the last assembled state and the bits of its coefficients, where a
+    /// stiff penalty makes the solve need it ([`ReducedRoot::from_normal_equations`]). A trial step
+    /// that is rejected leaves it in place, unlike the row arrays.
+    state_root: Option<(Vec<u64>, ReducedRoot)>,
     /// Exact coefficient bits for the state represented by the mutable working
     /// arrays (`lastz`, `lasthessian_weights`, and their derivative siblings).
     ///
-    /// A Firth candidate screen is a full state evaluation.  Rejected LM
+    /// A trial evaluation writes these arrays at its own point.  Rejected LM
     /// candidates therefore leave these scratch arrays at the rejected point
     /// while the loop's authoritative [`WorkingState`] remains at the current
     /// coefficient vector.  Dense Newton solves consume only `WorkingState`,
@@ -140,7 +119,6 @@ pub(crate) struct GamWorkingModel<'a> {
 
 pub(crate) struct GamModelFinalState {
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) coordinate_frame: PirlsCoordinateFrame,
     pub(crate) finalmu: Array1<f64>,
     pub(crate) finalweights: Array1<f64>,
     pub(crate) scoreweights: Array1<f64>,
@@ -154,6 +132,38 @@ pub(crate) struct GamModelFinalState {
 }
 
 impl<'a> GamWorkingModel<'a> {
+    /// The undamped root of `state`, which was assembled at `beta`.
+    fn state_root_at(&self, beta: &Coefficients, state: &WorkingState) -> Option<&ReducedRoot> {
+        let (bits, root) = self.state_root.as_ref()?;
+        (state.hessian_curvature == HessianCurvatureKind::Fisher
+            && bits.iter().copied().eq(beta.as_ref().iter().map(|value| value.to_bits())))
+        .then_some(root)
+    }
+
+    /// Whether the Newton system of `state` is solved from its square root, with the operands of
+    /// that solve in place: the state's own root, or else the row arrays, which a rejected
+    /// trial step leaves at its own point.
+    fn prepare_root_solve(
+        &mut self,
+        beta: &Coefficients,
+        state: &WorkingState,
+        operation: &'static str,
+    ) -> Result<bool, EstimationError> {
+        if self.state_root_at(beta, state).is_some() {
+            return Ok(true);
+        }
+        if !(self.firth_bias_reduction || self.stiff_penalty) {
+            return Ok(false);
+        }
+        self.refresh_working_arrays_for_state(beta, state, operation)?;
+        Ok(augmented_root_represents_working_system(
+            state.hessian_curvature,
+            self.firth_bias_reduction,
+            self.stiff_penalty,
+            &self.lasthessian_weights,
+        ))
+    }
+
     fn working_arrays_match_state(
         &self,
         beta: &Coefficients,
@@ -195,9 +205,10 @@ impl<'a> GamWorkingModel<'a> {
         )? {
             return Ok(objective);
         }
-        let deviance = self.likelihood.loglik_deviance(
+        let deviance = calculate_deviance_from_eta(
             self.y,
             &self.workspace.eta_buf,
+            &self.likelihood,
             &self.link_kind,
             self.priorweights,
         )?;
@@ -212,65 +223,31 @@ impl<'a> GamWorkingModel<'a> {
         Ok((deviance, log_kernel))
     }
 
-    fn current_deviance(&self) -> Result<f64, EstimationError> {
-        self.likelihood.loglik_deviance(
-            self.y,
-            &self.workspace.eta_buf,
-            &self.link_kind,
-            self.priorweights,
-        )
-    }
-
     pub(crate) fn new(
-        x_transformed: Option<DesignMatrix>,
         x_original: DesignMatrix,
-        coordinate_frame: PirlsCoordinateFrame,
         offset: ArrayView1<f64>,
         y: ArrayView1<'a, f64>,
         priorweights: ArrayView1<'a, f64>,
         penalty: PirlsPenalty,
-        workspace: PirlsWorkspace,
         likelihood: GlmLikelihoodSpec,
         link_kind: InverseLink,
         firth_bias_reduction: bool,
         transform: Option<WorkingReparamTransform>,
         glm_first_step_gram: Option<Array2<f64>>,
     ) -> Self {
-        let coordinate_design = match coordinate_frame {
-            PirlsCoordinateFrame::OriginalSparseNative => {
-                WorkingCoordinateDesign::OriginalSparseNative
-            }
-            PirlsCoordinateFrame::TransformedQs => {
-                if let Some(x_transformed) = x_transformed {
-                    WorkingCoordinateDesign::TransformedExplicit {
-                        x_csr: x_transformed.to_csr_cache(),
-                        x_transformed,
-                    }
-                } else {
-                    WorkingCoordinateDesign::TransformedImplicit {
-                        transform: transform.expect(
-                            "TransformedQs PIRLS coordinate frame requires either x_transformed or qs",
-                        ),
-                    }
-                }
-            }
-        };
-        let x_original_csr = x_original.to_csr_cache();
-        let n = match &coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => x_original.nrows(),
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                x_transformed.nrows()
-            }
-            WorkingCoordinateDesign::TransformedImplicit { .. } => x_original.nrows(),
-        };
+        let sparse_penalty = transform
+            .is_none()
+            .then(|| dense_to_sparse_symmetric_upper(&penalty.gram));
+        let n = x_original.nrows();
+        let stiff_penalty = penalty.requires_root_solve();
         GamWorkingModel {
             x_original,
-            coordinate_design,
+            transform,
             offset: offset.to_owned(),
             y,
             priorweights,
             penalty,
-            workspace,
+            workspace: PirlsWorkspace::default(),
             likelihood,
             link_kind,
             firth_bias_reduction,
@@ -286,17 +263,14 @@ impl<'a> GamWorkingModel<'a> {
             last_dmu_deta: Array1::zeros(n),
             last_d2mu_deta2: Array1::zeros(n),
             last_d3mu_deta3: Array1::zeros(n),
-            last_penalty_term: 0.0,
-            x_original_csr,
-            gamma_shape_locked: false,
-            beta_phi_locked: false,
-            tweedie_phi_locked: false,
-            dispersion_phi_locked: false,
-            negbin_theta_locked: false,
+            last_rows: CandidateRows::default(),
+            sparse_penalty,
+            scale_held: false,
             glm_first_step_gram,
-            glm_first_step_gram_consumed: false,
             firth_design_factor: None,
             last_firth_hessian: None,
+            stiff_penalty,
+            state_root: None,
             working_array_beta_bits: Vec::new(),
         }
     }
@@ -313,50 +287,22 @@ impl<'a> GamWorkingModel<'a> {
         if let Some(factor) = &self.firth_design_factor {
             return Ok(factor.clone());
         }
-        let factor = match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit {
-                x_transformed,
-                x_csr,
-            } => {
-                if x_transformed.as_sparse().is_some() {
-                    let csr = x_csr.as_ref().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "missing CSR cache for sparse transformed design".to_string(),
-                        )
-                    })?;
-                    build_firth_design_factor_sparse(csr, self.priorweights)?
-                } else {
-                    let x_dense_cow = x_transformed.to_dense_cow();
-                    build_firth_design_factor_dense(x_dense_cow.view(), self.priorweights)?
-                }
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                // Materialize X·Qs on demand so the factor lives in the same
-                // transformed basis as the inner objective.
-                let x_t_dense =
-                    fast_ab(&self.x_original.to_dense(), &transform.materialize_dense());
-                build_firth_design_factor_dense(x_t_dense.view(), self.priorweights)?
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                if self.x_original.as_sparse().is_some() {
-                    let csr = self.x_original_csr.as_ref().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "missing CSR cache for sparse original design".to_string(),
-                        )
-                    })?;
-                    build_firth_design_factor_sparse(csr, self.priorweights)?
-                } else {
-                    let x_dense = self
-                        .x_original
-                        .try_to_dense_arc(
-                            "Firth diagnostics require dense access to the original design",
-                        )
-                        .map_err(EstimationError::InvalidInput)?;
-                    build_firth_design_factor_dense(x_dense.view(), self.priorweights)?
-                }
-            }
+        let x_original = self
+            .x_original
+            .try_to_dense_arc("Firth diagnostics require dense access to the design")
+            .map_err(EstimationError::InvalidInput)?;
+        let x_original: &Array2<f64> = &x_original;
+        let build = |x: &Array2<f64>| {
+            FirthDenseOperator::build_design_factor_with_observation_weights(
+                x,
+                Some(self.priorweights),
+            )
         };
-        let factor = Arc::new(factor);
+        // The factor lives in the basis of the inner objective.
+        let factor = match &self.transform {
+            Some(transform) => build(&fast_ab(x_original, &transform.0))?,
+            None => build(x_original)?,
+        };
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
     }
@@ -364,97 +310,47 @@ impl<'a> GamWorkingModel<'a> {
     /// Write rows `rows` of the working-coordinate design (the basis the inner
     /// objective is optimized in) into `out`, without materializing the full
     /// `n × p` design. When the Firth design factor has been built it already
-    /// holds this basis densely, so its rows are copied directly; otherwise
-    /// sparse designs scatter their CSR rows, explicit designs read their own
-    /// row chunk, and the implicit reparameterization forms `X[rows, :] · Qs`
-    /// for the chunk alone.
+    /// holds this basis densely, so its rows are copied directly.
     fn write_working_design_rows(
         &self,
         rows: std::ops::Range<usize>,
         mut out: ndarray::ArrayViewMut2<'_, f64>,
     ) -> Result<(), EstimationError> {
-        let materialization_error = |error: gam_runtime::resource::MatrixMaterializationError| {
-            EstimationError::InvalidInput(format!(
-                "PIRLS square-root solve could not read working design rows: {error}"
-            ))
-        };
         if let Some(factor) = self.firth_design_factor.as_ref() {
-            if rows.end > factor.x_dense.nrows()
-                || out.dim() != (rows.len(), factor.x_dense.ncols())
+            if rows.end > factor.x().nrows()
+                || out.dim() != (rows.len(), factor.x().ncols())
             {
                 crate::bail_invalid_estim!(
                     "PIRLS square-root Firth design rows {:?} do not fit design={}x{} into chunk={}x{}",
                     rows,
-                    factor.x_dense.nrows(),
-                    factor.x_dense.ncols(),
+                    factor.x().nrows(),
+                    factor.x().ncols(),
                     out.nrows(),
                     out.ncols()
                 );
             }
-            out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
+            out.assign(&factor.x().slice(ndarray::s![rows, ..]));
             return Ok(());
         }
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit {
-                x_transformed,
-                x_csr,
-            } => match x_csr.as_ref() {
-                Some(csr) => Self::write_csr_rows(csr, rows, out),
-                None => x_transformed
-                    .row_chunk_into(rows, out)
-                    .map_err(materialization_error),
-            },
-            WorkingCoordinateDesign::TransformedImplicit {
-                transform: WorkingReparamTransform::Dense(qs),
-            } => self
-                .x_original
-                .row_chunk_matmul_into(rows, qs.view(), out)
-                .map_err(materialization_error),
-            WorkingCoordinateDesign::OriginalSparseNative => match self.x_original_csr.as_ref() {
-                Some(csr) => Self::write_csr_rows(csr, rows, out),
-                None => self
-                    .x_original
-                    .row_chunk_into(rows, out)
-                    .map_err(materialization_error),
-            },
-        }
-    }
-
-    fn write_csr_rows(
-        csr: &SparseRowMat<usize, f64>,
-        rows: std::ops::Range<usize>,
-        mut out: ndarray::ArrayViewMut2<'_, f64>,
-    ) -> Result<(), EstimationError> {
-        if rows.end > csr.nrows() || out.dim() != (rows.len(), csr.ncols()) {
-            crate::bail_invalid_estim!(
-                "PIRLS square-root sparse design rows {:?} do not fit design={}x{} into chunk={}x{}",
-                rows,
-                csr.nrows(),
-                csr.ncols(),
-                out.nrows(),
-                out.ncols()
-            );
-        }
-        out.fill(0.0);
-        let view = csr.as_ref();
-        for (local, row) in rows.enumerate() {
-            for (&column, &value) in view
-                .col_idx_of_row_raw(row)
-                .iter()
-                .zip(view.val_of_row(row).iter())
-            {
-                out[[local, column.unbound()]] = value;
+        match &self.transform {
+            Some(transform) => {
+                self.x_original
+                    .row_chunk_matmul_into(rows, transform.0.view(), out)
             }
+            None => self.x_original.row_chunk_into(rows, out),
         }
-        Ok(())
+        .map_err(|error| {
+            EstimationError::InvalidInput(format!(
+                "PIRLS square-root solve could not read working design rows: {error}"
+            ))
+        })
     }
 
-    /// Solve the damped Fisher/penalty Newton system through its augmented
-    /// square root `[W^{1/2} X; E; sqrt(λ D²)]`, streamed row-block by
-    /// row-block through [`TallSkinnyQrLeastSquares`]. Every coordinate design
-    /// takes the same route, so the live storage is set by the block height
-    /// and `p`, never by `n`: a stiff penalty or Firth reduction no longer turns
-    /// a large-`n` fit into an `(n + rank(E) + p) × p` dense allocation.
+    /// Solve the damped Fisher/penalty Newton system through its augmented square
+    /// root `[W^{1/2} X; E; sqrt(λ D²)]`: the root the state carries, or one
+    /// [`ReducedRoot`] block of rows at a time.
+    /// Every coordinate design takes the same route, so the live storage follows
+    /// the block height and `p`, never `n`.
     fn solve_fisher_direction_from_root(
         &self,
         beta: &Coefficients,
@@ -464,90 +360,108 @@ impl<'a> GamWorkingModel<'a> {
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        let n = self.lasthessian_weights.len();
         let p = state.gradient.len();
-        let penalty_rows = self.penalty.rank();
-        let total_rows = n
-            .checked_add(penalty_rows)
-            .and_then(|value| value.checked_add(p))
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "PIRLS square-root row count overflowed usize".to_string(),
-                )
-            })?;
-        // Block height: the shared row-chunk byte budget used by every other
-        // streamed design pass, raised to `p` because a Householder block
-        // reduction needs at least as many rows as columns.
-        let block_rows = gam_linalg::utils::row_chunk_for_byte_budget(total_rows, p).max(p);
-        let block_storage_rows = block_rows.checked_add(p).ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "PIRLS tall-skinny QR block row count overflowed usize".to_string(),
+        // Without damping the diagonal rows are zero and contribute nothing.
+        let damping = lm_d2.mapv(|scale| loop_lambda * scale);
+        if let Some(j) = damping
+            .iter()
+            .position(|energy| !(energy.is_finite() && *energy >= 0.0))
+        {
+            crate::bail_invalid_estim!(
+                "PIRLS square-root LM diagonal must be finite and nonnegative, got {} at coefficient {j}",
+                damping[j]
+            );
+        }
+        if let Some(root) = self.state_root_at(beta, state) {
+            let root = root.clone();
+            if damping.iter().all(|&energy| energy == 0.0) {
+                return root.solve(firth_hessian, direction_out);
+            }
+            let mut below = Array2::<f64>::zeros((p, p + 1).f());
+            for (j, energy) in damping.iter().enumerate() {
+                below[[j, j]] = energy.sqrt();
+            }
+            return root
+                .stack(ReducedRoot::from_rows(below)?)
+                .solve(firth_hessian, direction_out);
+        }
+        let n = self.lasthessian_weights.len();
+        if let Some(i) = self
+            .lasthessian_weights
+            .iter()
+            .position(|weight| !(weight.is_finite() && *weight >= 0.0))
+        {
+            crate::bail_invalid_estim!(
+                "Fisher square-root solve requires finite nonnegative weight, got {} at row {i}",
+                self.lasthessian_weights[i]
+            );
+        }
+        let penalty_residual = self.penalty.root_residual(beta.as_ref());
+        let penalty_end = n + self.penalty.rank();
+        let total_rows = penalty_end + p;
+        let block_rows = ReducedRoot::block_rows(total_rows, p);
+        let blocks = total_rows.div_ceil(block_rows).max(1);
+        // A block and the design rows it is filled from for every worker, and a
+        // triangle, half a block at most, for every open level of the tree: each
+        // worker descends its own share of the blocks.
+        let reserve = |workers: usize| {
+            gam_runtime::resource::MemoryGovernor::global().try_reserve_dense_f64_copies(
+                block_rows,
+                p + 1,
+                2 * workers
+                    + (workers * (blocks / workers).ilog2() as usize + blocks.ilog2() as usize)
+                        .div_ceil(2),
+                "PIRLS square-root solve",
             )
-        })?;
-        // Peak live storage, all at most `(block_rows + p) × p`: the design
-        // chunk, the pending QR block, and during a block reduction the stacked
-        // `[R; block]`, faer's working factor, its reflector basis and the thin
-        // Q. (Filling an implicit `X·Qs` chunk transiently needs two further
-        // chunk-sized buffers, fewer than a reduction.) Charge six atomically.
-        let qr_reservation = gam_runtime::resource::MemoryGovernor::global()
-            .try_reserve_dense_f64_copies(
-                block_storage_rows,
-                p,
-                6,
-                "PIRLS tall-skinny QR square-root solve",
-            )
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        let mut qr = TallSkinnyQrLeastSquares::new(p, block_rows)?;
-
-        let chunk_rows = block_rows.min(n);
-        let mut design_chunk = Array2::<f64>::zeros((chunk_rows, p));
-        let mut start = 0;
-        while start < n {
-            let end = (start + chunk_rows).min(n);
-            let mut chunk = design_chunk.slice_mut(ndarray::s![..end - start, ..]);
-            self.write_working_design_rows(start..end, chunk.view_mut())?;
-            for i in start..end {
-                let weight = self.lasthessian_weights[i];
-                if !(weight.is_finite() && weight >= 0.0) {
-                    crate::bail_invalid_estim!(
-                        "Fisher square-root solve requires finite nonnegative weight, got {weight} at row {i}"
-                    );
+        };
+        let every_worker = reserve(blocks.min(rayon::current_num_threads()));
+        let reduce_block = |range: std::ops::Range<usize>| -> Result<ReducedRoot, EstimationError> {
+            let start = range.start * block_rows;
+            let end = (range.end * block_rows).min(total_rows);
+            let mut block = Array2::<f64>::zeros((end - start, p + 1).f());
+            let data = start.min(n)..end.min(n);
+            if !data.is_empty() {
+                let mut rows = block.slice_mut(ndarray::s![..data.len(), ..]);
+                self.write_working_design_rows(
+                    data.clone(),
+                    rows.slice_mut(ndarray::s![.., ..p]),
+                )?;
+                let eta = state.eta.slice(ndarray::s![data.clone()]);
+                rows.column_mut(p)
+                    .assign(&(&eta - &self.lastz.slice(ndarray::s![data.clone()])));
+                let scale = self.lasthessian_weights.slice(ndarray::s![data]).mapv(f64::sqrt);
+                for mut column in rows.columns_mut() {
+                    column *= &scale;
                 }
-                let scale = weight.sqrt();
-                let mut row = chunk.row_mut(i - start);
-                row.mapv_inplace(|value| scale * value);
-                qr.push_row(row.view(), (state.eta[i] - self.lastz[i]) * scale)?;
             }
-            start = end;
-        }
-
-        let mut penalty_root = Array2::<f64>::zeros((penalty_rows, p).f());
-        let mut penalty_residual = Array1::<f64>::zeros(penalty_rows);
-        self.penalty.write_root_rows(&mut penalty_root, 0);
-        self.penalty
-            .write_root_residual(beta.as_ref(), &mut penalty_residual, 0);
-        for i in 0..penalty_rows {
-            qr.push_row(penalty_root.row(i), penalty_residual[i])?;
-        }
-        let mut diagonal_row = Array1::<f64>::zeros(p);
-        for j in 0..p {
-            let energy = loop_lambda * lm_d2[j];
-            if !(energy.is_finite() && energy >= 0.0) {
-                crate::bail_invalid_estim!(
-                    "PIRLS square-root LM diagonal must be finite and nonnegative, got {energy} at coefficient {j}"
-                );
+            for i in start.max(n)..end.min(penalty_end) {
+                let mut row = block.row_mut(i - start);
+                row.slice_mut(ndarray::s![..p])
+                    .assign(&self.penalty.root.row(i - n));
+                row[p] = penalty_residual[i - n];
             }
-            // The exact bare-Hessian stationarity certificate calls this path
-            // with transient LM damping equal to zero. Its augmented diagonal
-            // row is then mathematically absent and contributes a zero row,
-            // rather than a manufactured ridge.
-            diagonal_row[j] = energy.sqrt();
-            qr.push_row(diagonal_row.view(), 0.0)?;
-            diagonal_row[j] = 0.0;
-        }
-        let result = qr.solve(firth_hessian, direction_out);
-        drop(qr_reservation);
-        result
+            for i in start.max(penalty_end)..end {
+                let j = i - penalty_end;
+                block[[i - start, j]] = damping[j].sqrt();
+            }
+            ReducedRoot::from_block(block)
+        };
+        let stack = |above: ReducedRoot, below| Ok(above.stack(below));
+        let root = if every_worker.is_ok() {
+            par_deterministic_try_block_fold_by_work(blocks, block_rows, reduce_block, stack)?
+        } else {
+            let one_worker =
+                reserve(1).map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            let root =
+                deterministic_try_block_fold_by_work(blocks, block_rows, reduce_block, stack)?;
+            drop(one_worker);
+            root
+        };
+        drop(every_worker);
+        root.ok_or_else(|| {
+            EstimationError::InvalidInput("PIRLS square-root solve has no rows".to_string())
+        })?
+        .solve(firth_hessian, direction_out)
     }
 
     /// Convert the working model into its final state for outer REML consumption.
@@ -559,7 +473,6 @@ impl<'a> GamWorkingModel<'a> {
     /// See response.md Section 3 for the mathematical justification.
     pub(crate) fn into_final_state(self) -> GamModelFinalState {
         let GamWorkingModel {
-            coordinate_design,
             lastmu,
             lastweights,
             lastz,
@@ -571,23 +484,11 @@ impl<'a> GamWorkingModel<'a> {
             last_dmu_deta,
             last_d2mu_deta2,
             last_d3mu_deta3,
-            last_penalty_term,
+            last_rows,
             ..
         } = self;
-        let coordinate_frame = match coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                PirlsCoordinateFrame::OriginalSparseNative
-            }
-            WorkingCoordinateDesign::TransformedExplicit { .. } => {
-                PirlsCoordinateFrame::TransformedQs
-            }
-            WorkingCoordinateDesign::TransformedImplicit { .. } => {
-                PirlsCoordinateFrame::TransformedQs
-            }
-        };
         GamModelFinalState {
             likelihood: self.likelihood.clone(),
-            coordinate_frame,
             finalmu: lastmu,
             finalweights: lasthessian_weights,
             scoreweights: lastweights,
@@ -597,63 +498,40 @@ impl<'a> GamWorkingModel<'a> {
             final_dmu_deta: last_dmu_deta,
             final_d2mu_deta2: last_d2mu_deta2,
             final_d3mu_deta3: last_d3mu_deta3,
-            penalty_term: last_penalty_term,
+            penalty_term: last_rows.penalty_term,
         }
     }
 
     /// Compute X_transformed * β into a pre-allocated buffer, avoiding
     /// per-iteration allocation in the dense case.
     pub(crate) fn transformed_matvec_into(&self, beta: &Coefficients, out: &mut Array1<f64>) {
-        self.transformed_matvec_array_into(beta.as_ref(), out);
-    }
-
-    /// View-based sibling of `transformed_matvec_into` that operates on a raw
-    /// `&Array1<f64>` to avoid wrapping (and cloning into) `Coefficients` on
-    /// hot LM-screen paths.
-    pub(crate) fn transformed_matvec_array_into(&self, beta: &Array1<f64>, out: &mut Array1<f64>) {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                if let Some(dense) = x_transformed.as_dense() {
-                    fast_av_into(dense, beta, out);
-                    return;
-                }
-                out.assign(&x_transformed.matrixvectormultiply(beta));
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
+        match &self.transform {
+            Some(transform) => {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
-                let beta_orig = transform.apply(beta);
+                let beta_orig = transform.apply(beta.as_ref());
                 if let Some(dense) = self.x_original.as_dense() {
                     fast_av_into(dense, &beta_orig, out);
                 } else {
                     out.assign(&self.x_original.apply(&beta_orig));
                 }
             }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                out.assign(&self.x_original.matrixvectormultiply(beta));
-            }
+            None => out.assign(&self.x_original.matrixvectormultiply(beta)),
         }
     }
 
     pub(crate) fn transformed_transpose_matvec(&self, vec: &Array1<f64>) -> Array1<f64> {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.transpose_vector_multiply(vec)
-            }
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                x_transformed.transpose_vector_multiply(vec)
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                let xtv = self.x_original.transpose_vector_multiply(vec);
-                transform.apply_transpose(&xtv)
-            }
+        let xtv = self.x_original.transpose_vector_multiply(vec);
+        match &self.transform {
+            Some(transform) => transform.apply_transpose(&xtv),
+            None => xtv,
         }
     }
 
-    /// Compute X^T W X via the shared dense assembly path.
+    /// Compute X^T W X via the shared dense assembly path, which keeps the sign of
+    /// observed-information weights.
     /// Falls back to the scalar loop for sparse matrices.
     pub(crate) fn compute_xtwx_blas(
-        workspace: &mut PirlsWorkspace,
         design: &DesignMatrix,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
@@ -661,96 +539,9 @@ impl<'a> GamWorkingModel<'a> {
             // Only the materialized arm can use the shared dense assembly path.
             // Lazy operator-backed dense designs (TPS/Matern at large scale)
             // cannot be densified; fall through to the operator XᵀWX path.
-            DesignMatrix::Dense(x) if x.is_materialized_dense() => {
-                let p = x.ncols();
-                let x_dense = x.to_dense_arc();
-                // Reuse workspace hessian buffer to avoid per-iteration allocation.
-                if workspace.hessian_buf.nrows() != p || workspace.hessian_buf.ncols() != p {
-                    workspace.hessian_buf = Array2::zeros((p, p).f());
-                } else {
-                    workspace.hessian_buf.fill(0.0);
-                }
-                if gam_gpu::cuda_selected()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-                {
-                    // #1412: keep the n×p design `X` device-resident across the
-                    // inner P-IRLS iterates. The Gram is rebuilt once per
-                    // Newton/LM iterate with the SAME `X` (only `w` moves), so
-                    // re-uploading the full `X` on every iterate starves the
-                    // device on H2D staging. Cache the resident `X` keyed on its
-                    // host data pointer + shape: the first iterate uploads `X`,
-                    // every later iterate crosses only `w` (n doubles) H2D and
-                    // the p×p Gram D2H. The resident `gram` is bit-identical to
-                    // the per-call `weighted_crossprod_gpu` on the same device
-                    // (same column-major `X`, same `cublasDdgmm` row-scale, same
-                    // `gemm` reduction order). If residency declines (CUDA
-                    // unavailable / below the GPU Gram threshold / upload
-                    // failure) keep the per-call path.
-                    //
-                    // The key is a VALUE identity of `X` (gam#2515): the host
-                    // pointer alone would let a same-shaped design that reuses
-                    // a freed allocation read the previous design's resident
-                    // Gram. The fingerprint pass is `O(n·p)` against the
-                    // `O(n·p²)` product it gates.
-                    let key = (
-                        gam_linalg::matrix::array2_bits_fingerprint(&x_dense) as usize,
-                        x_dense.nrows(),
-                        p,
-                    );
-                    let cache_hit = matches!(
-                        &workspace.resident_design_gram,
-                        Some((k0, k1, k2, _)) if (*k0, *k1, *k2) == key
-                    );
-                    if !cache_hit {
-                        workspace.resident_design_gram =
-                            gam_gpu::linalg_dispatch::ResidentDesignGram::try_new(x_dense.view())
-                                .map(|g| (key.0, key.1, key.2, g));
-                    }
-                    if let Some((_, _, _, gram)) = workspace.resident_design_gram.as_ref() {
-                        if let Some(h) = gram.gram(weights.view()) {
-                            return Ok(h);
-                        }
-                    }
-                    return crate::gpu::pirls_gpu::weighted_crossprod_gpu(
-                        x_dense.view(),
-                        weights.view(),
-                    )
-                    .map_err(EstimationError::InvalidInput);
-                }
-                gam_gpu::log_backend_inventory_once();
-                // DenseXtWX has no compiled vendor backend on this path; the
-                // workload-size predicate is computed only for diagnostic
-                // logging via the `decide` reason channel.
-                let gpu_decision = gam_gpu::decide(
-                    gam_gpu::GpuKernel::DenseXtWX,
-                    gam_gpu::GpuEligibility::BackendNotCompiled,
-                )
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                gpu_decision
-                    .require_supported()
-                    .map_err(EstimationError::InvalidInput)?;
-                gpu_decision.log();
-                if weights.iter().any(|&w| w < 0.0) {
-                    // Observed-information assembly may have signed row
-                    // weights.  Use Xᵀ(WX) exactly; never sqrt/clip.
-                    PirlsWorkspace::add_dense_xtwx_signed(
-                        weights,
-                        x_dense.as_ref(),
-                        &mut workspace.hessian_buf,
-                    );
-                } else {
-                    // All weights are non-negative; the shared dense helper
-                    // computes Xᵀ·diag(w)·X directly without sqrt/clip.
-                    PirlsWorkspace::add_dense_xtwx_signed(
-                        weights,
-                        x_dense.as_ref(),
-                        &mut workspace.hessian_buf,
-                    );
-                }
-                // Move the buffer out instead of cloning — saves O(p²) memcpy.
-                // Next call will reallocate (same cost as the existing zero-fill).
-                Ok(std::mem::take(&mut workspace.hessian_buf))
-            }
+            DesignMatrix::Dense(x) if x.is_materialized_dense() => Ok(
+                crate::estimate::reml::assembly::xt_diag_x_dense(&x.to_dense_arc(), weights),
+            ),
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the
             // signed-Gram API so the CSC / sparse-accumulator paths preserve
@@ -765,83 +556,68 @@ impl<'a> GamWorkingModel<'a> {
         }
     }
 
-    pub(crate) fn penalized_hessian(
+    /// Whether the state being assembled gets its own root. An eigendecomposition costs about
+    /// `9p³` against the `2np²` of reducing the rows, so it takes a few rows per coefficient. The
+    /// Firth score is left to the rows: it cancels the data's.
+    fn keeps_state_root(&self) -> bool {
+        self.stiff_penalty
+            && !self.firth_bias_reduction
+            && self.lasthessian_curvature == HessianCurvatureKind::Fisher
+            && self.offset.len() > 5 * self.penalty.dim()
+    }
+
+    /// The undamped root of the state at `beta` from its data Gram, the norms of the columns that
+    /// Gram was summed from, and its data score, if they carry enough digits.
+    fn state_root(
+        &self,
+        beta: &Coefficients,
+        gram: &Array2<f64>,
+        column_norms: &Array1<f64>,
+        score: &Array1<f64>,
+    ) -> Option<ReducedRoot> {
+        ReducedRoot::from_normal_equations(
+            gram,
+            column_norms,
+            score,
+            &self.penalty.root,
+            &self.penalty.root_residual(beta.as_ref()),
+        )
+    }
+
+    /// `XᵀWX + S_λ` in the working coordinates, and for a state that gets its own root
+    /// `XᵀWX` by itself with the norms of the columns it was summed from.
+    fn penalized_hessian(
         &mut self,
         weights: &Array1<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        // #1111 / #1033 mechanism (c): the frozen-weight first-Fisher-step Gram
-        // `XᵀWX` (in the original / `x_fit` conditioned frame) serves the FIRST
-        // Fisher-scoring iteration n-free, eliding the dominant O(N·p²) weighted
-        // cross-product on a large-n GLM ψ-trial. It is only correct for the
-        // first build at the warm β with FISHER curvature (the frozen tensor was
-        // assembled from the canonical Fisher weights), and only in the two
-        // original-frame coordinate designs (TransformedImplicit conjugates the
-        // original-frame Gram afterward; OriginalSparseNative is already in that
-        // frame). For TransformedExplicit the streamed Gram lives in the Qs frame
-        // the tensor was not built in, so that variant always restreams. Every
-        // later iteration restreams the true (moving) `W`, so the converged β̂ is
-        // unchanged — only the first Gram build is skipped.
-        let use_frozen_first_step = !self.glm_first_step_gram_consumed
-            && self.glm_first_step_gram.is_some()
-            && self.lasthessian_curvature == HessianCurvatureKind::Fisher
-            && !matches!(
-                self.coordinate_design,
-                WorkingCoordinateDesign::TransformedExplicit { .. }
-            );
-        if use_frozen_first_step {
-            // Take the cached original-frame Gram exactly once.
-            let xtwx = self
-                .glm_first_step_gram
-                .take()
-                .expect("frozen first-step Gram present by the guard above");
-            self.glm_first_step_gram_consumed = true;
-            log::trace!(
-                "[frozen-glm-gram] serving first Fisher-step XᵀWX n-free (p={})",
-                xtwx.nrows()
-            );
-            return match &self.coordinate_design {
-                WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                    let mut h = transform.conjugate_matrix(&xtwx);
-                    self.penalty.add_to_hessian(&mut h);
-                    Ok(h)
-                }
-                WorkingCoordinateDesign::OriginalSparseNative => {
-                    let mut h = xtwx;
-                    self.penalty.add_to_hessian(&mut h);
-                    Ok(h)
-                }
-                WorkingCoordinateDesign::TransformedExplicit { .. } => {
-                    // Excluded from `use_frozen_first_step` by the guard above
-                    // (the frozen Gram lives in the original frame the explicit
-                    // transform was not built in). A clean error rather than a
-                    // panic if a future refactor ever lets this state through.
-                    Err(EstimationError::InvalidInput(
-                        "frozen first-step Gram path reached with TransformedExplicit \
-                         coordinate design, which the gate excludes"
-                            .to_string(),
-                    ))
-                }
-            };
-        }
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedExplicit { x_transformed, .. } => {
-                let mut h = Self::compute_xtwx_blas(&mut self.workspace, x_transformed, weights)?;
-                self.penalty.add_to_hessian(&mut h);
-                Ok(h)
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                let xtwx = Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?;
-                let mut h = transform.conjugate_matrix(&xtwx);
-                self.penalty.add_to_hessian(&mut h);
-                Ok(h)
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                let mut h =
-                    Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?;
-                self.penalty.add_to_hessian(&mut h);
-                Ok(h)
-            }
-        }
+    ) -> Result<(Array2<f64>, Option<(Array2<f64>, Array1<f64>)>), EstimationError> {
+        // #1111 / #1033 mechanism (c): the frozen-weight Gram `XᵀWX`, in the frame of
+        // `x_original`, serves the first build without a pass over the rows. It was
+        // made from the Fisher weights at the warm β, so it holds for that build and
+        // that curvature alone; every later one forms the product at the weights of
+        // its own state. A stiff penalty has no use for it: it may be `H − S_λ`, whose
+        // rounding is what the root form keeps out of the solve, or belong to weights
+        // that have drifted a little since.
+        let frozen = self
+            .glm_first_step_gram
+            .take()
+            .filter(|_| {
+                self.lasthessian_curvature == HessianCurvatureKind::Fisher && !self.stiff_penalty
+            });
+        let xtwx = match frozen {
+            Some(xtwx) => xtwx,
+            None => Self::compute_xtwx_blas(&self.x_original, weights)?,
+        };
+        let norms = self.keeps_state_root().then(|| gram_column_norms(&xtwx));
+        let (mut h, norms) = match &self.transform {
+            Some(transform) => (
+                transform.conjugate_matrix(&xtwx),
+                norms.map(|norms| transform.column_norms(&norms)),
+            ),
+            None => (xtwx, norms),
+        };
+        let data_gram = norms.map(|norms| (h.clone(), norms));
+        self.penalty.add_to_hessian(&mut h);
+        Ok((h, data_gram))
     }
 
     pub(crate) fn supports_observed_hessian_curvature(&self) -> bool {
@@ -892,116 +668,68 @@ impl<'a> GamWorkingModel<'a> {
         Ok(HessianCurvatureKind::Observed)
     }
 
-    pub(crate) fn sparse_penalized_hessian(
-        &mut self,
-        weights: &Array1<f64>,
-    ) -> Result<SparseColMat<usize, f64>, EstimationError> {
-        let x_sparse = self.x_original.as_sparse().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "sparse-native PIRLS requires a sparse original design".to_string(),
-            )
-        })?;
-        let PirlsPenalty::Dense { s_transformed, .. } = &self.penalty;
-        self.workspace
-            .assemble_sparse_penalized_hessian(x_sparse, weights, s_transformed, None)
-    }
-
-    /// LM-screen helper: evaluates a candidate β by reusing the previous
-    /// `current_eta` plus a single design-matrix matvec `X·δ`, then runs the
-    /// inverse-link only far enough to recover μ, w, z and the deviance.
-    /// No Hessian assembly, no derivative buffers, no Jeffreys logdet.
-    ///
-    /// The LM loop calls `update_with_curvature` to upgrade the screen to a
-    /// full `WorkingState` only when the screen is accepted. Rejected LM
-    /// candidates therefore skip the O(np²) curvature build entirely.
-    pub(crate) fn screen_candidate_from_direction(
-        &mut self,
-        beta: &Coefficients,
-        direction: &Array1<f64>,
-        current_eta: &LinearPredictor,
-    ) -> Result<CandidateScreen, EstimationError> {
-        // A screen is speculative and overwrites row-space scratch. Until a
-        // full accepted-state update installs a new identity, those arrays are
-        // not eligible for export.
+    /// The row quantities and the objective at `beta`: linear predictor, working
+    /// response, weights and their derivatives stay in the model for
+    /// [`WorkingModel::complete_candidate`].
+    fn evaluate_rows(&mut self, beta: &Coefficients) -> Result<CandidateRows, EstimationError> {
+        // Invalidate before touching any scratch array.  A failed candidate
+        // evaluation must never leave a key that certifies partially-updated
+        // row-space operands as belonging to the prior successful state.
         self.working_array_beta_bits.clear();
+        self.last_firth_hessian = None;
         let n = self.offset.len();
-        if self.workspace.eta_buf.len() != n {
-            self.workspace.eta_buf = Array1::zeros(n);
-        }
-        if self.workspace.delta_eta.len() != n {
-            self.workspace.delta_eta = Array1::zeros(n);
-        }
-
-        // Compute δη = X·direction once into the workspace, then assemble
-        // η_cand = η_current + δη in parallel.
-        let mut delta_eta = std::mem::take(&mut self.workspace.delta_eta);
-        // Avoid wrapping/cloning `direction` into a `Coefficients` newtype just
-        // to satisfy the &Coefficients overload — the view-based sibling
-        // performs the identical matvec without the per-LM-attempt clone.
-        self.transformed_matvec_array_into(direction, &mut delta_eta);
-        Zip::from(&mut self.workspace.eta_buf)
-            .and(current_eta.as_ref())
-            .and(&delta_eta)
-            .par_for_each(|eta, &base, &d| *eta = base + d);
-        self.workspace.delta_eta = delta_eta;
-
-        // NB: the Gamma dispersion shape is deliberately NOT re-estimated here.
-        // This screen only evaluates a *trial* β to feed the LM gain-ratio
-        // accept/reject test, whose predicted reduction comes from the gradient
-        // and Hessian built (at the current shape) by the last accepted
-        // `update_with_curvature`. Re-estimating the shape per trial — and per
-        // halving attempt — silently changes the objective the screen reports
-        // (deviance = 2·shape·Σ wᵢ dᵢ) relative to that predicted reduction, so
-        // the gain ratio compares two different objectives, every step is
-        // rejected, λ_LM runs to its ceiling, and the inner solve stalls with a
-        // large residual gradient ("LM step search exhausted"). The shape is a
-        // nuisance scale that must stay fixed within an inner Newton/LM step; it
-        // is updated once per *accepted* iterate in `update_with_curvature`
-        // (block-coordinate β | shape), exactly as mgcv holds the scale fixed
-        // through the inner P-IRLS solve. See issue #511 (regression of #359).
-        match &self.link_kind {
-            InverseLink::Mixture(_)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_) => {
-                update_glmvectors(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    &self.link_kind,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    None,
-                )?;
-            }
-            InverseLink::Standard(_) => {
-                self.likelihood.irls_update(
+        let mut eta = std::mem::take(&mut self.workspace.eta_buf);
+        size_buffer(&mut eta, n);
+        self.transformed_matvec_into(beta, &mut eta);
+        eta += &self.offset;
+        self.workspace.eta_buf = eta;
+        if !self.scale_held {
+            let estimated = self
+                .likelihood
+                .estimated_scale()
+                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            if estimated.is_some() {
+                // No mean is fitted yet, so there are no degrees of freedom to charge (#4075).
+                let scale = estimate_scale_from_eta(
+                    &self.likelihood,
                     self.y,
                     &self.workspace.eta_buf,
                     self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    None,
+                    0.0,
                 )?;
+                self.likelihood = self.likelihood.clone().with_estimated_scale(scale);
             }
+            self.scale_held = true;
         }
 
-        let deviance = self.current_deviance()?;
+        let derivatives = WorkingDerivativeBuffersMut {
+            c: &mut self.last_c,
+            d: &mut self.last_d,
+            dmu_deta: &mut self.last_dmu_deta,
+            d2mu_deta2: &mut self.last_d2mu_deta2,
+            d3mu_deta3: &mut self.last_d3mu_deta3,
+        };
+        WorkingRowRule::new(&self.likelihood, &self.link_kind)?.fill(
+            self.y,
+            &self.workspace.eta_buf,
+            self.priorweights,
+            &mut self.lastmu,
+            &mut self.lastweights,
+            &mut self.lastz,
+            Some(derivatives),
+        )?;
+        let (deviance, log_likelihood) = self.current_data_objective()?;
         let penalty_term = self.penalty.quadratic(beta.as_ref());
-        // Finiteness is a property of the (deviance, penalty) pair regardless of
-        // the family dispersion scale `k` applied later in the gain ratio, so the
-        // arithmetic screen uses the bare, unscaled `deviance + penalty_term`.
-        let arithmetic_finite = (deviance + penalty_term).is_finite()
-            && self.workspace.eta_buf.iter().all(|v| v.is_finite())
-            && self.lastmu.iter().all(|v| v.is_finite())
-            && self.lastweights.iter().all(|v| v.is_finite());
-        Ok(CandidateScreen {
+        self.last_rows = CandidateRows {
             deviance,
+            log_likelihood,
             penalty_term,
-            arithmetic_finite,
-        })
+            arithmetic_finite: (deviance + penalty_term).is_finite()
+                && array_is_finite(&self.workspace.eta_buf)
+                && array_is_finite(&self.lastmu)
+                && array_is_finite(&self.lastweights),
+        };
+        Ok(self.last_rows)
     }
 }
 
@@ -1016,7 +744,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // `/φ`), reading the SAME `self.likelihood` the weights are built from,
         // so the gain-ratio objective `k·D + penalty` is exactly consistent with
         // the k-scaled gradient/Hessian. For a Gamma smooth this is the locked
-        // shape refreshed once per inner solve (see `gamma_shape_locked`).
+        // shape refreshed once per inner solve (see `scale_held`).
         super::curvature::penalized_objective_deviance_scale(&self.likelihood)
     }
 
@@ -1025,188 +753,17 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         beta: &Coefficients,
         requested_curvature: HessianCurvatureKind,
     ) -> Result<WorkingState, EstimationError> {
-        // Invalidate before touching any scratch array.  A failed candidate
-        // evaluation must never leave a key that certifies partially-updated
-        // row-space operands as belonging to the prior successful state.
-        self.working_array_beta_bits.clear();
-        self.last_firth_hessian = None;
+        self.evaluate_rows(beta)?;
+        self.complete_candidate(beta, requested_curvature)
+    }
+
+    fn complete_candidate(
+        &mut self,
+        beta: &Coefficients,
+        requested_curvature: HessianCurvatureKind,
+    ) -> Result<WorkingState, EstimationError> {
         let n = self.offset.len();
-        if self.workspace.eta_buf.len() != n {
-            self.workspace.eta_buf = Array1::zeros(n);
-        }
-        if self.workspace.matvec_buf.len() != n {
-            self.workspace.matvec_buf = Array1::zeros(n);
-        }
-        let mut matvec_tmp = std::mem::take(&mut self.workspace.matvec_buf);
-        self.transformed_matvec_into(beta, &mut matvec_tmp);
-        self.workspace.eta_buf.assign(&self.offset);
-        self.workspace.eta_buf += &matvec_tmp;
-        self.workspace.matvec_buf = matvec_tmp;
-        let resolved_likelihood_scale = self
-            .likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-
-        // Estimate the Gamma dispersion shape once from the warm-start η and
-        // freeze it for the remainder of this inner solve. Holding the shape
-        // fixed keeps the product φ·λ constant, so the penalized argmin β̂ is a
-        // stationary target and the LM gain ratio stays consistent across trial
-        // and accepted iterates. The shape refreshes across outer iterations
-        // because a fresh model is built per inner solve. See issue #511.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        ) && !self.gamma_shape_locked
-        {
-            let shape =
-                estimate_gamma_shape_from_eta(
-                &self.likelihood.spec.link,
-                self.y,
-                &self.workspace.eta_buf,
-                self.priorweights,
-                // Warm-start seed: no converged mean model exists yet to charge
-                // edf for; the reported fit re-estimates on n₊ − edf (#4075).
-                0.0,
-            )?;
-            self.likelihood = self.likelihood.clone().with_gamma_shape(shape);
-            self.gamma_shape_locked = true;
-        }
-
-        // Estimate the Beta precision φ once from the warm-start η and freeze it
-        // for this inner solve (issue #567). φ enters the IRLS weights and the
-        // variance `Var(y)=mu(1-mu)/(1+φ)`; holding it fixed within the inner
-        // solve keeps the penalized argmin β̂ stationary (mirroring the Gamma
-        // shape lock above), and it refreshes across outer iterations as a fresh
-        // working model is built per inner solve. With φ pinned at the seed of 1
-        // the mean smooth was over-penalized / under-fit on precise data.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        ) && !self.beta_phi_locked
-        {
-            let phi =
-                estimate_beta_phi_from_eta(self.y, &self.workspace.eta_buf, self.priorweights)?;
-            self.likelihood = self.likelihood.clone().with_beta_phi(phi);
-            self.beta_phi_locked = true;
-        }
-
-        // Estimate the Tweedie dispersion φ once from the warm-start η and freeze
-        // it for this inner solve (issue #771). φ enters the IRLS weight
-        // `prior·μ^{2−p}/φ` (and so the covariance Vb = H⁻¹, giving SE ∝ √φ);
-        // holding it fixed within the inner solve keeps the product φ·λ — hence
-        // the penalized argmin β̂ — a stationary LM target (mirroring the Gamma
-        // shape and Beta φ locks above), and it refreshes across outer iterations
-        // as a fresh working model is built per inner solve.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        ) && !self.tweedie_phi_locked
-        {
-            if let ResponseFamily::Tweedie { p } = self.likelihood.spec.response {
-                let phi = estimate_tweedie_phi_from_eta(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    self.priorweights,
-                    p,
-                    // Warm-start seed; see the Gamma shape seed above.
-                    0.0,
-                )?;
-                self.likelihood = self.likelihood.clone().with_tweedie_phi(phi);
-                self.tweedie_phi_locked = true;
-            }
-        }
-
-        // Estimate the Gaussian (non-identity link) / inverse Gaussian dispersion
-        // φ once from the warm-start η and freeze it for this inner solve, exactly
-        // as the Tweedie φ above: φ scales the working weight and the score
-        // uniformly, so holding it fixed keeps φ·λ — hence β̂ — stationary.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        ) && !self.dispersion_phi_locked
-        {
-            let phi = estimate_dispersion_phi_from_eta(
-                &self.likelihood.spec.response,
-                &self.likelihood.spec.link,
-                self.y,
-                &self.workspace.eta_buf,
-                self.priorweights,
-                // Warm-start seed; see the Gamma shape seed above.
-                0.0,
-            )?;
-            self.likelihood = self.likelihood.clone().with_dispersion_phi(phi);
-            self.dispersion_phi_locked = true;
-        }
-
-        // Estimate the Negative-Binomial overdispersion `theta` once from the
-        // warm-start η and freeze it for this inner solve (issue #802). `theta`
-        // enters the working weight `W = μθ/(θ+μ)` (the NB2 Fisher information)
-        // and the working response, so holding it fixed within the inner solve
-        // keeps the penalized argmin β̂ a stationary LM target (mirroring the Beta
-        // φ lock above); it refreshes across outer iterations as a fresh working
-        // model is built per inner solve. With `theta` frozen at the seed every
-        // coefficient/η SE ignored the data's overdispersion.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                estimated: true,
-                ..
-            }
-        ) && !self.negbin_theta_locked
-        {
-            let theta =
-                estimate_negbin_theta_from_eta(self.y, &self.workspace.eta_buf, self.priorweights)?;
-            self.likelihood = self.likelihood.clone().with_negbin_theta(theta);
-            self.negbin_theta_locked = true;
-        }
-
-        let derivatives = WorkingDerivativeBuffersMut {
-            c: &mut self.last_c,
-            d: &mut self.last_d,
-            dmu_deta: &mut self.last_dmu_deta,
-            d2mu_deta2: &mut self.last_d2mu_deta2,
-            d3mu_deta3: &mut self.last_d3mu_deta3,
-        };
-        match &self.link_kind {
-            InverseLink::Mixture(_)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_) => {
-                update_glmvectors(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    &self.link_kind,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    Some(derivatives),
-                )?;
-            }
-            InverseLink::Standard(_) => {
-                self.likelihood.irls_update(
-                    self.y,
-                    &self.workspace.eta_buf,
-                    self.priorweights,
-                    &mut self.lastmu,
-                    &mut self.lastweights,
-                    &mut self.lastz,
-                    Some(derivatives),
-                )?;
-            }
-        }
+        size_buffer(&mut self.workspace.weighted_residual, n);
         let mut firth = FirthDiagnostics::Inactive;
         if self.firth_bias_reduction {
             if !self.link_kind.has_fisher_weight_jet() {
@@ -1272,7 +829,9 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             ndarray::Zip::from(&mut self.lastz)
                 .and(&eta_score)
                 .and(&self.lastweights)
-                .par_for_each(|zi, &score_i, &wi| {
+                .into_par_iter()
+                .with_min_len(PRODUCT_ROWS_PER_TASK)
+                .for_each(|(zi, &score_i, &wi)| {
                     if wi > 0.0 {
                         *zi += score_i / wi;
                     }
@@ -1284,37 +843,35 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         }
 
         let z = &self.lastz;
-        // The score's operands `XᵀWη` and `XᵀWz`, for the natural gradient
-        // scale: the score is their difference and cancels at the optimum, so
-        // the scale is built from them rather than from it (#3339). The
-        // residual buffer holds each weighted operand in turn before the score
-        // residual below overwrites it.
+        // The score's operands `XᵀWη` and `XᵀWz` set the natural gradient scale:
+        // the score is their difference and cancels at the optimum (#3339). Only
+        // their norms are read, so `XᵀWz` is `XᵀWη` less the score, not a third
+        // pass over the rows.
         ndarray::Zip::from(&mut self.workspace.weighted_residual)
             .and(&self.workspace.eta_buf)
             .and(&self.lastweights)
-            .par_for_each(|wr, &eta, &wi| {
+            .into_par_iter()
+            .with_min_len(PRODUCT_ROWS_PER_TASK)
+            .for_each(|(wr, &eta, &wi)| {
                 *wr = eta * wi;
             });
         let xt_w_eta = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
-        ndarray::Zip::from(&mut self.workspace.weighted_residual)
-            .and(z)
-            .and(&self.lastweights)
-            .par_for_each(|wr, &zi, &wi| {
-                *wr = zi * wi;
-            });
-        let xt_w_z = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
         // Single-pass score residual: W(eta - z).
         ndarray::Zip::from(&mut self.workspace.weighted_residual)
             .and(&self.workspace.eta_buf)
             .and(z)
             .and(&self.lastweights)
-            .par_for_each(|wr, &eta, &zi, &wi| {
+            .into_par_iter()
+            .with_min_len(PRODUCT_ROWS_PER_TASK)
+            .for_each(|(wr, &eta, &zi, &wi)| {
                 *wr = (eta - zi) * wi;
             });
-        let mut gradient = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
+        let gradient = self.transformed_transpose_matvec(&self.workspace.weighted_residual);
+        let xt_w_z = &xt_w_eta - &gradient;
         let s_beta = self.penalty.apply(beta.as_ref());
         let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
-        gradient += &s_beta;
+        let data_score = gradient;
+        let gradient = &data_score + &s_beta;
         let hessian_curvature = self.update_hessian_curvature_arrays(requested_curvature)?;
         self.lasthessian_curvature = hessian_curvature;
 
@@ -1322,9 +879,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // stabilization is applied only after X'WX + S has been assembled,
         // through the explicit matrix ridge below; changing individual row
         // weights would define a different likelihood surface.
-        if self.workspace.matvec_buf.len() != n {
-            self.workspace.matvec_buf = Array1::zeros(n);
-        }
+        size_buffer(&mut self.workspace.matvec_buf, n);
         self.workspace.matvec_buf.assign(&self.lasthessian_weights);
         let solver_weights = std::mem::take(&mut self.workspace.matvec_buf);
 
@@ -1336,12 +891,20 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // dense `p²`, and Firth has already paid it — its design factor is a
         // dense `n×p` and its Hessian a dense `p×p`, rebuilt every iteration —
         // so this costs nothing sparsity was still buying.
-        let (penalized_hessian, sparsehessian) = if matches!(
-            self.coordinate_design,
-            WorkingCoordinateDesign::OriginalSparseNative
-        ) && !self.firth_bias_reduction
-        {
-            let h_sparse = self.sparse_penalized_hessian(&solver_weights)?;
+        let mut state_root = None;
+        let (penalized_hessian, sparsehessian) = if let (Some(s_lambda), Some(x), false) = (
+            &self.sparse_penalty,
+            self.x_original.as_sparse(),
+            self.firth_bias_reduction,
+        ) {
+            let xtwx = x
+                .xt_diag_x_upper(&solver_weights)
+                .map_err(EstimationError::InvalidInput)?;
+            let h_sparse = add_symmetric_upper(&xtwx, s_lambda);
+            if self.keeps_state_root() {
+                let gram = gam_linalg::matrix::SymmetricMatrix::Sparse(xtwx).to_dense();
+                state_root = self.state_root(beta, &gram, &gram_column_norms(&gram), &data_score);
+            }
             let h_sparse = match hessian_curvature {
                 // `XᵀWX + S_λ` with `W ≥ 0` is SPD by construction, so a
                 // failed factorization is a defect of the assembly and is
@@ -1367,7 +930,10 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             };
             (Array2::zeros((0, 0)), Some(h_sparse))
         } else {
-            let penalized_hessian = self.penalized_hessian(&solver_weights)?;
+            let (penalized_hessian, data_gram) = self.penalized_hessian(&solver_weights)?;
+            if let Some((gram, column_norms)) = data_gram {
+                state_root = self.state_root(beta, &gram, &column_norms, &data_score);
+            }
             // Asymmetry within the assembly's rounding is arithmetic: `n` row
             // products and `p²` penalty and conjugation products at the matrix's
             // own scale, the objective band's accounting. An absolute `1e-8`
@@ -1409,13 +975,11 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // so the PIRLS fixed point, `penalty_term` and the gradient expand the
         // same `H = XᵀWX + S_λ` that drives log|H| and the implicit-gradient
         // correction.
-        let (deviance, log_likelihood) = self.current_data_objective()?;
-
-        let penalty_term = self.penalty.quadratic(beta.as_ref());
-        self.last_penalty_term = penalty_term;
+        let rows = self.last_rows;
 
         self.working_array_beta_bits
             .extend(beta.as_ref().iter().map(|value| value.to_bits()));
+        self.state_root = state_root.map(|root| (self.working_array_beta_bits.clone(), root));
 
         Ok(WorkingState {
             eta: LinearPredictor::new(std::mem::replace(
@@ -1428,57 +992,28 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                 None => gam_linalg::matrix::SymmetricMatrix::Dense(penalized_hessian),
             },
 
-            log_likelihood,
-            deviance,
-            deviance_magnitude: deviance.abs(),
-            penalty_term,
+            log_likelihood: rows.log_likelihood,
+            deviance: rows.deviance,
+            deviance_magnitude: rows.deviance.abs(),
+            penalty_term: rows.penalty_term,
             firth,
             hessian_curvature,
             gradient_natural_scale,
         })
     }
 
-    fn update_candidate(
+    fn evaluate_candidate(
         &mut self,
         beta: &Coefficients,
-        curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
-        // The LM line-search candidate MUST be built with the SAME objective the
-        // accepted state and `current_penalized` use — i.e. with Firth active
-        // when `firth_bias_reduction` is set. Previously this method transiently
-        // disabled Firth while building the candidate, so the candidate's
-        // `WorkingState.firth` came back `Inactive` and
-        // `CandidateEvaluation::penalized_objective` dropped the `−2·½log|XᵀWX|`
-        // Jeffreys term for the candidate while `current_penalized` (built with
-        // Firth) kept it. The line search then compared a Firth objective against
-        // a non-Firth one, and — because the accepted state IS the candidate
-        // state (`final_state = accepted_state`) and convergence is certified on
-        // `accepted_state.gradient` — the inner solve converged on the ordinary
-        // penalized-MLE stationarity `∇(−ℓ+½βᵀSβ)=0` instead of the
-        // Firth-penalized stationarity `∇(−ℓ+½βᵀSβ)−∇Φ=0`. The returned β̂ then
-        // sat at the WRONG mode, breaking the outer LAML envelope identity
-        // (the dense path carries no KKT-residual correction), so the analytic
-        // smoothing-selection gradient disagreed with the finite difference of
-        // the cost for every Firth fit routed through the LM line search
-        // (gam#1821). Keep Firth active for the candidate so the whole line
-        // search optimizes one coherent Firth-penalized objective.
-        self.update_with_curvature(beta, curvature)
-    }
-
-    fn screen_candidate(
-        &mut self,
-        beta: &Coefficients,
-        direction: &Array1<f64>,
-        current_eta: &LinearPredictor,
         curvature: HessianCurvatureKind,
     ) -> Result<CandidateEvaluation, EstimationError> {
+        // The Jeffreys term of the Firth objective needs the full state.
         if self.firth_bias_reduction {
             return self
                 .update_candidate(beta, curvature)
                 .map(CandidateEvaluation::Full);
         }
-        self.screen_candidate_from_direction(beta, direction, current_eta)
-            .map(CandidateEvaluation::Screen)
+        self.evaluate_rows(beta).map(CandidateEvaluation::Rows)
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
@@ -1494,19 +1029,6 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         regularized_hessian: &Array2<f64>,
         direction_out: &mut Array1<f64>,
     ) -> Result<(), EstimationError> {
-        // `screen_candidate` evaluates Firth candidates through the full
-        // mutable working model.  If such a candidate is rejected, the loop
-        // intentionally retains `beta`/`state`, but the model's row scratch
-        // belongs to the rejected point.  Rehydrate the exact authoritative
-        // state before constructing A and q for min ||A d + q||.  Without this
-        // state-locality repair, an LM retry combined A(candidate), q(candidate),
-        // and beta/state(current), so it was not a Newton or Fisher-scoring step
-        // for any objective.
-        self.refresh_working_arrays_for_state(beta, state, "square-root operand")?;
-        let stabilizing_floor = lm_d2
-            .iter()
-            .map(|&scale| loop_lambda * scale)
-            .fold(f64::INFINITY, f64::min);
         // Firth scoring is itself defined by the adjusted working residual.
         // Forming X'W(eta-z*) before solving discards digits whenever the
         // Jeffreys score cancels the ordinary score, even when the penalty is
@@ -1516,12 +1038,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // noncanonical curvature is not the curvature of the Firth working
         // residual (even when every realized row weight happens to be
         // positive), so it retains the assembled dense solve.
-        if augmented_root_represents_working_system(
-            state.hessian_curvature,
-            self.firth_bias_reduction,
-            self.penalty.requires_root_solve(stabilizing_floor),
-            &self.lasthessian_weights,
-        ) {
+        if self.prepare_root_solve(beta, state, "square-root operand")? {
             let firth_hessian = if self.firth_bias_reduction {
                 Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
                     EstimationError::InvalidInput(
@@ -1598,13 +1115,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         beta: &Coefficients,
         state: &WorkingState,
     ) -> Result<Option<f64>, EstimationError> {
-        self.refresh_working_arrays_for_state(beta, state, "decrement")?;
-        if !augmented_root_represents_working_system(
-            state.hessian_curvature,
-            self.firth_bias_reduction,
-            self.penalty.requires_root_solve(0.0),
-            &self.lasthessian_weights,
-        ) {
+        if !self.prepare_root_solve(beta, state, "decrement")? {
             return Ok(None);
         }
         let mut direction = Array1::<f64>::zeros(state.gradient.len());

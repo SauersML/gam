@@ -4,9 +4,8 @@ name: p-value calibration
 # (bench/pvalue_calibration) on a fresh release wheel. The job summary is the
 # plan's report.md, and the records are uploaded as an artifact. This is how
 # the p-values main publishes are checked for nominal size under their null,
-# beside pyGAM's: smooth, random-effect and ridged-slope rows of summary(), and
-# smooth_significance(). Conservative is a failure here just as
-# anti-conservative is. Without this workflow the harness had no runner (its
+# beside pyGAM's: smooth, random-effect and ridged-slope rows of summary().
+# Conservative is a failure here just as anti-conservative is. Without this workflow the harness had no runner (its
 # only reference was the disabled python-contracts.yml), and the committed
 # baseline behind docs/pvalues.md measured tests main no longer shipped
 # (gam#3722).
@@ -19,7 +18,7 @@ name: p-value calibration
 # job could only ever be green and the harness would still measure nothing.
 # `quick` regenerates the committed baseline; commit its output and regenerate
 # the docs table with bench.pvalue_calibration.report.
-# pyGAM comes from bench/pygam_compare/requirements.txt (bench-only; never a
+# pyGAM comes from bench/requirements.txt (bench-only; never a
 # runtime dependency of gamfit).
 
 on:
@@ -63,8 +62,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          # build.rs human-author gate needs the real last build.rs editor.
-          fetch-depth: 0
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Setup Rust CI
         uses: ./.github/actions/setup-rust-ci
@@ -86,7 +84,7 @@ jobs:
           python -m pip install --force-reinstall dist/*.whl
 
       - name: Install bench-only requirements (pyGAM)
-        run: python -m pip install -r bench/pygam_compare/requirements.txt
+        run: python -m pip install -r bench/requirements.txt
 
       - name: Run plan
         shell: bash

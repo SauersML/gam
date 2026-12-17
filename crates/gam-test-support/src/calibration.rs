@@ -1,228 +1,17 @@
-//! Standing simulation-based-calibration (SBC) harness (issue #1891).
+//! Verdicts for simulated calibration checks, and the registry of the uncertainty
+//! surfaces they audit (issue #1891).
 //!
-//! The library's core value proposition is *calibrated* uncertainty. The
-//! open #1869–#1878 bug cluster showed that miscalibration keeps being caught
-//! one instance at a time by ad-hoc bug-hunts. This module is the reusable core
-//! of a standing gate that converts that recurring genus into a permanent
-//! invariant.
-//!
-//! The mechanism is Simulation-Based Calibration (Talts, Betancourt, Simpson,
-//! Vehtari, Gelman, 2018, arXiv:1804.06788). For a *correctly* calibrated
-//! posterior the following procedure produces ranks that are exactly uniform:
-//!
-//! 1. Draw a true parameter from the prior, `θ ~ π(θ)`.
-//! 2. Simulate data from the likelihood, `y ~ p(y | θ)`.
-//! 3. Fit and draw `L` posterior samples, `θ*_1..θ*_L ~ p(θ | y)`.
-//! 4. Record the rank of the truth among the posterior samples,
-//!    `r = #{ l : θ*_l < θ } ∈ {0, …, L}`.
-//!
-//! Over many replications, `r` must be uniform on `{0, …, L}`; any departure is
-//! evidence of a miscalibrated posterior (over-/under-dispersed, biased, or
-//! shape-wrong — the class coverage-at-three-levels misses). This module owns
-//! (a) the generic draw→simulate→fit→rank loop over an [`SbcModel`], (b) the
-//! rank primitive, and (c) a chi-square uniformity verdict with a principled
-//! fixed false-positive rate.
-//!
-//! The first live consumer is the analytically-calibrated conjugate Gaussian
-//! model ([`ConjugateGaussianModel`]), whose closed-form posterior makes SBC
-//! ranks *provably* uniform — so the module's own tests are a real end-to-end
-//! run (not a fabricated rank sequence), and a planted-miscalibration variant
-//! (a deliberately over-confident posterior) is required to *fail* the gate,
-//! which proves the rank + uniformity logic has teeth.
+//! A coverage check draws a truth from the model's own prior, simulates, fits, and
+//! counts how often the reported interval contains the truth. Under correct
+//! calibration the hit count is `Binomial(R, c)`, so the verdict asks whether the
+//! nominal level lies in the Wilson score interval of the observed proportion at a
+//! fixed false-positive rate. Both tails fail: over-coverage is as much a
+//! miscalibration as under-coverage (#3534).
 
 use gam_math::probability::chi_square_quantile;
 use ndarray::{ArrayView1, ArrayView2};
 
-/// Posterior draws per SBC replication.
-///
-/// One less than a round power of ten so the reachable rank set `{0, …, L}` has
-/// exactly `L + 1 = 100` outcomes, which partitions evenly into the decile bins
-/// of the uniformity verdict (no ragged final bin biasing the chi-square).
-pub const SBC_POSTERIOR_DRAWS_PER_REP: usize = 99;
-
-/// Rank-histogram bin count for the uniformity verdict.
-///
-/// Deciles evenly partition the 100 reachable ranks and are the coarsest
-/// symmetric partition that still resolves the two-tailed pile-up produced by an
-/// over-dispersed or under-dispersed posterior.
-pub const SBC_BINS: usize = 10;
-
-/// Replications per SBC gate.
-///
-/// Chosen so each of the [`SBC_BINS`] bins has an expected count of
-/// `SBC_REPLICATIONS / SBC_BINS = 100` under the uniform null — twenty times the
-/// conventional five-per-cell minimum for the chi-square approximation, so the
-/// planted-miscalibration control trips far above the critical value while the
-/// correctly-calibrated reference sits far below it.
-pub const SBC_REPLICATIONS: usize = 1000;
-
-/// A posterior-sampling model auditable by [`run_sbc`].
-///
-/// The trait draws the prior, then — from a prior draw — simulates data and
-/// returns samples from the *fitted* posterior for the same scalar parameter.
-/// Bundling "simulate" and "fit" is deliberate: a miscalibrated fit is exactly
-/// the defect SBC exists to catch, so the fit lives inside the object under test
-/// rather than in the harness.
-pub trait SbcModel {
-    /// Draw one true parameter value from the prior `π(θ)`.
-    fn draw_prior(&self, rng: &mut CalibrationRng) -> f64;
-
-    /// Simulate `y ~ p(y | truth)`, fit, and return `n_draws` samples from the
-    /// fitted posterior `p(θ | y)` for the scalar parameter.
-    fn simulate_and_posterior_draws(
-        &self,
-        truth: f64,
-        n_draws: usize,
-        rng: &mut CalibrationRng,
-    ) -> Vec<f64>;
-}
-
-/// Rank of `truth` among `posterior_draws`: the count of draws strictly below
-/// it, an integer in `{0, …, posterior_draws.len()}`. For a continuous
-/// posterior ties occur with probability zero, so the strict comparison is the
-/// canonical SBC rank statistic.
-pub fn sbc_rank(truth: f64, posterior_draws: &[f64]) -> usize {
-    posterior_draws.iter().filter(|&&draw| draw < truth).count()
-}
-
-/// Run the full SBC loop and return one rank per replication.
-///
-/// The returned ranks each lie in `{0, …, posterior_draws_per_rep}`. A single
-/// deterministic RNG stream threads prior draws, simulation, and posterior
-/// sampling so the whole gate is reproducible from `seed` (the harness is a
-/// replicate-null consumer and inherits the repo determinism requirement).
-pub fn run_sbc<M: SbcModel>(
-    model: &M,
-    seed: u64,
-    replications: usize,
-    posterior_draws_per_rep: usize,
-) -> Vec<usize> {
-    let mut rng = CalibrationRng::new(seed);
-    (0..replications)
-        .map(|_| {
-            let truth = model.draw_prior(&mut rng);
-            let posterior =
-                model.simulate_and_posterior_draws(truth, posterior_draws_per_rep, &mut rng);
-            assert_eq!(posterior.len(), posterior_draws_per_rep);
-            sbc_rank(truth, &posterior)
-        })
-        .collect()
-}
-
-/// Verdict of the chi-square uniformity test on an SBC rank histogram.
-#[derive(Clone, Debug)]
-pub struct SbcUniformityVerdict {
-    /// Rank-histogram bin counts (length `bins`).
-    pub counts: Vec<usize>,
-    /// Pearson chi-square statistic against the uniform null.
-    pub chi_square: f64,
-    /// Fixed critical value at a 1% false-positive rate.
-    pub critical_value: f64,
-    /// `true` iff `chi_square <= critical_value`.
-    pub passed: bool,
-}
-
-/// Bin SBC ranks into `bins` equal-width cells and test uniformity by Pearson
-/// chi-square against a fixed critical value.
-///
-/// Under the SBC null the rank is uniform on the `L + 1` reachable ranks
-/// `{0, …, L}` (`L = posterior_draws_per_rep`), so the null probability of a
-/// bin is the fraction of reachable ranks that map into it — NOT `1 / bins`
-/// unless `bins` divides `L + 1` exactly. Expected counts are therefore
-/// computed per bin from the number of reachable ranks it receives; with
-/// `L = 2` and two bins the null is `(2/3, 1/3)`, and using `(1/2, 1/2)`
-/// would misfire in both directions.
-///
-/// The critical value is the Laurent–Massart (2000) upper tail bound for a
-/// chi-square with `bins - 1` degrees of freedom:
-/// `k + 2·√(k·x) + 2·x` with `x = ln(100)`, which bounds
-/// `P(χ²_k ≥ value) ≤ e^{-x} = 0.01`. This is a principled fixed 1%
-/// false-positive rate for a standing gate, not a tuned threshold. Unequal
-/// bin probabilities do not change the null distribution: Pearson's statistic
-/// is asymptotically `χ²_{bins-1}` for any fixed positive cell probabilities.
-///
-/// # Panics
-/// Panics if `bins < 2`, if `bins` exceeds the `L + 1` reachable ranks (some
-/// bin would have null probability zero), or if any rank exceeds
-/// `posterior_draws_per_rep` (which would mean the caller mixed histograms of
-/// different resolutions).
-pub fn audit_sbc_uniformity(
-    ranks: &[usize],
-    posterior_draws_per_rep: usize,
-    bins: usize,
-) -> SbcUniformityVerdict {
-    assert!(bins > 1, "uniformity test needs at least two bins");
-    assert!(!ranks.is_empty(), "SBC produced no ranks");
-    let reachable_ranks = posterior_draws_per_rep + 1;
-    assert!(
-        bins <= reachable_ranks,
-        "{bins} bins over {reachable_ranks} reachable ranks leaves an unreachable bin"
-    );
-    let mut counts = vec![0usize; bins];
-    for &rank in ranks {
-        assert!(
-            rank <= posterior_draws_per_rep,
-            "rank {rank} exceeds posterior draw count {posterior_draws_per_rep}"
-        );
-        // Equal-width binning of the reachable rank set {0, …, L} into `bins`
-        // cells: bin = floor(rank · bins / (L + 1)), clamped to the last cell.
-        let bin = (rank * bins / reachable_ranks).min(bins - 1);
-        counts[bin] += 1;
-    }
-
-    // Reachable ranks landing in bin `b`: rank r maps to floor(r·bins/(L+1)),
-    // so bin b holds r ∈ [⌈b(L+1)/bins⌉, ⌈(b+1)(L+1)/bins⌉). The expected
-    // count is the total scaled by that bin's share of the reachable ranks.
-    let bin_lower = |b: usize| (b * reachable_ranks).div_ceil(bins);
-    let chi_square = counts
-        .iter()
-        .enumerate()
-        .map(|(b, &count)| {
-            let ranks_in_bin = (bin_lower(b + 1) - bin_lower(b)) as f64;
-            let expected = ranks.len() as f64 * ranks_in_bin / reachable_ranks as f64;
-            let residual = count as f64 - expected;
-            residual * residual / expected
-        })
-        .sum::<f64>();
-
-    let degrees = (bins - 1) as f64;
-    let x = 100.0_f64.ln();
-    let critical_value = degrees + 2.0 * (degrees * x).sqrt() + 2.0 * x;
-
-    SbcUniformityVerdict {
-        counts,
-        chi_square,
-        critical_value,
-        passed: chi_square <= critical_value,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Coverage-sweep mode (issue #1891, audit mode 1).
-//
-// SBC rank uniformity (above) audits *posterior* surfaces. The complementary
-// mode audits *interval* surfaces — Wald/delta intervals, credible bands,
-// predictive intervals, and (via a 0/1 "reject" indicator) test-size curves.
-// The primitive is empirical coverage: over many planted-truth replications,
-// what fraction of the nominal-`c` intervals actually contain the truth?
-//
-// The tolerance is NOT a magic bound. Under correct calibration the hit count
-// is `Binomial(R, c)`, so the acceptance region is the (1 − α) binomial
-// confidence interval for the coverage proportion — the Wilson score interval,
-// the standard interval-for-a-proportion, evaluated at the same fixed 1%
-// false-positive rate the SBC verdict uses. A surface is anti-conservative (the
-// #1870/#1871/#1878 failure signature) when the nominal level sits ABOVE the
-// whole CI and conservative when it sits BELOW it. Both tails gate: the truth is
-// drawn from the model's own prior (or the data from an exact null), so a
-// correct surface covers at exactly its nominal level and over-coverage is as
-// much a miscalibration as under-coverage (#3534). The Wilson interval is
-// two-sided at `COVERAGE_FALSE_POSITIVE_RATE`, so gating both tails keeps the
-// per-level false-positive rate at exactly that constant.
-// ---------------------------------------------------------------------------
-
-/// Fixed false-positive rate for the coverage verdict — the same 1% the SBC
-/// uniformity gate uses, so both audit modes share one calibrated error budget
-/// rather than two independently tuned thresholds.
+/// Two-sided false-positive rate of the coverage verdict at each nominal level.
 pub const COVERAGE_FALSE_POSITIVE_RATE: f64 = 0.01;
 
 /// Replications per coverage gate.
@@ -238,61 +27,9 @@ pub const COVERAGE_REPLICATIONS: usize = 2000;
 /// `α ∈ {0.2, 0.1, 0.05}` by registering the rejection indicator as the "miss".
 pub const COVERAGE_NOMINAL_LEVELS: [f64; 3] = [0.80, 0.90, 0.95];
 
-/// Rational-approximation inverse standard-normal CDF (Acklam's algorithm).
-///
-/// Accurate to ~1.15e-9 in absolute error over `p ∈ (0, 1)` — far tighter than
-/// any coverage tolerance here — so a consumer can build an exact-level interval
-/// `μ ± Φ⁻¹((1+c)/2)·σ` without hardcoding per-level z magic numbers. Not a
-/// tuned bound: a fixed published approximation to a fixed function.
+/// `Φ⁻¹(p)` for `p` inside `(0, 1)`.
 pub fn standard_normal_quantile(p: f64) -> f64 {
-    assert!(p > 0.0 && p < 1.0, "quantile argument must be in (0, 1)");
-    // Coefficients (Acklam 2003).
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_690e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-    // Break-points of the central region.
-    const P_LOW: f64 = 0.024_25;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    }
+    gam_math::probability::standard_normal_quantile(p).expect("quantile argument in (0, 1)")
 }
 
 /// Whether an interval surface's empirical coverage is statistically consistent
@@ -489,129 +226,6 @@ pub fn audit_replicate_coverage(per_replicate: &[f64], nominal: f64) -> Replicat
     }
 }
 
-/// An interval-emitting surface auditable by [`run_coverage`].
-///
-/// Draws a truth from the prior, then simulates data, fits, and returns the
-/// `(lower, upper)` interval the surface reports at nominal level `c`. As with
-/// [`SbcModel`], simulate+fit+extract live inside the object under test so a
-/// miscalibrated fit is exercised, not bypassed.
-pub trait CoverageModel {
-    /// Draw one true parameter value from the prior `π(θ)`.
-    fn draw_prior(&self, rng: &mut CalibrationRng) -> f64;
-
-    /// Simulate `y ~ p(y | truth)`, fit, and return the surface's `(lower,
-    /// upper)` interval at nominal coverage `level ∈ (0, 1)`.
-    fn simulate_and_interval(&self, truth: f64, level: f64, rng: &mut CalibrationRng)
-    -> (f64, f64);
-}
-
-/// Run the coverage loop at one nominal level and return the hit count (the
-/// number of replications whose interval contained the truth). A single
-/// deterministic RNG stream threads every replication so the gate reproduces
-/// from `seed`.
-pub fn run_coverage<M: CoverageModel>(
-    model: &M,
-    seed: u64,
-    replications: usize,
-    level: f64,
-) -> usize {
-    let mut rng = CalibrationRng::new(seed);
-    (0..replications)
-        .filter(|_| {
-            let truth = model.draw_prior(&mut rng);
-            let (lo, hi) = model.simulate_and_interval(truth, level, &mut rng);
-            lo <= truth && truth <= hi
-        })
-        .count()
-}
-
-/// Conjugate normal-normal location model: the first live SBC consumer.
-///
-/// Prior `θ ~ Normal(prior_mean, prior_sd²)`, likelihood
-/// `y_i ~ Normal(θ, obs_sd²)` for `n_obs` observations with `obs_sd` known. The
-/// posterior is available in closed form, so SBC ranks are provably uniform when
-/// [`posterior_sd_scale`](Self::posterior_sd_scale) is `1.0`. Setting the scale
-/// away from `1.0` plants a miscalibration (over-confident below `1.0`,
-/// over-dispersed above) that SBC must detect. The same closed form gives an
-/// exact credible interval, so the model is also the first [`CoverageModel`]
-/// consumer: at scale `1.0` its intervals cover at nominal, a narrowed scale
-/// under-covers and a widened scale over-covers (the anti-conservative and
-/// conservative signatures the two-sided coverage gate must both catch).
-#[derive(Clone, Copy, Debug)]
-pub struct ConjugateGaussianModel {
-    /// Prior mean `μ₀`.
-    pub prior_mean: f64,
-    /// Prior standard deviation `τ` (`> 0`).
-    pub prior_sd: f64,
-    /// Known observation standard deviation `σ` (`> 0`).
-    pub obs_sd: f64,
-    /// Number of simulated observations per replication.
-    pub n_obs: usize,
-    /// Multiplier on the true posterior standard deviation. `1.0` is the exact
-    /// conjugate posterior; other values plant a deliberate miscalibration.
-    pub posterior_sd_scale: f64,
-}
-
-impl ConjugateGaussianModel {
-    /// The exact conjugate posterior `(mean, sd)` for the parameter given the
-    /// simulated sufficient statistic `sum_y = Σ yᵢ`.
-    fn posterior_mean_sd(&self, sum_y: f64) -> (f64, f64) {
-        let prior_precision = self.prior_sd.powi(-2);
-        let data_precision = self.n_obs as f64 * self.obs_sd.powi(-2);
-        let posterior_precision = prior_precision + data_precision;
-        let posterior_var = 1.0 / posterior_precision;
-        let posterior_mean =
-            posterior_var * (self.prior_mean * prior_precision + sum_y * self.obs_sd.powi(-2));
-        (posterior_mean, posterior_var.sqrt())
-    }
-}
-
-impl SbcModel for ConjugateGaussianModel {
-    fn draw_prior(&self, rng: &mut CalibrationRng) -> f64 {
-        self.prior_mean + self.prior_sd * rng.standard_normal()
-    }
-
-    fn simulate_and_posterior_draws(
-        &self,
-        truth: f64,
-        n_draws: usize,
-        rng: &mut CalibrationRng,
-    ) -> Vec<f64> {
-        let sum_y = (0..self.n_obs)
-            .map(|_| truth + self.obs_sd * rng.standard_normal())
-            .sum::<f64>();
-        let (posterior_mean, posterior_sd) = self.posterior_mean_sd(sum_y);
-        let sampling_sd = posterior_sd * self.posterior_sd_scale;
-        (0..n_draws)
-            .map(|_| posterior_mean + sampling_sd * rng.standard_normal())
-            .collect()
-    }
-}
-
-impl CoverageModel for ConjugateGaussianModel {
-    fn draw_prior(&self, rng: &mut CalibrationRng) -> f64 {
-        self.prior_mean + self.prior_sd * rng.standard_normal()
-    }
-
-    fn simulate_and_interval(
-        &self,
-        truth: f64,
-        level: f64,
-        rng: &mut CalibrationRng,
-    ) -> (f64, f64) {
-        let sum_y = (0..self.n_obs)
-            .map(|_| truth + self.obs_sd * rng.standard_normal())
-            .sum::<f64>();
-        let (posterior_mean, posterior_sd) = self.posterior_mean_sd(sum_y);
-        // Exact equal-tailed credible interval at `level`, scaled by the planted
-        // miscalibration factor: at scale 1.0 it is the true posterior interval
-        // (covers at nominal); a narrowed scale under-covers.
-        let half_width =
-            standard_normal_quantile(0.5 + level / 2.0) * posterior_sd * self.posterior_sd_scale;
-        (posterior_mean - half_width, posterior_mean + half_width)
-    }
-}
-
 /// Small deterministic RNG for the calibration harness.
 ///
 /// A PCG-family 64-bit linear-congruential engine with Box–Muller normals. The
@@ -656,8 +270,7 @@ impl CalibrationRng {
 // ---------------------------------------------------------------------------
 // UQ-surface registry + completeness contract (issue #1891).
 //
-// The two primitives above — SBC rank uniformity and the coverage sweep — are
-// the audit *engine*. The registry is the *contract*: every uncertainty-bearing
+// The verdicts above are the audit; the registry is the *contract*: every uncertainty-bearing
 // surface the library exposes is enumerated here, tagged with the audit mode
 // that gates it and the gate test that exercises it. A public result-payload
 // field carrying an SE, an interval bound, a p-value, or a certificate that maps
@@ -668,8 +281,8 @@ impl CalibrationRng {
 // The registry TYPES live here (generic, dependency-light). The concrete
 // registry rows and the exhaustive payload field-walk live in the calibration
 // test suite (`tests/quality/calibration/`), which is the only layer that can
-// name the upper-crate payload structs (`PredictUncertaintyResult`, the ALO /
-// conformal / model-comparison / ρ-posterior results).
+// name the upper-crate payload structs (`PosteriorPrediction`, the ALO /
+// conformal / model-comparison results).
 // ---------------------------------------------------------------------------
 
 /// The statistical kind of an uncertainty surface. Selects the audit mode and
@@ -692,8 +305,7 @@ pub enum SurfaceKind {
     /// Frequentist test p-value; audited as a type-I size curve under a
     /// simulated null (#1872 post-selection LR, #1873 Bartlett/Lawley).
     TestPValue,
-    /// Posterior-sample surface audited by SBC rank uniformity (NUTS,
-    /// ρ-posterior #1810, Polya-Gamma).
+    /// Posterior draws, audited by the rank of the true value among them.
     PosteriorSample,
 }
 
@@ -701,13 +313,14 @@ pub enum SurfaceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditMode {
     /// Empirical coverage vs nominal at [`COVERAGE_NOMINAL_LEVELS`]
-    /// (`run_coverage` + `audit_coverage`); both tails gate.
+    /// ([`audit_coverage`]); both tails gate.
     CoverageSweep,
     /// Type-I size curve at `α ∈ {0.01, 0.05, 0.10}` under a simulated null; an
     /// empirical size away from `α` beyond MC error (either side) gates.
     TestSizeCurve,
-    /// SBC rank-uniformity histogram (`run_sbc` + `audit_sbc_uniformity`).
-    SbcRankUniformity,
+    /// The true value's rank among its posterior draws, uniform when parameters come from
+    /// the prior and responses from the model.
+    RankUniformity,
 }
 
 /// One registered uncertainty surface: a row of the #1891 completeness contract.
@@ -794,11 +407,8 @@ pub fn assert_registry_covers_fields(fields: &[FieldAudit], registry: &[Calibrat
     );
 }
 
-/// Assert every registered target is exercised by a named gate and, for the
-/// posterior kinds, routed to the SBC audit mode (a `PosteriorSample` audited by
-/// a coverage sweep would silently miss the shape miscalibration SBC exists to
-/// catch). This is the registry's internal consistency check, complementary to
-/// the field-coverage lint.
+/// Assert that registered names are unique, that every target names a gate, and that its
+/// audit mode fits its kind: a size curve for a p-value, a coverage sweep otherwise.
 pub fn assert_registry_well_formed(registry: &[CalibrationTarget]) {
     let mut problems = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -813,14 +423,6 @@ pub fn assert_registry_well_formed(registry: &[CalibrationTarget]) {
             ));
         }
         let mode_ok = match t.kind {
-            // SBC rank uniformity is the ideal posterior audit (it sees shape
-            // miscalibration a 3-level coverage sweep misses), but a posterior
-            // surface consumed only through a derived band may be legitimately
-            // gated by that band's coverage until a bespoke SBC gate exists —
-            // both are accepted, a test-size or interval mode is not.
-            SurfaceKind::PosteriorSample => {
-                t.mode == AuditMode::SbcRankUniformity || t.mode == AuditMode::CoverageSweep
-            }
             SurfaceKind::TestPValue => t.mode == AuditMode::TestSizeCurve,
             _ => t.mode == AuditMode::CoverageSweep,
         };
@@ -922,180 +524,9 @@ pub fn audit_across_function_coverage(
 #[cfg(test)]
 mod tests {
     use super::{
-        AuditMode, CalibrationTarget, FieldAudit, FieldDisposition, SurfaceKind,
+        AuditMode, CalibrationRng, CalibrationTarget, FieldAudit, FieldDisposition, SurfaceKind,
         assert_registry_covers_fields, assert_registry_well_formed,
     };
-    use super::{
-        CalibrationRng, ConjugateGaussianModel, SBC_BINS, SBC_POSTERIOR_DRAWS_PER_REP,
-        SBC_REPLICATIONS, audit_sbc_uniformity, run_sbc, sbc_rank,
-    };
-
-    /// A fixed, reproducible seed for the calibrated reference run.
-    const REFERENCE_SEED: u64 = 0x1891_5BC_C0DE;
-    /// A distinct fixed seed for the planted-miscalibration control.
-    const PLANTED_SEED: u64 = 0x1891_DEAD_5BC;
-
-    fn conjugate_model(posterior_sd_scale: f64) -> ConjugateGaussianModel {
-        ConjugateGaussianModel {
-            prior_mean: 0.0,
-            prior_sd: 2.0,
-            obs_sd: 1.0,
-            n_obs: 8,
-            posterior_sd_scale,
-        }
-    }
-
-    #[test]
-    fn sbc_rank_counts_draws_strictly_below_truth() {
-        // Direct primitive check: three of the five draws are below 0.5.
-        let draws = [-1.0, 0.0, 0.25, 0.75, 2.0];
-        assert_eq!(sbc_rank(0.5, &draws), 3);
-        // Truth below every draw -> rank 0; above every draw -> rank == len.
-        assert_eq!(sbc_rank(-5.0, &draws), 0);
-        assert_eq!(sbc_rank(5.0, &draws), draws.len());
-    }
-
-    #[test]
-    fn calibrated_conjugate_gaussian_passes_sbc_uniformity() {
-        // Real end-to-end SBC: prior -> simulate -> closed-form posterior draws
-        // -> rank -> uniformity. The exact conjugate posterior makes ranks
-        // provably uniform, so this passes with a wide margin.
-        let model = conjugate_model(1.0);
-        let ranks = run_sbc(
-            &model,
-            REFERENCE_SEED,
-            SBC_REPLICATIONS,
-            SBC_POSTERIOR_DRAWS_PER_REP,
-        );
-        assert_eq!(ranks.len(), SBC_REPLICATIONS);
-        let verdict = audit_sbc_uniformity(&ranks, SBC_POSTERIOR_DRAWS_PER_REP, SBC_BINS);
-        assert!(
-            verdict.passed,
-            "correctly-calibrated conjugate Gaussian must pass SBC uniformity: \
-             chi_square={:.3} > critical_value={:.3}, counts={:?}",
-            verdict.chi_square, verdict.critical_value, verdict.counts
-        );
-    }
-
-    #[test]
-    fn overconfident_posterior_fails_sbc_uniformity() {
-        // Teeth: the identical loop with a posterior standard deviation halved
-        // (posterior_sd_scale = 0.5) is over-confident, so the true parameter
-        // repeatedly lands in the posterior tails and ranks pile up at both
-        // extremes. SBC must reject it. A bug that made the rank or uniformity
-        // logic vacuous would let this through.
-        let model = conjugate_model(0.5);
-        let ranks = run_sbc(
-            &model,
-            PLANTED_SEED,
-            SBC_REPLICATIONS,
-            SBC_POSTERIOR_DRAWS_PER_REP,
-        );
-        let verdict = audit_sbc_uniformity(&ranks, SBC_POSTERIOR_DRAWS_PER_REP, SBC_BINS);
-        assert!(
-            !verdict.passed,
-            "over-confident posterior must fail SBC uniformity but passed: \
-             chi_square={:.3} <= critical_value={:.3}, counts={:?}",
-            verdict.chi_square, verdict.critical_value, verdict.counts
-        );
-        // The failure signature is two-tailed pile-up, not a middle bulge:
-        // the extreme bins each hold more than the uniform expectation.
-        let expected = SBC_REPLICATIONS as f64 / SBC_BINS as f64;
-        assert!(
-            verdict.counts[0] as f64 > expected && verdict.counts[SBC_BINS - 1] as f64 > expected,
-            "over-confident posterior should overfill the extreme rank bins: counts={:?}",
-            verdict.counts
-        );
-    }
-
-    #[test]
-    fn overdispersed_posterior_fails_sbc_uniformity() {
-        // The complementary teeth check: an over-dispersed posterior
-        // (posterior_sd_scale = 2.0) piles ranks in the centre and must also be
-        // rejected, so the gate is not one-sided.
-        let model = conjugate_model(2.0);
-        let ranks = run_sbc(
-            &model,
-            PLANTED_SEED,
-            SBC_REPLICATIONS,
-            SBC_POSTERIOR_DRAWS_PER_REP,
-        );
-        let verdict = audit_sbc_uniformity(&ranks, SBC_POSTERIOR_DRAWS_PER_REP, SBC_BINS);
-        assert!(
-            !verdict.passed,
-            "over-dispersed posterior must fail SBC uniformity but passed: \
-             chi_square={:.3} <= critical_value={:.3}, counts={:?}",
-            verdict.chi_square, verdict.critical_value, verdict.counts
-        );
-    }
-
-    #[test]
-    fn nondivisible_rank_bins_use_reachable_rank_null_probabilities() {
-        // L = 2 posterior draws per rep gives 3 reachable ranks {0, 1, 2};
-        // two bins split them 2:1 (ranks {0,1} vs {2}), so the null is
-        // (2/3, 1/3). A perfectly uniform rank histogram lands 2:1 across the
-        // bins and MUST pass — under the old equal-expected-count null it
-        // scored chi-square ≈ 22 against a critical value ≈ 14.5 and failed.
-        let mut ranks = Vec::new();
-        for _ in 0..67 {
-            ranks.push(0);
-            ranks.push(2);
-        }
-        for _ in 0..66 {
-            ranks.push(1);
-        }
-        let uniform = audit_sbc_uniformity(&ranks, 2, 2);
-        assert_eq!(uniform.counts, vec![133, 67]);
-        assert!(
-            uniform.passed,
-            "uniform ranks over a non-divisible bin layout must pass: \
-             chi_square={:.3} > critical_value={:.3}",
-            uniform.chi_square, uniform.critical_value
-        );
-
-        // Conversely, equal bin COUNTS (100/100) are far from rank-uniform
-        // under the (2/3, 1/3) null and must fail — the exact histogram the
-        // old equal-expected null would have scored as a perfect pass.
-        let mut skewed = Vec::new();
-        for _ in 0..100 {
-            skewed.push(0);
-            skewed.push(2);
-        }
-        let verdict = audit_sbc_uniformity(&skewed, 2, 2);
-        assert_eq!(verdict.counts, vec![100, 100]);
-        assert!(
-            !verdict.passed,
-            "equal bin counts are non-uniform under the (2/3, 1/3) null: \
-             chi_square={:.3} <= critical_value={:.3}",
-            verdict.chi_square, verdict.critical_value
-        );
-    }
-
-    #[test]
-    fn normal_quantile_matches_known_values_and_is_symmetric() {
-        use super::standard_normal_quantile;
-        // Reference two-sided z at the classic levels (accurate to the
-        // approximation's ~1e-9), and the symmetry Φ⁻¹(1−p) = −Φ⁻¹(p).
-        for (p, z) in [
-            (0.975_f64, 1.959_963_985),
-            (0.95, 1.644_853_627),
-            (0.9, 1.281_551_566),
-        ] {
-            assert!(
-                (standard_normal_quantile(p) - z).abs() < 1e-6,
-                "Φ⁻¹({p}) = {} != {z}",
-                standard_normal_quantile(p)
-            );
-            assert!(
-                (standard_normal_quantile(1.0 - p) + z).abs() < 1e-6,
-                "quantile not antisymmetric at p={p}"
-            );
-        }
-        assert!(
-            standard_normal_quantile(0.5).abs() < 1e-9,
-            "median must be 0"
-        );
-    }
 
     #[test]
     fn wilson_verdict_classifies_nominal_against_the_ci() {
@@ -1114,66 +545,6 @@ mod tests {
         let over = audit_coverage(995, 1000, 0.90);
         assert_eq!(over.class, CoverageClass::Conservative);
         assert!(!over.passed && 0.90 < over.ci_lo && over.slack() > 0.0);
-    }
-
-    #[test]
-    fn calibrated_conjugate_gaussian_passes_coverage_sweep() {
-        use super::{COVERAGE_NOMINAL_LEVELS, COVERAGE_REPLICATIONS, audit_coverage, run_coverage};
-        // Real end-to-end coverage: exact closed-form credible intervals cover at
-        // nominal, so every level in the sweep must pass.
-        let model = conjugate_model(1.0);
-        for &level in &COVERAGE_NOMINAL_LEVELS {
-            let hits = run_coverage(&model, REFERENCE_SEED, COVERAGE_REPLICATIONS, level);
-            let v = audit_coverage(hits, COVERAGE_REPLICATIONS, level);
-            assert!(
-                v.passed,
-                "calibrated Gaussian must pass coverage at {level}: empirical={:.4} \
-                 CI=[{:.4},{:.4}] class={:?}",
-                v.empirical, v.ci_lo, v.ci_hi, v.class
-            );
-        }
-    }
-
-    #[test]
-    fn narrowed_interval_fails_coverage_sweep() {
-        use super::{COVERAGE_REPLICATIONS, CoverageClass, audit_coverage, run_coverage};
-        // Teeth: intervals narrowed to half width (posterior_sd_scale = 0.5)
-        // under-cover, so the gate must classify anti-conservative and fail. A
-        // vacuous coverage check would let this pass.
-        let model = conjugate_model(0.5);
-        let level = 0.95;
-        let hits = run_coverage(&model, PLANTED_SEED, COVERAGE_REPLICATIONS, level);
-        let v = audit_coverage(hits, COVERAGE_REPLICATIONS, level);
-        assert_eq!(
-            v.class,
-            CoverageClass::AntiConservative,
-            "narrowed interval must be flagged anti-conservative: empirical={:.4} CI=[{:.4},{:.4}]",
-            v.empirical,
-            v.ci_lo,
-            v.ci_hi
-        );
-        assert!(!v.passed, "narrowed interval must fail the coverage gate");
-    }
-
-    #[test]
-    fn widened_interval_fails_coverage_sweep() {
-        use super::{COVERAGE_REPLICATIONS, CoverageClass, audit_coverage, run_coverage};
-        // Teeth on the other tail (#3534): intervals widened to twice the
-        // posterior sd (posterior_sd_scale = 2.0) over-cover, so the gate must
-        // classify conservative and fail. A one-sided gate would let this pass.
-        let model = conjugate_model(2.0);
-        let level = 0.80;
-        let hits = run_coverage(&model, PLANTED_SEED, COVERAGE_REPLICATIONS, level);
-        let v = audit_coverage(hits, COVERAGE_REPLICATIONS, level);
-        assert_eq!(
-            v.class,
-            CoverageClass::Conservative,
-            "widened interval must be flagged conservative: empirical={:.4} CI=[{:.4},{:.4}]",
-            v.empirical,
-            v.ci_lo,
-            v.ci_hi
-        );
-        assert!(!v.passed, "widened interval must fail the coverage gate");
     }
 
     #[test]
@@ -1201,14 +572,14 @@ mod tests {
                 },
                 mode: AuditMode::CoverageSweep,
                 guards: &[1870, 1871],
-                audited_by: "sbc_gaussian_smooth_band_coverage",
+                audited_by: "interval_coverage",
             },
             CalibrationTarget {
-                name: "rho_posterior_adequacy",
+                name: "posterior_draws",
                 kind: SurfaceKind::PosteriorSample,
-                mode: AuditMode::SbcRankUniformity,
+                mode: AuditMode::CoverageSweep,
                 guards: &[1810],
-                audited_by: "calibration::rho_posterior_sbc",
+                audited_by: "posterior_draws_band_coverage",
             },
         ]
     }

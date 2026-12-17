@@ -32,8 +32,7 @@ pub fn formula_columns(parsed: &ParsedFormula) -> Result<BTreeSet<String>, Workf
 /// Every column a formula fit reads: [`formula_columns`] of the main, noise and
 /// slope formulas and of a CTN stage-1 recipe, the z, weight, offset and
 /// noise-offset columns, the recipe's weight, offset, fold and group columns,
-/// a frozen CTN's inputs and response, and the variables and `by=` columns of
-/// smooth overrides.
+/// and a frozen CTN's inputs and response.
 ///
 /// This is the fit's input contract. `gam fit` loads exactly these columns and
 /// the fit boundary validates exactly these, so a column the model never reads
@@ -42,17 +41,10 @@ pub fn fit_required_columns(
     parsed: &ParsedFormula,
     config: &FitConfig,
 ) -> Result<BTreeSet<String>, WorkflowError> {
-    use gam_terms::inference::formula_dsl::{parse_formula, parse_matching_auxiliary_formula};
+    use gam_terms::inference::formula_dsl::{formula_text, parse_formula};
     let mut required = formula_columns(parsed)?;
-    if let Some(noise_formula) = config.noise_formula.as_deref() {
-        let (_, parsed_noise) =
-            parse_matching_auxiliary_formula(noise_formula, &parsed.response, "noise_formula")?;
-        required.extend(formula_columns(&parsed_noise)?);
-    }
-    if let Some(slope_formula) = config.slope_formula.as_deref() {
-        let (_, parsed_slope) =
-            parse_matching_auxiliary_formula(slope_formula, &parsed.response, "slope_formula")?;
-        required.extend(formula_columns(&parsed_slope)?);
+    for formula in secondary_formulas(parsed, config)? {
+        required.extend(formula_columns(&formula)?);
     }
     required.extend(config.z_column.iter().cloned());
     required.extend(config.residual_columns.iter().cloned());
@@ -60,10 +52,8 @@ pub fn fit_required_columns(
     required.extend(config.offset_column.iter().cloned());
     required.extend(config.noise_offset_column.iter().cloned());
     if let Some(stage1) = config.ctn_stage1.as_ref() {
-        let parsed_stage1 = parse_formula(&format!(
-            "{} ~ {}",
-            stage1.response_column, stage1.covariate_formula_rhs
-        ))?;
+        let stage1_formula = formula_text(&stage1.response_column, &stage1.covariate_formula_rhs)?;
+        let parsed_stage1 = parse_formula(&stage1_formula)?;
         required.extend(formula_columns(&parsed_stage1)?);
         required.extend(stage1.weight_column.iter().cloned());
         required.extend(stage1.offset_column.iter().cloned());
@@ -82,25 +72,79 @@ pub fn fit_required_columns(
         );
         required.insert(parse_formula(&transform.formula)?.response);
     }
-    if let Some(descriptors) = config
-        .smooth_overrides
-        .as_ref()
-        .and_then(serde_json::Value::as_object)
-    {
-        for descriptor in descriptors.values().filter_map(serde_json::Value::as_object) {
-            if let Some(vars) = descriptor.get("vars").and_then(serde_json::Value::as_array) {
-                required.extend(
-                    vars.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string),
-                );
-            }
-            if let Some(by) = descriptor.get("by").and_then(serde_json::Value::as_str) {
-                required.insert(by.to_string());
-            }
-        }
-    }
     Ok(required)
+}
+
+/// The noise and the slope formula of a fit whose main formula is `parsed`.
+fn secondary_formulas(
+    parsed: &ParsedFormula,
+    config: &FitConfig,
+) -> Result<Vec<ParsedFormula>, WorkflowError> {
+    use gam_terms::inference::formula_dsl::parse_matching_auxiliary_formula;
+    let formulas = [
+        ("noise_formula", config.noise_formula.as_deref()),
+        ("slope_formula", config.slope_formula.as_deref()),
+    ];
+    formulas
+        .into_iter()
+        .filter_map(|(name, formula)| Some((name, formula?)))
+        .map(|(name, formula)| {
+            Ok(parse_matching_auxiliary_formula(formula, &parsed.response, name)?.1)
+        })
+        .collect()
+}
+
+/// Refuses settings for a smooth that none of the fit's formulas has.
+pub(crate) fn check_smooths(
+    parsed: &ParsedFormula,
+    config: &FitConfig,
+) -> Result<(), WorkflowError> {
+    if config.smooths.is_empty() {
+        return Ok(());
+    }
+    let secondary = secondary_formulas(parsed, config)?;
+    let terms: Vec<_> = std::iter::once(parsed)
+        .chain(&secondary)
+        .flat_map(|formula| {
+            let slopes = formula.slope_surfaces.iter().map(|slope| slope.terms.as_slice());
+            std::iter::once(formula.terms.as_slice()).chain(slopes)
+        })
+        .collect();
+    gam_terms::smooth_descriptor::check_columns(&config.smooths, &terms)
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })
+}
+
+/// The columns of a table with these `headers` that a fit of `formula` reads, in
+/// table order, so a front door encodes no other. The automatic `.` term reads
+/// the whole table.
+pub fn fit_table_columns(
+    formula: &str,
+    config: &FitConfig,
+    headers: Vec<String>,
+) -> Result<Vec<String>, WorkflowError> {
+    if gam_terms::inference::automatic_formula::formula_has_automatic_term(formula)? {
+        return Ok(headers);
+    }
+    let parsed = gam_terms::inference::formula_dsl::parse_formula(formula)?;
+    let config = config
+        .clone()
+        .resolve()
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+    let required = fit_required_columns(&parsed, &config)?;
+    // A slope formula may write `z` for the score column, whatever its name.
+    let score_alias = config.z_column.is_some() || !parsed.slope_surfaces.is_empty();
+    let positions: HashMap<String, usize> = headers.iter().cloned().zip(0..).collect();
+    if let Some(missing) = required
+        .iter()
+        .find(|name| !positions.contains_key(*name) && !(score_alias && *name == "z"))
+    {
+        let role = (*missing == parsed.response).then_some("response");
+        return Err(gam_data::DataError::column_not_found(&positions, missing, role).into());
+    }
+    Ok(headers
+        .into_iter()
+        .filter(|name| required.contains(name))
+        .collect())
 }
 
 /// Expand the automatic `.` term of `formula` against `data`.
@@ -263,6 +307,14 @@ mod ctn_reserved_columns_tests {
     use crate::transformation_normal::TransformationNormalConfig;
     use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
     use ndarray::Array2;
+
+    #[test]
+    fn a_topology_race_reads_the_columns_of_its_open_term() {
+        let headers = ["y", "note", "u", "t", "w"].map(String::from).to_vec();
+        let formula = "y ~ s(t, u, k=8, bs=auto) + w";
+        let columns = fit_table_columns(formula, &FitConfig::default(), headers);
+        assert_eq!(columns.expect("the table has every column"), ["y", "u", "t", "w"]);
+    }
 
     fn ctn_config() -> FitConfig {
         let mut recipe =

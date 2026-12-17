@@ -186,11 +186,7 @@ impl SurvivalMarginalSlopeFamily {
             });
         }
         let program = |reason: String| MovingLawError::AnchorProgram { reason };
-        let beta_time = &block_states[0].beta;
-        let marginal = block_states[1].eta[row];
-        let q1 = self.design_exit.dot_row(time_row, beta_time) + self.offset_exit[time_row] + marginal;
-        let q0 =
-            self.design_entry.dot_row(time_row, beta_time) + self.offset_entry[time_row] + marginal;
+        let [q1, q0] = self.marginal_indices_at(row, time_row, block_states);
         let slopes = self.row_slope_channels(row, block_states).map_err(program)?;
         let beta_h = self.flex_score_beta(block_states).map_err(program)?;
         let beta_w = self.flex_link_beta(block_states).map_err(program)?;
@@ -213,18 +209,71 @@ impl SurvivalMarginalSlopeFamily {
         Ok([anchor(q1, slopes.exit)?, anchor(q0, slopes.entry)?])
     }
 
+    /// `row`'s exit and entry marginal indices at `time_row`'s times.
+    fn marginal_indices_at(
+        &self,
+        row: usize,
+        time_row: usize,
+        block_states: &[ParameterBlockState],
+    ) -> [f64; 2] {
+        let beta_time = &block_states[0].beta;
+        let marginal = block_states[1].eta[row];
+        [
+            self.design_exit.dot_row(time_row, beta_time) + self.offset_exit[time_row] + marginal,
+            self.design_entry.dot_row(time_row, beta_time) + self.offset_entry[time_row] + marginal,
+        ]
+    }
+
+    /// `row`'s exit and entry slopes on each score of a `K ≥ 2` fit: its per-score
+    /// slopes, or the shared slope on every score.
+    fn joint_row_slopes(
+        &self,
+        row: usize,
+        block_states: &[ParameterBlockState],
+        workspace: &mut SlopeRowWorkspace,
+    ) -> Result<[Vec<f64>; 2], String> {
+        if self.per_z_slope_active() {
+            self.fill_slope_values_for_row(row, block_states, workspace)?;
+            let slopes = workspace.values().to_vec();
+            return Ok([slopes.clone(), slopes]);
+        }
+        let channels = self.row_slope_channels(row, block_states)?;
+        Ok([vec![channels.exit; self.score_dim()], vec![channels.entry; self.score_dim()]])
+    }
+
+    /// The exit and entry anchors of `row` on a `K ≥ 2` fit, at `time_row`'s times
+    /// ([`Self::moving_law_certificate_anchors`] says why another row's): the intercept
+    /// `α` the fit solves on its own law, and the slopes `s·r` its drive reads the
+    /// scores with.
+    pub(crate) fn joint_drive_anchors(
+        &self,
+        row: usize,
+        time_row: usize,
+        block_states: &[ParameterBlockState],
+    ) -> Result<[(f64, Vec<f64>); 2], MovingLawError> {
+        let scale = self.probit_frailty_scale();
+        let anchor = |q: f64, slopes: &[f64]| -> Result<(f64, Vec<f64>), String> {
+            let slopes: Vec<f64> = slopes.iter().map(|slope| scale * slope).collect();
+            let alpha = match self.joint_latent_law() {
+                Some(law) => law.anchor(row, q, &slopes)?,
+                None => {
+                    let covariance = self.score_covariance.at_row(row);
+                    q * (1.0 + covariance.quadratic_form_unchecked(&slopes)).sqrt()
+                }
+            };
+            Ok((alpha, slopes))
+        };
+        let [q1, q0] = self.marginal_indices_at(row, time_row, block_states);
+        self.slope_row_workspace()
+            .and_then(|mut workspace| self.joint_row_slopes(row, block_states, &mut workspace))
+            .and_then(|[exit, entry]| Ok([anchor(q1, &exit)?, anchor(q0, &entry)?]))
+            .map_err(|reason| MovingLawError::AnchorProgram { reason })
+    }
+
     /// The closed-form certificate's two anchors of one row (gam#2926): the exit and
     /// entry anchoring residuals `(r, sd, π(1−π), node probabilities)` under `law`, at the row's own
     /// marginal indices and on each anchor's own slope channel, through the flex
     /// program when a flex block is installed and the rigid closed form otherwise.
-    ///
-    /// An installed CTN Stage-1 influence absorber is not read. The certificate asks
-    /// whether each closed-form anchor satisfies its own defining equation
-    /// `Σ∫Φ(−η_raw(a, g, z))φ(z) dz = Φ(−q)` under the estimated law, and that equation
-    /// is offset-free: the fit solves the anchor with the offset absent and adds
-    /// `o_infl` to the observed index only afterwards, and prediction drops the
-    /// absorber (#461). Scoring the offset here would score the Stage-1 correction,
-    /// not the anchoring error.
     pub(crate) fn closed_form_certificate_anchors(
         &self,
         row: usize,
@@ -259,8 +308,7 @@ impl SurvivalMarginalSlopeFamily {
     /// probabilities)` of the closed form `q·√(1 + s²·rᵀΣ(a)r) + s·rᵀz` under the joint latent law the fit
     /// would re-solve on, transported to the row's context (gam#2929). `r` is the
     /// row's per-score slope vector, or the shared slope on every score, read at
-    /// each anchor's own follow-up time. Like the scalar certificate it reads no
-    /// influence absorber.
+    /// each anchor's own follow-up time.
     pub(crate) fn closed_form_joint_certificate_anchors(
         &self,
         row: usize,
@@ -277,14 +325,8 @@ impl SurvivalMarginalSlopeFamily {
             ));
         }
         let values = self.row_dynamic_q_values(row, block_states)?;
-        let (exit_slopes, entry_slopes) = if self.per_z_slope_active() {
-            self.fill_slope_values_for_row(row, block_states, &mut workspace.slopes)?;
-            let slopes = workspace.slopes.values().to_vec();
-            (slopes.clone(), slopes)
-        } else {
-            let channels = self.row_slope_channels(row, block_states)?;
-            (vec![channels.exit; k], vec![channels.entry; k])
-        };
+        let [exit_slopes, entry_slopes] =
+            self.joint_row_slopes(row, block_states, &mut workspace.slopes)?;
         law.row_nodes_into(row, &mut workspace.nodes)?;
         let scale = self.probit_frailty_scale();
         let covariance = self.score_covariance.at_row(row);
@@ -318,57 +360,6 @@ impl SurvivalMarginalSlopeFamily {
             Ok((residual, law_sd, pi_scale, workspace.probabilities.clone()))
         };
         Ok([anchor(values.q1, &exit_slopes)?, anchor(values.q0, &entry_slopes)?])
-    }
-
-    pub(crate) fn evaluate_denested_survival_calibration(
-        &self,
-        a: f64,
-        q: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<(f64, f64, f64), String> {
-        let cells = self.denested_partition_cells(a, slope, beta_h, beta_w)?;
-        let scale = self.probit_frailty_scale();
-        let mut f = -crate::probability::normal_cdf(-q);
-        let mut f_a = 0.0;
-        let mut f_aa = 0.0;
-        for partition_cell in cells {
-            let pos_cell = partition_cell.cell;
-            let neg_cell = exact_kernel::DenestedCubicCell {
-                left: pos_cell.left,
-                right: pos_cell.right,
-                c0: -pos_cell.c0,
-                c1: -pos_cell.c1,
-                c2: -pos_cell.c2,
-                c3: -pos_cell.c3,
-            };
-            let state = exact_kernel::evaluate_cell_moments(neg_cell, 9)?;
-            f += state.value;
-            let (dc_da_pos, _) = exact_kernel::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let (dc_daa_pos, _, _) = exact_kernel::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let dc_da = scale_coeff4(dc_da_pos, -scale);
-            let dc_daa = scale_coeff4(dc_daa_pos, -scale);
-            f_a += exact_kernel::cell_first_derivative_from_moments(&dc_da, &state.moments)?;
-            f_aa += exact_kernel::cell_second_derivative_from_moments(
-                neg_cell,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &state.moments,
-            )?;
-        }
-        Ok((f, f_a, f_aa))
     }
 }
 

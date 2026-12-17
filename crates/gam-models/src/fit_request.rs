@@ -3,9 +3,8 @@
 //! The command line, the Python package and `--request` files all describe a fit
 //! with this document, so a setting is parsed and refused in one place.
 
-use crate::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
 use crate::fit_orchestration::{CtnStage1Recipe, FitConfig};
-use crate::inference::model::GroupMetadata;
+use crate::inference::model::{FittedModel, GroupMetadata};
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use crate::survival::parse_survival_likelihood_mode;
 use crate::transformation_normal::TransformationNormalConfig;
@@ -13,9 +12,8 @@ use crate::transformation_normal::TransformationNormalConfig;
 mod document;
 
 pub use document::{
-    AnalyticPenaltiesDocument, CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument,
-    FitRequestDocument, LatentCoordinateDocument, LatentCoordinatesDocument,
-    PrecisionHyperpriorDocument, SmoothDescriptorsDocument,
+    CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument, FitRequestDocument,
+    PrecisionHyperpriorDocument,
 };
 
 pub use crate::survival::{
@@ -34,6 +32,13 @@ impl CtnStage1Document {
             self.weight_column.as_deref(),
             self.offset_column.as_deref(),
         )?;
+        if self.fold_column.is_some() && (self.folds.is_some() || self.seed.is_some()) {
+            return Err(
+                "ctn_stage1: folds and seed make folds from group_column; fold_column already \
+                 names them, so drop one or the other"
+                    .to_string(),
+            );
+        }
         recipe.fold_column = self.fold_column;
         recipe.group_column = self.group_column;
         if let Some(folds) = self.folds {
@@ -128,45 +133,18 @@ pub(crate) fn resolve_fit_request_config(
     }
     fit_config.penalty_block_gamma_priors =
         parse_precision_hyperpriors(json_config.precision_hyperpriors)?;
-    let latent_coordinates = json_config
-        .latent_coordinates
-        .as_ref()
-        .map(|coordinates| coordinates.to_json_value())
-        .transpose()?;
-    let analytic_penalties = json_config
-        .analytic_penalties
-        .as_ref()
-        .map(|penalties| penalties.to_json_value())
-        .transpose()?;
-    build_analytic_penalty_registry_from_descriptors(
-        latent_coordinates.as_ref(),
-        analytic_penalties.as_ref(),
-    )?;
-    fit_config.latents = latent_coordinates;
-    fit_config.analytic_penalties = analytic_penalties;
-    fit_config.smooth_overrides = json_config
-        .smooth_descriptors
-        .as_ref()
-        .map(|descriptors| descriptors.to_json_value())
-        .transpose()?;
+    fit_config.smooths = json_config.smooths.unwrap_or_default();
     fit_config.family = json_config.family;
     fit_config.negative_binomial_theta = json_config.negative_binomial_theta;
     fit_config.expectile_tau = json_config.expectile_tau;
     fit_config.offset_column = json_config.offset;
     fit_config.weight_column = json_config.weights;
-    if let Some(flag) = json_config.transformation_normal {
-        fit_config.transformation_normal = flag;
-    }
     // `survival_likelihood` is `Option<String>` end to end (#2301): pass the
     // caller's choice straight through — `None` (unset) stays unset so the
     // `Surv(...)` seam resolves the one canonical default, and `Some(mode)`
     // carries the explicit request (including onto a non-survival response,
     // where it is a typed rejection).
     fit_config.survival_likelihood = json_config.survival_likelihood;
-    // Passed through unvalidated on purpose: `FitConfig::resolve()` below is the
-    // canonical validation seam, so the anchor is checked in exactly one place
-    // and a direct Rust caller cannot bypass what this document layer enforces.
-    fit_config.survival_time_anchor = json_config.survival_time_anchor;
     if let Some(distribution) = json_config.survival_distribution {
         fit_config.survival_distribution = distribution;
     }
@@ -226,20 +204,15 @@ pub(crate) fn resolve_fit_request_config(
     if let Some(stage1) = json_config.ctn_stage1 {
         fit_config.ctn_stage1 = Some(stage1.into_recipe()?);
     }
-    if let Some(value) = json_config.frozen_ctn {
+    if let Some(text) = json_config.frozen_ctn {
         // The frozen CTN is a saved model document (`kind`, `version`, then the
         // model; #3350), so it is decoded through the one saved-model reader,
         // which refuses a foreign envelope by name and runs the save checks.
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|error| format!("invalid frozen CTN: {error}"))?;
-        let model = crate::inference::model::FittedModel::from_saved_bytes(&bytes)
+        let model = FittedModel::from_saved_bytes(text.as_bytes())
             .map_err(|error| format!("invalid frozen CTN: {error}"))?;
         fit_config.frozen_ctn = Some(crate::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
     }
     fit_config.link = json_config.link;
-    if let Some(flag) = json_config.flexible_link {
-        fit_config.flexible_link = flag;
-    }
     if let Some(flag) = json_config.scale_dimensions {
         fit_config.scale_dimensions = flag;
     }
@@ -448,20 +421,13 @@ mod tests {
         }
     }
 
-    /// The on-disk warm-start root is not a request field: a cache directory
-    /// does not change the fitted model. The request document is
-    /// `deny_unknown_fields`, so a document naming it is refused by name rather
-    /// than silently ignored, and no request enables on-disk persistence.
+    /// The request document is `deny_unknown_fields`: a document naming the
+    /// removed on-disk warm-start root is refused by name, not silently ignored.
     #[test]
     fn persistent_warm_start_root_is_not_a_request_field() {
         let error = resolved_json(json!({"persistent_warm_start_root": "warm-root"}))
             .expect_err("the removed cache key is refused");
         assert!(error.contains("persistent_warm_start_root"), "{error}");
-        let defaulted = resolved_json(json!({})).expect("empty config resolves");
-        assert!(
-            defaulted.persistent_warm_start_store.is_none(),
-            "a request cannot enable on-disk warm-start persistence"
-        );
     }
 
     #[test]
@@ -493,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_request_rejects_invalid_prior_and_order_dependent_penalty_target() {
+    fn a_precision_prior_that_cannot_exist_is_refused() {
         let invalid_prior = FitRequestDocument::new(
             "y ~ x",
             FitRequestConfigDocument {
@@ -513,26 +479,6 @@ mod tests {
                 .unwrap_err()
                 .contains("shape must be finite and > 0")
         );
-
-        let numeric_target = FitRequestDocument::new(
-            "y ~ s(z)",
-            FitRequestConfigDocument {
-                latent_coordinates: Some(
-                    serde_json::from_value(json!({"z": {"n": 4, "d": 1}})).unwrap(),
-                ),
-                analytic_penalties: Some(AnalyticPenaltiesDocument(vec![json!({
-                    "kind": "orthogonality",
-                    "target": 0
-                })])),
-                ..FitRequestConfigDocument::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            resolve_fit_request_document(numeric_target)
-                .unwrap_err()
-                .contains("target must be a latent-coordinate name")
-        );
     }
 
     #[test]
@@ -543,14 +489,12 @@ mod tests {
                 cli: {
                     let mut input = base_cli();
                     input.family = Some("binomial".to_string());
-                    input.link = Some("probit".to_string());
-                    input.flexible_link = true;
+                    input.link = Some("flexible(probit)".to_string());
                     input
                 },
                 json: json!({
                     "family": "binomial",
-                    "link": "probit",
-                    "flexible_link": true
+                    "link": "flexible(probit)"
                 }),
             },
             ParityCase {
@@ -637,12 +581,12 @@ mod tests {
                 cli: {
                     let mut input = base_cli();
                     input.firth = true;
-                    input.transformation_normal = true;
+                    input.family = Some("transformation-normal".to_string());
                     input
                 },
                 json: json!({
                     "firth": true,
-                    "transformation_normal": true
+                    "family": "transformation-normal"
                 }),
             },
             ParityCase {

@@ -2,32 +2,26 @@ use super::*;
 
 /// The standard workflow's per-term adaptive resolution plan and the
 /// observations each row carries, which size the pilot a missing entry starts
-/// at ([`gam_terms::smooth::smooth_identification_rows`]).
+/// at ([`gam_terms::smooth::starting_resolution`]).
 #[derive(Clone, Copy)]
 pub(crate) struct AdaptivePlan<'a> {
     pub(crate) resolutions: &'a [Option<gam_terms::smooth::AdaptiveResolution>],
     pub(crate) observations: ArrayView1<'a, f64>,
 }
 
-/// Canonical termspec lowering path: formula DSL builds the initial
-/// `SmoothBasisSpec`, then any `gamfit.fit(..., smooths={...})` Python
-/// override registry entry whose `feature_cols` match the term's column set
-/// replaces the spec's kind-specific tunables in place (explicit center
-/// coordinate matrices, knot vectors, kernel hyperparameters). When all
-/// descriptor fields default to the same values the DSL would auto-pick, the
-/// override is a no-op and the spec is bit-identical to the formula-only
-/// path. Callers that don't have overrides simply pass `smooth_overrides =
-/// None`.
+/// Builds the terms of one formula with the settings that `smooths` has for them.
 pub(crate) fn build_termspec_with_geometry_and_overrides(
     terms: &[ParsedTerm],
     data: &Dataset,
     col_map: &HashMap<String, usize>,
     inference_notes: &mut FitNotes,
     scale_dimensions: bool,
-    smooth_overrides: Option<&JsonValue>,
+    smooths: &[SmoothOverride],
     adaptive_resolution: Option<AdaptivePlan<'_>>,
 ) -> Result<TermCollectionSpec, WorkflowError> {
-    let mut spec = build_termspec(terms, data, col_map, inference_notes)?;
+    let terms = gam_terms::smooth_descriptor::apply(terms, smooths)
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+    let mut spec = build_termspec(&terms, data, col_map, inference_notes)?;
     if scale_dimensions {
         enable_scale_dimensions(&mut spec);
     }
@@ -36,19 +30,9 @@ pub(crate) fn build_termspec_with_geometry_and_overrides(
     // that loop grows at `gam_terms::smooth::starting_resolution`. Every other
     // route keeps the provisioned formula default, adequate without growth
     // (#3149). Per-term evidence-backed refinements return through this same
-    // materializer. Explicit sizes carry no adaptive provenance, and Python
-    // overrides apply afterward, so both remain authoritative.
+    // materializer. Explicit sizes carry no adaptive provenance, so they stay as given.
     if let Some(plan) = adaptive_resolution {
         apply_adaptive_resolution_plan(&mut spec, data, plan)?;
-    }
-    if let Some(overrides) = smooth_overrides {
-        gam_terms::smooth_overrides::apply_smooth_overrides(
-            &mut spec,
-            overrides,
-            data,
-            inference_notes,
-        )
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     }
     Ok(spec)
 }
@@ -65,8 +49,7 @@ pub(crate) fn build_termspec_with_geometry_and_overrides(
 /// refinement does not nest is never grown, so it keeps its provisioned
 /// default; started at the pilot, it would stay there (#3149). The pilot is
 /// also the root every refinement is nested over, so it is written with the
-/// target. Python `smooths={...}` overrides are applied by the caller AFTER
-/// this, so they override the refined value unconditionally.
+/// target.
 fn apply_adaptive_resolution_plan(
     spec: &mut TermCollectionSpec,
     data: &Dataset,
@@ -122,12 +105,9 @@ fn linear_term_training_column(
     data: &Dataset,
     term: &LinearTermSpec,
 ) -> Result<Array1<f64>, WorkflowError> {
-    // Single shared realizer: numeric product gated by any categorical-level
-    // indicators (factor-aware `:` interaction). Same column the design
-    // assembly emits, so the marginal-slope rank check sees the realized cell
-    // columns rather than the raw categorical codes.
+    // The column of the design, so that the rank check judges what the fit will see.
     term.realized_design_column(data.values.view())
-        .map_err(|reason| WorkflowError::SchemaMismatch { reason })
+        .map_err(|error| WorkflowError::SchemaMismatch { reason: error.to_string() })
 }
 
 fn residualize_against_orthonormal_basis(
@@ -231,18 +211,11 @@ pub(crate) fn prune_unidentified_linear_terms_for_marginal_slope(
     }
 
     if !dropped.is_empty() {
+        let names = dropped.iter().map(|removed| removed.term.as_str()).collect::<Vec<_>>();
         inference_notes.advise(format!(
-            "{label}: removed {} scalar term(s) that add no identifiable \
-             direction beyond the implicit intercept and earlier scalar terms: {}",
-            dropped.len(),
-            dropped
-                .iter()
-                .map(|removed| format!(
-                    "{} (residual_norm={:.3e}, tol={:.3e})",
-                    removed.term, removed.residual_norm, removed.tolerance
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{label}: dropped {}, because the intercept or an earlier term already covers the same \
+             direction in these data",
+            names.join(", ")
         ));
         spec.linear_terms = kept;
     }
@@ -258,9 +231,7 @@ mod scalar_rank_scale_invariance_tests {
     fn linear(name: &str, column: usize) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
-            feature_col: column,
             feature_cols: vec![column],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

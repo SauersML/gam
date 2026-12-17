@@ -11,8 +11,8 @@
 // and the cross-crate `crate::` paths the fixture used are rewritten to their
 // carved homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
 // `gam_custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing
-// to the non-test build. Companion of `design_assembly_constraint_tests.rs` and
-// `matern_nfree_rekey_topology_tests.rs`.
+// to the non-test build. Companion of
+// `design_assembly_constraint_tests.rs`.
 #[cfg(test)]
 mod adaptive_bounded_duchon_tests {
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;
@@ -69,7 +69,6 @@ mod adaptive_bounded_duchon_tests {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
         let spec = TermCollectionSpec {
             // Two linear columns but only the first emits a function-space
@@ -77,9 +76,7 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "penalized_linear".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -88,9 +85,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "unpenalized_linear".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -100,12 +95,7 @@ mod adaptive_bounded_duchon_tests {
             ],
             // The random effect owns exactly one ridge between the linear
             // ridges and the smooths. Column 3 is unused.
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "penalized_group".to_string(),
-                feature_col: 2,
-                frozen_levels: Some(vec![0, 1]),
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("penalized_group", 2, true).with_levels(&[0.0, 1.0])],
             // Distinct feature ownership is essential here. Two copies of the
             // same smooth are deliberately collapsed by global hierarchical
             // identifiability, in which case the second term correctly owns no
@@ -158,13 +148,8 @@ mod adaptive_bounded_duchon_tests {
             }
         }
 
-        // Independent consumer cross-check: the incremental κ realizer's
-        // production range resolver translates the actual emitter layout into
-        // smooth-local coordinates without constructing a second spec cursor.
-        let (smooth_ranges, full_ranges) = emitted_smooth_penalty_ranges(&design)
-            .expect("incremental realizer accepts composed emitted layout");
-        assert_eq!(smooth_ranges, vec![0..2, 2..4]);
-        assert_eq!(full_ranges, vec![first, second]);
+        // The search over length scales reads the same places.
+        assert_eq!(smooth_penalty_ranges(&design).expect("consistent layout"), [first, second]);
     }
 
     #[test]
@@ -204,17 +189,13 @@ mod adaptive_bounded_duchon_tests {
                 label,
             )
             .expect("canonicalize penalties");
-            let invariant = gam_terms::construction::precompute_reparam_invariant_from_canonical(
-                &canonical_penalties,
-                p_total,
-            )
-            .expect("reparam invariant");
             let lambdas = vec![1.0; canonical_penalties.len()];
-            let reparam = gam_terms::construction::stable_reparameterizationwith_invariant(
+            let reparam = gam_terms::construction::stable_reparameterization(
                 &canonical_penalties,
                 &lambdas,
                 p_total,
-                &invariant,
+                None,
+                gam_terms::construction::PenaltyFrame::Transformed,
             )
             .expect("stable reparameterization");
             let max_asym = max_asymmetry(&reparam.s_transformed);
@@ -255,7 +236,6 @@ mod adaptive_bounded_duchon_tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -319,12 +299,7 @@ mod adaptive_bounded_duchon_tests {
 
         let spec = TermCollectionSpec {
             linear_terms: vec![],
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "grp".to_string(),
-                feature_col: 1,
-                frozen_levels: None,
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 1, true)],
             smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
                 name: "ps".to_string(),
@@ -344,7 +319,6 @@ mod adaptive_bounded_duchon_tests {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -376,9 +350,7 @@ mod adaptive_bounded_duchon_tests {
             _ => panic!("expected P-spline term"),
         }
         assert!(
-            fitted.resolvedspec.random_effect_terms[0]
-                .frozen_levels
-                .is_some(),
+            fitted.resolvedspec.random_effect_terms[0].frozen.is_some(),
             "random-effect levels should be frozen in single-block no-spatial fast path"
         );
     }
@@ -414,7 +386,6 @@ mod adaptive_bounded_duchon_tests {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
 
         let meanspec = TermCollectionSpec {
@@ -488,7 +459,6 @@ mod adaptive_bounded_duchon_tests {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         };
 
         let meanspec = TermCollectionSpec {
@@ -619,9 +589,7 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
                         min: 0.0,
@@ -634,9 +602,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "z".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -679,10 +645,92 @@ mod adaptive_bounded_duchon_tests {
         );
     }
 
+    /// The slope is 2 and its bound is 1, so the same model without the bound has another
+    /// criterion altogether. The fit has to report the criterion of the model it ships: the one
+    /// the shipped spec gives when it is fitted again at the length scale that was found.
     #[test]
-    fn bounded_fit_geometry_precision_is_on_user_scale() {
-        use gam_linalg::faer_ndarray::FaerCholesky;
+    fn a_bounded_fit_with_a_searched_length_scale_ships_its_own_criterion() {
+        let n = 120usize;
+        let step = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let data = Array2::from_shape_fn((n, 2), |(i, j)| {
+            let along = (i as f64 + 0.5) / n as f64;
+            -1.0 + 2.0 * if j == 0 { (i as f64 * step).fract() } else { along }
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            let noise = 0.2 * (37.0 * i as f64).sin();
+            2.0 * data[[i, 0]] + (4.0 * data[[i, 1]]).sin() + noise
+        });
+        let model = |coefficient_geometry: LinearCoefficientGeometry| TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x".to_string(),
+                feature_cols: vec![0],
+                double_penalty: false,
+                coefficient_geometry,
+                coefficient_min: None,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "z".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![1],
+                    spec: gam_terms::basis::MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
+                        length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                        nu: gam_terms::basis::MaternNu::FiveHalves,
+                        include_intercept: false,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+            }],
+            level: Default::default(),
+        };
+        let (weights, offset) = (Array1::ones(n), Array1::zeros(n));
+        let options = FitOptions { compute_inference: false, ..FitOptions::default() };
+        let search = |geometry: LinearCoefficientGeometry| {
+            fit_term_collectionwith_spatial_length_scale_optimization(
+                data.view(),
+                y.clone(),
+                weights.clone(),
+                offset.clone(),
+                &model(geometry),
+                LikelihoodSpec::gaussian_identity(),
+                &options,
+                &SpatialLengthScaleOptimizationOptions::default(),
+            )
+            .expect("fit with a searched length scale")
+        };
+        let prior = BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 };
+        let shipped = search(LinearCoefficientGeometry::Bounded { min: 0.0, max: 1.0, prior });
+        assert!(shipped.kappa_timing.is_some(), "the length scale was not searched");
+        let again = fit_term_collection_forspec(
+            data.view(),
+            y.view(),
+            weights.view(),
+            offset.view(),
+            &shipped.resolvedspec,
+            LikelihoodSpec::gaussian_identity(),
+            &options,
+        )
+        .expect("the shipped spec fitted again");
+        let unbounded = search(LinearCoefficientGeometry::Unconstrained);
+        let (shipped, again) = (fit_score(&shipped.fit), fit_score(&again.fit));
+        let bound_costs = again - fit_score(&unbounded.fit);
+        assert!(bound_costs > 1.0, "the bound does not bind: it costs {bound_costs:e}");
+        assert!(
+            (shipped - again).abs() < 1e-3 * bound_costs,
+            "the fit reports {shipped}, its own model gives {again}; the bound costs {bound_costs}"
+        );
+    }
 
+    /// A Gaussian fit of a bounded slope beside a free one.
+    fn bounded_and_free_slope_fit(compute_inference: bool) -> UnifiedFitResult {
         let n = 72usize;
         let mut data = Array2::<f64>::zeros((n, 2));
         let mut y = Array1::<f64>::zeros(n);
@@ -698,9 +746,7 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
                         min: -0.5,
@@ -713,9 +759,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "z".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -728,7 +772,7 @@ mod adaptive_bounded_duchon_tests {
             level: Default::default(),
         };
 
-        let fitted = fit_term_collection_forspec(
+        fit_term_collection_forspec(
             data.view(),
             y.view(),
             Array1::ones(n).view(),
@@ -737,20 +781,39 @@ mod adaptive_bounded_duchon_tests {
             LikelihoodSpec::gaussian_identity(),
             &FitOptions {
                 max_iter: 40,
+                compute_inference,
                 ..FitOptions::default()
             },
         )
-        .expect("bounded gaussian fit");
-        let precision = &fitted
-            .fit
+        .expect("bounded gaussian fit")
+        .fit
+    }
+
+    /// The effective degrees of freedom and the scale they set belong to the fit;
+    /// asking for inference adds only the covariance.
+    #[test]
+    fn a_bounded_fit_has_one_scale_and_edf_with_or_without_inference() {
+        let [with, without] = [true, false].map(bounded_and_free_slope_fit);
+        let edf = |fit: &UnifiedFitResult| {
+            fit.inference.as_ref().expect("a bounded fit publishes its EDF").edf_total
+        };
+        assert!((edf(&with) - 3.0).abs() < 1e-9, "three unpenalized columns: {}", edf(&with));
+        assert_eq!(edf(&without), edf(&with));
+        assert_eq!(without.standard_deviation, with.standard_deviation);
+        assert!(with.beta_covariance().is_some() && without.beta_covariance().is_none());
+    }
+
+    #[test]
+    fn bounded_fit_geometry_precision_is_on_user_scale() {
+        use gam_linalg::faer_ndarray::FaerCholesky;
+
+        let fit = bounded_and_free_slope_fit(true);
+        let precision = &fit
             .geometry
             .as_ref()
             .expect("bounded fit geometry")
             .penalized_hessian;
-        let covariance = fitted
-            .fit
-            .beta_covariance()
-            .expect("bounded user covariance");
+        let covariance = fit.beta_covariance().expect("bounded user covariance");
         // User-scale covariance must be present, square, span every user
         // coefficient (intercept + the two linear terms), and be finite — a
         // bounded() fit with inference on must not silently drop it (gam#854).
@@ -780,7 +843,7 @@ mod adaptive_bounded_duchon_tests {
         // — verifying it confirms the bounded fit both exports a covariance
         // (gam#854) AND scales it by the estimated dispersion (gam#1514), rather
         // than the pre-#1514 invariant `Vb == H⁻¹` that silently dropped σ̂².
-        let cov_scale = fitted.fit.coefficient_covariance_scale().unwrap();
+        let cov_scale = fit.coefficient_covariance_scale().unwrap();
         assert!(
             cov_scale.is_finite() && cov_scale > 0.0,
             "profiled-Gaussian bounded fit must report a finite positive σ̂² scale, got {cov_scale}"
@@ -808,15 +871,86 @@ mod adaptive_bounded_duchon_tests {
         }
     }
 
+    /// A row of weight zero says nothing, so a bounded fit with such rows has the criterion, the
+    /// scale and the covariance of the fit without them. Both columns repeat a pattern of ±1 that
+    /// the 40 extra rows continue, which leaves the means and spreads the fit solves in as they
+    /// are. Counted as observations, these rows would take the variance down by about 40 %.
+    #[test]
+    fn rows_of_weight_zero_change_nothing_in_a_bounded_fit() {
+        let column = |name: &str, feature: usize, ridge: bool, geometry| LinearTermSpec {
+            name: name.to_string(),
+            feature_cols: vec![feature],
+            double_penalty: ridge,
+            coefficient_geometry: geometry,
+            coefficient_min: None,
+            coefficient_max: None,
+            frozen_function_mass: None,
+        };
+        let bounds = LinearCoefficientGeometry::Bounded {
+            min: 0.0,
+            max: 1.0,
+            prior: BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 2.0 },
+        };
+        let spec = TermCollectionSpec {
+            linear_terms: vec![
+                column("x", 0, false, bounds),
+                column("z", 1, true, LinearCoefficientGeometry::Unconstrained),
+            ],
+            random_effect_terms: vec![],
+            smooth_terms: vec![],
+            level: Default::default(),
+        };
+        let n = 60usize;
+        let fit = |extra: usize, compute_inference: bool| {
+            let data = Array2::from_shape_fn((n + extra, 2), |(i, j)| {
+                let up = if j == 0 { i % 2 == 0 } else { i % 4 < 2 };
+                if up { 1.0 } else { -1.0 }
+            });
+            let y = Array1::from_shape_fn(n + extra, |i| {
+                let noise = 0.2 * (37.0 * i as f64).sin();
+                let weighted = 0.3 + 0.6 * data[[i, 0]] - 0.4 * data[[i, 1]] + noise;
+                if i < n { weighted } else { 50.0 + i as f64 }
+            });
+            let weights = Array1::from_shape_fn(n + extra, |i| if i < n { 2.0 } else { 0.0 });
+            fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                weights.view(),
+                Array1::zeros(n + extra).view(),
+                &spec,
+                LikelihoodSpec::gaussian_identity(),
+                &FitOptions { compute_inference, ..FitOptions::default() },
+            )
+            .expect("bounded gaussian fit")
+            .fit
+        };
+        for inference in [true, false] {
+            let (alone, padded) = (fit(0, inference), fit(40, inference));
+            let same = |what: &str, a: f64, b: f64| {
+                assert!(
+                    (a - b).abs() < 1e-4 * a.abs(),
+                    "inference {inference}, {what}: {a} without the rows of weight zero, {b} with"
+                );
+            };
+            same("criterion", fit_score(&alone), fit_score(&padded));
+            same("standard deviation", alone.standard_deviation, padded.standard_deviation);
+            if inference {
+                let a = alone.beta_covariance().expect("covariance");
+                let b = padded.beta_covariance().expect("covariance");
+                for i in 0..a.nrows() {
+                    same("variance of a coefficient", a[[i, i]], b[[i, i]]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn term_collection_design_emits_linear_coefficient_constraints() {
         let data = array![[0.0], [1.0], [2.0], [3.0]];
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
-                feature_col: 0,
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: Some(0.0),
@@ -839,33 +973,13 @@ mod adaptive_bounded_duchon_tests {
     }
 
     #[test]
-    fn linear_termspec_defaults_to_unpenalized_mle_when_field_is_omitted() {
-        // Parametric effects are UNPENALIZED/MLE by default -- the field's own
-        // doc says so and `default_linear_term_double_penalty()` returns false;
-        // `linear(x, double_penalty=true)` is the opt-in. This copy encoded the
-        // retired "null recovery" semantics, and the owning crate carries the
-        // OPPOSITE assertion on byte-identical JSON
-        // (`missing_linear_double_penalty_deserializes_to_unpenalized_mle`), so
-        // the two were asserting contradictory defaults for one deserialization.
-        let json = r#"{"name":"x","feature_col":0}"#;
-        let term: LinearTermSpec = serde_json::from_str(json).expect("deserialize linear term");
-        assert!(!term.double_penalty);
-        assert!(matches!(
-            term.coefficient_geometry,
-            LinearCoefficientGeometry::Unconstrained
-        ));
-    }
-
-    #[test]
     fn linear_effects_get_distinct_function_space_penalty_blocks() {
         let data = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         let spec = TermCollectionSpec {
             linear_terms: vec![
                 LinearTermSpec {
                     name: "x1".to_string(),
-                    feature_col: 0,
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -874,9 +988,7 @@ mod adaptive_bounded_duchon_tests {
                 },
                 LinearTermSpec {
                     name: "x2".to_string(),
-                    feature_col: 1,
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -1119,6 +1231,7 @@ mod adaptive_bounded_duchon_tests {
                 "the bounded column's D²H must not be the declared zero: {}",
                 analytic[[0, 0]]
             );
+            assert!(family.exact_newton_joint_hessian_beta_dependent());
             for i in 0..analytic.nrows() {
                 for j in 0..analytic.ncols() {
                     assert!(

@@ -43,14 +43,6 @@ def test_issue_236_fit_linear_returns_model() -> None:
     assert model is not None, "fit('y ~ x') must return a fitted model"
 
 
-def test_issue_236_fit_array_returns_model() -> None:
-    rng = np.random.default_rng(0)
-    X = np.linspace(0.0, 1.0, 16).reshape(-1, 1)
-    y = 1.0 + 2.0 * X[:, 0] + rng.normal(scale=0.01, size=16)
-    model = gamfit.fit_array(X, y, "y ~ x0", family="gaussian")
-    assert model is not None, "fit_array('y ~ x0') must return a fitted model"
-
-
 def test_issue_236_readme_quickstart_runs() -> None:
     """The exact shape advertised in README_PYPI.md must work."""
     train = [

@@ -3,7 +3,7 @@ use crate::custom_family::{
     projected_linear_constraint_stationarity_vector,
 };
 use crate::model_types::EstimationError;
-use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_xt_diag_x, fast_xt_diag_y};
+use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_av_into, fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::{Coefficients, LinearPredictor};
 use gam_row_macros::row_atom;
@@ -13,7 +13,6 @@ use gam_solve::pirls::{
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, Axis};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -26,14 +25,10 @@ pub enum SurvivalError {
     NonFiniteInput,
     #[error("survival spec '{0}' is not supported by the one-hazard survival engine")]
     UnsupportedSpec(&'static str),
-    #[error("crude risk integration setup is invalid")]
-    InvalidIntegrationSetup,
     #[error("survival time grid must be finite, non-negative, and strictly increasing")]
     InvalidTimeGrid,
     #[error("cumulative hazard must be nondecreasing")]
     NonMonotoneCumulativeHazard,
-    #[error("instantaneous hazard must stay strictly positive during integration")]
-    NonPositiveHazard,
     #[error("{reason}")]
     InvalidInput { reason: String },
     #[error("{reason}")]
@@ -67,7 +62,6 @@ impl SurvivalError {
             Self::DimensionMismatch
             | Self::NonFiniteInput
             | Self::UnsupportedSpec(_)
-            | Self::InvalidIntegrationSetup
             | Self::InvalidTimeGrid
             | Self::InvalidInput { .. }
             | Self::EventCodeInvalid { .. } => FailureCategory::Input,
@@ -76,7 +70,6 @@ impl SurvivalError {
             // inconsistency.
             Self::CauseSpecificDimensionMismatch { .. } => FailureCategory::Invariant,
             Self::NonMonotoneCumulativeHazard
-            | Self::NonPositiveHazard
             | Self::NumericalFailure { .. } => FailureCategory::Numerical,
             Self::CauseSpecificBlock { source, .. } => source.failure_category(),
         }
@@ -108,33 +101,21 @@ pub struct SurvivalEngineInputs<'a> {
     pub x_entry: ArrayView2<'a, f64>,
     pub x_exit: ArrayView2<'a, f64>,
     pub x_derivative: ArrayView2<'a, f64>,
-    /// Optional global monotonicity collocation rows for the full coefficient vector.
-    /// Non-structural survival models should pass these explicitly instead of
-    /// relying on observed derivative rows.
-    pub monotonicity_constraint_rows: Option<ArrayView2<'a, f64>>,
-    /// Baseline offsets corresponding to `monotonicity_constraint_rows`.
-    pub monotonicity_constraint_offsets: Option<ArrayView1<'a, f64>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SurvivalTimeCovarInputs<'a> {
+/// The rows and designs of a fit on `[time | covariates]`. The covariates do not enter the
+/// time derivative. The time designs are moved in and the covariate design is shared, so
+/// the working model holds no second row-scaled copy of either.
+pub struct SurvivalTimeCovarInputs<'a> {
     pub age_entry: ArrayView1<'a, f64>,
     pub age_exit: ArrayView1<'a, f64>,
+    /// 1 for an event of any cause, 0 for a censored row.
     pub event_target: ArrayView1<'a, u8>,
-    pub event_competing: ArrayView1<'a, u8>,
     pub sampleweight: ArrayView1<'a, f64>,
-    /// The time designs are moved in and the covariate design is shared, so the
-    /// working model holds no second row-scaled copy of either.
     pub time_entry: Array2<f64>,
     pub time_exit: Array2<f64>,
     pub time_derivative: Array2<f64>,
     pub covariates: Arc<Array2<f64>>,
-    /// Optional global monotonicity collocation rows for the full coefficient vector.
-    /// Non-structural survival models should pass these explicitly instead of
-    /// relying on observed derivative rows.
-    pub monotonicity_constraint_rows: Option<ArrayView2<'a, f64>>,
-    /// Baseline offsets corresponding to `monotonicity_constraint_rows`.
-    pub monotonicity_constraint_offsets: Option<ArrayView1<'a, f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +187,17 @@ pub struct PenaltyBlocks {
     pub blocks: Vec<PenaltyBlock>,
 }
 
+impl PenaltyBlock {
+    /// `S·b` for this block's part of `beta`, each entry summed in twice the precision.
+    ///
+    /// A strong penalty holds the curve near the null space of `S`. There the terms of `λSb` are
+    /// far larger than their sum. Rounded one by one, they moved the objective by more than the
+    /// last Newton steps lower it, so the solve refused those steps and ended short of its mode.
+    fn times(&self, beta: &Array1<f64>) -> Array1<f64> {
+        fast_av(&self.matrix.as_standard_layout(), &beta.slice(ndarray::s![self.range.clone()]))
+    }
+}
+
 impl PenaltyBlocks {
     pub fn new(blocks: Vec<PenaltyBlock>) -> Self {
         Self { blocks }
@@ -217,10 +209,8 @@ impl PenaltyBlocks {
             if block.lambda == 0.0 {
                 continue;
             }
-            let b = beta.slice(ndarray::s![block.range.clone()]);
-            let g = block.matrix.dot(&b);
             let mut dst = grad.slice_mut(ndarray::s![block.range.clone()]);
-            dst += &(block.lambda * g);
+            dst += &(block.lambda * block.times(beta));
         }
         grad
     }
@@ -238,7 +228,7 @@ impl PenaltyBlocks {
                 continue;
             }
             let b = beta.slice(ndarray::s![block.range.clone()]);
-            value += 0.5 * block.lambda * b.dot(&block.matrix.dot(&b));
+            value += 0.5 * block.lambda * b.dot(&block.times(beta));
         }
         value
     }
@@ -315,8 +305,8 @@ pub struct CauseSpecificRoystonParmarBlock {
 /// Cause-specific competing-risks survival as a blockwise custom family.
 ///
 /// Each cause is represented by one `ParameterBlockState`, so endpoint-specific
-/// coefficients, shared smoothing labels, and user-defined coefficient groups
-/// stay on the existing `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
+/// coefficients and shared smoothing labels stay on the existing
+/// `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
 #[derive(Debug, Clone)]
 pub struct CauseSpecificRoystonParmarFamily {
     blocks: Vec<CauseSpecificRoystonParmarBlock>,
@@ -406,7 +396,7 @@ fn validate_cause_specific_block(
     }
     // A cause-specific block's `event_target` is the binary cause-k indicator.
     // The fit projects it per cause as `code == cause_code`, in
-    // `fit_cause_specific_survival_transformation_custom`
+    // `fit_cause_specific_hazards`
     // (fit_orchestration/fit.rs). A label > 1 here means the caller passed raw
     // multi-cause codes instead of projecting per cause. That is a valid finite
     // label, not non-finite input, so it gets its own clear error rather than
@@ -707,10 +697,12 @@ fn cause_specific_pullback_hessian(
     hessian
 }
 
-fn evaluate_cause_specific_block(
+/// The block's log-likelihood at `beta`, with the row weights of its score and of its
+/// negative Hessian on the three primary channels ([`CAUSE_SPECIFIC_PRIMARY_PAIRS`]).
+fn cause_specific_block_rows(
     block: &CauseSpecificRoystonParmarBlock,
     beta: &Array1<f64>,
-) -> Result<(f64, Array1<f64>, Array2<f64>), SurvivalError> {
+) -> Result<(f64, [Array1<f64>; 3], [Array1<f64>; 6]), SurvivalError> {
     let n = block.event_target.len();
     let p = block.x_exit.ncols();
     if beta.len() != p {
@@ -748,16 +740,23 @@ fn evaluate_cause_specific_block(
             hessian_weights[slot][i] = atom.hessian_at(left, right);
         }
     }
+    Ok((log_likelihood, gradient_weights, hessian_weights))
+}
 
+fn evaluate_cause_specific_block(
+    block: &CauseSpecificRoystonParmarBlock,
+    beta: &Array1<f64>,
+) -> Result<(f64, Array1<f64>, Array2<f64>), SurvivalError> {
+    let (log_likelihood, gradient_weights, hessian_weights) =
+        cause_specific_block_rows(block, beta)?;
     let designs = [&*block.x_exit, &*block.x_entry, &*block.x_derivative];
-    let mut gradient = Array1::<f64>::zeros(p);
+    let mut gradient = Array1::<f64>::zeros(block.x_exit.ncols());
     for axis in 0..3 {
         gradient += &fast_atv(designs[axis], &gradient_weights[axis]);
     }
     let hessian = cause_specific_pullback_hessian(block, &hessian_weights);
     Ok((log_likelihood, gradient, hessian))
 }
-
 
 /// The linear inequality system `A·β ≥ b` a cause-specific time block imposes:
 /// the per-row derivative guard `q'(t_i) ≥ floor` at every training row, plus
@@ -888,8 +887,7 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         )?;
         let mut log_likelihood = 0.0;
         for (block, state) in self.blocks.iter().zip(block_states.iter()) {
-            let (ll, _, _) = evaluate_cause_specific_block(block, &state.beta)?;
-            log_likelihood += ll;
+            log_likelihood += cause_specific_block_rows(block, &state.beta)?.0;
         }
         Ok(log_likelihood)
     }
@@ -1321,66 +1319,6 @@ pub fn cause_count_from_event_codes(
     Ok(max_code)
 }
 
-fn compress_positive_collinear_constraints(
-    a: &Array2<f64>,
-    b: &Array1<f64>,
-) -> LinearInequalityConstraints {
-    // Rows merge only when their normalized normals are bit-identical: exactly
-    // proportional constraints collapse to the tightest right-hand side, while a
-    // merely near-collinear pair stays two constraints, which is the safe side.
-    let mut grouped: BTreeMap<Vec<u64>, (Vec<f64>, f64)> = BTreeMap::new();
-    let mut fallbackrows: Vec<(Vec<f64>, f64)> = Vec::new();
-
-    for i in 0..a.nrows() {
-        let row = a.row(i);
-        let scale = row.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        if !scale.is_finite() || scale == 0.0 {
-            if b[i] > 0.0 {
-                fallbackrows.push((row.to_vec(), b[i]));
-            }
-            continue;
-        }
-
-        let normalizedrow: Vec<f64> = row.iter().map(|&v| v / scale).collect();
-        let normalized_rhs = b[i] / scale;
-        let key: Vec<u64> = normalizedrow.iter().map(|&v| (v + 0.0).to_bits()).collect();
-
-        match grouped.get_mut(&key) {
-            Some((_, rhs_max)) => {
-                if normalized_rhs > *rhs_max {
-                    *rhs_max = normalized_rhs;
-                }
-            }
-            None => {
-                grouped.insert(key, (normalizedrow, normalized_rhs));
-            }
-        }
-    }
-
-    let nrows = grouped.len() + fallbackrows.len();
-    let n_cols = a.ncols();
-    let mut a_out = Array2::<f64>::zeros((nrows, n_cols));
-    let mut b_out = Array1::<f64>::zeros(nrows);
-
-    let mut outrow = 0usize;
-    for (_, (row, rhs)) in grouped {
-        for (j, value) in row.into_iter().enumerate() {
-            a_out[[outrow, j]] = value;
-        }
-        b_out[outrow] = rhs;
-        outrow += 1;
-    }
-    for (row, rhs) in fallbackrows {
-        for (j, value) in row.into_iter().enumerate() {
-            a_out[[outrow, j]] = value;
-        }
-        b_out[outrow] = rhs;
-        outrow += 1;
-    }
-
-    LinearInequalityConstraints { a: a_out, b: b_out }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SurvivalMonotonicityPenalty {
     pub tolerance: f64,
@@ -1481,6 +1419,60 @@ impl SurvivalWorkspace {
     }
 }
 
+/// Buffers of [`WorkingModelSurvival::log_posterior_and_gradient`]. Each thread
+/// that evaluates the posterior owns one.
+#[derive(Debug)]
+pub struct SurvivalPosteriorWorkspace {
+    rows: SurvivalWorkspace,
+    covariate_predictor: Array1<f64>,
+    eta_entry: Array1<f64>,
+    eta_exit: Array1<f64>,
+    derivative: Array1<f64>,
+    bands: PredictorBands,
+    exit_score: Array1<f64>,
+}
+
+/// The accumulated rounding of each row's exit, entry and derivative predictor.
+#[derive(Debug)]
+struct PredictorBands {
+    exit: Array1<f64>,
+    entry: Array1<f64>,
+    derivative: Array1<f64>,
+}
+
+impl PredictorBands {
+    fn new(n: usize) -> Self {
+        Self {
+            exit: Array1::zeros(n),
+            entry: Array1::zeros(n),
+            derivative: Array1::zeros(n),
+        }
+    }
+}
+
+/// `Σ_j |x_j β_j|`, summed in eight lanes so the loop vectorizes.
+fn absolute_dot(row: ArrayView1<'_, f64>, beta: ArrayView1<'_, f64>) -> f64 {
+    let (Some(row), Some(beta)) = (row.as_slice(), beta.as_slice()) else {
+        return row.iter().zip(beta).map(|(x, b)| (x * b).abs()).sum();
+    };
+    const LANES: usize = 8;
+    let mut lanes = [0.0_f64; LANES];
+    let row_chunks = row.chunks_exact(LANES);
+    let beta_chunks = beta.chunks_exact(LANES);
+    let tail: f64 = row_chunks
+        .remainder()
+        .iter()
+        .zip(beta_chunks.remainder())
+        .map(|(x, b)| (x * b).abs())
+        .sum();
+    for (x, b) in row_chunks.zip(beta_chunks) {
+        for lane in 0..LANES {
+            lanes[lane] += (x[lane] * b[lane]).abs();
+        }
+    }
+    lanes.iter().sum::<f64>() + tail
+}
+
 /// Per-observation gradients of the unpenalized survival NLL with respect
 /// to each additive offset channel, at a given β. See
 /// [`WorkingModelSurvival::offset_channel_residuals`] for the algebra.
@@ -1529,8 +1521,6 @@ pub struct WorkingModelSurvival {
     monotonicity: SurvivalMonotonicityPenalty,
     structurally_monotonic: bool,
     structural_time_columns: usize,
-    monotonicity_constraint_rows: Option<Array2<f64>>,
-    monotonicity_constraint_offsets: Option<Array1<f64>>,
     workspace: std::sync::Mutex<SurvivalWorkspace>,
 }
 
@@ -1555,8 +1545,6 @@ impl Clone for WorkingModelSurvival {
             monotonicity: self.monotonicity,
             structurally_monotonic: self.structurally_monotonic,
             structural_time_columns: self.structural_time_columns,
-            monotonicity_constraint_rows: self.monotonicity_constraint_rows.clone(),
-            monotonicity_constraint_offsets: self.monotonicity_constraint_offsets.clone(),
             workspace: std::sync::Mutex::new(workspace),
         }
     }
@@ -1758,27 +1746,52 @@ impl WorkingModelSurvival {
     /// roundoff; multiplying it by `u` again made every band `~u²·magnitude`,
     /// so each guard compared against zero. One `O(n·p)` pass per state
     /// evaluation, the cost of one more design product.
-    fn predictor_bands(&self, beta: &Array1<f64>) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-        let n = self.nrows();
-        let p = self.coefficient_dim();
-        let growth = gam_linalg::roundoff::accumulation_growth(p + 1);
-        let mut exit = Array1::<f64>::zeros(n);
-        let mut entry = Array1::<f64>::zeros(n);
-        let mut derivative = Array1::<f64>::zeros(n);
-        let mut row = vec![0.0_f64; p];
-        let magnitude = |row: &[f64], beta: &Array1<f64>| -> f64 {
-            row.iter().zip(beta.iter()).map(|(x, b)| (x * b).abs()).sum::<f64>()
-        };
-        for i in 0..n {
-            self.fill_exit_row(i, &mut row);
-            exit[i] = growth * (magnitude(&row, beta) + self.offset_eta_exit[i].abs());
-            self.fill_entry_row(i, &mut row);
-            entry[i] = growth * (magnitude(&row, beta) + self.offset_eta_entry[i].abs());
-            self.fill_derivative_row(i, &mut row);
-            derivative[i] =
-                growth * (magnitude(&row, beta) + self.offset_derivative_exit[i].abs());
+    fn predictor_bands(&self, beta: &Array1<f64>) -> PredictorBands {
+        let mut bands = PredictorBands::new(self.nrows());
+        self.predictor_bands_into(beta, &mut bands);
+        bands
+    }
+
+    /// The entry, exit and derivative designs of the leading coefficients, and the
+    /// covariate design of the rest when entry and exit share one.
+    fn design_blocks(
+        &self,
+    ) -> (&Array2<f64>, &Array2<f64>, &Array2<f64>, Option<&Array2<f64>>) {
+        match &self.design {
+            SurvivalDesign::Flat {
+                x_entry,
+                x_exit,
+                x_derivative,
+            } => (x_entry, x_exit, x_derivative, None),
+            SurvivalDesign::TimeCovariateShared {
+                time_entry,
+                time_exit,
+                time_derivative,
+                covariates,
+            } => (time_entry, time_exit, time_derivative, Some(covariates)),
         }
-        (exit, entry, derivative)
+    }
+
+    fn predictor_bands_into(&self, beta: &Array1<f64>, bands: &mut PredictorBands) {
+        let growth = gam_linalg::roundoff::accumulation_growth(self.coefficient_dim() + 1);
+        let (x_entry, x_exit, x_derivative, covariates) = self.design_blocks();
+        let (time_beta, covariate_beta) = beta.view().split_at(Axis(0), x_exit.ncols());
+        for i in 0..self.nrows() {
+            // The covariates enter both hazard predictors and not the derivative.
+            let shared =
+                covariates.map_or(0.0, |design| absolute_dot(design.row(i), covariate_beta));
+            bands.exit[i] = growth
+                * (absolute_dot(x_exit.row(i), time_beta)
+                    + shared
+                    + self.offset_eta_exit[i].abs());
+            bands.entry[i] = growth
+                * (absolute_dot(x_entry.row(i), time_beta)
+                    + shared
+                    + self.offset_eta_entry[i].abs());
+            bands.derivative[i] = growth
+                * (absolute_dot(x_derivative.row(i), time_beta)
+                    + self.offset_derivative_exit[i].abs());
+        }
     }
 
     /// The floor an observed derivative must clear at a row with band `band`
@@ -1829,7 +1842,7 @@ impl WorkingModelSurvival {
         self.monotonicity.tolerance.max(0.0)
     }
 
-    fn structural_time_coefficient_constraints(&self) -> Option<LinearInequalityConstraints> {
+    pub(crate) fn monotonicity_linear_constraints(&self) -> Option<LinearInequalityConstraints> {
         if !self.structurally_monotonic {
             return None;
         }
@@ -1864,37 +1877,6 @@ impl WorkingModelSurvival {
             a[[j, j]] = 1.0;
         }
         Some(LinearInequalityConstraints { a, b })
-    }
-
-    pub(crate) fn monotonicity_linear_constraints(&self) -> Option<LinearInequalityConstraints> {
-        let p = self.coefficient_dim();
-        if p == 0 {
-            return None;
-        }
-        if self.structurally_monotonic {
-            return self.structural_time_coefficient_constraints();
-        }
-        if let (Some(rows), Some(offsets)) = (
-            self.monotonicity_constraint_rows.as_ref(),
-            self.monotonicity_constraint_offsets.as_ref(),
-        ) {
-            // A collocation row whose derivative normal is exactly zero states no
-            // constraint on the coefficients.
-            let activerows: Vec<usize> = (0..rows.nrows())
-                .filter(|&i| rows.row(i).iter().any(|&v| v != 0.0))
-                .collect();
-            if activerows.is_empty() {
-                return None;
-            }
-            let mut a = Array2::<f64>::zeros((activerows.len(), p));
-            let mut b = Array1::<f64>::zeros(activerows.len());
-            for (r, &i) in activerows.iter().enumerate() {
-                a.row_mut(r).assign(&rows.row(i));
-                b[r] = self.derivative_guard() - offsets[i];
-            }
-            return Some(compress_positive_collinear_constraints(&a, &b));
-        }
-        None
     }
 
     fn validate_offsets(
@@ -1988,27 +1970,6 @@ impl WorkingModelSurvival {
         Ok::<(), _>(())
     }
 
-    fn validate_monotonicity_constraints(
-        rows: Option<ArrayView2<'_, f64>>,
-        offsets: Option<ArrayView1<'_, f64>>,
-        coefficient_dim: usize,
-    ) -> Result<(Option<Array2<f64>>, Option<Array1<f64>>), SurvivalError> {
-        match (rows, offsets) {
-            (None, None) => Ok((None, None)),
-            (Some(rows), Some(offsets)) => {
-                if rows.ncols() != coefficient_dim
-                    || rows.nrows() != offsets.len()
-                    || rows.iter().any(|v| !v.is_finite())
-                    || offsets.iter().any(|v| !v.is_finite())
-                {
-                    return Err(SurvivalError::DimensionMismatch);
-                }
-                Ok((Some(rows.to_owned()), Some(offsets.to_owned())))
-            }
-            _ => Err(SurvivalError::DimensionMismatch),
-        }
-    }
-
     fn finish_construction(
         age_entry: ArrayView1<f64>,
         age_exit: ArrayView1<f64>,
@@ -2020,8 +1981,6 @@ impl WorkingModelSurvival {
         offset_derivative_exit: Array1<f64>,
         penalties: PenaltyBlocks,
         monotonicity: SurvivalMonotonicityPenalty,
-        monotonicity_constraint_rows: Option<Array2<f64>>,
-        monotonicity_constraint_offsets: Option<Array1<f64>>,
     ) -> Self {
         let n = age_entry.len();
         Self {
@@ -2038,8 +1997,6 @@ impl WorkingModelSurvival {
             monotonicity,
             structurally_monotonic: false,
             structural_time_columns: 0,
-            monotonicity_constraint_rows,
-            monotonicity_constraint_offsets,
             workspace: std::sync::Mutex::new(SurvivalWorkspace::new(n)),
         }
     }
@@ -2084,12 +2041,6 @@ impl WorkingModelSurvival {
         }
         let (offset_eta_entry, offset_eta_exit, offset_derivative_exit) =
             Self::validate_offsets(offsets, n)?;
-        let (monotonicity_constraint_rows, monotonicity_constraint_offsets) =
-            Self::validate_monotonicity_constraints(
-                inputs.monotonicity_constraint_rows,
-                inputs.monotonicity_constraint_offsets,
-                p,
-            )?;
 
         Ok(Self::finish_construction(
             inputs.age_entry,
@@ -2106,62 +2057,46 @@ impl WorkingModelSurvival {
             offset_derivative_exit,
             penalties,
             monotonicity,
-            monotonicity_constraint_rows,
-            monotonicity_constraint_offsets,
         ))
     }
 
-    pub(crate) fn from_time_covariate_inputswith_offsets(
+    /// The model with one hazard for an event of any cause.
+    pub fn from_time_and_covariates(
         inputs: SurvivalTimeCovarInputs<'_>,
-        offsets: Option<SurvivalBaselineOffsets<'_>>,
+        offsets: SurvivalBaselineOffsets<'_>,
         penalties: PenaltyBlocks,
-        monotonicity: SurvivalMonotonicityPenalty,
-        spec: SurvivalSpec,
     ) -> Result<Self, SurvivalError> {
-        if spec == SurvivalSpec::Crude {
-            return Err(SurvivalError::UnsupportedSpec("crude"));
-        }
         let n = inputs.age_entry.len();
-        let p_time = inputs.time_entry.ncols();
-        let p_cov = inputs.covariates.ncols();
-        let p = p_time + p_cov;
+        let time_shape = inputs.time_exit.dim();
         if inputs.age_exit.len() != n
             || inputs.event_target.len() != n
-            || inputs.event_competing.len() != n
             || inputs.sampleweight.len() != n
-            || inputs.time_entry.nrows() != n
-            || inputs.time_exit.nrows() != n
-            || inputs.time_derivative.nrows() != n
+            || time_shape.0 != n
+            || inputs.time_entry.dim() != time_shape
+            || inputs.time_derivative.dim() != time_shape
             || inputs.covariates.nrows() != n
-            || inputs.time_entry.ncols() != inputs.time_exit.ncols()
-            || inputs.time_entry.ncols() != inputs.time_derivative.ncols()
         {
             return Err(SurvivalError::DimensionMismatch);
         }
-        Self::validate_penalties(&penalties, p)?;
+        Self::validate_penalties(&penalties, time_shape.1 + inputs.covariates.ncols())?;
         Self::validate_common_inputs(
             &inputs.age_entry,
             &inputs.age_exit,
             &inputs.event_target,
-            &inputs.event_competing,
+            &Array1::zeros(n).view(),
             &inputs.sampleweight,
         )?;
-        if inputs.time_entry.iter().any(|v| !v.is_finite())
-            || inputs.time_exit.iter().any(|v| !v.is_finite())
-            || inputs.time_derivative.iter().any(|v| !v.is_finite())
-            || inputs.covariates.iter().any(|v| !v.is_finite())
-        {
+        let designs = [
+            &inputs.time_entry,
+            &inputs.time_exit,
+            &inputs.time_derivative,
+            &*inputs.covariates,
+        ];
+        if designs.iter().any(|design| design.iter().any(|v| !v.is_finite())) {
             return Err(SurvivalError::NonFiniteInput);
         }
         let (offset_eta_entry, offset_eta_exit, offset_derivative_exit) =
-            Self::validate_offsets(offsets, n)?;
-        let (monotonicity_constraint_rows, monotonicity_constraint_offsets) =
-            Self::validate_monotonicity_constraints(
-                inputs.monotonicity_constraint_rows,
-                inputs.monotonicity_constraint_offsets,
-                p,
-            )?;
-
+            Self::validate_offsets(Some(offsets), n)?;
         Ok(Self::finish_construction(
             inputs.age_entry,
             inputs.age_exit,
@@ -2177,17 +2112,40 @@ impl WorkingModelSurvival {
             offset_eta_exit,
             offset_derivative_exit,
             penalties,
-            monotonicity,
-            monotonicity_constraint_rows,
-            monotonicity_constraint_offsets,
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
         ))
     }
 
-    /// Enable/disable monotonic time-block enforcement metadata.
-    ///
-    /// Monotonicity is enforced through linear inequality constraints on the
-    /// derivative design; enabling this records how many leading time columns
-    /// belong to that constrained block.
+    /// Replace the fixed part of the time predictor. A baseline search moves it while the
+    /// designs and the penalties stay.
+    pub(crate) fn set_baseline_offsets(
+        &mut self,
+        offsets: SurvivalBaselineOffsets<'_>,
+    ) -> Result<(), EstimationError> {
+        let (entry, exit, derivative) = Self::validate_offsets(Some(offsets), self.nrows())
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        if self.structurally_monotonic {
+            Self::require_nonnegative_derivative_offsets(&derivative)?;
+        }
+        self.offset_eta_entry = entry;
+        self.offset_eta_exit = exit;
+        self.offset_derivative_exit = derivative;
+        Ok(())
+    }
+
+    /// The sign is decided outside the rounding band `γ_n·max|offset|` of the arithmetic
+    /// that formed the offsets.
+    fn require_nonnegative_derivative_offsets(offsets: &Array1<f64>) -> Result<(), EstimationError> {
+        let band = gam_linalg::roundoff::accumulation_growth(offsets.len())
+            * offsets.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if let Some((i, offset)) = offsets.iter().enumerate().find(|(_, offset)| **offset < -band) {
+            crate::bail_invalid_estim!(
+                "structural monotonicity requires nonnegative derivative offsets; found offset_derivative_exit[{i}]={offset:.3e}"
+            );
+        }
+        Ok(())
+    }
+
     /// Overwrite the per-block smoothing parameters `λ_k` in place.
     ///
     /// Used by the REML smoothing-parameter selection for transformation
@@ -2213,9 +2171,11 @@ impl WorkingModelSurvival {
         Ok(())
     }
 
+    /// Declare the first `time_columns` coefficients a monotone time block: its derivative
+    /// basis and offsets must be nonnegative and every other column's zero, and the fit keeps
+    /// these coefficients nonnegative.
     pub fn set_structural_monotonicity(
         &mut self,
-        enabled: bool,
         time_columns: usize,
     ) -> Result<(), EstimationError> {
         let p = self.coefficient_dim();
@@ -2226,91 +2186,50 @@ impl WorkingModelSurvival {
                 p
             );
         }
-        if enabled && time_columns == 0 {
+        if time_columns == 0 {
             crate::bail_invalid_estim!("structural monotonicity requires at least one time column");
         }
-        if enabled {
-            // Offsets and basis entries are formed by arithmetic, so a sign or zero
-            // is decided outside each quantity's own rounding band: `γ_n·max|offset|`
-            // across the rows for an offset, `γ_p·max|entry|` across the row for a
-            // basis entry.
-            let offset_band = gam_linalg::roundoff::accumulation_growth(self.offset_derivative_exit.len())
-                * self
-                    .offset_derivative_exit
-                    .iter()
-                    .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-            for (i, &offset) in self.offset_derivative_exit.iter().enumerate() {
-                if offset < -offset_band {
+        Self::require_nonnegative_derivative_offsets(&self.offset_derivative_exit)?;
+        // A basis entry's sign or zero is decided outside the rounding band
+        // `γ_p·max|entry|` across its row.
+        let mut derivative_row = vec![0.0_f64; p];
+        for i in 0..self.nrows() {
+            self.fill_derivative_row(i, &mut derivative_row);
+            let row_band = gam_linalg::roundoff::accumulation_growth(p)
+                * derivative_row.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            for j in 0..time_columns {
+                let v = derivative_row[j];
+                if v < -row_band {
                     crate::bail_invalid_estim!(
-                        "structural monotonicity requires nonnegative derivative offsets; found offset_derivative_exit[{i}]={offset:.3e}"
+                        "structural monotonicity requires nonnegative time-derivative basis entries; found x_derivative[{i},{j}]={v:.3e}"
                     );
                 }
             }
-            let mut derivative_row = vec![0.0_f64; p];
-            for i in 0..self.nrows() {
-                self.fill_derivative_row(i, &mut derivative_row);
-                let row_band = gam_linalg::roundoff::accumulation_growth(p)
-                    * derivative_row.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                for j in 0..time_columns {
-                    let v = derivative_row[j];
-                    if v < -row_band {
-                        crate::bail_invalid_estim!(
-                            "structural monotonicity requires nonnegative time-derivative basis entries; found x_derivative[{i},{j}]={v:.3e}"
-                        );
-                    }
-                }
-                for j in time_columns..p {
-                    let v = derivative_row[j];
-                    if v.abs() > row_band {
-                        crate::bail_invalid_estim!(
-                            "structural monotonicity requires zero derivative contribution outside the time block; found x_derivative[{i},{j}]={v:.3e}"
-                        );
-                    }
-                }
-            }
-            if let (Some(rows), Some(offsets)) = (
-                self.monotonicity_constraint_rows.as_ref(),
-                self.monotonicity_constraint_offsets.as_ref(),
-            ) {
-                let collocation_offset_band = gam_linalg::roundoff::accumulation_growth(offsets.len())
-                    * offsets.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                for (i, &offset) in offsets.iter().enumerate() {
-                    if offset < -collocation_offset_band {
-                        crate::bail_invalid_estim!(
-                            "structural monotonicity requires nonnegative collocation derivative offsets; found monotonicity_constraint_offsets[{i}]={offset:.3e}"
-                        );
-                    }
-                }
-                for i in 0..rows.nrows() {
-                    let row_band = gam_linalg::roundoff::accumulation_growth(p)
-                        * rows.row(i).iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                    for j in 0..time_columns {
-                        let v = rows[[i, j]];
-                        if v < -row_band {
-                            crate::bail_invalid_estim!(
-                                "structural monotonicity requires nonnegative collocation derivative basis entries; found monotonicity_constraint_rows[{i},{j}]={v:.3e}"
-                            );
-                        }
-                    }
-                    for j in time_columns..p {
-                        let v = rows[[i, j]];
-                        if v.abs() > row_band {
-                            crate::bail_invalid_estim!(
-                                "structural monotonicity requires zero collocation derivative contribution outside the time block; found monotonicity_constraint_rows[{i},{j}]={v:.3e}"
-                            );
-                        }
-                    }
+            for j in time_columns..p {
+                let v = derivative_row[j];
+                if v.abs() > row_band {
+                    crate::bail_invalid_estim!(
+                        "structural monotonicity requires zero derivative contribution outside the time block; found x_derivative[{i},{j}]={v:.3e}"
+                    );
                 }
             }
         }
-        self.structurally_monotonic = enabled;
-        self.structural_time_columns = if enabled { time_columns } else { 0 };
+        self.structurally_monotonic = true;
+        self.structural_time_columns = time_columns;
         Ok(())
     }
 
     /// The number of survival records the likelihood sums over.
     pub fn n_observations(&self) -> usize {
         self.age_exit.len()
+    }
+
+    /// This model with other event indicators, one per row: a competing-risks fit takes
+    /// one cause's events and treats the rest as censored.
+    pub(crate) fn with_events(&self, event_target: Array1<u8>) -> Self {
+        let mut model = self.clone();
+        model.event_target = event_target;
+        model
     }
 
     /// Whether any weighted row enters after the time origin (left truncation).
@@ -2469,63 +2388,31 @@ impl WorkingModelSurvival {
         )
     }
 
-    pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
-        if beta.len() != self.coefficient_dim() {
-            crate::bail_invalid_estim!("survival beta dimension mismatch");
-        }
-
+    /// The unpenalized NLL at one set of row predictors, and the absolute sum of
+    /// its pieces before they cancel: the `w·exp(η)` cumulative-hazard pieces and
+    /// each event row's log terms. The per-row weights of the score and of the
+    /// curvature are left in `rows`. A row whose hazard or cumulative hazard is
+    /// not one of a survival function is refused.
+    fn accumulate_rows(
+        &self,
+        eta_entry: &Array1<f64>,
+        eta_exit: &Array1<f64>,
+        derivative_raw: &Array1<f64>,
+        bands: &PredictorBands,
+        rows: &mut SurvivalWorkspace,
+    ) -> Result<(f64, f64), EstimationError> {
         let n = self.nrows();
-        let p = self.coefficient_dim();
-
-        // Royston-Parmar contract used throughout the engine:
-        //   eta(t) = log(H(t)), where H(t) is cumulative hazard.
-        //
-        // With row-vectors (per subject i):
-        //   a1_i^T := x_exit_i^T,  a0_i^T := x_entry_i^T,  d_i^T := x_derivative_i^T
-        // and scalars:
-        //   eta1_i = a1_i^T beta,  eta0_i = a0_i^T beta,  s_i = d_i^T beta.
-        //
-        // The per-subject negative log-likelihood used below is
-        //   NLL_i(beta) = exp(eta1_i) - exp(eta0_i) - delta_i * (eta1_i + log(s_i)),
-        // with delta_i = event_target_i.
-        //
-        // This is exactly the form whose derivatives are:
-        //   grad_i = exp(eta1_i) a1_i - exp(eta0_i) a0_i - delta_i * (a1_i + d_i / s_i)
-        //   Hess_i = exp(eta1_i) a1_i a1_i^T - exp(eta0_i) a0_i a0_i^T
-        //            + delta_i * (d_i d_i^T) / s_i^2.
-        //
-        // Monotonicity is enforced through linear inequality constraints on the
-        // derivative design. This keeps the baseline smoothing penalty on the
-        // actual spline coefficients and preserves zero-deviation as beta=0.
-        //
-        // The loop below computes exact beta-space derivatives and then adds penalties.
-        // Total predictor = target offset + learned deviation.
-        // This is the same architecture used for flexible binary links:
-        // principled default, plus penalized wiggle/deviation.
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
-
         let mut nll = 0.0;
-        // The absolute sum of the NLL's per-row pieces before they cancel: the
-        // `w·exp(η)` cumulative-hazard pieces and each event row's log terms.
         let mut nll_magnitude = 0.0_f64;
         let derivative_guard = self.derivative_guard();
-        let (exit_band, entry_band, derivative_band) = self.predictor_bands(beta);
-        let mut workspace = self
-            .workspace
-            .lock()
-            .expect("survival workspace mutex was not poisoned by a panicking holder");
-        workspace.reset(n);
+        rows.reset(n);
         let SurvivalWorkspace {
             w_event,
             w_event_inv_deriv,
             w_event_outer,
             w_hess_exit,
             w_hess_entry,
-        } = &mut *workspace;
-
-        // Phase 1: Scalar loop — compute per-observation weights, NLL, validation.
+        } = rows;
         for i in 0..n {
             let w = self.sampleweight[i];
             if w <= 0.0 {
@@ -2555,7 +2442,7 @@ impl WorkingModelSurvival {
             let interval_scaled = h_e_scaled - h_s_scaled;
             let interval = Self::scaled_exp_component(interval_scale, interval_scaled)?;
             let (deriv, deriv_slope) = self
-                .stabilized_structural_derivative(derivative_raw[i], derivative_band[i])
+                .stabilized_structural_derivative(derivative_raw[i], bands.derivative[i])
                 .unwrap_or((derivative_raw[i], 1.0));
             // Monotonicity of η(t) = log H(t) is a structural property of the
             // whole Royston-Parmar spline. If d_eta/dt is *strictly negative*
@@ -2566,7 +2453,7 @@ impl WorkingModelSurvival {
             // their NLL contains `deriv.ln()` and `1.0 / deriv`; censored rows
             // do not, so a value that is zero to within rounding is feasible
             // there. The floors are the row's own rounding band (#2469).
-            let mono_floor = self.derivative_floor(d > 0.0, derivative_band[i]);
+            let mono_floor = self.derivative_floor(d > 0.0, bands.derivative[i]);
             // An event row takes `ln(deriv)` and `1/deriv`, so a derivative that
             // is not strictly positive (a zero band with a zero derivative clears a
             // zero floor) is an event of likelihood `−∞`, refused here rather than
@@ -2575,7 +2462,7 @@ impl WorkingModelSurvival {
                 return Err(EstimationError::ParameterConstraintViolation(format!(
                     "survival monotonicity violated at row {}: d_eta/dt={:.3e} <= tolerance={:.3e} \
                      (band {:.3e})",
-                    i, deriv, derivative_guard, derivative_band[i]
+                    i, deriv, derivative_guard, bands.derivative[i]
                 )));
             }
             if has_entry_interval {
@@ -2585,8 +2472,8 @@ impl WorkingModelSurvival {
                 // decrease inside that band is arithmetic, beyond it the
                 // cumulative hazard genuinely decreased and S(t) is not a
                 // survival function (#2469; this was a `1e-10·scale` constant).
-                let increment_guard = h_e_scaled * exit_band[i]
-                    + h_s_scaled * entry_band[i]
+                let increment_guard = h_e_scaled * bands.exit[i]
+                    + h_s_scaled * bands.entry[i]
                     + gam_linalg::roundoff::UNIT_ROUNDOFF * (h_e_scaled + h_s_scaled);
                 if interval_scaled + increment_guard < 0.0 {
                     return Err(EstimationError::ParameterConstraintViolation(format!(
@@ -2627,6 +2514,140 @@ impl WorkingModelSurvival {
                 w_event_outer[i] = w * inv_deriv * inv_deriv;
             }
         }
+        Ok((nll, nll_magnitude))
+    }
+
+    /// Buffers for [`Self::log_posterior_and_gradient`].
+    pub fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
+        let n = self.nrows();
+        SurvivalPosteriorWorkspace {
+            rows: SurvivalWorkspace::new(n),
+            covariate_predictor: Array1::zeros(n),
+            eta_entry: Array1::zeros(n),
+            eta_exit: Array1::zeros(n),
+            derivative: Array1::zeros(n),
+            bands: PredictorBands::new(n),
+            exit_score: Array1::zeros(n),
+        }
+    }
+
+    /// `log π(β | λ, y)` up to its normalizing constant, the log likelihood less
+    /// the penalty energy `½βᵀS_λβ`, with its gradient written into `gradient`.
+    ///
+    /// The likelihood is the one [`Self::update_state`] fits. That method also
+    /// forms the `O(n·p²)` curvature; a sampler needs only the value and the
+    /// gradient, `O(n·p)`, at each step. A `β` at which the model is not a
+    /// survival function is refused with the error `update_state` gives.
+    pub fn log_posterior_and_gradient(
+        &self,
+        beta: &Array1<f64>,
+        workspace: &mut SurvivalPosteriorWorkspace,
+        gradient: &mut Array1<f64>,
+    ) -> Result<f64, EstimationError> {
+        let p = self.coefficient_dim();
+        if beta.len() != p || gradient.len() != p {
+            crate::bail_invalid_estim!("survival beta dimension mismatch");
+        }
+        let (x_entry, x_exit, x_derivative, covariates) = self.design_blocks();
+        let p_time = x_exit.ncols();
+        let (time_beta, covariate_beta) = beta.view().split_at(Axis(0), p_time);
+        fast_av_into(x_entry, &time_beta, &mut workspace.eta_entry);
+        fast_av_into(x_exit, &time_beta, &mut workspace.eta_exit);
+        fast_av_into(x_derivative, &time_beta, &mut workspace.derivative);
+        if let Some(design) = covariates.filter(|design| design.ncols() > 0) {
+            fast_av_into(design, &covariate_beta, &mut workspace.covariate_predictor);
+            workspace.eta_entry += &workspace.covariate_predictor;
+            workspace.eta_exit += &workspace.covariate_predictor;
+        }
+        workspace.eta_entry += &self.offset_eta_entry;
+        workspace.eta_exit += &self.offset_eta_exit;
+        workspace.derivative += &self.offset_derivative_exit;
+        self.predictor_bands_into(beta, &mut workspace.bands);
+        let (nll, _) = self.accumulate_rows(
+            &workspace.eta_entry,
+            &workspace.eta_exit,
+            &workspace.derivative,
+            &workspace.bands,
+            &mut workspace.rows,
+        )?;
+
+        // ∂ log L/∂η_exit = δw − w·e^{η_exit}, ∂ log L/∂η_entry = w·e^{η_entry},
+        // ∂ log L/∂s = δw/s.
+        let rows = &workspace.rows;
+        workspace.exit_score.assign(&rows.w_event);
+        workspace.exit_score -= &rows.w_hess_exit;
+        let mut time_score = fast_atv(x_exit, &workspace.exit_score);
+        time_score += &fast_atv(x_entry, &rows.w_hess_entry);
+        time_score += &fast_atv(x_derivative, &rows.w_event_inv_deriv);
+        gradient
+            .slice_mut(ndarray::s![..p_time])
+            .assign(&time_score);
+        if let Some(design) = covariates.filter(|design| design.ncols() > 0) {
+            workspace.exit_score += &rows.w_hess_entry;
+            gradient
+                .slice_mut(ndarray::s![p_time..])
+                .assign(&fast_atv(design, &workspace.exit_score));
+        }
+        *gradient -= &self.penalties.gradient(beta);
+        Ok(-nll - self.penalties.deviance(beta))
+    }
+
+    pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
+        if beta.len() != self.coefficient_dim() {
+            crate::bail_invalid_estim!("survival beta dimension mismatch");
+        }
+
+        let n = self.nrows();
+        let p = self.coefficient_dim();
+
+        // Royston-Parmar contract used throughout the engine:
+        //   eta(t) = log(H(t)), where H(t) is cumulative hazard.
+        //
+        // With row-vectors (per subject i):
+        //   a1_i^T := x_exit_i^T,  a0_i^T := x_entry_i^T,  d_i^T := x_derivative_i^T
+        // and scalars:
+        //   eta1_i = a1_i^T beta,  eta0_i = a0_i^T beta,  s_i = d_i^T beta.
+        //
+        // The per-subject negative log-likelihood used below is
+        //   NLL_i(beta) = exp(eta1_i) - exp(eta0_i) - delta_i * (eta1_i + log(s_i)),
+        // with delta_i = event_target_i.
+        //
+        // This is exactly the form whose derivatives are:
+        //   grad_i = exp(eta1_i) a1_i - exp(eta0_i) a0_i - delta_i * (a1_i + d_i / s_i)
+        //   Hess_i = exp(eta1_i) a1_i a1_i^T - exp(eta0_i) a0_i a0_i^T
+        //            + delta_i * (d_i d_i^T) / s_i^2.
+        //
+        // Monotonicity is enforced through linear inequality constraints on the
+        // derivative design. This keeps the baseline smoothing penalty on the
+        // actual spline coefficients and preserves zero-deviation as beta=0.
+        //
+        // The loop below computes exact beta-space derivatives and then adds penalties.
+        // Total predictor = target offset + learned deviation.
+        // This is the same architecture used for flexible binary links:
+        // principled default, plus penalized wiggle/deviation.
+        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
+        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
+        let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
+
+        let bands = self.predictor_bands(beta);
+        let mut workspace = self
+            .workspace
+            .lock()
+            .expect("survival workspace mutex was not poisoned by a panicking holder");
+        let (nll, nll_magnitude) = self.accumulate_rows(
+            &eta_entry,
+            &eta_exit,
+            &derivative_raw,
+            &bands,
+            &mut workspace,
+        )?;
+        let SurvivalWorkspace {
+            w_event,
+            w_event_inv_deriv,
+            w_event_outer,
+            w_hess_exit,
+            w_hess_entry,
+        } = &mut *workspace;
 
         // Phase 2: BLAS-accelerated Hessian and gradient via faer.
         //   H_interval = X_exit^T diag(w_exit) X_exit - X_entry^T diag(w_entry) X_entry
@@ -2755,7 +2776,7 @@ impl WorkingModelSurvival {
         let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
         let deriv_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
         let guard = self.derivative_guard();
-        let (_, _, derivative_band) = self.predictor_bands(beta);
+        let derivative_band = self.predictor_bands(beta).derivative;
 
         let mut row_exit = vec![0.0_f64; p];
         let mut row_entry = vec![0.0_f64; p];
@@ -2827,7 +2848,7 @@ impl WorkingModelSurvival {
         let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
         let deriv_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
         let guard = self.derivative_guard();
-        let (_, _, derivative_band) = self.predictor_bands(beta);
+        let derivative_band = self.predictor_bands(beta).derivative;
 
         let mut row_exit = vec![0.0_f64; p];
         let mut row_entry = vec![0.0_f64; p];
@@ -2957,7 +2978,7 @@ impl WorkingModelSurvival {
         let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
         let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
 
-        let (_, _, derivative_band) = self.predictor_bands(beta);
+        let derivative_band = self.predictor_bands(beta).derivative;
         let mut r_exit = Array1::<f64>::zeros(n);
         let mut r_entry = Array1::<f64>::zeros(n);
         let mut r_deriv = Array1::<f64>::zeros(n);
@@ -3197,8 +3218,7 @@ impl WorkingModelSurvival {
             RawInnerReparamContext, assemble_reparameterized_inner,
         };
         use gam_terms::construction::{
-            canonicalize_penalty_specs, precompute_reparam_invariant_from_canonical,
-            stable_reparameterizationwith_invariant,
+            PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
         };
         use gam_terms::penalty_spec::PenaltySpec;
 
@@ -3383,7 +3403,7 @@ impl WorkingModelSurvival {
         //     matrices+ranges — λ-INDEPENDENT, fixed across the whole outer loop
         //     (a future WorkingModelSurvival cache can memoize them; see the cost
         //     note in the Inc-2 handoff).
-        //   * `stable_reparameterizationwith_invariant` embeds λ = e^{ρ} into
+        //   * `stable_reparameterization` embeds λ = e^{ρ} into
         //     `e_transformed` / `canonical_transformed`, so it MUST be recomputed
         //     at every outer iterate. This is the only λ-dependent piece here.
         //
@@ -3398,7 +3418,6 @@ impl WorkingModelSurvival {
                 local: b.matrix.clone(),
                 col_range: b.range.clone(),
                 structure_hint: None,
-                op: None,
             })
             .collect();
         let nullspace_dims: Vec<usize> = active_penalty_blocks
@@ -3421,14 +3440,12 @@ impl WorkingModelSurvival {
                 k_count
             )));
         }
-        let reparam_invariant =
-            precompute_reparam_invariant_from_canonical(&canonical_penalties, p)
-                .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
-        let reparam = stable_reparameterizationwith_invariant(
+        let reparam = stable_reparameterization(
             &canonical_penalties,
             &lambdas,
             p,
-            &reparam_invariant,
+            None,
+            PenaltyFrame::Transformed,
         )
         .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
 
@@ -3474,6 +3491,7 @@ impl WorkingModelSurvival {
                 (rows.nrows() > 0).then(|| {
                     std::sync::Arc::new(gam_solve::model_types::ActiveLinearConstraintBlock {
                         a: rows.dot(&reparam_inner.qs),
+                        sources: None,
                     })
                 })
             }
@@ -3556,7 +3574,6 @@ impl WorkingModelSurvival {
             deriv_provider: reparam_inner.deriv_provider,
             firth: None,
             nullspace_dim: None,
-            barrier_config: None,
             ext_coords: Vec::new(),
             ext_coord_pair_fn: None,
             rho_ext_pair_fn: None,
@@ -3708,56 +3725,20 @@ pub fn assemble_competing_risks_cif(
     })
 }
 
-/// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards that carry
-/// no rounding band.
+/// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards.
 ///
-/// Without a band there is no scale on which a decrease could be rounding, so
-/// the check is exact: every value must be `>= 0` and every endpoint's
-/// cumulative hazard must be nondecreasing along each row, or the assembly is
-/// refused with [`SurvivalError::NonMonotoneCumulativeHazard`]. Plateaus
-/// (equal consecutive values) are accepted. A producer that knows the rounding
-/// of its own evaluations passes it to
-/// [`assemble_competing_risks_cif_from_endpoints_with_rounding`] instead.
+/// Every value must be `>= 0` and every endpoint's cumulative hazard nondecreasing along each row,
+/// or the assembly is refused with [`SurvivalError::NonMonotoneCumulativeHazard`]. Plateaus (equal
+/// consecutive values) are accepted.
 pub fn assemble_competing_risks_cif_from_endpoints(
     times: ArrayView1<'_, f64>,
     cumulative_hazards: &[Array2<f64>],
 ) -> Result<CompetingRisksCifResult, SurvivalError> {
-    assemble_competing_risks_cif_banded(times, cumulative_hazards, None)
-}
-
-/// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards, each entry
-/// carrying the producer's certified rounding band.
-///
-/// `rounding_bands[k][[row, j]] >= 0` bounds `|computed - exact|` for
-/// `cumulative_hazards[k][[row, j]]`. The exact cumulative hazard is
-/// nondecreasing, so two computed values can read as a decrease only by the
-/// sum of their bands. For one row and one endpoint, the value `H_j` is
-/// compared with the running maximum `H_m` (the value the recurrence carries
-/// forward) and refused when
-///
-/// ```text
-/// H_j - H_m < -(band_j + band_m)      or      H_j < -band_j
-/// ```
-///
-/// A decrease inside the band is clamped to a zero increment. The band is per
-/// entry, so whether one subject's curve is accepted never depends on the
-/// other subjects in the batch (#3529).
-pub fn assemble_competing_risks_cif_from_endpoints_with_rounding(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazards: &[Array2<f64>],
-    rounding_bands: &[Array2<f64>],
-) -> Result<CompetingRisksCifResult, SurvivalError> {
-    assemble_competing_risks_cif_banded(times, cumulative_hazards, Some(rounding_bands))
-}
-
-fn assemble_competing_risks_cif_banded(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazards: &[Array2<f64>],
-    rounding_bands: Option<&[Array2<f64>]>,
-) -> Result<CompetingRisksCifResult, SurvivalError> {
     let n_endpoints = cumulative_hazards.len();
-    if n_endpoints == 0 || times.is_empty() {
-        return Err(SurvivalError::DimensionMismatch);
+    if n_endpoints == 0 {
+        return Err(SurvivalError::InvalidInput {
+            reason: "a cumulative incidence needs at least one endpoint".to_string(),
+        });
     }
     let (n_rows, n_times) = cumulative_hazards[0].dim();
     if n_rows == 0 || n_times == 0 || times.len() != n_times {
@@ -3775,35 +3756,15 @@ fn assemble_competing_risks_cif_banded(
     }
     for endpoint_hazard in cumulative_hazards {
         if endpoint_hazard.dim() != (n_rows, n_times) {
-            return Err(SurvivalError::DimensionMismatch);
+            return Err(SurvivalError::InvalidInput {
+                reason: "every endpoint must have the same rows and times".to_string(),
+            });
         }
         if endpoint_hazard.iter().any(|value| !value.is_finite()) {
             return Err(SurvivalError::NonFiniteInput);
         }
     }
 
-    if let Some(bands) = rounding_bands {
-        if bands.len() != n_endpoints {
-            return Err(SurvivalError::DimensionMismatch);
-        }
-        for band in bands {
-            if band.dim() != (n_rows, n_times) {
-                return Err(SurvivalError::DimensionMismatch);
-            }
-            if band.iter().any(|value| !value.is_finite()) {
-                return Err(SurvivalError::NonFiniteInput);
-            }
-            if band.iter().any(|value| *value < 0.0) {
-                return Err(SurvivalError::InvalidInput {
-                    reason: "competing-risks cumulative-hazard rounding bands must be nonnegative"
-                        .to_string(),
-                });
-            }
-        }
-    }
-    let band_at = |endpoint: usize, row: usize, time_idx: usize| -> f64 {
-        rounding_bands.map_or(0.0, |bands| bands[endpoint][[row, time_idx]])
-    };
     let mut cif: Vec<Array2<f64>> = (0..n_endpoints)
         .map(|_| Array2::<f64>::zeros((n_rows, n_times)))
         .collect();
@@ -3824,32 +3785,20 @@ fn assemble_competing_risks_cif_banded(
         let mut cif_flat = vec![0.0_f64; n_endpoints * n_times];
         let mut surv_row = vec![0.0_f64; n_times];
         let mut previous_cif = vec![0.0_f64; n_endpoints];
-        // `previous_cumulative` is the running maximum the recurrence carries
-        // forward (it starts at the exact origin `H(0) = 0`, band 0), and
-        // `previous_band` is the band of the entry that set it.
         let mut previous_cumulative = vec![0.0_f64; n_endpoints];
-        let mut previous_band = vec![0.0_f64; n_endpoints];
         let mut increments = vec![0.0_f64; n_endpoints];
         let mut previous_total_cumulative = 0.0_f64;
         for time_idx in 0..n_times {
             let mut total_increment = 0.0_f64;
             for endpoint in 0..n_endpoints {
                 let current = cumulative_hazards[endpoint][[row, time_idx]];
-                let band = band_at(endpoint, row, time_idx);
-                if current < -band {
+                let increment = current - previous_cumulative[endpoint];
+                if increment < 0.0 {
                     return Err(SurvivalError::NonMonotoneCumulativeHazard);
                 }
-                let raw_increment = current - previous_cumulative[endpoint];
-                if raw_increment < -(band + previous_band[endpoint]) {
-                    return Err(SurvivalError::NonMonotoneCumulativeHazard);
-                }
-                if raw_increment >= 0.0 {
-                    previous_band[endpoint] = band;
-                }
-                let increment = raw_increment.max(0.0);
                 increments[endpoint] = increment;
                 total_increment += increment;
-                previous_cumulative[endpoint] += increment;
+                previous_cumulative[endpoint] = current;
             }
 
             let survival_left = (-previous_total_cumulative).exp();
@@ -4003,7 +3952,6 @@ mod tests {
             (SurvivalError::DimensionMismatch, FailureCategory::Input),
             (SurvivalError::NonFiniteInput, FailureCategory::Input),
             (SurvivalError::UnsupportedSpec("crude"), FailureCategory::Input),
-            (SurvivalError::InvalidIntegrationSetup, FailureCategory::Input),
             (SurvivalError::InvalidTimeGrid, FailureCategory::Input),
             (
                 SurvivalError::InvalidInput {
@@ -4024,7 +3972,6 @@ mod tests {
                 FailureCategory::Invariant,
             ),
             (SurvivalError::NonMonotoneCumulativeHazard, FailureCategory::Numerical),
-            (SurvivalError::NonPositiveHazard, FailureCategory::Numerical),
             (numerical(), FailureCategory::Numerical),
             (
                 SurvivalError::CauseSpecificBlock {
@@ -4070,14 +4017,8 @@ mod tests {
             name: "time_cause_1".to_string(),
             design: gam_linalg::matrix::DesignMatrix::from(Array2::<f64>::ones((n, p))),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
             gauge_priority: 0,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..crate::custom_family::ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.5, 0.4, 0.3],
@@ -4699,7 +4640,7 @@ mod tests {
     }
 
     /// #3529: whether a row's decrease is refused depends only on that row's
-    /// own values and bands. Row 0 carries `H ~ 1e3`, row 1 a genuine relative
+    /// own values. Row 0 carries `H ~ 1e3`, row 1 a genuine relative
     /// decrease of `1e-5` at `H ~ 1e-3`. The old batch-wide tolerance
     /// `1e-10 * max|H| = 1e-7` let row 1's `1e-8` decrease through as a zero
     /// increment.
@@ -4713,78 +4654,11 @@ mod tests {
             .expect_err("a 1e-5 relative decrease is not rounding");
         assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
 
-        // Rounding bands of `8ε|H|` per entry, the scale of an f64 evaluation, sit
-        // far below the decrease, so the banded assembly refuses it too.
-        let bands = vec![cumulative[0].mapv(|value| 8.0 * f64::EPSILON * value.abs())];
-        let err = assemble_competing_risks_cif_from_endpoints_with_rounding(
-            times.view(),
-            &cumulative,
-            &bands,
-        )
-        .expect_err("a decrease above the entries' rounding bands is refused");
-        assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
-
         // Removing row 1's decrease leaves row 0 unchanged and assembles.
         let mut monotone = cumulative.clone();
         monotone[0][[1, 2]] = row1_peak;
         assemble_competing_risks_cif_from_endpoints(times.view(), &monotone)
             .expect("nondecreasing rows assemble");
-    }
-
-    /// #3529: a decrease within the sum of the two entries' bands is rounding;
-    /// it is clamped to a zero increment, so the CIF is flat across it. The
-    /// same values without a band are refused, and a decrease just past the
-    /// band is refused with it.
-    #[test]
-    fn competing_risks_cif_clamps_a_decrease_inside_its_rounding_band_3529() {
-        let times = array![1.0, 2.0, 3.0, 4.0];
-        let peak = 0.25_f64;
-        let band_value = 4.0 * f64::EPSILON * peak;
-        let dip = peak - band_value;
-        let cumulative = vec![array![[0.1, peak, dip, 0.4]], array![[0.05, 0.1, 0.2, 0.3]]];
-        let bands: Vec<Array2<f64>> = cumulative
-            .iter()
-            .map(|hazard| hazard.mapv(|_| band_value))
-            .collect();
-
-        let result = assemble_competing_risks_cif_from_endpoints_with_rounding(
-            times.view(),
-            &cumulative,
-            &bands,
-        )
-        .expect("a decrease inside the rounding band assembles");
-        assert!(result.cif[0][[0, 2]] >= result.cif[0][[0, 1]]);
-        for time_idx in 0..times.len() {
-            let total = result.cif[0][[0, time_idx]]
-                + result.cif[1][[0, time_idx]]
-                + result.overall_survival[[0, time_idx]];
-            assert_eq!(total, 1.0, "closure at time_idx={time_idx}");
-        }
-
-        let err = assemble_competing_risks_cif_from_endpoints(times.view(), &cumulative)
-            .expect_err("without a band any strict decrease is refused");
-        assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
-
-        let mut past_band = cumulative.clone();
-        past_band[0][[0, 2]] = peak - 4.0 * band_value;
-        let err = assemble_competing_risks_cif_from_endpoints_with_rounding(
-            times.view(),
-            &past_band,
-            &bands,
-        )
-        .expect_err("a decrease past both bands is refused");
-        assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
-
-        let mut negative_band = bands.clone();
-        negative_band[1][[0, 0]] = -1.0;
-        assert!(
-            assemble_competing_risks_cif_from_endpoints_with_rounding(
-                times.view(),
-                &cumulative,
-                &negative_band,
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -4905,8 +4779,6 @@ mod tests {
             x_entry: x_entry.view(),
             x_exit: x_exit.view(),
             x_derivative: x_derivative.view(),
-            monotonicity_constraint_rows: None,
-            monotonicity_constraint_offsets: None,
         }
     }
 
@@ -4924,6 +4796,38 @@ mod tests {
             monotonicity,
             spec,
         )
+    }
+
+    /// The penalty on second differences of an almost straight curve, against its exact value in
+    /// whole numbers.
+    #[test]
+    fn a_strong_penalty_on_an_almost_straight_curve_keeps_its_digits() {
+        let differences = Array2::from_shape_fn((6, 8), |(i, j)| match j.wrapping_sub(i) {
+            0 | 2 => 1.0,
+            1 => -2.0,
+            _ => 0.0,
+        });
+        let (strength, unit) = (1e8, 2.0_f64.powi(-52));
+        let third = (1_i128 << 50) / 3;
+        let bumps: [i128; 8] = [3, -5, 2, 7, -1, 4, -6, 5];
+        let whole: Vec<i128> = (0..).zip(bumps).map(|(j, bump)| j * third + (bump << 20)).collect();
+        let bends: Vec<i128> = whole.windows(3).map(|at| at[0] - 2 * at[1] + at[2]).collect();
+        let penalties = PenaltyBlocks::new(vec![PenaltyBlock {
+            matrix: differences.t().dot(&differences),
+            lambda: strength,
+            range: 0..8,
+            nullspace_dim: 2,
+        }]);
+        let beta: Array1<f64> = whole.iter().map(|&value| value as f64 * unit).collect();
+
+        let energy = 0.5 * strength * unit * unit * bends.iter().map(|bend| bend * bend).sum::<i128>() as f64;
+        let found = penalties.deviance(&beta);
+        assert!((found / energy - 1.0).abs() < 1e-6, "energy {found:e}, exactly {energy:e}");
+        for (j, found) in penalties.gradient(&beta).into_iter().enumerate() {
+            let exact: i128 = (0..6).map(|i| differences[[i, j]] as i128 * bends[i]).sum();
+            let exact = strength * unit * exact as f64;
+            assert!((found / exact - 1.0).abs() < 1e-12, "slope {j}: {found:e}, exactly {exact:e}");
+        }
     }
 
     #[test]
@@ -4947,7 +4851,9 @@ mod tests {
     #[test]
     fn penaltygradient_matches_deviance_finite_difference() {
         let penalties = toy_penalties();
-        let beta = array![10.0, -0.3, 1.2, 7.0];
+        // No penalized slope is zero here: the difference quotient of a zero slope
+        // has the sign of its rounding.
+        let beta = array![10.0, -0.3, 1.4, 7.0];
         let grad = penalties.gradient(&beta);
         let eps = 1e-7;
 
@@ -5014,8 +4920,7 @@ mod tests {
                 message.contains("row 0"),
                 "the refusal must name the event row: {message}"
             ),
-            other => assert!(
-                false,
+            other => panic!(
                 "an event at a zero structural derivative must be a typed refusal, got {:?}",
                 other.map(|state| state.deviance)
             ),
@@ -5090,7 +4995,7 @@ mod tests {
         .expect("model build");
         if structural {
             model
-                .set_structural_monotonicity(true, 2)
+                .set_structural_monotonicity(2)
                 .expect("structural monotonicity");
         }
         model
@@ -5854,7 +5759,7 @@ mod tests {
         )
         .expect("construct structural survival model");
         let err = model
-            .set_structural_monotonicity(true, 1)
+            .set_structural_monotonicity(1)
             .expect_err("negative derivative offsets must be rejected");
         assert!(
             err.to_string()
@@ -5907,11 +5812,15 @@ mod tests {
         )
         .expect("construct structural survival model");
         model
-            .set_structural_monotonicity(true, 1)
+            .set_structural_monotonicity(1)
             .expect("nonnegative derivative design and offsets");
         let beta = array![10.0, 5.0];
         let growth = gam_linalg::roundoff::accumulation_growth(3);
-        let (exit, entry, derivative) = model.predictor_bands(&beta);
+        let PredictorBands {
+            exit,
+            entry,
+            derivative,
+        } = model.predictor_bands(&beta);
         for (label, band, magnitude) in [
             ("exit", exit[0], 57.0),
             ("entry", entry[0], 22.0),
@@ -5940,137 +5849,110 @@ mod tests {
         );
     }
 
+    /// The sampler's posterior evaluation is the fit's: the value and gradient
+    /// `update_state` reports, for the flat and the shared-covariate layouts, with
+    /// delayed entry, case weights, offsets and penalties all in force.
     #[test]
-    fn monotonicity_constraints_collapse_positive_collinearrows() {
-        let a = array![[0.0, 0.5, 0.0], [0.0, 0.25, 0.0], [0.0, 0.125, 0.0]];
-        let b = array![1e-8, 1e-8, 1e-8];
-
-        let compressed = compress_positive_collinear_constraints(&a, &b);
-
-        assert_eq!(compressed.a.nrows(), 1);
-        assert_eq!(compressed.a.ncols(), 3);
-        assert!(compressed.a[[0, 0]].abs() <= 1e-12);
-        assert!((compressed.a[[0, 1]] - 1.0).abs() <= 1e-12);
-        assert!(compressed.a[[0, 2]].abs() <= 1e-12);
-        assert!((compressed.b[0] - 8e-8).abs() <= 1e-18);
-    }
-
-    #[test]
-    fn monotonicity_constraints_preserve_distinct_directions() {
-        let a = array![[1.0, 0.0], [0.0, 1.0], [2.0, 0.0]];
-        let b = array![0.2, 0.3, 0.1];
-
-        let compressed = compress_positive_collinear_constraints(&a, &b);
-
-        assert_eq!(compressed.a.nrows(), 2);
-        let mut saw_x = false;
-        let mut saw_y = false;
-        for i in 0..compressed.a.nrows() {
-            if (compressed.a[[i, 0]] - 1.0).abs() <= 1e-12 && compressed.a[[i, 1]].abs() <= 1e-12 {
-                saw_x = true;
-                assert!((compressed.b[i] - 0.2).abs() <= 1e-12);
-            }
-            if compressed.a[[i, 0]].abs() <= 1e-12 && (compressed.a[[i, 1]] - 1.0).abs() <= 1e-12 {
-                saw_y = true;
-                assert!((compressed.b[i] - 0.3).abs() <= 1e-12);
-            }
-        }
-        assert!(saw_x);
-        assert!(saw_y);
-    }
-
-    #[test]
-    fn monotonicity_constraints_cluster_near_collinearrows() {
-        let a = array![
-            [0.0, 0.5, 0.0],
-            [0.0, 0.50000000003, 0.0],
-            [0.0, 0.49999999997, 0.0]
-        ];
-        let b = array![1e-8, 1.00000000005e-8, 0.99999999995e-8];
-
-        let compressed = compress_positive_collinear_constraints(&a, &b);
-
-        assert_eq!(compressed.a.nrows(), 1);
-        assert_eq!(compressed.a.ncols(), 3);
-        assert!(compressed.a[[0, 0]].abs() <= 1e-12);
-        assert!((compressed.a[[0, 1]] - 1.0).abs() <= 1e-12);
-        assert!(compressed.a[[0, 2]].abs() <= 1e-12);
-        assert!((compressed.b[0] - 2.0e-8).abs() <= 1e-18);
-    }
-
-    #[test]
-    fn monotonicity_constraints_keep_spline_like_near_duplicates_distinct() {
-        // Near-duplicate collocation normals are distinct halfspaces: collapsing them
-        // to one row with the tightest right-hand side would drop constraints whose
-        // normals differ from the kept one, so only bit-identical normalized normals
-        // merge.
-        let a = array![
-            [0.0, 0.401, 0.302, 0.197],
-            [0.0, 0.40100000003, 0.30199999998, 0.19700000001],
-            [0.0, 0.40099999997, 0.30200000002, 0.19699999999],
-            [0.0, 0.125, 0.500, 0.375]
-        ];
-        let b = array![2.0e-8, 2.00000000004e-8, 1.99999999996e-8, 3.0e-8];
-
-        let compressed = compress_positive_collinear_constraints(&a, &b);
-
-        assert_eq!(compressed.a.nrows(), 4);
-        let mut near_duplicate_rhs = Vec::new();
-        let mut distinct_face = false;
-        for i in 0..compressed.a.nrows() {
-            let row = compressed.a.row(i);
-            if row[1] > 0.99 && row[2] > 0.7 && row[3] > 0.49 {
-                near_duplicate_rhs.push(compressed.b[i]);
-            } else {
-                distinct_face = true;
-                assert!((row[1] - 0.25).abs() <= 1e-12);
-                assert!((row[2] - 1.0).abs() <= 1e-12);
-                assert!((row[3] - 0.75).abs() <= 1e-12);
-                assert!((compressed.b[i] - 6.0e-8).abs() <= 1e-18);
-            }
-        }
-        // Each near-duplicate face keeps its own right-hand side on its own
-        // normalization.
-        let mut expected = vec![
-            2.0e-8 / 0.401,
-            2.00000000004e-8 / 0.40100000003,
-            1.99999999996e-8 / 0.40099999997,
-        ];
-        expected.sort_by(f64::total_cmp);
-        near_duplicate_rhs.sort_by(f64::total_cmp);
-        assert_eq!(near_duplicate_rhs, expected);
-        assert!(distinct_face);
-    }
-
-    #[test]
-    fn compressed_monotonicity_constraints_preserve_uncompressed_feasible_region() {
-        let uncompressed_constraints = LinearInequalityConstraints {
-            a: array![
-                [0.0, 0.5, 0.0],
-                [0.0, 1.0 / 3.0, 0.0],
-                [0.0, 0.2, 0.0],
-                [0.0, 0.125, 0.0]
-            ],
-            b: Array1::from_elem(4, 1e-8),
+    fn log_posterior_and_gradient_is_the_working_state_objective() {
+        let n = 23;
+        let age_entry = Array1::from_shape_fn(n, |i| if i % 3 == 0 { 0.0 } else { 0.2 + 0.01 * i as f64 });
+        let age_exit = Array1::from_shape_fn(n, |i| 0.8 + 0.11 * i as f64);
+        let event_target = Array1::from_shape_fn(n, |i| u8::from(i % 2 == 0));
+        let event_competing = Array1::<u8>::zeros(n);
+        let sampleweight = Array1::from_shape_fn(n, |i| if i == 4 { 0.0 } else { 0.5 + 0.1 * i as f64 });
+        let time = |t: f64| [(1.0 + t).ln(), t * t / 10.0];
+        let time_entry = Array2::from_shape_fn((n, 2), |(i, j)| time(age_entry[i])[j]);
+        let time_exit = Array2::from_shape_fn((n, 2), |(i, j)| time(age_exit[i])[j]);
+        let time_derivative = Array2::from_shape_fn((n, 2), |(i, j)| {
+            [1.0 / (1.0 + age_exit[i]), age_exit[i] / 5.0][j]
+        });
+        let covariates = Array2::from_shape_fn((n, 11), |(i, j)| ((i * (j + 2)) as f64).sin());
+        let offset_entry = Array1::from_shape_fn(n, |i| -0.3 + 0.02 * i as f64);
+        let offset_exit = Array1::from_shape_fn(n, |i| -0.1 + 0.02 * i as f64);
+        let offset_derivative = Array1::from_elem(n, 0.05);
+        let penalties = || {
+            PenaltyBlocks::new(vec![
+                PenaltyBlock {
+                    matrix: array![[2.0, -1.0], [-1.0, 1.0]],
+                    lambda: 0.7,
+                    range: 0..2,
+                    nullspace_dim: 0,
+                },
+                PenaltyBlock {
+                    matrix: Array2::eye(11),
+                    lambda: 1.3,
+                    range: 2..13,
+                    nullspace_dim: 0,
+                },
+            ])
         };
-        let compressed_constraints = compress_positive_collinear_constraints(
-            &uncompressed_constraints.a,
-            &uncompressed_constraints.b,
-        );
-
-        let candidates = [
-            array![0.0, 1e-9, 0.0],
-            array![0.0, 4e-8, 0.0],
-            array![0.0, 8e-8, 0.0],
-            array![0.0, 2e-7, 1.5],
-        ];
-        for beta in candidates {
-            let uncompressed_ok = (0..uncompressed_constraints.a.nrows()).all(|i| {
-                uncompressed_constraints.a.row(i).dot(&beta) >= uncompressed_constraints.b[i]
-            });
-            let compressed_ok = (0..compressed_constraints.a.nrows())
-                .all(|i| compressed_constraints.a.row(i).dot(&beta) >= compressed_constraints.b[i]);
-            assert_eq!(compressed_ok, uncompressed_ok);
+        let offsets = || SurvivalBaselineOffsets {
+            eta_entry: offset_entry.view(),
+            eta_exit: offset_exit.view(),
+            derivative_exit: offset_derivative.view(),
+        };
+        let stack = |time: &Array2<f64>, covariates: &Array2<f64>| {
+            ndarray::concatenate(Axis(1), &[time.view(), covariates.view()]).expect("stack")
+        };
+        let x_entry = stack(&time_entry, &covariates);
+        let x_exit = stack(&time_exit, &covariates);
+        let x_derivative = stack(&time_derivative, &Array2::zeros((n, 11)));
+        let flat = survival_model_with_offsets(
+            survival_inputs(
+                &age_entry,
+                &age_exit,
+                &event_target,
+                &event_competing,
+                &sampleweight,
+                &x_entry,
+                &x_exit,
+                &x_derivative,
+            ),
+            Some(offsets()),
+            penalties(),
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
+            SurvivalSpec::Net,
+        )
+        .expect("flat model");
+        let shared = WorkingModelSurvival::from_time_and_covariates(
+            SurvivalTimeCovarInputs {
+                age_entry: age_entry.view(),
+                age_exit: age_exit.view(),
+                event_target: event_target.view(),
+                sampleweight: sampleweight.view(),
+                time_entry,
+                time_exit,
+                time_derivative,
+                covariates: Arc::new(covariates),
+            },
+            offsets(),
+            penalties(),
+        )
+        .expect("shared model");
+        let beta = Array1::from_shape_fn(13, |j| if j < 2 { 0.4 + j as f64 } else { 0.1 * (j as f64).cos() });
+        for model in [&flat, &shared] {
+            let state = model.update_state(&beta).expect("working state");
+            let mut workspace = model.posterior_workspace();
+            let mut gradient = Array1::<f64>::zeros(13);
+            // A second evaluation in the same buffers must not see the first.
+            for _ in 0..2 {
+                let value = model
+                    .log_posterior_and_gradient(&beta, &mut workspace, &mut gradient)
+                    .expect("log posterior");
+                let expected = state.log_likelihood - 0.5 * state.penalty_term;
+                assert!((value - expected).abs() <= 1e-12 * expected.abs().max(1.0));
+                for (actual, negated) in gradient.iter().zip(&state.gradient) {
+                    assert!((actual + negated).abs() <= 1e-11 * negated.abs().max(1.0));
+                }
+            }
+            let mut decreasing = beta.clone();
+            decreasing[1] = -5.0;
+            assert!(
+                model
+                    .log_posterior_and_gradient(&decreasing, &mut workspace, &mut gradient)
+                    .is_err(),
+                "a decreasing cumulative hazard has no posterior density"
+            );
         }
     }
 

@@ -103,7 +103,6 @@ fn aniso_matern_design_psi_derivative_matches_fd_and_is_not_sum_zero() {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(ls0),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: Default::default(),
         aniso_log_scales: Some(eta0.clone()),
     };
@@ -209,20 +208,18 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: Some(vec![0.0, 0.0]),
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
 
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(Array1::ones(n)),
         offset: std::sync::Arc::new(Array1::zeros(n)),
@@ -232,21 +229,9 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
             InverseLink::Standard(StandardLink::Identity),
         ),
         options: FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             max_iter: 30,
-            tol: 1e-6,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
         kappa_options: SpatialLengthScaleOptimizationOptions {
             enabled: true,
@@ -254,9 +239,7 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
             rel_tol: 1e-5,
         },
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
     .expect("anisotropic Matérn full-outer-loop fit should converge");
 
@@ -304,24 +287,11 @@ fn aniso_matern_full_outer_loop_recovers_planted_signal_r2() {
     }
 }
 
-/// One full anisotropic-Matérn outer-loop fit on the noise-free `sin(2·x1)`
-/// signal, parameterized by `double_penalty` and the center budget. Returns the
-/// realized recovery diagnostics: R², the residual / total sums of squares, the
-/// per-axis landed eta (centered contrasts), the landed global length scale ℓ,
-/// and the fitted-vs-true amplitude ratio (peak |fit| / peak |truth|) — the
-/// quantity a nullspace-ridge over-shrinkage would depress below 1.
-struct AnisoRecoveryReport {
-    double_penalty: bool,
-    num_centers: usize,
-    r2: f64,
-    ss_res: f64,
-    ss_tot: f64,
-    eta: Vec<f64>,
-    length_scale: f64,
-    amplitude_ratio: f64,
-}
-
-fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecoveryReport {
+/// The search must leave the SIGNAL axis tighter than the NUISANCE axis (`eta0 > eta1`) on
+/// the noise-free `sin(2·x1)` signal, with 30 farthest-point centers (#1376).
+/// `aniso_matern_design_psi_derivative_matches_fd_and_is_not_sum_zero` checks its gradient.
+#[test]
+fn aniso_matern_search_tightens_the_signal_axis_1376() {
     let n = 180;
     let (x, y) = simulate_aniso_signal(n);
     let y_true = y.clone();
@@ -335,25 +305,23 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
             basis: SmoothBasisSpec::Matern {
                 feature_cols: vec![0, 1],
                 spec: MaternBasisSpec {
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers },
+                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 30 },
                     periodic: None,
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: Some(vec![0.0, 0.0]),
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
 
     let result = gam::fit_model(FitRequest::Standard(StandardFitRequest {
-        data: gam::solver::fit_orchestration::StandardFitData::shared(x),
+        data: x.view(),
         y: std::sync::Arc::new(y),
         weights: std::sync::Arc::new(Array1::ones(n)),
         offset: std::sync::Arc::new(Array1::zeros(n)),
@@ -363,21 +331,9 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
             InverseLink::Standard(StandardLink::Identity),
         ),
         options: FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
             compute_inference: false,
-            skip_rho_posterior_inference: false,
             max_iter: 30,
-            tol: 1e-6,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
         kappa_options: SpatialLengthScaleOptimizationOptions {
             enabled: true,
@@ -385,131 +341,24 @@ fn fit_aniso_recovery(double_penalty: bool, num_centers: usize) -> AnisoRecovery
             rel_tol: 1e-5,
         },
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
-        latent_coord: None,
     }))
-    .expect("anisotropic Matérn ablation fit should converge");
+    .expect("the anisotropic Matérn fit converges");
 
-    let fitted = match result {
-        FitResult::Standard(s) => s,
-        _ => panic!("expected Standard fit result"),
+    let FitResult::Standard(fitted) = result else {
+        panic!("expected Standard fit result");
     };
-
-    let pred = fitted.design.design.to_dense().dot(&fitted.fit.beta);
-    let y_mean = y_true.mean().unwrap_or(0.0);
-    let ss_res: f64 = (&pred - &y_true).mapv(|v| v * v).sum();
-    let ss_tot: f64 = y_true.iter().map(|&v| (v - y_mean) * (v - y_mean)).sum();
-    let r2 = 1.0 - ss_res / ss_tot;
-
-    let peak_fit = pred.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-    let peak_true = y_true.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-    let amplitude_ratio = if peak_true > 0.0 {
-        peak_fit / peak_true
-    } else {
-        f64::NAN
+    let prediction = fitted.design.design.to_dense().dot(&fitted.fit.beta);
+    let residual = (&prediction - &y_true).mapv(|v| v * v).sum();
+    let SmoothBasisSpec::Matern { spec, .. } = &fitted.resolvedspec.smooth_terms[0].basis else {
+        panic!("expected a Matérn term");
     };
-
-    let resolved = &fitted.resolvedspec.smooth_terms[0];
-    let (eta, length_scale) = match &resolved.basis {
-        SmoothBasisSpec::Matern { spec, .. } => (
-            spec.aniso_log_scales.clone().unwrap_or_default(),
-            spec.length_scale.resolved().unwrap(),
-        ),
-        _ => (Vec::new(), f64::NAN),
-    };
-
-    AnisoRecoveryReport {
-        double_penalty,
-        num_centers,
-        r2,
-        ss_res,
-        ss_tot,
-        eta,
-        length_scale,
-        amplitude_ratio,
-    }
-}
-
-/// #1376 anti-regression — the corrected κ-gradient must land the downstream FIT
-/// with the SIGNAL axis tighter than the NUISANCE axis (`eta0 > eta1`) ROBUSTLY
-/// across the penalty ablation, not merely for one penalty setting. On the
-/// noise-free `sin(2·x1)` signal (n=180, ν=5/2) it fits the gate budget (30
-/// farthest-point centers) under BOTH `double_penalty = true` (the original
-/// failing-merge-gate config) and `double_penalty = false` (single bending
-/// penalty), PRINTS the realized κ̂/eta/ℓ/R²/amplitude for each, and asserts only
-/// finiteness + the per-axis eta direction — never masking the real numbers
-/// behind a pass/fail bar. The κ-direction sub-test
-/// (`aniso_matern_design_psi_derivative_matches_fd_and_is_not_sum_zero`) already
-/// certifies the gradient is analytically correct; this probe certifies the fit
-/// lands the contrast the right way regardless of penalty.
-///
-/// Capacity finding (recorded, not re-run): a one-time sweep over center budgets
-/// {30, 60, 120} established that the R²≈0.807 under (double_penalty=true, 30
-/// centers) is a STRUCTURAL ceiling of that config — nullspace-ridge amplitude
-/// shrinkage and Nyquist-marginal x1 resolution — NOT a wrong κ̂ landing: larger
-/// budgets raised R² smoothly while leaving the eta direction unchanged. That
-/// question is settled, so the permanent gate keeps only the gate-budget cells;
-/// each extra full anisotropic-Matérn fit cost the CI per-test budget minutes of
-/// wall-clock for no additional contract (the per-test slow-timeout SIGKILLed the
-/// 5-fit sweep before it could even print). Rerun the {60, 120} cells locally if
-/// the ceiling question is ever reopened.
-///
-/// Run with `--nocapture` to see the table:
-///   cargo test -p gam --test owed_1376 aniso_matern_recovery_ablation -- --nocapture
-#[test]
-fn aniso_matern_recovery_ablation_eta_direction_robust_across_penalty() {
-    let configs = [
-        (true, 30usize),  // the original failing-merge-gate config
-        (false, 30usize), // same gate budget, single (bending) penalty only
-    ];
-
-    println!("\n#1376 aniso-Matérn recovery ablation (noise-free y=sin(2·x1), n=180, ν=5/2):");
-    println!(
-        "  {:>6} {:>8} {:>8} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
-        "dpen", "centers", "R2", "ss_res", "ss_tot", "eta0", "eta1", "ell", "amp_ratio"
+    let eta = spec.aniso_log_scales.as_deref().expect("fitted axis scales");
+    assert!(
+        residual.is_finite() && eta[0] > eta[1],
+        "signal axis {:.4}, nuisance axis {:.4}, length scale {:?}, residual sum {residual:.4e}",
+        eta[0],
+        eta[1],
+        spec.length_scale.resolved(),
     );
-
-    let mut direction: Vec<(bool, usize, f64, f64)> = Vec::new();
-    for (double_penalty, num_centers) in configs {
-        let rep = fit_aniso_recovery(double_penalty, num_centers);
-        let eta0 = rep.eta.first().copied().unwrap_or(f64::NAN);
-        let eta1 = rep.eta.get(1).copied().unwrap_or(f64::NAN);
-        println!(
-            "  {:>6} {:>8} {:>8.4} {:>10.4e} {:>10.4e} {:>9.4} {:>9.4} {:>9.4} {:>9.4}",
-            rep.double_penalty,
-            rep.num_centers,
-            rep.r2,
-            rep.ss_res,
-            rep.ss_tot,
-            eta0,
-            eta1,
-            rep.length_scale,
-            rep.amplitude_ratio,
-        );
-
-        assert!(rep.r2.is_finite(), "R² must be finite");
-        assert!(
-            rep.ss_res.is_finite() && rep.ss_tot > 0.0,
-            "SS must be finite/positive"
-        );
-        assert!(
-            rep.eta.len() == 2 && rep.eta.iter().all(|v| v.is_finite()),
-            "two finite eta contrasts expected"
-        );
-        direction.push((double_penalty, num_centers, eta0, eta1));
-    }
-    println!();
-    // The corrected κ-gradient must point the signal axis tighter than the
-    // nuisance axis in EVERY config — config-robust anti-regression for the
-    // #1376 direction fix. Checked AFTER the full table prints, so the
-    // discriminating (double_penalty=false) rows are always visible even when
-    // an earlier (double_penalty=true) config still fails.
-    for (double_penalty, num_centers, eta0, eta1) in direction {
-        assert!(
-            eta0 > eta1,
-            "signal-axis eta ({eta0:.4}) must exceed nuisance-axis eta ({eta1:.4}) \
-             for double_penalty={double_penalty}, centers={num_centers}"
-        );
-    }
 }

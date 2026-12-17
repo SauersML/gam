@@ -1,236 +1,132 @@
-"""Topology candidates for latent-coordinate fits, and data-driven topology selection.
-
-The constructors (:func:`Circle`, :func:`Cylinder`, :func:`Torus`,
-:func:`Sphere`, :func:`EuclideanPatch`) return smooth descriptors for common
-closed and open latent geometries; :func:`select_topology` and
-:class:`TopologyAutoSelector` score such candidates against data.
-"""
+"""Data-driven choice between topologies: :func:`select_topology` fits a smooth of each candidate
+topology and ranks their evidence."""
 
 from __future__ import annotations
 
-from typing import Any, Literal
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
-from .smooth import (
-    BSpline,
-    Duchon,
-    PeriodicSplineCurve,
-    ShapeConstraintLiteral,
-    Smooth,
-    Sphere as _SphereSmooth,
-    TensorBSpline,
-)
+from ._binding import rust_module
+from ._fit_request import fit_request, fit_table, jsonable
+from ._model import Model
+from ._tables import normalize_table
+from .smooth import Smooth
 
 
 __all__ = [
-    "BasisSpec",
-    "Circle",
-    "Cylinder",
-    "EuclideanPatch",
-    "ScoreKind",
-    "ScoreScale",
-    "SelectTopologyResult",
-    "Sphere",
-    "TopologyAutoSelector",
-    "TopologyAutoSelectorRank",
-    "TopologyAutoSelectorResult",
+    "RankedTopology",
     "TopologyCandidateFailure",
+    "TopologySelection",
     "TopologySelectionError",
-    "TopologyStack",
-    "Torus",
     "select_topology",
-    "stack_topologies",
 ]
 
 
-def _make_topology(
-    kind: Literal["circle", "cylinder", "torus", "sphere", "euclidean_patch"],
-    **opts: Any,
-) -> Smooth:
-    common = {
-        "name": opts["name"],
-        "by": opts["by"],
-        "double_penalty": opts["double_penalty"],
-        "shape_constraint": opts["shape_constraint"],
-    }
+@dataclass(frozen=True, slots=True)
+class TopologyCandidateFailure:
+    """A candidate that could not be ranked, and why.
 
-    if kind == "circle":
-        return PeriodicSplineCurve(
-            n_knots=int(opts["n_knots"]),
-            degree=int(opts["degree"]),
-            output_dim=int(opts["output_dim"]),
-            penalty_order=int(opts["penalty_order"]),
-            **common,
+    ``stage`` is ``"assembly"``, ``"fit"`` or ``"evidence"``. ``error`` is the
+    exception of a failed fit; its ``checkpoint``, when it has one, resumes the
+    fit.
+    """
+
+    name: str
+    stage: str
+    message: str
+    error: BaseException | None
+
+
+class TopologySelectionError(ValueError):
+    """No candidate could be ranked; ``failures`` says why for each."""
+
+    def __init__(self, failures: Sequence[TopologyCandidateFailure]) -> None:
+        self.failures = tuple(failures)
+        super().__init__(
+            "no topology candidate produced a converged selectable fit: "
+            + "; ".join(f"{f.name} [{f.stage}]: {f.message}" for f in self.failures)
         )
 
-    if kind in {"cylinder", "torus"}:
-        periodic = (True, kind == "torus")
-        spec: Smooth = TensorBSpline(
-            marginals=[BSpline(periodic=value) for value in periodic],
-            **common,
-        )
-        setattr(spec, "_gamfit_topology_dim", 2)
-        setattr(spec, "_gamfit_tensor_k", tuple(int(value) for value in opts["n_knots"]))
-        setattr(spec, "_gamfit_tensor_periods", tuple("2*pi" if value else None for value in periodic))
-        setattr(spec, "_gamfit_tensor_identifiability", "sum_tozero")
-        return spec
 
-    if kind == "sphere":
-        spec = _SphereSmooth(
-            n_centers=int(opts["n_knots"]),
-            penalty_order=int(opts["penalty_order"]),
-            kernel=str(opts["kernel"]),
-            radians=bool(opts["radians"]),
-            **common,
-        )
-        setattr(spec, "_gamfit_topology_dim", 2)
-        return spec
+@dataclass(frozen=True, slots=True)
+class RankedTopology:
+    """One candidate's fitted model and its score; the lowest score wins.
 
-    if kind == "euclidean_patch":
-        d = int(opts["d"])
-        centers = opts["centers"]
-        spec = Duchon(
-            centers=int(opts["n_centers"]) if centers is None and d == 1 else centers,
-            m=int(opts["m"]),
-            length_scale=opts["length_scale"],
-            periodic_per_axis=None,
-            **common,
-        )
-        setattr(spec, "_gamfit_topology_dim", d)
-        return spec
-
-    raise AssertionError(f"unknown topology kind: {kind}")
-
-
-def Circle(
-    name: str | None = None,
-    n_knots: int = 20,
-    *,
-    degree: int = 3,
-    penalty_order: int = 2,
-    output_dim: int = 1,
-    by: Any | None = None,
-    double_penalty: bool | None = None,
-    shape_constraint: ShapeConstraintLiteral | None = None,
-) -> Smooth:
-    """Closed one-dimensional loop for angular scalar inputs.
-
-    Use for phase, hue, time-of-day, or other periodic coordinates shaped
-    like ``(N,)`` or one column. Set ``output_dim`` above one for a closed
-    curve embedded in a higher-dimensional response.
-
-    Returns
-    -------
-    Smooth
-        ``PeriodicSplineCurve`` descriptor suitable for
-        :func:`gamfit.topology.select_topology` candidates or ``smooths=`` mappings.
+    ``score`` is the ``reml_score`` of ``model.summary()``: the REML or LAML cost in
+    nats with the term for the unpenalized directions, which makes it comparable
+    between models with different ones.
     """
-    return _make_topology("circle", name=name, n_knots=n_knots, degree=degree, penalty_order=penalty_order, output_dim=output_dim, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
+
+    name: str
+    score: float
+    model: Model
 
 
-def Cylinder(
-    name: str | None = None,
-    n_knots: tuple[int, int] = (20, 8),
-    *,
-    by: Any | None = None,
-    double_penalty: bool | None = None,
-    shape_constraint: ShapeConstraintLiteral | None = None,
-) -> Smooth:
-    """Tensor topology with one periodic axis and one open axis.
+@dataclass(frozen=True, slots=True)
+class TopologySelection:
+    """What :func:`select_topology` found; ``ranked`` is best first."""
 
-    Use when inputs are shaped ``(N, 2)`` and the first column wraps while
-    the second remains Euclidean, such as angle by height or season by trend.
+    ranked: tuple[RankedTopology, ...]
+    failures: tuple[TopologyCandidateFailure, ...]
 
-    Returns
-    -------
-    Smooth
-        ``TensorBSpline`` descriptor with periodicity ``(True, False)``.
+    @property
+    def winner(self) -> RankedTopology:
+        return self.ranked[0]
+
+
+def select_topology(
+    data: Any,
+    formula: str,
+    candidates: Sequence[str] | Mapping[str, str | Smooth] | None = None,
+    **fit_options: Any,
+) -> TopologySelection:
+    """Fit every candidate topology and rank their evidence.
+
+    Parameters
+    ----------
+    data:
+        Table-like input accepted by :func:`gamfit.fit`.
+    formula:
+        A formula whose ``s(..., bs=auto)`` term each candidate fills in, or
+        just a response column name: one smooth over every column that the
+        response and the options (``weights=``, ``offset=``, ...) do not use.
+        In that term, ``period`` and ``origin`` are for the named topologies that
+        close, and ``radians`` is for the sphere. Without a period, a closed
+        column ends where its data end.
+    candidates:
+        Topology names: ``"euclidean"``, ``"circle"``, ``"sphere"``,
+        ``"torus"``, ``"cylinder"``. Or a mapping from names of your own to
+        those or to smooths from :mod:`gamfit.smooth`. The default is every
+        named topology that takes the term's number of columns. A cylinder
+        closes the only column with a period, or else the first.
+    **fit_options:
+        Options of :func:`gamfit.fit`, the same for every candidate.
+
+    Raises
+    ------
+    TopologySelectionError
+        If no candidate could be ranked.
     """
-    return _make_topology("cylinder", name=name, n_knots=n_knots, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
-
-
-def Torus(
-    name: str | None = None,
-    n_knots: tuple[int, int] = (20, 20),
-    *,
-    by: Any | None = None,
-    double_penalty: bool | None = None,
-    shape_constraint: ShapeConstraintLiteral | None = None,
-) -> Smooth:
-    """Tensor topology with two periodic axes.
-
-    Use when inputs are shaped ``(N, 2)`` and both columns wrap, such as
-    phase by phase or longitude by time-of-day.
-
-    Returns
-    -------
-    Smooth
-        ``TensorBSpline`` descriptor with periodicity ``(True, True)``.
-    """
-    return _make_topology("torus", name=name, n_knots=n_knots, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
-
-
-def Sphere(
-    name: str | None = None,
-    n_knots: int = 20,
-    *,
-    penalty_order: int = 2,
-    kernel: str = "sobolev",
-    radians: bool = False,
-    by: Any | None = None,
-    double_penalty: bool | None = None,
-    shape_constraint: ShapeConstraintLiteral | None = None,
-) -> Smooth:
-    """Spherical topology for latitude/longitude style inputs.
-
-    Use for directions on ``S^2`` represented as ``(N, 2)`` coordinates.
-
-    Returns
-    -------
-    Smooth
-        Spherical smooth descriptor.
-    """
-    return _make_topology("sphere", name=name, n_knots=n_knots, penalty_order=penalty_order, kernel=kernel, radians=radians, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
-
-
-def EuclideanPatch(
-    d: int = 2,
-    name: str | None = None,
-    n_centers: int = 64,
-    *,
-    centers: Any | None = None,
-    m: int = 2,
-    length_scale: float | None = None,
-    by: Any | None = None,
-    double_penalty: bool | None = None,
-    shape_constraint: ShapeConstraintLiteral | None = None,
-) -> Smooth:
-    """Open Euclidean baseline with no periodic axes.
-
-    Use for inputs shaped ``(N, d)`` when no closed topology is assumed.
-    For ``d > 1``, pass explicit ``centers``; ``None`` is forwarded so the
-    underlying spec reports the required-center error.
-
-    Returns
-    -------
-    Smooth
-        Duchon smooth descriptor marked with the requested Euclidean dimension.
-    """
-    return _make_topology("euclidean_patch", d=d, name=name, n_centers=n_centers, centers=centers, m=m, length_scale=length_scale, by=by, double_penalty=double_penalty, shape_constraint=shape_constraint)
-
-
-# The selector builds its candidates from the constructors above, so it is
-# imported after they are defined.
-from ._select_topology import (  # noqa: E402
-    BasisSpec,
-    ScoreKind,
-    ScoreScale,
-    SelectTopologyResult,
-    TopologyAutoSelector,
-    TopologyAutoSelectorRank,
-    TopologyAutoSelectorResult,
-    TopologyCandidateFailure,
-    TopologySelectionError,
-    TopologyStack,
-    select_topology,
-    stack_topologies,
-)
+    request = fit_request(fit_options, caller="select_topology")
+    rows, request["training_table_kind"] = (
+        fit_table(data, formula, request) if "~" in formula else normalize_table(data)
+    )
+    if candidates is not None:
+        if isinstance(candidates, Mapping):
+            named = [(name, jsonable(topology)) for name, topology in candidates.items()]
+        else:
+            named = [(name, name) for name in candidates]
+        if not all(isinstance(name, str) for name, _ in named):
+            raise TypeError('a smooth in candidates needs a name: {"mine": smooth}')
+    ranked, failed = rust_module().select_topology_table(
+        rows, formula, json.dumps(None if candidates is None else named), json.dumps(request)
+    )
+    failures = tuple(TopologyCandidateFailure(*failure) for failure in failed)
+    if not ranked:
+        raise TopologySelectionError(failures)
+    return TopologySelection(
+        tuple(RankedTopology(name, score, Model(native)) for name, score, native in ranked),
+        failures,
+    )

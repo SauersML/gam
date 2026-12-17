@@ -1,28 +1,26 @@
 # Response geometry
 
-`gamfit.fit` accepts manifold-valued responses via `response_geometry=`
-and `response_columns=`. Each training response row is mapped to the
-tangent space at the intrinsic Fréchet mean of the training responses.
-A shared-smoothing Gaussian REML fit is then run on the tangent
-coordinates, and predictions are mapped back to the response manifold
-with the exponential map.
+`gamfit.fit` models a response that lies on a manifold: a direction, a composition, a
+covariance matrix. `response_geometry=` names the manifold and `response_columns=` the columns
+of the response. The left side of the formula is then only a label, which may be left out, and
+`composition ~ .` takes every column that is not in `response_columns`.
 
-Supported geometries:
+| `response_geometry` | Response, one row of columns |
+| --- | --- |
+| `"sphere"` | a unit vector |
+| `"simplex"` | a composition: positive parts, of which only the ratios count |
+| `"spd"` | a symmetric positive-definite matrix, row by row |
+| `"grassmann(k=2)"` | a subspace, as an orthonormal frame with `k` columns, row by row |
+| `"stiefel(k=2)"` | an orthonormal frame with `k` columns, row by row |
+| `"poincare"`, `"poincare(curvature=-0.5)"` | a point of the hyperbolic ball; the curvature is -1 unless given |
+| `"constant_curvature(curvature=0.5)"` | a point of a space of this curvature, in the stereographic chart around the mean of the responses |
 
-| `response_geometry` | Response space | Tangent coordinates |
-| --- | --- | --- |
-| `"spherical"` / `"sphere"` | unit sphere | geodesic log-map at the Karcher/Fréchet mean (lives in the ambient tangent plane; norm equals geodesic distance) |
-| `"simplex"` / `"clr"` | strictly positive simplex | centered log-ratio |
-| `"alr"` | strictly positive simplex | additive log-ratio, with the Aitchison Gram installed automatically unless `fisher_rao_w=` is supplied |
-| `"spd"` | symmetric positive-definite matrices | SPD log map; response columns are a flattened square matrix |
-| `"grassmann(k=...)"` | k-dimensional subspaces | Grassmann log map at the intrinsic mean; `n` is inferred from the column count unless supplied |
-| `"stiefel(k=...)"` | orthonormal k-frames | Stiefel tangent chart; `n` is inferred from the column count unless supplied |
-| `"poincare"` / `"poincare(curvature=-0.5)"` | hyperbolic ball with fixed negative curvature | Poincare log map; default curvature is `-1.0` |
-| `"constant_curvature"` | learned constant-curvature family | REML/evidence estimates curvature and reports the spherical / flat / hyperbolic verdict |
-
-For simplex responses, the base point is the Aitchison Fréchet mean
-(the closed componentwise geometric mean). For spherical responses, the
-base point is computed by Karcher iteration on the sphere.
+The fit takes each response to the tangent space at the base point, which is the intrinsic mean
+of the responses, writes it in an orthonormal basis there, and fits all coordinates together as
+one Gaussian model. They share one smoothing parameter per penalty and one residual variance, so
+the fit does not depend on the axes that the response is written in: rotate the directions, or
+change the units of the covariance matrices, and the predictions change the same way. The
+exponential map brings predictions back to the manifold.
 
 ```python
 import numpy as np
@@ -44,50 +42,71 @@ model = gamfit.fit(
 )
 
 pred = model.predict(test)          # columns: sand, silt, clay; rows sum to one
-summary = model.summary()           # includes base_point, coordinates, and shared_fit
+summary = model.summary()
 ```
 
-Pass `response_coordinates="alr"` (or `response_geometry="alr"`) to fit
-a `D − 1` dimensional ALR chart instead of the default `D`-column CLR
-representation. `response_reference=` selects the ALR denominator by
-integer component index and defaults to the last response-column position.
-Euclidean ALR is not Aitchison-isometric, so an ALR fit runs in the raw ALR
-frame and its predictions depend on the (arbitrary) reference component unless
-you pass an explicit `fisher_rao_w=` residual metric. For a reference-free
-simplex fit, prefer the default CLR representation (or ILR): both are already
-Aitchison-isometric (`G = I`), so the fit is invariant to the coordinate choice.
+On the command line
 
-`response_geometry="constant_curvature"` first estimates `kappa_hat` from the
-responses, then fits and predicts on `constant_curvature(dim=D,kappa=kappa_hat)`.
-`model.summary()["curvature"]` carries `kappa_hat`, the profile CI, the
-flatness LR test, and the verdict — plus the two PROVENANCE fields that decide
-how much of it you may read:
+```bash
+gam fit soil.csv 'composition ~ s(x)' --response-geometry simplex \
+  --response-columns sand,silt,clay --out soil.gam
+gam predict soil.gam new.csv --out predicted.csv
+```
+
+`model.summary()` holds
 
 | Field | Meaning |
 | --- | --- |
-| `kappa_hat` | The fitted signed sectional curvature. |
-| `ci_lo`, `ci_hi`, `lo_at_bound`, `hi_at_bound` | The 95% profile-likelihood interval, and whether each endpoint is a real χ²₁ crossing or the point where the walk ran out of chart. An `*_at_bound` endpoint is a lower bound on the interval, not the interval. |
-| `kappa_hat_support` | `"interior"`, `"railed_at_lower_bound"`, `"railed_at_upper_bound"`. A railed `kappa_hat` is a readout of the search box rather than of the data: its SIGN carries information, its MAGNITUDE does not, and the CI and flatness statistics are conditioned on the same box. |
-| `verdict` | `"spherical"`, `"hyperbolic"`, `"flat"`, `"indistinguishable"` — the sign of the interval, not of the point estimate. |
-| `flatness_lr_stat`, `flatness_p_value` | The interior `κ = 0` likelihood-ratio test against a full χ²₁ (no half-χ² correction: `κ = 0` is interior to `Sᵈ ← ℝᵈ → Hᵈ`). |
-| `length_scale_hat` | The kernel range the criterion profiles to AT `kappa_hat`. Every statistic above is a profile over it. |
-| `length_scale_estimated` | `false` when you pinned it with `length_scale=`, in which case `kappa_hat` is conditional on that choice rather than profiled — and a curvature fitted against a wrong range reports the range error. |
-| `length_scale_support` | `"interior"`, `"distance_kernel_limit"`, or `"locally_fixed"`. The middle one is an ARRIVAL rather than a rail: as `ℓ → ∞` the kernel becomes the geodesic distance `−d_κ`, which is an ordinary non-degenerate member of the same family, so `length_scale_hat` there is a lower bound with a meaning. `"locally_fixed"` covers a pin, a stop at the numerical evaluability wall, and a solve that could not certify an interior minimizer. |
+| `base_point` | Where the tangent space touches the manifold. |
+| `sigma2` | The variance of the residuals in each direction of the tangent space, in squared distance on the manifold. For compositions that is the Aitchison distance. |
+| `penalties` | For each penalty its `term`, its `lambda`, and `edf`, the effective degrees of freedom it leaves over all directions. |
+| `reml_score` | The minimized negative restricted log-likelihood of the tangent coordinates. |
+| `notes` | Where the model differs from the request, and the defaults it took. |
 
-For curved matrix / subspace responses, pass response columns containing
-the flattened representation expected by the corresponding geometry
-helper. The returned `ResponseGeometryModel` keeps the scalar coordinate
-fits, base point, coordinate chart, and geometry metadata in its summary.
+A row with a weight in `weights=` has its residual variance divided by it.
+
+## Estimating a curvature
+
+`gamfit.response_geometry.estimate_curvature` estimates the curvature of the space from
+responses that scatter around one point:
+
+```python
+import numpy as np
+from gamfit.response_geometry import estimate_curvature
+
+rng = np.random.default_rng(1)
+tangents = 0.3 * rng.standard_normal((400, 2))
+lengths = np.linalg.norm(tangents, axis=1, keepdims=True)
+points = np.tan(lengths) / lengths * tangents   # a sphere of curvature 1
+
+estimate = estimate_curvature(points)
+estimate.curvature                              # near 1
+estimate.interval                               # 95% likelihood-ratio interval
+estimate.flatness_p_value                       # small: the space is not flat
+```
+
+The columns are coordinates in the stereographic chart around the center of the responses, and
+the distances from the center are taken as normal noise, the same in every direction. A
+predictor that moves the responses would count as noise too, so estimate the curvature from
+replicates, or from a group in which the predictors do not change, and give it to the fit:
+`response_geometry=f"constant_curvature(curvature={estimate.curvature})"`.
+
+The chart of a fit is centered at the mean of all its responses. A group far from that mean
+looks stretched there, and the estimate from it is another number than the curvature that the
+fit needs, so take a group near the mean.
+
+The curvature is positive for a sphere, zero for flat space and negative for hyperbolic space.
+Its unit is one over the squared unit of the columns; `estimate.curvature * estimate.spread**2`
+says without a unit how curved the space is at the scale of the data. A few responses may not
+bound the curvature from below, and then the interval starts at `-inf`. Two kinds of responses
+are refused: those that reach around the sphere, past the point opposite their center, and those
+that reach so near the end of hyperbolic space that the place of their center, as far as it is
+known, decides whether the space holds them all.
 
 ## Fisher-Rao weights
 
-`fisher_rao_w=` supplies behavioral precision blocks for response
-geometry fits. It accepts:
-
-- a length-`N` vector of scalar row weights;
-- one broadcast `(p, p)` positive-semidefinite matrix;
-- dense `(N, p, p)` row-specific precision blocks.
-
-The blocks must be finite, symmetric, and have non-negative diagonal
-entries. They weight the tangent-coordinate shared REML fit without
-changing the response manifold.
+`fisher_rao_w=` gives the precision of the residuals when it is not the same in every
+direction: one symmetric `(p, p)` matrix for `p` response columns, or `(n, p, p)` with one
+matrix per row. It is a quadratic form on tangent vectors in the columns of the response, and
+it must be positive in the directions of the tangent space. `sigma2` is then the factor on
+its inverse.

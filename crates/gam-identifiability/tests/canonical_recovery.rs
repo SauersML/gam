@@ -302,3 +302,71 @@ fn a_direction_found_at_the_mode_refuses_only_a_reduced_fit_3304() {
     assert_eq!(widths(&reduced), vec![2, 1]);
     assert_refused(check_mode(&specs, &reduced));
 }
+
+/// A pair on one side of the solver's limit at the pilot and on the other at the
+/// mode changed by nothing a step resolves. Losing the difference altogether is a
+/// lost direction, and beside a dropped near copy a moved alias is still found.
+#[test]
+fn crossing_the_solver_s_limit_at_the_mode_is_no_change() {
+    let pair = |apart: f64| columns(&[&[(0, 1.0)], &[(0, 1.0), (1, apart)]]);
+    let others = columns(&[&[(2, 1.0)], &[(3, 1.0)]]);
+    let last = |alias: usize| columns(&[&[(alias, 1.0)], &[(5, 1.0)]]);
+    let spanning = [CoefficientCoordinate::Spanning; 3];
+    let (below, above) = (4e-8, 8e-8);
+    for (pilot, mode, moved, width, refused) in [
+        (above, below, false, 2, false),
+        (below, above, false, 1, false),
+        (above, 0.0, false, 2, true),
+        (below, below, true, 1, true),
+        (above, below, true, 2, true),
+    ] {
+        let specs = [
+            two_channel_block(1, pair(pilot), pair(mode), 120),
+            two_channel_block(2, others.clone(), others.clone(), 110),
+            two_channel_block(3, last(2), last(if moved { 4 } else { 2 }), 100),
+        ];
+        let canonical = canonicalize(&specs, &spanning);
+        assert_eq!(widths(&canonical), vec![width, 2, 1], "{}", canonical.audit.summary);
+        let verdict = check_mode(&specs, &canonical);
+        if refused { assert_refused(verdict) } else { verdict.expect("nothing changed") }
+    }
+}
+
+/// An exact alias of one column of a pair moves the pair's singular value, and that
+/// is no new direction, however close the pair is to the solver's limit at the mode.
+/// The third block sets the largest singular value, and so the limit, with the alias
+/// or without it. Otherwise the alias would raise the limit with the pair.
+#[test]
+fn an_alias_beside_a_pair_near_the_limit_adds_nothing_at_the_mode() {
+    let pair = |apart: f64| columns(&[&[(0, 1.0)], &[(0, 1.0), (1, apart)]]);
+    let copy = |apart: f64| columns(&[&[(0, 1.0), (1, apart)], &[(5, 1.0)]]);
+    let bundle = columns(&[&[(2, 1.0)], &[(2, 1.0), (3, 0.1)], &[(2, 1.0), (4, 0.1)]]);
+    for step in 0..40 {
+        let apart = 5e-8 * 1.02_f64.powi(step);
+        let specs = [
+            two_channel_block(1, pair(2e-7), pair(apart), 120),
+            two_channel_block(2, copy(2e-7), copy(apart), 100),
+            two_channel_block(3, bundle.clone(), bundle.clone(), 110),
+        ];
+        let canonical = canonicalize(&specs, &[CoefficientCoordinate::Spanning; 3]);
+        assert_eq!(drops(&canonical), vec![("surface_2", 0)]);
+        check_mode(&specs, &canonical).unwrap_or_else(|error| panic!("{apart:e}: {error}"));
+    }
+}
+
+/// Two equal columns that a penalty tells apart use up one direction of the rows, not
+/// two, so a column that turns away from them at the mode is still found.
+#[test]
+fn a_new_direction_shows_beside_columns_only_a_penalty_tells_apart() {
+    let twins = columns(&[&[(0, 1.0)], &[(0, 1.0)]]);
+    let mut specs = [
+        two_channel_block(1, columns(&[&[(0, 1.0)]]), columns(&[&[(1, 1.0)]]), 100),
+        two_channel_block(2, twins.clone(), twins, 120),
+    ];
+    specs[1].penalties = vec![PenaltyMatrix::Dense(ndarray::array![[1.0, -1.0], [-1.0, 1.0]])];
+    specs[1].initial_log_lambdas = Array1::zeros(1);
+    specs[1].nullspace_dims = vec![1];
+    let canonical = canonicalize(&specs, &[CoefficientCoordinate::Spanning; 2]);
+    assert_eq!(drops(&canonical), vec![("surface_1", 0)]);
+    assert_refused(check_mode(&specs, &canonical));
+}

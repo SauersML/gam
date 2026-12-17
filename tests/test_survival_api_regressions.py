@@ -139,6 +139,18 @@ def test_transformation_survival_parameter_count_is_independent_of_n() -> None:
     )
 
 
+def test_survival_prediction_names_the_horizon_of_its_restricted_mean() -> None:
+    model = gamfit.fit(
+        make_weibull(), "Surv(entry, exit, event) ~ age", survival_likelihood="weibull"
+    )
+    pred = model.predict(prediction_rows())
+    column = pred.columns
+    np.testing.assert_array_equal(column["survival_prob"], pred.survival[:, -1])
+    np.testing.assert_allclose(column["failure_prob"], 1.0 - pred.survival[:, -1])
+    assert pred.rmst_tau == pred.times[-1]
+    assert np.all((column["rmst"] > 0.0) & (column["rmst"] <= pred.rmst_tau))
+
+
 def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
     train = make_competing_risks()
     rows = prediction_rows()[["entry", "exit", "event", "age"]]
@@ -148,7 +160,7 @@ def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
             "Surv(entry, exit, event) ~ age",
             survival_likelihood=likelihood_mode,
         )
-        assert validation["model_class"] == "competing risks survival"
+        assert validation.model_class == "competing risks survival"
 
         model = gamfit.fit(
             train,
@@ -172,6 +184,11 @@ def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
         assert np.all(
             (pred.overall_survival >= 0.0) & (pred.overall_survival <= 1.0)
         )
+        # The restricted mean is readable only with the horizon it stops at.
+        assert pred.rmst_tau == pred.times[-1]
+        rmst = pred.columns["rmst_overall"]
+        assert rmst.shape == (3,)
+        assert np.all((rmst > 0.0) & (rmst <= pred.rmst_tau))
 
         replicates = np.asarray(model.sample_replicates(rows, 41, seed=2300))
         streamed = np.concatenate(
@@ -203,16 +220,13 @@ def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
             interval_pred.overall_survival, pred.overall_survival
         )
 
-        # The cumulative incidence has no derived central interval, so its band
-        # is refused by name (gam#3560); its point estimate and SE publish.
-        assert interval_pred.cif_band_refusal
-        cif_se = np.asarray(interval_pred.cif_se, dtype=float)
-        assert cif_se.shape == (2 * 3, interval_pred.times.size)
-        assert np.all(np.isfinite(cif_se)) and np.all(cif_se >= 0.0)
+        # Every surface carries the central interval of its own posterior law,
+        # the cumulative incidence included (gam#3560).
         cause_surface_fields = (
             "hazard",
             "survival",
             "cumulative_hazard",
+            "cif",
         )
         for field in cause_surface_fields:
             point = np.asarray(getattr(interval_pred, field), dtype=float)
@@ -256,9 +270,8 @@ def test_joint_competing_risks_survival_is_reachable_from_fit(tmp_path) -> None:
         assert np.all(eta <= eta_upper)
         assert np.any(np.asarray(interval_pred.cif_se, dtype=float) > 0.0)
 
-        # #2346: cause-specific custom-family fits now carry the smoothing-
-        # corrected joint covariance (first-order rho-uncertainty inflation
-        # with FirstOrderIdentifiedSubspace provenance), so the omitted mode
+        # #2346: cause-specific fits carry the smoothing-corrected joint
+        # covariance, so the omitted mode
         # and the explicit spelling both succeed and report the corrected
         # provenance — never a silent relabeling of Vb as Vp.
         for requested_mode in (None, "smoothing"):
@@ -305,64 +318,7 @@ def test_latent_survival_accepts_frailty_kwargs() -> None:
         frailty_kind="hazard-multiplier",
         hazard_loading="full",
     )
-    assert validation["model_class"] == "latent survival"
-    assert validation.supported_by_python is True
-
-
-def test_survival_at_accepts_array_like_times() -> None:
-    # Regression for #380: survival_at / hazard_at / cumulative_hazard_at
-    # accept any array-like ``times`` (list / tuple / scalar), not only an
-    # ndarray, and produce results identical to the ndarray path.
-    model = gamfit.fit(
-        make_weibull(260),
-        "Surv(entry, exit, event) ~ age",
-        survival_likelihood="transformation",
-    )
-    pred = model.predict(prediction_rows())
-
-    times_list = [0.5, 1.0, 2.0]
-    times_arr = np.array(times_list, dtype=float)
-
-    for method in ("survival_at", "hazard_at", "cumulative_hazard_at"):
-        reference = np.asarray(getattr(pred, method)(times_arr), dtype=float)
-        from_list = np.asarray(getattr(pred, method)(times_list), dtype=float)
-        from_tuple = np.asarray(getattr(pred, method)(tuple(times_list)), dtype=float)
-        assert reference.shape == (3, len(times_list))
-        np.testing.assert_allclose(from_list, reference, rtol=0.0, atol=0.0)
-        np.testing.assert_allclose(from_tuple, reference, rtol=0.0, atol=0.0)
-
-    # A bare Python scalar must coerce to a single-column 1-time grid.
-    scalar_result = np.asarray(pred.survival_at(1.0), dtype=float)
-    scalar_reference = np.asarray(
-        pred.survival_at(np.array([1.0], dtype=float)), dtype=float
-    )
-    assert scalar_result.shape == (3, 1)
-    np.testing.assert_allclose(scalar_result, scalar_reference, rtol=0.0, atol=0.0)
-
-
-def test_competing_risks_cif_accepts_array_like_times() -> None:
-    # Regression for #380: the standalone competing_risks_cif assembler also
-    # routes ``times`` through coercion and must accept array-likes.
-    train = make_weibull(280)
-    cause = gamfit.fit(
-        train,
-        "Surv(entry, exit, event) ~ age",
-        survival_likelihood="transformation",
-    )
-    pred = cause.predict(prediction_rows())
-
-    times_list = [1.0, 3.0, 6.0]
-    from_arr = gamfit.competing_risks_cif(
-        {"cause_1": pred}, times=np.array(times_list, dtype=float)
-    )
-    from_list = gamfit.competing_risks_cif({"cause_1": pred}, times=times_list)
-    np.testing.assert_allclose(
-        np.asarray(from_list.cif, dtype=float),
-        np.asarray(from_arr.cif, dtype=float),
-        rtol=0.0,
-        atol=0.0,
-    )
-    assert np.asarray(from_list.times, dtype=float).tolist() == times_list
+    assert validation.model_class == "latent survival"
 
 
 def _fit_marginal_slope_worker(result_queue) -> None:

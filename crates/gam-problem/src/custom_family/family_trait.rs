@@ -20,9 +20,9 @@ use crate::custom_family::psi_design::{
 };
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockGeometryDirectionalDerivative, BlockWorkingSet, ExactNewtonJointPsiSecondOrderTerms,
-    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ExactOuterDerivativeOrder,
-    ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
+    BlockGeometryDirectionalDerivative, BlockWorkingSet, DriftDerivResult,
+    ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
+    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -272,15 +272,14 @@ pub trait IndependentOuterSearch<F> {
     fn additional_outer_start_levels(&self) -> Vec<f64>;
 }
 
-
-/// Why a converged coefficient mode is refused as a mode of its trial point's
-/// posterior ([`CustomFamily::coefficient_mode_refusal`]).
+/// Why a fitted coefficient mode is refused as a mode of its posterior
+/// ([`CustomFamily::coefficient_mode_refusal`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoefficientModeRefusal {
     /// The objective falls below the mode along a boundary the coefficient
-    /// space approaches without reaching, so the posterior's infimum is not a
-    /// mode and these data do not identify the fitted point at this trial
-    /// point (gam#3003).
+    /// space approaches without reaching, so the fitted point is not the optimum
+    /// (gam#3003). Another point may still be one: this is no verdict on the
+    /// data (gam#3209).
     NotIdentified {
         /// The family's certificate, rendered for the error message.
         reason: String,
@@ -289,29 +288,6 @@ pub enum CoefficientModeRefusal {
 
 /// User-defined family contract for multi-block generalized models.
 pub trait CustomFamily {
-    /// Family-owned fingerprint for persistent coefficient warm-starts.
-    ///
-    /// The generic block specs contain design matrices, offsets, penalties,
-    /// and dimensions, but they deliberately do not know the family response
-    /// vector or likelihood-side data stored on `Self`. Reusing β across
-    /// different responses is mathematically unsafe, so persistent block-level
-    /// warm-starts are honoured only for families that provide a fingerprint of
-    /// the data that defines their likelihood. Returning `None` (the default)
-    /// means the family cannot key a record: a fit given a configured
-    /// `BlockwiseFitOptions::persistent_warm_start_store` then REFUSES it with
-    /// `CustomFamilyError::UnsupportedConfiguration` naming the family
-    /// (gam#3002), never a silent cold fit. Outer ρ cache remains available
-    /// independently through `BlockwiseFitOptions::cache_session`.
-    fn persistent_warm_start_fingerprint(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Option<String> {
-        assert_valid_blockspecs(specs, "persistent warm-start fingerprint");
-        assert_valid_options(options, "persistent warm-start fingerprint");
-        None
-    }
-
     /// Evaluate log-likelihood and per-block working quantities at current block predictors.
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String>;
 
@@ -414,28 +390,29 @@ pub trait CustomFamily {
         false
     }
 
-    /// Why a converged coefficient mode is not a mode of its trial point's
-    /// posterior, when the family can prove it is not (gam#3003), typed so a
-    /// caller acting on the verdict reads it and not its text (gam#4577).
+    /// Why the mode a fit is about to publish is not identified, when the family
+    /// can prove it is not (gam#3003), typed so a caller acting on the verdict
+    /// reads it and not its text (gam#4577).
     ///
     /// Convergence certifies stationarity. It cannot see a boundary the
     /// coefficient space approaches without reaching, along which the objective
     /// `−ℓ + ½βᵀS_λβ` falls below the mode's value: the posterior's infimum then
-    /// lies at infinity, and the mode's Laplace criterion describes nothing. A
-    /// family that has derived such a limit in closed form states it here, and
-    /// the joint criterion refuses the trial point exactly as it refuses an
-    /// unconverged one.
+    /// lies at infinity. A family that has derived such a limit in closed form
+    /// states it here, and the fit is refused. The smoothing search asks nothing
+    /// of the kind about the modes it passes.
     ///
     /// `states` are the mode's coefficient states, `log_likelihood` and
-    /// `penalty_value` the two terms of the objective it minimised, and
-    /// `s_lambdas` each block's `S_λ` at the trial point. The default refuses
-    /// nothing.
+    /// `block_penalties` the terms of the objective it minimised, and
+    /// `s_lambdas` each block's `S_λ` at the selected smoothing parameters. A block's
+    /// penalty is the solve's own value: `½βᵀS_λβ` formed again from `S_λ` loses it in
+    /// rounding under heavy smoothing. It is `None` where a penalty acts on all blocks
+    /// together. The default refuses nothing.
     fn coefficient_mode_refusal(
         &self,
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         // "Nothing refutes this mode" is a statement about one coefficient point
@@ -447,7 +424,10 @@ pub trait CustomFamily {
             "coefficient mode refusal: one S_λ per block"
         );
         assert!(
-            log_likelihood.is_finite() && penalty_value.is_finite(),
+            log_likelihood.is_finite()
+                && block_penalties.is_none_or(|shares| {
+                    shares.len() == specs.len() && shares.iter().all(|share| share.is_finite())
+                }),
             "coefficient mode refusal: a converged mode has a finite objective"
         );
         Ok(None)
@@ -663,8 +643,8 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional inequality constraints for a block update: `A * beta_block
-    /// >= b`, carried either as explicit rows or as a factored cone
+    /// The inequality constraints `A * beta_block >= b` of a block, by default
+    /// the rows its terms ask for, carried either as explicit rows or as a factored cone
     /// ([`ConstraintSet`]). Small blocks return
     /// `ConstraintSet::Dense(...)`; a Khatri-Rao tensor block returns the
     /// factored monotonicity cone so the row set never materializes.
@@ -674,8 +654,6 @@ pub trait CustomFamily {
         block_index: usize,
         block_spec: &ParameterBlockSpec,
     ) -> Result<Option<ConstraintSet>, String> {
-        // "Unconstrained" is a statement about one specific block; the index
-        // and the spec must therefore agree on which block that is.
         assert!(!block_spec.name.is_empty());
         assert_block_index_matches_spec(
             block_states,
@@ -683,7 +661,7 @@ pub trait CustomFamily {
             block_spec,
             "block linear constraints",
         );
-        Ok(None)
+        Ok(block_spec.linear_constraints.clone().map(ConstraintSet::Dense))
     }
 
     /// The rate of the rows of [`Self::block_linear_constraints`] along design axis `psi_index`,
@@ -1658,6 +1636,23 @@ pub trait CustomFamily {
         specs.len() <= 1 || self.likelihood_blocks_uncoupled() || self.has_explicit_joint_hessian()
     }
 
+    /// The family whose joint Hessian the criterion's log-determinant reads, with all its
+    /// derivatives, where that is not this family's own (gam#2748).
+    ///
+    /// The mode, its score and its response to the outer coordinates stay this family's; the
+    /// difference between the two Hessians enters through that response alone. A family answers
+    /// `Some` when its Hessian has a term that can cancel the curvature at the mode without
+    /// making the likelihood any wider, which the Laplace term would price as width. Both
+    /// families supply a joint Hessian workspace with its first derivative, and a ψ workspace if a
+    /// ψ moves a design. Neither arms the Jeffreys term, rescales its curvature or supplies an
+    /// outer Hessian of its own.
+    fn criterion_curvature_family(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// The joint curvature on a scale that does not overflow, for a family whose exact one can: the
     /// scaled Hessian, the factor `rho_curvature_scale` of every penalty derivative beside it, and
     /// the `hessian_logdet_correction` that turns `log|H_scaled|` into `log|H_exact|`.
@@ -1772,6 +1767,9 @@ pub trait CustomFamily {
     /// The likelihood's explicit first-order terms in design coordinate `psi_index` at fixed `β`,
     /// over the flattened coefficients: the derivatives of `−ℓ`, of its score and of its Hessian.
     /// The caller adds the penalty's share and the response of the mode.
+    ///
+    /// This hook and the two below default to what the family's ψ workspace
+    /// answers, so a family with a workspace need not write them.
     fn exact_newton_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
@@ -1783,7 +1781,10 @@ pub trait CustomFamily {
         assert_states_match_specs(block_states, specs, "exact Newton joint psi terms");
         assert_hyper_layout_matches_specs(hyper_layout, specs, "exact Newton joint psi terms");
         assert_psi_index_in_layout(hyper_layout, psi_index, "exact Newton joint psi terms");
-        Ok(None)
+        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
+            Some(workspace) => workspace.first_order_terms(psi_index),
+            None => Ok(None),
+        }
     }
 
     /// Optional exact second-order joint psi terms over the flattened
@@ -1826,7 +1827,10 @@ pub trait CustomFamily {
             psi_index_j,
             "exact Newton joint psi second-order terms (j)",
         );
-        Ok(None)
+        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
+            Some(workspace) => workspace.second_order_terms(psi_index_i, psi_index_j),
+            None => Ok(None),
+        }
     }
 
     /// Optional per-evaluation workspace for exact joint ψ derivatives.
@@ -1908,7 +1912,16 @@ pub trait CustomFamily {
             d_beta_flat.iter().all(|v| !v.is_nan()),
             "{context}: NaN entry in the joint coefficient direction"
         );
-        Ok(None)
+        let Some(workspace) =
+            self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)?
+        else {
+            return Ok(None);
+        };
+        let drift = workspace.hessian_directional_derivative(psi_index, d_beta_flat)?;
+        Ok(drift.map(|drift| match drift {
+            DriftDerivResult::Dense(matrix) => matrix,
+            DriftDerivResult::Operator(operator) => operator.to_dense(),
+        }))
     }
 
     /// [`Self::exact_newton_joint_psihessian_directional_derivative`] along

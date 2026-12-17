@@ -47,7 +47,7 @@ directions as the enrichment widens: ``energy_scale`` grows with the center coun
 while the residual spectrum of a smooth 1-D radial kernel decays geometrically
 once the design already spans its coarse directions. Reproducing the same linear
 algebra outside the engine on the ladder above (design from
-``Model.design_matrix``, enrichment from ``gamfit.basis.duchon_basis`` at
+``Model.design_matrix``, enrichment from the Duchon basis at
 ``enrichment_width`` equal-mass centers) recovers the shipped ranks exactly and
 shows the crossing:
 
@@ -74,7 +74,7 @@ there is new resolution to test against; the reference d.f. must reflect that
 width instead of collapsing as it grows.
 
 Related: the same truncation costs the test its power at the rungs where it does
-still report (``bug_hunt_basis_adequacy_reference_df_collapses_as_the_enrichment_widens_test.py``).
+still report (the Rust test ``a_larger_basis_is_tested_with_more_degrees_of_freedom``).
 """
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ def test_control_a_narrow_one_dimensional_smooth_still_gets_a_verdict() -> None:
 
 
 def test_control_a_two_dimensional_smooth_gets_a_verdict_at_a_far_greater_width() -> None:
-    """Green today: ``te(x, z)`` realizes 48 columns -- more than twice the 1-D
+    """Green today: ``te(x, z, k=7)`` realizes 48 columns -- more than twice the 1-D
     cliff -- and still reports. The cliff is not a budget or a cost cap."""
     rng = np.random.default_rng(21)
     n = 3000
@@ -128,7 +128,7 @@ def test_control_a_two_dimensional_smooth_gets_a_verdict_at_a_far_greater_width(
         "z": z,
         "y": np.sin(8.0 * np.pi * x) + np.cos(6.0 * np.pi * z) + 0.3 * rng.standard_normal(n),
     }
-    row = _check_row(data, "y ~ te(x, z)")
+    row = _check_row(data, "y ~ te(x, z, k=7)")
     assert row["basis_dim"] > max(_WIDE_K)
     assert row["provenance"] == "radial_enrichment"
     assert row["p_value"] is not None

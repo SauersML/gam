@@ -13,14 +13,17 @@
 //! silent, which is why the assertions below are on the surface itself rather
 //! than on shapes.
 
+use gam::test_support::calibration::standard_normal_quantile as normal_quantile;
 use std::collections::HashMap;
 
 use csv::StringRecord;
-use gam::families::survival::replay_slope_time_margin_value_tangent_design;
+use gam::families::survival::predict::{
+    FittedSurvivalBlocks, SurvivalPredictEstimand, SurvivalPredictRequest, fitted_survival_rows,
+};
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 
 /// Smaller than the recovery fixture on purpose: replay exactness is a
 /// deterministic property of a converged fit, so it needs a fit that converges,
@@ -33,34 +36,10 @@ const LOCATION_TREND: f64 = 0.95;
 const SLOPE_TIME_DEGREE: usize = 2;
 const SLOPE_TIME_K: usize = 4;
 
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
 fn planted_eta(time: f64, z: f64) -> f64 {
     let slope = SLOPE_LEVEL + SLOPE_TREND * time.ln();
     let location = LOCATION_LEVEL + LOCATION_TREND * time.ln();
     location * (1.0 + slope * slope).sqrt() + slope * z
-}
-
-fn normal_quantile(p: f64) -> f64 {
-    let cdf = |x: f64| gam_math::probability::normal_cdf(x);
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 fn planted_event_time(u: f64, z: f64) -> f64 {
@@ -82,15 +61,15 @@ fn build_dataset() -> (gam::inference::data::EncodedDataset, Vec<f64>) {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
-    let mut state: u64 = 0x2765_5A1E_2767_D00D_u64;
+    let mut rng = TestRng::new(0x2765_5A1E_2767_D00D_u64);
 
     let mut raw_scores: Vec<f64> = Vec::with_capacity(N);
     let mut draws: Vec<f64> = Vec::with_capacity(N);
     let mut censor: Vec<f64> = Vec::with_capacity(N);
     for _ in 0..N {
-        raw_scores.push(next_gauss(&mut state));
-        draws.push(next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6));
-        censor.push(next_unit(&mut state));
+        raw_scores.push(rng.normal());
+        draws.push(rng.unit().clamp(1e-6, 1.0 - 1e-6));
+        censor.push(rng.unit());
     }
     let mean = raw_scores.iter().sum::<f64>() / N as f64;
     let variance = raw_scores.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / N as f64;
@@ -196,32 +175,30 @@ fn a_saved_follow_up_varying_slope_replays_the_design_it_was_fitted_against_2765
         "the fitted slope width must factor through its own margin"
     );
 
-    // Rebuild the covariate factor exactly as predict does, then replay the
-    // tensor product against the SAVED knots at the training exit times.
+    // The slope design at the training exit times, rebuilt from the saved terms and the SAVED knots.
     let headers = data.headers.clone();
     let col_map: HashMap<String, usize> = headers
         .iter()
         .enumerate()
         .map(|(index, name)| (name.clone(), index))
         .collect();
-    let slopespec = gam::families::survival::resolve_termspec_for_prediction(
-        &model.resolved_slopespec.as_ref().cloned(),
-        Some(&headers),
-        &col_map,
-        "resolved_slopespec",
-    )
-    .expect("the saved slope term spec must resolve against its own headers");
-    let covariate_design =
-        gam_terms::smooth::build_term_collection_design(data.values.view(), &slopespec)
-            .expect("rebuild the slope covariate factor");
-    let exit_times = ndarray::Array1::from_vec(times.clone());
-    let replayed = replay_slope_time_margin_value_tangent_design(
-        exit_times.view(),
-        basis,
-        &covariate_design.design,
-    )
-    .expect("replay the slope design from the saved margin")
-    .value;
+    let zeros = ndarray::Array1::<f64>::zeros(times.len());
+    let rows = fitted_survival_rows(&SurvivalPredictRequest {
+        model: &model,
+        data: data.values.view(),
+        col_map: &col_map,
+        training_headers: Some(&headers),
+        primary_offset: &zeros,
+        noise_offset: &zeros,
+        time_grid: None,
+        with_uncertainty: false,
+        estimand: SurvivalPredictEstimand::Plugin,
+    })
+    .expect("the saved model's likelihood rows");
+    let FittedSurvivalBlocks::MarginalSlope(rows) = rows.blocks else {
+        panic!("a marginal-slope model has marginal-slope rows");
+    };
+    let replayed = rows.slope;
 
     assert_eq!(
         replayed.ncols(),

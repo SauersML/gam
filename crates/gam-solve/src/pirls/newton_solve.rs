@@ -1,425 +1,8 @@
-//! Penalized-Hessian assembly and the Newton / penalized-least-squares step:
-//! dense vs sparse XᵀWX Gram backends, ridge positive-definiteness rescue,
+//! The Newton / penalized-least-squares step: ridge positive-definiteness rescue,
 //! dense/sparse/implicit Newton-direction solves, bound- and linear-constraint
 //! active-set KKT machinery, and the soft-acceptance progress test.
 
 use super::*;
-// `Unbind::unbound()` maps a faer bound sparse column index back to `usize`
-// for `x_dense` indexing. Imported directly at the call site rather than via
-// the pirls prelude re-export (which the deny-warnings build flagged as an
-// unused re-export even though the trait method is used here, #2306/build).
-use faer::Unbind;
-
-pub(crate) const DENSE_OUTER_MAX_P: usize = 1024;
-
-// Estimated FLOP threshold below which spawning rayon workers for the dense
-// outer-product path costs more than the work itself. Calibrated to cover
-// rayon's per-task overhead (microseconds) plus the cost of zeroing one dense
-// buffer per worker; below this, everything stays on the calling thread.
-pub(crate) const DENSE_OUTER_PARALLEL_FLOP_THRESHOLD: u64 = 100_000;
-
-/// Backend selection for sparse-design XᵀWX assembly.
-///
-/// XᵀWX = Σᵢ wᵢ · xᵢ xᵢᵀ. The matrix is symmetric, so only the upper triangle
-/// needs to be computed; the only consumer (`assemble_upper`) filters to
-/// row ≤ col. Two backends trade off in opposite memory regimes:
-///
-/// * **Dense outer-product** (small p): allocate a dense p×p buffer and
-///   accumulate one rank-1 update per data row. Per-row work is nnz(xᵢ)² —
-///   for B-spline-style designs this dominates SpGEMM by orders of magnitude.
-///
-/// * **Sparse SpGEMM** (large p): faer's symbolic + numeric pipeline. Avoids
-///   the dense p×p buffer when it would no longer be cache-resident.
-pub(crate) enum XtWxBackend {
-    Dense(DenseOuterState),
-    Sparse(SparseSpGemmState),
-}
-
-/// State for the dense outer-product backend.
-///
-/// `xtwx_dense` is row-major p×p; the inner loop fills only the upper triangle
-/// (j ≤ k), exploiting faer's CSC convention that row indices within each
-/// column are stored in ascending order. Lower-triangle entries are left at
-/// zero — they are written through the scatter to `xtwxvalues` but never read,
-/// because `assemble_upper` filters to row ≤ col.
-pub(crate) struct DenseOuterState {
-    pub(crate) xtwx_dense: Array2<f64>,
-}
-
-/// State for the sparse-SpGEMM backend (faer numeric matmul scratch and the
-/// row-scaled `X^T W` left factor and unscaled `X` right factor that feed it).
-/// This asymmetric factorization preserves signed observed-information weights
-/// exactly and is cheaper than forming two square-root-scaled factors.
-pub(crate) struct SparseSpGemmState {
-    pub(crate) wxvalues: Vec<f64>,
-    pub(crate) wx_tvalues: Vec<f64>,
-    pub(crate) info: SparseMatMulInfo,
-    pub(crate) scratch: MemBuffer,
-    pub(crate) par: Par,
-}
-
-pub(crate) struct SparseXtWxCache {
-    pub(crate) xtwx_symbolic: SymbolicSparseColMat<usize>,
-    pub(crate) xtwxvalues: Vec<f64>,
-    pub(crate) nrows: usize,
-    pub(crate) ncols: usize,
-    pub(crate) nnz: usize,
-    pub(crate) x_col_ptr: Vec<usize>,
-    pub(crate) xrow_idx: Vec<usize>,
-    /// CSC of Xᵀ. In CSC, column i of Xᵀ stores the nonzeros of row i of X,
-    /// so this doubles as a CSR view of X for row-by-row access in the
-    /// dense-outer path.
-    pub(crate) x_t_csc: SparseColMat<usize, f64>,
-    pub(crate) backend: XtWxBackend,
-}
-
-impl SparseXtWxCache {
-    pub(crate) fn new(x: &SparseColMat<usize, f64>) -> Result<Self, EstimationError> {
-        // For X^T X where X is CSC: X^T is a SparseRowMat, which we need to
-        // convert to CSC format for the matmul API.
-        let x_t_csc =
-            x.as_ref().transpose().to_col_major().map_err(|_| {
-                EstimationError::InvalidInput("failed to transpose to CSC".to_string())
-            })?;
-        let (xtwx_symbolic, info) = sparse_sparse_matmul_symbolic(x_t_csc.symbolic(), x.symbolic())
-            .map_err(|_| {
-                EstimationError::InvalidInput("failed to build symbolic XtWX cache".to_string())
-            })?;
-        let xtwxvalues = vec![0.0; xtwx_symbolic.row_idx().len()];
-
-        let backend = if x.ncols() <= DENSE_OUTER_MAX_P {
-            XtWxBackend::Dense(DenseOuterState {
-                xtwx_dense: Array2::<f64>::zeros((x.ncols(), x.ncols())),
-            })
-        } else {
-            // The SpGEMM scratch is sized by the handle's degree, so the handle
-            // is captured once here and every numeric product reuses it. The
-            // product's words do not depend on the degree (#2627: identical XᵀX
-            // at Seq and rayon 4/8/24 on pools 1/4/24), so it runs at the pool
-            // width without costing determinism.
-            let par = gam_linalg::faer_ndarray::pool_parallelism();
-            let scratch = MemBuffer::new(sparse_sparse_matmul_numeric_scratch::<usize, f64>(
-                xtwx_symbolic.as_ref(),
-                par,
-            ));
-            XtWxBackend::Sparse(SparseSpGemmState {
-                wxvalues: vec![0.0; x.val().len()],
-                wx_tvalues: vec![0.0; x_t_csc.val().len()],
-                info,
-                scratch,
-                par,
-            })
-        };
-
-        Ok(Self {
-            xtwx_symbolic,
-            xtwxvalues,
-            nrows: x.nrows(),
-            ncols: x.ncols(),
-            nnz: x.val().len(),
-            x_col_ptr: x.symbolic().col_ptr().to_vec(),
-            xrow_idx: x.symbolic().row_idx().to_vec(),
-            x_t_csc,
-            backend,
-        })
-    }
-
-    pub(crate) fn matches(&self, x: &SparseColMat<usize, f64>) -> bool {
-        if self.nrows != x.nrows() || self.ncols != x.ncols() || self.nnz != x.val().len() {
-            return false;
-        }
-        let sym = x.symbolic();
-        self.x_col_ptr.as_slice() == sym.col_ptr() && self.xrow_idx.as_slice() == sym.row_idx()
-    }
-
-    pub(crate) fn compute_numeric(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        weights: &Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        if weights.len() != self.nrows {
-            crate::bail_invalid_estim!(
-                "weights length {} does not match design rows {}",
-                weights.len(),
-                self.nrows
-            );
-        }
-
-        match &mut self.backend {
-            XtWxBackend::Dense(state) => {
-                state.compute(self.x_t_csc.as_ref(), weights, self.nrows, self.ncols);
-                // Scatter the upper triangle of `xtwx_dense` into the
-                // symbolic XᵀX pattern. The pattern stores both halves of
-                // the symmetric product, but `assemble_upper` (the sole
-                // consumer) reads only entries with row ≤ col, so writing
-                // the lower half would be wasted work. The unwritten
-                // lower-triangle entries of `xtwxvalues` start at zero
-                // (from `vec![0.0; …]` at construction) and remain zero
-                // throughout this cache's lifetime, since the dense outer
-                // product never writes to lower-triangle positions either.
-                let col_ptr = self.xtwx_symbolic.col_ptr();
-                let row_idx = self.xtwx_symbolic.row_idx();
-                let dense = &state.xtwx_dense;
-                for col in 0..self.ncols {
-                    let start = col_ptr[col];
-                    let end = col_ptr[col + 1];
-                    for idx in start..end {
-                        let row = row_idx[idx];
-                        if row <= col {
-                            self.xtwxvalues[idx] = dense[[row, col]];
-                        }
-                    }
-                }
-            }
-            XtWxBackend::Sparse(state) => state.compute(
-                x,
-                self.x_t_csc.as_ref(),
-                weights,
-                self.ncols,
-                self.xtwx_symbolic.as_ref(),
-                &mut self.xtwxvalues,
-            ),
-        }
-
-        Ok(())
-    }
-}
-
-impl DenseOuterState {
-    /// Compute the upper triangle of XᵀWX = Σᵢ wᵢ · xᵢ xᵢᵀ into
-    /// `self.xtwx_dense`.
-    ///
-    /// Decides serial vs parallel from a cost model on total estimated FLOPs
-    /// alone. In parallel mode each row chunk accumulates into its own p×p
-    /// partial; the partials are combined over a fixed pairwise tree and the
-    /// sum is written into `xtwx_dense` in place, preserving its allocation.
-    pub(crate) fn compute(
-        &mut self,
-        x_t: SparseColMatRef<'_, usize, f64>,
-        weights: &Array1<f64>,
-        n: usize,
-        p: usize,
-    ) {
-        assert_eq!(self.xtwx_dense.dim(), (p, p));
-        self.xtwx_dense.fill(0.0);
-        if n == 0 || p == 0 {
-            return;
-        }
-        let xtwx_start = std::time::Instant::now();
-
-        // Cost model: per-row outer-product is nnz(xᵢ)². With avg_nnz ≈
-        // nnz_total / n, total work ≈ nnz_total² / n. For designs with
-        // uniform row support (e.g. B-splines) this proxy is tight; for
-        // mixed-support designs it is an order-of-magnitude estimate, which
-        // is all we need to gate parallel spawn.
-        let nnz_total = x_t.symbolic().row_idx().len() as u64;
-        let work = nnz_total
-            .saturating_mul(nnz_total)
-            .checked_div(n as u64)
-            .unwrap_or(u64::MAX);
-        // The chunking is a function of the shape alone and the per-chunk
-        // partials combine over a fixed pairwise tree, so the Gram's bits are
-        // the same at every pool width. (A split into one chunk per pool
-        // worker made them follow `RAYON_NUM_THREADS`, and a one-worker pool
-        // took a different, unchunked summation order from every wider one.)
-        let min_parallel_work = DENSE_OUTER_PARALLEL_FLOP_THRESHOLD.min(usize::MAX as u64) as usize;
-        let row_work = work.checked_div(n as u64).unwrap_or(0).max(1);
-        let Some(chunk_rows) = gam_linalg::parallel::row_reduction_chunk_rows(
-            n,
-            row_work.min(usize::MAX as u64) as usize,
-            p.saturating_mul(p),
-            min_parallel_work,
-        ) else {
-            accumulate_outer_upper(&mut self.xtwx_dense, x_t, weights, 0..n);
-            log::debug!(
-                "[STAGE] PIRLS dense XᵀWX assembly (serial) n={} p={} flops~{} elapsed={:.3}s",
-                n,
-                p,
-                (n as u64).saturating_mul((p as u64).saturating_mul(p as u64)),
-                xtwx_start.elapsed().as_secs_f64(),
-            );
-            return;
-        };
-        let n_chunks = gam_linalg::parallel::row_reduction_chunk_count(n, chunk_rows);
-        if let Some(sum) = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
-            n_chunks,
-            chunk_rows,
-            |chunks| {
-                let mut partial = Array2::<f64>::zeros((p, p));
-                accumulate_outer_upper(
-                    &mut partial,
-                    x_t,
-                    weights,
-                    chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n),
-                );
-                partial
-            },
-            |mut acc, partial| {
-                acc += &partial;
-                acc
-            },
-        ) {
-            // The assign preserves `xtwx_dense`'s storage; it is never reallocated.
-            self.xtwx_dense.assign(&sum);
-        }
-        log::debug!(
-            "[STAGE] PIRLS dense XᵀWX assembly (parallel, chunks={}) n={} p={} flops~{} elapsed={:.3}s",
-            n_chunks,
-            n,
-            p,
-            (n as u64).saturating_mul((p as u64).saturating_mul(p as u64)),
-            xtwx_start.elapsed().as_secs_f64(),
-        );
-    }
-}
-
-impl SparseSpGemmState {
-    /// Compute XᵀWX via faer's sparse-sparse matmul as `(XᵀW) · X`.
-    pub(crate) fn compute(
-        &mut self,
-        x: &SparseColMat<usize, f64>,
-        x_t: SparseColMatRef<'_, usize, f64>,
-        weights: &Array1<f64>,
-        p: usize,
-        xtwx_symbolic: SymbolicSparseColMatRef<'_, usize>,
-        xtwxvalues: &mut [f64],
-    ) {
-        let n = x_t.ncols();
-        assert_eq!(weights.len(), n);
-        assert!(weights.iter().all(|w| w.is_finite()));
-
-        let x_ref = x.as_ref();
-        // Right factor: X, copied into the reusable numeric buffer.
-        for col in 0..p {
-            let xvals = x_ref.val_of_col(col);
-            let range = x_ref.col_range(col);
-            let dst = &mut self.wxvalues[range];
-            dst.copy_from_slice(xvals);
-        }
-        // Left factor: X^T W. X^T's columns correspond to rows of X, so each
-        // column scales once by the exact (possibly signed) row weight.
-        for col in 0..n {
-            let w = weights[col];
-            let xvals = x_t.val_of_col(col);
-            let range = x_t.col_range(col);
-            let dst = &mut self.wx_tvalues[range];
-            for (d, &s) in dst.iter_mut().zip(xvals.iter()) {
-                *d = s * w;
-            }
-        }
-
-        let wx_ref = SparseColMatRef::new(x.symbolic(), &self.wxvalues[..]);
-        let wx_t_ref = SparseColMatRef::new(x_t.symbolic(), &self.wx_tvalues[..]);
-        let stack = MemStack::new(&mut self.scratch);
-        let xtwxmut = SparseColMatMut::new(xtwx_symbolic, xtwxvalues);
-        sparse_sparse_matmul_numeric(
-            xtwxmut,
-            Accum::Replace,
-            wx_t_ref,
-            wx_ref,
-            1.0,
-            &self.info,
-            self.par,
-            stack,
-        );
-    }
-}
-
-/// Accumulate the upper triangle of Σᵢ wᵢ · xᵢ xᵢᵀ over `rows` into `acc`.
-///
-/// `x_t` is Xᵀ in CSC: column i lists the nonzero columns of row i of X.
-/// Faer's CSC convention stores these in ascending order, so iterating
-/// `jj < kk` over per-row index pairs gives `j ≤ k` and only ever writes
-/// to `acc[[j, k]]` with `j ≤ k` (the upper triangle, including the
-/// diagonal at `jj == kk`).
-///
-/// Inner-loop layout: `acc` is row-major p×p, so row j lives in the
-/// contiguous slice `acc_data[j·p .. (j+1)·p]`. We reborrow that slice once
-/// per outer-product step — cheaper than ndarray's `row_mut(j).as_slice_mut()`
-/// because it skips the per-call stride-validation and contiguity check.
-#[inline]
-pub(crate) fn accumulate_outer_upper(
-    acc: &mut Array2<f64>,
-    x_t: SparseColMatRef<'_, usize, f64>,
-    weights: &Array1<f64>,
-    rows: std::ops::Range<usize>,
-) {
-    assert_eq!(acc.nrows(), acc.ncols());
-    let p = acc.ncols();
-    let acc_data = acc
-        .as_slice_mut()
-        .expect("dense XᵀWX accumulator is row-major and contiguous");
-
-    for i in rows {
-        let w_i = weights[i];
-        if w_i == 0.0 {
-            continue;
-        }
-        let cols = x_t.row_idx_of_col_raw(i);
-        let vals = x_t.val_of_col(i);
-        let nnz_i = cols.len();
-        for jj in 0..nnz_i {
-            let j = cols[jj].unbound();
-            let wvj = w_i * vals[jj];
-            let row = &mut acc_data[j * p..j * p + p];
-            for kk in jj..nnz_i {
-                let k = cols[kk].unbound();
-                row[k] += wvj * vals[kk];
-            }
-        }
-    }
-}
-
-/// Densify a CSR design row-major into a fresh `Array2`. Shared by the sparse
-/// Firth diagnostics and the sparse design-factor builder so both densify the
-/// design identically.
-fn dense_design_from_csr(
-    x_design_csr: &SparseRowMat<usize, f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    let n = x_design_csr.nrows();
-    let p = x_design_csr.ncols();
-    let mut x_dense = Array2::<f64>::zeros((n, p));
-    let xview = x_design_csr.as_ref();
-    for i in 0..n {
-        let vals = xview.val_of_row(i);
-        let cols = xview.col_idx_of_row_raw(i);
-        if cols.len() != vals.len() {
-            crate::bail_invalid_estim!(
-                "sparse row structure mismatch: column/value lengths differ"
-            );
-        }
-        for (idx, &col) in cols.iter().enumerate() {
-            x_dense[[i, col.unbound()]] = vals[idx];
-        }
-    }
-    Ok(x_dense)
-}
-
-/// Build the β-independent Firth design factor from a CSR design (#1575). The
-/// densified design and the factor it produces are identical to what the
-/// per-iteration sparse diagnostics path constructed; only the β-dependent
-/// remainder is then rebuilt per Newton iteration.
-pub(super) fn build_firth_design_factor_sparse(
-    x_design_csr: &SparseRowMat<usize, f64>,
-    observation_weights: ArrayView1<f64>,
-) -> Result<FirthDesignFactor, EstimationError> {
-    let x_dense = dense_design_from_csr(x_design_csr)?;
-    FirthDenseOperator::build_design_factor_with_observation_weights(
-        &x_dense,
-        Some(observation_weights),
-    )
-}
-
-/// Build the β-independent Firth design factor from a dense design (#1575).
-pub(super) fn build_firth_design_factor_dense(
-    x_design: ArrayView2<f64>,
-    observation_weights: ArrayView1<f64>,
-) -> Result<FirthDesignFactor, EstimationError> {
-    FirthDenseOperator::build_design_factor_with_observation_weights(
-        &x_design.to_owned(),
-        Some(observation_weights),
-    )
-}
 
 /// Compute the Firth working-response diagnostics and the exact Jeffreys
 /// coefficient Hessian from one cached β-independent design factor.
@@ -431,30 +14,22 @@ pub(super) fn build_firth_design_factor_dense(
 /// design Gram/eigenspace remains cached in `factor` (#1575).
 ///
 /// The second output is the per-row linear-predictor score of the Jeffreys term,
-/// `∂Φ/∂η_i = ½ w'_i h_diag_i`, so `∂Φ/∂β = Xᵀ(∂Φ/∂η)`. With fixed prior
-/// weights `a_i` the operator's `h_diag_i = a_i x_iᵀ I⁻¹ x_i` already carries
-/// `a_i` (its reduced design is `A^{1/2} X Q`), so this score carries each prior
-/// weight exactly once. It is returned as a score rather than as a
+/// `∂Φ/∂η_i = ½ w'_i m_i`, so `∂Φ/∂β = Xᵀ(∂Φ/∂η)`. With fixed prior weights
+/// `a_i` the operator's `m_i = a_i x_iᵀ I⁻¹ x_i` already carries `a_i`, so this
+/// score carries each prior weight exactly once. It is returned as a score rather than as a
 /// working-response shift because the shift that reproduces it depends on the
 /// caller's score weights (see the Firth block of the PIRLS working update).
 pub(super) fn jeffreys_pirls_diagnostics_and_hessian_from_factor(
-    factor: &FirthDesignFactor,
+    factor: &Arc<FirthDesignFactor>,
     link: &InverseLink,
     eta: ArrayView1<f64>,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), EstimationError> {
     let op = FirthDenseOperator::build_from_design_factor(factor, link, &eta.to_owned())?;
-    let eta_score = 0.5 * (&op.w1 * &op.h_diag);
-    let diag_term = gam_linalg::faer_ndarray::fast_xt_diag_x(
-        &op.x_dense,
-        &(&op.w2 * &op.h_diag),
-    );
-    let bpb = gam_linalg::faer_ndarray::fast_atb(&op.b_base, &op.p_b_base);
-    let mut hphi = 0.5 * (diag_term - bpb);
-    gam_linalg::matrix::symmetrize_in_place(&mut hphi);
-    if !hphi.iter().all(|value| value.is_finite()) {
-        crate::bail_invalid_estim!("Firth/Jeffreys coefficient Hessian is non-finite");
-    }
-    Ok((op.jeffreys_logdet(), eta_score, hphi))
+    Ok((
+        op.jeffreys_logdet(),
+        op.pirls_jeffreys_eta_score(),
+        op.hphi_at_mode()?,
+    ))
 }
 
 pub(crate) fn certify_positive_semidefinite_hessian(
@@ -665,166 +240,178 @@ pub(super) fn solve_newton_direction_dense(
     Ok(())
 }
 
-/// Solve `min_direction ||A direction + residual||` for an augmented
-/// least-squares root `A` streamed one row at a time, without assembling
-/// either `A' A` or the cancellation-prone normal-equation right-hand side
-/// `A' residual`. Householder QR sees condition `kappa(A)`, whereas forming the
-/// normal equations squares it and can erase stationarity digits when large
-/// score and penalty components cancel.
+/// The norms of the columns of `W^{1/2}X`, from the diagonal of `XᵀWX`.
+pub(super) fn gram_column_norms(gram: &Array2<f64>) -> Array1<f64> {
+    gram.diag().mapv(|energy| energy.max(0.0).sqrt())
+}
+
+/// The augmented least-squares root `[A | q]` of a Newton system
+/// `min_d ‖A d + q‖`, reduced by Householder QR to the triangle `[R | Qᵀq]`.
 ///
-/// Rows are buffered into blocks of `block_rows ≥ p`. Once a block fills, it
-/// is reduced together with the preceding `p × p` triangular factor:
+/// QR sees condition `κ(A)`. The normal equations square it, and their right-hand
+/// side `Aᵀq` loses the digits that large score and penalty components cancel.
 ///
-/// ```text
-/// [R_previous] = Q [R_next]
-/// [A_block   ]     [   0  ]
-/// ```
-///
-/// The block reductions are orthogonal, so the final `R` and projected
-/// residual are those of a single Householder QR of the whole root, while the
-/// live storage is `O((block_rows + p) × p)` rather than `O(rows × p)`. No
-/// PIRLS design, dense or sparse, becomes an `n × p` root allocation merely
-/// because a stiff penalty or Firth requires the square-root solve. When
-/// supplied, `firth_hessian` converts the Fisher direction to the exact
-/// objective direction through the same triangular factor.
-pub(super) struct TallSkinnyQrLeastSquares {
-    p: usize,
-    block_rows: usize,
-    pending_root: Array2<f64>,
-    pending_residual: Array1<f64>,
-    pending_rows: usize,
-    triangular_root: Option<Array2<f64>>,
-    projected_residual: Array1<f64>,
-    total_rows: usize,
-    root_row_sum_max: f64,
-    root_column_sums: Array1<f64>,
+/// Blocks of rows reduce independently and their triangles stack and reduce
+/// again. Every step is orthogonal, so any tree over the blocks solves the
+/// problem of one QR of the whole root, and the live storage is a block per
+/// worker instead of the root.
+#[derive(Clone)]
+pub(super) struct ReducedRoot {
+    /// `min(rows, p) × (p + 1)`; the last column is `Qᵀq`.
+    triangle: Array2<f64>,
+    rows: usize,
+    /// Norms of the original rows, the scale of the backward error.
+    row_sum_max: f64,
+    column_sums: Array1<f64>,
     residual_inf: f64,
 }
 
-impl TallSkinnyQrLeastSquares {
-    /// `block_rows` is the number of original rows reduced per Householder
-    /// block. It must be at least `p` so every block reduction has a full
-    /// column rank opportunity and the carried factor is square.
-    pub(super) fn new(p: usize, block_rows: usize) -> Result<Self, EstimationError> {
-        if p == 0 {
-            crate::bail_invalid_estim!("tall-skinny QR requires at least one coefficient");
+impl ReducedRoot {
+    /// Rows per block for `total_rows` rows and `p` coefficients. Stacking two
+    /// triangles costs about as much as `2p` rows, so a block of `16p` rows
+    /// spends a tenth of its work on it; narrow roots take more rows, to be
+    /// worth a task. Wide blocks are held to the shared chunk budget.
+    pub(super) fn block_rows(total_rows: usize, p: usize) -> usize {
+        const MIN_BLOCK_FLOPS: usize = 500_000;
+        (16 * p)
+            .max(MIN_BLOCK_FLOPS / (2 * p * p).max(1))
+            .min(gam_linalg::utils::row_chunk_for_byte_budget(total_rows, p))
+            .max(2 * p)
+    }
+
+    /// The undamped root of a Newton system whose data are known by their normal equations,
+    /// `gram = XᵀWX` and `score = XᵀW(η − z)`, and whose penalty by its rows `[E | Eβ]`.
+    ///
+    /// The eigenvectors of the Gram, scaled by `column_norms`, give `p` rows that stand in for all
+    /// `n` of `W^{1/2}[X | η − z]`. They are as exact as the Gram, whose entries carry a rounding of
+    /// `ε` times the norms of the columns they were summed from. After a change of coordinates
+    /// these are not the roots of its diagonal ([`WorkingReparamTransform::column_norms`]).
+    /// What has to stay out of the Gram is a stiff penalty, whose rounding would bury the data's
+    /// curvature. The error of the step is that rounding times the condition of the penalized
+    /// system on the data's scale, so there is no such root where this may exceed `1/√ε`.
+    pub(super) fn from_normal_equations(
+        gram: &Array2<f64>,
+        column_norms: &Array1<f64>,
+        score: &Array1<f64>,
+        penalty_root: &Array2<f64>,
+        penalty_residual: &Array1<f64>,
+    ) -> Option<Self> {
+        let p = score.len();
+        // A coefficient without data has a zero row in the Gram, whatever its scale.
+        let scale = column_norms.mapv(|norm| if norm > 0.0 { norm } else { 1.0 });
+        let correlation =
+            Array2::from_shape_fn((p, p), |(i, j)| gram[[i, j]] / scale[i] / scale[j]);
+        let (energies, directions) = correlation.eigh(Side::Lower).ok()?;
+        // An energy below the band is rounding, but the score along its direction is not: it may
+        // be as large as the root of the band. So the direction keeps its row, at the band.
+        let largest = energies.iter().copied().fold(1.0, f64::max);
+        let band = f64::EPSILON * p as f64 * largest;
+
+        let mut rows = Array2::<f64>::zeros((p + penalty_root.nrows(), p + 1).f());
+        let scaled_score = score / &scale;
+        for (k, direction) in directions.columns().into_iter().enumerate() {
+            let root_energy = energies[k].max(band).sqrt();
+            for j in 0..p {
+                rows[[k, j]] = root_energy * direction[j] * scale[j];
+            }
+            rows[[k, p]] = direction.dot(&scaled_score) / root_energy;
         }
-        if block_rows < p {
-            crate::bail_invalid_estim!(
-                "tall-skinny QR block of {block_rows} rows is shorter than p={p}"
-            );
+        rows.slice_mut(ndarray::s![p.., ..p]).assign(penalty_root);
+        rows.slice_mut(ndarray::s![p.., p]).assign(penalty_residual);
+        let root = Self::from_block(rows).ok()?;
+        // `‖(D⁻¹HD⁻¹)⁻¹‖₂ ≤ ‖R⁻ᵀD‖_F²` for `H = RᵀR` and the data's scale `D`.
+        let inverse = gam_linalg::triangular::forward_substitution_lower_matrix(
+            root.triangle.slice(ndarray::s![.., ..p]).t(),
+            &Array2::from_diag(&scale),
+        );
+        let condition = largest * inverse.iter().map(|value| value * value).sum::<f64>();
+        (condition <= f64::EPSILON.sqrt().recip()).then_some(root)
+    }
+
+    /// Reduce one block of rows `[A | q]`.
+    pub(super) fn from_block(block: Array2<f64>) -> Result<Self, EstimationError> {
+        let mut root = Self::from_rows(block)?;
+        root.triangle = Self::reduce(root.triangle);
+        Ok(root)
+    }
+
+    /// Rows `[A | q]` to stack below a reduced root.
+    pub(super) fn from_rows(block: Array2<f64>) -> Result<Self, EstimationError> {
+        let rows = block.nrows();
+        let (root, residual) = block.view().split_at(ndarray::Axis(1), block.ncols() - 1);
+        let mut row_sums = Array1::<f64>::zeros(rows);
+        let mut column_sums = Array1::<f64>::zeros(root.ncols());
+        for (column, column_sum) in root.columns().into_iter().zip(column_sums.iter_mut()) {
+            for (value, row_sum) in column.iter().zip(row_sums.iter_mut()) {
+                *column_sum += value.abs();
+                *row_sum += value.abs();
+            }
         }
+        if !array_is_finite(&column_sums) || residual.iter().any(|value| !value.is_finite()) {
+            crate::bail_invalid_estim!("PIRLS square-root solve received a non-finite augmented row");
+        }
+        let row_sum_max = inf_norm(row_sums.iter().copied());
+        let residual_inf = inf_norm(residual.iter().copied());
         Ok(Self {
-            p,
-            block_rows,
-            pending_root: Array2::zeros((block_rows, p).f()),
-            pending_residual: Array1::zeros(block_rows),
-            pending_rows: 0,
-            triangular_root: None,
-            projected_residual: Array1::zeros(p),
-            total_rows: 0,
-            root_row_sum_max: 0.0,
-            root_column_sums: Array1::zeros(p),
-            residual_inf: 0.0,
+            triangle: block,
+            rows,
+            row_sum_max,
+            column_sums,
+            residual_inf,
         })
     }
 
-    pub(super) fn push_row(
-        &mut self,
-        root_row: ndarray::ArrayView1<'_, f64>,
-        root_residual: f64,
-    ) -> Result<(), EstimationError> {
-        if root_row.len() != self.p {
-            crate::bail_invalid_estim!(
-                "tall-skinny QR row width {} does not match p={}",
-                root_row.len(),
-                self.p
-            );
+    /// The reduced root of this one's rows followed by those of `below`.
+    pub(super) fn stack(self, below: Self) -> Self {
+        let (top, width) = self.triangle.dim();
+        let mut stacked = Array2::<f64>::zeros((top + below.triangle.nrows(), width).f());
+        stacked
+            .slice_mut(ndarray::s![..top, ..])
+            .assign(&self.triangle);
+        stacked
+            .slice_mut(ndarray::s![top.., ..])
+            .assign(&below.triangle);
+        Self {
+            triangle: Self::reduce(stacked),
+            rows: self.rows + below.rows,
+            row_sum_max: self.row_sum_max.max(below.row_sum_max),
+            column_sums: self.column_sums + &below.column_sums,
+            residual_inf: self.residual_inf.max(below.residual_inf),
         }
-        if !root_residual.is_finite() || root_row.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!("tall-skinny QR received a non-finite augmented row");
-        }
-        let row_sum = root_row.iter().map(|value| value.abs()).sum::<f64>();
-        self.root_row_sum_max = self.root_row_sum_max.max(row_sum);
-        for (sum, value) in self.root_column_sums.iter_mut().zip(root_row.iter()) {
-            *sum += value.abs();
-        }
-        self.residual_inf = self.residual_inf.max(root_residual.abs());
-        self.pending_root
-            .row_mut(self.pending_rows)
-            .assign(&root_row);
-        self.pending_residual[self.pending_rows] = root_residual;
-        self.pending_rows += 1;
-        self.total_rows += 1;
-        if self.pending_rows == self.block_rows {
-            self.flush()?;
-        }
-        Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), EstimationError> {
-        if self.pending_rows == 0 {
-            return Ok(());
-        }
-        let carried_rows = usize::from(self.triangular_root.is_some()) * self.p;
-        let rows = carried_rows + self.pending_rows;
-        if rows < self.p {
-            return Ok(());
-        }
-        let mut root = Array2::<f64>::zeros((rows, self.p).f());
-        let mut residual = Array1::<f64>::zeros(rows);
-        if let Some(previous) = self.triangular_root.as_ref() {
-            root.slice_mut(ndarray::s![..self.p, ..]).assign(previous);
-            residual
-                .slice_mut(ndarray::s![..self.p])
-                .assign(&self.projected_residual);
-        }
-        let start = carried_rows;
-        let end = start + self.pending_rows;
-        root.slice_mut(ndarray::s![start..end, ..])
-            .assign(&self.pending_root.slice(ndarray::s![..self.pending_rows, ..]));
-        residual
-            .slice_mut(ndarray::s![start..end])
-            .assign(&self.pending_residual.slice(ndarray::s![..self.pending_rows]));
-
-        let (q, r) = root
-            .qr()
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
-        if r.dim() != (self.p, self.p) {
-            crate::bail_invalid_estim!(
-                "tall-skinny QR produced R={}x{} for p={}",
-                r.nrows(),
-                r.ncols(),
-                self.p
-            );
-        }
-        self.projected_residual = q.t().dot(&residual);
-        self.triangular_root = Some(r);
-        self.pending_root.fill(0.0);
-        self.pending_residual.fill(0.0);
-        self.pending_rows = 0;
-        Ok(())
+    /// `[R | Qᵀq]` of rows `[A | q]`. A further row of the triangle would hold the
+    /// part of `q` orthogonal to `A`, which no solution depends on.
+    fn reduce(rows: Array2<f64>) -> Array2<f64> {
+        let p = rows.ncols() - 1;
+        let triangle = householder_r(rows);
+        let kept = triangle.nrows().min(p);
+        triangle.slice_move(ndarray::s![..kept, ..])
     }
 
+    /// Write the minimiser `d` into `direction_out` and return `‖Qᵀq‖²`, the
+    /// damped Newton decrement. `firth_hessian` converts the Fisher direction to
+    /// the exact objective direction through the same triangle.
     pub(super) fn solve(
-        mut self,
+        self,
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        self.flush()?;
-        let r = self.triangular_root.ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "tall-skinny QR has only {} rows for p={}",
-                self.total_rows, self.p
-            ))
-        })?;
-        if direction_out.len() != self.p {
-            *direction_out = Array1::zeros(self.p);
+        let p = self.column_sums.len();
+        if self.triangle.nrows() < p {
+            crate::bail_invalid_estim!(
+                "PIRLS square-root solve has only {} rows for p={p}",
+                self.rows
+            );
         }
-        for reverse in 0..self.p {
-            let i = self.p - 1 - reverse;
-            let mut value = -self.projected_residual[i];
-            for k in (i + 1)..self.p {
+        let r = self.triangle.slice(ndarray::s![.., ..p]);
+        let projected_residual = self.triangle.column(p);
+        if direction_out.len() != p {
+            *direction_out = Array1::zeros(p);
+        }
+        for i in (0..p).rev() {
+            let mut value = -projected_residual[i];
+            for k in (i + 1)..p {
                 value -= r[[i, k]] * direction_out[k];
             }
             let diagonal = r[[i, i]];
@@ -836,34 +423,32 @@ impl TallSkinnyQrLeastSquares {
             direction_out[i] = value / diagonal;
         }
 
-        // The block reductions are orthogonal transformations, so the compact
-        // R system has exactly the same least-squares stationarity equation as
-        // the original augmented root. Certify the triangular solve against
-        // norms accumulated from the original rows, not the reduced blocks.
+        // The reductions are orthogonal, so the triangle has the stationarity
+        // equation of the original root. Certify the solve against the norms of
+        // the original rows.
         let mut compact_residual = r.dot(direction_out);
-        compact_residual += &self.projected_residual;
+        compact_residual += &projected_residual;
         let normal_residual = r.t().dot(&compact_residual);
         let residual_inf = inf_norm(normal_residual.iter().copied());
-        let root_transpose_inf = inf_norm(self.root_column_sums.iter().copied());
+        let root_transpose_inf = inf_norm(self.column_sums.iter().copied());
         let direction_inf = inf_norm(direction_out.iter().copied());
-        let scale =
-            root_transpose_inf * (self.root_row_sum_max * direction_inf + self.residual_inf);
+        let scale = root_transpose_inf * (self.row_sum_max * direction_inf + self.residual_inf);
         let backward_error = if scale > 0.0 {
             residual_inf / scale
         } else {
             residual_inf
         };
-        let tolerance = 256.0 * f64::EPSILON * self.total_rows.max(self.p) as f64;
+        let tolerance = 256.0 * f64::EPSILON * self.rows.max(p) as f64;
         if !backward_error.is_finite() || backward_error > tolerance {
             crate::bail_invalid_estim!(
-                "PIRLS tall-skinny square-root direction failed its backward-error certificate: \
+                "PIRLS square-root direction failed its backward-error certificate: \
                  error {backward_error:.3e} exceeds {tolerance:.3e}"
             );
         }
         if !array_is_finite(direction_out) {
-            crate::bail_invalid_estim!("PIRLS tall-skinny square-root direction is non-finite");
+            crate::bail_invalid_estim!("PIRLS square-root direction is non-finite");
         }
-        let decrement = self.projected_residual.dot(&self.projected_residual);
+        let decrement = projected_residual.dot(&projected_residual);
         if let Some(hphi) = firth_hessian {
             let fisher_direction = direction_out.clone();
             let lower = r.t().to_owned();
@@ -875,9 +460,9 @@ impl TallSkinnyQrLeastSquares {
             )?;
         }
         log::debug!(
-            "[STAGE] PIRLS tall-skinny newton solve backend=CPU p={} rows={} route=\"blocked Householder QR of PSD root\" backward_error={:.3e} damped_decrement_sq={:.3e}",
-            self.p,
-            self.total_rows,
+            "[STAGE] PIRLS square-root newton solve p={} rows={} backward_error={:.3e} damped_decrement_sq={:.3e}",
+            p,
+            self.rows,
             backward_error,
             decrement,
         );
@@ -979,8 +564,7 @@ mod square_root_solve_tests {
     use super::*;
     use ndarray::array;
 
-    /// Stream every row of `root` through the blocked QR with the given block
-    /// height, exactly as the PIRLS square-root solve does.
+    /// Solve `root` reduced in blocks of `block_rows` rows.
     fn solve_root_rows(
         root: &Array2<f64>,
         root_residual: &Array1<f64>,
@@ -988,11 +572,18 @@ mod square_root_solve_tests {
         firth_hessian: Option<&Array2<f64>>,
         direction_out: &mut Array1<f64>,
     ) -> Result<f64, EstimationError> {
-        let mut qr = TallSkinnyQrLeastSquares::new(root.ncols(), block_rows)?;
-        for (row, &residual) in root.rows().into_iter().zip(root_residual.iter()) {
-            qr.push_row(row, residual)?;
-        }
-        qr.solve(firth_hessian, direction_out)
+        let rows = ndarray::concatenate![
+            ndarray::Axis(1),
+            *root,
+            root_residual.view().insert_axis(ndarray::Axis(1))
+        ];
+        let mut blocks = rows
+            .axis_chunks_iter(ndarray::Axis(0), block_rows)
+            .map(|block| ReducedRoot::from_block(block.to_owned()));
+        let first = blocks.next().expect("a root has rows")?;
+        blocks
+            .try_fold(first, |above, below| below.map(|below| above.stack(below)))?
+            .solve(firth_hessian, direction_out)
     }
 
     fn solve_newton_direction_from_root(
@@ -1052,12 +643,153 @@ mod square_root_solve_tests {
         assert!(stationary_decrement <= 1.0e-28);
     }
 
+    /// `reduced` gives the step and the decrement of the rows `[X | r]`, `[E | e]` and `damping I`.
+    fn assert_solves_the_rows(
+        reduced: &ReducedRoot,
+        (data, data_residual): (&Array2<f64>, &Array1<f64>),
+        (penalty, penalty_residual): (&Array2<f64>, &Array1<f64>),
+        damping: f64,
+        tolerance: f64,
+    ) {
+        let p = data.ncols();
+        let damping_rows = Array2::<f64>::eye(p) * damping;
+        let root = ndarray::concatenate![ndarray::Axis(0), *data, *penalty, damping_rows];
+        let residual = ndarray::concatenate![
+            ndarray::Axis(0),
+            *data_residual,
+            *penalty_residual,
+            Array1::<f64>::zeros(p)
+        ];
+        let mut expected = Array1::<f64>::zeros(p);
+        let expected_decrement = solve_newton_direction_from_root(&root, &residual, &mut expected)
+            .expect("square-root solve");
+
+        let mut below = Array2::<f64>::zeros((p, p + 1));
+        below.slice_mut(ndarray::s![.., ..p]).assign(&damping_rows);
+        let below = ReducedRoot::from_rows(below).expect("finite damping");
+        let mut direction = Array1::<f64>::zeros(p);
+        let decrement = reduced
+            .clone()
+            .stack(below)
+            .solve(None, &mut direction)
+            .expect("solve from the normal equations");
+        let largest = inf_norm(expected.iter().copied());
+        for (&actual, &target) in direction.iter().zip(expected.iter()) {
+            assert!((actual - target).abs() < tolerance * largest, "{actual} against {target}");
+        }
+        assert!((decrement - expected_decrement).abs() < tolerance * expected_decrement);
+    }
+
+    /// The normal equations of the data give the step and the decrement of its rows, beside a
+    /// stiff penalty and with an intercept that repeats the sum of the group columns, to the
+    /// rounding of a QR whose heaviest rows are a million times its lightest. Where no penalty
+    /// tells intercept and groups apart, they have no such root.
     #[test]
-    fn tall_skinny_qr_is_invariant_to_its_block_height() {
-        // Orthogonal block reductions leave the least-squares problem unchanged,
-        // so the minimal block (`p` rows, one carried factor per row pair) and
-        // a single block holding every row must both recover the exact
-        // minimiser of this stiff root.
+    fn the_normal_equations_of_the_data_solve_the_system_of_its_rows() {
+        let (n, p) = (300, 8);
+        let data = Array2::from_shape_fn((n, p), |(i, j)| match j {
+            0 => 1.0,
+            1..=3 => (0.37 * (i * j) as f64 + j as f64).sin(),
+            _ => f64::from(u8::from(i % 4 == j - 4)),
+        });
+        let data_residual = Array1::from_shape_fn(n, |i| (0.91 * i as f64).cos());
+        let penalty = Array2::from_shape_fn((5, p), |(i, j)| match (i, j) {
+            (0, 1 | 3) => 1.0e6,
+            (0, 2) => -2.0e6,
+            (1.., 4..) if i + 3 == j => 0.3,
+            _ => 0.0,
+        });
+        let penalty_residual = array![3.0, 0.2, -0.1, 0.4, 0.0];
+        let gram = data.t().dot(&data);
+        let norms = gram_column_norms(&gram);
+        let score = data.t().dot(&data_residual);
+        let root_with = |penalty: &Array2<f64>, residual: &Array1<f64>| {
+            ReducedRoot::from_normal_equations(&gram, &norms, &score, penalty, residual)
+        };
+        let reduced = root_with(&penalty, &penalty_residual)
+            .expect("the ridge tells intercept and groups apart");
+        for damping in [0.0, 0.5] {
+            assert_solves_the_rows(
+                &reduced,
+                (&data, &data_residual),
+                (&penalty, &penalty_residual),
+                damping,
+                1.0e-8,
+            );
+        }
+
+        let stiff = penalty.slice(ndarray::s![..1, ..]).to_owned();
+        let stiff_residual = penalty_residual.slice(ndarray::s![..1]).to_owned();
+        assert!(root_with(&stiff, &stiff_residual).is_none());
+    }
+
+    /// Rows of a column and of a copy of it that differs by `difference` of another, with their
+    /// residual.
+    fn column_and_near_copy(difference: f64) -> (Array2<f64>, Array1<f64>) {
+        let data = Array2::from_shape_fn((300, 2), |(i, j)| {
+            let row = i as f64;
+            (0.37 * row + 1.0).sin() + j as f64 * difference * (1.3 * row).cos()
+        });
+        (data, Array1::from_shape_fn(300, |i| (0.91 * i as f64).cos()))
+    }
+
+    /// The difference of two nearly equal columns has less energy than the rounding of their
+    /// Gram, but its score is well resolved, and with a small ridge on it the step follows it.
+    #[test]
+    fn a_direction_below_the_rounding_of_the_gram_keeps_its_score() {
+        let (data, data_residual) = column_and_near_copy(3.0e-8);
+        let penalty = array![[1.0e-2, -1.0e-2]];
+        let penalty_residual = array![0.0];
+        let gram = data.t().dot(&data);
+        let reduced = ReducedRoot::from_normal_equations(
+            &gram,
+            &gram_column_norms(&gram),
+            &data.t().dot(&data_residual),
+            &penalty,
+            &penalty_residual,
+        )
+        .expect("the ridge holds the difference");
+        assert_solves_the_rows(
+            &reduced,
+            (&data, &data_residual),
+            (&penalty, &penalty_residual),
+            0.0,
+            1.0e-6,
+        );
+    }
+
+    /// Turned into their sum and difference, the same columns have a Gram that looks well
+    /// conditioned, but the entry of the difference is rounding from the original columns. It
+    /// has a root only where a ridge outweighs that.
+    #[test]
+    fn a_turned_gram_is_judged_by_the_columns_it_was_summed_from() {
+        let (data, data_residual) = column_and_near_copy(1.0e-7);
+        let half = 0.5_f64.sqrt();
+        let turn = array![[half, half], [half, -half]];
+        let turned = data.dot(&turn);
+        let transform = WorkingReparamTransform(Arc::new(turn));
+        let gram = data.t().dot(&data);
+        let norms = transform.column_norms(&gram_column_norms(&gram));
+        let gram = transform.conjugate_matrix(&gram);
+        let score = transform.apply_transpose(&data.t().dot(&data_residual));
+        let penalty_residual = array![0.0];
+        let root_with = |penalty: &Array2<f64>| {
+            ReducedRoot::from_normal_equations(&gram, &norms, &score, penalty, &penalty_residual)
+        };
+        assert!(root_with(&array![[0.0, 0.0]]).is_none());
+        let penalty = array![[0.0, 0.1]];
+        let reduced = root_with(&penalty).expect("the ridge holds the difference");
+        assert_solves_the_rows(
+            &reduced,
+            (&turned, &data_residual),
+            (&penalty, &penalty_residual),
+            0.0,
+            1.0e-8,
+        );
+    }
+
+    #[test]
+    fn root_solve_does_not_depend_on_the_blocks() {
         let root = array![
             [1.0e8, 1.0e8],
             [1.0, -1.0],
@@ -1067,25 +799,42 @@ mod square_root_solve_tests {
         ];
         let expected = array![0.25, -0.25];
         let residual = -root.dot(&expected);
-        let mut minimal_block = Array1::<f64>::zeros(2);
-        let minimal_decrement = solve_root_rows(&root, &residual, 2, None, &mut minimal_block)
-            .expect("minimal-block square-root solve");
-        let mut single_block = Array1::<f64>::zeros(2);
-        let single_decrement =
-            solve_root_rows(&root, &residual, root.nrows(), None, &mut single_block)
-                .expect("single-block square-root solve");
-
-        for direction in [&minimal_block, &single_block] {
+        let mut decrements = Vec::new();
+        for block_rows in 1..=root.nrows() {
+            let mut direction = Array1::<f64>::zeros(2);
+            decrements.push(
+                solve_root_rows(&root, &residual, block_rows, None, &mut direction)
+                    .expect("square-root solve"),
+            );
             for (&actual, &target) in direction.iter().zip(expected.iter()) {
                 assert!((actual - target).abs() < 1.0e-10);
             }
         }
-        assert!((minimal_decrement - single_decrement).abs() < 1.0e-8);
+        for decrement in &decrements {
+            assert!((decrement - decrements[0]).abs() < 1.0e-8);
+        }
     }
 
     #[test]
-    fn tall_skinny_qr_rejects_a_block_shorter_than_p() {
-        assert!(TallSkinnyQrLeastSquares::new(3, 2).is_err());
+    fn root_solve_crosses_blocks_that_miss_a_coefficient() {
+        // Sorted factor levels and zero weights leave whole columns, and whole
+        // blocks, at zero. The wide root is reduced a panel of columns at a time.
+        for p in [3, 40] {
+            let root = Array2::from_shape_fn((8 * p, p), |(i, j)| match i / 6 {
+                level if level < p && (j == level || j == 0) => 1.0 + ((i * 7 + j) % 5) as f64,
+                _ => 0.0,
+            });
+            let expected = Array1::from_shape_fn(p, |j| (1.7 * j as f64).cos());
+            let residual = -root.dot(&expected);
+            for block_rows in [2 * p, 4 * p, 8 * p] {
+                let mut direction = Array1::<f64>::zeros(p);
+                solve_root_rows(&root, &residual, block_rows, None, &mut direction)
+                    .expect("square-root solve");
+                for (&actual, &target) in direction.iter().zip(expected.iter()) {
+                    assert!((actual - target).abs() < 1.0e-11, "p={p}: {actual} against {target}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1113,146 +862,6 @@ mod square_root_solve_tests {
         assert!(inf_norm(residual.iter().copied()) < 1.0e-8);
         assert!(array_is_finite(&corrected));
     }
-}
-
-/// Solve the Newton direction implicitly via PCG against an operator-form
-/// Hessian. Bypasses materialization of the `p × p` Hessian when at least one
-/// penalty is operator-form and `p` is large enough that the implicit-matvec
-/// cost amortizes against avoiding a dense Cholesky.
-///
-/// `apply_xtwx`: closure computing `(X^T W X) v`.
-/// `xtwx_diag`: diagonal of `X^T W X`, used in the Jacobi preconditioner.
-/// `dense_penalties`: pairs `(λ_k, S_k)` for penalties whose dense matrix is
-/// the only available representation; their contribution to `H v` is computed
-/// as `λ_k · S_k.dot(v)` and their diagonal contribution to the preconditioner
-/// is `λ_k · diag(S_k)`.
-/// `op_penalties`: pairs `(λ_k, op)` for penalties carrying a `PenaltyOp`
-/// handle; their contribution to `H v` is `λ_k · op.matvec(v)` and their
-/// diagonal is `λ_k · op.diag()`.
-/// `ridge`: nonnegative ridge added to the Hessian diagonal for stabilization.
-///
-/// On success the negated solution `−H⁻¹ g` is written into `direction_out`,
-/// matching the sign convention of `solve_newton_direction_dense`.
-pub fn solve_newton_direction_implicit<F>(
-    apply_xtwx: F,
-    xtwx_diag: ArrayView1<'_, f64>,
-    dense_penalties: &[(f64, &Array2<f64>)],
-    op_penalties: &[(f64, &dyn gam_terms::analytic_penalties::PenaltyOp)],
-    gradient: &Array1<f64>,
-    direction_out: &mut Array1<f64>,
-    ridge: f64,
-    rel_tol: f64,
-    max_iter: usize,
-) -> Result<(), EstimationError>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-{
-    let p = gradient.len();
-    if xtwx_diag.len() != p {
-        crate::bail_invalid_estim!(
-            "solve_newton_direction_implicit: xtwx_diag length {} != gradient length {}",
-            xtwx_diag.len(),
-            p
-        );
-    }
-    for (_, s) in dense_penalties.iter() {
-        if s.nrows() != p || s.ncols() != p {
-            crate::bail_invalid_estim!(
-                "solve_newton_direction_implicit: dense penalty dim {}×{} != p={}",
-                s.nrows(),
-                s.ncols(),
-                p
-            );
-        }
-    }
-    for (_, op) in op_penalties.iter() {
-        if op.dim() != p {
-            crate::bail_invalid_estim!(
-                "solve_newton_direction_implicit: op penalty dim {} != p={}",
-                op.dim(),
-                p
-            );
-        }
-    }
-    if direction_out.len() != p {
-        *direction_out = Array1::zeros(p);
-    }
-
-    let pcg_start = std::time::Instant::now();
-
-    let mut precond_diag = xtwx_diag.to_owned();
-    if ridge > 0.0 {
-        precond_diag.mapv_inplace(|d| d + ridge);
-    }
-    for (lambda, s) in dense_penalties.iter() {
-        if *lambda == 0.0 {
-            continue;
-        }
-        for i in 0..p {
-            precond_diag[i] += *lambda * s[[i, i]];
-        }
-    }
-    for (lambda, op) in op_penalties.iter() {
-        if *lambda == 0.0 {
-            continue;
-        }
-        let d = op.diag();
-        for i in 0..p {
-            precond_diag[i] += *lambda * d[i];
-        }
-    }
-
-    // SAFETY: `apply_xtwx`, `dense_penalties`, and `op_penalties` are passed
-    // by reference into the closure. The PCG closure runs synchronously within
-    // this function, so the borrows live for the duration of the call.
-    let apply_h = |v: &Array1<f64>| -> Array1<f64> {
-        let mut hv = apply_xtwx(v);
-        if ridge > 0.0 {
-            hv.zip_mut_with(v, |h, &x| *h += ridge * x);
-        }
-        for (lambda, s) in dense_penalties.iter() {
-            if *lambda == 0.0 {
-                continue;
-            }
-            let sv = fast_av(s, v);
-            hv.scaled_add(*lambda, &sv);
-        }
-        for (lambda, op) in op_penalties.iter() {
-            if *lambda == 0.0 {
-                continue;
-            }
-            let mut sv = Array1::<f64>::zeros(p);
-            op.matvec(v.view(), sv.view_mut());
-            hv.scaled_add(*lambda, &sv);
-        }
-        hv
-    };
-
-    let solution =
-        gam_linalg::utils::solve_spd_pcg(apply_h, gradient, &precond_diag, rel_tol, max_iter)
-            .ok_or(EstimationError::LinearSystemSolveFailed(
-                FaerLinalgError::FactorizationFailed {
-                    context: "PIRLS implicit PCG solve exhausted",
-                },
-            ))?;
-
-    direction_out.assign(&solution);
-    direction_out.mapv_inplace(|v| -v);
-    if !array_is_finite(direction_out) {
-        return Err(EstimationError::LinearSystemSolveFailed(
-            FaerLinalgError::FactorizationFailed {
-                context: "PIRLS implicit PCG non-finite direction",
-            },
-        ));
-    }
-    log::debug!(
-        "[STAGE] PIRLS implicit (PCG) newton solve p={} dense_pens={} op_pens={} elapsed={:.3}s",
-        p,
-        dense_penalties.len(),
-        op_penalties.len(),
-        pcg_start.elapsed().as_secs_f64(),
-    );
-    Ok(())
 }
 
 pub(super) fn project_coefficients_to_lower_bounds(
@@ -1532,116 +1141,55 @@ pub(super) fn constraint_geometry_is_certified(
         )
 }
 
-/// Structural nonzeros of a dense matrix's upper triangle: every entry that is
-/// not exactly `0.0`. This is the count the sparse path's penalty pattern keeps
-/// (`value != 0.0` in `sparse_system`), so the dense-reject diagnostic and the
-/// sparse-native statistics report one quantity. A magnitude cutoff would make
-/// the count of `λ·S` move with `λ` while its pattern does not (#2469).
-pub(crate) fn count_dense_upper_nnz(matrix: &Array2<f64>) -> usize {
-    let p = matrix.nrows().min(matrix.ncols());
-    let mut nnz = 0usize;
-    for col in 0..p {
-        for row in 0..=col {
-            if matrix[[row, col]] != 0.0 {
-                nnz += 1;
-            }
-        }
-    }
-    nnz
-}
-
-#[cfg(test)]
-mod structural_nnz_tests {
-    use super::*;
-    use ndarray::array;
-
-    /// #2469: the count is the pattern of `λ·S`, whatever `λ` is. A tridiagonal
-    /// penalty scaled by `1e-14` has five structural upper-triangle entries, and the
-    /// `1e-12` magnitude cutoff this replaced counted none of them.
-    #[test]
-    fn dense_upper_nnz_counts_the_pattern_at_any_penalty_scale_2469() {
-        let s = array![[2.0, -1.0, 0.0], [-1.0, 2.0, -1.0], [0.0, -1.0, 2.0]];
-        for lambda in [1.0e-14, 1.0, 1.0e14] {
-            assert_eq!(count_dense_upper_nnz(&s.mapv(|value| lambda * value)), 5);
-        }
-        assert_eq!(count_dense_upper_nnz(&Array2::<f64>::zeros((3, 3))), 0);
-    }
-}
-
-pub(crate) fn estimate_sparse_native_decision(
-    workspace: &mut PirlsWorkspace,
+/// Whether a fit solves in sparse storage: its design is stored that way, nothing
+/// constrains the coefficients, and `XᵀWX + S_λ` stays sparse. `s_lambda` is formed
+/// only when the first two hold.
+pub(super) fn should_use_sparse_native_pirls(
     x_original: &DesignMatrix,
-    s_lambda: &Array2<f64>,
+    s_lambda: impl FnOnce() -> Array2<f64>,
     coefficient_lower_bounds: Option<&Array1<f64>>,
     linear_constraints_original: Option<&LinearInequalityConstraints>,
 ) -> SparsePirlsDecision {
     let p = x_original.ncols();
-    let nnz_s_lambda = count_dense_upper_nnz(s_lambda);
     let dense_reject = |reason: &'static str, nnz_x: Option<usize>| SparsePirlsDecision {
         path: PirlsLinearSolvePath::DenseTransformed,
         reason,
         p,
         nnz_x,
         nnz_xtwx_symbolic: None,
-        nnz_s_lambda,
+        nnz_s_lambda: None,
         nnz_h_est: None,
         density_h_est: None,
     };
 
     // Constrained solves require the dense active-set / projected Newton machinery.
-    let has_finite_lower_bounds = coefficient_lower_bounds
-        .map(|lb| lb.iter().any(|bound| bound.is_finite()))
-        .unwrap_or(false);
-    if has_finite_lower_bounds || linear_constraints_original.is_some() {
+    if linear_constraints_original.is_some()
+        || coefficient_lower_bounds.is_some_and(|bounds| bounds.iter().any(|b| b.is_finite()))
+    {
         return dense_reject("constraints_present", None);
     }
-
-    // A design with no sparse representation takes the dense path whatever its
-    // entries are, so its nonzeros are left uncounted (`nnz_x=na`, as the REML
-    // twin reports the same route). Counting them meant copying, or for a lazy
-    // operator evaluating, every row of the design on each P-IRLS call, only to
-    // fill a debug field.
     let Some(x_sparse) = x_original.as_sparse() else {
         return dense_reject("design_not_sparse", None);
     };
     let nnz_x = Some(x_sparse.val().len());
-    match workspace.sparse_penalized_system_stats(x_sparse, s_lambda) {
-        Ok(stats) => SparsePirlsDecision {
-            path: if stats.density_upper <= SPARSE_NATIVE_MAX_H_DENSITY {
-                PirlsLinearSolvePath::SparseNative
-            } else {
-                PirlsLinearSolvePath::DenseTransformed
-            },
-            reason: if stats.density_upper <= SPARSE_NATIVE_MAX_H_DENSITY {
-                "sparse_native_eligible"
-            } else {
-                "penalized_hessian_too_dense"
-            },
-            p,
-            nnz_x,
-            nnz_xtwx_symbolic: Some(stats.nnz_xtwx_symbolic),
-            nnz_s_lambda: stats.nnz_s_lambda_upper,
-            nnz_h_est: Some(stats.nnz_h_upper),
-            density_h_est: Some(stats.density_upper),
-        },
-        Err(_) => dense_reject("sparse_stats_failed", nnz_x),
+    let Ok(stats) = SparsePenalizedSystemStats::new(x_sparse, &s_lambda()) else {
+        return dense_reject("sparse_stats_failed", nnz_x);
+    };
+    let (path, reason) = if stats.density <= SPARSE_NATIVE_MAX_H_DENSITY {
+        (PirlsLinearSolvePath::SparseNative, "sparse_native_eligible")
+    } else {
+        (PirlsLinearSolvePath::DenseTransformed, "penalized_hessian_too_dense")
+    };
+    SparsePirlsDecision {
+        path,
+        reason,
+        p,
+        nnz_x,
+        nnz_xtwx_symbolic: Some(stats.nnz_xtwx),
+        nnz_s_lambda: Some(stats.nnz_s_lambda),
+        nnz_h_est: Some(stats.nnz_h),
+        density_h_est: Some(stats.density),
     }
-}
-
-pub(super) fn should_use_sparse_native_pirls(
-    workspace: &mut PirlsWorkspace,
-    x_original: &DesignMatrix,
-    s_lambda: &Array2<f64>,
-    coefficient_lower_bounds: Option<&Array1<f64>>,
-    linear_constraints_original: Option<&LinearInequalityConstraints>,
-) -> SparsePirlsDecision {
-    estimate_sparse_native_decision(
-        workspace,
-        x_original,
-        s_lambda,
-        coefficient_lower_bounds,
-        linear_constraints_original,
-    )
 }
 
 /// Factorize the assembled sparse penalized Hessian `H = XᵀWX + S_λ`.

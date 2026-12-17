@@ -63,7 +63,6 @@ fn matern_fit_term_collection_gaussian_simulated_10d() {
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(0.95),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                     periodic: None,
@@ -71,7 +70,6 @@ fn matern_fit_term_collection_gaussian_simulated_10d() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -89,21 +87,8 @@ fn matern_fit_term_collection_gaussian_simulated_10d() {
             InverseLink::Standard(StandardLink::Identity),
         ),
         &FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: true,
-            skip_rho_posterior_inference: false,
             max_iter: 60,
-            tol: 1e-6,
-            nullspace_dims: vec![],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
     )
     .expect("Matérn term-collection fit should succeed");
@@ -184,10 +169,9 @@ fn matern_3d_aniso_fits_successfully() {
                 feature_cols: (0..d).collect(),
                 spec: MaternBasisSpec {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 14 },
-                    length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
+                    length_scale: gam::terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     // Sentinel zeros: will be replaced by knot-cloud initialization.
                     aniso_log_scales: Some(vec![0.0; d]),
@@ -196,7 +180,6 @@ fn matern_3d_aniso_fits_successfully() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -206,7 +189,7 @@ fn matern_3d_aniso_fits_successfully() {
 
     let kappa_options = SpatialLengthScaleOptimizationOptions {
         enabled: true,
-        max_outer_iter: 3,
+        max_outer_iter: 30,
         rel_tol: 1e-5,
     };
 
@@ -222,21 +205,9 @@ fn matern_3d_aniso_fits_successfully() {
                 InverseLink::Standard(StandardLink::Identity),
             ),
             &FitOptions {
-                resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-                latent_cloglog: None,
-                mixture_link: None,
-                optimize_mixture: false,
-                sas_link: None,
-                optimize_sas: false,
                 compute_inference: false,
-                skip_rho_posterior_inference: false,
                 max_iter: 30,
-                tol: 1e-6,
-                nullspace_dims: vec![],
-                linear_constraints: None,
-                firth_bias_reduction: false,
-                rho_prior: Default::default(),
-                persistent_warm_start_store: None,
+                ..FitOptions::default()
             },
             &kappa_options,
         )

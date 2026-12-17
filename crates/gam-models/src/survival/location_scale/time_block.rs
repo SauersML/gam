@@ -1,23 +1,24 @@
 use super::*;
 use gam_solve::gauge::Gauge;
 
-pub(crate) fn structural_time_coefficient_constraints(
-    design_derivative_exit: &DesignMatrix,
-    derivative_offset_exit: &Array1<f64>,
-    derivative_guard: f64,
-) -> Result<Option<LinearInequalityConstraints>, String> {
-    time_derivative_guard_constraints(
-        design_derivative_exit,
-        derivative_offset_exit,
-        derivative_guard,
-    )
-}
-
 pub(crate) fn time_derivative_guard_constraints(
     design_derivative_exit: &DesignMatrix,
     derivative_offset_exit: &Array1<f64>,
     derivative_guard: f64,
 ) -> Result<Option<LinearInequalityConstraints>, String> {
+    Ok(time_derivative_guard_rows(
+        design_derivative_exit,
+        derivative_offset_exit,
+        derivative_guard,
+    )?
+    .map(|rows| rows.constraints))
+}
+
+pub(crate) fn time_derivative_guard_rows(
+    design_derivative_exit: &DesignMatrix,
+    derivative_offset_exit: &Array1<f64>,
+    derivative_guard: f64,
+) -> Result<Option<TimeDerivativeGuardRows>, String> {
     build_time_derivative_guard_constraints(
         design_derivative_exit,
         derivative_offset_exit,
@@ -413,7 +414,7 @@ pub(crate) fn structural_time_coefficient_lower_bounds(
         //    no shape signal, there is nothing to constrain with a structural
         //    lower-bound ridge, and the right answer is `Ok(None)`.
         //
-        // 2. `--time-basis ispline` (or bspline) without timewiggle. Here
+        // 2. `--time-basis ispline` without timewiggle. Here
         //    the basis was *intended* to span exit-time variation; a
         //    degenerate build that produces only sub-tolerance entries
         //    points at a real numerical bug upstream (knot inference,

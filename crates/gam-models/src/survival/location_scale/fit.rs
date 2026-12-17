@@ -133,7 +133,7 @@ fn fit_survival_location_scale_spec_authority(
     authority: SurvivalLocationScaleFitAuthority<'_>,
 ) -> Result<UnifiedFitResult, FitFailure> {
     let prepared = prepare_survival_location_scale_model(&spec)?;
-    let options = survival_blockwise_fit_options(&spec);
+    let options = survival_blockwise_fit_options();
     // Fully reduced constant-scale PARAMETRIC AFT regime (issue #736/#735/#721):
     // every block is parametric and unpenalized, so REML/LAML smoothing
     // selection is vacuous and the coupled exact-joint REML optimizer is the
@@ -293,16 +293,8 @@ pub(crate) fn select_survival_link_wiggle_basis_from_pilot(
                 survival_q0_from_eta(location, ls)
             }),
     );
-    // The composed link warp: `q = q₀ + Σ βw_j·I_j(q₀)` with `q₀` moving with β,
-    // so the inner objective differentiates the basis and a clamped boundary
-    // knot's multiplicity is a step in `H` and hence in the objective (gam#2695).
-    crate::wiggle::select_wiggle_basis_from_seed_with_knots(
-        q_seed.view(),
-        wiggle_cfg,
-        wiggle_penalty_orders,
-        crate::wiggle::WarpKnotEnds::Simple,
-    )
-    .map_err(crate::gamlss::wiggle_basis_failure)
+    crate::wiggle::select_wiggle_basis_from_seed(q_seed.view(), wiggle_cfg, wiggle_penalty_orders)
+        .map_err(crate::gamlss::wiggle_basis_failure)
 }
 
 pub(crate) fn linkwiggle_block_input_from_selected_basis(
@@ -667,7 +659,13 @@ pub(crate) fn fit_survival_location_scale_terms(
             .as_ref()
             .and_then(|w| w.initial_beta.clone()),
     );
-    let exact_warm_start = std::cell::RefCell::new(None::<CustomFamilyWarmStart>);
+    // Every evaluation starts from the certified mode of the accepted outer iterate, never from
+    // the last trial's: a trial the optimizer rejected would otherwise choose the inner mode of
+    // the next one, and the criterion would depend on the order of the search.
+    let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let exact_mode_branch = std::cell::RefCell::new(
+        crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
+    );
     // Outer ρ-cache β-seed staging slot. See BMS/SMS for the contract: stash
     // the flat β here on cache hit, promote to a real `CustomFamilyWarmStart`
     // once per-block widths are known from `prepare_survival_location_scale_model`.
@@ -823,9 +821,6 @@ pub(crate) fn fit_survival_location_scale_terms(
             timewiggle_block: spec.timewiggle_block.clone(),
             linkwiggle_block,
             baseline_theta_tangents: baseline.map(|b| Arc::new(b.tangents.clone())),
-            cache_session: spec.cache_session.clone(),
-            persistent_warm_start_store: spec.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: spec.cache_mirror_sessions.clone(),
         })
     };
     // The ρ domain of every block that owns a ρ coordinate (time, threshold,
@@ -854,7 +849,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         let prepared = prepare_survival_location_scale_model(&seed_spec)?;
         let (rho_lower, rho_upper) = crate::fit_orchestration::drivers::realized_blocks_rho_domain(
             &prepared.blockspecs,
-            &survival_blockwise_fit_options(&seed_spec),
+            &survival_blockwise_fit_options(),
             layout.total(),
         )?;
         (rho_lower, rho_upper, prepared.time_parameterization())
@@ -901,9 +896,6 @@ pub(crate) fn fit_survival_location_scale_terms(
 
     let threshold_terms = spatial_length_scale_term_indices(&spec.thresholdspec);
     let log_sigma_terms = spatial_length_scale_term_indices(&spec.log_sigmaspec);
-    // Survival location-scale is a multi-block family with β-dependent
-    // joint Hessian: disable EFS/HybridEFS at plan time so the outer never
-    // pays for a stalled fixed-point attempt before landing on BFGS.
     let outer_policy = {
         let capability = if analytic_joint_hessian_available {
             crate::custom_family::ExactOuterDerivativeOrder::Second
@@ -920,8 +912,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         &joint_setup,
         analytic_joint_gradient_available,
         analytic_joint_hessian_available,
-        true,
-        None,
+        Some(walk_signals),
         outer_policy,
         // The final fit: the solver's error is carried whole (#2937). Its link and
         // spec are rebuilt at a theta the driver produced, from specs validated
@@ -989,7 +980,11 @@ pub(crate) fn fit_survival_location_scale_terms(
                     .collect();
                 match CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed) {
                     Ok(ws) => {
-                        exact_warm_start.replace(Some(ws));
+                        if !exact_mode_branch.borrow_mut().install_seed(ws) {
+                            log::trace!(
+                                "[survival-LS] ignored a late outer ρ-cache β seed: an accepted iterate owns the start"
+                            );
+                        }
                     }
                     Err(e) => {
                         log::debug!(
@@ -1032,114 +1027,35 @@ pub(crate) fn fit_survival_location_scale_terms(
                 other => other,
             };
             let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(&assembled),
+                &survival_blockwise_fit_options(),
             );
+            let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &prepared.family,
                 &prepared.blockspecs,
                 &eval_options,
                 &rho,
                 &hyper_layout,
-                exact_warm_start.borrow().as_ref(),
+                start[0].as_ref(),
                 effective_mode,
-            )
-            ?;
+            )?;
+            exact_mode_branch.borrow_mut().record_value(
+                eval_mode,
+                theta,
+                owned.result.warm_start.clone(),
+                owned.result.inner_converged,
+            );
             // An unconverged inner state (a SlowGeometricRate or stall exit) is
-            // neither a fit nor a seed (#2902): the next trial warm-starts from
-            // the last converged mode.
+            // neither a fit nor a seed (#2902).
             if !owned.result.inner_converged {
                 return Err(
                     "survival location-scale exact joint inner solve did not converge".to_string().into(),
                 );
             }
-            exact_warm_start.replace(Some(owned.result.warm_start.clone()));
             Ok(ExactJointEvaluation {
                 objective: owned.result.objective,
                 gradient: owned.result.gradient,
                 hessian: owned.result.outer_hessian,
-                mode: owned.mode,
-            })
-        },
-        |theta,
-         specs: &[TermCollectionSpec],
-         designs: &[TermCollectionDesign]| {
-            if !analytic_joint_gradient_available {
-                return Err(SurvivalLocationScaleError::InvalidConfiguration { reason: "analytic spatial psi derivatives are unavailable for survival exact two-block path"
-                        .to_string(), }.into());
-            }
-            let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
-            let baseline = baseline_at(theta)?;
-            let assembled = build_spec(
-                &rho,
-                inverse_link_at(theta)?,
-                baseline.as_ref(),
-                &specs[0],
-                &specs[1],
-                &designs[0],
-                &designs[1],
-            )?;
-            let prepared = prepare_survival_location_scale_model(&assembled)?;
-            if let Some(beta_seed) = pending_beta_seed.borrow_mut().take() {
-                let widths: Vec<usize> = prepared
-                    .blockspecs
-                    .iter()
-                    .map(|b| b.design.ncols())
-                    .collect();
-                match CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed) {
-                    Ok(ws) => {
-                        exact_warm_start.replace(Some(ws));
-                    }
-                    Err(e) => {
-                        log::debug!(
-                            "[survival-LS] outer ρ-cache β-warm-start rejected (efs): {e}; falling back to cold β"
-                        );
-                    }
-                }
-            }
-            let threshold_derivs = build_survival_covariate_block_psi_derivatives(
-                data,
-                &specs[0],
-                &designs[0],
-                &spec.threshold_template,
-            )?
-            .ok_or_else(|| "missing survival threshold spatial psi derivatives".to_string())?;
-            let log_sigma_derivs = build_survival_covariate_block_psi_derivatives(
-                data,
-                &specs[1],
-                &designs[1],
-                &spec.log_sigma_template,
-            )?
-            .ok_or_else(|| "missing survival log-sigma spatial psi derivatives".to_string())?;
-            let mut derivative_blocks = vec![Vec::new(), threshold_derivs, log_sigma_derivs];
-            if prepared.family.x_link_wiggle.is_some() {
-                derivative_blocks.push(Vec::new());
-            }
-            let hyper_layout = CustomFamilyHyperLayout::new(
-                derivative_blocks,
-                (0..family_dim).collect(),
-                theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
-            )?;
-            let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(&assembled),
-            );
-            let owned = evaluate_custom_family_joint_hyper_efs_owned(
-                &prepared.family,
-                &prepared.blockspecs,
-                &eval_options,
-                &rho,
-                &hyper_layout,
-                exact_warm_start.borrow().as_ref(),
-            )
-            ?;
-            if !owned.result.inner_converged {
-                return Err(
-                    "survival location-scale exact joint EFS inner solve did not converge"
-                        .to_string().into(),
-                );
-            }
-            exact_warm_start.replace(Some(owned.result.warm_start.clone()));
-            Ok(ExactJointEfsEvaluation {
-                evaluation: owned.result.efs_eval,
                 mode: owned.mode,
             })
         },
@@ -1161,28 +1077,7 @@ pub(crate) fn fit_survival_location_scale_terms(
             )
         })?;
     let threshold_design = designs.remove(0);
-    let mut fit = solved.fit;
-    // The threshold and log-σ blocks enter the survival likelihood through
-    // `(g(t) − η_t)/σ`, so they are not Fisher-orthogonal and the threshold
-    // block's own score is not its efficient score: every `group()` row of the
-    // threshold predictor says the test has no row state, rather than
-    // reporting that none was recorded.
-    let threshold_start = fit
-        .blocks
-        .iter()
-        .position(|block| block.role == gam_problem::BlockRole::Threshold)
-        .map_or(0, |index| {
-            fit.blocks[..index]
-                .iter()
-                .map(|block| block.beta.len())
-                .sum()
-        });
-    fit.artifacts.random_effect_tests =
-        crate::fit_orchestration::drivers::random_effect_unavailable_records(
-            &threshold_design,
-            threshold_start,
-            gam_terms::inference::random_effect_test::RandomEffectTestUnavailable::NoIrlsRowState,
-        );
+    let fit = solved.fit;
     Ok(SurvivalLocationScaleTermFitResult {
         fit,
         time_parameterization,

@@ -102,19 +102,24 @@ fn poisson_integer_weights_fit_the_replicated_rows() {
     }
 }
 
-#[test]
-fn default_tensor_grows_until_it_resolves_the_interaction() {
-    let mut rng = StdRng::seed_from_u64(0);
-    let ux = Uniform::new(-5.0, 5.0).unwrap();
-    let noise_sd = 0.1;
-    let noise = Normal::new(0.0, noise_sd).unwrap();
-    let n = 3000;
+const TENSOR_NOISE_SD: f64 = 0.1;
+
+fn line_times_sine(x0: f64, x1: f64) -> f64 {
+    x0 * x1.sin()
+}
+
+/// The error and the number of coefficients of the default `te(x0, x1)` fitted to `n` rows of
+/// `surface`, with a line that says what the fit ended on.
+fn tensor_error(n: usize, seed: u64, surface: fn(f64, f64) -> f64) -> (f64, usize, String) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let ux = Uniform::new(-5.0, 5.0).expect("a range");
+    let noise = Normal::new(0.0, TENSOR_NOISE_SD).expect("a noise scale");
     let mut rows = Vec::with_capacity(n);
     let mut truth = Vec::with_capacity(n);
     for _ in 0..n {
         let x0: f64 = ux.sample(&mut rng);
         let x1: f64 = ux.sample(&mut rng);
-        let f = x0 * x1.sin();
+        let f = surface(x0, x1);
         truth.push(f);
         rows.push(vec![x0, x1, f + noise.sample(&mut rng)]);
     }
@@ -129,10 +134,12 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
     )
     .expect("default tensor fit");
     let fit = outcome.result;
-    let width = match &fit {
-        FitResult::Standard(standard) => standard.design.smooth.terms[0].coeff_range.len(),
-        _ => panic!("expected a standard fit"),
+    let FitResult::Standard(standard) = &fit else {
+        panic!("expected a standard fit");
     };
+    let width = standard.design.smooth.terms[0].coeff_range.len();
+    let certificate = standard.fit.artifacts.criterion_certificate.as_ref();
+    let certificate = certificate.expect("a fit that chose its smoothing parameters");
     let fitted = eta_at(&fit, &data.values.to_owned());
     let rmse = (fitted
         .iter()
@@ -141,12 +148,45 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
         .sum::<f64>()
         / n as f64)
         .sqrt();
-    // A resolved surface estimates the mean far more precisely than one
-    // observation's noise; a saturated basis leaves bias of the signal's order.
-    assert!(
-        rmse < 0.5 * noise_sd,
-        "te(x0, x1) recovery RMSE {rmse:.4} (width {width}) must sit below half the noise \
-         sd {noise_sd}; advisories: {:?}",
-        outcome.inference_notes.advisories
+    let ended_on = format!(
+        "{n} rows, seed {seed}: RMSE {rmse:.4}, width {width}, {:?}, {:?}, advisories {:?}",
+        certificate.criterion_error, certificate.stationarity, outcome.inference_notes.advisories
     );
+    eprintln!("{ended_on}");
+    (rmse, width, ended_on)
+}
+
+/// A resolved surface estimates the mean far more precisely than one observation's noise; a
+/// saturated basis leaves bias of the signal's order. The surface is a line in `x0`, so only
+/// `x1` gets a finer basis: both margins at 16 intervals would take 289 coefficients.
+#[test]
+fn default_tensor_grows_until_it_resolves_the_interaction() {
+    let (rmse, width, ended_on) = tensor_error(3000, 0, line_times_sine);
+    assert!(rmse < 0.5 * TENSOR_NOISE_SD, "{ended_on}");
+    assert!(width < 150, "{ended_on}");
+}
+
+/// The surface is a line in `x0`, so the criterion is best with an infinite penalty on the bends
+/// along `x0`. In some data sets the first, coarse fit is certified at that limit, and its
+/// certificate said nothing about how good its criterion is: there the basis never grew.
+///
+/// Noise can pay for one finer step along `x0` as well, which takes 9 · 17 − 1 = 152
+/// coefficients. Both margins at 16 intervals take 17 · 17 − 1 = 288, and the surface needs no
+/// such basis.
+#[test]
+fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
+    let coarse: Vec<String> = (0..16)
+        .map(|seed| tensor_error(800, seed, line_times_sine))
+        .filter(|(rmse, width, _)| *rmse >= 0.5 * TENSOR_NOISE_SD || *width >= 288)
+        .map(|(.., ended_on)| ended_on)
+        .collect();
+    assert!(coarse.is_empty(), "{}", coarse.join("\n"));
+}
+
+/// A wave across both covariates is flat along neither, but a finer basis along one of them alone
+/// carries none of it. So both are refined together first.
+#[test]
+fn a_default_tensor_resolves_a_ridge_across_both_covariates() {
+    let (rmse, _, ended_on) = tensor_error(800, 0, |x0, x1| (1.5 * (x0 + x1)).sin());
+    assert!(rmse < 0.5 * TENSOR_NOISE_SD, "{ended_on}");
 }

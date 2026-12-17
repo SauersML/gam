@@ -105,20 +105,12 @@ fn hessian_identity_sweep(
     let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let ext = ExternalOptimOptions {
         family: LikelihoodSpec::new(family, InverseLink::Standard(link)),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 300,
-        tol: 1e-7,
-        nullspace_dims: vec![2],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-7,
+            nullspace_dims: vec![2],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("external config resolves")
@@ -126,12 +118,12 @@ fn hessian_identity_sweep(
     let x_dm: DesignMatrix = x.clone().into();
     let (canonical, dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         p,
         "hessian_identity_sweep",
     )
     .expect("penalty canonicalizes");
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x_dm, &specs);
+    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
     let x_fit = conditioning.apply_to_design(&x_dm);
     let mut state = RemlState::newwith_offset(
         y.view(),

@@ -2,11 +2,9 @@ use crate::LinalgError;
 use faer::Side;
 use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
 use ndarray::{Array1, Array2, ArrayBase, ArrayView2, Data, Ix1, Ix2};
-use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-
-const PARALLEL_SPARSE_FILL_COLUMN_THRESHOLD: usize = 64;
 
 macro_rules! bail_invalid_linalg {
     ($($arg:tt)*) => {
@@ -76,154 +74,62 @@ impl SparseExactFactor {
     }
 }
 
-/// Convert a dense symmetric matrix to sparse CSC storing only the upper triangle.
-///
-/// This encoding is required by sparse SPD routines in this module that interpret
-/// entries as symmetric-upper storage and mirror off-diagonals when reconstructing
-/// dense diagnostics.
-pub(crate) fn dense_to_sparse_symmetric_upper(
-    matrix: &Array2<f64>,
-    tol: f64,
-) -> Result<SparseColMat<usize, f64>, LinalgError> {
-    let nrows = matrix.nrows();
-    let ncols = matrix.ncols();
-    // Direct CSC build over the upper triangle.  Counts and fills are
-    // parallelized by column, with a serial prefix sum between them so every
-    // column writes to a deterministic, non-overlapping slice.  Iterating rows
-    // from low to high within each column keeps CSC row indices sorted exactly
-    // as in the previous serial implementation.
-    let row_limit = nrows.min(ncols);
-    let counts: Vec<usize> = (0..ncols)
-        .into_par_iter()
-        .map(|col| {
-            let mut count = 0usize;
-            let row_end = (col + 1).min(row_limit);
-            for row in 0..row_end {
-                if is_stored_entry(matrix[[row, col]], tol) {
-                    count += 1;
-                }
+/// The upper triangle of a dense symmetric matrix in CSC. Only exact zeros are left
+/// out: a small entry still belongs to the matrix, and a `NaN` has to reach the
+/// factorization's finiteness check.
+pub fn dense_to_sparse_symmetric_upper(matrix: &Array2<f64>) -> SparseColMat<usize, f64> {
+    let p = matrix.ncols();
+    let (mut col_ptr, mut row_idx, mut values) = (vec![0], Vec::new(), Vec::new());
+    for (col, entries) in matrix.rows().into_iter().enumerate() {
+        for (row, &value) in entries.iter().take(col + 1).enumerate() {
+            if value != 0.0 {
+                row_idx.push(row);
+                values.push(value);
             }
-            count
-        })
-        .collect();
-    let col_ptr = prefix_sum_counts(&counts);
-    let nnz = col_ptr[ncols];
-    let mut row_idx = vec![0usize; nnz];
-    let mut values = vec![0.0; nnz];
-    fill_dense_symmetric_upper_columns(
-        matrix,
-        tol,
-        row_limit,
-        0,
-        ncols,
-        &col_ptr,
-        &mut row_idx,
-        &mut values,
-    );
-    let symbolic = SymbolicSparseColMat::<usize>::new_checked(nrows, ncols, col_ptr, None, row_idx);
-    Ok(SparseColMat::<usize, f64>::new(symbolic, values))
+        }
+        col_ptr.push(row_idx.len());
+    }
+    SparseColMat::new(SymbolicSparseColMat::new_checked(p, p, col_ptr, None, row_idx), values)
 }
 
-/// Whether a dense entry is carried into the sparse pattern: everything except
-/// a finite value of magnitude at most `tol`. Written as the negation so that a
-/// `NaN` entry (for which every comparison is false) is kept and reaches the
-/// factorization's finiteness check, instead of being deleted as if it were a
-/// structural zero.
-#[inline]
-fn is_stored_entry(value: f64, tol: f64) -> bool {
-    !(value.abs() <= tol)
-}
-
-fn prefix_sum_counts(counts: &[usize]) -> Vec<usize> {
-    let mut col_ptr = Vec::with_capacity(counts.len() + 1);
+/// `A + B` for symmetric matrices stored as sorted upper triangles. The sum stores
+/// every diagonal entry, zero or not, as the last one of its column.
+pub fn add_symmetric_upper(
+    a: &SparseColMat<usize, f64>,
+    b: &SparseColMat<usize, f64>,
+) -> SparseColMat<usize, f64> {
+    let p = a.ncols();
+    assert_eq!(p, b.ncols(), "symmetric matrices of different size");
+    let stored = a.val().len().max(b.val().len()) + p;
+    let mut col_ptr = Vec::with_capacity(p + 1);
+    let (mut row_idx, mut values) = (Vec::with_capacity(stored), Vec::with_capacity(stored));
     col_ptr.push(0);
-    let mut running = 0usize;
-    for &count in counts {
-        running += count;
-        col_ptr.push(running);
-    }
-    col_ptr
-}
-
-fn fill_dense_symmetric_upper_columns(
-    matrix: &Array2<f64>,
-    tol: f64,
-    row_limit: usize,
-    col_start: usize,
-    col_end: usize,
-    col_ptr: &[usize],
-    row_idx: &mut [usize],
-    values: &mut [f64],
-) {
-    if col_end - col_start <= PARALLEL_SPARSE_FILL_COLUMN_THRESHOLD {
-        let base = col_ptr[col_start];
-        for col in col_start..col_end {
-            let row_end = (col + 1).min(row_limit);
-            let mut write = col_ptr[col] - base;
-            for row in 0..row_end {
-                let value = matrix[[row, col]];
-                if is_stored_entry(value, tol) {
-                    row_idx[write] = row;
-                    values[write] = value;
-                    write += 1;
+    for col in 0..p {
+        let mut terms = [a, b].map(|matrix| {
+            let entries = matrix.symbolic().col_range(col);
+            let rows = &matrix.symbolic().row_idx()[entries.clone()];
+            rows.iter().zip(&matrix.val()[entries]).peekable()
+        });
+        loop {
+            let row = terms
+                .iter_mut()
+                .filter_map(|entries| entries.peek().map(|&(&row, _)| row))
+                .fold(col, usize::min);
+            let mut sum = 0.0;
+            for entries in &mut terms {
+                if let Some((_, &value)) = entries.next_if(|&(&next, _)| next == row) {
+                    sum += value;
                 }
             }
-        }
-        return;
-    }
-
-    let mid = col_start + (col_end - col_start) / 2;
-    let split = col_ptr[mid] - col_ptr[col_start];
-    let (left_rows, right_rows) = row_idx.split_at_mut(split);
-    let (left_values, right_values) = values.split_at_mut(split);
-    rayon::join(
-        || {
-            fill_dense_symmetric_upper_columns(
-                matrix,
-                tol,
-                row_limit,
-                col_start,
-                mid,
-                col_ptr,
-                left_rows,
-                left_values,
-            );
-        },
-        || {
-            fill_dense_symmetric_upper_columns(
-                matrix,
-                tol,
-                row_limit,
-                mid,
-                col_end,
-                col_ptr,
-                right_rows,
-                right_values,
-            );
-        },
-    );
-}
-
-pub fn sparse_symmetric_upper_matvec_public<S: Data<Elem = f64>>(
-    matrix: &SparseColMat<usize, f64>,
-    vector: &ArrayBase<S, Ix1>,
-) -> Array1<f64> {
-    let mut out = Array1::<f64>::zeros(matrix.nrows());
-    let (symbolic, values) = matrix.parts();
-    let col_ptr = symbolic.col_ptr();
-    let row_idx = symbolic.row_idx();
-    for col in 0..matrix.ncols() {
-        let x_col = vector[col];
-        for idx in col_ptr[col]..col_ptr[col + 1] {
-            let row = row_idx[idx];
-            let value = values[idx];
-            out[row] += value * x_col;
-            if row != col {
-                out[col] += value * vector[row];
+            row_idx.push(row);
+            values.push(sum);
+            if row == col {
+                break;
             }
         }
+        col_ptr.push(row_idx.len());
     }
-    out
+    SparseColMat::new(SymbolicSparseColMat::new_checked(p, p, col_ptr, None, row_idx), values)
 }
 
 pub fn factorize_sparse_spd(
@@ -274,7 +180,7 @@ pub fn factorize_sparse_spd(
 pub fn factorize_sparse_spd_certified(
     h: &SparseColMat<usize, f64>,
 ) -> Result<SparseExactFactor, LinalgError> {
-    factorize_sparse_spd_strict(&canonicalize_sparse_symmetric_upper(h)?)
+    factorize_sparse_spd_strict(canonicalize_sparse_symmetric_upper(h)?.as_ref())
 }
 
 /// Strict SPD factorization of canonical symmetric-upper CSC storage.
@@ -369,28 +275,32 @@ pub fn factorize_sparse_spd_strict(
 /// dropped because the band is charged on `Σ|vᵢ|` rather than on the cancelling
 /// sum.
 ///
-/// This replaces a fixed `1e-12` absolute cutoff. Absolute is the wrong shape
-/// here for two reasons, both of which the tree already knew: the entries of a
-/// penalized Hessian carry the scale of `λ` and of the weights, so `1e-12`
-/// deletes a well-conditioned small-scale system outright while deleting nothing
-/// at all from one assembled at `λ = 1e12`; and the only production caller of
-/// the sibling dense→sparse path
-/// ([`dense_to_sparse_symmetric_upper`], `matrix/symmetric.rs`) already passes
-/// `0.0`, so the two paths disagreed by twelve decades about what "structurally
-/// zero" means.
+/// Sorted upper storage is canonical as it is and comes back borrowed, its stored
+/// zeros included, so that the ordering and the fill follow from the pattern alone.
 ///
-/// The predicate must stay identical to the one
-/// [`sparse_spd_factor_nnz`] sees, since that function's `nnz(L)` prediction is
-/// what a memory budget is stated in; both reach it through this function.
+/// The predicate must stay identical to the one [`SparseFactorPlan`] sees, since
+/// its `nnz(L)` is what a memory budget is stated in; both reach it through this
+/// function.
 fn canonicalize_sparse_symmetric_upper(
     matrix: &SparseColMat<usize, f64>,
-) -> Result<SparseColMat<usize, f64>, LinalgError> {
+) -> Result<Cow<'_, SparseColMat<usize, f64>>, LinalgError> {
     if matrix.nrows() != matrix.ncols() {
         bail_invalid_linalg!(
             "sparse SPD factorization requires square matrix, got {}x{}",
             matrix.nrows(),
             matrix.ncols()
         );
+    }
+    let (symbolic, values) = matrix.parts();
+    let col_ptr = symbolic.col_ptr();
+    let row_idx = symbolic.row_idx();
+    if values.iter().all(|value| value.is_finite())
+        && (0..matrix.ncols()).all(|col| {
+            let rows = &row_idx[col_ptr[col]..col_ptr[col + 1]];
+            rows.is_sorted_by(|a, b| a < b) && rows.last().is_none_or(|&row| row <= col)
+        })
+    {
+        return Ok(Cow::Borrowed(matrix));
     }
 
     #[derive(Default, Clone, Copy)]
@@ -404,9 +314,6 @@ fn canonicalize_sparse_symmetric_upper(
     }
 
     let mut accum: BTreeMap<(usize, usize), PairAccum> = BTreeMap::new();
-    let (symbolic, values) = matrix.parts();
-    let col_ptr = symbolic.col_ptr();
-    let row_idx = symbolic.row_idx();
 
     for col in 0..matrix.ncols() {
         let start = col_ptr[col];
@@ -501,11 +408,13 @@ fn canonicalize_sparse_symmetric_upper(
         }
     }
 
-    SparseColMat::try_new_from_triplets(matrix.nrows(), matrix.ncols(), &triplets).map_err(|_| {
-        LinalgError::InvalidInput(
-            "failed to canonicalize sparse matrix to symmetric-upper CSC".to_string(),
-        )
-    })
+    SparseColMat::try_new_from_triplets(matrix.nrows(), matrix.ncols(), &triplets)
+        .map(Cow::Owned)
+        .map_err(|_| {
+            LinalgError::InvalidInput(
+                "failed to canonicalize sparse matrix to symmetric-upper CSC".to_string(),
+            )
+        })
 }
 
 fn solve_view<R, I, F>(
@@ -705,7 +614,7 @@ pub fn assemble_sparse_factor_h_dense(
 // Takahashi selected inversion via simplicial Cholesky
 // ---------------------------------------------------------------------------
 
-use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::ldlt::factor::LdltRegularization;
 use faer::linalg::cholesky::llt::factor::LltRegularization;
 use faer::sparse::linalg::amd;
@@ -741,33 +650,131 @@ pub fn factorize_simplicial(h: &SparseColMat<usize, f64>) -> Result<SimplicialFa
     factorize_simplicial_canonical_upper(&h_upper)
 }
 
-/// Nonzero count of the AMD-ordered Cholesky factor `L` WITHOUT computing it.
+/// The fill-reducing order of a sparse symmetric matrix and the column counts of
+/// its Cholesky factor `L`.
 ///
-/// Only the symbolic phase runs (AMD ordering, elimination tree, column counts),
-/// so this costs `O(nnz(H))` and allocates nothing of `L`'s size. Callers that
-/// must respect a memory budget before committing to a sparse direct
-/// factorization ask this first: `nnz(L)` is the fill-in, is not predictable
-/// from `nnz(H)`, and is the quantity a budget has to be stated in.
-pub fn sparse_spd_factor_nnz(h: &SparseColMat<usize, f64>) -> Result<usize, LinalgError> {
-    let h_upper = canonicalize_sparse_symmetric_upper(h)?;
-    if h_upper.ncols() == 0 {
-        return Ok(0);
-    }
-    Ok(analyze_canonical_upper(&h_upper)?.symbolic.len_val())
-}
-
-/// The symbolic half of a simplicial Cholesky: AMD ordering, the permuted
-/// self-adjoint upper matrix, and the factor's sparsity structure.
-struct SparseCholeskyAnalysis {
+/// `nnz(L)` is the fill-in: it does not follow from `nnz(H)`, and it is what a
+/// memory budget has to be stated in. The counts give it before anything of `L`'s
+/// size is allocated, and a factorization that fits the budget goes on from here
+/// without ordering the matrix again.
+pub struct SparseFactorPlan {
     perm_inv: Vec<usize>,
     a_perm_upper: SparseColMat<usize, f64>,
-    symbolic: simplicial::SymbolicSimplicialCholesky<usize>,
+    etree: Vec<isize>,
+    col_counts: Vec<usize>,
 }
 
-fn analyze_canonical_upper(
+impl SparseFactorPlan {
+    pub fn new(h: &SparseColMat<usize, f64>) -> Result<Self, LinalgError> {
+        let h_upper = canonicalize_sparse_symmetric_upper(h)?;
+        plan_canonical_upper(&h_upper)
+    }
+
+    /// `nnz(L)`, the diagonal included.
+    pub fn factor_nnz(&self) -> usize {
+        self.col_counts.iter().sum()
+    }
+
+    /// The sparsity structure of `L`.
+    fn symbolic(&self) -> Result<simplicial::SymbolicSimplicialCholesky<usize>, LinalgError> {
+        let n = self.col_counts.len();
+        // SAFETY: `etree` was filled by `prefactorize_symbolic_cholesky` in
+        // `plan_canonical_upper` for this very matrix and never written since.
+        let etree = unsafe { simplicial::EliminationTreeRef::from_inner(&self.etree) };
+        simplicial::factorize_simplicial_symbolic_cholesky(
+            self.a_perm_upper.symbolic(),
+            etree,
+            &self.col_counts,
+            MemStack::new(&mut MemBuffer::new(
+                simplicial::factorize_simplicial_symbolic_cholesky_scratch::<usize>(n),
+            )),
+        )
+        .map_err(|_| LinalgError::SymbolicFactorizationFailed {
+            stage: "symbolic Cholesky",
+        })
+    }
+
+    /// The inertia of a sparse symmetric matrix from its simplicial `LDLᵀ` factor, on the
+    /// order and column counts of this plan (#2901).
+    ///
+    /// `P A Pᵀ = L D Lᵀ` with `L` unit lower triangular is a congruence, so by Sylvester's
+    /// law of inertia `A` has as many negative, zero and positive eigenvalues as `D` has
+    /// pivots of each sign. The factorization does not pivot, so an exactly zero pivot
+    /// stops it before the inertia is known, and `None` is returned. `factor_magnitude` is
+    /// `‖L̂‖_F²·max|D̂|`.
+    pub fn inertia(&self) -> Result<Option<crate::faer_ndarray::SymmetricInertia>, LinalgError> {
+        let n = self.col_counts.len();
+        let mut inertia = crate::faer_ndarray::SymmetricInertia {
+            negative: 0,
+            zero: 0,
+            positive: 0,
+            smallest_pivot: f64::INFINITY,
+            factor_magnitude: 0.0,
+        };
+        if n == 0 {
+            return Ok(Some(inertia));
+        }
+        let symbolic = self.symbolic()?;
+        let mut l_values = vec![0.0f64; symbolic.len_val()];
+        let mut mem = MemBuffer::new(simplicial::factorize_simplicial_numeric_ldlt_scratch::<
+            usize,
+            f64,
+        >(n));
+        if simplicial::factorize_simplicial_numeric_ldlt::<usize, f64>(
+            &mut l_values,
+            self.a_perm_upper.as_ref(),
+            LdltRegularization::default(),
+            &symbolic,
+            MemStack::new(&mut mem),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        // Each column of `L` stores its pivot `D_jj` first, in place of the unit diagonal.
+        let col_ptr = symbolic.col_ptr();
+        let mut lower_frobenius_sq = 0.0_f64;
+        let mut pivot_norm = 0.0_f64;
+        let mut finite = true;
+        for j in 0..n {
+            let start = col_ptr[j];
+            let pivot = l_values[start];
+            if !pivot.is_finite() {
+                finite = false;
+            } else if pivot < 0.0 {
+                inertia.negative += 1;
+            } else if pivot > 0.0 {
+                inertia.positive += 1;
+            } else {
+                inertia.zero += 1;
+            }
+            inertia.smallest_pivot = inertia.smallest_pivot.min(pivot);
+            pivot_norm = pivot_norm.max(pivot.abs());
+            lower_frobenius_sq += 1.0;
+            for value in &l_values[start + 1..col_ptr[j + 1]] {
+                lower_frobenius_sq += value * value;
+            }
+        }
+        if !finite {
+            return Ok(None);
+        }
+        inertia.factor_magnitude = lower_frobenius_sq * pivot_norm;
+        Ok(Some(inertia))
+    }
+}
+
+fn plan_canonical_upper(
     h_upper: &SparseColMat<usize, f64>,
-) -> Result<SparseCholeskyAnalysis, LinalgError> {
+) -> Result<SparseFactorPlan, LinalgError> {
     let n = h_upper.ncols();
+    if n == 0 {
+        return Ok(SparseFactorPlan {
+            perm_inv: Vec::new(),
+            a_perm_upper: h_upper.clone(),
+            etree: Vec::new(),
+            col_counts: Vec::new(),
+        });
+    }
     let a_nnz = h_upper.compute_nnz();
 
     // 1. AMD ordering
@@ -826,36 +833,23 @@ fn analyze_canonical_upper(
         )
     };
 
-    // 3. Symbolic analysis
-    let symbolic = {
-        let mut mem = MemBuffer::new(StackReq::any_of(&[
+    // 3. Elimination tree and column counts
+    let mut etree = vec![0isize; n];
+    let mut col_counts = vec![0usize; n];
+    simplicial::prefactorize_symbolic_cholesky(
+        &mut etree,
+        &mut col_counts,
+        a_perm_upper.symbolic(),
+        MemStack::new(&mut MemBuffer::new(
             simplicial::prefactorize_symbolic_cholesky_scratch::<usize>(n, a_nnz),
-            simplicial::factorize_simplicial_symbolic_cholesky_scratch::<usize>(n),
-        ]));
-        let stack = MemStack::new(&mut mem);
-        let mut etree = vec![0isize; n];
-        let mut col_counts = vec![0usize; n];
-        let etree_ref = simplicial::prefactorize_symbolic_cholesky(
-            &mut etree,
-            &mut col_counts,
-            a_perm_upper.symbolic(),
-            stack,
-        );
-        simplicial::factorize_simplicial_symbolic_cholesky(
-            a_perm_upper.symbolic(),
-            etree_ref,
-            &col_counts,
-            stack,
-        )
-        .map_err(|_| LinalgError::SymbolicFactorizationFailed {
-            stage: "symbolic Cholesky",
-        })?
-    };
+        )),
+    );
 
-    Ok(SparseCholeskyAnalysis {
+    Ok(SparseFactorPlan {
         perm_inv,
         a_perm_upper,
-        symbolic,
+        etree,
+        col_counts,
     })
 }
 
@@ -874,11 +868,8 @@ fn factorize_simplicial_canonical_upper(
         });
     }
 
-    let SparseCholeskyAnalysis {
-        perm_inv,
-        a_perm_upper,
-        symbolic,
-    } = analyze_canonical_upper(h_upper)?;
+    let plan = plan_canonical_upper(h_upper)?;
+    let symbolic = plan.symbolic()?;
 
     // 4. Numeric LLᵀ factorization
     let mut l_values = vec![0.0f64; symbolic.len_val()];
@@ -889,7 +880,7 @@ fn factorize_simplicial_canonical_upper(
         >(n));
         simplicial::factorize_simplicial_numeric_llt::<usize, f64>(
             &mut l_values,
-            a_perm_upper.as_ref(),
+            plan.a_perm_upper.as_ref(),
             LltRegularization::default(),
             &symbolic,
             MemStack::new(&mut mem),
@@ -922,85 +913,10 @@ fn factorize_simplicial_canonical_upper(
         l_col_ptr,
         l_row_idx,
         l_values,
-        perm_inv,
+        perm_inv: plan.perm_inv,
         n,
         logdet,
     })
-}
-
-/// The inertia of a sparse symmetric matrix from its simplicial `LDLᵀ` factor, on the
-/// AMD ordering and symbolic analysis the sparse Cholesky here uses (#2901).
-///
-/// `P A Pᵀ = L D Lᵀ` with `L` unit lower triangular is a congruence, so by Sylvester's
-/// law of inertia `A` has as many negative, zero and positive eigenvalues as `D` has
-/// pivots of each sign. The factorization does not pivot, so an exactly zero pivot
-/// stops it before the inertia is known, and `None` is returned. `factor_magnitude` is
-/// `‖L̂‖_F²·max|D̂|`.
-pub fn sparse_symmetric_inertia(
-    h: &SparseColMat<usize, f64>,
-) -> Result<Option<crate::faer_ndarray::SymmetricInertia>, LinalgError> {
-    let h_upper = canonicalize_sparse_symmetric_upper(h)?;
-    let n = h_upper.ncols();
-    let mut inertia = crate::faer_ndarray::SymmetricInertia {
-        negative: 0,
-        zero: 0,
-        positive: 0,
-        smallest_pivot: f64::INFINITY,
-        factor_magnitude: 0.0,
-    };
-    if n == 0 {
-        return Ok(Some(inertia));
-    }
-    let SparseCholeskyAnalysis {
-        a_perm_upper,
-        symbolic,
-        ..
-    } = analyze_canonical_upper(&h_upper)?;
-    let mut l_values = vec![0.0f64; symbolic.len_val()];
-    let mut mem = MemBuffer::new(simplicial::factorize_simplicial_numeric_ldlt_scratch::<
-        usize,
-        f64,
-    >(n));
-    if simplicial::factorize_simplicial_numeric_ldlt::<usize, f64>(
-        &mut l_values,
-        a_perm_upper.as_ref(),
-        LdltRegularization::default(),
-        &symbolic,
-        MemStack::new(&mut mem),
-    )
-    .is_err()
-    {
-        return Ok(None);
-    }
-    // Each column of `L` stores its pivot `D_jj` first, in place of the unit diagonal.
-    let col_ptr = symbolic.col_ptr();
-    let mut lower_frobenius_sq = 0.0_f64;
-    let mut pivot_norm = 0.0_f64;
-    let mut finite = true;
-    for j in 0..n {
-        let start = col_ptr[j];
-        let pivot = l_values[start];
-        if !pivot.is_finite() {
-            finite = false;
-        } else if pivot < 0.0 {
-            inertia.negative += 1;
-        } else if pivot > 0.0 {
-            inertia.positive += 1;
-        } else {
-            inertia.zero += 1;
-        }
-        inertia.smallest_pivot = inertia.smallest_pivot.min(pivot);
-        pivot_norm = pivot_norm.max(pivot.abs());
-        lower_frobenius_sq += 1.0;
-        for value in &l_values[start + 1..col_ptr[j + 1]] {
-            lower_frobenius_sq += value * value;
-        }
-    }
-    if !finite {
-        return Ok(None);
-    }
-    inertia.factor_magnitude = lower_frobenius_sq * pivot_norm;
-    Ok(Some(inertia))
 }
 
 impl SimplicialFactor {
@@ -1365,10 +1281,6 @@ mod tests {
     use crate::faer_ndarray::FaerCholesky;
     use ndarray::{Array1, Array2, array};
 
-    // The dense→sparse fixtures below are small integer-valued matrices with exact
-    // structural zeros, so they drop exactly the zero entries, as the production
-    // dense→sparse caller does.
-
     fn approx_eq(a: f64, b: f64, tol: f64) {
         assert!(
             (a - b).abs() <= tol,
@@ -1383,37 +1295,9 @@ mod tests {
     fn dense_to_sparse_symmetric_upper_stores_only_upper_triangle() {
         // Full symmetric 3x3 matrix — only upper triangle (i<=j) should be stored.
         let m = array![[4.0, 1.0, 2.0], [1.0, 5.0, 3.0], [2.0, 3.0, 6.0]];
-        let s = dense_to_sparse_symmetric_upper(&m, 0.0).unwrap();
+        let s = dense_to_sparse_symmetric_upper(&m);
         // Upper triangle has 3 diagonal + 3 off-diagonal = 6 entries.
         assert_eq!(s.compute_nnz(), 6);
-    }
-
-    // ── sparse_symmetric_upper_matvec_public ──────────────────────────────
-
-    #[test]
-    fn sparse_symmetric_upper_matvec_matches_dense_matvec() {
-        // Symmetric matrix A; upper-sparse encodes only the upper triangle.
-        // A * v must equal the result of the symmetric matvec.
-        let a = array![[4.0, 2.0, 0.0], [2.0, 5.0, 3.0], [0.0, 3.0, 6.0]];
-        let v = array![1.0, 2.0, 3.0];
-        let expected = a.dot(&v); // dense reference
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
-        let got = sparse_symmetric_upper_matvec_public(&a_sparse, &v);
-        for i in 0..3 {
-            approx_eq(got[i], expected[i], 1e-13);
-        }
-    }
-
-    #[test]
-    fn sparse_symmetric_upper_matvec_diagonal_only() {
-        // Pure diagonal matrix: matvec should scale each component.
-        let a = array![[3.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 7.0]];
-        let v = array![2.0, 4.0, 6.0];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
-        let got = sparse_symmetric_upper_matvec_public(&a_sparse, &v);
-        approx_eq(got[0], 6.0, 1e-14);
-        approx_eq(got[1], 20.0, 1e-14);
-        approx_eq(got[2], 42.0, 1e-14);
     }
 
     // ── solve_sparse_spd / logdet_from_factor ─────────────────────────────
@@ -1481,7 +1365,7 @@ mod tests {
                     }
                 }
             }
-            dense_to_sparse_symmetric_upper(&h, 0.0).expect("spline normal system")
+            dense_to_sparse_symmetric_upper(&h)
         };
         for (label, h) in [("laplacian side 12", laplacian(12)), ("laplacian side 20", laplacian(20)), ("spline normal system", spline)] {
             let n = h.nrows();
@@ -1500,19 +1384,21 @@ mod tests {
                 "{label}: pools of width 1 and 4 gave different words"
             );
             let upper = canonicalize_sparse_symmetric_upper(&h).expect("upper");
-            let residual = sparse_symmetric_upper_matvec_public(&upper, &single) - &rhs;
-            let worst = residual.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
             let (symbolic, values) = upper.parts();
             let mut row_sums = vec![0.0_f64; n];
+            let mut residual = -&rhs;
             for col in 0..n {
                 for idx in symbolic.col_ptr()[col]..symbolic.col_ptr()[col + 1] {
                     let row = symbolic.row_idx()[idx];
                     row_sums[row] += values[idx].abs();
+                    residual[row] += values[idx] * single[col];
                     if row != col {
                         row_sums[col] += values[idx].abs();
+                        residual[col] += values[idx] * single[row];
                     }
                 }
             }
+            let worst = residual.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
             let h_norm = row_sums.iter().copied().fold(0.0_f64, f64::max);
             let x_norm = single.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
             let scale = h_norm * x_norm + 6.0;
@@ -1524,7 +1410,7 @@ mod tests {
     fn solve_sparse_spd_recovers_known_solution() {
         // A = [[4,2],[2,5]]; A^{-1} b = [0.5, 2.0] for b = [6, 11].
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = array![6.0, 11.0];
         let x = solve_sparse_spd(&factor, &rhs).unwrap();
@@ -1537,7 +1423,7 @@ mod tests {
     fn strict_sparse_spd_preserves_sub_threshold_stored_entries() {
         let tiny = 5.0e-13;
         let matrix = array![[1.0, tiny], [tiny, 1.0]];
-        let sparse = dense_to_sparse_symmetric_upper(&matrix, 0.0).unwrap();
+        let sparse = dense_to_sparse_symmetric_upper(&matrix);
         let factor = factorize_sparse_spd_strict(&sparse).unwrap();
         let solution = solve_sparse_spd(&factor, &array![0.0, 1.0]).unwrap();
         assert!(solution[0] < 0.0, "tiny coupling must not be dropped");
@@ -1591,12 +1477,8 @@ mod tests {
                     "{label} {bad:?}: factorized as a different matrix"
                 );
                 assert!(
-                    sparse_symmetric_inertia(h).is_err(),
-                    "{label} {bad:?}: inertia reported for a different matrix"
-                );
-                assert!(
-                    sparse_spd_factor_nnz(h).is_err(),
-                    "{label} {bad:?}: fill counted for a different pattern"
+                    SparseFactorPlan::new(h).is_err(),
+                    "{label} {bad:?}: planned as a different matrix"
                 );
             }
         }
@@ -1621,27 +1503,42 @@ mod tests {
         assert_eq!(upper.compute_nnz(), 2);
     }
 
-    /// The dense→sparse conversion keeps a `NaN` entry instead of reading it as
-    /// a structural zero (`NaN.abs() > tol` is false), so the factorization
-    /// sees it and refuses. Finite entries at or below `tol` are still dropped.
+    /// Every nonzero of a dense matrix is stored, however small (#2469), and so is a
+    /// `NaN`, which the factorization then refuses.
     #[test]
-    fn dense_to_sparse_keeps_nan_entries() {
+    fn dense_to_sparse_leaves_out_only_exact_zeros() {
         let m = array![[4.0, f64::NAN, 0.0], [f64::NAN, 5.0, 1.0e-20], [0.0, 1.0e-20, 6.0]];
-        let s = dense_to_sparse_symmetric_upper(&m, 1.0e-12).unwrap();
-        // Three diagonals plus the NaN; the zero and the sub-tolerance entry go.
-        assert_eq!(s.compute_nnz(), 4);
+        let s = dense_to_sparse_symmetric_upper(&m);
         let (symbolic, values) = s.parts();
-        let col1 = symbolic.col_ptr()[1]..symbolic.col_ptr()[2];
-        assert_eq!(&symbolic.row_idx()[col1.clone()], &[0, 1]);
-        assert!(values[col1.start].is_nan());
+        assert_eq!(symbolic.col_ptr(), [0, 1, 3, 5]);
+        assert_eq!(symbolic.row_idx(), [0, 0, 1, 1, 2]);
+        assert!(values[1].is_nan());
+        assert_eq!(values[3], 1.0e-20);
         assert!(factorize_sparse_spd(&s).is_err());
-        assert!(sparse_symmetric_inertia(&s).is_err());
+        assert!(SparseFactorPlan::new(&s).is_err());
+    }
+
+    /// The sum stores the union of both patterns and every diagonal entry, last in
+    /// its column. It is canonical storage, so nothing rebuilds it.
+    #[test]
+    fn sum_of_upper_triangles_stores_the_whole_diagonal() {
+        let a = array![[1.0, 2.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 7.0], [0.0, 0.0, 7.0, 3.0]];
+        let b = array![[0.0, 0.0, 5.0, 0.0], [0.0, 0.0, 0.0, 0.0], [5.0, 0.0, 0.0, -7.0], [0.0, 0.0, -7.0, 1.0]];
+        let sum = add_symmetric_upper(
+            &dense_to_sparse_symmetric_upper(&a),
+            &dense_to_sparse_symmetric_upper(&b),
+        );
+        assert_eq!(sum.symbolic().col_ptr(), [0, 1, 3, 5, 7]);
+        assert_eq!(sum.symbolic().row_idx(), [0, 0, 1, 0, 2, 2, 3]);
+        assert_eq!(sum.val(), [1.0, 2.0, 0.0, 5.0, 0.0, 0.0, 4.0]);
+        let canonical = canonicalize_sparse_symmetric_upper(&sum).expect("finite sum");
+        assert!(matches!(canonical, Cow::Borrowed(_)));
     }
 
     #[test]
     fn solve_sparse_spd_3x3_round_trip() {
         let a: Array2<f64> = array![[9.0, 3.0, 1.0], [3.0, 8.0, 2.0], [1.0, 2.0, 7.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         for j in 0..3 {
             let mut ej = Array1::<f64>::zeros(3);
@@ -1659,7 +1556,7 @@ mod tests {
     fn logdet_from_factor_matches_dense_logdet_diagonal() {
         // Diagonal matrix diag(4,9,16): log-det = log(4)+log(9)+log(16)
         let a: Array2<f64> = array![[4.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 16.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let logdet = logdet_from_factor(&factor).unwrap();
         let expected = 4.0_f64.ln() + 9.0_f64.ln() + 16.0_f64.ln();
@@ -1670,7 +1567,7 @@ mod tests {
     fn logdet_from_factor_matches_2x2_formula() {
         // A = [[4,2],[2,5]]; det(A) = 20-4 = 16; log-det = log(16)
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let logdet = logdet_from_factor(&factor).unwrap();
         approx_eq(logdet, 16.0_f64.ln(), 1e-12);
@@ -1679,10 +1576,28 @@ mod tests {
     #[test]
     fn solve_sparse_spd_dimension_mismatch_returns_error() {
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = array![1.0, 2.0, 3.0]; // wrong length
         assert!(solve_sparse_spd(&factor, &rhs).is_err());
+    }
+
+    /// Eliminating a ring of `n` nodes adds `n − 3` entries in every order of
+    /// smallest degree. The plan counts them before the factor exists.
+    #[test]
+    fn plan_counts_the_fill_of_the_factor() {
+        let n = 8;
+        let mut ring = Array2::<f64>::eye(n) * 3.0;
+        for i in 0..n {
+            ring[[i, (i + 1) % n]] = -1.0;
+            ring[[(i + 1) % n, i]] = -1.0;
+        }
+        let ring = dense_to_sparse_symmetric_upper(&ring);
+        let plan = SparseFactorPlan::new(&ring).unwrap();
+        assert_eq!(plan.factor_nnz(), 2 * n + (n - 3));
+        assert_eq!(factorize_simplicial(&ring).unwrap().l_values.len(), plan.factor_nnz());
+        let inertia = plan.inertia().unwrap().unwrap();
+        assert_eq!((inertia.negative, inertia.zero, inertia.positive), (0, 0, n));
     }
 
     #[test]
@@ -1694,7 +1609,7 @@ mod tests {
             [0.0, 0.1, 2.5, 0.3],
             [0.0, 0.0, 0.3, 2.0]
         ];
-        let h_sparse = dense_to_sparse_symmetric_upper(&h, 0.0).unwrap();
+        let h_sparse = dense_to_sparse_symmetric_upper(&h);
 
         // Dense inverse for reference via column solves
         let chol = h.cholesky(Side::Lower).unwrap();
@@ -1726,7 +1641,7 @@ mod tests {
             [0.0, 0.1, 2.5, 0.3],
             [0.0, 0.0, 0.3, 2.0]
         ];
-        let h_sparse = dense_to_sparse_symmetric_upper(&h, 0.0).unwrap();
+        let h_sparse = dense_to_sparse_symmetric_upper(&h);
 
         // Genuinely DENSE reference: log det(H) = 2 · Σ_i log L_ii read off a
         // dense LLT (`FaerCholesky`), which shares no AMD ordering, no CSC
@@ -1754,7 +1669,7 @@ mod tests {
     fn solve_sparse_spdmulti_recovers_identity_inverse() {
         // A = diag(4,9): A^{-1} * A = I
         let a = array![[4.0, 0.0], [0.0, 9.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         // Solve against the identity matrix
         let rhs = Array2::<f64>::eye(2);
@@ -1768,7 +1683,7 @@ mod tests {
     #[test]
     fn solve_sparse_spdmulti_3x3_matches_column_wise_solve() {
         let a: Array2<f64> = array![[9.0, 3.0, 1.0], [3.0, 8.0, 2.0], [1.0, 2.0, 7.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         // multi-rhs: two distinct RHS vectors as columns
         let rhs = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
@@ -1787,7 +1702,7 @@ mod tests {
     fn solve_sparse_spdmulti_rows_selects_subset_of_rows() {
         // A = [[4,2],[2,5]]; A^{-1} has known entries.
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         // Solve against a 2x2 RHS, requesting only row 0..1 (first row only).
         let rhs = Array2::<f64>::eye(2);
@@ -1804,7 +1719,7 @@ mod tests {
         // A = [[4,2],[2,5]]; A^{-1} diagonal = [5/16, 4/16] = [0.3125, 0.25].
         // diagonal_sum from row_start=0, rhs=I_2 sums diag(A^{-1})[0..2] = trace.
         let a = array![[4.0, 2.0], [2.0, 5.0]];
-        let a_sparse = dense_to_sparse_symmetric_upper(&a, 0.0).unwrap();
+        let a_sparse = dense_to_sparse_symmetric_upper(&a);
         let factor = factorize_sparse_spd(&a_sparse).unwrap();
         let rhs = Array2::<f64>::eye(2);
         let diag_sum = solve_sparse_spdmulti_diagonal_sum(&factor, &rhs, 0).unwrap();
@@ -1820,7 +1735,7 @@ mod tests {
             [0.0, 1.0, 2.5, 1.0],
             [0.0, 0.0, 1.0, 2.0]
         ];
-        let h_sparse = dense_to_sparse_symmetric_upper(&h, 0.0).unwrap();
+        let h_sparse = dense_to_sparse_symmetric_upper(&h);
 
         let chol = h.cholesky(Side::Lower).unwrap();
         let mut h_inv = Array2::<f64>::zeros((4, 4));

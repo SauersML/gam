@@ -28,15 +28,11 @@ def _assert_supported(formula: str) -> None:
         validation = gamfit.validate_formula(ROWS, formula)
     except Exception as exc:  # noqa: BLE001 - preserve the mapped Rust error.
         pytest.fail(f"validate_formula({formula!r}) raised {type(exc).__name__}: {exc}")
-    assert validation.supported_by_python is True
+    assert validation.model_class == "standard"
 
 
 def test_tensor_accepts_python_tuple_k_syntax() -> None:
     _assert_supported("resp ~ te(x, y, k=(5, 4))")
-
-
-def test_tensor_accepts_per_axis_k_aliases() -> None:
-    _assert_supported("resp ~ te(x, y, k_x=5, k_y=4)")
 
 
 def test_tensor_accepts_list_periodic_period_and_k_together() -> None:

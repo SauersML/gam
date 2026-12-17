@@ -98,8 +98,27 @@ pub(crate) struct SubjectResiduals {
     pub times: Vec<f64>,
     /// `s̄_{nd}`, index `n * marks + d`.
     pub scores: Vec<f64>,
-    /// `c̄_{nd}`, index `n * marks + d`.
+    /// `c̄_{nd}`, index `n * marks + d`: the variance of the score.
     pub curvatures: Vec<f64>,
+    /// The fourth cumulant of the score, same index: `c̄_{nd}` for a count, zero for a
+    /// reading, which is Gaussian.
+    pub fourth_cumulants: Vec<f64>,
+    /// `(n, d, e, covariance)` of the scores of any two marks read together at node `n`:
+    /// a factor of the fit makes them covary. The scores of two counts covary at second
+    /// order in the node's exposure, which is left out.
+    pub pairs: Vec<(usize, usize, usize, f64)>,
+}
+
+impl SubjectResiduals {
+    /// `vᵀ S_n w` at every node, for the covariance `S_n` of its scores.
+    fn forms(&self, v: &[f64], w: &[f64]) -> Vec<f64> {
+        let own = |c: &[f64]| c.iter().zip(v).zip(w).map(|((c, v), w)| v * w * c).sum::<f64>();
+        let mut forms: Vec<f64> = self.curvatures.chunks_exact(v.len()).map(own).collect();
+        for &(node, d, e, covariance) in &self.pairs {
+            forms[node] += covariance * (v[d] * w[e] + v[e] * w[d]);
+        }
+        forms
+    }
 }
 
 /// `Σ_m |t_n − t_m|^j e^{−r |t_n − t_m|} x_m` for `j = 0, 1, 2` at every
@@ -197,6 +216,10 @@ pub(crate) fn covariance_score(
                 m0[[d, d]] -= subject.curvatures[node * marks + d];
             }
         }
+        for &(_, d, e, covariance) in &subject.pairs {
+            m0[[d, e]] -= covariance;
+            m0[[e, d]] -= covariance;
+        }
     }
     // Symmetrise the double sums, then chain to the log-rate.
     let symmetric = |m: &Array2<f64>| 0.5 * (m + &m.t());
@@ -212,14 +235,16 @@ pub(crate) fn covariance_score(
 ///
 /// The score of the variance component `τ` along `v` at `τ = 0` is
 /// `U = ½ vᵀ M v`, and `J` is twice its variance under the fitted null so
-/// that the second-order evidence is `½ μ τ − ¼ J τ²`. For a marked counting
-/// process the compensated score `s = y − wμ` has, at each node and mark,
-/// the Poisson cumulants `Var s = c`, `Var s² = c + 2c²`, so
+/// that the second-order evidence is `½ μ τ − ¼ J τ²`. With `S_n` the covariance of
+/// the scores of node `n` and `k` a score's fourth cumulant,
 ///
 /// ```text
-/// J = Σ_{n,m} e^{−2r|t_n−t_m|} κ_n κ_m + ½ Σ_n Σ_d v_d⁴ c_{nd},
-/// κ_n = Σ_d v_d² c_{nd}.
+/// J = Σ_{n,m} e^{−2r|t_n−t_m|} κ_n κ_m + ½ Σ_n Σ_d v_d⁴ k_{nd},
+/// κ_n = vᵀ S_n v.
 /// ```
+///
+/// The compensated score `s = y − wμ` of a counting mark has the Poisson cumulants
+/// `k = c`; a reading's score is Gaussian, with `k = 0`.
 ///
 /// The second term is the process's own diagonal — the variance a count
 /// carries at a single instant — and it is what stops the standardised gain
@@ -228,7 +253,7 @@ pub(crate) fn covariance_score(
 /// data's own structure buys nothing. Dropping it (the Gaussian-response
 /// form of the same statistic) sends the proposal to white noise on any
 /// cohort whose residuals are event spikes, which is every point process.
-fn direction_information(
+pub(crate) fn direction_information(
     subjects: &[SubjectResiduals],
     marks: usize,
     rate: f64,
@@ -239,40 +264,28 @@ fn direction_information(
     let mut information_slope = 0.0;
     for subject in subjects {
         let n = subject.times.len();
-        let kappa: Vec<f64> = (0..n)
-            .map(|node| {
-                (0..marks)
-                    .map(|d| v[d] * v[d] * subject.curvatures[node * marks + d])
-                    .sum()
-            })
-            .collect();
+        let kappa = subject.forms(v, v);
         let sums = kernel_sums(&subject.times, &kappa, 1, 2.0 * rate);
         for node in 0..n {
             information += kappa[node] * sums[0][node];
             for d in 0..marks {
-                let c = subject.curvatures[node * marks + d];
+                let k = subject.fourth_cumulants[node * marks + d];
                 let v2 = v[d] * v[d];
-                information += 0.5 * v2 * v2 * c;
+                information += 0.5 * v2 * v2 * k;
             }
         }
         if let Some(v_slope) = v_slope {
-            let kappa_slope: Vec<f64> = (0..n)
-                .map(|node| {
-                    (0..marks)
-                        .map(|d| 2.0 * v[d] * v_slope[d] * subject.curvatures[node * marks + d])
-                        .sum()
-                })
-                .collect();
+            let half_slope = subject.forms(v, v_slope);
             for node in 0..n {
                 // d/dρ of e^{−2r|Δ|} is −2 r |Δ| e^{−2r|Δ|}; the quadratic
-                // form is symmetric, so the κ derivative enters twice. The
+                // form is symmetric, so the κ derivative, 2 vᵀSv′, enters twice. The
                 // diagonal is independent of the rate, so it enters the slope
                 // only through `v`.
                 information_slope += -2.0 * rate * kappa[node] * sums[1][node]
-                    + 2.0 * kappa_slope[node] * sums[0][node];
+                    + 4.0 * half_slope[node] * sums[0][node];
                 for d in 0..marks {
-                    let c = subject.curvatures[node * marks + d];
-                    information_slope += 2.0 * v[d] * v[d] * v[d] * v_slope[d] * c;
+                    let k = subject.fourth_cumulants[node * marks + d];
+                    information_slope += 2.0 * v[d] * v[d] * v[d] * v_slope[d] * k;
                 }
             }
         }
@@ -461,6 +474,16 @@ impl DirectionProfile {
             Some(i) => i - 1,
             None => n - 2,
         };
+        self.cubic(i, t)
+    }
+
+    /// The last interval's cubic, continued to `t`.
+    pub(crate) fn continued(&self, t: f64) -> f64 {
+        self.cubic(self.points.len() - 2, t).0
+    }
+
+    /// The Hermite cubic of interval `i` at `t`, and the sum of its terms' magnitudes.
+    fn cubic(&self, i: usize, t: f64) -> (f64, f64) {
         let (t0, t1) = (self.points[i], self.points[i + 1]);
         let h = t1 - t0;
         let s = (t - t0) / h;
@@ -507,6 +530,41 @@ impl DirectionProfile {
             samples.push((t, value, magnitude + penalty.abs()));
         }
         (samples, shift, mode, spacing)
+    }
+
+    /// The profile before any sample: `g(0) = 0`, with no slope by symmetry.
+    pub(crate) fn at_origin() -> Self {
+        Self { points: vec![0.0], values: vec![0.0], slopes: vec![0.0] }
+    }
+
+    /// How far the last sample of `g(t) − ½λt²` lies under the largest one.
+    pub(crate) fn tail_depth(&self, lambda: f64) -> f64 {
+        let penalised = self.points.iter().zip(&self.values).map(|(t, value)| value - 0.5 * lambda * t * t);
+        let (peak, last) = penalised.fold((f64::NEG_INFINITY, 0.0), |(peak, _), value| (peak.max(value), value));
+        peak - last
+    }
+
+    /// The maximiser of `g`.
+    pub(crate) fn peak(&self) -> f64 {
+        self.penalised_samples(0.0).2
+    }
+
+    /// The profile with an error `Δ(t)` added that is known at `at > 0` only, by
+    /// its `value` and `slope` there: the even quartic through both,
+    /// `½[(4Δ − Δ′t)u + (Δ′t − 2Δ)u²]` in `u = (t/at)²`, and constant beyond.
+    pub(crate) fn corrected(&self, at: f64, value: f64, slope: f64) -> Self {
+        let mut out = self.clone();
+        let (first, second) = (4.0 * value - slope * at, slope * at - 2.0 * value);
+        for (i, &t) in self.points.iter().enumerate() {
+            let u = (t / at).powi(2);
+            if u > 1.0 {
+                out.values[i] += value;
+            } else if t > 0.0 {
+                out.values[i] += 0.5 * (first * u + second * u * u);
+                out.slopes[i] += (first * u + 2.0 * second * u * u) / t;
+            }
+        }
+        out
     }
 
     /// The posterior standard deviation of the loading about the maximiser
@@ -810,9 +868,7 @@ pub(crate) struct NewAtom {
     pub standardised_gain: f64,
     /// The empirical-Bayes prior and its decision.
     pub ridge: RidgeProfile,
-    /// The residuals cannot tell the proposed rate from one twice as slow
-    /// (the gain is flat to double precision across that doubling), or the
-    /// proposal sits at [`resolvable_rate_band`]'s lower limit. This proposes
+    /// No rate gains more than [`resolvable_rate_band`]'s lower limit. This proposes
     /// an actual static factor, whose likelihood is evaluated at rate zero.
     /// Flatness of the proposal statistic does not prove likelihood equality.
     pub at_lower_limit: bool,
@@ -958,8 +1014,7 @@ pub(crate) fn best_new_atom(
     // Maximise the gain on the resolvable band from the cohort's own time
     // scale (rate = 1 / T̄), with `opt`'s bounded quasi-Newton on the exact
     // slope. Only a certified projected-stationary rate is read: the slope
-    // under `√ε` relative to the seed's gain, the resolution the plateau
-    // tests below compare against.
+    // under `√ε` relative to the seed's gain.
     let seed = 0.0_f64.clamp(lower, upper);
     let resolution = f64::EPSILON.sqrt();
     let bounds = Bounds::new(
@@ -995,6 +1050,20 @@ pub(crate) fn best_new_atom(
         });
     }
     let point = evaluate(solution.final_point[0])?;
+    // The kernel depends on the rate, so the gain's slope in the log-rate dies out
+    // towards a static factor and the search stops wherever on that plateau it is
+    // small enough. Where the band's slowest rate does as well as the point it
+    // stopped at, the static factor is what it was heading for. A gain that is flat
+    // to `resolution` across one halving of the rate is flat to twice that all the
+    // way down.
+    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain.abs());
+    let slowest = evaluate(lower)?;
+    let at_lower_limit = slowest.gain >= point.gain - 2.0 * resolution;
+    let point = if at_lower_limit { slowest } else { point };
+    // Too fast to tell apart from a rate twice as fast, or held at the band's end.
+    let at_upper_limit = !at_lower_limit
+        && (point.rho >= upper - f64::EPSILON.sqrt() * (1.0 + upper.abs())
+            || (evaluate((point.rho + std::f64::consts::LN_2).min(upper))?.gain - point.gain).abs() <= resolution);
     let rate = point.rho.exp() / time_scale;
     // The information along every eigen-direction of the score at the rate
     // found: the quartic model of the evidence is read on the whole spectrum,
@@ -1027,28 +1096,6 @@ pub(crate) fn best_new_atom(
     };
     let direction: Vec<f64> = point.vectors.column(0).to_vec();
     let loading: Vec<f64> = direction.iter().map(|x| ridge.mode_scale * x).collect();
-    // A plateau: the gain does not change, to the resolution the search
-    // itself converged at, when the rate is halved or doubled. The kernel is
-    // monotone in the rate, so a gain flat across one doubling is flat all
-    // the way to the limit on that side.
-    let margin = |limit: f64| f64::EPSILON.sqrt() * (1.0 + limit.abs());
-    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain.abs());
-    let flat_toward = |delta: f64| -> Result<bool, EventHistoryError> {
-        let target = (point.rho + delta).clamp(lower, upper);
-        if target == point.rho {
-            return Ok(true);
-        }
-        let trial = evaluate(target)?;
-        Ok((trial.gain - point.gain).abs() <= resolution)
-    };
-    let flat_slower = flat_toward(-std::f64::consts::LN_2)?;
-    let flat_faster = flat_toward(std::f64::consts::LN_2)?;
-    // Flat on both sides is the static plateau: the rate is already too slow
-    // for the follow-up to see, and doubling it changes nothing either. The
-    // fast plateau is the one that is flat only toward faster rates, or the
-    // wall the search was clamped at.
-    let at_lower_limit = point.rho <= lower + margin(lower) || flat_slower;
-    let at_upper_limit = point.rho >= upper - margin(upper) || (flat_faster && !flat_slower);
     Ok(Some(NewAtom {
         log_rate: if at_lower_limit {
             f64::NEG_INFINITY

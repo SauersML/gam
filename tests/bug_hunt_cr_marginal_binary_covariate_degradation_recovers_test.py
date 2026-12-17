@@ -5,9 +5,8 @@ The cr/sz data-support cap (``capped_cr_marginal_knotspec``,
 ``src/terms/term_builder.rs``) has two regimes:
 
 * ``n_distinct >= 3`` — build the cr basis with ``k = min(k_requested,
-  n_distinct)`` value-knots. Covered by the ternary tests in
-  ``bug_hunt_sz_factor_smooth_cr_marginal_low_cardinality_hard_fails_test.py``
-  and the univariate regression test for #1541.
+  n_distinct)`` value-knots. Covered by the Rust test
+  ``smooths_over_few_values_recover_the_mean_at_each``.
 * ``n_distinct < 3`` (a **binary** covariate) — too few distinct values for ANY
   natural cubic regression spline, so the marginal *degrades* to the linear
   B-spline marginal the default ``s(x, k=..)`` basis already builds. This is the
@@ -72,7 +71,7 @@ def test_univariate_cr_binary_covariate_degrades_and_recovers_slope() -> None:
     # data: the degradation is a no-op on the recoverable signal, not a loss.
     linear = gamfit.fit(d, "y ~ s(x, bs='ps', k=10)")
     assert abs(s - _slope(linear)) < 0.15, (
-        f"degraded bs={bs!r} disagrees with linear basis: {s} vs {_slope(linear)}"
+        f"degraded bs='cr' disagrees with linear basis: {s} vs {_slope(linear)}"
     )
 
 

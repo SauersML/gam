@@ -45,7 +45,8 @@ fn inner_assembly<'dp>(
         ));
     }
     let mut log_lambdas = per_block.to_vec();
-    if let Some(bundle) = options.joint_penalties.as_deref().filter(|bundle| !bundle.is_empty()) {
+    let joint_penalties = options.joint_penalties.as_deref();
+    if let Some(bundle) = joint_penalties.filter(|bundle| !bundle.specs().is_empty()) {
         penalties.push(bundle.specs().iter().map(|spec| spec.matrix.clone()).collect());
         log_lambdas.push(Array1::from(bundle.log_lambdas().to_vec()));
     }
@@ -80,7 +81,6 @@ fn inner_assembly<'dp>(
         deriv_provider: Some(deriv_provider),
         firth: None,
         nullspace_dim: None,
-        barrier_config: None,
         ext_coords: psi.coords,
         ext_coord_pair_fn: psi.ext_ext_fn.map(rendered),
         rho_ext_pair_fn: psi.rho_ext_fn.map(rendered),
@@ -191,19 +191,6 @@ pub(crate) fn unresolved_direction(
     })
 }
 
-/// The factorization of an assembled, symmetrized joint matrix.
-fn joint_operator(
-    matrix: &Array2<f64>,
-    mode: PseudoLogdetMode,
-) -> Result<Arc<dyn HessianFactorization>, CustomFamilyError> {
-    match BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode) {
-        Ok(operator) => Ok(Arc::new(operator)),
-        Err(error) => Err(CustomFamilyError::trial_point(format!(
-            "BlockCoupledOperator from joint Hessian: {error}"
-        ))),
-    }
-}
-
 /// Whether the criterion's log-determinant is the projected one, `½ log|Zᵀ M Z|₊` on the inner
 /// mode's active face (`Z = I` when no row is active).
 ///
@@ -241,11 +228,18 @@ pub(crate) fn joint_outer_evaluate(
     ext_bundle: Option<ExtCoordBundle>,
     jeffreys: Option<JeffreysCriterion>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    if drifts.stationarity.is_some() && jeffreys.is_some() {
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "a criterion with a curvature of its own takes no Jeffreys term, which sets \
+                     the mode response's operator too"
+                .to_string(),
+        });
+    }
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
     let ranges = block_param_ranges(specs);
     let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
-    let with_jeffreys = |curvature: Option<&Array2<f64>>| {
+    let with = |curvature: Option<&Array2<f64>>| {
         let mut matrix = precision.clone();
         if let Some(curvature) = curvature {
             // The factorization reads one triangle, and near separation the two of `H_Φ`
@@ -255,13 +249,18 @@ pub(crate) fn joint_outer_evaluate(
         }
         matrix
     };
+    let factor = |matrix: Array2<f64>| {
+        factor_joint_hessian(&matrix, pseudo_logdet_mode).map_err(CustomFamilyError::trial_point)
+    };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
-    let hessian_op = joint_operator(&with_jeffreys(curvature), pseudo_logdet_mode)?;
+    let hessian_op = factor(with(curvature))?;
+    // A criterion with a curvature of its own leaves the same gap to the inner solve's.
+    let remainder = drifts.stationarity.as_ref().map(|remainder| &remainder.curvature);
     let mode_response_op = jeffreys
         .as_ref()
-        .map(|jeffreys| {
-            joint_operator(&with_jeffreys(Some(&jeffreys.complete)), pseudo_logdet_mode)
-        })
+        .map(|jeffreys| &jeffreys.complete)
+        .or(remainder)
+        .map(|beyond| factor(with(Some(beyond))))
         .transpose()?;
 
     let projected = criterion_is_projected(inner, pseudo_logdet_mode);
@@ -270,7 +269,7 @@ pub(crate) fn joint_outer_evaluate(
             Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
             _ => curvature,
         };
-        projected_kernel(inner, with_jeffreys(priced), &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, with(priced), &penalty, hessian_op.as_ref())?
     } else {
         None
     };
@@ -399,7 +398,7 @@ pub(crate) fn joint_outer_evaluate(
     })
 }
 
-/// The fixed-point step of a criterion without a Jeffreys term.
+/// The fixed-point step in the smoothing strengths of a criterion without a Jeffreys term.
 pub(crate) fn joint_outer_evaluate_efs(
     inner: &BlockwiseInnerResult,
     per_block: &[Array1<f64>],
@@ -410,12 +409,12 @@ pub(crate) fn joint_outer_evaluate_efs(
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
-    ext_bundle: Option<ExtCoordBundle>,
 ) -> Result<gam_problem::EfsEval, CustomFamilyError> {
     let scale = likelihood.rho_curvature_scale;
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
-    let hessian_op = joint_operator(&precision, pseudo_logdet_mode)?;
+    let hessian_op = factor_joint_hessian(&precision, pseudo_logdet_mode)
+        .map_err(CustomFamilyError::trial_point)?;
     let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
         projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
     } else {
@@ -433,7 +432,7 @@ pub(crate) fn joint_outer_evaluate_efs(
         options,
         rho_prior,
         Box::new(drifts),
-        ext_bundle.map(|bundle| bundle.scaled(scale)),
+        None,
     )?;
     // The step `Δρ = log(1 − 2·g/q)` reads the complete gradient, so the terms outside the
     // trace structure move it as well.
@@ -448,28 +447,15 @@ pub(crate) fn joint_outer_evaluate_efs(
         .gradient
         .ok_or_else(|| "EFS evaluation did not return the required gradient".to_string())?
         .to_vec();
-    let mut eval = gam_problem::EfsEval {
+    Ok(gam_problem::EfsEval {
         cost: result.cost,
-        steps: Vec::new(),
+        steps: compute_efs_update(&solution, &coordinates, &gradient)?,
         beta: Some(solution.beta.clone()),
         psi_gradient: None,
         psi_indices: None,
         inner_hessian_scale: hessian_factorization_geometric_scale(solution.hessian_op.as_ref()),
         consecutive_restored_incumbents: None,
-    };
-    if solution.ext_coords.iter().all(|coord| coord.is_penalty_like) {
-        eval.steps = compute_efs_update(&solution, &coordinates, &gradient)?;
-    } else {
-        let hybrid = compute_hybrid_efs_update(&solution, &coordinates, &gradient)?;
-        eval.steps = hybrid.steps;
-        if !hybrid.psi_gradient.is_empty() {
-            eval.psi_gradient = Some(Array1::from_vec(hybrid.psi_gradient));
-        }
-        if !hybrid.psi_indices.is_empty() {
-            eval.psi_indices = Some(hybrid.psi_indices);
-        }
-    }
-    Ok(eval)
+    })
 }
 
 /// Orthonormal tangent `Z` of the inner mode's active constraint face (gam#2894), or `None`
@@ -516,13 +502,23 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
             inner.cycles,
             rho.len(),
         );
-        let (eval, warm, converged) = nonconverged_outer_efs_result(
-            &inner,
-            rho,
-            rho.len(),
-            "custom-family EFS non-converged inner solve",
-        )?;
-        return Ok((eval, warm, converged, inner));
+        let eval = gam_problem::EfsEval {
+            // An unconverged iterate is no Laplace mode and has no determinant. This finite value
+            // is for diagnosis only: the returned `false` makes the outer search reject it.
+            cost: checked_penalizedobjective(
+                inner.log_likelihood,
+                inner.penalty_value,
+                0.0,
+                "custom-family EFS non-converged inner solve",
+            )?,
+            steps: vec![0.0; rho.len()],
+            beta: None,
+            psi_gradient: None,
+            psi_indices: None,
+            inner_hessian_scale: None,
+            consecutive_restored_incumbents: None,
+        };
+        return Ok((eval, constrained_warm_start_from_inner(rho, &inner), false, inner));
     }
 
     refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
@@ -540,7 +536,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
         options,
         rho_prior,
         family.pseudo_logdet_mode(),
-        None,
     )?;
 
     let warm = constrained_warm_start_from_inner(rho, &inner);
@@ -777,7 +772,6 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
             rows,
             bounds,
             gradient: inner.gradient.clone(),
-            gradient_motion: gam_solve::estimate::reml::reml_outer_engine::ConeGradientMotion::Stationary,
             constraint_motion: Some(Arc::new(CustomFamilyConeRowMotion {
                 family: family.clone(),
                 specs: specs.to_vec(),

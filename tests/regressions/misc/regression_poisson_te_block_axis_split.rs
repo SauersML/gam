@@ -10,24 +10,24 @@
 //! against a `1e-8` target, while each axis alone resolves near order 10. No
 //! tensor rule over that block is feasible.
 //!
-//! The correction is now `Σ_r Δ_r + Φ`: an exact one-dimensional quadrature per
-//! curvature axis plus the analytic mixed-axis Laplace term, the part of the
-//! second-order expansion no single axis carries. What is left is `O(n_eff⁻²)`,
-//! below the correction's own resolution target, and the cost is linear in `m`.
+//! The correction is `Σ_r Δ_r + Ψ`: a one-dimensional quadrature per curvature
+//! axis plus the part that couples up to three axes, from the three-point rule
+//! on their subsets. What is left is `O(n_eff⁻²)`, below the correction's own
+//! resolution target.
 //!
 //! The fixture is a smaller instance of the same model, on the speed cell's
-//! generator: at `n = 2000` its optimum admits an `m = 3` block, resolved at
-//! axis orders `[9, 9, 8]` — 26 nodes where the tensor rule needs 648 per
-//! evaluation, and the gap grows geometrically with `m`. There the split and
-//! the tensor rule agree to `9.9e-7` on `Δ_b = −1.96e-3`, while `Φ = 1.1e-4`,
-//! so the mixed-axis term is what closes the gap between them. The test
-//! asserts that the fit certifies, that the correction engaged on a block of
-//! more than one axis — so the axis split is what ran, not a decline — and
-//! that every axis resolved at a one-dimensional order.
+//! generator, with the margins stated: a default `te()` starts at 5×5 and only
+//! the growth loop, which this fit does not run, enlarges it, and at 5×5 the
+//! Laplace optimum needs no correction. The test asserts that the fit certifies,
+//! that the correction engaged on a block of more than one axis — so the axis
+//! split is what ran, not a decline — that its nodes are a sum over the axes and
+//! not their product, and that every axis resolved at a one-dimensional order.
 
 use csv::StringRecord;
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
-use gam::estimate::{ExternalOptimOptions, optimize_external_designwith_heuristic_log_lambdas};
+use gam::estimate::{
+    ExternalOptimOptions, FitOptions, optimize_external_designwith_heuristic_log_lambdas,
+};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitRequest, encode_recordswith_inferred_schema, init_parallelism};
@@ -64,15 +64,13 @@ fn tensor_poisson_dataset(seed: u64, n: usize) -> gam::data::EncodedDataset {
 
 #[test]
 fn poisson_tensor_fit_integrates_a_multi_axis_block_axis_by_axis() {
-    // Registers the Laplace marginal corrector; without it the correction
-    // declines before the diagnostic and the assertions below are vacuous.
     init_parallelism();
     let data = tensor_poisson_dataset(SEED, ROWS);
     let config = FitConfig {
         family: Some("poisson".to_string()),
         ..FitConfig::default()
     };
-    let model = gam::materialize("y ~ te(x0, x1)", &data, &config).expect("materialize");
+    let model = gam::materialize("y ~ te(x0, x1, k=7)", &data, &config).expect("materialize");
     let FitRequest::Standard(request) = model.request else {
         panic!("a Poisson tensor smooth is a standard request");
     };
@@ -83,20 +81,14 @@ fn poisson_tensor_fit_integrates_a_multi_axis_block_axis_by_axis() {
             ResponseFamily::Poisson,
             InverseLink::Standard(StandardLink::Log),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        skip_rho_posterior_inference: true,
-        max_iter: 300,
-        tol: 1.0e-8,
-        nullspace_dims: design.nullspace_dims.clone(),
-        linear_constraints: design.linear_constraints.clone(),
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            compute_inference: false,
+            max_iter: 300,
+            tol: 1.0e-8,
+            nullspace_dims: design.nullspace_dims.clone(),
+            linear_constraints: design.linear_constraints.clone(),
+            ..FitOptions::default()
+        },
     };
     let offset = &*request.offset + &design.affine_offset;
 
@@ -140,11 +132,13 @@ fn poisson_tensor_fit_integrates_a_multi_axis_block_axis_by_axis() {
          what this test exercised"
     );
     assert_eq!(record.block_cols.len(), m);
-    // One rule per axis: the nodes evaluated are the SUM of the axis orders,
-    // not their product.
+    // One rule per axis, and the three-point rule for the part that couples up to three
+    // axes, which holds 2^k nodes on each subset of k axes: a SUM, not the product of the
+    // axis orders.
+    let coupled = 1 + 2 * m + 2 * m * (m - 1) + 4 * m * (m - 1) * (m - 2) / 3;
     assert_eq!(
         record.node_count,
-        record.axis_orders.iter().sum::<usize>(),
+        record.axis_orders.iter().sum::<usize>() + coupled,
         "a multi-axis block must be integrated one axis at a time"
     );
     assert!(record.delta_b.is_finite());

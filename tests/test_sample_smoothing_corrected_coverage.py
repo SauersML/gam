@@ -3,7 +3,7 @@ bands (gam#3398, the acceptance test of the superseded #3131).
 
 ``predict`` prices its bands off the published smoothing-corrected covariance
 ``V_c`` (first-order ``Vb + J V_rho J^T`` or its cubature form). For binomial
-and Poisson fits ``sample`` runs an exact sampler (Polya-Gamma Gibbs or NUTS)
+and Poisson fits ``sample`` runs an exact sampler (HMC)
 on ``beta | rho-hat``, whose Laplace covariance is the conditional ``Vb``, and
 then maps every draw through the linear optimal-transport map
 ``T = Vb^{-1/2} (Vb^{1/2} V_c Vb^{1/2})^{1/2} Vb^{-1/2}``
@@ -19,13 +19,17 @@ corrected covariance publishes ``conditional`` on both surfaces. Such a
 replicate stays in both interval families (the paired comparison is still
 like for like), and the module reports how many there were, and which,
 instead of dropping them. Only a fit refused as unconverged
-(``FitConvergenceError``) has no posterior at all and is excluded.
+(``ConvergenceError``) has no posterior at all and is excluded.
 
 Every tolerance is a multiple of the Monte Carlo standard error across
 replicates. The multiple is the two-sided normal quantile at the declared
 family-wise false-alarm rate, Bonferroni-split over the four assertions (two
-per family). Coverage that is too HIGH fails exactly like coverage that is too
-low: a conservative band is a calibration defect, not a safety margin.
+per family). The coverage has a lower limit only: ``V_c`` averages over the
+smoothing parameters, and such a band covers 95% on average over curves as rough
+as the prior expects, so smooth curves like these are covered more often. How
+wide the band may be is held by ``MEAN_VARIANCE_RATIO_LIMIT`` in
+``test_smoothing_correction_first_order.py``, on the same curves. The two
+surfaces must still agree with each other from both sides.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ np = pytest.importorskip("numpy")
 pytest.importorskip("gamfit._rust")
 
 import gamfit
-from gamfit.errors import FitConvergenceError
+from gamfit.errors import ConvergenceError
 
 _N = 400
 _REPS = 200
@@ -98,7 +102,7 @@ def _replicate(family: str, rep: int, x_test: Any) -> _Replicate | None:
 
     try:
         model = gamfit.fit(data, _FORMULA, family=family)
-    except FitConvergenceError:
+    except ConvergenceError:
         return None
     band = model.predict(test, interval=_LEVEL)
     posterior = model.sample(data, samples=_DRAWS, seed=rep)
@@ -148,5 +152,5 @@ def test_sample_mean_intervals_cover_like_predict(family: str) -> None:
     )
     warnings.warn(report, stacklevel=1)
 
-    assert abs(cover - _LEVEL) <= _Z * cover_se, report
+    assert cover >= _LEVEL - _Z * cover_se, report
     assert abs(gap) <= _Z * gap_se, report

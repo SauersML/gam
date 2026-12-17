@@ -1,53 +1,53 @@
-"""The fitted-model summary is one Rust-rendered report.
-
-`print(model.summary())` and `gam summary MODEL` print the same string, rendered
-by one function from one typed payload, and the deviance explained it reports is
-the proper proportion of null deviance `1 − D/D₀` (not an inverted McFadden
-ratio): it lies in [0, 1] for these fits and equals the closed-form value
-computed here from the data alone.
+"""The summary of a fit is one table from Rust: the same in Python, from a saved model and from
+``gam summary``. Its numbers are checked against closed forms of the data.
 """
 
-import shutil
+import re
 import subprocess
-from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import pytest
 
 import gamfit
 
-# CI builds target/release/gam without putting it on PATH.
-_REPO_BIN = Path(__file__).resolve().parent.parent / "target" / "release" / "gam"
-GAM = str(_REPO_BIN) if _REPO_BIN.exists() else shutil.which("gam")
+COLUMNS = ["name", "edf", "ref_df", "chi_sq", "p_value", "lambdas"]
 
 
-def _gaussian_frame(n: int = 200, seed: int = 7) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    x1 = rng.uniform(-1.0, 1.0, n)
-    x2 = rng.uniform(0.0, 1.0, n)
-    y = 0.5 + 0.8 * x1 + np.sin(2.0 * np.pi * x2) + rng.normal(0.0, 0.3, n)
-    return pd.DataFrame({"x1": x1, "x2": x2, "y": y})
+@pytest.fixture(scope="module")
+def data():
+    rng = np.random.default_rng(7)
+    x, z, noise = rng.uniform(0.0, 1.0, (3, 400))
+    mean = 0.5 + 0.8 * x + np.sin(2.0 * np.pi * z)
+    return {
+        "x": x,
+        "z": z,
+        "noise": noise,
+        "y": mean + rng.normal(0.0, 0.3, 400),
+        "spread": mean + np.exp(2.0 * x - 1.0) * rng.standard_normal(400),
+        "count": rng.poisson(np.exp(mean)).astype(float),
+    }
 
 
-def test_cli_and_python_print_the_same_summary(tmp_path):
-    assert GAM is not None, "the gam CLI must be built (target/release/gam or PATH)"
-    model = gamfit.fit(_gaussian_frame(), "y ~ x1 + s(x2)")
+@pytest.fixture(scope="module")
+def model(data):
+    return gamfit.fit(data, "y ~ x + s(z) + s(noise)")
+
+
+def test_the_program_and_a_saved_model_give_the_same_report(model, tmp_path, gam_program):
     path = tmp_path / "model.gam"
-    model.save(str(path))
-
-    cli = subprocess.run([GAM, "summary", str(path)], capture_output=True, text=True)
-    assert cli.returncode == 0, cli.stderr
-
-    python_text = str(model.summary())
-    assert cli.stdout == python_text
-    assert str(gamfit.load(str(path)).summary()) == python_text
-    # The report carries every section the summary promises.
-    for needle in (
+    model.save(path)
+    text = str(model.summary())
+    program = subprocess.run([gam_program, "summary", str(path)], capture_output=True, text=True)
+    assert program.returncode == 0, program.stderr
+    assert program.stdout == text
+    saved = gamfit.load(path).summary()
+    assert str(saved) == text
+    assert saved.convergence == model.summary().convergence
+    for part in (
         "Family: Gaussian Identity",
         "Link function: identity",
-        "Formula: y ~ x1 + s(x2)",
-        "n: 200",
+        "Formula: y ~ x + s(z) + s(noise)",
+        "n: 400",
         "Parametric coefficients:",
         "t value",
         "Approximate significance of smooth terms:",
@@ -60,67 +60,107 @@ def test_cli_and_python_print_the_same_summary(tmp_path):
         "Corrected AIC: ",
         "Convergence: certified",
     ):
-        assert needle in python_text, (needle, python_text)
+        assert part in text, (part, text)
 
 
-def test_gaussian_deviance_explained_is_one_minus_deviance_over_null_deviance():
-    df = _gaussian_frame()
-    y = df["y"].to_numpy()
-    summary = gamfit.fit(df, "y ~ x1 + s(x2)").summary()
-
-    null_deviance = float(np.sum((y - y.mean()) ** 2))
-    assert summary.null_deviance == pytest.approx(null_deviance, rel=1e-10)
-    explained = summary.deviance_explained
-    assert 0.0 <= explained <= 1.0
-    assert explained == pytest.approx(1.0 - summary.deviance / null_deviance, rel=1e-12)
+def test_a_gaussian_summary_follows_from_the_fitted_values(data, model):
+    y, summary = data["y"], model.summary()
+    rss = np.sum((y - np.asarray(model.predict(data))) ** 2)
+    tss = np.sum((y - y.mean()) ** 2)
+    assert summary.deviance == pytest.approx(rss, rel=1e-10)
+    assert summary.null_deviance == pytest.approx(tss, rel=1e-10)
+    assert summary.deviance_explained == pytest.approx(1.0 - rss / tss, rel=1e-10)
     assert summary.deviance_explained_unavailable is None
-
-
-def test_linear_gaussian_deviance_explained_is_the_fits_r_squared():
-    # The linear coefficient carries a REML-selected ridge, so the fit is not
-    # OLS; the reference is the R-squared of the fit's own fitted values.
-    df = _gaussian_frame()
-    y = df["y"].to_numpy()
-    n = len(y)
-    model = gamfit.fit(df, "y ~ x1")
-    summary = model.summary()
-
-    rss = float(np.sum((y - np.asarray(model.predict(df))) ** 2))
-    tss = float(np.sum((y - y.mean()) ** 2))
-    assert summary.deviance == pytest.approx(rss, rel=1e-12)
-    r_squared = 1.0 - rss / tss
-    assert 0.0 <= summary.deviance_explained <= 1.0
-    assert summary.deviance_explained == pytest.approx(r_squared, rel=1e-12)
-    # Residual df is n minus the effective degrees of freedom.
-    assert summary.adjusted_r_squared == pytest.approx(
-        1.0 - (rss / (n - summary.edf_total)) / (tss / (n - 1)), rel=1e-12
-    )
+    residual = rss / (400.0 - summary.edf_total)
+    assert summary.adjusted_r_squared == pytest.approx(1.0 - residual / (tss / 399.0), rel=1e-10)
     assert summary.parametric_statistic == "t"
-    assert [row["name"] for row in summary.parametric_terms] == ["Intercept", "x1"]
+    assert [row["name"] for row in summary.parametric_terms] == ["Intercept", "x"]
+
+    covariance = summary.covariance
+    assert covariance.dtype == np.float64
+    assert covariance.shape == (len(summary.coefficients),) * 2
+    np.testing.assert_array_equal(covariance, covariance.T)
+    errors = [row["std_error"] for row in summary.coefficients]
+    np.testing.assert_allclose(np.sqrt(np.diag(covariance)), errors, rtol=1e-12)
+    assert ">covariance</th>" not in summary._repr_html_()
 
 
-def test_poisson_null_deviance_is_the_intercept_only_deviance():
-    rng = np.random.default_rng(11)
-    n = 300
-    x = rng.uniform(0.0, 1.0, n)
-    y = rng.poisson(np.exp(0.3 + np.sin(2.0 * np.pi * x)))
-    df = pd.DataFrame({"x": x, "y": y.astype(float)})
-    summary = gamfit.fit(df, "y ~ s(x)", family="poisson").summary()
+def test_the_certificate_can_be_checked_from_its_own_numbers(model):
+    """A caller who wants a stricter limit once had to read the log (#2411)."""
+    summary = model.summary()
+    assert summary.convergence["certified"] is True
+    assert summary.convergence["inner_status"]
+    outer = summary.convergence["outer"]
+    assert outer["kind"] in {"analytic_gradient", "fixed_point", "asymptote_rail"}
+    assert 0.0 <= outer["projected_gradient_norm"] <= outer["gradient_norm"] + 1e-12
+    assert outer["projected_gradient_norm"] <= outer["stationarity_bound"]
+    assert set(outer["lambdas_railed"]) <= set(range(len(summary.lambdas)))
 
-    mean = y.mean()
-    positive = y > 0
-    null_deviance = 2.0 * float(np.sum(y[positive] * np.log(y[positive] / mean)))
+
+def test_every_smooth_has_a_row_of_its_own(data, model):
+    """The rows once held coefficients of the term before (#1360), and the row of a tensor product
+    counted its coefficients once for each penalty (#1219)."""
+    summary = model.summary()
+    assert summary.smooth_terms_unavailable is None
+    assert set(COLUMNS) <= set(summary.smooth_terms_frame().columns)
+    rows = {row["name"]: row for row in summary.smooth_terms}
+    assert set(rows) == {"s(z)", "s(noise)"}
+    assert rows["s(z)"]["edf"] > 3.0 and rows["s(z)"]["p_value"] < 1e-6
+    assert rows["s(noise)"]["edf"] < 3.0 and rows["s(noise)"]["p_value"] > 1e-3
+
+    tensor = gamfit.fit(data, "y ~ te(x, z, k=[6, 6])").summary()
+    (row,) = tensor.smooth_terms
+    assert row["edf"] <= min(tensor.edf_total, 35.0) + 1e-6
+
+
+def test_a_fit_without_smooths_has_an_empty_table_and_no_search(data):
+    summary = gamfit.fit(data, "y ~ linear(x, double_penalty=false)").summary()
+    assert summary.smooth_terms == [] and summary.smooth_terms_unavailable is None
+    frame = summary.smooth_terms_frame()
+    assert list(frame.columns) == COLUMNS and len(frame) == 0
+    # No equation was solved. A gradient of zero would claim that one was.
+    assert summary.convergence["certified"] is True
+    assert summary.convergence["outer"] is None
+    assert summary.convergence["outer_iterations"] == 0
+
+
+def test_the_null_deviance_of_counts_is_that_of_their_mean(data):
+    y = data["count"]
+    counts = gamfit.fit(data, "count ~ s(z)", family="poisson")
+    summary = counts.summary()
+    positive = y[y > 0]
+    null_deviance = 2.0 * np.sum(positive * np.log(positive / y.mean()))
     assert summary.null_deviance == pytest.approx(null_deviance, rel=1e-9)
-    assert 0.0 <= summary.deviance_explained <= 1.0
-    assert summary.deviance_explained == pytest.approx(
-        1.0 - summary.deviance / null_deviance, rel=1e-12
-    )
-    # Poisson has no estimated scale: z statistics, and the smooth row carries
-    # its variance-component score statistic, referred to its own law.
+    explained = 1.0 - summary.deviance / null_deviance
+    assert 0.0 < explained < 1.0
+    assert summary.deviance_explained == pytest.approx(explained, rel=1e-12)
+    # The dispersion is known, so there is no residual variance and no t value.
     assert summary.adjusted_r_squared is None
     assert summary.parametric_statistic == "z"
-    (smooth,) = summary.smooth_terms
-    assert "statistic" not in smooth
-    assert smooth["chi_sq"] > 0.0
-    assert 0.0 <= smooth["p_value"] < 1e-6
+    (row,) = summary.smooth_terms
+    assert row["chi_sq"] > 0.0 and row["p_value"] < 1e-6
     assert "Score" in str(summary)
+
+    as_numbers = gamfit.fit(data, "count ~ s(z)", family="gaussian")
+    with pytest.raises(ValueError, match="different response families"):
+        gamfit.compare_models([counts, as_numbers])
+
+
+def test_fits_to_other_rows_are_not_compared(data, model):
+    fewer = gamfit.fit({name: values[:300] for name, values in data.items()}, "y ~ x + s(z)")
+    with pytest.raises(ValueError, match="different data"):
+        gamfit.compare_models([model, fewer])
+
+
+def test_a_location_scale_fit_has_a_table_and_no_aic(data):
+    fit = gamfit.fit(data, "spread ~ s(z) + s(noise)", family="gaussian", noise_formula="s(x)")
+    summary = fit.summary()
+    assert repr(fit).startswith("Model(")
+    assert summary.smooth_terms_unavailable is None
+    rows = {row["name"]: row for row in summary.smooth_terms}
+    assert {"s(z)", "s(noise)"} <= set(rows)
+    assert rows["s(z)"]["p_value"] < 1e-6 < rows["s(noise)"]["p_value"] <= 1.0
+    # The other criteria must not take its place (#2670).
+    assert summary.aic_corrected is None
+    with pytest.raises(ValueError, match=re.escape(summary.aic_corrected_unavailable)):
+        gamfit.compare_models([fit])

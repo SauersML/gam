@@ -2,7 +2,7 @@
 //! `src/gpu/*`.
 //!
 //! Before this module existed, every GPU backend (`bms_flex`,
-//! `survival_flex`, `cubic_cell`, `pirls_row`, `sphere`, ...) carried its own
+//! `survival_flex`, `cubic_cell`, `sphere`, ...) carried its own
 //! near-identical `probe_linux` prologue:
 //!
 //!   1. Resolve the process-wide [`crate::GpuRuntime`] losslessly. Typed hardware
@@ -157,7 +157,7 @@ mod tests {
     /// *same* selected-device ordinal the runtime advertises, with a context
     /// bound to that ordinal and a usable default stream. This is the
     /// regression guard that keeps every backend (`bms_flex`, `survival_flex`,
-    /// `cubic_cell`, `pirls_row`, `sphere`, ...) routed through one prologue
+    /// `cubic_cell`, `sphere`, ...) routed through one prologue
     /// instead of drifting copies.
     #[test]
     fn shared_probe_matches_runtime_device_and_labels_errors() {
@@ -188,7 +188,6 @@ mod tests {
                     "bms_flex",
                     "survival_flex",
                     "cubic_cell",
-                    "pirls_row",
                     "sphere",
                 ] {
                     let parts = probe_cuda_backend(label)

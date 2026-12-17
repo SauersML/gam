@@ -68,17 +68,15 @@ def test_default_uncertainty_uses_and_reports_smoothing_corrected_covariance(tmp
         "covariance despite reporting smoothing-corrected provenance"
     )
 
-    # The published corrected covariance is the first-order estimand
-    # V_beta + J V_rho J^T (`UnifiedFitResult::beta_covariance_corrected`); the
-    # added term is positive semidefinite, so every corrected SE is at least the
-    # conditional one. Pin the method the fit publishes, so a change of method
-    # reopens that question instead of passing silently (#2627).
-    assert np.all(default_se >= conditional_se - 1e-10 * np.maximum(1.0, conditional_se))
+    # Pin the method the fit publishes, so a change of method does not pass
+    # silently (#2627). An average over the smoothing parameters promises no
+    # order: where the best one smooths less than most of the others, the
+    # corrected standard error lies below the conditional one.
     path = tmp_path / "model.gam"
     model.save(path)
     saved = json.loads(path.read_text())
     method = saved["model"]["fit_result"]["inference"]["smoothing_correction_method"]
-    assert set(method) == {"FirstOrderIdentifiedSubspace"}, method
+    assert set(method) == {"AveragedOverStrengths"}, method
 
 
 def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -> None:
@@ -100,9 +98,9 @@ def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -
 
     default = model.predict(grid, interval=0.9, return_type="dict")
     assert default.covariance_source == "conditional"
-    assert summary["coefficient_se_source"] == default.covariance_source, (
+    assert summary.coefficient_se_source == default.covariance_source, (
         "the default band and summary() must price uncertainty off the same "
-        f"definition: {summary['coefficient_se_source']!r} vs {default.covariance_source!r}"
+        f"definition: {summary.coefficient_se_source!r} vs {default.covariance_source!r}"
     )
     np.testing.assert_array_equal(np.asarray(default.posterior_mean_standard_error, dtype=float), np.zeros(3))
 
@@ -111,10 +109,10 @@ def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -
     # label. The producing seam is
     # `crates/gam-pyffi/src/manifold/geometry_ffi.rs`,
     # `.map_err(|err| format!("prediction failed: {err}"))`, which the predict
-    # boundary raises as `PredictionError`, a `DataError`.
+    # boundary raises as `DataError`.
     with pytest.raises(gamfit.errors.DataError) as raised:
         model.predict(grid, interval=0.9, covariance_mode="smoothing", return_type="dict")
-    assert type(raised.value) is gamfit.errors.PredictionError
+    assert type(raised.value) is gamfit.errors.DataError
     assert str(raised.value) == (
         "prediction failed: Invalid input: fit result does not "
         "contain smoothing-corrected covariance"
@@ -194,53 +192,22 @@ def test_single_cause_survival_interval_labels_exact_fixed_outer_covariance() ->
         conditional_se,
     )
 
+    # The band interpolates as the curve does: it holds the curve at every time,
+    # on and off the grid, and closes on S(0) = 1.
+    grid = np.asarray(default.times, dtype=float)
+    times = np.concatenate([[0.0], grid, 0.5 * (grid[1:] + grid[:-1])])
+    lower, upper = default.survival_interval_at(times)
+    curve = default.survival_at(times)
+    assert lower.shape == upper.shape == curve.shape
+    assert np.all((0.0 <= lower) & (lower <= curve) & (curve <= upper) & (upper <= 1.0))
+    np.testing.assert_array_equal(lower[:, 0], np.ones(2))
+    assert np.any(upper - lower > 1e-3)
+
     # A point-only survival prediction consults no coefficient covariance and
     # must not claim one.
     plain = model.predict(new_data)
     assert plain.covariance_source is None
-
-
-def test_spline_scan_interval_refuses_corrected_and_labels_conditional() -> None:
-    """#2296 close gate (specialized Python route): the exact O(n) spline-scan
-    posterior variance is conditional on the profiled smoothing parameter. A
-    corrected interval request (including the default) must refuse instead of
-    silently returning the conditional band under an invented scan-specific
-    label; the conditional request must be labeled ``"conditional"``."""
-    rng = np.random.default_rng(22960)
-    n = 200
-    x = np.sort(rng.uniform(0.0, 1.0, n))
-    y = np.sin(2.5 * np.pi * x) + 0.4 * x + rng.normal(0.0, 0.1, n)
-    # The ps-basis single-smooth Gaussian form routes onto the exact O(n)
-    # scan path (same recipe as the #2302 persistence acceptance).
-    model = gamfit.fit(
-        {"x": x, "y": y},
-        'y ~ s(x, bs="ps", degree=3, penalty_order=2, double_penalty=False)',
-    )
-    grid = {"x": np.linspace(0.05, 0.95, 7)}
-
-    # An EXPLICIT smoothing-corrected request refuses: no corrected object
-    # exists for the profiled-lambda scan, and substituting the conditional
-    # band under a corrected requirement would under-report uncertainty.
-    with pytest.raises(gamfit.errors.GamfitError) as refusal:
-        model.predict(
-            grid, interval=0.9, covariance_mode="smoothing", return_type="dict"
-        )
-    assert "conditional" in str(refusal.value)
-
-    # The DEFAULT (no mode named) is a policy, not a Vp requirement: it
-    # resolves to the class's best-available definition and says so in the
-    # result-owned label — conditional IS the scan's complete uncertainty.
-    default = model.predict(grid, interval=0.9, return_type="dict")
-    assert default["covariance_source"] == "conditional"
-
-    conditional = model.predict(
-        grid,
-        interval=0.9,
-        covariance_mode="conditional",
-        return_type="dict",
-    )
-    assert conditional["covariance_source"] == "conditional"
-    assert "spline-scan-posterior" not in str(conditional.get("covariance_source"))
+    assert plain.survival_interval_at(times) is None
 
 
 def test_curved_link_interval_reports_point_and_band_sources_separately() -> None:
@@ -278,8 +245,8 @@ def test_summary_reports_definition_consistent_se_source() -> None:
     y = 0.3 + 0.9 * x + 1.2 * np.sin(2.4 * x) + 0.1 * np.cos(9.0 * x)
     model = gamfit.fit({"x": x, "y": y}, "y ~ s(x, k=10)", family="gaussian")
     summary = model.summary()
-    se_source = summary["coefficient_se_source"]
-    assert se_source in ("conditional", "smoothing-corrected")
+    se_source = summary.coefficient_se_source
+    assert se_source == "smoothing-corrected"
     # This fixture has p = 10 coefficients, far below any size at which the
     # fit keeps its inference factorized (#3283), so it publishes the dense
     # matrix of the definition it reports. A missing matrix is a dropped
@@ -312,3 +279,9 @@ def test_summary_reports_definition_consistent_se_source() -> None:
         atol=0.0,
         err_msg="summary std_error column is not sqrt(diag) of the exported covariance",
     )
+    # Without the uncertainty of the smoothing parameter they would be these, to
+    # rounding. It adds up to 0.6% here.
+    conditional = np.asarray(
+        model.design_matrix({"x": x}).covariance_conditional, dtype=float
+    )
+    assert np.any(std_errors > 1.001 * np.sqrt(np.diag(conditional)))

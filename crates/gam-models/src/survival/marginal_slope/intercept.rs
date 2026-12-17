@@ -87,18 +87,14 @@ impl SurvivalMarginalSlopeFamily {
                 .and_then(|cache| cache.load(row, kind, beta_tag))
         });
         let a_init = cached_a.unwrap_or(a_closed_form);
-        let solve_result = monotone_root::solve_monotone_root_detailed(
+        let solution = monotone_root::solve_monotone_root(
             eval,
             a_init,
             "survival intercept",
             tolerance,
             64,
             64,
-        );
-        // This routine also emits its own format!()-based String errors below
-        // (non-finite derivative, residual rejection), so the enclosing return
-        // type stays Result<_, String>; convert the typed solver error here.
-        let solution = solve_result.map_err(|e| e.to_string())?;
+        )?;
         let a = solution.root;
         // The solver already evaluated `eval` at `solution.root` during the
         // refine loop and returned the resulting `residual` (best_f) and
@@ -163,7 +159,7 @@ impl SurvivalMarginalSlopeFamily {
     /// its own positive probability, and on a finite law every node does, so
     /// nothing subtracts probabilities near one and nothing subtracts the
     /// target `Φ(∓q)`.
-    fn calibration_smaller_tail(
+    pub(crate) fn calibration_smaller_tail(
         &self,
         law: Option<AnchorGrid<'_>>,
         a: f64,

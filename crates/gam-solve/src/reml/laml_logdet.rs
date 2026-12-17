@@ -41,8 +41,6 @@
 //! establish that it is pricing the SAME `H` returns `None` and the caller
 //! keeps the assembled value. In particular it declines on
 //!
-//! * a spectral floor that is actually regularizing (`log|H|` is then
-//!   `Σ log r_ε(σ)`, which is not a log-determinant of anything),
 //! * any negative weight (the observed information of a non-canonical link has
 //!   no real root),
 //! * a reconstruction `‖(G + S_λ) − H‖` above roundoff (a Firth term, an
@@ -58,11 +56,15 @@
 //! route's error bound `p·ε·σ_max·tr(H⁻¹)` exceeds `√ε·(1+|log|H||)`, i.e. exactly when
 //! the criterion cannot be reproduced to the tolerance its own consumers apply.
 
-use gam_linalg::faer_ndarray::FaerSvd;
+use gam_linalg::faer_ndarray::{FaerSvd, householder_r};
 use gam_linalg::matrix::DesignMatrix;
-use ndarray::{Array1, Array2, ArrayView1};
+use gam_linalg::pairwise_reduce::{
+    deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
+};
+use gam_runtime::resource::MemoryGovernor;
+use ndarray::{Array1, Array2, ArrayView1, ShapeBuilder, s};
 
-use super::reml_outer_engine::{DenseSpectralOperator, PseudoLogdetMode};
+use super::reml_outer_engine::{DenseSpectralOperator, HessianRoot, PseudoLogdetMode};
 use gam_terms::construction::CanonicalPenalty;
 
 /// The ingredients of `H = XᵀWX + Σ_k λ_k S_k`, in one frame.
@@ -127,8 +129,11 @@ impl DataRootCache {
 /// `R_G` for `inputs`, served from `inputs.data_root` when it holds the root
 /// for these exact weights. The lock is never held while the root is formed.
 ///
-/// `R_G` is the triangular factor of a Householder QR of `√W·X`, taken over the design's rows
-/// in blocks (`R ← qr([R; √W·X_block])`), so the design is streamed and never densified. It is
+/// `R_G` is the triangular factor of a Householder QR of `√W·X`. Each block of the design's
+/// rows is factored on its own and the factors are combined in pairs (`R ← qr([R_a; R_b])`) on
+/// a tree that depends on the row count alone, so the design is streamed and never densified,
+/// the blocks run in parallel as far as `governor` has the memory for them, and the root
+/// depends neither on the thread count nor on the memory. It is
 /// NOT a root of the formed Gram `XᵀWX`: forming the Gram costs `γ_n·‖x_i‖‖x_j‖` of absolute
 /// error in every entry, and a design whose columns are nearly collinear (a Matérn basis at a
 /// length scale beyond the data's range) has data curvature far below that. On the cycle-68
@@ -139,56 +144,145 @@ impl DataRootCache {
 /// criterion's own central difference `20.7`, and the iso-κ search stalled. QR is backward
 /// stable on the rows, `R = Q̃ᵀ(√W·X + ΔB)` with `‖Δb_j‖ ≤ γ·‖b_j‖`, so each singular value of
 /// the stacked root carries `O(ε·σ_max)` absolute error instead of the Gram's `O(ε·σ_max²)`.
-fn data_root_rows(inputs: &HessianRootInputs<'_>) -> Result<std::sync::Arc<DataRoot>, String> {
-    use gam_linalg::faer_ndarray::FaerQr;
+fn data_root_rows(
+    inputs: &HessianRootInputs<'_>,
+    governor: &MemoryGovernor,
+) -> Result<std::sync::Arc<DataRoot>, String> {
     if let Some(cached) = inputs.data_root.and_then(|cache| cache.lookup(inputs.weights)) {
         return Ok(cached);
     }
-    let n = inputs.design.nrows();
-    let p = inputs.design.ncols();
-    if inputs.weights.len() != n {
-        return Err(format!("{} weights against {n} design rows", inputs.weights.len()));
-    }
-    if inputs.weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) {
-        return Err("the weights are not all finite and non-negative, so √W·X does not exist".to_string());
-    }
-    // A block of rows at a time: the block's size is a memory choice, not a numerical one; every
-    // block is folded into `R` by the same backward-stable QR.
-    let block_rows = (4 * p).max(1024);
-    let mut r = Array2::<f64>::zeros((0, p));
-    let mut column_sq = Array1::<f64>::zeros(p);
-    let mut start = 0usize;
-    while start < n {
-        let end = (start + block_rows).min(n);
-        let mut block = inputs
-            .design
-            .try_row_chunk(start..end)
-            .map_err(|e| format!("reading design rows {start}..{end} for the data root failed: {e}"))?;
-        for (mut row, &w) in block.rows_mut().into_iter().zip(inputs.weights.slice(ndarray::s![start..end])) {
-            row *= w.sqrt();
-            for (j, v) in row.iter().enumerate() {
-                column_sq[j] += v * v;
-            }
-        }
-        let stacked = ndarray::concatenate(ndarray::Axis(0), &[r.view(), block.view()])
-            .map_err(|e| format!("stacking the data root failed: {e}"))?;
-        let (_, factor) = stacked
-            .qr()
-            .map_err(|e| format!("the data root's QR failed: {e}"))?;
-        let kept = factor.nrows().min(p);
-        r = factor.slice(ndarray::s![..kept, ..]).to_owned();
-        start = end;
-    }
+    let (r, column_sq) = weighted_row_root(inputs.design, inputs.weights, None, governor)?;
     let root = std::sync::Arc::new(DataRoot {
         weights: inputs.weights.to_owned(),
         rows: r.rows().into_iter().map(|row| row.to_owned()).collect(),
         column_norms: column_sq.mapv(f64::sqrt),
-        source_rows: n,
+        source_rows: inputs.design.nrows(),
     });
     if let Some(cache) = inputs.data_root {
         cache.store(std::sync::Arc::clone(&root));
     }
     Ok(root)
+}
+
+/// The rows of a design with `p` columns that `weighted_row_root` factors at a time.
+fn row_block(p: usize) -> usize {
+    (4 * p).max(1024)
+}
+
+/// How far the rounding of the root's data rows can move `log|H|`.
+///
+/// Each Householder QR of an `m × p` block moves column `j` by at most `γ_(mp)·‖b_j‖` (Higham,
+/// Theorem 19.4), and the tree of `weighted_row_root` applies one to a block of rows and one to
+/// `2p` rows on each level above. To first order `Δ log|H| = 2·tr(B⁺ΔB)`. Row `j` of `B⁺` has the
+/// length `(H⁻¹)_jj^½`, so that is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the columns' units.
+fn rows_logdet_error(data: &DataRoot, singular: &Array1<f64>, vectors_t: &Array2<f64>) -> f64 {
+    let p = data.column_norms.len();
+    let block = row_block(p);
+    let levels = data.source_rows.div_ceil(block).next_power_of_two().ilog2() as usize;
+    let growth = gam_math::roundoff::accumulation_growth(
+        data.source_rows.min(block).max(1) * p + levels * 2 * p * p,
+    );
+    let reach: f64 = vectors_t
+        .columns()
+        .into_iter()
+        .zip(&data.column_norms)
+        .map(|(v, norm)| {
+            norm * v.iter().zip(singular).map(|(v, sigma)| (v / sigma).powi(2)).sum::<f64>().sqrt()
+        })
+        .sum();
+    2.0 * growth * reach
+}
+
+/// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
+/// of its columns (see `data_root_rows`).
+pub(crate) fn weighted_row_root(
+    design: &DesignMatrix,
+    weights: ArrayView1<'_, f64>,
+    response: Option<ArrayView1<'_, f64>>,
+    governor: &MemoryGovernor,
+) -> Result<(Array2<f64>, Array1<f64>), String> {
+    let n = design.nrows();
+    let of_design = design.ncols();
+    let p = of_design + usize::from(response.is_some());
+    if weights.len() != n || response.is_some_and(|z| z.len() != n) {
+        return Err(format!("{} weights against {n} design rows", weights.len()));
+    }
+    if weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) {
+        return Err("the weights are not all finite and non-negative, so √W·X does not exist".to_string());
+    }
+    // The block's size is a memory choice, not a numerical one: every step of the tree is the
+    // same backward-stable QR.
+    let block_rows = row_block(p);
+    let factor_blocks = |blocks: std::ops::Range<usize>| -> Result<_, String> {
+        let rows = blocks.start * block_rows..(blocks.end * block_rows).min(n);
+        let block = design.try_row_chunk(rows.clone()).map_err(|e| {
+            format!("reading design rows {rows:?} for the data root failed: {e}")
+        })?;
+        let mut columns = Array2::zeros((block.nrows(), p).f());
+        columns.slice_mut(s![.., ..of_design]).assign(&block);
+        drop(block);
+        if let Some(z) = response {
+            columns.column_mut(of_design).assign(&z.slice(s![rows.clone()]));
+        }
+        let mut column_sq = Array1::<f64>::zeros(p);
+        for (mut row, &w) in columns.rows_mut().into_iter().zip(weights.slice(s![rows])) {
+            row *= w.sqrt();
+            for (total, v) in column_sq.iter_mut().zip(&row) {
+                *total += v * v;
+            }
+        }
+        Ok((householder_r(columns), column_sq))
+    };
+    type Factor = (Array2<f64>, Array1<f64>);
+    let combine = |(upper, upper_sq): Factor, (lower, lower_sq): Factor| {
+        let above = upper.nrows();
+        let mut stacked = Array2::zeros((above + lower.nrows(), p).f());
+        stacked.slice_mut(s![..above, ..]).assign(&upper);
+        stacked.slice_mut(s![above.., ..]).assign(&lower);
+        Ok((householder_r(stacked), upper_sq + lower_sq))
+    };
+    // A design is streamed because it may not fit, so the blocks that run side by side are
+    // reserved. That happens once and before the fold: a leaf that waited for memory inside it
+    // could hold up the very work it waits for. A running leaf holds its block twice while it
+    // lays the rows out as columns, once after that. A finished root waits for its sibling: at
+    // most one per block, and at most the tree's depth of them per running leaf. If the
+    // reservation is refused, the same tree runs on this thread, one block at a time.
+    let blocks = n.div_ceil(block_rows);
+    let running = rayon::current_num_threads().min(blocks);
+    let depth = blocks.next_power_of_two().ilog2() as usize + 1;
+    let waiting = blocks.min(running * depth);
+    let held_rows = 2 * running * block_rows + waiting * p;
+    let reservation = (running > 1)
+        .then(|| governor.try_reserve_dense_f64(held_rows, p, "data root row blocks"))
+        .and_then(Result::ok);
+    let folded = if reservation.is_some() {
+        par_deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
+    } else {
+        deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
+    }?;
+    Ok(folded.unwrap_or_else(|| (Array2::zeros((0, p)), Array1::zeros(p))))
+}
+
+/// The upper triangular `T` with `TᵀT = XᵀWX + Σ_k λ_k S_k`, from the rows of the design and of
+/// the penalties. The formed sum rounds away what the rows say about nearly collinear columns.
+pub(crate) fn hessian_triangle(inputs: &HessianRootInputs<'_>) -> Result<Array2<f64>, String> {
+    let data = data_root_rows(inputs, MemoryGovernor::global())?;
+    let mut rows = data.rows.clone();
+    for (penalty, &lambda) in inputs.penalties.iter().zip(inputs.lambdas) {
+        for penalized in penalty.root.rows() {
+            let mut row = Array1::zeros(inputs.design.ncols());
+            row.slice_mut(s![penalty.col_range.clone()]).assign(&(&penalized * lambda.sqrt()));
+            rows.push(row);
+        }
+    }
+    // A penalty at its limit is longer than the data by many digits. With the longest rows first,
+    // the reflections don't mix its rounding into the data.
+    rows.sort_by(|a, b| b.dot(b).total_cmp(&a.dot(a)));
+    let mut stacked = Array2::zeros((rows.len(), inputs.design.ncols()).f());
+    for (mut target, row) in stacked.rows_mut().into_iter().zip(&rows) {
+        target.assign(row);
+    }
+    Ok(householder_r(stacked))
 }
 
 /// How far `Σ log σ_i` off the assembled spectrum can be from the truth.
@@ -227,70 +321,39 @@ pub(crate) fn assembled_logdet_is_resolved(spectrum: &[f64], assembled_logdet: f
     assembled_logdet_error_bound(spectrum) <= envelope
 }
 
-/// The full spectral operator from `B = [√W·X ; √λ_k R_k ; √δ I]`.
+/// The full spectral operator from `B = [√W·X ; √λ_k R_k]`, or `None` in every
+/// case listed in the module header: the caller keeps what the assembled matrix
+/// gave it.
 ///
-/// Returns `None` — keep the assembled value — in every case listed in the
-/// module header.
+/// `assembled` is the assembled route's raw spectrum and log-determinant when it
+/// priced every mode of this `H`. It is `None` when that route refused `H` as
+/// materially indefinite or left a mode out as unresolved. `XᵀWX + Σ_k λ_k S_k` is
+/// PSD by construction, so either verdict is curvature from a term outside that
+/// sum, a direction no term reaches, or error in the assembled spectrum, and the
+/// root settles which: if `B` reproduces the caller's `H` to roundoff and resolves
+/// every singular value, `H = BᵀB` is positive definite and is priced from `B`.
+///
+/// Both verdicts are reached by assembly error alone. Measured on
+/// `large_scale_reml_stress_main` (spec-scale job 658032, p = 500, λ₀ = 1.4e12,
+/// ‖H‖₂ = 1.73e11): the refused eigenvalue was −3.69e1 against a band of 1.92e-2,
+/// and `‖√W·X·v‖² + ‖E·Qsᵀ·v‖²` of its eigenvector was +8.82 (gam#2735). On
+/// `large_scale_perf_mixed_three_smooths_n100k` (λ = 1.2e15, band 6.2) the sign of
+/// the smallest eigenvalue is rounding noise: one neighbour of a point was priced
+/// from the root and the next was refused as a fold.
 pub(crate) fn root_scale_hessian_operator(
     inputs: &HessianRootInputs<'_>,
     h_assembled: &Array2<f64>,
-    spectrum: &[f64],
-    assembled_logdet: f64,
-    mode: PseudoLogdetMode,
+    assembled: Option<(&[f64], f64)>,
 ) -> Option<DenseSpectralOperator> {
-    match root_scale_hessian_operator_inner(
-        inputs,
-        h_assembled,
-        Some((spectrum, assembled_logdet)),
-        mode,
-    ) {
-        Ok(value) => Some(value),
-        Err(reason) => {
-            log::trace!("[2644-logdet] declined: {reason}");
-            None
-        }
-    }
+    root_scale_hessian_operator_inner(inputs, h_assembled, assembled)
+        .inspect_err(|reason| log::trace!("[2644-logdet] declined: {reason}"))
+        .ok()
 }
 
-/// The root-scale operator for an `H` that the assembled identified-subspace
-/// route REFUSED as materially indefinite (gam#2735).
-///
-/// `XᵀWX + Σ_k λ_k S_k` is PSD by construction. An assembled eigenvalue below
-/// `−p·ε·‖H‖₂` is therefore either curvature from a term outside that sum or
-/// error in the assembled spectrum that the band does not cover. The band
-/// accounts only for the eigensolver's backward error on the matrix it was
-/// handed, not for the error that assembly put into that matrix. Measured on
-/// `large_scale_reml_stress_main` (spec-scale job 658032, p = 500,
-/// λ₀ = 1.4e12, ‖H‖₂ = 1.73e11): the refused eigenvalue was −3.69e1 against a
-/// band of 1.92e-2. The same eigenvector's quadratic form on the assembled `H`
-/// was +8.82, and `‖√W·X·v‖² + ‖E·Qsᵀ·v‖²` reproduced it to 7e-6.
-///
-/// The root settles which case it is. If `B` reproduces the caller's `H` to
-/// roundoff and resolves every singular value, then `H = BᵀB` is positive
-/// definite, the refusal came from the assembly's error, and the operator is
-/// priced from `B`. Otherwise this returns `None` and the refusal stands. A
-/// refused assembly priced no log-determinant, so there is none to agree with.
-pub(crate) fn root_scale_hessian_operator_for_refused_assembly(
-    inputs: &HessianRootInputs<'_>,
-    h_assembled: &Array2<f64>,
-    mode: PseudoLogdetMode,
-) -> Option<DenseSpectralOperator> {
-    match root_scale_hessian_operator_inner(inputs, h_assembled, None, mode) {
-        Ok(value) => Some(value),
-        Err(reason) => {
-            log::trace!("[2644-logdet] refused assembly stands: {reason}");
-            None
-        }
-    }
-}
-
-/// `assembled` is the assembled route's raw spectrum and log-determinant, when
-/// that route priced this `H` at all.
 fn root_scale_hessian_operator_inner(
     inputs: &HessianRootInputs<'_>,
     h_assembled: &Array2<f64>,
     assembled: Option<(&[f64], f64)>,
-    mode: PseudoLogdetMode,
 ) -> Result<DenseSpectralOperator, String> {
     let p = h_assembled.nrows();
     if p == 0 || h_assembled.ncols() != p {
@@ -336,7 +399,7 @@ fn root_scale_hessian_operator_inner(
     //    root of the formed Gram, whose formation error exceeds the data curvature of a
     //    nearly collinear design. `data_root_rows` forms it, or reuses the one formed at these
     //    exact weights on this design.
-    let data_root = data_root_rows(inputs)?;
+    let data_root = data_root_rows(inputs, MemoryGovernor::global())?;
     let mut rows: Vec<Array1<f64>> = Vec::with_capacity(3 * p);
     rows.extend(data_root.rows.iter().cloned());
 
@@ -466,7 +529,7 @@ fn root_scale_hessian_operator_inner(
     }
 
     // ── The correction must be explicable as the assembled route's own error.
-    //    A refused assembly priced nothing, so there is nothing to agree with.
+    //    A route that did not price every mode has nothing to agree with.
     if let Some((spectrum, assembled_logdet)) = assembled {
         let bound = assembled_logdet_error_bound(spectrum);
         let allowed = 16.0 * bound.max(f64::EPSILON.sqrt() * (1.0 + assembled_logdet.abs()));
@@ -478,43 +541,30 @@ fn root_scale_hessian_operator_inner(
                 (logdet - assembled_logdet).abs(),
             ));
         }
-        log::trace!(
-            "[2644-logdet] installed: {logdet:.12e} (assembled {assembled_logdet:.12e}, \
-             correction {:.3e}, assembled error bound {bound:.3e})",
-            logdet - assembled_logdet,
-        );
-    } else {
-        log::trace!(
-            "[2644-logdet] installed over a refused assembly: {logdet:.12e} (root rounding band \
-             {root_band:.3e})"
-        );
     }
-    // ── Each penalty's leverage on every mode (#2959 D2). With `B = UΣVᵀ` and
-    //    `B_k = √λ_k·R_k` the penalty's rows, `B_k v_j = σ_j·U_k[:, j]`, so
-    //    `v_jᵀ λ_k S_k v_j / σ_j² = ‖U_k[:, j]‖²`: the per-mode term of
-    //    `tr(H⁻¹ λ_k S_k)`. Read from `U`, it is accurate to the SVD's own
-    //    `ε·‖B‖/gap`. Formed from `v_j` it is not: `v_j`'s error enters through
-    //    `√λ_k·R_k` and is divided by `σ_j`, so a railed `λ_k` beside a small
-    //    `σ_j` amplifies it by `√λ_k·‖R_k‖/σ_j`.
-    let left = left.ok_or_else(|| "root SVD omitted requested left vectors".to_string())?;
-    let leverage = penalty_rows
-        .into_iter()
-        .map(|rows| {
-            rows.map(|(range, lambda)| {
-                (left.slice(ndarray::s![range, ..p]).to_owned(), lambda)
-            })
-        })
-        .collect();
+    log::trace!("[2644-logdet] installed: {logdet:.12e} (root rounding band {root_band:.3e})");
+    // ── The left factor (#2959 D2). With `B = UΣVᵀ` and `B_k = √λ_k·R_k` the
+    //    penalty's rows, `B_k v_j = σ_j·U_k[:, j]`, so every trace of `H⁻¹·λ_k S_k`
+    //    is a product of `U`'s rows, accurate to the SVD's own `ε·‖B‖/gap`. Formed
+    //    from `v_j` it is not: `v_j`'s error enters through `√λ_k·R_k` and is
+    //    divided by `σ_j`, so a railed `λ_k` beside a small `σ_j` amplifies it by
+    //    `√λ_k·‖R_k‖/σ_j`, and by the square of that through the block `R_kᵀR_k`.
+    let vectors_t =
+        vectors_t.ok_or_else(|| "root SVD omitted requested right vectors".to_string())?;
+    let rows_error = rows_logdet_error(&data_root, &singular, &vectors_t);
     Ok(DenseSpectralOperator::from_eigenpairs(
+        h_assembled,
         singular.mapv(|sigma| sigma * sigma),
-        vectors_t
-            .ok_or_else(|| "root SVD omitted requested right vectors".to_string())?
-            .t()
-            .to_owned(),
-        mode,
+        vectors_t.t().to_owned(),
+        PseudoLogdetMode::PositiveDefinite,
         None,
     )?
-    .with_root_penalty_leverage(leverage))
+    .with_root(HessianRoot {
+        band: root_band,
+        rows_error,
+        left: left.ok_or_else(|| "root SVD omitted requested left vectors".to_string())?,
+        penalties: penalty_rows,
+    }))
 }
 
 #[cfg(test)]
@@ -607,10 +657,10 @@ mod tests {
             lambdas: &[lambda],
             data_root: None,
         };
-        let operator = root_scale_hessian_operator_for_refused_assembly(
+        let operator = root_scale_hessian_operator(
             &inputs,
             &h,
-            PseudoLogdetMode::PositiveDefinite,
+            None,
         )
         .expect("the root reproduces H and resolves every mode");
         let from_left = operator
@@ -737,9 +787,7 @@ mod tests {
         let operator = root_scale_hessian_operator(
             &inputs,
             &h,
-            &sorted_spectrum,
-            assembled,
-            PseudoLogdetMode::PositiveDefinite,
+            Some((&sorted_spectrum, assembled)),
         )
         .expect("the root reproduces H, so the upgrade must be taken");
         let from_root = operator.logdet();
@@ -907,10 +955,10 @@ mod tests {
             "unexpected refusal: {refusal}"
         );
 
-        let operator = root_scale_hessian_operator_for_refused_assembly(
+        let operator = root_scale_hessian_operator(
             &inputs,
             &perturbed_h,
-            PseudoLogdetMode::PositiveDefinite,
+            None,
         )
         .expect("the root reproduces H to roundoff and resolves every mode");
         assert!(
@@ -921,10 +969,10 @@ mod tests {
 
         let different_h = &exact_h + &along_weak_mode(-15.0);
         assert!(
-            root_scale_hessian_operator_for_refused_assembly(
+            root_scale_hessian_operator(
                 &inputs,
                 &different_h,
-                PseudoLogdetMode::PositiveDefinite,
+                None,
             )
             .is_none(),
             "a root that does not reproduce H must leave the refusal standing"
@@ -960,10 +1008,10 @@ mod tests {
                 lambdas: &[lambda],
                 data_root: cache,
             };
-            root_scale_hessian_operator_for_refused_assembly(
+            root_scale_hessian_operator(
                 &inputs,
                 &h,
-                PseudoLogdetMode::PositiveDefinite,
+                None,
             )
             .expect("the root reproduces H and resolves every mode")
             .logdet()
@@ -1002,6 +1050,185 @@ mod tests {
         assert!(cache.lookup(moved.view()).is_none());
     }
 
+    /// A design of many row blocks gets the same bits on one thread as on four, also when the
+    /// memory for four blocks at once is refused. Its root carries every singular value to
+    /// `ε·σ_max`: the data curvature of the weak modes, 14 decades below the largest, is under
+    /// the formation error of the Gram, so only a QR of the rows can show it.
+    #[test]
+    fn the_data_root_of_many_blocks_keeps_the_weak_modes_on_any_thread_count() {
+        let (n, singular) = (9_000usize, [4.0_f64, 1.0, 3e-3, 2e-6, 4e-7]);
+        let p = singular.len();
+        let q = dense_orthogonal(p);
+        // Cosines of distinct frequencies are orthogonal over the row midpoints.
+        let left = Array2::from_shape_fn((n, p), |(i, j)| {
+            let angle = std::f64::consts::PI * (j + 1) as f64 * (i as f64 + 0.5) / n as f64;
+            angle.cos() * (2.0 / n as f64).sqrt()
+        });
+        let weights = Array1::from_shape_fn(n, |i| 0.25 + (i % 7) as f64);
+        let rows = Array2::from_shape_fn((n, p), |(i, j)| {
+            (0..p).map(|m| left[[i, m]] * singular[m] * q[[j, m]]).sum::<f64>()
+                / weights[i].sqrt()
+        });
+        let design = gam_linalg::matrix::DesignMatrix::from(rows);
+        let root_on = |threads: usize, governor: &MemoryGovernor| {
+            let inputs = HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: &[],
+                lambdas: &[],
+                data_root: None,
+            };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("a thread pool")
+                .install(|| data_root_rows(&inputs, governor))
+                .expect("the data root")
+        };
+        let root = root_on(1, MemoryGovernor::global());
+        assert_eq!(root.rows.len(), p);
+        let ample = MemoryGovernor::with_budget_bytes(1 << 30);
+        for governor in [&ample, &MemoryGovernor::with_budget_bytes(1)] {
+            let other = root_on(4, governor);
+            assert_eq!(root.rows, other.rows);
+            assert_eq!(root.column_norms, other.column_norms);
+        }
+
+        let stacked = Array2::from_shape_fn((p, p), |(i, j)| root.rows[i][j]);
+        let (_, got, _) = stacked.svd(false, false).expect("the root's SVD");
+        for (got, expected) in got.iter().zip(singular) {
+            assert!(
+                (got - expected).abs() <= 64.0 * f64::EPSILON * singular[0],
+                "singular value {got:e} against {expected:e}"
+            );
+        }
+        for (j, norm) in root.column_norms.iter().enumerate() {
+            let expected = (0..p).map(|m| (singular[m] * q[[j, m]]).powi(2)).sum::<f64>().sqrt();
+            assert!((norm - expected).abs() <= 1e-13 * expected, "column {j}: {norm:e}");
+        }
+    }
+
+    /// A mode the assembled spectrum cannot resolve but the root can is a mode, not
+    /// a fold: one penalty at `λ = 6.2e11` puts the assembled band `p·ε·‖H‖₂` at
+    /// 8.2e-4, above the data curvature 5e-5 of a direction that penalty does not
+    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative. The
+    /// forward error reported for `log|H|` is the root's too: the assembled one is
+    /// about 16 here, which would leave the outer certificate no resolvable value.
+    #[test]
+    fn a_mode_only_the_root_resolves_is_not_a_fold() {
+        use super::super::reml_outer_engine::{
+            HessianFactorization, InvertedSpan, grade_inner_mode_fold,
+        };
+        let p = 6usize;
+        let q = dense_orthogonal(p);
+        let d_pen = [1.0_f64, 0.7, 0.44];
+        let d_data = [105.0_f64, 15.5, 8.1, 3.3, 1.03, 5.0e-5];
+        let lambda = 6.193e11_f64;
+        let h = rotated_diagonal(&q, &d_data) + rotated_diagonal(&q, &d_pen).mapv(|v| v * lambda);
+        let design = gam_linalg::matrix::DesignMatrix::from(scaled_mode_rows(&q, &d_data));
+        let weights = Array1::<f64>::ones(p);
+        let penalty = CanonicalPenalty::from_dense_root(scaled_mode_rows(&q, &d_pen), p);
+        let root = root_scale_hessian_operator(
+            &HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: std::slice::from_ref(&penalty),
+                lambdas: &[lambda],
+                data_root: None,
+            },
+            &h,
+            None,
+        )
+        .expect("the root reproduces H and resolves every mode");
+        let grade = |span: Option<InvertedSpan>| {
+            grade_inner_mode_fold(&span.expect("a dense operator names its span"), 1.0, None)
+                .expect("a non-empty span is graded")
+        };
+        let resolved = grade(InvertedSpan::from_dense_spectral(&root));
+        assert!(resolved.is_valid(), "{resolved}");
+        assert!((resolved.sigma / 5.0e-5 - 1.0).abs() < 1.0e-6, "{resolved}");
+        let (values, vectors) = h.eigh(Side::Lower).expect("a finite symmetric matrix decomposes");
+        let assembled = grade(Some(InvertedSpan::from_eigenpairs(vectors, values.to_vec())));
+        assert!(!assembled.is_valid(), "{assembled}");
+        let exact: f64 = (0..p)
+            .map(|i| (d_data[i] + lambda * d_pen.get(i).copied().unwrap_or(0.0)).ln())
+            .sum();
+        let bound = root.logdet_forward_error().expect("a root derives its error");
+        assert!((root.logdet() - exact).abs() <= bound, "{} vs {exact}: {bound}", root.logdet());
+        assert!(bound < 1.0e-6, "{bound}");
+    }
+
+    /// The ρ-Hessian of `log|H|` at `λ = 1.2e15`, beside data modes no penalty reaches.
+    /// `H` and both penalties share one eigenbasis, so with `h_i = g_i + Σ_k λ_k d_ki`
+    /// the diagonal is `Σ_i λ_k d_ki (h_i − λ_k d_ki)/h_i²` and the cross term is
+    /// `−Σ_i λ_k d_ki λ_l d_li/h_i²`. Read off the eigenvectors and the squared penalty
+    /// block, the first penalty's diagonal is rounding noise over a soft mode's `σ²`: a
+    /// Gaussian fit of 10⁵ rows returned `-5.96e4` for it and its search could not move.
+    #[test]
+    fn a_root_priced_logdet_hessian_is_exact_at_a_railed_penalty() {
+        use super::super::reml_outer_engine::{BlockRootDrift, EigenbasisDrift};
+        let p = 6usize;
+        let q = dense_orthogonal(p);
+        let d_data = [105.0_f64, 15.5, 8.1, 3.3, 1.03, 5.0e-3];
+        let d_pen: [&[f64]; 2] = [&[1.0, 0.7], &[0.3, 0.0, 0.44]];
+        let lambdas = [1.2e15_f64, 2.5];
+        let mut h = rotated_diagonal(&q, &d_data);
+        for (d, lambda) in d_pen.iter().zip(lambdas) {
+            h += &rotated_diagonal(&q, d).mapv(|v| v * lambda);
+        }
+        let penalties: Vec<CanonicalPenalty> = d_pen
+            .iter()
+            .map(|d| CanonicalPenalty::from_dense_root(scaled_mode_rows(&q, d), p))
+            .collect();
+        let design = gam_linalg::matrix::DesignMatrix::from(scaled_mode_rows(&q, &d_data));
+        let weights = Array1::<f64>::ones(p);
+        let operator = root_scale_hessian_operator(
+            &HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: &penalties,
+                lambdas: &lambdas,
+                data_root: None,
+            },
+            &h,
+            None,
+        )
+        .expect("the root reproduces H and resolves every mode");
+        let weight = |k: usize, i: usize| lambdas[k] * d_pen[k].get(i).copied().unwrap_or(0.0);
+        let curvature = |i: usize| d_data[i] + weight(0, i) + weight(1, i);
+        // What the root's SVD resolves of its softest mode, the largest relative error it
+        // can leave in a singular vector's row.
+        let softest = operator.raw_spectrum().iter().copied().fold(f64::INFINITY, f64::min);
+        let resolution = operator.root.as_ref().expect("priced from a root").band / softest.sqrt();
+        let assert_close = |what: &str, got: f64, exact: f64| {
+            assert!(
+                (got - exact).abs() <= resolution * exact.abs(),
+                "{what}: {got:.9e} against {exact:.9e} at relative resolution {resolution:.1e}"
+            );
+        };
+        let root = |k: usize| BlockRootDrift {
+            root: penalties[k].root.view(),
+            start: 0,
+            end: p,
+            scale: lambdas[k],
+        };
+        for k in 0..2 {
+            let rest = |i: usize| d_data[i] + weight(1 - k, i);
+            let exact: f64 = (0..p).map(|i| weight(k, i) * rest(i) / curvature(i).powi(2)).sum();
+            let diagonal = operator.fused_logdet_hessian_diagonal_block(k, &root(k));
+            assert_close("diagonal", diagonal, exact);
+        }
+        let drift = |k: usize| EigenbasisDrift::Root {
+            penalty: Some(k),
+            root: root(k),
+        };
+        let cross = operator.trace_logdet_hessian_crosses(vec![drift(0), drift(1)])[[0, 1]];
+        let exact = -(0..p)
+            .map(|i| weight(0, i) * weight(1, i) / curvature(i).powi(2))
+            .sum::<f64>();
+        assert_close("cross", cross, exact);
+    }
+
     /// gam#2735. A root whose smallest singular value is inside its own rounding
     /// band cannot call `H` positive definite, so it must decline rather than
     /// price that roundoff as `2·log σ`. Here the sixth mode carries neither data
@@ -1026,10 +1253,10 @@ mod tests {
             data_root: None,
         };
         assert!(
-            root_scale_hessian_operator_for_refused_assembly(
+            root_scale_hessian_operator(
                 &inputs,
                 &h,
-                PseudoLogdetMode::PositiveDefinite,
+                None,
             )
             .is_none(),
             "a root with an unresolved mode must not install a positive-definite operator"

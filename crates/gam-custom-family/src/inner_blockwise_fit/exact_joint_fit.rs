@@ -30,6 +30,11 @@ fn stationarity_bands(
         for (spec, lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
             data.scaled_add(growth(depth) * lambda, &spec.matrix.mapv(f64::abs).dot(&size));
         }
+        if let Some(held) = bundle.held() {
+            let direction = held.direction.mapv(f64::abs);
+            let along = direction.dot(&beta.mapv(f64::abs)) + held.place.abs();
+            data.scaled_add(growth(depth + 2) * held.strength * along, &direction);
+        }
     }
     if let Some(score_band) = jeffreys_score_band {
         data += score_band;
@@ -214,6 +219,11 @@ fn descending_ray_reading(
             let slope = lambda * slope_of(&spec.matrix, 0, start.len());
             penalties.push((block.unwrap_or(0), rho_first, 1, slope));
             rho_first += 1;
+        }
+        // A held direction has no strength to raise.
+        if let Some(held) = bundle.held() {
+            let off_place = held.direction.dot(&start) - held.place;
+            penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(&delta)));
         }
     }
     let likelihood_slope = -gradient.dot(delta);
@@ -1156,7 +1166,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let beta = flatten_state_betas(&at.states, specs);
         let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
         let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
-        let penalty_score = apply_joint_block_penalty(ranges, s_lambdas, &beta, joint_bundle);
+        let penalty_score = joint_penalty_gradient(ranges, s_lambdas, &beta, joint_bundle);
         rhs = &at.gradient - &penalty_score;
         let likelihood = match at.hessian.take() {
             Some(hessian) => hessian,

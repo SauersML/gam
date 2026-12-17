@@ -1,219 +1,118 @@
 # Getting started
 
-## Installation
+A first model takes four steps: fit it, check it, predict from it, save it. Pick
+Python, the command line or Rust; all three run the same engine and give the
+same numbers.
 
-Wheels are published for Linux (x86_64, aarch64), macOS (x86_64, Apple
-silicon), and Windows. The wheels embed the Rust extension
-(`gamfit._rust`); no Rust toolchain is required at install time.
-
-```bash
-uv add gamfit
-```
-
-One-off install without a project:
+## Python
 
 ```bash
-uv pip install gamfit
+pip install "gamfit[pandas,plot]"
 ```
 
-`pip install gamfit` also works.
+The newest release is 0.1.277 (16 December 2026). These pages describe the main
+branch, so the release may lack a newer option.
 
-### Optional extras
+Wheels cover Linux (x86_64, aarch64), macOS and Windows, for Python 3.10 and later.
+Free-threaded Python (such as 3.14t) has no wheel: `pip` builds from source there,
+which needs a Rust toolchain. The extras are optional: `pandas`, `plot` (matplotlib),
+`sklearn`, `cuda` (NVIDIA libraries for Linux x86_64), or `all`.
 
-```bash
-uv add "gamfit[pandas]"     # pandas input/output (pyarrow not required)
-uv add "gamfit[plot]"       # matplotlib-based plotting
-uv add "gamfit[sklearn]"    # scikit-learn integration
-uv add "gamfit[cuda]"       # NVIDIA CUDA 12 wheel libraries on Linux x86_64
-uv add "gamfit[all]"        # pandas + plot + sklearn extras
-```
-
-`gamfit` runs without any extra. The extras only affect input/output
-conversions and auxiliary modules: without `pandas`/`pyarrow`,
-`predict()` returns the format you supplied; without `matplotlib`,
-`Model.plot()` and posterior trace plots raise; without `scikit-learn`,
-`gamfit.sklearn` fails to import. `gamfit[cuda]` installs CUDA 12 runtime
-libraries for Linux x86_64 environments that do not use a system CUDA
-toolkit.
-
-### Verifying the install
+### Fit
 
 ```python
+import numpy as np
+import pandas as pd
 import gamfit
-print(gamfit.__version__)
-print(gamfit.build_info())
+
+rng = np.random.default_rng(0)
+n = 400
+train = pd.DataFrame({"x": rng.uniform(0, 10, n), "site": rng.choice(["A", "B", "C"], n)})
+train["y"] = np.sin(train.x) + (train.site == "B") + rng.normal(0, 0.3, n)
+
+model = gamfit.fit(train, "y ~ s(x) + group(site)")
 ```
 
-`build_info()` returns a dict. `available: True` means the Rust
-extension loaded. On `available: False`, inspect the `reason` field;
-`gamfit.explain_error(exc)` gives hints for exceptions raised by
-Rust-backed calls.
+`s(x)` is a smooth curve in `x`. `group(site)` is one effect per site, pulled
+toward the average when a site has few rows. The family comes from the response:
+Gaussian here, binomial for 0/1 data, Poisson for counts. Set `family=` to choose
+another one.
 
-## First model
+### Check
 
 ```python
-import gamfit
-
-train = [
-    {"y": 1.2, "x": 0.0},
-    {"y": 1.9, "x": 1.0},
-    {"y": 3.1, "x": 2.0},
-    {"y": 4.5, "x": 3.0},
-    {"y": 5.0, "x": 4.0},
-    {"y": 5.4, "x": 5.0},
-    {"y": 5.6, "x": 6.0},
-    {"y": 5.5, "x": 7.0},
-    {"y": 5.2, "x": 8.0},
-    {"y": 4.8, "x": 9.0},
-    {"y": 4.4, "x": 10.0},
-    {"y": 4.1, "x": 11.0},
-]
-
-model = gamfit.fit(train, "y ~ s(x)")
-print(model)
+print(model.summary())            # terms, effective degrees of freedom, p-values
+print(model.summary().basis_checks)  # is each basis large enough?
+model.plot_terms()                # each term with its band
 ```
 
-`gamfit.fit(data, formula)` returns a `Model`. With `family="auto"` (the
-default), the family is inferred from the response column. For a
-continuous `y` this is Gaussian with the identity link. Override with
-`family=` or `link=`.
+Three things to read:
 
-`s(x)` is a cubic penalized B-spline (B-spline basis with an exact
-integrated second-derivative roughness penalty).
-The basis dimension is chosen from the data unless `k=` is set. The
-smoothing parameter is selected by REML.
+1. `edf` in the summary is how flexible each smooth turned out. About 1 is a
+   straight line.
+2. A small `p_value` in `basis_checks` means a smooth ran out of basis functions.
+   Drop its `k=`, or raise it.
+3. `summary().notes` lists anything the engine changed or chose for you.
 
-A 2-D smooth fit to scattered observations:
+[Checking a fit](diagnostics.md) goes further.
 
-![wireframe over scatter](images/surface_3d_wireframe.png)
-
-## Predict
+### Predict
 
 ```python
-import gamfit
+test = pd.DataFrame({"x": [2.5, 7.5], "site": ["A", "C"]})
 
-train = {"x": list(range(12)), "y": [1.2, 1.9, 3.1, 4.5, 5.0, 5.4, 5.6, 5.5, 5.2, 4.8, 4.4, 4.1]}
-model = gamfit.fit(train, "y ~ s(x)")   # the first model above
-
-preds = model.predict([{"x": 1.5}, {"x": 2.5}])
+model.predict(test)                                           # posterior means
+model.predict(test, interval=0.95)                            # with a band for the mean
+model.predict(test, interval=0.95, observation_interval=True) # and one for a new observation
 ```
 
-For standard scalar models, `predict()` returns a 1-D NumPy array of
-response-scale point predictions by default. Ask for a table with
-`return_type=`, `id_column=`, or `interval=`.
-
-For pointwise Wald intervals, pass `interval=`:
+### Save
 
 ```python
-import gamfit
-
-train = {"x": list(range(12)), "y": [1.2, 1.9, 3.1, 4.5, 5.0, 5.4, 5.6, 5.5, 5.2, 4.8, 4.4, 4.1]}
-model = gamfit.fit(train, "y ~ s(x)")
-
-preds = model.predict([{"x": 1.5}, {"x": 2.5}], interval=0.95)
-# Columns: linear_predictor_plugin, mean_plugin, posterior_mean,
-#          posterior_mean_standard_error, posterior_mean_lower, posterior_mean_upper
-```
-
-Transformation-normal and Bernoulli marginal-slope models follow the
-same point-vector default; table form uses `z` for transformation-normal
-and `mean` for marginal-slope probabilities. Survival models return a
-`SurvivalPrediction` object with `.hazard_at(...)`, `.survival_at(...)`,
-`.cumulative_hazard_at(...)`, chunk iterators, and CSV writers.
-
-See [predictions.md](predictions.md) for details on `return_type`,
-`id_column`, and `SurvivalPrediction`, and
-[partial-effects.md](partial-effects.md) for per-term curves and their bands.
-
-## Inspect
-
-```python
-import gamfit
-
-train = {"x": list(range(12)), "y": [1.2, 1.9, 3.1, 4.5, 5.0, 5.4, 5.6, 5.5, 5.2, 4.8, 4.4, 4.1]}
-test = {"x": [1.5, 2.5]}
-model = gamfit.fit(train, "y ~ s(x)")
-
-model.summary()                     # Summary object
-model.diagnose(train).metrics       # n_obs, mae, rmse, bias, optional r_squared
-model.check(test).ok                # schema check against training
-model.partial_dependence("s(x)")    # a term's curve with pointwise and simultaneous bands
-model.plot_terms()                  # draw every term (requires gamfit[plot])
-model.report("out.html")            # standalone HTML report
-```
-
-`Model.summary()` returns a `Summary`. `print(model.summary())` shows the
-report rendered by the engine — the same text `gam summary model.gam`
-prints: family, link, formula and `n`; the parametric coefficient table
-(estimate, standard error, `t` or `z`, p-value); the smooth-term table
-(`edf`, reference df, `F` or `Chi.sq`, one Wald p-value, and the term's
-smoothing parameters); deviance explained `1 − D/D₀`, adjusted R² for a
-Gaussian response, the scale `φ̂`, the REML/LAML score, the
-log-likelihood, conditional and corrected AIC, and the optimizer's
-convergence certificate. Every number is also a typed field
-(`summary.deviance_explained`, `summary.parametric_terms`,
-`summary.smooth_terms`, ...), and `summary.to_dict()` returns them all. A
-quantity that does not exist for a fit is `None` with its reason beside
-it: `reml_score` is `None` on an exactly-interpolating fit, whose
-restricted likelihood is unbounded — see [diagnostics.md](diagnostics.md).
-The summary's p-value is the Wald reference computed from the saved model;
-the likelihood-ratio p-value, which refits, comes from
-`model.smooth_significance(train)`.
-
-See [diagnostics.md](diagnostics.md) for the full list.
-
-## Persist
-
-```python
-import gamfit
-
-train = {"x": list(range(12)), "y": [1.2, 1.9, 3.1, 4.5, 5.0, 5.4, 5.6, 5.5, 5.2, 4.8, 4.4, 4.1]}
-model = gamfit.fit(train, "y ~ s(x)")
-
 model.save("model.gam")
-loaded = gamfit.load("model.gam")
+model = gamfit.load("model.gam")
 ```
 
-The `.gam` file is a binary blob; `save`/`load` round-trip exactly.
-`Model.dumps()` and `gamfit.loads(bytes)` are the in-memory equivalents.
-See [persistence.md](persistence.md).
+## Command line
 
-## Posterior sampling
+```bash
+curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
+```
 
-Smoothing parameters are point estimates from REML. To draw from the
-posterior of the coefficients conditional on those estimates:
+`gam` reads CSV and Parquet files with a header row.
+
+```bash
+curl -fsSLO https://vincentarelbundock.github.io/Rdatasets/csv/MASS/mcycle.csv
+gam fit mcycle.csv 'accel ~ s(times)' --out mcycle.gam
+gam summary mcycle.gam
+gam predict mcycle.gam mcycle.csv --out predictions.csv --uncertainty
+gam report mcycle.gam mcycle.csv report.html
+```
+
+A model saved on the command line loads in Python, and the other way round. See
+[the command line reference](cli.md).
+
+## Rust
+
+See [the Rust guide](rust-library-surface.md).
+
+## If something goes wrong
+
+Every error names what is wrong and what to change. In Python they all derive
+from `gamfit.errors.GamfitError`; see [Errors](exceptions.md). To see what the
+solver is doing, turn on its log:
 
 ```python
-import gamfit
+import logging
 
-train = {"x": list(range(12)), "y": [1.2, 1.9, 3.1, 4.5, 5.0, 5.4, 5.6, 5.5, 5.2, 4.8, 4.4, 4.1]}
-test = {"x": [1.5, 2.5]}
-model = gamfit.fit(train, "y ~ s(x)")
-
-posterior = model.sample(train, seed=42)
-print(posterior)
-# PosteriorSamples(n_draws=..., n_coeffs=8, method='laplace',
-#                  rhat=1.0000, ess=..., converged=True)
-
-bands = posterior.predict(test, level=0.95)
+logging.basicConfig()
+logging.getLogger("gamfit").setLevel(logging.DEBUG)
 ```
 
-The default for `samples` is derived from the coefficient count. Warmup
-has no fixed length: it ends once the two chains have converged. See
-[posterior-sampling.md](posterior-sampling.md) for both rules.
-
-NUTS is used for most exact sampling paths; Bernoulli-logit standard
-GLMs use the Polya-Gamma Gibbs path. Gaussian Laplace is used for
-classes without an exact NUTS path (latent, latent-binary, and
-location-scale survival, location-scale GLMs, transformation-normal,
-Bernoulli marginal-slope).
+On the command line, add `-v`.
 
 ## Next
 
-- Multiple smooths and constraints: [formulas.md](formulas.md).
-- Classification, count, positive-continuous data, or non-default links:
-  [families-and-links.md](families-and-links.md).
-- Survival data: [survival.md](survival.md); marginal-slope models:
-  [marginal-slope.md](marginal-slope.md).
-- pandas / pipelines / cross-validation: [sklearn.md](sklearn.md).
-- Worked examples: [cookbook.md](cookbook.md).
+- [Formulas](formulas.md) for more terms.
+- [Families and links](families-and-links.md) for other responses.
+- [A tour on real data](tour.md) for complete analyses.

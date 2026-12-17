@@ -42,5 +42,10 @@ pub(crate) struct InnerProgressFeedback {
     /// objective surface the optimizer can descend. `false` = no pending
     /// request. Only the custom-family joint path consumes it today; every
     /// other path leaves it inert.
+    ///
+    /// It is raised only where the search goes on. The terminal certificate
+    /// reads it too, and a stall that ends the search leaves a point found by
+    /// warm solves: judged cold, that point can sit on another inner mode, with
+    /// another gradient, than the one the search accepted (gam#3005).
     pub force_cold: Arc<AtomicBool>,
 }

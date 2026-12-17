@@ -6,7 +6,6 @@
 //! declared unit score variance, through [`ResidualBlockRuntime::fit`]) and, on
 //! a global-empirical law, the grid and its build record.
 
-use super::hessian_paths::{new_cell_moment_cache_stats, new_cell_moment_lru_cache};
 use super::residual_repair::{ResidualBlockRuntime, ResidualRepairSpec};
 use super::residual_repair_kernel::ResidualDriveKernel;
 use super::*;
@@ -141,8 +140,6 @@ impl Fixture {
             score_warp: None,
             link_dev: None,
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };
@@ -266,4 +263,29 @@ fn the_probe_rows_are_a_real_kernel_width_2985() {
     let (family, _) = fixture.family_at(&fixture.zeta);
     let kernel = ResidualDriveKernel::new(family, fixture.states()).expect("residual kernel");
     assert_eq!(kernel.n_coefficients(), 3 + 2 + 2);
+}
+
+/// The pooled channels are sums over all rows, and the same fit must give the
+/// same bits however many threads add them.
+#[test]
+fn the_sensitivity_keeps_its_bits_on_any_number_of_threads() {
+    for law in [Law::StandardNormal, Law::GlobalEmpirical] {
+        let fixture = Fixture::new(240, law);
+        let (family, build) = fixture.family_at(&fixture.zeta);
+        let kernel = ResidualDriveKernel::new(family, fixture.states()).expect("residual kernel");
+        let sensitivity = |threads: usize| -> Vec<u64> {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool")
+                .install(|| kernel.score_zeta_sensitivity(build.as_ref()))
+                .expect("the pooled block has a score/ζ sensitivity")
+                .iter()
+                .map(|value| value.to_bits())
+                .collect()
+        };
+        let (one, eight) = (sensitivity(1), sensitivity(8));
+        let moved = one.iter().zip(&eight).filter(|(a, b)| a != b).count();
+        assert_eq!(moved, 0, "{moved} of {} entries depend on the threads", one.len());
+    }
 }

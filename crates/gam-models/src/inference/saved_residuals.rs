@@ -31,11 +31,11 @@ pub fn saved_model_residuals(
     data: &EncodedDataset,
     kind: ResidualKind,
 ) -> Result<Array1<f64>, String> {
-    if model.spline_scan.is_some() || model.residual_cascade.is_some() {
+    if model.residual_cascade.is_some() {
         return Err(
-            "residuals are defined for coefficient-basis fits; this model was fit by the O(n) \
-             spline scan or the residual cascade, which carry no coefficient vector to \
-             evaluate the linear predictor at"
+            "residuals are defined for coefficient-basis fits; this model was fit by the \
+             residual cascade, which carries no coefficient vector to evaluate the linear \
+             predictor at"
                 .to_string(),
         );
     }

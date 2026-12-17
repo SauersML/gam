@@ -259,3 +259,59 @@ fn one_sided_zero_anchor_survives_freeze_without_reintroducing_an_intercept() {
         );
     }
 }
+
+/// Two causes with the same hazard, `log H(t | x) = -0.7 + 1.3 log(t / 2) + 0.8 x`, and
+/// the fixed part of an anchored smooth as the column `lift`.
+fn competing_risks_data(lift: Option<&Array1<f64>>) -> EncodedDataset {
+    let n = 240;
+    let mut state = 2297_u64;
+    let mut unit = move || {
+        ((gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let rows = (0..n)
+        .map(|row| {
+            let x = row as f64 / (n - 1) as f64;
+            let mut time =
+                || 2.0 * (-unit().ln() / (0.8 * x - 0.7).exp()).powf(1.0 / 1.3);
+            let times = [6.0, time(), time()];
+            let cause = (0..3).min_by(|&a, &b| times[a].total_cmp(&times[b])).expect("a cause");
+            let lift = lift.map_or(0.0, |lift| lift[row]);
+            let fields = [x, times[cause], cause as f64, lift];
+            StringRecord::from(fields.map(|value| format!("{value:.17e}")).to_vec())
+        })
+        .collect();
+    let headers = ["x", "time", "cause", "lift"].map(str::to_string).to_vec();
+    encode_recordswith_inferred_schema(headers, rows).expect("encode the competing-risks fixture")
+}
+
+/// An anchor at -0.7 is the anchor at 0 plus a fixed function of `x`, so the two fits
+/// below are one model.
+#[test]
+fn a_competing_risks_fit_carries_the_fixed_part_of_an_anchored_smooth() {
+    let fit = |data: &EncodedDataset, anchor: &str, offset: Option<&str>| {
+        let config = FitConfig {
+            offset_column: offset.map(str::to_string),
+            ..FitConfig::default()
+        };
+        let formula = format!("Surv(time, cause) ~ s(x, k=6, bc_left=anchored, anchor_left={anchor})");
+        match fit_from_formula(&formula, data, &config) {
+            Ok(FitResult::SurvivalTransformation(fit)) => fit,
+            Ok(_) => panic!("expected a survival transformation fit"),
+            Err(error) => panic!("the fit anchored at {anchor} failed: {error}"),
+        }
+    };
+    let data = competing_risks_data(None);
+    let anchored = fit(&data, "-0.7", None);
+    let lift = build_term_collection_design(data.values.view(), &anchored.resolvedspec)
+        .expect("replay the anchored design")
+        .affine_offset;
+    assert!((lift[0] + 0.7).abs() < 1e-10, "the smooth is anchored at -0.7, not {}", lift[0]);
+
+    let shifted = fit(&competing_risks_data(Some(&lift)), "0", Some("lift"));
+    let (a, b) = (&anchored.fit.beta, &shifted.fit.beta);
+    assert_eq!(a.len(), b.len());
+    let size = b.iter().fold(0.0_f64, |top, value| top.max(value.abs()));
+    let gap = (a - b).iter().fold(0.0_f64, |top, value| top.max(value.abs()));
+    eprintln!("[anchored competing risks] largest coefficient {size:.4}, gap {gap:.3e}");
+    assert!(gap <= 1e-6 * size, "the same model twice differs by {gap:e} of {size:e}: {a} {b}");
+}

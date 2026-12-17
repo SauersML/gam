@@ -1,7 +1,5 @@
-//! The `WorkingModel` / `WorkingLikelihood` trait surface plus the shared
-//! working-buffer machinery: candidate-screen results, the accepted-state cache
-//! key, and the contiguous mu/weights/z and Newton-derivative buffer slices that
-//! every per-family working-state writer routes through.
+//! The [`WorkingModel`] trait, trial evaluations, the accepted-state
+//! cache key, and the caller-owned derivative buffers of a working state.
 
 use super::*;
 
@@ -24,25 +22,26 @@ pub trait WorkingModel {
         self.update_with_curvature(beta, curvature)
     }
 
-    fn screen_candidate(
+    /// Evaluate a trial point. A model that can stop once the objective is known
+    /// returns `CandidateEvaluation::Rows`; the step search then either drops the
+    /// trial or hands it to [`Self::complete_candidate`].
+    fn evaluate_candidate(
         &mut self,
         beta: &Coefficients,
-        arr: &Array1<f64>,
-        current_eta: &LinearPredictor,
         curvature: HessianCurvatureKind,
     ) -> Result<CandidateEvaluation, EstimationError> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        // A screen is defined relative to the accepted linear predictor it
-        // steps away from. This default impl re-runs a full update rather than
-        // stepping η itself, so it would otherwise be the one path that accepts
-        // a corrupt base η silently; refuse it here instead.
-        if !current_eta.as_ref().iter().all(|v| v.is_finite()) {
-            crate::bail_invalid_estim!(
-                "PIRLS candidate screen requires a finite current linear predictor"
-            );
-        }
         self.update_candidate(beta, curvature)
             .map(CandidateEvaluation::Full)
+    }
+
+    /// Assemble the state of the trial point `evaluate_candidate` was last called
+    /// at, from the row quantities that call left in the model.
+    fn complete_candidate(
+        &mut self,
+        beta: &Coefficients,
+        curvature: HessianCurvatureKind,
+    ) -> Result<WorkingState, EstimationError> {
+        self.update_with_curvature(beta, curvature)
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
@@ -146,7 +145,7 @@ pub trait WorkingModel {
     }
 
     /// Dispersion factor `k` the inner working weight carries but the reported
-    /// deviance (`state.deviance` / `CandidateScreen::deviance`) does not, so the
+    /// deviance (`state.deviance` / `CandidateRows::deviance`) does not, so the
     /// LM gain-ratio / stall-detection objective must be
     /// `½(k·deviance + penalty)`
     /// to stay consistent with the `k`-scaled gradient and Hessian the step is
@@ -158,20 +157,18 @@ pub trait WorkingModel {
     }
 }
 
-/// Result of a cheap LM-candidate screen: penalized objective + arithmetic
-/// finiteness, without the gradient/Hessian needed for an accepted step.
-#[derive(Debug, Clone)]
-pub struct CandidateScreen {
+/// The objective of a trial point whose gradient and Hessian are not assembled.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CandidateRows {
     pub deviance: f64,
+    pub log_likelihood: f64,
     pub penalty_term: f64,
     pub arithmetic_finite: bool,
 }
 
-/// Outcome of `WorkingModel::screen_candidate`: either a cheap screen result
-/// (LM loop must upgrade with `update_with_curvature` on acceptance) or the
-/// full state when screening was not applicable.
+/// Outcome of [`WorkingModel::evaluate_candidate`].
 pub enum CandidateEvaluation {
-    Screen(CandidateScreen),
+    Rows(CandidateRows),
     Full(WorkingState),
 }
 
@@ -184,7 +181,7 @@ impl CandidateEvaluation {
     #[inline]
     pub(crate) fn penalized_objective(&self, firth_bias_reduction: bool, dev_scale: f64) -> f64 {
         match self {
-            Self::Screen(s) => 0.5 * (dev_scale * s.deviance + s.penalty_term),
+            Self::Rows(rows) => 0.5 * (dev_scale * rows.deviance + rows.penalty_term),
             Self::Full(state) => {
                 let mut value = 0.5 * (dev_scale * state.deviance + state.penalty_term);
                 if firth_bias_reduction && let Some(j) = state.jeffreys_logdet() {
@@ -198,16 +195,8 @@ impl CandidateEvaluation {
     #[inline]
     pub(crate) fn arithmetic_finite(&self) -> bool {
         match self {
-            Self::Screen(s) => s.arithmetic_finite,
+            Self::Rows(rows) => rows.arithmetic_finite,
             Self::Full(state) => state.gradient.iter().all(|g| g.is_finite()),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn into_full(self) -> Option<WorkingState> {
-        match self {
-            Self::Full(state) => Some(state),
-            Self::Screen(_) => None,
         }
     }
 }
@@ -255,317 +244,4 @@ pub(crate) struct WorkingDerivativeBuffersMut<'a> {
     pub(crate) dmu_deta: &'a mut Array1<f64>,
     pub(crate) d2mu_deta2: &'a mut Array1<f64>,
     pub(crate) d3mu_deta3: &'a mut Array1<f64>,
-}
-
-/// Contiguous mutable views of the three core working buffers (`mu`, `weights`,
-/// `z`) shared by every PIRLS working-state writer.
-pub(super) struct WorkingSlices<'a> {
-    pub mu: &'a mut [f64],
-    pub weights: &'a mut [f64],
-    pub z: &'a mut [f64],
-}
-
-/// Contiguous mutable views of the Newton derivative/curvature buffers
-/// (`c`, `d`, `dmu/deta` jet) shared by the full-derivative PIRLS writers.
-pub(super) struct WorkingDerivSlices<'a> {
-    pub c: &'a mut [f64],
-    pub d: &'a mut [f64],
-    pub dmu: &'a mut [f64],
-    pub d2: &'a mut [f64],
-    pub d3: &'a mut [f64],
-}
-
-/// Canonical "contiguous-or-panic" unpacking of the three core working buffers.
-///
-/// Single source of truth for the contiguity contract and panic messages that
-/// every working-state writer relies on; every writer routes through this.
-#[inline]
-pub(super) fn working_slices<'a>(
-    mu: &'a mut Array1<f64>,
-    weights: &'a mut Array1<f64>,
-    z: &'a mut Array1<f64>,
-) -> WorkingSlices<'a> {
-    WorkingSlices {
-        mu: mu.as_slice_mut().expect("mu must be contiguous"),
-        weights: weights.as_slice_mut().expect("weights must be contiguous"),
-        z: z.as_slice_mut().expect("z must be contiguous"),
-    }
-}
-
-/// Canonical "contiguous-or-panic" unpacking of the Newton derivative buffers.
-///
-/// Single source of truth for the contiguity contract and panic messages of the
-/// `c`/`d`/`dmu`/`d2`/`d3` curvature buffers; every full-derivative writer routes
-/// through this.
-#[inline]
-pub(super) fn working_deriv_slices<'a>(
-    derivs: &'a mut WorkingDerivativeBuffersMut<'_>,
-) -> WorkingDerivSlices<'a> {
-    WorkingDerivSlices {
-        c: derivs.c.as_slice_mut().expect("c must be contiguous"),
-        d: derivs.d.as_slice_mut().expect("d must be contiguous"),
-        dmu: derivs
-            .dmu_deta
-            .as_slice_mut()
-            .expect("dmu_deta must be contiguous"),
-        d2: derivs
-            .d2mu_deta2
-            .as_slice_mut()
-            .expect("d2mu_deta2 must be contiguous"),
-        d3: derivs
-            .d3mu_deta3
-            .as_slice_mut()
-            .expect("d3mu_deta3 must be contiguous"),
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct WorkingBernoulliGeometry {
-    pub(crate) mu: f64,
-    pub(crate) weight: f64,
-    pub(crate) z: f64,
-    pub(crate) c: f64,
-    pub(crate) d: f64,
-}
-
-/// Shared likelihood interface used by PIRLS working updates.
-///
-/// This keeps the update/deviance math in one place so engine-level likelihoods
-/// and higher-level wrappers (custom family, GAMLSS warm starts) can share a
-/// consistent implementation.
-pub(crate) trait WorkingLikelihood {
-    fn irls_update(
-        &self,
-        y: ArrayView1<f64>,
-        eta: &Array1<f64>,
-        priorweights: ArrayView1<f64>,
-        mu: &mut Array1<f64>,
-        weights: &mut Array1<f64>,
-        z: &mut Array1<f64>,
-        derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-    ) -> Result<(), EstimationError>;
-
-    fn loglik_deviance(
-        &self,
-        y: ArrayView1<f64>,
-        eta: &Array1<f64>,
-        inverse_link: &InverseLink,
-        priorweights: ArrayView1<f64>,
-    ) -> Result<f64, EstimationError>;
-}
-
-impl WorkingLikelihood for GlmLikelihoodSpec {
-    fn irls_update(
-        &self,
-        y: ArrayView1<f64>,
-        eta: &Array1<f64>,
-        priorweights: ArrayView1<f64>,
-        mu: &mut Array1<f64>,
-        weights: &mut Array1<f64>,
-        z: &mut Array1<f64>,
-        derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-    ) -> Result<(), EstimationError> {
-        if let Some(cell) = self.spec.generic_edm_cell() {
-            return write_generic_edm_working_state(
-                cell,
-                fixed_glm_dispersion(self)?,
-                y,
-                eta,
-                priorweights,
-                mu,
-                weights,
-                z,
-                derivatives,
-            );
-        }
-        match (&self.spec.response, &self.spec.link) {
-            (ResponseFamily::Binomial, link) => {
-                if matches!(link, InverseLink::Mixture(_)) {
-                    crate::bail_invalid_estim!(
-                        "BinomialMixture IRLS update requires explicit mixture link state"
-                            .to_string(),
-                    );
-                }
-                update_glmvectors(
-                    y,
-                    eta,
-                    &self.spec.link,
-                    priorweights,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )?;
-                Ok(())
-            }
-            (
-                ResponseFamily::Gaussian | ResponseFamily::Gamma | ResponseFamily::InverseGaussian,
-                link,
-            ) if reciprocal_power_link(link).is_some() => {
-                let (standard, exponent) =
-                    reciprocal_power_link(link).expect("guarded by reciprocal_power_link");
-                let family = match self.spec.response {
-                    ResponseFamily::Gaussian => PowerVarianceEdm::Gaussian,
-                    ResponseFamily::Gamma => PowerVarianceEdm::Gamma,
-                    _ => PowerVarianceEdm::InverseGaussian,
-                };
-                write_reciprocal_link_working_state(
-                    family,
-                    standard,
-                    exponent,
-                    fixed_glm_dispersion(self)?,
-                    y,
-                    eta,
-                    priorweights,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )
-            }
-            (ResponseFamily::InverseGaussian, _) => write_inverse_gaussian_log_working_state(
-                y,
-                eta,
-                priorweights,
-                fixed_glm_dispersion(self)?,
-                mu,
-                weights,
-                z,
-                derivatives,
-            ),
-            (ResponseFamily::Gaussian, _) => {
-                let resolved_scale = self
-                    .resolved_scale()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                update_glmvectors(
-                    y,
-                    eta,
-                    &InverseLink::Standard(StandardLink::Identity),
-                    priorweights,
-                    mu,
-                    weights,
-                    z,
-                    None,
-                )?;
-                // For Gaussian identity, the canonical IRLS working weight is
-                //     w_i = prior_i * (dmu/deta)^2 / Var(Y_i | mu_i) = prior_i / phi.
-                // When the scale metadata explicitly fixes phi (rather than
-                // profiling sigma out), the working weights must include 1/phi
-                // so that PIRLS minimises the scaled deviance / scaled negative
-                // log-likelihood that the calibrator and downstream variance
-                // calculations expect. `ProfiledGaussian` returns `None` here,
-                // preserving the historical "weights == prior" behaviour for
-                // the default profiled case.
-                if let gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi } = resolved_scale
-                {
-                    let phi = phi.value();
-                    if phi != 1.0 {
-                        let inv_phi = 1.0 / phi;
-                        if !(inv_phi.is_finite() && inv_phi > 0.0) {
-                            crate::bail_invalid_estim!(
-                                "Gaussian reciprocal dispersion is not representable for phi={phi}: {inv_phi:?}"
-                            );
-                        }
-                        weights.mapv_inplace(|w| w * inv_phi);
-                    }
-                }
-                Ok(())
-            }
-            (ResponseFamily::Poisson, _) => {
-                write_poisson_log_working_state(y, eta, priorweights, mu, weights, z, derivatives)
-            }
-            (ResponseFamily::Tweedie { p }, _) => {
-                let p = *p;
-                write_tweedie_log_working_state(
-                    y,
-                    eta,
-                    priorweights,
-                    p,
-                    self.resolved_tweedie_phi()
-                        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )?;
-                Ok(())
-            }
-            (ResponseFamily::NegativeBinomial { .. }, _) => {
-                let theta = self
-                    .resolved_negbin_theta()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                write_negative_binomial_log_working_state(
-                    y,
-                    eta,
-                    priorweights,
-                    theta,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )?;
-                Ok(())
-            }
-            (ResponseFamily::Beta { .. }, _) => {
-                let phi = self
-                    .resolved_beta_precision()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                write_beta_logit_working_state(
-                    y,
-                    eta,
-                    priorweights,
-                    phi,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )?;
-                Ok(())
-            }
-            (ResponseFamily::Gamma, _) => {
-                let shape = self
-                    .resolved_gamma_shape()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                write_gamma_log_working_state(
-                    y,
-                    eta,
-                    priorweights,
-                    shape,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )
-            }
-            (ResponseFamily::StudentT { .. }, _) => {
-                let scale = StudentTScale::from_likelihood(self)?;
-                write_student_t_working_state(
-                    y,
-                    eta,
-                    priorweights,
-                    &scale,
-                    mu,
-                    weights,
-                    z,
-                    derivatives,
-                )
-            }
-            (ResponseFamily::RoystonParmar, _) => Err(EstimationError::InvalidInput(
-                "RoystonParmar is survival-specific and not a GLM IRLS family".to_string(),
-            )),
-        }
-    }
-
-    fn loglik_deviance(
-        &self,
-        y: ArrayView1<f64>,
-        eta: &Array1<f64>,
-        inverse_link: &InverseLink,
-        priorweights: ArrayView1<f64>,
-    ) -> Result<f64, EstimationError> {
-        if matches!(self.spec.response, ResponseFamily::Tweedie { .. }) {
-            validate_tweedie_responses(&y, &priorweights)?;
-        }
-        calculate_deviance_from_eta(y, eta, self, inverse_link, priorweights)
-    }
 }

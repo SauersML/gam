@@ -28,35 +28,18 @@ macro_rules! bail_invalid_estim {
     };
 }
 
-#[macro_export]
-macro_rules! gpu_bail {
-    ($($arg:tt)*) => {
-        return ::std::result::Result::Err(gam_gpu::gpu_error::GpuError::DriverCallFailed {
-            reason: ::std::format!($($arg)*),
-        })
-    };
-}
-
-pub mod analytic_penalties;
 pub mod basis;
 pub mod chunked_kernel_design;
 pub mod construction;
-pub mod decoders;
-pub mod dictionary;
 pub mod fit_notes;
-pub mod grid_spline_2d;
 pub mod inference;
 mod isotropic_scale;
-pub mod latent;
 pub mod penalty_spec;
 mod removed_spellings;
 pub mod smooth;
-pub mod smooth_overrides;
-pub mod structure;
+pub mod smooth_descriptor;
 pub mod term_builder;
-
-#[path = "smooth/torch_dispatch.rs"]
-pub mod torch_dispatch;
+pub mod topology;
 
 pub mod terms {
     pub use crate::*;
@@ -69,15 +52,3 @@ pub use fit_notes::{FitNoteSink, FitNotes};
 pub use isotropic_scale::{IsotropicScale, IsotropicScaleError, OriginalUnits, StandardizedUnits};
 pub use penalty_spec::{PenaltySpec, validate_penalty_spec_shape};
 
-pub use analytic_penalties::{
-    ARDPenalty, AnalyticPenalty, AnalyticPenaltyKind, AnalyticPenaltyRegistry,
-    BlockOrthogonalityPenalty, BlockSparsityPenalty, DecoderIncoherencePenalty, DifferenceOpKind,
-    EdgeRestriction, HarmonicRoughnessPenalty, IsometryEvaluationOrder, IsometryPenalty,
-    IsometryReference, IvaeRidgeMeanGauge, MechanismSparsityPenalty, NestedPrefixPenalty,
-    NuclearNormPenalty, OrderedBetaBernoulliHessianDiagThirdChannels, OrderedBetaBernoulliPenalty,
-    OrthogonalityPenalty, ParametricRowPrecisionPriorPenalty, PenaltyConcavity, PenaltyTier,
-    PsiSlice, RhoCoordinateKind, RowPrecisionPriorPenalty, ScadMcpPenalty,
-    ShapeMonotonicityPenalty,
-    SheafConsistencyPenalty, SmoothThresholdPenalty, SoftmaxAssignmentSparsityPenalty,
-    SparsityKind, SparsityPenalty, TopKActivationPenalty, TotalVariationPenalty, WeightField,
-};

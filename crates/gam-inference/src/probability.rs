@@ -1,4 +1,6 @@
 use gam_math::probability::{beta_quantile, is_binomial_trial_count};
+use gam_math::special::stirling_gap;
+use beta_binomial::SuccessLaw;
 use statrs::function::beta::beta_reg;
 
 /// Standard normal PDF φ(x).  Implementation lives in `gam-math`; re-exported
@@ -74,10 +76,12 @@ pub use gam_math::probability::normal_logsf;
 /// existing callers.
 pub use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 
-/// Standard normal quantile Φ⁻¹(p) using Acklam's rational approximation.
+/// Standard normal quantile Φ⁻¹(p).
 /// Implementation lives in `gam-math`; re-exported to keep
 /// `crate::probability::standard_normal_quantile` resolving for all existing callers.
 pub use gam_math::probability::standard_normal_quantile;
+
+mod beta_binomial;
 
 /// The regularized incomplete gamma pair and its inverse live in `gam-math`,
 /// beside the chi-square tails built on them.
@@ -310,11 +314,24 @@ pub fn inverse_gaussian_moment_matched_interval(
 /// (`Var = μ + μ²/θ`) at the integer count `k ≥ 0`:
 /// `P(Y ≤ k) = I_{θ/(θ+μ)}(θ, k+1)`, the regularized incomplete beta. Increasing
 /// in `k`; `P(Y ≤ 0) = (θ/(θ+μ))^θ` is the zero mass.
-#[inline]
-fn negative_binomial_cdf_at(k: f64, theta: f64, prob: f64) -> f64 {
-    // `prob ∈ (0, 1)`; `beta_reg` requires its last argument in [0, 1].
-    beta_reg(theta, k + 1.0, prob.clamp(0.0, 1.0))
+fn negative_binomial_cdf_at(k: f64, mu: f64, theta: f64) -> f64 {
+    let (small, large) = (theta.min(k + 1.0), theta.max(k + 1.0));
+    if small > CONTINUED_FRACTION_SMALL_SHAPE || large > CONTINUED_FRACTION_LARGE_SHAPE {
+        beta_binomial::negative_binomial_cdf(k, mu, theta)
+    } else {
+        beta_reg(theta, k + 1.0, theta / (theta + mu))
+    }
 }
+
+/// `beta_reg` ends its continued fraction after 140 steps. It needs about 80 when
+/// the smaller shape is this, and more than 500 at a million, where it is wrong by
+/// a percent.
+const CONTINUED_FRACTION_SMALL_SHAPE: f64 = 1.0e3;
+
+/// `beta_reg`'s front factor is the exponential of a difference of log-gammas, each
+/// about `x ln x` at the larger shape `x`. Their rounding is a relative `1e-9` at
+/// this shape, `1e-3` at `1e12` and several units at `1e15`.
+const CONTINUED_FRACTION_LARGE_SHAPE: f64 = 1.0e6;
 
 /// `2⁵³`, the magnitude below which every integer is representable as an `f64`.
 const EXACT_INTEGER_LIMIT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
@@ -405,8 +422,7 @@ pub(crate) fn negative_binomial_quantile(p: f64, mu: f64, theta: f64) -> f64 {
     if mu == 0.0 {
         return 0.0;
     }
-    let prob = theta / (theta + mu); // P(success) ∈ (0, 1); mean = θ(1−prob)/prob = μ
-    let cdf = |k: f64| negative_binomial_cdf_at(k, theta, prob);
+    let cdf = |k: f64| negative_binomial_cdf_at(k, mu, theta);
 
     // The zero atom already covers the requested lower-tail mass on low-mean
     // counts (the common right-skewed case), so short-circuit before bracketing.
@@ -426,65 +442,10 @@ pub(crate) fn negative_binomial_quantile(p: f64, mu: f64, theta: f64) -> f64 {
     count_quantile_bracket_bisect(&cdf, seed, p)
 }
 
-/// Equal-tailed predictive interval for a Negative-Binomial count response whose
-/// conditional law has mean `mu > 0` and dispersion `theta > 0`, widened for
-/// estimation uncertainty to a total predictive variance `total_var`
-/// (estimation + observation noise). Returns the pair of integer NB quantiles at
-/// lower-tail probabilities `p_lo < p_hi` — the skew-correct, zero-atom-aware
-/// replacement for a symmetric `mu ± z·σ` band, which on right-skewed counts
-/// sits below the true upper quantile and under-covers the upper tail (#1193).
-///
-/// Estimation uncertainty is folded in through an *effective dispersion*: an NB
-/// with mean `μ` has variance `μ + μ²/θ`, so the `θ_eff` matching the inflated
-/// total variance solves `μ + μ²/θ_eff = total_var`, i.e.
-/// `θ_eff = μ² / (total_var − μ)`. When estimation uncertainty vanishes
-/// (`total_var → μ + μ²/θ`) this is *exact*: `θ_eff → θ`, recovering the
-/// conditional `NB(μ, θ)`. With nonzero estimation variance `θ_eff < θ` widens
-/// the band — the minimal skew-correct widening that stays inside the NB family.
-///
-/// Returns `None` for degenerate inputs (non-positive mean / variance,
-/// non-finite), or a numerically mis-ordered pair, in which case the caller
-/// falls back to the symmetric edges.
-pub fn negative_binomial_moment_matched_interval(
-    mu: f64,
-    theta: f64,
-    total_var: f64,
-    p_lo: f64,
-    p_hi: f64,
-) -> Option<(f64, f64)> {
-    if let Some(band) = zero_point_mass(mu, total_var) {
-        return Some(band);
-    }
-    CountPredictive::negative_binomial(mu, theta, total_var)?.band(p_lo, p_hi)
-}
-
-/// Mass the Negative-Binomial predictive of
-/// [`negative_binomial_moment_matched_interval`] — the same law, with the same
-/// effective dispersion — puts on the integer set `{lower, …, upper}`.
-///
-/// A discrete law's quantile set cannot carry an arbitrary mass: the band read at
-/// tail masses `p_lo < p_hi` carries `F(upper) − F(lower − 1) ≥ p_hi − p_lo`, the
-/// excess being the atoms at its edges. That excess is the coverage the band
-/// promises, so a coverage audit targets this content rather than `p_hi − p_lo`.
-/// `None` for the moments the interval also refuses.
-pub fn negative_binomial_moment_matched_content(
-    mu: f64,
-    theta: f64,
-    total_var: f64,
-    lower: f64,
-    upper: f64,
-) -> Option<f64> {
-    if let Some(content) = zero_point_mass_content(mu, total_var, lower, upper) {
-        return Some(content);
-    }
-    Some(CountPredictive::negative_binomial(mu, theta, total_var)?.content(lower, upper))
-}
-
 /// The moment-matched count predictive a count band and its content are both read
-/// from: the exact conditional Poisson, or the Gamma–Poisson Negative-Binomial
-/// whose dispersion carries the estimation variance. One constructor per family
-/// fixes the law, so the edges and the mass reported for them cannot come from
-/// two different laws.
+/// from: the exact conditional Poisson, or the Negative-Binomial that carries the
+/// excess variance. One constructor fixes the law, so the edges and the mass
+/// reported for them cannot come from two different laws.
 #[derive(Clone, Copy, Debug)]
 enum CountPredictive {
     Poisson { mu: f64 },
@@ -492,38 +453,10 @@ enum CountPredictive {
 }
 
 impl CountPredictive {
-    /// Negative-Binomial predictive with mean `mu` and total variance `total_var`:
-    /// the effective dispersion `θ_eff = μ²/(total_var − μ)` matches the inflated
-    /// variance (see [`negative_binomial_moment_matched_interval`]).
-    fn negative_binomial(mu: f64, theta: f64, total_var: f64) -> Option<Self> {
-        if !(mu.is_finite()
-            && mu > 0.0
-            && theta.is_finite()
-            && theta > 0.0
-            && total_var.is_finite()
-            && total_var > 0.0)
-        {
-            return None;
-        }
-        // `total_var = SE(μ̂)² + (μ + μ²/θ) > μ` always, so the excess is positive;
-        // fall back to the nominal dispersion only if a degenerate caller breaks it.
-        let excess = total_var - mu;
-        let theta_eff = if excess > 0.0 {
-            mu * mu / excess
-        } else {
-            theta
-        };
-        Some(Self::NegativeBinomial {
-            mu,
-            theta: theta_eff,
-        })
-    }
-
-    /// Poisson-response predictive with mean `mu` and total variance
-    /// `total_var ≥ μ`: the Gamma–Poisson NB carrying the excess, or the exact
-    /// Poisson once that excess is below what the NB can resolve (see
-    /// [`poisson_moment_matched_interval`]).
-    fn poisson(mu: f64, total_var: f64) -> Option<Self> {
+    /// Count predictive with mean `mu` and total variance `total_var ≥ μ`: the
+    /// Gamma–Poisson NB carrying the excess, or the exact
+    /// Poisson when there is none (see [`poisson_moment_matched_interval`]).
+    fn new(mu: f64, total_var: f64) -> Option<Self> {
         if !(mu.is_finite() && mu > 0.0 && total_var.is_finite() && total_var > 0.0) {
             return None;
         }
@@ -535,26 +468,11 @@ impl CountPredictive {
         if excess < 0.0 {
             return None;
         }
-        // The NB surrogate reaches the conditional Poisson only through
-        // `prob = θ/(θ+μ)`, and the incomplete beta `I_prob(θ, k+1)` behind
-        // `negative_binomial_quantile` forms its complement `μ/(θ+μ)` by rounding,
-        // so the NB CDF carries relative error ~`u·θ/μ` while the widening it adds
-        // is ~`μ/θ`. The two cross at `θ = μ/√u`: past it the exact Poisson
-        // quantile is the more accurate one, below it the NB widening is genuine
-        // (#2469).
-        let poisson_limit = mu / gam_linalg::roundoff::UNIT_ROUNDOFF.sqrt();
-        let theta_eff = if excess > 0.0 {
-            mu * mu / excess
+        let theta = mu * mu / excess;
+        Some(if theta.is_finite() {
+            Self::NegativeBinomial { mu, theta }
         } else {
-            f64::INFINITY
-        };
-        Some(if theta_eff > poisson_limit {
             Self::Poisson { mu }
-        } else {
-            Self::NegativeBinomial {
-                mu,
-                theta: theta_eff,
-            }
         })
     }
 
@@ -572,9 +490,7 @@ impl CountPredictive {
         }
         match self {
             Self::Poisson { mu } => poisson_cdf_at(k, mu),
-            Self::NegativeBinomial { mu, theta } => {
-                negative_binomial_cdf_at(k, theta, theta / (theta + mu))
-            }
+            Self::NegativeBinomial { mu, theta } => negative_binomial_cdf_at(k, mu, theta),
         }
     }
 
@@ -659,8 +575,10 @@ pub(crate) fn poisson_quantile(p: f64, mu: f64) -> f64 {
 /// observation noise). Returns the pair of integer quantiles at lower-tail
 /// probabilities `p_lo < p_hi` — the skew-correct, zero-atom-aware replacement
 /// for a symmetric `mu ± z·σ` band, which on low-rate counts sits below the true
-/// upper quantile and under-covers the upper tail (the #817 defect, Poisson
-/// sibling of #1193).
+/// upper quantile and under-covers the upper tail (#817, #1193).
+///
+/// A Negative-Binomial response has variance `μ + μ²/θ`, so it is the same law: its
+/// `total_var` recovers `θ_eff = θ` exactly without estimation uncertainty.
 ///
 /// A pure Poisson has no free dispersion parameter to absorb estimation
 /// uncertainty, so the widening is carried by the *conjugate over-dispersed count
@@ -668,12 +586,9 @@ pub(crate) fn poisson_quantile(p: f64, mu: f64) -> f64 {
 /// uncertainty with mean `μ` and variance `SE(μ̂)² = total_var − μ`, the posterior
 /// predictive for a *new* Poisson draw is exactly a Negative-Binomial — the
 /// Gamma–Poisson mixture — with mean `μ` and dispersion `θ_eff = μ² / (total_var − μ)`
-/// (matching the inflated variance `μ + μ²/θ_eff = total_var`). As estimation
-/// uncertainty vanishes (`total_var → μ`, `θ_eff → ∞`) the NB collapses to the
-/// *exact* conditional Poisson, which is then used directly — both because it is
-/// the correct limit and because an NB with `θ → ∞` is numerically degenerate.
-/// The two regimes agree (both are integer quantiles that coincide once `θ_eff`
-/// is large), so the switch introduces no discontinuity in the emitted edge.
+/// (matching the inflated variance `μ + μ²/θ_eff = total_var`). Without estimation
+/// uncertainty (`total_var = μ`) `θ_eff` is infinite and the law is the exact
+/// conditional Poisson, which the NB approaches at a distance of about `μ/θ_eff`.
 ///
 /// Returns `None` for degenerate inputs (non-positive mean, non-finite, or a
 /// total variance below the Poisson floor `μ`), or a numerically mis-ordered
@@ -687,14 +602,16 @@ pub fn poisson_moment_matched_interval(
     if let Some(band) = zero_point_mass(mu, total_var) {
         return Some(band);
     }
-    CountPredictive::poisson(mu, total_var)?.band(p_lo, p_hi)
+    CountPredictive::new(mu, total_var)?.band(p_lo, p_hi)
 }
 
 /// Mass the count predictive of [`poisson_moment_matched_interval`] — the same
-/// law, in the same regime — puts on the integer set `{lower, …, upper}`: at
-/// least the `p_hi − p_lo` the band was read at, by the atoms at its edges (see
-/// [`negative_binomial_moment_matched_content`]). `None` for the moments the
-/// interval also refuses.
+/// law, in the same regime — puts on the integer set `{lower, …, upper}`.
+///
+/// A discrete law's quantile set cannot carry an arbitrary mass: it carries
+/// `F(upper) − F(lower − 1) ≥ p_hi − p_lo`, the excess being the atoms at its
+/// edges. That is the coverage the band promises, so a coverage audit targets it
+/// rather than `p_hi − p_lo`. `None` for the moments the interval also refuses.
 pub fn poisson_moment_matched_content(
     mu: f64,
     total_var: f64,
@@ -704,7 +621,7 @@ pub fn poisson_moment_matched_content(
     if let Some(content) = zero_point_mass_content(mu, total_var, lower, upper) {
         return Some(content);
     }
-    Some(CountPredictive::poisson(mu, total_var)?.content(lower, upper))
+    Some(CountPredictive::new(mu, total_var)?.content(lower, upper))
 }
 
 /// Equal-tailed predictive interval for the observed proportion `K/m` of a new
@@ -724,21 +641,15 @@ pub fn poisson_moment_matched_content(
 /// `Binomial(m, μ)`, and with `m = 1` it is `Bernoulli(μ)` for every `v`,
 /// because a single trial sees only the mean of `p`.
 ///
-/// The beta-binomial CDF has no closed form, and its log pmf through log-gamma
-/// differences cancels catastrophically once the precision `a + b` is large, the
-/// regime of a well-determined `p`. The pmf is therefore walked in log space by
-/// its exact term ratios
-/// `pmf(k+1)/pmf(k) = (m−k)/(k+1) · (a+k)/(b+m−k−1)`, whose `a + b → ∞` limit
-/// is the binomial ratio `(m−k)/(k+1) · μ/(1−μ)`: an unnormalized sweep over
-/// `0..=m` gives the normalizing mass, an ascending sweep the lower edge and a
-/// descending sweep the upper edge, each tail summed from its own end so neither
-/// is formed as a complement. The cost is `O(m)` per row.
+/// Rows of few trials are walked count by count (`walked_count_band`); past
+/// `WALKED_TRIALS` the tails come from a sum whose length does not depend on
+/// `m` (`beta_binomial::count_band`). Both give the same edges.
 ///
 /// Returns `None` when the inputs are not the moments of a probability (negative
 /// or non-finite, or a variance at or past the Bernoulli ceiling `μ(1−μ)`,
 /// which no Beta reaches), when `trials` is not an integer in `[1, 2⁵³]`, or when
-/// a term ratio leaves the finite positive range (a mean within underflow of a
-/// support edge while the other side carries mass).
+/// a tail does not evaluate (a mean within underflow of a support edge while the
+/// other side carries mass).
 pub fn binomial_proportion_interval(
     mu: f64,
     complement: f64,
@@ -769,19 +680,46 @@ pub fn binomial_proportion_interval(
     if complement == 0.0 {
         return Some((1.0, 1.0));
     }
-    let m = trials;
-    // Beta shapes of the posterior of `p`; `None` is the exact binomial, the
-    // `a + b → ∞` limit, which a variance too small to resolve against the
-    // Bernoulli ceiling also reaches.
-    let shapes = (mean_variance > 0.0)
-        .then(|| max_var / mean_variance - 1.0)
-        .filter(|precision| precision.is_finite())
-        .map(|precision| (mu * precision, complement * precision));
+    // The known `p` is the `a + b → ∞` limit, which a variance too small to
+    // resolve against the Bernoulli ceiling also reaches.
+    let precision = max_var / mean_variance - 1.0;
+    let law = if precision.is_finite() {
+        SuccessLaw::Beta { a: mu * precision, b: complement * precision }
+    } else {
+        SuccessLaw::Known { odds: mu / complement }
+    };
+    let (lower, upper) = if trials <= WALKED_TRIALS {
+        walked_count_band(trials, law, p_lo, p_hi)?
+    } else {
+        let variance = trials * (max_var + mean_variance * (trials - 1.0));
+        beta_binomial::count_band(trials, law, trials * mu, variance, p_lo, p_hi)?
+    };
+    (upper >= lower).then_some((lower / trials, upper / trials))
+}
+
+/// The most trials [`binomial_proportion_interval`] walks count by count. The sum of
+/// [`beta_binomial`] gives the same edges in the time of about 300 walked trials for
+/// a known `p`, and of up to 20 000 for a Beta with a shape under one. In between,
+/// neither route takes more than about eight times as long as the other would.
+const WALKED_TRIALS: f64 = 2048.0;
+
+/// Smallest `k` with `P(K ≤ k) ≥ p_lo` and smallest with `P(K > k) ≤ 1 − p_hi`,
+/// for a count of `m` trials, at `O(m)` cost.
+///
+/// The log pmf through log-gamma differences cancels catastrophically once the
+/// precision `a + b` is large, the regime of a well-determined `p`, so the pmf is
+/// walked in log space by its exact term ratios
+/// `pmf(k+1)/pmf(k) = (m−k)/(k+1) · (a+k)/(b+m−k−1)`, whose `a + b → ∞` limit
+/// is the binomial ratio `(m−k)/(k+1) · odds`: an unnormalized sweep over
+/// `0..=m` gives the normalizing mass, an ascending sweep the lower edge and a
+/// descending sweep the upper edge, each tail summed from its own end so neither
+/// is formed as a complement.
+fn walked_count_band(m: f64, law: SuccessLaw, p_lo: f64, p_hi: f64) -> Option<(f64, f64)> {
     let log_ratio = |k: f64| -> f64 {
         let counts = ((m - k) / (k + 1.0)).ln();
-        match shapes {
-            Some((a, b)) => counts + ((a + k) / (b + (m - k - 1.0))).ln(),
-            None => counts + (mu / complement).ln(),
+        match law {
+            SuccessLaw::Beta { a, b } => counts + ((a + k) / (b + (m - k - 1.0))).ln(),
+            SuccessLaw::Known { odds } => counts + odds.ln(),
         }
     };
 
@@ -842,7 +780,7 @@ pub fn binomial_proportion_interval(
             k -= 1.0;
         }
     };
-    (upper >= lower).then_some((lower / m, upper / m))
+    Some((lower, upper))
 }
 
 /// CDF of a Tweedie compound Poisson–Gamma response (power `1 < p < 2`) with
@@ -853,49 +791,55 @@ pub fn binomial_proportion_interval(
 /// Gamma jump shape `α = (2−p)/(p−1)` and scale `γ = φ(p−1)μ^{p−1}`, which
 /// reproduce `E[Y] = μ` and `Var(Y) = φμ^p`.
 ///
-/// The zero atom `e^{−λ}` is returned directly at `y = 0`. For `y > 0` the
-/// Poisson weights are accumulated in log-space and the series is truncated once
-/// the remaining Poisson mass beyond the current term is negligible — the Gamma
-/// CDF factor is ≤ 1, so the unsummed tail is bounded by the Poisson survival.
-#[inline]
+/// The sum starts at the most likely number of jumps and runs outwards. Both ways
+/// the Poisson weights fall by a ratio that keeps falling, so what is left is under
+/// a geometric series, and a side ends once that is under a rounding of the sum:
+/// after about `√λ` terms, not `λ`.
 fn tweedie_cdf_at(y: f64, mu: f64, phi: f64, power: f64) -> f64 {
     if !(y.is_finite() && y >= 0.0) {
         return f64::NAN;
     }
     let lambda = mu.powf(2.0 - power) / (phi * (2.0 - power));
+    if !lambda.is_finite() {
+        // Without dispersion the law is the point mass at its mean.
+        return if y >= mu { 1.0 } else { 0.0 };
+    }
     let alpha = (2.0 - power) / (power - 1.0);
     let scale = phi * (power - 1.0) * mu.powf(power - 1.0);
     let zero_mass = (-lambda).exp();
     if y <= 0.0 {
         return zero_mass;
     }
-    let x = y / scale; // unit-scale Gamma argument
-    // Poisson(k; λ) weights via a log-space recurrence: w_k = w_{k-1}·λ/k.
-    // Sum k ≥ 1 only; the k = 0 term contributes the zero atom (GammaCDF = 1 at
-    // any y > 0 for shape 0 is the degenerate point mass already in `zero_mass`).
-    let mut acc = zero_mass; // P(Y ≤ y) includes the no-jump mass (Y = 0 ≤ y)
-    let mut ln_w = -lambda; // ln Poisson(0; λ)
-    let mut remaining = 1.0 - zero_mass; // Poisson mass still unaccounted for (k ≥ 1)
-    // Magnitude sum of the running subtraction `(1 − e^{−λ}) − Σ w_k`.
-    let mut remaining_magnitude = remaining;
-    for k in 1_usize.. {
-        ln_w += lambda.ln() - (k as f64).ln();
-        let w = ln_w.exp();
-        remaining -= w;
-        remaining_magnitude += w;
-        // GammaCDF(y; kα, γ) = P(kα, y/γ) on the unit scale.
-        acc += w * regularized_lower_gamma(alpha * k as f64, x);
-        // Past the Poisson mode the weights decrease and the unsummed tail is at
-        // most the unaccounted mass; once that sits inside the rounding band of
-        // the subtraction producing it, the tail is indistinguishable from zero.
-        if k as f64 > lambda
-            && remaining
-                <= gam_linalg::roundoff::accumulation_growth(k + 1) * remaining_magnitude
-        {
+    let jumps_below = |k: f64| regularized_lower_gamma(alpha * k, y / scale);
+    let unit = gam_linalg::roundoff::UNIT_ROUNDOFF;
+    let mode = lambda.floor().max(1.0);
+    let at_mode =
+        (mode * (lambda / mode).ln() + (mode - lambda) + stirling_gap(mode) - mode.ln()).exp();
+    let mut mass = zero_mass;
+    let (mut k, mut weight) = (mode, at_mode);
+    loop {
+        // More jumps make a sum below `y` less likely, so the terms fall at least
+        // as fast as the weights.
+        let term = weight * jumps_below(k);
+        mass += term;
+        k += 1.0;
+        let ratio = lambda / k;
+        if term * ratio <= unit * mass * (1.0 - ratio) {
+            break;
+        }
+        weight *= ratio;
+    }
+    let (mut k, mut weight) = (mode, at_mode);
+    while k > 1.0 {
+        weight *= k / lambda;
+        k -= 1.0;
+        mass += weight * jumps_below(k);
+        let ratio = k / lambda;
+        if weight * ratio <= unit * mass * (1.0 - ratio) {
             break;
         }
     }
-    acc.clamp(0.0, 1.0)
+    mass.min(1.0)
 }
 
 /// Quantile (inverse CDF) of a Tweedie compound Poisson–Gamma response
@@ -1800,10 +1744,6 @@ mod tests {
             zero
         );
         assert_eq!(
-            negative_binomial_moment_matched_interval(0.0, 1.5, 0.0, 0.025, 0.975),
-            zero
-        );
-        assert_eq!(
             tweedie_moment_matched_interval(0.0, 1.0, 1.5, 0.0, 0.025, 0.975),
             zero
         );
@@ -1899,6 +1839,33 @@ mod tests {
         }
     }
 
+    /// `I_{1/2}(a, a) = 1/2` for every `a`.
+    #[test]
+    fn negative_binomial_cdf_holds_at_every_count() {
+        for theta in [5.0, 1.0e3, 2.0e3, 1.0e6, 1.0e8, 1.0e12] {
+            let half = negative_binomial_cdf_at(theta - 1.0, theta, theta);
+            assert!((half - 0.5).abs() < 1.0e-12, "θ = μ = k + 1 = {theta}: {half}");
+        }
+    }
+
+    /// `|NB − Poisson|` is at most about `μ/θ`, so at a large dispersion both laws have
+    /// the same distribution function to that size.
+    #[test]
+    fn negative_binomial_reaches_the_poisson_law_at_large_dispersion() {
+        for theta in [1.0e8, 1.0e12, 1.0e15] {
+            for mu in [3.0, 100.0] {
+                for k in [0.0, 2.0, 7.0, 81.0, 100.0, 120.0] {
+                    let got = negative_binomial_cdf_at(k, mu, theta);
+                    let want = poisson_cdf_at(k, mu);
+                    assert!(
+                        (got - want).abs() < mu / theta + 1.0e-12,
+                        "θ = {theta}, μ = {mu}, k = {k}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn negative_binomial_quantile_boundaries_and_degeneracy() {
         assert_eq!(negative_binomial_quantile(0.0, 2.0, 1.5), 0.0);
@@ -1919,46 +1886,15 @@ mod tests {
     }
 
     #[test]
-    fn negative_binomial_moment_matched_interval_is_exact_conditional_when_se_vanishes() {
+    fn count_interval_is_the_exact_negative_binomial_when_se_vanishes() {
         // SE(μ̂) = 0 ⇒ total_var = μ + μ²/θ ⇒ θ_eff = θ, recovering the exact
         // conditional NB quantiles.
         let mu = 1.6_f64;
         let theta = 1.5_f64;
         let total_var = mu + mu * mu / theta;
-        let (lo, hi) =
-            negative_binomial_moment_matched_interval(mu, theta, total_var, 0.025, 0.975).unwrap();
+        let (lo, hi) = poisson_moment_matched_interval(mu, total_var, 0.025, 0.975).unwrap();
         assert_eq!(lo, negative_binomial_quantile(0.025, mu, theta));
         assert_eq!(hi, negative_binomial_quantile(0.975, mu, theta));
-    }
-
-    #[test]
-    fn negative_binomial_moment_matched_interval_widens_with_estimation_uncertainty() {
-        // Adding estimation variance lowers θ_eff (more overdispersion) and must
-        // not shrink the band; with enough added variance the upper edge grows.
-        let mu = 8.0_f64;
-        let theta = 4.0_f64;
-        let obs_var = mu + mu * mu / theta;
-        let (lo0, hi0) =
-            negative_binomial_moment_matched_interval(mu, theta, obs_var, 0.025, 0.975).unwrap();
-        let (lo1, hi1) =
-            negative_binomial_moment_matched_interval(mu, theta, obs_var + 40.0, 0.025, 0.975)
-                .unwrap();
-        assert!(
-            lo1 <= lo0 && hi1 > hi0,
-            "band did not widen: [{lo0},{hi0}] -> [{lo1},{hi1}]"
-        );
-    }
-
-    #[test]
-    fn negative_binomial_moment_matched_interval_rejects_degenerate_inputs() {
-        assert!(negative_binomial_moment_matched_interval(0.0, 1.5, 1.0, 0.025, 0.975).is_none());
-        assert!(negative_binomial_moment_matched_interval(-1.0, 1.5, 1.0, 0.025, 0.975).is_none());
-        assert!(negative_binomial_moment_matched_interval(2.0, 0.0, 1.0, 0.025, 0.975).is_none());
-        assert!(negative_binomial_moment_matched_interval(2.0, 1.5, 0.0, 0.025, 0.975).is_none());
-        assert!(
-            negative_binomial_moment_matched_interval(f64::NAN, 1.5, 1.0, 0.025, 0.975).is_none()
-        );
-        assert!(negative_binomial_moment_matched_interval(2.0, 1.5, 6.0, 0.025, 0.975).is_some());
     }
 
     #[test]
@@ -2054,8 +1990,7 @@ mod tests {
             lo1 <= lo0 && hi1 > hi0,
             "band did not widen: [{lo0},{hi0}] -> [{lo1},{hi1}]"
         );
-        // A negligible excess (θ_eff above the switch threshold) must coincide
-        // with the exact conditional Poisson — no discontinuity at the boundary.
+        // A negligible excess must give the band of the exact conditional Poisson.
         let (lo2, hi2) =
             poisson_moment_matched_interval(mu, mu + mu * mu * 1.0e-12, 0.025, 0.975).unwrap();
         assert_eq!((lo2, hi2), (lo0, hi0));
@@ -2136,6 +2071,20 @@ mod tests {
         }
     }
 
+    /// At a billion trials the binomial noise of `K/m` is under `2·10⁻⁵`, and in
+    /// the edges it enters squared, so they are those of `p ~ Beta(a, b)`.
+    #[test]
+    fn binomial_proportion_interval_reaches_the_law_of_p_at_many_trials() {
+        for (mu, v) in [(0.3_f64, 1.0e-4), (0.02, 1.0e-4), (0.5, 0.05)] {
+            let precision = mu * (1.0 - mu) / v - 1.0;
+            let (a, b) = (mu * precision, (1.0 - mu) * precision);
+            let (lo, hi) =
+                binomial_proportion_interval(mu, 1.0 - mu, 1.0e9, v, 0.025, 0.975).unwrap();
+            assert!((lo - beta_quantile(0.025, a, b)).abs() < 1.0e-6, "μ = {mu}: {lo}");
+            assert!((hi - beta_quantile(0.975, a, b)).abs() < 1.0e-6, "μ = {mu}: {hi}");
+        }
+    }
+
     #[test]
     fn binomial_proportion_interval_refuses_what_is_not_a_binomial_row() {
         for trials in [
@@ -2172,6 +2121,32 @@ mod tests {
         assert!(poisson_moment_matched_interval(2.0, 1.0, 0.025, 0.975).is_none()); // total_var < μ
         assert!(poisson_moment_matched_interval(f64::NAN, 5.0, 0.025, 0.975).is_none());
         assert!(poisson_moment_matched_interval(2.0, 5.0, 0.025, 0.975).is_some());
+    }
+
+    /// The sum over every number of jumps, from the bottom of the distribution to its
+    /// top. The reference's running logarithm reaches `λ ≈ 1200` and rounds at every one
+    /// of as many steps, which leaves it about `10⁻¹¹`.
+    #[test]
+    fn tweedie_cdf_is_the_sum_over_all_jump_counts() {
+        for (mu, phi, power) in [(0.3_f64, 2.0, 1.5), (4.0, 0.7, 1.2), (30.0, 0.02, 1.6), (9.0, 0.01, 1.9)] {
+            let lambda = mu.powf(2.0 - power) / (phi * (2.0 - power));
+            let alpha = (2.0 - power) / (power - 1.0);
+            let scale = phi * (power - 1.0) * mu.powf(power - 1.0);
+            let sd = (phi * mu.powf(power)).sqrt();
+            for y in [0.01 * mu, (mu - 3.0 * sd).max(0.1 * mu), mu, mu + 2.0 * sd, mu + 9.0 * sd] {
+                let mut log_weight = -lambda;
+                let mut want = (-lambda).exp();
+                for k in 1..3000 {
+                    log_weight += (lambda / f64::from(k)).ln();
+                    want += log_weight.exp() * regularized_lower_gamma(alpha * f64::from(k), y / scale);
+                }
+                let got = tweedie_cdf_at(y, mu, phi, power);
+                assert!(
+                    (got - want).abs() <= 1.0e-10 * want,
+                    "μ = {mu}, φ = {phi}, p = {power}, λ = {lambda}, y = {y}: {got} against {want}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2383,28 +2358,9 @@ mod tests {
                 "NB(mu={mu}, theta={theta_eff}) band [{lo},{hi}] content {content} vs {want}, tol {nb_tol}"
             );
             assert!(content > p_hi - p_lo, "NB(mu={mu}) content {content}");
-
-            // The Negative-Binomial family reads the same law.
-            let theta = 4.0;
-            let total_var = mu + mu * mu / theta + excess;
-            let (lo, hi) =
-                negative_binomial_moment_matched_interval(mu, theta, total_var, p_lo, p_hi).unwrap();
-            let content =
-                negative_binomial_moment_matched_content(mu, theta, total_var, lo, hi).unwrap();
-            assert_eq!(
-                content,
-                CountPredictive::negative_binomial(mu, theta, total_var)
-                    .unwrap()
-                    .content(lo, hi)
-            );
-            assert!(content > p_hi - p_lo, "NB family (mu={mu}) content {content}");
         }
         // The point mass at zero carries its whole mass on the band `[0, 0]`.
         assert_eq!(poisson_moment_matched_content(0.0, 0.0, 0.0, 0.0), Some(1.0));
-        assert_eq!(
-            negative_binomial_moment_matched_content(0.0, 1.5, 0.0, 0.0, 0.0),
-            Some(1.0)
-        );
         assert!(poisson_moment_matched_content(2.0, 1.0, 0.0, 4.0).is_none());
     }
 

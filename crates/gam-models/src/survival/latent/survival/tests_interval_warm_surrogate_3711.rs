@@ -77,12 +77,6 @@ fn all_interval_rows() -> gam_data::EncodedDataset {
 fn fit_interval_fixture(
     edit: impl FnOnce(&mut LatentSurvivalTermSpec),
 ) -> Result<LatentSurvivalTermFitResult, FitFailure> {
-    drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-        gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-    )));
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(Box::new(
-        gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator,
-    )));
     let data = all_interval_rows();
     let cfg = FitConfig {
         survival_likelihood: Some("latent".to_string()),

@@ -1,39 +1,29 @@
-"""Survival/competing-risks helpers and prediction containers.
-
-Extracted from ``_model.py`` to keep that file's surface area focused on
-the public :class:`Model` shell. The Rust core does the numerical work
-behind ``Model.predict``; this module owns the lightweight per-row
-hazard / survival interpolation and chunked CSV streaming that surround
-those FFI payloads.
-"""
+"""Survival predictions: the curves the engine computed, read at any time."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
 
 from ._binding import rust_module
-
-if TYPE_CHECKING:
-    from ._rust import _EncodedTable
-
-(
-    DEFAULT_SURVIVAL_PEOPLE_CHUNK,
-    DEFAULT_SURVIVAL_TIME_GRID_CHUNK,
-    DENSE_SURVIVAL_AUTO_CHUNK_CELLS,
-) = (int(value) for value in rust_module().survival_chunk_defaults())
-
 
 
 @dataclass(frozen=True, slots=True)
 class TermBlock:
-    """Per-term coefficient column range exposed by :attr:`Model.term_blocks`."""
+    """The coefficients of one term, ``model.coefficients[start:end]``.
+
+    ``predictor`` says which formula of a marginal-slope model has the term, ``"marginal"`` or
+    ``"slope"``. It is ``None`` in a model with one formula.
+    """
 
     name: str
     kind: str
     start: int
     end: int
+    predictor: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,10 +50,8 @@ class CompetingRisksPrediction:
     cumulative_hazard_upper: Any | None
     cif: Any
     cif_se: Any | None
-    # Under an interval request the cumulative incidence carries no band: its
-    # law depends on every cause's whole curve and no central interval is
-    # derived for it, so the Rust core publishes the reason instead (gam#3560).
-    cif_band_refusal: str | None
+    cif_lower: Any | None
+    cif_upper: Any | None
     overall_survival: Any
     overall_survival_se: Any | None
     overall_survival_lower: Any | None
@@ -72,7 +60,13 @@ class CompetingRisksPrediction:
     eta_se: Any | None
     eta_lower: Any | None
     eta_upper: Any | None
-    columns: dict[str, list[float]]
+    #: One array per named per-row quantity, such as ``failure_prob_<cause>``.
+    columns: dict[str, Any]
+    #: The time up to which ``columns["rmst_overall"]`` is accumulated. ``None``
+    #: when the time grid supports no horizon and that column is absent.
+    rmst_tau: float | None
+    id_column: str | None = None
+    row_ids: Sequence[Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,462 +81,101 @@ class CompetingRisksCIF:
 
 
 def competing_risks_cif(
-    predictions: Mapping[str, "SurvivalPrediction"] | Sequence["SurvivalPrediction"],
-    *,
-    times: Any,
-    endpoint_names: Sequence[str] | None = None,
+    predictions: Mapping[str, SurvivalPrediction], *, times: Any
 ) -> CompetingRisksCIF:
-    """Assemble competing-risks CIFs from cause-specific survival predictions."""
-    if isinstance(predictions, Mapping):
-        prediction_seq = tuple(predictions.values())
-        default_names = tuple(str(name) for name in predictions)
-    else:
-        prediction_seq = tuple(predictions)
-        default_names = tuple(f"endpoint_{idx + 1}" for idx in range(len(prediction_seq)))
-    names = (
-        default_names
-        if endpoint_names is None
-        else tuple(str(name) for name in endpoint_names)
-    )
+    """Assemble the cumulative incidence of each named endpoint at ``times``.
 
-    times_arr = rust_module().survival_coerce_times(times)
-    cumulative_hazards: list[Any] = []
-    for idx, prediction in enumerate(prediction_seq):
+    ``predictions`` maps a name to the prediction of that endpoint's own model. All must be
+    for the same rows.
+    """
+    for name, prediction in predictions.items():
         if not isinstance(prediction, SurvivalPrediction):
             raise TypeError(
-                "competing_risks_cif expects SurvivalPrediction objects; "
-                f"endpoint {idx} has type {type(prediction).__name__}"
+                f"{name!r} must be a SurvivalPrediction, not {type(prediction).__name__}"
             )
-        cumulative_hazards.append(prediction.cumulative_hazard_at(times_arr))
-    cif, overall_survival = rust_module().competing_risks_cif_from_predictions(
-        times_arr,
-        cumulative_hazards,
-        names,
+    times = _query_times(times)
+    cumulative_hazard = tuple(
+        prediction.cumulative_hazard_at(times) for prediction in predictions.values()
     )
-    # The FFI returns the cause-specific CIFs as a Python list of per-endpoint
-    # ``(n_rows, n_times)`` arrays; stack them into a single dense
-    # ``(n_endpoints, n_rows, n_times)`` array so the dataclass field exposes a
-    # numpy surface (``.shape``, ``.sum(axis=0)``) like ``overall_survival``.
-    import numpy as np
-
-    cif = np.asarray(cif, dtype=float)
+    cif, overall_survival = rust_module().competing_risks_cif(times, cumulative_hazard)
     return CompetingRisksCIF(
-        times=times_arr,
+        times=times,
         cif=cif,
         overall_survival=overall_survival,
-        cumulative_hazard=tuple(cumulative_hazards),
-        endpoint_names=names,
+        cumulative_hazard=cumulative_hazard,
+        endpoint_names=tuple(predictions),
     )
 
 
-@dataclass(slots=True)
+def _query_times(times: Any) -> Any:
+    return np.asarray(times, dtype=float).reshape(-1)
+
+
+@dataclass(frozen=True, slots=True)
 class SurvivalPrediction:
-    """Per-row survival functions evaluated on demand."""
+    """Per-row hazard, survival and cumulative-hazard curves on a shared time grid.
+
+    The ``*_at`` methods read a curve at any times. The stored arrays have one row
+    per predicted row and one column per entry of ``times``.
+    """
 
     model_class: str
-    parameters: Any
-    parameter_names: Sequence[str] = field(default_factory=tuple)
-    times: Any | None = None
-    hazard: Any | None = None
-    survival: Any | None = None
-    cumulative_hazard: Any | None = None
-    linear_predictor: Any | None = None
-    id_column: str | None = None
-    row_ids: Sequence[str] | None = None
+    times: Any
+    hazard: Any
+    survival: Any
+    cumulative_hazard: Any
+    #: The linear predictor at each row's own exit time.
+    linear_predictor: Any
+    #: One array per named per-row quantity: ``failure_prob`` and ``survival_prob``
+    #: at the last grid time, ``rmst`` (restricted mean survival), and so on.
+    columns: dict[str, Any]
+    #: The time up to which ``columns["rmst"]`` is accumulated. ``None`` when the
+    #: time grid supports no horizon and that column is absent.
+    rmst_tau: float | None = None
+    #: The central posterior interval of ``survival`` at the requested ``interval``
+    #: and the posterior standard deviations. ``None`` without ``interval=``.
+    survival_lower: Any | None = None
+    survival_upper: Any | None = None
     survival_se: Any | None = None
     eta_se: Any | None = None
-    #: Exact coefficient-covariance definition behind ``survival_se`` /
-    #: ``eta_se`` (#2296): ``"conditional"`` or ``"smoothing-corrected"``,
-    #: owned by the engine result — never an echo of the request. ``None``
-    #: when the prediction carries no uncertainty surfaces.
+    #: The covariance behind them: ``"conditional"`` or
+    #: ``"smoothing-corrected"``.
     covariance_source: str | None = None
+    id_column: str | None = None
+    row_ids: Sequence[Any] | None = None
 
-    def _coerce_times(self, times: Any) -> Any:
-        return rust_module().survival_coerce_times(times)
-
-    def _parameters_array(self) -> Any:
-        return rust_module().survival_parameters_matrix(self.parameters)
-
-    def _should_auto_chunk_dense(self, n_rows: int, n_times: int) -> bool:
-        return bool(rust_module().survival_should_chunk(int(n_rows), int(n_times)))
-
-    def _has_nonparametric_surface(self) -> bool:
-        """Whether a saved (non-parametric) survival/cumulative-hazard surface
-        is available to differentiate into a hazard.
-
-        When no such surface exists the prediction is the parametric
-        exponential fallback, whose hazard is the closed-form constant
-        ``exp(log_hazard)`` and does not need finite differencing.
-        """
-        for kind in ("cumulative_hazard", "survival"):
-            _grid, surface = self._ffi_surface(kind)
-            if surface is not None:
-                return True
-        return False
-
-    def _cumulative_hazard_knots(self) -> tuple[Any, Any]:
-        """The stored ``(grid, H)`` knot lattice of the cumulative hazard.
-
-        Prefers a saved cumulative-hazard surface; with only a survival
-        surface, the knot values are converted through the exact identity
-        ``H = -ln S`` at the knots. This is the single interpolant the
-        pointwise hazard slope is read from.
-        """
-        grid, surface = self._ffi_surface("cumulative_hazard")
-        if surface is not None:
-            return grid, surface
-        grid, survival_surface = self._ffi_surface("survival")
-        if survival_surface is None:
-            raise RuntimeError(
-                "no saved cumulative-hazard or survival surface; callers must "
-                "check _has_nonparametric_surface() first"
-            )
-        return grid, rust_module().survival_cumulative_from_survival(survival_surface)
-
-    def hazard_at(self, times: Any) -> Any:
-        times_arr = self._coerce_times(times)
-        hazard = self._ffi_surface_at("hazard", times_arr)
-        if hazard is not None:
-            return hazard
-        if not self._has_nonparametric_surface():
-            # Parametric exponential fallback: hazard is the constant
-            # ``exp(log_hazard)`` at every time. Return it in closed form
-            # rather than finite-differencing the sampled cumulative hazard,
-            # which would invent zero hazards at repeated times and negative
-            # hazards at unsorted times (issue #966).
-            params = self._parameters_array()
-            return rust_module().survival_block_hazard(params, times_arr)
-        # A saved cumulative-hazard / survival surface exists but no hazard
-        # surface: the hazard at each query is the slope of the STORED
-        # piecewise-linear cumulative-hazard interpolant on the knot interval
-        # containing that query. This is a pointwise property of the saved
-        # curve — secant differencing between consecutive *queries* made
-        # ``hazard_at(t)`` change when an unrelated query time was added to
-        # the same call.
-        grid, cum_knots = self._cumulative_hazard_knots()
-        return rust_module().hazard_from_cumulative_knots(grid, cum_knots, times_arr)
-
-    def cumulative_hazard_at(self, times: Any) -> Any:
-        times_arr = self._coerce_times(times)
-        cumulative = self._ffi_surface_at("cumulative_hazard", times_arr)
-        if cumulative is not None:
-            return cumulative
-        if self._has_nonparametric_surface():
-            # A survival surface is the stored primitive here; ``H = -ln S``
-            # of the interpolated values is the exact identity on that curve.
-            survival = self.survival_at(times_arr)
-            return rust_module().survival_cumulative_from_survival(survival)
-        # Parametric exponential fallback: ``H(t) = hazard * t`` computed
-        # directly. Reconstructing it as ``-ln(exp(-hazard * t))`` returns 0
-        # where S rounds to 1 (hazard*t ~ 1e-20) and +inf where S underflows
-        # (hazard*t > ~745), corrupting risk scores and concordance ordering.
-        params = self._parameters_array()
-        return rust_module().survival_block_cumulative_hazard(params, times_arr)
+    def _at(self, kind: str, curve: Any, times: Any) -> Any:
+        return rust_module().survival_curve_at(kind, self.times, curve, _query_times(times))
 
     def survival_at(self, times: Any) -> Any:
-        times_arr = self._coerce_times(times)
-        survival = self._ffi_surface_at("survival", times_arr)
-        if survival is not None:
-            return survival
-        params = self._parameters_array()
-        return self._survival_block(params, times_arr)
+        """``S(t)``, shape ``(n_rows, len(times))``: 1 at ``t <= 0``, 0 at infinity."""
+        return self._at("survival", self.survival, times)
 
-    def failure_at(self, times: Any) -> Any:
-        """Failure probability ``F(t) = 1 - S(t)`` at the requested times.
+    def hazard_at(self, times: Any) -> Any:
+        """The hazard rate, shape ``(n_rows, len(times))``."""
+        return self._at("hazard", self.hazard, times)
 
-        Shares :meth:`survival_at`'s surface interpolation / auto-chunking and
-        ``(n_rows, n_times)`` layout. For a single-event model this is the
-        cumulative incidence of the modeled event. On the parametric
-        exponential fallback the value is ``-expm1(-hazard * t)`` computed
-        directly in the Rust kernel: ``1 - exp(-hazard * t)`` cancels to 0
-        where the true failure probability is tiny (hazard*t ~ 1e-20).
-        """
-        times_arr = self._coerce_times(times)
-        if not self._has_nonparametric_surface():
-            params = self._parameters_array()
-            return rust_module().survival_block_failure(params, times_arr)
-        survival = self.survival_at(times_arr)
-        return rust_module().survival_failure_from_survival(survival)
+    def cumulative_hazard_at(self, times: Any) -> Any:
+        """``H(t) = -log S(t)``, shape ``(n_rows, len(times))``."""
+        return self._at("cumulative_hazard", self.cumulative_hazard, times)
 
     def survival_se_at(self, times: Any) -> Any | None:
+        """The posterior standard deviation of ``S(t)``; ``None`` without ``interval=``."""
         if self.survival_se is None:
             return None
-        times_arr = self._coerce_times(times)
-        return self._ffi_surface_at("survival_se", times_arr)
+        return self._at("survival_se", self.survival_se, times)
 
-    def _ffi_surface_at(
-        self,
-        kind: str,
-        times_arr: Any,
-    ) -> Any | None:
-        grid, surface = self._ffi_surface(kind)
-        if grid is None or surface is None:
-            return None
-        if self._should_auto_chunk_dense(surface.shape[0], times_arr.size):
-            return rust_module().survival_chunk_iter_collect(
-                grid,
-                surface,
-                times_arr,
-                kind,
-                DEFAULT_SURVIVAL_PEOPLE_CHUNK,
-                DEFAULT_SURVIVAL_TIME_GRID_CHUNK,
-            )
-        return rust_module().interpolate_rows(grid, surface, times_arr, kind)
+    def survival_interval_at(self, times: Any) -> tuple[Any, Any] | None:
+        """``(lower, upper)`` of the posterior interval of ``S(t)``.
 
-    def _ffi_surface(self, kind: str) -> tuple[Any | None, Any | None]:
-        if self.times is None:
-            return (None, None)
-        surface = getattr(self, kind, None)
-        if surface is None:
-            return (None, None)
-        result = rust_module().survival_ffi_surface(self.times, surface)
-        return (None, None) if result is None else result
-
-    def _surface_chunks(
-        self,
-        *,
-        n_rows: int,
-        times_arr: Any,
-        people_chunk: int,
-        time_grid_chunk: int,
-        block_fn: Any,
-    ) -> Any:
-        """Drive the shared row/time-grid chunking for every surface kind.
-
-        This is the one place that validates the chunk sizes and walks the
-        nested ``(row_slice, time_slice)`` lattice. Each surface path supplies
-        a ``block_fn(row_slice, time_slice)`` that produces the values for a
-        single tile -- whether by interpolating a precomputed FFI surface,
-        evaluating the per-row survival block, or transforming an upstream
-        chunk -- so the chunking control flow is never duplicated.
+        ``None`` when the prediction was made without ``interval=``.
         """
-        ranges = rust_module().survival_chunk_ranges(
-            int(n_rows), int(times_arr.size), int(people_chunk), int(time_grid_chunk)
-        )
-        for row_start, row_stop, time_start, time_stop in ranges:
-            row_slice = slice(row_start, row_stop)
-            time_slice = slice(time_start, time_stop)
-            yield (row_slice, time_slice, block_fn(row_slice, time_slice))
-
-    def _ffi_surface_at_chunks(
-        self,
-        kind: str,
-        times_arr: Any,
-        *,
-        people_chunk: int,
-        time_grid_chunk: int,
-    ) -> Any | None:
-        grid, surface = self._ffi_surface(kind)
-        if grid is None or surface is None:
+        if self.survival_lower is None:
             return None
-        def block_fn(row_slice: slice, time_slice: slice) -> Any:
-            return rust_module().interpolate_rows(
-                grid,
-                surface[row_slice, :],
-                times_arr[time_slice],
-                kind,
-            )
-
-        return self._surface_chunks(
-            n_rows=surface.shape[0],
-            times_arr=times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-            block_fn=block_fn,
+        return (
+            self._at("survival", self.survival_lower, times),
+            self._at("survival", self.survival_upper, times),
         )
-
-    def survival_at_chunks(
-        self,
-        times: Any,
-        *,
-        people_chunk: int = DEFAULT_SURVIVAL_PEOPLE_CHUNK,
-        time_grid_chunk: int = DEFAULT_SURVIVAL_TIME_GRID_CHUNK,
-    ) -> Any:
-        times_arr = self._coerce_times(times)
-        ffi_chunks = self._ffi_surface_at_chunks(
-            "survival",
-            times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-        )
-        if ffi_chunks is not None:
-            yield from ffi_chunks
-            return
-        params = self._parameters_array()
-
-        def block_fn(row_slice: slice, time_slice: slice) -> Any:
-            return self._survival_block(params[row_slice, :], times_arr[time_slice])
-
-        yield from self._surface_chunks(
-            n_rows=params.shape[0],
-            times_arr=times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-            block_fn=block_fn,
-        )
-
-    def cumulative_hazard_at_chunks(
-        self,
-        times: Any,
-        *,
-        people_chunk: int = DEFAULT_SURVIVAL_PEOPLE_CHUNK,
-        time_grid_chunk: int = DEFAULT_SURVIVAL_TIME_GRID_CHUNK,
-    ) -> Any:
-        times_arr = self._coerce_times(times)
-        ffi_chunks = self._ffi_surface_at_chunks(
-            "cumulative_hazard",
-            times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-        )
-        if ffi_chunks is not None:
-            yield from ffi_chunks
-            return
-        if not self._has_nonparametric_surface():
-            # Parametric exponential fallback: ``H(t) = hazard * t`` per tile,
-            # computed directly instead of round-tripping through the survival
-            # probability (which loses tiny and huge cumulative hazards).
-            params = self._parameters_array()
-
-            def block_fn(row_slice: slice, time_slice: slice) -> Any:
-                return rust_module().survival_block_cumulative_hazard(
-                    params[row_slice, :], times_arr[time_slice]
-                )
-
-            yield from self._surface_chunks(
-                n_rows=params.shape[0],
-                times_arr=times_arr,
-                people_chunk=people_chunk,
-                time_grid_chunk=time_grid_chunk,
-                block_fn=block_fn,
-            )
-            return
-        for row_slice, time_slice, survival in self.survival_at_chunks(
-            times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-        ):
-            yield (
-                row_slice,
-                time_slice,
-                rust_module().survival_cumulative_from_survival(survival),
-            )
-
-    def hazard_at_chunks(
-        self,
-        times: Any,
-        *,
-        people_chunk: int = DEFAULT_SURVIVAL_PEOPLE_CHUNK,
-        time_grid_chunk: int = DEFAULT_SURVIVAL_TIME_GRID_CHUNK,
-    ) -> Any:
-        times_arr = self._coerce_times(times)
-        ffi_chunks = self._ffi_surface_at_chunks(
-            "hazard",
-            times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-        )
-        if ffi_chunks is not None:
-            yield from ffi_chunks
-            return
-        if not self._has_nonparametric_surface():
-            # Parametric exponential fallback: hazard is the closed-form
-            # constant ``exp(log_hazard)`` per row, so each tile is evaluated
-            # directly rather than finite-differenced from sampled cumulatives
-            # (issue #966).
-            params = self._parameters_array()
-
-            def block_fn(row_slice: slice, time_slice: slice) -> Any:
-                return rust_module().survival_block_hazard(
-                    params[row_slice, :], times_arr[time_slice]
-                )
-
-            yield from self._surface_chunks(
-                n_rows=params.shape[0],
-                times_arr=times_arr,
-                people_chunk=people_chunk,
-                time_grid_chunk=time_grid_chunk,
-                block_fn=block_fn,
-            )
-            return
-        # A saved cumulative-hazard / survival surface exists but no hazard
-        # surface: each tile reads the slope of the STORED piecewise-linear
-        # cumulative-hazard interpolant on the knot interval containing each
-        # query time. Pointwise per query, so tiles need no carried state and
-        # the result cannot depend on how the query grid is chunked or which
-        # other times share the call.
-        grid, cum_knots = self._cumulative_hazard_knots()
-
-        def knot_slope_block_fn(row_slice: slice, time_slice: slice) -> Any:
-            return rust_module().hazard_from_cumulative_knots(
-                grid, cum_knots[row_slice, :], times_arr[time_slice]
-            )
-
-        yield from self._surface_chunks(
-            n_rows=int(cum_knots.shape[0]),
-            times_arr=times_arr,
-            people_chunk=people_chunk,
-            time_grid_chunk=time_grid_chunk,
-            block_fn=knot_slope_block_fn,
-        )
-
-    def write_survival_at_csv(
-        self,
-        path: str | Path,
-        times: Any,
-        *,
-        people_chunk: int = DEFAULT_SURVIVAL_PEOPLE_CHUNK,
-        time_grid_chunk: int = DEFAULT_SURVIVAL_TIME_GRID_CHUNK,
-    ) -> str:
-        times_arr = self._coerce_times(times)
-        grid, surface = self._ffi_surface("survival")
-        stored = None if grid is None or surface is None else (grid, surface)
-        id_column: str | None = None
-        row_ids: list[str] | None = None
-        if self.id_column is not None and self.row_ids is not None:
-            id_column = self.id_column
-            row_ids = list(self.row_ids)
-        return str(
-            rust_module().write_survival_csv(
-                str(path),
-                stored,
-                self._parameters_array() if stored is None else None,
-                times_arr,
-                id_column,
-                row_ids,
-                people_chunk,
-                time_grid_chunk,
-            )
-        )
-
-    def _survival_block(self, params: Any, times_arr: Any) -> Any:
-        return rust_module().survival_block(params, times_arr)
-
-    def risk_score_at(self, horizon: Any) -> Any:
-        """Per-row scalar risk score at a single ``horizon`` time.
-
-        The risk score is the cumulative hazard :math:`H(\\text{horizon})`,
-        which is monotone in failure propensity: a larger value means a
-        subject is *more* likely to have failed by ``horizon``. This is the
-        ordering convention Harrell's C-index expects (higher risk pairs with
-        shorter survival), so it can be fed directly to :meth:`concordance`.
-
-        Parameters
-        ----------
-        horizon : float
-            Single evaluation time at which to read each row's cumulative
-            hazard.
-
-        Returns
-        -------
-        numpy.ndarray
-            One-dimensional array of per-row cumulative hazards.
-        """
-        import numpy as np
-
-        horizon_value = float(horizon)
-        cumulative = self.cumulative_hazard_at([horizon_value])
-        return np.asarray(cumulative, dtype=float).reshape(-1)
 
     def concordance(
         self,
@@ -550,7 +183,6 @@ class SurvivalPrediction:
         events: Any,
         *,
         risk_score: Any | None = None,
-        horizon: Any | None = None,
     ) -> float:
         """Harrell's concordance index (C-index) for this prediction.
 
@@ -559,12 +191,6 @@ class SurvivalPrediction:
         comparable subject pairs, the fraction the model ranks correctly
         (ties counted as one half). ``0.5`` is chance, ``1.0`` is perfect
         discrimination. Computed by the Rust ``survival_concordance`` routine.
-
-        The risk score defaults to the per-row cumulative hazard at
-        ``horizon`` (the largest observed event time when ``horizon`` is
-        ``None``) via :meth:`risk_score_at`; higher risk means earlier
-        expected failure. Pass an explicit ``risk_score`` to score an
-        arbitrary linear predictor or other risk surrogate instead.
 
         Parameters
         ----------
@@ -575,12 +201,10 @@ class SurvivalPrediction:
             Event indicator per row (``1`` = observed failure, ``0`` =
             censored).
         risk_score : array-like of float, optional
-            Explicit per-row risk score (higher = higher risk). When
-            ``None`` (default) the cumulative hazard at ``horizon`` is used.
-        horizon : float, optional
-            Evaluation time for the default cumulative-hazard risk score.
-            Ignored when ``risk_score`` is supplied. Defaults to the maximum
-            observed ``event_times``.
+            One number per row; a larger one means an earlier expected failure.
+            The default is the cumulative hazard at the largest of
+            ``event_times``. For another time ``t`` pass
+            ``prediction.cumulative_hazard_at(t)``.
 
         Returns
         -------
@@ -594,117 +218,11 @@ class SurvivalPrediction:
         >>> prediction.concordance(times, events)
         0.78
         """
-        import numpy as np
-
-        times_arr = np.asarray(event_times, dtype=float).reshape(-1)
-        events_arr = np.asarray(events, dtype=float).reshape(-1)
+        event_times = np.asarray(event_times, dtype=float).reshape(-1)
         if risk_score is None:
-            horizon_value = (
-                float(horizon)
-                if horizon is not None
-                else float(np.max(times_arr))
-            )
-            score_arr = self.risk_score_at(horizon_value)
-        else:
-            score_arr = np.asarray(risk_score, dtype=float).reshape(-1)
-        c_index = rust_module().survival_concordance(
-            times_arr.tolist(),
-            score_arr.tolist(),
-            events_arr.tolist(),
+            risk_score = self.cumulative_hazard_at(event_times.max())
+        return rust_module().survival_concordance(
+            event_times.tolist(),
+            np.asarray(risk_score, dtype=float).reshape(-1).tolist(),
+            np.asarray(events, dtype=float).reshape(-1).tolist(),
         )
-        # The core returns None when no comparable pairs exist (undefined
-        # C-index); report that as NaN rather than a misleading 0.5.
-        return float("nan") if c_index is None else float(c_index)
-
-
-def numeric_matrix(values: Any, label: str) -> Any:
-    return rust_module().numeric_matrix_validate(values, label)
-
-
-def extract_row_ids(
-    headers: list[str],
-    rows: _EncodedTable,
-    id_column: str | None,
-) -> list[str] | None:
-    return rust_module().extract_row_ids(headers, rows, id_column)
-
-
-def survival_prediction_from_ffi_payload(
-    payload: dict[str, Any],
-    *,
-    id_column: str | None = None,
-    row_ids: Sequence[str] | None = None,
-) -> SurvivalPrediction:
-    """Build a :class:`SurvivalPrediction` from the decoded Rust FFI payload.
-
-    ``predict_table`` already decoded the payload into arrays; its ``class``
-    discriminator routed it here and is not a prediction field.
-    """
-    fields = {key: value for key, value in payload.items() if key != "class"}
-    return SurvivalPrediction(
-        **fields,
-        id_column=id_column,
-        row_ids=row_ids,
-    )
-
-
-def competing_risks_prediction_from_ffi_payload(
-    parsed: dict[str, Any],
-) -> CompetingRisksPrediction:
-    """Build a :class:`CompetingRisksPrediction` from the decoded Rust FFI payload."""
-    return CompetingRisksPrediction(
-        model_class=parsed["model_class"],
-        likelihood_mode=parsed["likelihood_mode"],
-        interval_level=parsed["interval_level"],
-        covariance_source=parsed["covariance_source"],
-        endpoint_names=tuple(parsed["endpoint_names"]),
-        times=parsed["times"],
-        hazard=parsed["hazard"],
-        hazard_se=parsed["hazard_se"],
-        hazard_lower=parsed["hazard_lower"],
-        hazard_upper=parsed["hazard_upper"],
-        survival=parsed["survival"],
-        survival_se=parsed["survival_se"],
-        survival_lower=parsed["survival_lower"],
-        survival_upper=parsed["survival_upper"],
-        cumulative_hazard=parsed["cumulative_hazard"],
-        cumulative_hazard_se=parsed["cumulative_hazard_se"],
-        cumulative_hazard_lower=parsed["cumulative_hazard_lower"],
-        cumulative_hazard_upper=parsed["cumulative_hazard_upper"],
-        cif=parsed["cif"],
-        cif_se=parsed["cif_se"],
-        cif_band_refusal=parsed["cif_band_refusal"],
-        overall_survival=parsed["overall_survival"],
-        overall_survival_se=parsed["overall_survival_se"],
-        overall_survival_lower=parsed["overall_survival_lower"],
-        overall_survival_upper=parsed["overall_survival_upper"],
-        linear_predictor=parsed["linear_predictor"],
-        eta_se=parsed["eta_se"],
-        eta_lower=parsed["eta_lower"],
-        eta_upper=parsed["eta_upper"],
-        columns=parsed["columns"],
-    )
-
-
-def term_blocks_for_model(model: Any) -> tuple[TermBlock, ...]:
-    """Return per-term coefficient column ranges for a compiled fitted model."""
-    return tuple(
-        TermBlock(name=str(name), kind=str(kind), start=int(start), end=int(end))
-        for name, kind, start, end in rust_module().term_blocks_for_model(model)
-    )
-
-
-__all__ = [
-    "CompetingRisksCIF",
-    "CompetingRisksPrediction",
-    "DEFAULT_SURVIVAL_PEOPLE_CHUNK",
-    "DEFAULT_SURVIVAL_TIME_GRID_CHUNK",
-    "DENSE_SURVIVAL_AUTO_CHUNK_CELLS",
-    "SurvivalPrediction",
-    "TermBlock",
-    "competing_risks_cif",
-    "competing_risks_prediction_from_ffi_payload",
-    "extract_row_ids",
-    "numeric_matrix",
-    "survival_prediction_from_ffi_payload",
-]

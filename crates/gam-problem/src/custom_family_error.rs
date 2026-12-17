@@ -642,8 +642,7 @@ pub enum CustomFamilyError {
     BasisDecompositionFailed { reason: String },
     /// Pre-fit cross-block identifiability audit refused the fit. The
     /// joint design across `ParameterBlockSpec`s carries a rank
-    /// deficiency that the post-`joint_null_rotation` absorption did
-    /// not resolve: two or more blocks contribute the same direction,
+    /// deficiency: two or more blocks contribute the same direction,
     /// or a structural >2-way alias was detected without per-pair
     /// attribution. The full `IdentifiabilityAudit` is held so
     /// consumers (logs, structured-error sinks, the seed driver's
@@ -666,15 +665,13 @@ pub enum CustomFamilyError {
     /// untrue.
     #[error("inner solve refused this trial point: {reason}")]
     TrialPointRefused { reason: String },
-    /// The inner solve converged to a mode the family proves is not a mode of
-    /// this trial point's posterior: the objective falls below it along a
-    /// boundary the coefficient space approaches without reaching, so these
-    /// data do not identify the fitted point at this trial point (gam#3003).
-    /// A statement about one trial point like [`Self::TrialPointRefused`],
-    /// and refused by the outer search the same way; its own variant because a
-    /// caller acting on the verdict (a study reporting a model as not
-    /// identified) reads the type, not the text (gam#4577).
-    #[error("inner solve refused this trial point: {reason}")]
+    /// The family proves that the fitted point is not the optimum of its
+    /// objective: the objective falls below it along a boundary the coefficient
+    /// space approaches without reaching (gam#3003). Another point may still be a
+    /// proper optimum below that boundary, so this is no verdict on the data
+    /// (gam#3209). Its own variant because a caller acting on the verdict reads
+    /// the type, not the text (gam#4577).
+    #[error("the fitted point is not the optimum: {reason}")]
     ModeNotIdentified { reason: String },
     /// The outer smoothing search ended without a certified optimum after
     /// every strategy fallback, so no fit was assembled.
@@ -1413,10 +1410,10 @@ mod tests {
         );
     }
 
-    /// gam#4577: the not-identified verdict is a trial-point refusal to the
-    /// outer search and its own variant to a caller reading the type.
+    /// gam#4577: the not-identified verdict keeps its own variant for a caller
+    /// reading the type, also where a search over whole fits steps back from it.
     #[test]
-    fn mode_not_identified_is_a_typed_trial_point_refusal_4577() {
+    fn mode_not_identified_keeps_its_type_4577() {
         let refusal = || CustomFamilyError::ModeNotIdentified {
             reason: "the fitted objective 1.0e0 is not below the frozen-time limit 9.0e-1".to_string(),
         };
@@ -1430,7 +1427,7 @@ mod tests {
         assert!(
             refusal()
                 .to_string()
-                .starts_with("inner solve refused this trial point: the fitted objective")
+                .starts_with("the fitted point is not the optimum: the fitted objective")
         );
     }
 }

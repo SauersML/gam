@@ -1,70 +1,25 @@
-use super::*;
+//! The transformation-normal model: `h(Y | x) ~ N(0, 1)` for a fitted monotone `h`.
+//!
+//! The input builder tabulates what a row's prediction needs, all functions of the covariates alone:
+//! the plug-in mean `E[h⁻¹(Z | x; β̂)]` in the offset, its posterior-mean correction in
+//! `auxiliary_scalar` (gam#1612), and in `auxiliary_matrix` the quantiles of a fresh response on a
+//! ladder of levels. Under the posterior of the coefficients `h(t)` has the mean `ĥ(t)` and the
+//! variance `s²(t)`. To the order of the Laplace approximation the quantile of a fresh response at
+//! the latent level `z` is then `h⁻¹(z·√(1 + s²) | x)`.
+
 use crate::input::{TRANSFORMATION_NORMAL_BAND_Z_MAX, TRANSFORMATION_NORMAL_BAND_Z_NODES};
-
-/// Predictor for transformation-normal (CTM) models.
-///
-/// `build_predict_input_for_model` (issue #1612) precomputes the plug-in
-/// response-scale conditional mean `E_{Z~N(0,1)}[h⁻¹(Z|x; β̂)]` into the
-/// PredictInput offset, and its Laplace-order posterior-mean correction into
-/// `auxiliary_scalar` (SPEC rule 3). Both are functions of the covariates alone,
-/// so prediction is covariate-only and does not require the outcome column. The
-/// default posterior-mean pass reports their sum as both the linear predictor and
-/// the mean (eta = mean = E[Y|x]). The explicit plug-in pass reports the offset
-/// alone.
-///
-/// ## Uncertainty contract
-///
-/// * **Epistemic (coefficient) uncertainty is reported as unavailable, never
-///   as zero.** Propagating `Cov(β)` into `E[Y|x]` requires the Jacobian of
-///   the inverse transform `∂h⁻¹/∂β`, which needs the I-spline basis partials
-///   that are not part of the persisted quantile grid. A zero SE claims exact
-///   knowledge of `E[Y|x]` the posterior does not have, so the point paths
-///   return `None` SEs and `predict_full_uncertainty` errors instead of
-///   emitting zero-width intervals.
-/// * **Observation (predictive) intervals are posterior-predictive quantiles.**
-///   Under the coefficient posterior the transform at a response is Gaussian,
-///   `h(t) ~ N(ĥ(t), s²(t))`, so the predictive CDF is `Φ(g)` with
-///   `g = ĥ/√(1 + s²)` and its `p`-quantile is `g⁻¹(Φ⁻¹(p)|x)`. The input builder
-///   tabulates `g⁻¹` on a fixed latent-z ladder (`PredictInput::auxiliary_matrix`);
-///   the band interpolates that ladder, and refuses a level the predictive CDF
-///   does not reach or a row where it is not a distribution function. Adding
-///   standard-normal quantiles to `E[Y|x]` directly would be off by exactly the
-///   (row-dependent) scale of `h⁻¹` — for `h(y) = 10·y` the plug-in 95% band is
-///   `±0.196`, not `±1.96`.
-pub(crate) struct TransformationNormalPredictor;
-
-/// Why a posterior-predictive band cannot be read off a ladder row.
-#[derive(Debug)]
-enum LadderGap {
-    /// `Φ(ĥ/√(1 + s²))` is not monotone at the row, so it has no quantiles.
-    NotADistribution,
-    /// The requested level needs a node whose level the predictive CDF does not
-    /// reach.
-    Unattainable,
-}
-
-fn ladder_gap(nodes: &[f64]) -> Option<LadderGap> {
-    if nodes.iter().any(|value| value.is_nan()) {
-        Some(LadderGap::NotADistribution)
-    } else if nodes.iter().any(|value| value.is_infinite()) {
-        Some(LadderGap::Unattainable)
-    } else {
-        None
-    }
-}
+use crate::observation::ObservationBand;
+use crate::{IntervalReference, PredictInput};
+use gam_problem::EstimationError;
+use ndarray::Array1;
 
 /// Interpolate one row of the tabulated response-quantile ladder at an arbitrary
-/// latent value `z`. The row holds `m` node values `Q[j] = g⁻¹(z_j | x)`, the
-/// posterior-predictive quantiles on the fixed even grid from
-/// `transformation_normal_band_z_nodes`, followed by their exact latent slopes
-/// `Q'[j] = 1 / g′(Q[j] | x)`, which the input builder reads off the same
+/// latent value `z`. The row holds `m` node values `Q[j]`, the posterior-predictive
+/// quantiles on the fixed even grid from `transformation_normal_band_z_nodes`, followed by
+/// their exact latent slopes `Q'[j]`, which the input builder reads off the same
 /// interpolant it inverts. The slope of a function we hold is its derivative,
-/// never a difference of its samples (SPEC rule 2).
-///
-/// A node the builder could not tabulate is published in the row: `±∞` where the
-/// predictive CDF never reaches the node's level, NaN across a row where that CDF
-/// is not monotone. A cell or continuation that reads one is refused as a
-/// [`LadderGap`] instead of interpolated.
+/// never a difference of its samples (SPEC rule 2). `None` for a row without quantiles,
+/// which the builder stores as NaN.
 ///
 /// Two things this must not do, both of which it used to (gam#2600):
 ///
@@ -81,255 +36,106 @@ fn ladder_gap(nodes: &[f64]) -> Option<LadderGap> {
 ///   cell whose end slopes could make that cubic overshoot (either slope above
 ///   three secants, the Fritsch–Carlson bound) falls back to its chord, so the
 ///   band stays ordered; the secant decides only that and is never a derivative.
-fn ladder_quantile(ladder_row: ndarray::ArrayView1<'_, f64>, z: f64) -> Result<f64, LadderGap> {
+fn ladder_quantile(ladder_row: ndarray::ArrayView1<'_, f64>, z: f64) -> Option<f64> {
     let m = TRANSFORMATION_NORMAL_BAND_Z_NODES;
     assert_eq!(
         ladder_row.len(),
         2 * m,
         "quantile ladder row must hold node values then slopes on the fixed even z grid"
     );
+    if ladder_row[0].is_nan() {
+        return None;
+    }
     let values = ladder_row.slice(ndarray::s![..m]);
     let slopes = ladder_row.slice(ndarray::s![m..]);
     let z_max = TRANSFORMATION_NORMAL_BAND_Z_MAX;
     let step = 2.0 * z_max / ((m - 1) as f64);
     let t = (z + z_max) / step;
     if t <= 0.0 {
-        if let Some(gap) = ladder_gap(&[values[0], slopes[0]]) {
-            return Err(gap);
-        }
-        return Ok(values[0] + (z + z_max) * slopes[0]);
+        return Some(values[0] + (z + z_max) * slopes[0]);
     }
     if t >= (m - 1) as f64 {
-        if let Some(gap) = ladder_gap(&[values[m - 1], slopes[m - 1]]) {
-            return Err(gap);
-        }
-        return Ok(values[m - 1] + (z - z_max) * slopes[m - 1]);
+        return Some(values[m - 1] + (z - z_max) * slopes[m - 1]);
     }
     let j = t.floor() as usize;
     let frac = t - j as f64;
     let (q0, q1) = (values[j], values[j + 1]);
     let (m0, m1) = (slopes[j], slopes[j + 1]);
-    if let Some(gap) = ladder_gap(&[q0, q1, m0, m1]) {
-        return Err(gap);
-    }
     let secant = (q1 - q0) / step;
     if !(secant > 0.0 && m0 <= 3.0 * secant && m1 <= 3.0 * secant) {
-        return Ok(q0 + frac * (q1 - q0));
+        return Some(q0 + frac * (q1 - q0));
     }
     let (t2, t3) = (frac * frac, frac * frac * frac);
-    Ok((2.0 * t3 - 3.0 * t2 + 1.0) * q0
+    Some((2.0 * t3 - 3.0 * t2 + 1.0) * q0
         + (t3 - 2.0 * t2 + frac) * step * m0
         + (-2.0 * t3 + 3.0 * t2) * q1
         + (t3 - t2) * step * m1)
 }
 
-/// The Laplace-order posterior mean `E[Y|x]` (SPEC rule 3): the plug-in
-/// conditional mean the input builder stores in `offset`, plus the posterior-mean
-/// correction it stores in `auxiliary_scalar`. The plug-in pass reads `offset`
-/// alone.
-fn posterior_mean_response(input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
-    let correction = input.auxiliary_scalar.as_ref().ok_or_else(|| {
-        EstimationError::InvalidInput(
-            "transformation-normal prediction input is missing the posterior-mean correction \
-             (auxiliary_scalar)"
-                .to_string(),
-        )
-    })?;
-    if correction.len() != input.offset.len() {
-        return Err(EstimationError::InvalidInput(format!(
-            "transformation-normal posterior-mean correction has {} rows but the plug-in mean \
-             has {}",
-            correction.len(),
-            input.offset.len()
-        )));
-    }
-    Ok(&input.offset + correction)
+#[derive(Clone, Debug)]
+pub struct TransformationNormalPrediction {
+    /// `E[Y | x]` at the fitted coefficients.
+    pub mean_plugin: Array1<f64>,
+    /// `E[Y | x]` under their posterior.
+    pub mean: Array1<f64>,
+    pub observation: Option<ObservationBand>,
 }
 
-impl PredictionTransform for TransformationNormalPredictor {
-
-    fn response_family(&self) -> ResponseFamily {
-        // Only the *latent* `h(y)` is Gaussian. The generic family observation
-        // band must never be built from this (its σ lives in latent units);
-        // the predictor supplies its own response-scale band from the
-        // quantile ladder in `predict_posterior_mean`.
-        ResponseFamily::Gaussian
-    }
-
-    fn response_jacobian_rows(&self) -> Result<ResponseInterval, EstimationError> {
-        // `response` is the identity here (the offset already carries the
-        // response-scale conditional mean), so there is no link to transform
-        // through: an η interval already IS the response interval.
-        Ok(ResponseInterval::IdentityEta)
-    }
-    fn point_state(&self, input: &PredictInput) -> Result<LinearState, EstimationError> {
-        // This is the explicit plug-in state: the offset carries the precomputed
-        // plug-in conditional mean `E[Y|x; β̂]`, and the posterior-mean passes add
-        // its correction in `posterior_mean_response`. No covariance-propagated
-        // SE exists for this quantity (see the struct-level uncertainty contract),
-        // so the SEs are `None` — reporting zero would claim certainty the
-        // posterior does not have.
-        let h = input.offset.clone();
-        Ok(LinearState {
-            score_derivative: None,
-            eta: h.clone(),
-            mean: h,
-            eta_se: None,
-            mean_se: None,
-            response_index: None,
-            covariance_source: InferenceCovarianceMode::Conditional,
-        })
-    }
-
-    fn response(&self, eta: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        Ok(eta.clone())
-    }
-
-    fn bounds(&self) -> ResponseBounds {
-        ResponseBounds::UNBOUNDED
-    }
-
-}
-
-impl PredictableModel for TransformationNormalPredictor {
-    fn predict_plugin_response(
-        &self,
-        input: &PredictInput,
-    ) -> Result<PredictResult, EstimationError> {
-        predict_plugin_response_generic(self, input)
-    }
-
-    fn predict_with_uncertainty(
-        &self,
-        input: &PredictInput,
-    ) -> Result<PredictionWithSE, EstimationError> {
-        // The CTM predictor reports no covariance-derived SEs on the point path;
-        // its point is the Laplace-order posterior mean E[Y|x].
-        let h = posterior_mean_response(input)?;
-        Ok(PredictionWithSE {
-            eta: h.clone(),
-            mean: h,
-            eta_se: None,
-            mean_se: None,
-        })
-    }
-
-    fn predict_full_uncertainty(
-        &self,
-        input: &PredictInput,
-        fit: &UnifiedFitResult,
-        options: &PredictUncertaintyOptions,
-    ) -> Result<PredictUncertaintyResult, EstimationError> {
-        if !fit.log_likelihood.is_finite() {
-            return Err(EstimationError::InvalidInput(
-                "transformation-normal predict received a fit with a non-finite log-likelihood"
-                    .to_string(),
-            ));
-        }
-        Err(EstimationError::InvalidInput(format!(
-            "transformation-normal models cannot report coefficient-uncertainty intervals \
-             (level {} requested for {} rows): propagating the coefficient covariance through \
-             the inverse transform h⁻¹ requires the I-spline basis Jacobian, which is not part \
-             of the persisted quantile grid. Use predict_posterior_mean for the point E[Y|x] \
-             and its response-scale observation (predictive) interval.",
-            options.confidence_level,
-            input.offset.len(),
-        )))
-    }
-
-    fn predict_posterior_mean(
-        &self,
-        input: &PredictInput,
-        fit: &UnifiedFitResult,
-        options: &PosteriorMeanOptions,
-    ) -> Result<PredictPosteriorMeanResult, EstimationError> {
-        // The posterior mean is precomputed by the input builder: the plug-in
-        // conditional mean in `offset` plus its Laplace-order correction in
-        // `auxiliary_scalar`. The fit contributes no coefficient state here, but a
-        // non-finite fitted log-likelihood marks a corrupted payload.
-        if !fit.log_likelihood.is_finite() {
-            return Err(EstimationError::InvalidInput(
-                "transformation-normal predict received a fit with a non-finite log-likelihood"
-                    .to_string(),
-            ));
-        }
-        let h = posterior_mean_response(input)?;
-        let n = h.len();
-        let mut result = PredictPosteriorMeanResult {
-            score_derivative: None,
-            eta: h.clone(),
-            // The result struct requires an SE array; epistemic uncertainty is
-            // unavailable (see the struct-level contract), so no credible
-            // bounds or mean SE are emitted below and this array is inert.
-            eta_standard_error: Array1::zeros(n),
-            mean: h,
-            mean_standard_error: None,
-            mean_lower: None,
-            mean_upper: None,
-            observation_lower: None,
-            observation_upper: None,
-            point_covariance_source: InferenceCovarianceMode::Conditional,
-            uncertainty_covariance_source: None,
-            point_covariance_provenance: None,
-        };
-        if options.include_observation_interval
-            && let Some(level) = options.confidence_level
-        {
-            // The latent `h(Y) − η` is exactly standard normal by construction
-            // of the transformation model, so its band is read on `Φ`.
-            let z = crate::IntervalReference::Normal.central_multiplier(level)?;
-            let ladder = input.auxiliary_matrix.as_ref().ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "transformation-normal prediction input is missing the response-scale \
-                     quantile ladder (auxiliary_matrix)"
-                        .to_string(),
-                )
-            })?;
-            if ladder.nrows() != n || ladder.ncols() != 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES {
-                return Err(EstimationError::InvalidInput(format!(
-                    "transformation-normal quantile ladder shape mismatch: expected {}x{} \
-                     (node values then slopes), got {}x{}",
-                    n,
-                    2 * TRANSFORMATION_NORMAL_BAND_Z_NODES,
-                    ladder.nrows(),
-                    ladder.ncols()
-                )));
-            }
-            // Equal-tailed response-scale posterior-predictive band: the p-quantile
-            // of `Y|x` is `g⁻¹(Φ⁻¹(p)|x)`, interpolated from the tabulated node
-            // values and their exact slopes. `g⁻¹` is monotone increasing wherever
-            // it is tabulated and the interpolant is shape-preserving, so the band
-            // is ordered by construction.
-            let band_limit = |i: usize, target: f64| -> Result<f64, EstimationError> {
-                ladder_quantile(ladder.row(i), target).map_err(|gap| {
-                    EstimationError::InvalidInput(match gap {
-                        LadderGap::NotADistribution => format!(
-                            "transformation-normal predictive band at level {level} is undefined \
-                             at row {i}: under the Gaussian coefficient posterior the predictive \
-                             CDF Φ(ĥ/√(1+s²)) is not monotone there, so it has no quantiles"
-                        ),
-                        LadderGap::Unattainable => format!(
-                            "transformation-normal predictive band at level {level} is not \
-                             resolved at row {i}: the predictive CDF Φ(ĥ/√(1+s²)) does not reach \
-                             that level within the tabulated ladder, because the Gaussian \
-                             coefficient posterior leaves mass on transforms the monotone \
-                             likelihood forbids"
-                        ),
+/// Predicts the rows of `input`, with the band of a fresh response at coverage `level`.
+///
+/// The model has no credible band: the posterior of `E[Y | x]` needs `∂h⁻¹/∂β`, which the saved
+/// ladder does not hold.
+pub fn predict_transformation_normal(
+    input: &PredictInput,
+    level: Option<f64>,
+) -> Result<TransformationNormalPrediction, EstimationError> {
+    let missing = |what: &str| {
+        EstimationError::InvalidInput(format!(
+            "a transformation-normal prediction input needs its {what}, one per row"
+        ))
+    };
+    let rows = input.offset.len();
+    let correction = input
+        .auxiliary_scalar
+        .as_ref()
+        .filter(|correction| correction.len() == rows)
+        .ok_or_else(|| missing("posterior-mean correction"))?;
+    let observation = level
+        .map(|level| {
+            let ladder = input
+                .auxiliary_matrix
+                .as_ref()
+                .filter(|ladder| ladder.dim() == (rows, 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES))
+                .ok_or_else(|| missing("ladder of response quantiles"))?;
+            // `h(Y)` is standard normal, not Student-t.
+            let z = IntervalReference::Normal.central_multiplier(level)?;
+            let quantiles = |z: f64| {
+                ladder
+                    .outer_iter()
+                    .enumerate()
+                    .map(|(row, ladder)| {
+                        ladder_quantile(ladder, z).ok_or_else(|| {
+                            EstimationError::InvalidInput(format!(
+                                "the transformation-normal band at level {level} is undefined at \
+                                 row {row}: the coefficients are so uncertain there that the limits \
+                                 do not increase with the level"
+                            ))
+                        })
                     })
-                })
+                    .collect::<Result<Array1<f64>, _>>()
             };
-            let mut lower = Array1::<f64>::zeros(n);
-            let mut upper = Array1::<f64>::zeros(n);
-            for i in 0..n {
-                lower[i] = band_limit(i, -z)?;
-                upper[i] = band_limit(i, z)?;
-            }
-            result.observation_lower = Some(lower);
-            result.observation_upper = Some(upper);
-        }
-        Ok(result)
-    }
-
+            Ok::<_, EstimationError>(ObservationBand {
+                lower: quantiles(-z)?,
+                upper: quantiles(z)?,
+                content: Some(Array1::from_elem(rows, level)),
+            })
+        })
+        .transpose()?;
+    Ok(TransformationNormalPrediction {
+        mean_plugin: input.offset.clone(),
+        mean: &input.offset + correction,
+        observation,
+    })
 }
 
 #[cfg(test)]
@@ -429,26 +235,11 @@ mod tests {
     }
 
     #[test]
-    fn band_ladder_refuses_unattainable_and_undefined_levels() {
-        let m = TRANSFORMATION_NORMAL_BAND_Z_NODES;
-        let z_max = TRANSFORMATION_NORMAL_BAND_Z_MAX;
-        let mut unattainable = exp_ladder();
-        unattainable[m - 1] = f64::INFINITY;
-        unattainable[2 * m - 1] = f64::INFINITY;
-        assert!(matches!(
-            ladder_quantile(unattainable.view(), z_max - 0.1),
-            Err(LadderGap::Unattainable)
-        ));
-        assert!(matches!(
-            ladder_quantile(unattainable.view(), z_max + 1.0),
-            Err(LadderGap::Unattainable)
-        ));
-        assert!(ladder_quantile(unattainable.view(), 0.0).is_ok());
-        let undefined = Array1::from_elem(2 * m, f64::NAN);
-        assert!(matches!(
-            ladder_quantile(undefined.view(), 0.0),
-            Err(LadderGap::NotADistribution)
-        ));
+    fn a_ladder_without_quantiles_has_no_band() {
+        let undefined = Array1::from_elem(2 * TRANSFORMATION_NORMAL_BAND_Z_NODES, f64::NAN);
+        for z in [-5.0, 0.0, 5.0] {
+            assert!(ladder_quantile(undefined.view(), z).is_none());
+        }
     }
 
     #[test]

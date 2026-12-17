@@ -21,7 +21,7 @@ def test_validate_formula_accepts_documented_operators_and_rejects_ill_formed() 
     # the same operator family without the duplicate-term collision.
     valid_formula = "y ~ x3*x2 + x1/x2 + group(g)"
     info = gamfit.validate_formula(rows, valid_formula)
-    assert info.supported_by_python is True, "validate_formula should accept formulas using documented operator combinations"
+    assert info.model_class == "standard"
 
     with pytest.raises(Exception):
         gamfit.validate_formula(rows, "y ~ x1 + + x2")

@@ -130,13 +130,12 @@ fn family(frame_is_follow_up_varying: bool) -> SurvivalMarginalSlopeFamily {
         slope_layout,
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        flex_jet_arenas: new_flex_jet_arena_pool(),
+        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -610,10 +609,10 @@ fn an_exterior_warm_start_is_retreated_into_the_domain_2765() {
 }
 
 /// The retreat stops at the time block's own guard, not at the domain boundary
-/// (#2627, docs/marginal-slope.md:205). The smallest retreat with `η′₁ > 0` is
+/// (#2627). The smallest retreat with `η′₁ > 0` is
 /// interior by the bisection's resolution only, and `−log η′₁` then starts the
 /// inner solve where its gradient scales as `1/η′₁` and its curvature as
-/// `1/η′₁²`. The md:205 seeds started at `min η′₁ = 1.9e-14`, and every one was
+/// `1/η′₁²`. The seeds of that fit started at `min η′₁ = 1.9e-14`, and every one was
 /// refused at the reduced-face KKT check.
 #[test]
 fn an_exterior_warm_start_is_retreated_to_the_derivative_guard_2627() {
@@ -717,14 +716,8 @@ fn blocks_for(
                 design.to_dense().to_owned(),
             )),
             offset: Array1::zeros(N_ROWS),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(block_state.beta),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         })
         .collect()
 }

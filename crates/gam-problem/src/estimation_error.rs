@@ -2,85 +2,7 @@ use gam_linalg::LinalgError;
 use gam_linalg::faer_ndarray::FaerLinalgError;
 use serde::{Deserialize, Serialize};
 
-use crate::{BasisError, CustomFamilyError, FailureCategory, MonotoneRootError};
-
-/// The component of the negative-binomial theta root displacement a joint
-/// round could not derive (#4560).
-///
-/// The joint `(θ, ρ, β)` certificate judges the theta residual against the
-/// score's own rounding band plus the displacement the rho and beta
-/// certificates still leave the theta root in. That displacement is assembled
-/// from pieces, and a piece that cannot be formed is NOT worth zero: pricing it
-/// at zero makes the bound tighter than the certificates justify, so the round
-/// refuses a point it has no evidence against, and the refusal says nothing
-/// about why. Each variant names one such piece, and the refusal carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NegbinRootDisplacementGap {
-    /// `∂score/∂η` could not be formed at the accepted mode, so the root's
-    /// sensitivity to a move of that mode has no chain to travel.
-    ScoreEtaGradient,
-    /// The mode does not move by the law the implicit-function theorem assumes
-    /// here (a Firth-adjusted or inequality-constrained mode), or its penalized
-    /// Hessian did not factor as positive definite without a perturbation.
-    RootSensitivity,
-    /// The inner solve recorded no KKT tolerance, so the band it left the mode
-    /// in is unknown.
-    InnerKktTolerance,
-    /// The rho-block curvature could not be materialized densely, so the judged
-    /// subspace it is compressed onto cannot be formed.
-    RhoCurvature,
-    /// The judged rho curvature is not positive definite, so the displacement a
-    /// rho move of certificate size induces has no finite bound.
-    RhoGain,
-    /// The log-theta curvature is not finite and positive, so the score's own
-    /// accumulation band carries into no Newton displacement.
-    ScoreRoundingBand,
-    /// The pieces were each derived but their sum is not a finite, non-negative
-    /// displacement.
-    NonFiniteDisplacement,
-}
-
-impl std::fmt::Display for NegbinRootDisplacementGap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ScoreEtaGradient => {
-                "the score's eta-gradient could not be formed at the accepted mode"
-            }
-            Self::RootSensitivity => {
-                "the mode does not move by the law this root sensitivity assumes, or its \
-                 penalized Hessian did not factor as positive definite"
-            }
-            Self::InnerKktTolerance => "the inner solve recorded no KKT tolerance",
-            Self::RhoCurvature => "the rho-block curvature could not be materialized densely",
-            Self::RhoGain => "the judged rho curvature is not positive definite",
-            Self::ScoreRoundingBand => "the log-theta curvature is not finite and positive",
-            Self::NonFiniteDisplacement => {
-                "the assembled displacement is not a finite, non-negative number"
-            }
-        })
-    }
-}
-
-/// The theta root displacement a joint round measured, or the component that
-/// stopped it being measured ([`NegbinRootDisplacementGap`]).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub enum NegbinThetaRootDisplacement {
-    /// How far the theta root may sit from where the mode puts it, given the
-    /// bands the rho and beta certificates leave that mode in.
-    Derived(f64),
-    /// No displacement was derived, because this component was missing. The
-    /// round cannot judge its theta residual at all.
-    Missing(NegbinRootDisplacementGap),
-}
-
-impl std::fmt::Display for NegbinThetaRootDisplacement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Derived(value) => write!(f, "{value:.3e}"),
-            Self::Missing(gap) => write!(f, "none, because {gap}"),
-        }
-    }
-}
+use crate::{BasisError, CustomFamilyError, FailureCategory};
 
 /// Which rung of the stationarity ladder produced the bound a refusal was
 /// measured against (#2458).
@@ -267,191 +189,6 @@ impl std::fmt::Display for DominanceRefusalKind {
     }
 }
 
-/// Fixed-lambda solver stage that owns a resumable coefficient checkpoint.
-///
-/// The multinomial fitter has two distinct objectives: the ordinary softmax
-/// likelihood and the Firth/Jeffreys separation refit. Recording the stage is
-/// therefore part of correctness: a Firth checkpoint must resume the Firth
-/// objective rather than being mistaken for an ordinary multinomial start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FixedLambdaSolverStage {
-    BinomialMultiNewton,
-    MultinomialNewton,
-    MultinomialFirth,
-}
-
-impl core::fmt::Display for FixedLambdaSolverStage {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::BinomialMultiNewton => "binomial-multi Newton",
-            Self::MultinomialNewton => "multinomial Newton",
-            Self::MultinomialFirth => "multinomial Firth/Jeffreys Newton",
-        })
-    }
-}
-
-/// Exhaustive terminal reason for a fixed-lambda solve without a certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FixedLambdaStallReason {
-    IterationBudgetExhausted,
-    LineSearchExhausted,
-    StationarityCertificateFailed,
-}
-
-impl core::fmt::Display for FixedLambdaStallReason {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::IterationBudgetExhausted => "iteration budget exhausted",
-            Self::LineSearchExhausted => "line search exhausted without an accepted step",
-            Self::StationarityCertificateFailed => "stationarity certificate failed",
-        })
-    }
-}
-
-/// Solver-native first-order residual carried by a fixed-lambda stall.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FixedLambdaResidualKind {
-    /// Half the squared Newton decrement `0.5 * score' H^+ score`, in
-    /// objective units (Firth/Jeffreys and penalized vector-GLM solves).
-    NewtonDecrement,
-}
-
-impl core::fmt::Display for FixedLambdaResidualKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::NewtonDecrement => "Newton decrement",
-        })
-    }
-}
-
-/// Evidence from the exact stationarity check at the last accepted iterate.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct FixedLambdaStationarityEvidence {
-    pub kind: FixedLambdaResidualKind,
-    pub residual: f64,
-    pub bound: f64,
-}
-
-impl core::fmt::Display for FixedLambdaStationarityEvidence {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} {:.6e} against bound {:.6e}",
-            self.kind, self.residual, self.bound
-        )
-    }
-}
-
-/// Owned, serde-safe coefficient checkpoint for a fixed-lambda Newton solve.
-///
-/// Coefficients are row-major with shape `(rows, cols)`, where rows are the
-/// per-output coefficient count and columns are active outputs/classes. The
-/// values deliberately remain private so diagnostics cannot accidentally dump
-/// a potentially large coefficient vector; resume code accesses them through
-/// [`Self::values`] after calling [`Self::validate`].
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct FixedLambdaCheckpoint {
-    stage: FixedLambdaSolverStage,
-    coefficients_row_major: Vec<f64>,
-    rows: usize,
-    cols: usize,
-    completed_iterations: usize,
-}
-
-impl FixedLambdaCheckpoint {
-    pub fn new(
-        stage: FixedLambdaSolverStage,
-        coefficients_row_major: Vec<f64>,
-        rows: usize,
-        cols: usize,
-        completed_iterations: usize,
-    ) -> Result<Self, String> {
-        let checkpoint = Self {
-            stage,
-            coefficients_row_major,
-            rows,
-            cols,
-            completed_iterations,
-        };
-        checkpoint.validate()?;
-        Ok(checkpoint)
-    }
-
-    /// Validate persisted checkpoint geometry and coefficient finiteness before
-    /// rebuilding an ndarray view in a resumed solver.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.rows == 0 || self.cols == 0 {
-            return Err(format!(
-                "fixed-lambda checkpoint shape must be nonempty, got {}x{}",
-                self.rows, self.cols
-            ));
-        }
-        let expected = self.rows.checked_mul(self.cols).ok_or_else(|| {
-            format!(
-                "fixed-lambda checkpoint shape {}x{} overflows usize",
-                self.rows, self.cols
-            )
-        })?;
-        if self.coefficients_row_major.len() != expected {
-            return Err(format!(
-                "fixed-lambda checkpoint has {} coefficient values, expected {} for shape {}x{}",
-                self.coefficients_row_major.len(),
-                expected,
-                self.rows,
-                self.cols
-            ));
-        }
-        if let Some((index, _)) = self
-            .coefficients_row_major
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(format!(
-                "fixed-lambda checkpoint coefficient {index} must be finite"
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn stage(&self) -> FixedLambdaSolverStage {
-        self.stage
-    }
-
-    pub fn values(&self) -> &[f64] {
-        &self.coefficients_row_major
-    }
-
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub fn cols(&self) -> usize {
-        self.cols
-    }
-
-    pub fn completed_iterations(&self) -> usize {
-        self.completed_iterations
-    }
-}
-
-impl core::fmt::Display for FixedLambdaCheckpoint {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{} checkpoint {}x{} after {} iteration(s)",
-            self.stage, self.rows, self.cols, self.completed_iterations
-        )
-    }
-}
-
-impl core::fmt::Debug for FixedLambdaCheckpoint {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(self, f)
-    }
-}
-
 /// The exact error thrown across a fatal outer-objective boundary.
 ///
 /// Outer orchestration receives failures through two APIs. Direct evaluators
@@ -546,34 +283,9 @@ pub enum EstimationError {
     },
 
     #[error(
-        "{context} did not certify a stationary fixed-lambda optimum after {} iteration(s): \
-         {reason}; final minimized objective {objective_value:.6e}; {stationarity}. A fit is \
-         only minted from a converged optimization; resume by passing the carried checkpoint \
-         through the fixed-lambda input's `resume_from` field ({checkpoint}).",
-        .checkpoint.completed_iterations()
-    )]
-    FixedLambdaNewtonDidNotConverge {
-        /// Which fixed-λ Newton entry stalled (e.g. the multinomial softmax or
-        /// independent-binomial vector-GLM solve, or the Firth refit lane).
-        context: String,
-        /// Why the solver stopped without its convergence certificate.
-        reason: FixedLambdaStallReason,
-        /// Final value of the solver's minimized criterion. For ordinary vector
-        /// GLMs this is `-log L + penalty`; for the Firth lane it also includes
-        /// the negative Jeffreys `0.5 log det(I)` contribution.
-        objective_value: f64,
-        /// Exact first-order residual and the bound it failed to clear.
-        stationarity: FixedLambdaStationarityEvidence,
-        /// Last accepted coefficients and cumulative iteration count. This is
-        /// work-preservation state, not a fitted model, and carries no covariance
-        /// or prediction surface.
-        checkpoint: FixedLambdaCheckpoint,
-    },
-
-    #[error(
         "{context} has no certified smoothing optimum: {reason}. \
-         A fit is only minted from a converged optimization; resume from the \
-         checkpoint by passing `init_rhos` = {rho_checkpoint:?}."
+         A fit is only minted from a converged optimization; resume the search \
+         from the log smoothing parameters {rho_checkpoint:?}."
     )]
     BlockRemlDidNotConverge {
         /// Which block Gaussian REML route refused: block-orthogonal or exact
@@ -582,63 +294,26 @@ pub enum EstimationError {
         /// Why the certified Newton trust region on the scale-profiled
         /// objective returned no stationary point.
         reason: String,
-        /// Last iterate of the smoothing search, resumable through `init_rhos`.
+        /// Last iterate of the smoothing search, where a new one can start.
         rho_checkpoint: Vec<f64>,
     },
 
     #[error(
-        "Negative-binomial (theta, rho) optimization did not certify a joint optimum within \
-         {rounds} round(s): projected rho-gradient {rho_projected_grad_norm:.3e} against \
-         {rho_stationarity_bound:.3e}, theta-score Newton residual {theta_score_residual:.3e} \
-         against the score's own rounding band {theta_score_rounding_band:.3e} plus a root \
-         displacement of {theta_root_displacement}. A fit is only minted when both analytic \
-         partials are stationary at one identical point; resume from theta={theta_checkpoint:.6e} \
-         and rho={rho_checkpoint:?}."
+        "the estimated scale of the {family} family did not settle: after {passes} pass(es) at the \
+         selected smoothing it moved from {from:.6e} to {to:.6e}, and {reason}. A fit is reported \
+         only where the scale is the estimate at the fitted mean and the mean is stationary at that \
+         scale. A Beta precision or Gamma shape that keeps growing means that the response has no \
+         dispersion around the fitted mean."
     )]
-    NegativeBinomialAlternationDidNotConverge {
-        /// Joint block-coordinate rounds executed before exhaustion.
-        rounds: usize,
-        /// Conditional theta coordinate at the best measured checkpoint.
-        theta_checkpoint: f64,
-        /// KKT-projected rho-gradient norm at that checkpoint.
-        rho_projected_grad_norm: f64,
-        /// Bound the rho residual had to clear.
-        rho_stationarity_bound: f64,
-        /// Curvature-normalized log-theta score residual at that checkpoint.
-        theta_score_residual: f64,
-        /// Half of the resolution the certificate may demand: the score's own
-        /// accumulation band carried into the log-theta Newton displacement.
-        theta_score_rounding_band: f64,
-        /// The other half: how far the theta root may still sit from where the
-        /// mode puts it, or the component of that displacement the round could
-        /// not derive. A missing component is named rather than priced at zero,
-        /// which would demand a resolution the certificates do not justify
-        /// (#4560).
-        theta_root_displacement: NegbinThetaRootDisplacement,
-        /// Best measured log-smoothing checkpoint for warm-started resume.
-        rho_checkpoint: Vec<f64>,
-    },
-
-    #[error(
-        "Beta precision refinement did not converge: after {passes} alternation pass(es) at the \
-         selected smoothing the moment estimate moved from phi={prior_phi:.6e} to \
-         phi={refreshed_phi:.6e} and the mean re-solve at the refreshed precision ended \
-         '{inner_status}' (deviance {deviance:.6e}). The (beta, phi) alternation is only minted at \
-         a fixed point where both the mean and the precision are stationary; a precision that \
-         keeps growing means the response carries no dispersion around the fitted mean at this \
-         smoothing, so no finite beta precision exists to certify."
-    )]
-    BetaPrecisionRefinementDidNotConverge {
-        /// Alternation passes executed, counting the one whose re-solve failed.
+    ScaleDidNotSettle {
+        family: &'static str,
+        /// Times the scale was estimated at a solved mean.
         passes: usize,
-        /// Precision the failed re-solve was warm-started from.
-        prior_phi: f64,
-        /// Precision the failed re-solve was asked to fit at.
-        refreshed_phi: f64,
-        /// Deviance of the last certified mean, at `prior_phi`.
-        deviance: f64,
-        /// Terminal status (or error) of the re-solve at `refreshed_phi`.
-        inner_status: String,
+        /// Scale of the last solved mean.
+        from: f64,
+        /// Scale that failed.
+        to: f64,
+        reason: String,
     },
 
     #[error(
@@ -703,9 +378,9 @@ pub enum EstimationError {
     },
 
     #[error(
-        "Pre-fit rank deficiency detected in the realized unpenalized design: rank {rank} < {num_unpenalized_columns} \
-        unpenalized columns (min eigenvalue {min_eigenvalue:.3e}, tolerance {tolerance:.3e}, columns {column_indices:?}). \
-        Remove/reparameterize the aliased columns or add an explicit penalty/constraint before fitting."
+        "Pre-fit rank deficiency: some unpenalized terms carry the same information, so their coefficients \
+        are not determined (rank {rank} < {num_unpenalized_columns} columns; min eigenvalue {min_eigenvalue:.3e}, \
+        tolerance {tolerance:.3e}, design columns {column_indices:?})."
     )]
     PrefitRankDeficientDesignDetected {
         rank: usize,
@@ -976,8 +651,7 @@ pub enum EstimationError {
          {inner_status}, outer status {outer_status}, after {outer_iterations} outer \
          iteration(s); final objective {}; stationarity {stationarity}, \
          step {step}. The best rho checkpoint is \
-         {rho_checkpoint:?} and the resume token is {resume_token:?}; no fitted-model \
-         API was constructed.",
+         {rho_checkpoint:?}; no fitted-model API was constructed.",
         .final_value.map_or_else(
             || "unavailable (this fit has no criterion value)".to_string(),
             |value| format!("{value:.6e}"),
@@ -1006,9 +680,6 @@ pub enum EstimationError {
         step: FitStationarityEvidence,
         /// Work-preserving smoothing checkpoint; this is not a fit.
         rho_checkpoint: Vec<f64>,
-        /// Opaque durable-cache resume token, when checkpoint persistence was
-        /// enabled for the failed run.
-        resume_token: Option<String>,
     },
 
     #[error("{context}: unified evaluator returned no gradient in {mode} mode")]
@@ -1028,18 +699,21 @@ pub enum EstimationError {
     /// this is a fact about the trial point, and the outer search walks away
     /// from it (#4468).
     #[error(
-        "The penalized inner solve did not resolve at this smoothing strength ({context}).          The object that failed carries the penalty, so a heavier penalty can resolve it;          the outer search treats this smoothing strength as infeasible."
+        "The penalized inner solve did not resolve at this smoothing strength ({context}). The object that failed carries the penalty, so a heavier penalty can resolve it; the outer search treats this smoothing strength as infeasible."
     )]
     InnerSolveUnresolvedAtRho { context: &'static str },
 
     /// The model is not identified by its design and its penalty together, at
-    /// any smoothing strength: the weighted design has no rank, or the penalty
+    /// any smoothing strength: the weighted design has no rank, the penalty
     /// leaves a direction of the design's null space unpenalized, so
-    /// `XᵀWX + λS` is singular for EVERY `λ`. Moving ρ cannot change that, so
+    /// `XᵀWX + λS` is singular for EVERY `λ`, or the unpenalized directions
+    /// use up the rows. Moving ρ cannot change that, so
     /// it is fatal, and it is the one class for which "reduce the number of
     /// knots or increase regularization" is the right advice (#3310, #4468).
     #[error(
-        "The model is not identified by its design and penalty together ({context}): the          penalized Hessian is singular at every smoothing strength, so no smoothing          parameter can be scored. Reduce the number of basis functions, or penalize the          direction the design does not identify."
+        "The model is not identified by its design and penalty together ({context}), so no \
+         smoothing parameter can be scored. Reduce the number of basis functions, or penalize \
+         the direction the design does not identify."
     )]
     ModelIsUnidentified { context: &'static str },
 
@@ -1049,7 +723,7 @@ pub enum EstimationError {
     /// producers factor λ-free objects — the unpenalized Gram `XᵀWX`, a tangent
     /// precision — so no smoothing strength repairs it.
     #[error(
-        "The {context} factor is singular at coordinate {index}: its pivot is {pivot:.3e}.          The factored operator carries no penalty, so no smoothing strength repairs it."
+        "The {context} factor is singular at coordinate {index}: its pivot is {pivot:.3e}. The factored operator carries no penalty, so no smoothing strength repairs it."
     )]
     SingularFactorPivot {
         context: &'static str,
@@ -1062,7 +736,7 @@ pub enum EstimationError {
     /// no numerical value at all, so the failure has no conditioning content
     /// and no smoothing strength changes it (#4468).
     #[error(
-        "The sparse factorization's {stage} stage failed. That stage reads only the          sparsity pattern, so the failure is structural: it carries no conditioning and          no smoothing strength changes it."
+        "The sparse factorization's {stage} stage failed. That stage reads only the sparsity pattern, so the failure is structural: it carries no conditioning and no smoothing strength changes it."
     )]
     SymbolicFactorizationFailed { stage: &'static str },
 
@@ -1180,9 +854,6 @@ pub enum EstimationError {
         upper: f64,
     },
 
-    #[error("monotone root solve: {0}")]
-    MonotoneRoot(#[from] MonotoneRootError),
-
     #[error("Calibrator training failed: {0}")]
     CalibratorTrainingFailed(String),
 
@@ -1243,16 +914,19 @@ impl EstimationError {
     /// the two front ends disagreed (#2470).
     #[must_use]
     pub fn advice(&self) -> Option<String> {
-        const SEPARATION: &str = "Enable Firth/Jeffreys bias reduction, remove or regularize \
-             the separating predictor, or switch link via link(type=...).";
+        const SEPARATION: &str = "Use Firth/Jeffreys bias reduction (firth=True, or --firth on the \
+             command line), remove or regularize the separating predictor, or switch link via \
+             link(type=...).";
         // A Firth-capable binomial fit adopts the Jeffreys prior on a pre-fit
         // certificate (#3129), so the certificate reaches the caller only when
         // the prior cannot be armed: optimized link parameters (#2654).
         const PREFIT_SEPARATION: &str = "Fix the SAS or mixture link parameters instead of \
              optimizing them so the Jeffreys prior can be fitted, remove or regularize the \
              separating predictor, or switch link via link(type=...).";
-        const CONDITIONING: &str = "Check for collinear or constant predictors and overly \
-             complex smooth bases.";
+        const NOT_CONVERGED: &str = "There is no model, because the fit stopped before it reached \
+             an optimum. Try fewer terms or a smaller k, and look for a separated outcome, extreme \
+             values, or two columns that carry the same information. If that does not help, please \
+             report this message at https://github.com/SauersML/gam/issues.";
         match self {
             Self::BasisError(inner) => inner.advice(),
             Self::OuterObjectiveEvaluationFailed { source, .. } => {
@@ -1283,7 +957,8 @@ impl EstimationError {
                  that force the mean to the boundary."
             )),
             Self::PrefitRankDeficientDesignDetected { column_indices, .. } => Some(format!(
-                "Matrix conditioning issue in unpenalized columns {column_indices:?}. {CONDITIONING}"
+                "Look among design columns {column_indices:?} for one that is constant, a copy or a \
+                 sum of others, and remove it."
             )),
             Self::ModelIsUnidentified { .. }
             | Self::InnerSolveUnresolvedAtRho { .. }
@@ -1291,10 +966,14 @@ impl EstimationError {
             | Self::SymbolicFactorizationFailed { .. }
             | Self::HessianNotPositiveDefinite { .. }
             | Self::LinearSystemSolveFailed(_)
-            | Self::EigendecompositionFailed(_) => Some(format!(
-                "Matrix conditioning issue detected. {CONDITIONING}"
-            )),
-            _ => None,
+            | Self::EigendecompositionFailed(_) => Some(
+                "Look for constant or collinear predictors, and try a smaller k.".to_string(),
+            ),
+            _ => matches!(
+                self.failure_category(),
+                FailureCategory::Convergence | FailureCategory::StartupSeeds
+            )
+            .then(|| NOT_CONVERGED.to_string()),
         }
     }
 
@@ -1302,7 +981,7 @@ impl EstimationError {
     /// trial point it was produced at.
     ///
     /// The outer optimizer can survive an infeasible trial: it maps the
-    /// point to `OuterEval::infeasible`, backs off, and continues. It
+    /// point to a recoverable error, backs off, and continues. It
     /// cannot survive a structural failure. Deciding which is which is
     /// the producer's job, and the answer must travel with the error
     /// rather than be reconstructed downstream from its rendered text
@@ -1328,18 +1007,12 @@ impl EstimationError {
             Self::TrialPointRefused { .. } => true,
             // The #784 correction's stage says whether it is a fact about this rho.
             Self::BlockQuadratureCorrectionRefused { stage } => stage.is_trial_point_local(),
-            // "The inner problem at THIS rho is too hard to evaluate, try a
-            // different rho" — [`Self::is_inner_solve_retreat`]'s own words for
-            // exactly these five, and verbatim this predicate's definition. The
-            // two used to disagree, so a P-IRLS budget exhaustion was a retreat
-            // at one layer and a fatal at this one; #2593 unified them, and
-            // `is_inner_solve_retreat` now reads this table rather than keeping
-            // a second one.
+            // The inner problem at THIS rho is too hard to evaluate: try a
+            // different rho (#2593).
             Self::InnerSolveUnresolvedAtRho { .. }
             | Self::PerfectSeparationDetected { .. }
             | Self::MultinomialSeparationDetected { .. }
-            | Self::PirlsDidNotConverge { .. }
-            | Self::FixedLambdaNewtonDidNotConverge { .. } => true,
+            | Self::PirlsDidNotConverge { .. } => true,
             // The inner maximum at THIS rho is on the link's feasibility
             // boundary; a heavier penalty can pull it inside, as it can pull a
             // quasi-separated fit back from infinity.
@@ -1362,8 +1035,7 @@ impl EstimationError {
             | Self::PenaltySpectrumIndefinite { .. }
             | Self::ParameterConstraintViolation { .. }
             | Self::BlockRemlDidNotConverge { .. }
-            | Self::NegativeBinomialAlternationDidNotConverge { .. }
-            | Self::BetaPrecisionRefinementDidNotConverge { .. }
+            | Self::ScaleDidNotSettle { .. }
             | Self::PrefitPerfectSeparationDetected { .. }
             | Self::PrefitLinearSeparationDetected { .. }
             | Self::PrefitLatentScoreSeparationDetected { .. }
@@ -1390,7 +1062,6 @@ impl EstimationError {
             | Self::ExactTweedieSeriesWorkLimit { .. }
             | Self::DenseMaterializationRefused { .. }
             | Self::LogStrengthDomainViolation { .. }
-            | Self::MonotoneRoot { .. }
             | Self::CalibratorTrainingFailed { .. }
             | Self::InvalidSpecification { .. }
             | Self::PredictionError { .. } => false,
@@ -1477,31 +1148,6 @@ impl EstimationError {
         }
     }
 
-    /// Classifies inner-solve failures that the outer REML loop should
-    /// treat as a soft retreat (return +inf cost / infeasible outer-eval)
-    /// rather than propagate as a hard error.
-    ///
-    /// Why: when the penalised Hessian becomes effectively singular at the
-    /// current rho, when P-IRLS hits a perfect-separation diagnostic, or when
-    /// it exhausts its iteration budget, the outer optimiser's correct
-    /// response is to back away from this rho — not to terminate the fit.
-    /// Each of them encodes "the inner problem at this rho is too hard
-    /// to evaluate, try a different rho".
-    pub fn is_inner_solve_retreat(&self) -> bool {
-        // ONE table. This method and `is_trial_point_infeasible` ask the same
-        // question -- "is this a statement about this rho, or about the
-        // problem?" -- and used to answer it from two separate variant lists
-        // that had drifted apart. Keeping a second list here is what let them
-        // drift, so there is no longer a second list (#2593).
-        //
-        // The relation is delegation, not equality: `is_trial_point_infeasible`
-        // is strictly wider, because it also asks the producer through
-        // `CustomFamily(..)` and honours the typed `TrialPointRefused`. Every
-        // retreat is an infeasibility; not every infeasibility arrives as one
-        // of the five inner-solve shapes.
-        self.is_trial_point_infeasible()
-    }
-
     /// The typed error that decided this failure: the innermost engine error a
     /// wrapper variant carries, or `self`.
     ///
@@ -1546,10 +1192,8 @@ impl EstimationError {
                 }
             }
             Self::PirlsDidNotConverge { .. }
-            | Self::FixedLambdaNewtonDidNotConverge { .. }
             | Self::BlockRemlDidNotConverge { .. }
-            | Self::NegativeBinomialAlternationDidNotConverge { .. }
-            | Self::BetaPrecisionRefinementDidNotConverge { .. }
+            | Self::ScaleDidNotSettle { .. }
             | Self::IdentifiedRankNotLocallyConstant { .. }
             | Self::RemlOptimizationFailed(_)
             | Self::TrialPointRefused { .. }
@@ -1598,8 +1242,7 @@ impl EstimationError {
             | Self::LaplacePrecisionIndefinite { .. }
             | Self::InverseLinkDomainViolation { .. }
             | Self::PirlsRowGeometryUnrepresentable { .. }
-            | Self::LogStrengthDomainViolation { .. }
-            | Self::MonotoneRoot(_) => FailureCategory::Numerical,
+            | Self::LogStrengthDomainViolation { .. } => FailureCategory::Numerical,
             // Prose from the calibrator's own trainer; no producer names a kind.
             Self::CalibratorTrainingFailed(_) => FailureCategory::Unclassified,
         }
@@ -1638,17 +1281,11 @@ impl EstimationError {
                 "EstimationError::ParameterConstraintViolation"
             }
             Self::PirlsDidNotConverge { .. } => "EstimationError::PirlsDidNotConverge",
-            Self::FixedLambdaNewtonDidNotConverge { .. } => {
-                "EstimationError::FixedLambdaNewtonDidNotConverge"
-            }
             Self::BlockRemlDidNotConverge { .. } => {
                 "EstimationError::BlockRemlDidNotConverge"
             }
-            Self::NegativeBinomialAlternationDidNotConverge { .. } => {
-                "EstimationError::NegativeBinomialAlternationDidNotConverge"
-            }
-            Self::BetaPrecisionRefinementDidNotConverge { .. } => {
-                "EstimationError::BetaPrecisionRefinementDidNotConverge"
+            Self::ScaleDidNotSettle { .. } => {
+                "EstimationError::ScaleDidNotSettle"
             }
             Self::PerfectSeparationDetected { .. } => "EstimationError::PerfectSeparationDetected",
             Self::PrefitPerfectSeparationDetected { .. } => {
@@ -1725,7 +1362,6 @@ impl EstimationError {
             Self::LogStrengthDomainViolation { .. } => {
                 "EstimationError::LogStrengthDomainViolation"
             }
-            Self::MonotoneRoot(_) => "EstimationError::MonotoneRoot",
             Self::CalibratorTrainingFailed(_) => "EstimationError::CalibratorTrainingFailed",
             Self::InvalidSpecification(_) => "EstimationError::InvalidSpecification",
             Self::PredictionError => "EstimationError::PredictionError",
@@ -1823,40 +1459,9 @@ mod trial_point_classification_tests {
                 stop: "max iterations reached".to_string(),
                 last_change: 1.0e-2,
             },
-            // The fifth shape. The fixture carried four while the table it
-            // covers -- and this test's own doc, five lines up -- says five, so
-            // the fixed-lambda Newton stall was the one arm nothing pinned.
-            // That is the retreat the multinomial and independent-binomial
-            // vector-GLM lanes actually emit, and it is the arm a regression
-            // flipping to `false` would have slipped past unnoticed.
-            EstimationError::FixedLambdaNewtonDidNotConverge {
-                context: "trial-point classification fixture".to_string(),
-                reason: FixedLambdaStallReason::IterationBudgetExhausted,
-                objective_value: 12.5,
-                stationarity: FixedLambdaStationarityEvidence {
-                    kind: FixedLambdaResidualKind::NewtonDecrement,
-                    residual: 1.0e-3,
-                    bound: 1.0e-8,
-                },
-                checkpoint: FixedLambdaCheckpoint::new(
-                    FixedLambdaSolverStage::MultinomialNewton,
-                    vec![0.0, 0.0],
-                    2,
-                    1,
-                    40,
-                )
-                .expect("fixture checkpoint geometry is valid"),
-            },
         ];
         for error in retreats {
-            assert!(
-                error.is_inner_solve_retreat(),
-                "fixture must be a retreat: {error}"
-            );
-            assert!(
-                error.is_trial_point_infeasible(),
-                "a retreat is by its own definition a trial-point infeasibility: {error}"
-            );
+            assert!(error.is_trial_point_infeasible(), "fixture must be a retreat: {error}");
         }
     }
 
@@ -1888,15 +1493,6 @@ impl From<LinalgError> for EstimationError {
             // hands it the penalized Hessian, so a numeric pivot loss there is
             // ρ-local, while the symbolic stages read only the sparsity
             // pattern and are structural (#4468).
-            LinalgError::SingularFactorPivot {
-                context,
-                index,
-                pivot,
-            } => EstimationError::SingularFactorPivot {
-                context,
-                index,
-                pivot,
-            },
             LinalgError::PenalizedPivotUnresolvedAtRho { context } => {
                 EstimationError::InnerSolveUnresolvedAtRho { context }
             }
@@ -2028,7 +1624,7 @@ mod tests {
         );
     }
 
-    // ── is_inner_solve_retreat ────────────────────────────────────────────────
+    // ── is_trial_point_infeasible ─────────────────────────────────────────────
 
     /// The penalized object carries λ, so its failure is a fact about this ρ
     /// and the search retreats; the λ-free classes it was split from do not
@@ -2039,7 +1635,7 @@ mod tests {
             EstimationError::InnerSolveUnresolvedAtRho {
                 context: "penalized Hessian factorization"
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
         for fatal in [
             EstimationError::ModelIsUnidentified {
@@ -2055,11 +1651,10 @@ mod tests {
             },
         ] {
             assert!(
-                !fatal.is_inner_solve_retreat(),
+                !fatal.is_trial_point_infeasible(),
                 "{} is λ-free, so no ρ repairs it",
                 fatal.variant_name()
             );
-            assert!(!fatal.is_trial_point_infeasible());
         }
     }
 
@@ -2070,7 +1665,7 @@ mod tests {
                 iteration: 3,
                 max_abs_eta: 50.0
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
     }
 
@@ -2083,7 +1678,7 @@ mod tests {
                 active_class_index: 2,
                 row_index: 7
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
     }
 
@@ -2096,20 +1691,20 @@ mod tests {
                 stop: "LM step search exhausted".to_string(),
                 last_change: 1e-3
             }
-            .is_inner_solve_retreat()
+            .is_trial_point_infeasible()
         );
     }
 
     #[test]
     fn invalid_input_is_not_retreat() {
-        assert!(!EstimationError::InvalidInput("bad".to_string()).is_inner_solve_retreat());
+        assert!(!EstimationError::InvalidInput("bad".to_string()).is_trial_point_infeasible());
     }
 
     #[test]
     fn reml_optimization_failed_is_not_retreat() {
         assert!(
             !EstimationError::RemlOptimizationFailed("outer fail".to_string())
-                .is_inner_solve_retreat()
+                .is_trial_point_infeasible()
         );
     }
 
@@ -2153,7 +1748,7 @@ mod tests {
         let advice = wrapped
             .advice()
             .expect("conditioning advice survives the wrap");
-        assert!(advice.contains("conditioning"), "{advice}");
+        assert!(advice.contains("collinear"), "{advice}");
 
         let input = EstimationError::InvalidInput("frame mismatch".to_string())
             .wrap_preserving_trial_point("inner state");
@@ -2196,7 +1791,7 @@ mod tests {
             wrapped
                 .advice()
                 .expect("typed advice")
-                .contains("conditioning")
+                .contains("collinear")
         );
         assert!(std::error::Error::source(&wrapped).is_some());
         assert!(!wrapped.is_trial_point_infeasible());
@@ -2235,100 +1830,6 @@ mod tests {
         assert!(message.contains("after 3 of 42 iteration(s)"), "{message}");
         assert!(message.contains("LM step search exhausted"), "{message}");
         assert!(!message.contains("within 42 iterations"), "{message}");
-    }
-
-    #[test]
-    fn fixed_lambda_checkpoint_validates_shape_and_values() {
-        let checkpoint = FixedLambdaCheckpoint::new(
-            FixedLambdaSolverStage::MultinomialNewton,
-            vec![1.0, 2.0, 3.0, 4.0],
-            2,
-            2,
-            7,
-        )
-        .expect("well-shaped finite checkpoint");
-        assert_eq!(
-            checkpoint.stage(),
-            FixedLambdaSolverStage::MultinomialNewton
-        );
-        assert_eq!(checkpoint.values(), &[1.0, 2.0, 3.0, 4.0]);
-        assert_eq!((checkpoint.rows(), checkpoint.cols()), (2, 2));
-        assert_eq!(checkpoint.completed_iterations(), 7);
-
-        assert!(
-            FixedLambdaCheckpoint::new(
-                FixedLambdaSolverStage::BinomialMultiNewton,
-                vec![1.0],
-                2,
-                1,
-                0,
-            )
-            .is_err(),
-            "coefficient length must match rows * cols"
-        );
-        assert!(
-            FixedLambdaCheckpoint::new(
-                FixedLambdaSolverStage::BinomialMultiNewton,
-                vec![f64::NAN],
-                1,
-                1,
-                0,
-            )
-            .is_err(),
-            "checkpoint coefficients must be finite"
-        );
-        assert!(
-            FixedLambdaCheckpoint::new(
-                FixedLambdaSolverStage::MultinomialFirth,
-                Vec::new(),
-                usize::MAX,
-                2,
-                0,
-            )
-            .is_err(),
-            "checkpoint shape multiplication must not overflow"
-        );
-    }
-
-    #[test]
-    fn fixed_lambda_error_displays_evidence_but_never_coefficients() {
-        let checkpoint = FixedLambdaCheckpoint::new(
-            FixedLambdaSolverStage::MultinomialFirth,
-            vec![12_345.678_9, -98_765.432_1],
-            2,
-            1,
-            11,
-        )
-        .expect("valid checkpoint");
-        let checkpoint_debug = format!("{checkpoint:?}");
-        assert!(!checkpoint_debug.contains("12345.6789"));
-        assert!(!checkpoint_debug.contains("98765.4321"));
-        let err = EstimationError::FixedLambdaNewtonDidNotConverge {
-            context: "test Firth solve".to_string(),
-            reason: FixedLambdaStallReason::LineSearchExhausted,
-            objective_value: 3.25,
-            stationarity: FixedLambdaStationarityEvidence {
-                kind: FixedLambdaResidualKind::NewtonDecrement,
-                residual: 0.125,
-                bound: 1.0e-7,
-            },
-            checkpoint,
-        };
-
-        let display = err.to_string();
-        assert!(display.contains("test Firth solve"));
-        assert!(display.contains("line search exhausted"));
-        assert!(display.contains("Newton decrement"));
-        assert!(display.contains("2x1"));
-        assert!(display.contains("11 iteration"));
-        assert!(!display.contains("12345.6789"));
-        assert!(!display.contains("98765.4321"));
-        assert_eq!(
-            format!("{err:?}"),
-            display,
-            "Debug delegates to safe Display"
-        );
-        assert!(err.is_inner_solve_retreat());
     }
 
     // ── From<LinalgError> ─────────────────────────────────────────────────────
@@ -2386,12 +1887,12 @@ mod tests {
                 gap: 1e-12,
                 tolerance: 1e-10,
             },
-            BlockQuadratureCorrectionStage::AxisSplitWithoutExactCurvature { block_dim: 2 },
+            BlockQuadratureCorrectionStage::WithoutObservedCurvature { block_dim: 2 },
         ];
         for stage in rho_local {
             let error = EstimationError::BlockQuadratureCorrectionRefused { stage };
             assert!(
-                error.is_trial_point_infeasible() && error.is_inner_solve_retreat(),
+                error.is_trial_point_infeasible(),
                 "a rho-local correction stage must back the outer search off: {error}"
             );
             assert!(
@@ -2490,11 +1991,10 @@ pub enum BlockQuadratureCorrectionStage {
         gap: f64,
         tolerance: f64,
     },
-    /// The admission latched the axis-by-axis block marginal, whose mixed-axis term is exact
-    /// to its order only when the excess over the Laplace Gaussian starts at cubic order, which
-    /// needs the Laplace Hessian weights to be the likelihood's own second derivative, and this
-    /// rho's inner solve converged under the expected-information surrogate instead.
-    AxisSplitWithoutExactCurvature { block_dim: usize },
+    /// The inner solve at this rho could not certify the observed curvature. The block marginal's
+    /// mixed-axis term and its derivatives need the Hessian weights to be the likelihood's own
+    /// second derivative.
+    WithoutObservedCurvature { block_dim: usize },
 }
 
 impl BlockQuadratureCorrectionStage {
@@ -2509,7 +2009,7 @@ impl BlockQuadratureCorrectionStage {
             | Self::NonPositivePenalizedCurvature { .. }
             | Self::EigenpairResolutionUnavailable { .. }
             | Self::EigenframeNearDegeneracy { .. }
-            | Self::AxisSplitWithoutExactCurvature { .. } => true,
+            | Self::WithoutObservedCurvature { .. } => true,
             Self::CorrectorReturnedNoMoments { .. } | Self::LatchedBlockUnavailable { .. } => {
                 false
             }
@@ -2569,11 +2069,10 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
                  differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, where the \
                  eigenframe is not differentiable"
             ),
-            Self::AxisSplitWithoutExactCurvature { block_dim } => write!(
+            Self::WithoutObservedCurvature { block_dim } => write!(
                 f,
-                "the {block_dim}-direction block was admitted axis by axis, whose mixed-axis term \
-                 needs an excess that starts at cubic order and so the observed Hessian, and this \
-                 rho's inner solve converged under the expected-information surrogate"
+                "the {block_dim}-direction block marginal needs the observed curvature, which this \
+                 rho's inner solve could not certify"
             ),
         }
     }

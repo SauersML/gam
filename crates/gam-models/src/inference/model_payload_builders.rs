@@ -1,19 +1,8 @@
-//! Shared, source-agnostic builders for saved-model payloads.
+//! The saved-model payload of each fitted family.
 //!
-//! The CLI (`src/main.rs`) and the Python FFI (`crates/gam-pyffi/src/lib.rs`)
-//! both persist fitted models, and both used to assemble the serialized
-//! [`FittedModelPayload`] independently. That meant the on-disk contract for a
-//! given model kind could silently drift depending on whether the model was
-//! created through the CLI or through Python — exactly the failure mode that
-//! repeatedly bit the marginal-slope save→load path.
-//!
-//! This module assembles the *semantic* payload exactly once. Each caller is
-//! responsible only for the source-specific work of producing the resolved
-//! semantic inputs (the CLI threads them through from its argument parsing and
-//! fit pipeline; the FFI freezes term collections from designs and re-derives
-//! metadata from the [`FitConfig`]). Once both sides hand the same semantic
-//! content to the same assembler, payload drift becomes impossible by
-//! construction.
+//! Each `payload_for_*` adapter turns one family's fit result into the resolved
+//! inputs of its `assemble_*` function, which decides what that model kind
+//! stores. [`fit_formula_to_payload`] calls them for every front end.
 
 use crate::bms::deviation_runtime::AnchorComponentTag;
 use crate::bms::{
@@ -21,21 +10,16 @@ use crate::bms::{
 };
 use crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL;
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
+pub use crate::fit_orchestration::fit_formula_to_payload;
 use crate::fit_orchestration::{
-    DispersionLocationScaleFitResult, ExpectileLocationScaleFitResult, FitConfig, FitNoteSink,
-    FitNotes, FitRequest, FitResult, StandardFitResult, WorkflowError,
-    expectile_levels_for_config, fit_formula_through_adaptive_resolution,
-    fit_materialized_standard_with_notes, fit_model, materialize,
+    DispersionLocationScaleFitResult, ExpectileLocationScaleFitResult, FitConfig, FitNotes,
+    StandardFitResult, expectile_levels_for_config,
 };
-use crate::gamlss::{
-    BinomialLocationScaleFitResult, DispersionFamilyKind, GaussianLocationScaleFitResult,
-};
+use crate::gamlss::{BinomialLocationScaleFitResult, GaussianLocationScaleFitResult};
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    ModelKind, SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
-    SavedResidualCascade, SavedSplineScan, SavedSurvivalLocationScaleStructure,
-    SavedTransformationNormalGeometry, TransformationNormalParameterization,
-    TransformationScoreCalibration,
+    SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
+    SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, survival_baseline_targetname,
@@ -47,7 +31,7 @@ use crate::survival::location_scale::{
     residual_distribution_from_inverse_link,
 };
 use crate::transformation_normal::{TransformationNormalFamily, TransformationNormalFitResult};
-use crate::wiggle::{WigglePenaltyMetadata, canonical_wiggle_function_penalties};
+use crate::wiggle::{CentredWarp, WigglePenaltyMetadata};
 use gam_data::{DataSchema, EncodedDataset};
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::types::{
@@ -62,7 +46,6 @@ use gam_terms::inference::formula_dsl::{
 };
 use gam_terms::smooth::{BlockwisePenalty, TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2};
-use std::collections::HashMap;
 
 /// Family tag persisted for Bernoulli marginal-slope saved models.
 const FAMILY_BERNOULLI_MARGINAL_SLOPE: &str = "bernoulli-marginal-slope";
@@ -232,15 +215,11 @@ impl RealizedRawPenaltyTopology {
         // fitting and saved-model replay. This is not a guessed coefficient
         // ridge: these are the exact final-function penalties named by the
         // fitted topology, in the fitted LinkWiggle raw coefficient frame.
-        let canonical = canonical_wiggle_function_penalties(
-            knots,
-            degree,
-            &metadata.derivative_orders,
-            metadata.double_penalty,
-        )
-        .map_err(|reason| {
-            format!("failed to realize standard link-wiggle penalty topology: {reason}")
-        })?;
+        let canonical = CentredWarp::new(knots, degree)
+            .and_then(|warp| warp.penalties(&metadata.derivative_orders, metadata.double_penalty))
+            .map_err(|reason| {
+                format!("failed to realize standard link-wiggle penalty topology: {reason}")
+            })?;
         if canonical.metadata != *metadata {
             return Err(format!(
                 "standard link-wiggle penalty topology {:?} disagrees with the canonical topology {:?} rebuilt from the fitted knots and derivative orders",
@@ -294,16 +273,7 @@ fn standard_conformal_penalty(
     });
     // The conformal refits minimize the plain penalized likelihood: an
     // inequality-constrained coefficient space is a different fitting map.
-    let constrained = design.linear_constraints.is_some()
-        || design
-            .coefficient_lower_bounds
-            .as_ref()
-            .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-    if expectile
-        || fit_config.weight_column.is_some()
-        || fit_config.flexible_link
-        || constrained
-    {
+    if expectile || fit_config.weight_column.is_some() || design.linear_constraints.is_some() {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;
@@ -383,17 +353,8 @@ fn glm_conformal_penalty(
         &penalized,
         scale,
     )?;
-    // v40 (#4103): carry the COMPONENTS beside the sum. `s_lambda` above is
-    // `Σ_k λ_k S_k` recovered by cancellation from the normal matrix, and the
-    // honest map cannot re-select against a sum -- its criterion carries
-    // `log|Σ_k e^{ρ_k}S_k|₊`, which a sum has already lost (#2644).
-    //
-    // The blocks carried are the DESIGN's own penalties, unscaled, paired with
-    // the `λ_k` the criterion selected. The Gamma dispersion `scale` above
-    // belongs to the P-IRLS weights the Gram was formed with, not to the
-    // criterion's penalties, so applying it here would pair a scaled block with
-    // an unscaled strength. The pair carried is the one the fit actually
-    // optimised.
+    // The blocks are the design's own penalties. The Gamma dispersion `scale`
+    // belongs to the P-IRLS weights the Gram was formed with, not to them.
     let p = design.design.ncols();
     let mut components = Vec::with_capacity(design.penalties.len());
     for (index, penalty) in design.penalties.iter().enumerate() {
@@ -420,34 +381,24 @@ fn glm_conformal_penalty(
             components.len()
         ));
     }
-    let mut log_strengths = Vec::with_capacity(components.len());
-    for (index, &lambda) in fit.lambdas.iter().enumerate() {
-        if !(lambda.is_finite() && lambda > 0.0) {
-            return Err(format!(
-                "full conformal penalty: fitted smoothing parameter {index} is {lambda}, which \
-                 has no log-strength"
-            ));
-        }
-        log_strengths.push(lambda.ln());
-    }
-    crate::inference::full_conformal::ExactFullConformalPenalty::from_s_lambda(
-        s_lambda,
-        fit.lambdas.len(),
-    )?
-    .with_components(components, log_strengths)
+    crate::inference::full_conformal::ExactFullConformalPenalty::from_components(
+        s_lambda, components,
+    )
 }
 
 /// The comparable REML/LAML criterion of a standard fit: its raw criterion
-/// plus the Tierney-Kadane normalizer over its realized penalty null space,
+/// plus the normalizer over its realized penalty null space,
 /// formed exactly as the saved payload forms it, so two fits of the same data
 /// at different basis resolutions are ranked on one scale (lower is better).
+/// Under constraints both criteria are those of the fits without them, and both
+/// fits have the same constraints, so they still rank each other.
 /// `Ok(None)` when the fit has no finite criterion.
 pub(crate) fn standard_fit_comparable_reml_score(
     result: &StandardFitResult,
 ) -> Result<Option<f64>, String> {
-    let Some(raw_reml_score) = result.fit.reml_score() else {
+    if result.fit.reml_score().is_none() {
         return Ok(None);
-    };
+    }
     let topology = RealizedRawPenaltyTopology::from_standard_fit(
         &result.design,
         result.wiggle_knots.as_ref(),
@@ -459,11 +410,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::topology_selector::comparable_reml_score(
-        raw_reml_score,
-        Some(null_space_dim as f64),
-        Some(null_space_logdet),
-    )
+    result
+        .fit
+        .comparable_reml_score_over(null_space_dim, null_space_logdet)
 }
 
 /// Assemble the one canonical saved payload for a standard formula fit.
@@ -485,7 +434,6 @@ pub fn assemble_standard_payload(
         wiggle_knots,
         wiggle_degree,
         wiggle_penalty_metadata,
-        wiggle_saved_index_shift,
         ..
     } = result;
     fit.fitted_link = saved_link_state;
@@ -529,7 +477,12 @@ pub fn assemble_standard_payload(
         FittedEstimator::Expectile { tau } => format!("expectile({tau})"),
         _ => family.name().to_string(),
     };
-    let full_conformal = standard_conformal_penalty(fit_config, &family, &fit, &design);
+    // The conformal refits hold the link fixed, so a fit that estimated its link has no set.
+    let full_conformal = if wiggle_knots.is_none() {
+        standard_conformal_penalty(fit_config, &family, &fit, &design)
+    } else {
+        None
+    };
     let latent_cloglog_state = if family.is_latent_cloglog() {
         Some(saved_latent_cloglog_state_from_fit(&fit).ok_or_else(|| {
             "latent-cloglog-binomial fit did not produce a fitted latent-cloglog state".to_string()
@@ -539,7 +492,6 @@ pub fn assemble_standard_payload(
     };
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: family.clone(),
             link: StandardLink::try_from(family.link_function()).ok(),
@@ -556,13 +508,11 @@ pub fn assemble_standard_payload(
     payload.linkwiggle_knots = wiggle_knots.map(|knots| knots.to_vec());
     payload.linkwiggle_degree = wiggle_degree;
     payload.linkwiggle_penalty_metadata = wiggle_penalty_metadata;
-    payload.link_wiggle_index_shift = wiggle_saved_index_shift;
     payload.set_training_feature_metadata(dataset.headers.clone(), dataset.feature_ranges());
     payload.resolved_termspec = Some(resolved_termspec);
     payload.basis_adequacy = basis_adequacy;
     payload.offset_column = fit_config.offset_column.clone();
     payload.noise_offset_column = fit_config.noise_offset_column.clone();
-    payload.weight_column = fit_config.weight_column.clone();
     payload.full_conformal = full_conformal;
     Ok(payload)
 }
@@ -581,19 +531,6 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub resolved_marginalspec: TermCollectionSpec,
     pub resolved_slopespec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
-    /// Number of *raw* marginal design columns `p_m` (= the term-collection
-    /// marginal design's `ncols()` BEFORE any #461 influence-absorber widening).
-    ///
-    /// When the Stage-1 influence absorber is active (A2), the fitted marginal
-    /// block carries the widened coefficient `[β_m; γ]` (length `p_m + p₁`) and
-    /// the joint covariance is dimensioned over the widened block. The absorbed
-    /// influence columns `Z̃_infl` are a TRAINING-only leakage absorber that does
-    /// not exist at predict rows, so the persisted model must drop `γ` and the
-    /// marginalized-out covariance sub-block to stay self-consistent against the
-    /// raw `p_m` marginal design at predict. The assembler uses this to truncate
-    /// the fit result once (shared CLI + FFI). With no absorber it equals the
-    /// fitted block width and the truncation is a no-op.
-    pub p_marginal: usize,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
     pub latent_z_normalization: SavedLatentZNormalization,
@@ -609,206 +546,11 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
 }
 
-/// Drop the #461 training-only influence-absorber coefficients `γ` from a fitted
-/// Bernoulli marginal-slope result so the persisted model is self-consistent
-/// against the raw `p_m`-column marginal design at predict.
-///
-/// When the A2 influence absorber is active the marginal block (block 0) is the
-/// widened `[β_m; γ]` (length `p_m + p₁`, with `γ` the contiguous trailing `p₁`
-/// columns — see bms `widen_marginal_dense_with_influence`) and the joint
-/// conditional covariance is dimensioned over the widened joint coefficient
-/// vector. The absorbed columns `Z̃_infl` exist only at training rows; predict
-/// reconstructs the marginal index from the raw `p_m` design and the
-/// orthogonalized `β̂_m` is a property of the training fit. So this:
-///
-///  * slices `blocks[0].beta` and `block_states[0].beta` to their first `p_m`
-///    entries (the flat `beta` is recomputed from the blocks by
-///    `try_from_parts`),
-///  * **marginalizes** `γ` out of the joint Gaussian by dropping the `γ`
-///    rows/cols from the conditional covariance — taking the corresponding
-///    SUB-BLOCK of `Σ` is the exact marginal of a joint Gaussian (no
-///    re-inversion), so the kept `[β_m | β_slope | …]` covariance is the
-///    correct predictive uncertainty accounting for the fitted absorber,
-///  * drops the persisted joint penalized-Hessian geometry: it is a precision
-///    over the *widened* joint coefficient vector, so a sub-block would be the
-///    wrong marginalization, and the only predict path that consumes it is the
-///    covariance-fallback that re-inverts `H` — which post-truncation would have
-///    the wrong dimension anyway. With the dense (already-marginalized) `Σ`
-///    matching the predict dimension, that fallback is never taken, so dropping
-///    the geometry removes a stale, wrong-dimension path rather than a used one.
-///
-/// Block-level `edf` / `lambdas` are left untouched: they are fitted scalars
-/// that legitimately reflect the full model (the absorber consumed real dof at
-/// fit time) and are persisted as-is. With no absorber (`block0.len() == p_m`)
-/// this is a no-op clone.
-fn truncate_marginal_slope_influence_absorber(
-    fit_result: UnifiedFitResult,
-    p_marginal: usize,
-) -> Result<UnifiedFitResult, String> {
-    let Some(block0) = fit_result.blocks.first() else {
-        return Err("marginal-slope fit result has no coefficient blocks".to_string());
-    };
-    let widened_len = block0.beta.len();
-    if widened_len <= p_marginal {
-        // No influence absorber installed (or already raw width): nothing to drop.
-        return Ok(fit_result);
-    }
-    let p_influence = widened_len - p_marginal;
-
-    // The input fit's existence is its convergence proof (sealed
-    // `FitConvergenceEvidence`); carry the certified inner status into the
-    // narrowed reassembly, which revalidates the preserved artifacts.
-    let pirls_status = fit_result.convergence_evidence().inner_status();
-    let training_sample_size = fit_result.training_sample_size();
-    let training_response_fingerprint = fit_result.training_response_fingerprint();
-    // Read through the accessors before destructuring: the criterion pair is
-    // private so that no consumer can substitute a number for an absent one,
-    // and a narrowing reassembly must carry the absence forward unchanged.
-    let reml_score = fit_result.reml_score();
-    let penalized_objective = fit_result.penalized_objective();
-    let UnifiedFitResult {
-        mut blocks,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        stable_penalty_term,
-        used_device,
-        outer_iterations,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        geometry: _,
-        mut block_states,
-        beta: _,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-        outer_cost_evals,
-        inner_pirls_solves,
-        ..
-    } = fit_result;
-
-    // Slice block 0's coefficients (and matching block-state) to the raw p_m,
-    // dropping the trailing γ absorber columns.
-    blocks[0].beta = blocks[0].beta.slice(ndarray::s![..p_marginal]).to_owned();
-    if let Some(state0) = block_states.first_mut() {
-        state0.beta = state0.beta.slice(ndarray::s![..p_marginal]).to_owned();
-    }
-
-    // Marginalize γ out of the joint conditional covariance: keep every index
-    // except the contiguous γ block [p_marginal, p_marginal + p_influence).
-    let drop_gamma_block = |cov: Option<Array2<f64>>| -> Option<Array2<f64>> {
-        cov.map(|cov| {
-            let total = cov.nrows();
-            let kept: Vec<usize> = (0..p_marginal)
-                .chain((p_marginal + p_influence)..total)
-                .collect();
-            let mut out = Array2::<f64>::zeros((kept.len(), kept.len()));
-            for (ri, &r) in kept.iter().enumerate() {
-                for (ci, &c) in kept.iter().enumerate() {
-                    out[[ri, ci]] = cov[[r, c]];
-                }
-            }
-            out
-        })
-    };
-    let covariance_conditional = drop_gamma_block(covariance_conditional);
-    let covariance_corrected = drop_gamma_block(covariance_corrected);
-
-    UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-        blocks,
-        training_sample_size,
-        training_response_fingerprint,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        reml_score,
-        stable_penalty_term,
-        penalized_objective,
-        // Preserve the GPU-execution flag across the absorber-column
-        // truncation: dropping the trailing γ columns does not change which
-        // device ran the solve.
-        used_device,
-        outer_iterations,
-        outer_converged: true,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        // Drop the widened-joint penalized Hessian: see the doc comment.
-        geometry: None,
-        block_states,
-        pirls_status,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-    })
-    // The truncation does not change how much outer work the fit did, so
-    // carry the whole-fit counters over from the widened solve.
-    .map(|mut narrowed| {
-        narrowed.outer_cost_evals = outer_cost_evals;
-        narrowed.inner_pirls_solves = inner_pirls_solves;
-        narrowed
-    })
-    .map_err(|e| {
-        format!("marginal-slope influence-absorber truncation produced an invalid fit result: {e}")
-    })
-}
-
-/// Assemble the canonical spline-scan payload (#1030/#1034): a standard
-/// Gaussian-identity model whose fit representation is the exact O(n)
-/// smoothing-spline smoother state instead of a dense `fit_result`. The CLI
-/// and FFI save paths both route through here so the scan on-disk contract
-/// cannot diverge between sources.
-pub fn assemble_spline_scan_payload(
-    formula: String,
-    feature_column: String,
-    fit: &gam_solve::spline_scan::SplineScanFit,
-    data_schema: DataSchema,
-    training_headers: Vec<String>,
-    training_feature_ranges: Vec<(f64, f64)>,
-) -> FittedModelPayload {
-    let mut payload = FittedModelPayload::new(
-        formula,
-        ModelKind::Standard,
-        FittedFamily::Standard {
-            likelihood: LikelihoodSpec::gaussian_identity(),
-            link: None,
-            latent_cloglog_state: None,
-            mixture_state: None,
-            sas_state: None,
-        },
-        "gaussian".to_string(),
-    );
-    payload.spline_scan = Some(SavedSplineScan {
-        feature_column,
-        state: fit.to_state(),
-    });
-    payload.data_schema = Some(data_schema);
-    payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    payload
-}
-
 /// Assemble the canonical residual-cascade payload (#1032).
 ///
 /// The CLI and FFI save paths both route through here so the cascade on-disk
-/// contract cannot diverge between sources.  Mirrors `assemble_spline_scan_payload`
-/// but for d ∈ {2,3} scattered coordinates (the Wendland multilevel-frame state).
+/// contract cannot diverge between sources. The state is the Wendland multilevel
+/// frame over d ∈ {2,3} scattered coordinates.
 pub fn assemble_residual_cascade_payload(
     formula: String,
     feature_columns: Vec<String>,
@@ -816,10 +558,9 @@ pub fn assemble_residual_cascade_payload(
     data_schema: DataSchema,
     training_headers: Vec<String>,
     training_feature_ranges: Vec<(f64, f64)>,
-) -> Result<FittedModelPayload, String> {
+) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
             link: None,
@@ -831,21 +572,17 @@ pub fn assemble_residual_cascade_payload(
     );
     payload.residual_cascade = Some(SavedResidualCascade {
         feature_columns,
-        state: fit.to_state().map_err(|e| {
-            format!("residual-cascade to_state failed during payload assembly: {e}")
-        })?,
+        state: fit.to_state(),
     });
     payload.data_schema = Some(data_schema);
     payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    Ok(payload)
+    payload
 }
 
 /// Assemble the canonical Bernoulli marginal-slope payload.
 ///
-/// This is the single place that decides which payload fields a marginal-slope
-/// model carries and how the singular/vector mirror fields
-/// (`z_column(s)`, `resolved_slopespec(s)`) are kept consistent — so the CLI and FFI
-/// saved models are byte-equivalent for identical semantic content.
+/// The CLI and FFI both save through here, so their models are byte-equivalent for
+/// identical semantic content.
 pub fn assemble_bernoulli_marginal_slope_payload(
     inputs: BernoulliMarginalSlopeInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -858,7 +595,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         resolved_marginalspec,
         resolved_slopespec,
         fit_result,
-        p_marginal,
         baseline_marginal,
         baseline_slope,
         latent_z_normalization,
@@ -872,17 +608,11 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         residual_repair,
     } = inputs;
 
-    // #461 predict seam: drop the training-only influence-absorber γ (and
-    // marginalize it out of the covariance) so the persisted model matches the
-    // raw p_m marginal design at predict. No-op when the absorber is inactive.
-    let fit_result = truncate_marginal_slope_influence_absorber(fit_result, p_marginal)?;
-
     let marginal_likelihood_spec =
         inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?;
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::MarginalSlope,
         FittedFamily::MarginalSlope {
             likelihood: marginal_likelihood_spec,
             base_link: base_link.clone(),
@@ -893,8 +623,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.slope_formula = Some(slope_formula);
-    payload.z_column = Some(z_column.clone());
-    payload.z_columns = Some(vec![z_column]);
+    payload.z_columns = vec![z_column];
     payload.latent_z_normalization = Some(latent_z_normalization);
     payload.latent_measure = Some(latent_measure);
     latent_law_consumed.require_recorded("bernoulli marginal-slope payload")?;
@@ -904,8 +633,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.baseline_slope = Some(baseline_slope);
     payload.link = Some(base_link);
     payload.resolved_termspec = Some(resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(resolved_slopespec);
+    payload.resolved_slopespecs = vec![resolved_slopespec];
     payload.score_warp_runtime = score_warp_runtime.map(serialize_anchored_deviation_runtime);
     payload.link_deviation_runtime = link_dev_runtime.map(serialize_anchored_deviation_runtime);
     payload.residual_repair = residual_repair;
@@ -925,14 +653,12 @@ pub struct TransformationNormalInputs<'a> {
     pub resolved_covariate_spec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
     pub family: &'a TransformationNormalFamily,
-    pub score_calibration: TransformationScoreCalibration,
 }
 
 /// Assemble the canonical transformation-normal payload.
 ///
-/// Centralizing the response-transform snapshot (`knots`, `transform`,
-/// `degree`, `median`) and the fixed Gaussian-identity likelihood means the CLI
-/// and FFI cannot encode a transformation-normal model two different ways.
+/// The CLI and FFI both save a transformation-normal model through here, so they
+/// cannot encode it two different ways.
 pub fn assemble_transformation_normal_payload(
     inputs: TransformationNormalInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -943,7 +669,6 @@ pub fn assemble_transformation_normal_payload(
         resolved_covariate_spec,
         fit_result,
         family,
-        score_calibration,
     } = inputs;
 
     fit_result.require_posterior_mean("transformation-normal saved-model assembly")
@@ -951,7 +676,6 @@ pub fn assemble_transformation_normal_payload(
 
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::TransformationNormal,
         FittedFamily::TransformationNormal {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -963,55 +687,16 @@ pub fn assemble_transformation_normal_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.resolved_termspec = Some(resolved_covariate_spec);
-    payload.transformation_response_knots = Some(family.response_knots().to_vec());
-    payload.transformation_response_transform = Some(
-        family
-            .response_transform()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-    );
-    payload.transformation_response_degree = Some(family.response_degree());
-    payload.transformation_response_median = Some(family.response_median());
-    payload.transformation_geometry = Some(transformation_normal_geometry(family));
-    payload.transformation_score_calibration = Some(score_calibration);
+    payload.transformation_chart = Some(family.response_chart().clone());
     source.apply_to(&mut payload);
     Ok(payload)
-}
-
-/// Snapshot the direct-α CTN geometry (gam#2306) a saved model needs to replay
-/// the transform and the certified-domain prediction refusal.
-///
-/// The response value basis is `[1, I_1, …, I_K]` (`p_resp` columns), so the
-/// shape-coordinate count is `p_resp − 1` (column 0 is the unconstrained
-/// location field). The Khatri-Rao positivity-cone carrier is the `n × p_cov`
-/// covariate design, and the certified response support is the clamped-knot
-/// span `[knots.first, knots.last]` the endpoint bases were evaluated at.
-fn transformation_normal_geometry(
-    family: &TransformationNormalFamily,
-) -> SavedTransformationNormalGeometry {
-    let knots = family.response_knots();
-    let lo = knots.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = knots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    SavedTransformationNormalGeometry {
-        parameterization: TransformationNormalParameterization::DirectAlpha,
-        response_degree: family.response_degree(),
-        response_knot_count: knots.len(),
-        shape_coordinate_count: family.p_resp().saturating_sub(1),
-        cone_carrier_covariate_width: family.p_cov(),
-        cone_carrier_row_count: family.n_obs(),
-        certified_response_support: (lo, hi),
-        response_median: family.response_median(),
-    }
 }
 
 /// Which likelihood a (non-survival) location-scale model carries: Gaussian
 /// (residual response scale) or binomial (likelihood resolved from the inverse
 /// link). The assembler resolves the `FittedFamily` from this once, rather than
 /// each save path stamping a (potentially wrong) likelihood and patching it
-/// afterwards. No location-scale fit residualizes its noise design, so none
-/// persists a scale-deviation transform (#3015).
+/// afterwards.
 pub enum LocationScaleResponse {
     /// Gaussian identity; `base_link` is the optional resolved base link the CLI
     /// may pass through from `link(...)` (the FFI leaves it `None`).
@@ -1115,7 +800,6 @@ pub fn assemble_location_scale_payload(
 
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood,
             base_link,
@@ -1188,12 +872,6 @@ pub struct SurvivalMarginalSlopeInputs<'a> {
     pub timewiggle: Option<SurvivalTimewiggle>,
     pub score_warp_runtime: Option<&'a DeviationRuntime>,
     pub link_dev_runtime: Option<&'a DeviationRuntime>,
-    /// Width `p₁` of the absorbed Stage-1 influence block (#461) when the fit
-    /// hosted a dedicated additive absorber. Predict drops the absorber's `γ`;
-    /// this is persisted only so the predictor accounts for the extra trailing
-    /// block in the saved block count.
-    pub influence_absorber_width: Option<usize>,
-    pub influence_absorber_design: Option<&'a Array2<f64>>,
     pub score_covariance: &'a Array2<f64>,
 }
 
@@ -1228,7 +906,6 @@ fn new_royston_parmar_survival_payload(
     }
     let mut payload = FittedModelPayload::new(
         formula,
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -1270,16 +947,12 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     payload.resolved_termspec = Some(inputs.resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![inputs.resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(inputs.resolved_slopespec);
+    payload.resolved_slopespecs = vec![inputs.resolved_slopespec];
     payload.slope_time_basis = inputs.slope_time_basis;
     payload.slope_formula = Some(inputs.slope_formula);
-    payload.z_column = Some(inputs.z_column.clone());
-    payload.z_columns = Some(vec![inputs.z_column]);
+    payload.z_columns = vec![inputs.z_column];
     payload.latent_z_normalization = Some(inputs.latent_z_normalization);
     // The measure the fit integrated against (gam#2923): the closed form's
     // standard-normal law, or the declared finite law the anchored frame solved
@@ -1295,11 +968,7 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.latent_z_conditional_calibration = inputs.latent_z_conditional_calibration;
     payload.baseline_slope = Some(inputs.baseline_slope);
     if let Some(timewiggle) = inputs.timewiggle {
-        payload.baseline_timewiggle_degree = Some(timewiggle.degree);
-        payload.baseline_timewiggle_knots = Some(timewiggle.knots);
-        payload.baseline_timewiggle_penalty_orders = timewiggle.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
-        apply_timewiggle_beta(&mut payload, timewiggle.beta);
+        timewiggle.apply_to(&mut payload);
     }
     payload.score_warp_runtime = inputs
         .score_warp_runtime
@@ -1307,10 +976,6 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.link_deviation_runtime = inputs
         .link_dev_runtime
         .map(serialize_anchored_deviation_runtime);
-    payload.influence_absorber_width = inputs.influence_absorber_width;
-    payload.influence_absorber_design = inputs
-        .influence_absorber_design
-        .map(|design| design.rows().into_iter().map(|row| row.to_vec()).collect());
     payload.survival_marginal_slope_score_covariance = Some(
         inputs
             .score_covariance
@@ -1323,36 +988,23 @@ pub fn assemble_survival_marginal_slope_payload(
     Ok(payload)
 }
 
-/// Fitted baseline-timewiggle coefficients: a single block (net) or one per
-/// cause (joint cause-specific). Callers pass already-sliced coefficients.
-pub enum SurvivalTimewiggleBeta {
-    Single(Vec<f64>),
-    ByCause(Vec<Vec<f64>>),
-}
-
-/// Route the fitted baseline-timewiggle coefficients into the matching payload
-/// slot. Both survival payload assemblers funnel through this ONE exhaustive
-/// `match` so a new [`SurvivalTimewiggleBeta`] variant is a compile error rather
-/// than a silent drop (the location-scale assembler previously `if let`-matched
-/// only `Single` and silently discarded `ByCause`).
-fn apply_timewiggle_beta(payload: &mut FittedModelPayload, beta: SurvivalTimewiggleBeta) {
-    match beta {
-        SurvivalTimewiggleBeta::Single(beta) => {
-            payload.beta_baseline_timewiggle = Some(beta);
-        }
-        SurvivalTimewiggleBeta::ByCause(by_cause) => {
-            payload.beta_baseline_timewiggle_by_cause = Some(by_cause);
-        }
-    }
-}
-
 /// Snapshot of the baseline-timewiggle block persisted with a survival model.
 pub struct SurvivalTimewiggle {
     pub degree: usize,
     pub knots: Vec<f64>,
     pub penalty_orders: Option<Vec<usize>>,
     pub double_penalty: Option<bool>,
-    pub beta: SurvivalTimewiggleBeta,
+    pub beta: Vec<f64>,
+}
+
+impl SurvivalTimewiggle {
+    fn apply_to(self, payload: &mut FittedModelPayload) {
+        payload.baseline_timewiggle_degree = Some(self.degree);
+        payload.baseline_timewiggle_knots = Some(self.knots);
+        payload.baseline_timewiggle_penalty_orders = self.penalty_orders;
+        payload.baseline_timewiggle_double_penalty = self.double_penalty;
+        payload.beta_baseline_timewiggle = Some(self.beta);
+    }
 }
 
 /// Source-agnostic semantic content of a survival transformation
@@ -1372,7 +1024,6 @@ pub struct SurvivalTransformationInputs {
     pub time_basis: SavedSurvivalTimeBasis,
     pub survival_likelihood_label: String,
     pub resolved_termspec: TermCollectionSpec,
-    pub timewiggle: Option<SurvivalTimewiggle>,
 }
 
 /// Assemble the canonical survival transformation payload — single source of
@@ -1408,14 +1059,6 @@ pub fn assemble_survival_transformation_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    if let Some(timewiggle) = inputs.timewiggle {
-        payload.baseline_timewiggle_degree = Some(timewiggle.degree);
-        payload.baseline_timewiggle_knots = Some(timewiggle.knots);
-        payload.baseline_timewiggle_penalty_orders = timewiggle.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
-        apply_timewiggle_beta(&mut payload, timewiggle.beta);
-    }
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     Ok(payload)
@@ -1472,11 +1115,7 @@ pub fn assemble_survival_location_scale_payload(
     payload.linkwiggle_degree = inputs.linkwiggle_degree;
     payload.linkwiggle_knots = inputs.linkwiggle_knots;
     if let Some(timewiggle) = inputs.baseline_timewiggle {
-        payload.baseline_timewiggle_degree = Some(timewiggle.degree);
-        payload.baseline_timewiggle_knots = Some(timewiggle.knots);
-        payload.baseline_timewiggle_penalty_orders = timewiggle.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = timewiggle.double_penalty;
-        apply_timewiggle_beta(&mut payload, timewiggle.beta);
+        timewiggle.apply_to(&mut payload);
     }
     payload.survival_entry = inputs.survival_entry;
     payload.survival_exit = Some(inputs.survival_exit);
@@ -1489,14 +1128,12 @@ pub fn assemble_survival_location_scale_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.survival_likelihood_label);
     payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
         time_parameterization: inputs.time_parameterization,
         threshold_time_basis: inputs.threshold_time_basis,
         log_sigma_time_basis: inputs.log_sigma_time_basis,
     });
     payload.formula_noise = inputs.formula_noise;
-    payload.survival_distribution = survival_distribution;
     payload.resolved_termspec = Some(inputs.resolved_thresholdspec);
     payload.resolved_termspec_noise = Some(inputs.resolved_log_sigmaspec);
     source.apply_to(&mut payload);
@@ -1505,14 +1142,13 @@ pub fn assemble_survival_location_scale_payload(
 
 /// Source-agnostic semantic content of a latent survival / latent binary saved
 /// model. The caller resolves the family (splicing the learned latent SD into
-/// the persisted frailty for survival) and the model-class / likelihood labels.
+/// the persisted frailty for survival) and the model-class label.
 pub struct LatentWindowInputs {
     pub formula: String,
     pub data_schema: DataSchema,
     pub fit_result: UnifiedFitResult,
     pub family: FittedFamily,
     pub model_class_label: String,
-    pub likelihood_label: String,
     pub survival_entry: Option<String>,
     pub survival_exit: String,
     pub survival_event: String,
@@ -1528,7 +1164,6 @@ pub fn assemble_latent_window_payload(
 ) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         inputs.formula,
-        ModelKind::Survival,
         inputs.family,
         inputs.model_class_label,
     );
@@ -1545,7 +1180,6 @@ pub fn assemble_latent_window_payload(
     payload.survival_baseline_rate = inputs.baseline_cfg.rate;
     payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
     payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_likelihood = Some(inputs.likelihood_label);
     payload.resolved_termspec = Some(inputs.resolved_termspec);
     source.apply_to(&mut payload);
     payload
@@ -1553,539 +1187,28 @@ pub fn assemble_latent_window_payload(
 
 /// Copy the frontend-neutral request metadata onto a freshly assembled payload.
 ///
-/// These three fields are *request* metadata, not fit output: nothing in the
-/// fitted result can reconstruct them, so every save route has to copy them
-/// across by hand, and a route that copies two of the three silently persists a
-/// different model than its sibling front end does for the same canonical
-/// `gam.fit-request` document. `training_table_kind` was exactly that hole: the
-/// shared `fit_formula_to_payload` service (Python FFI) copied it, while every
-/// `gam fit --out` save route in the CLI copied only `group_metadata` and
-/// `inference_notes`, so a request document carrying `"polars"` persisted as
-/// `"polars"` from Python and as the `"unknown"` default from the CLI. This
-/// function is the single owner of that copy so the two cannot drift again;
-/// `frontend_request_metadata_parity_2470` is the executable statement of it.
-/// (#2470)
+/// Nothing in the fitted result can reconstruct these fields, so every save
+/// route of every family copies them here and nowhere else (#2470).
+///
+/// A covariance the fit declined to publish joins the advisories, so the user
+/// hears of it with the fit and not at the first interval they ask for.
 pub fn apply_request_metadata(
     payload: &mut FittedModelPayload,
     fit_config: &FitConfig,
     notes: FitNotes,
 ) {
     payload.group_metadata = fit_config.group_metadata.clone();
+    payload.weight_column = fit_config.weight_column.clone();
     payload.training_table_kind = fit_config.training_table_kind.clone();
     payload.inference_notes = notes.advisories;
     payload.informational_notes = notes.informational;
-}
-
-/// Record, on every certified outer point the payload carries, the fingerprint of
-/// the inputs it is certified for, so a later warm start can tell a resume from a
-/// new fit (gam#3002). `None` leaves the point able only to join a later search.
-fn record_input_fingerprint(payload: &mut FittedModelPayload, input_fingerprint: Option<String>) {
-    if let Some(record) = payload
-        .fit_result
-        .as_mut()
-        .and_then(|fit| fit.artifacts.outer_warm_start.as_mut())
-    {
-        record.input_fingerprint = input_fingerprint;
+    let fit = payload.fit_result.as_ref();
+    if let Some(declined) = fit.and_then(|fit| fit.artifacts.covariance_declined.as_ref()) {
+        payload.inference_notes.push(declined.explain());
     }
 }
 
-/// One authoritative "formula fit → saved payload" service: materialize once,
-/// dispatch on the request variant, fit, and assemble the persistence payload.
-/// Both front ends (CLI, Python FFI) must route through this function so a fit
-/// requested through any surface produces an identical saved model. (#2470)
-///
-/// An automatic `.` term is expanded against `dataset` first, so the payload
-/// stores (and `model.formula` shows) the formula that was actually fitted, and
-/// the expansion's notes lead the payload's inference notes.
-///
-/// The fit runs on a worker of the process pool
-/// ([`gam_runtime::parallel::install`]), so its parallel loops start where they
-/// run: on a one-thread pool they run in place and never hand work across
-/// threads.
-pub fn fit_formula_to_payload(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<FittedModelPayload, WorkflowError> {
-    gam_runtime::parallel::install(|| fit_formula_to_payload_here(formula, dataset, fit_config))
-}
-
-fn fit_formula_to_payload_here(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<FittedModelPayload, WorkflowError> {
-    let dataset = &*crate::fit_orchestration::drop_zero_weight_rows(dataset, fit_config)?;
-    let automatic = crate::fit_orchestration::expand_automatic_fit_formula(
-        &formula, dataset, fit_config,
-    )?;
-    let mut payload = fit_expanded_formula_to_payload(automatic.formula, dataset, fit_config)?;
-    if !automatic.notes.is_empty() {
-        let mut notes = automatic.notes;
-        notes.append(&mut payload.inference_notes);
-        payload.inference_notes = notes;
-    }
-    Ok(payload)
-}
-
-/// Fit a standard formula on its provisioned default bases, with the realized design its
-/// saved model predicts through.
-///
-/// For a caller that fits its own coefficients on a scalar model's design. No resolution
-/// loop grows a basis from this fit's response, and no scan or cascade route replaces the
-/// finite design. The rows of `dataset` are fitted as given
-/// ([`crate::fit_orchestration::drop_zero_weight_rows`] is the caller's).
-pub fn fit_provisioned_standard_formula(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<(TermCollectionDesign, FittedModelPayload), WorkflowError> {
-    let not_standard = || WorkflowError::SchemaMismatch {
-        reason: "expected a standard formula model".to_string(),
-    };
-    gam_runtime::parallel::install(|| {
-        let materialized = materialize(&formula, dataset, fit_config)?;
-        let request @ FitRequest::Standard(_) = materialized.request else {
-            return Err(not_standard());
-        };
-        let FitResult::Standard(result) = fit_model(request)? else {
-            return Err(not_standard());
-        };
-        let design = result.design.clone();
-        let mut payload = assemble_standard_payload(StandardPayloadInputs {
-            formula,
-            dataset,
-            fit_config,
-            result,
-        })?;
-        payload.unidentified_scalar_terms = materialized.unidentified_scalar_terms;
-        apply_request_metadata(&mut payload, fit_config, materialized.inference_notes);
-        Ok((design, payload))
-    })
-}
-
-fn fit_expanded_formula_to_payload(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-) -> Result<FittedModelPayload, WorkflowError> {
-    let warm_start_route_refused = |route: &'static str| WorkflowError::WarmStartRefused {
-        refusal: crate::fit_orchestration::WarmStartRefusal::NoSearchTakesIt { route },
-    };
-    if fit_config.warm_start.is_some()
-        && crate::fit_orchestration::expectile_levels_for_config(fit_config)?.is_some()
-    {
-        return Err(warm_start_route_refused("an expectile fit"));
-    }
-    // A CTN chain's certified point is its outcome fit's, and that fit is a
-    // function of the chain's own inputs (the stage-1 transform is fitted or
-    // frozen from them), so the point is recorded against the chain's inputs.
-    // The outcome fit takes the warm start through its configuration and says
-    // what its searches did with it; the stage-1 fits never receive it.
-    if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
-        let mut payload = crate::inference::ctn::fit_chain(formula.clone(), dataset, fit_config)?;
-        record_input_fingerprint(
-            &mut payload,
-            crate::fit_orchestration::fit_input_fingerprint(&formula, dataset, fit_config),
-        );
-        return Ok(payload);
-    }
-    // Expectile (Newey–Powell LAWS) family (#1777): the expectile estimator is an
-    // OUTER driver that wraps the standard Gaussian-identity GAM with iterative
-    // asymmetric reweighting, so it is selected *before* `materialize` (which has
-    // no expectile arm). It runs through the same resolve → structural start →
-    // resolution-loop owner the library call uses, so a one-level fit reaches the
-    // same basis on every front end (#4062), and the inner materialization's notes
-    // are carried like any other fit's (#4027). One level returns an ordinary
-    // `StandardFitResult`, assembled by the shared `assemble_standard_payload`.
-    if expectile_levels_for_config(fit_config)?.is_some() {
-        let outcome = fit_formula_through_adaptive_resolution(&formula, dataset, fit_config)?;
-        let mut payload = match outcome.result {
-            FitResult::Standard(result) => assemble_standard_payload(StandardPayloadInputs {
-                formula,
-                dataset,
-                fit_config,
-                result,
-            })?,
-            FitResult::ExpectileLocationScale(joint) => {
-                payload_for_joint_expectile(formula, dataset, fit_config, joint)?
-            }
-            _ => {
-                return Err(WorkflowError::SchemaMismatch {
-                    reason: "an expectile request returned a non-expectile fit result".to_string(),
-                });
-            }
-        };
-        apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
-        payload.unidentified_scalar_terms = outcome.unidentified_scalar_terms;
-        return Ok(payload);
-    }
-    // Standard-fit dispatch must materialize at the adaptive structural start:
-    // this request becomes the first fitted design below. Other estimator
-    // materializers do not consume this standard-only orchestration field.
-    let mut dispatch_config = fit_config.clone();
-    dispatch_config.adaptive_resolution = Some(Vec::new());
-    let formula_for_fingerprint = formula.clone();
-    let materialized = materialize(&formula, dataset, &dispatch_config)?;
-    let request = materialized.request;
-    // The time basis THIS materialization built, carried to the save path so a
-    // survival payload records the basis its own fit used instead of a second,
-    // independently re-derived one (#2470).
-    let survival_time_basis = materialized.survival_time_basis;
-    // Advisories produced while materializing (e.g. the mgcv-style "k reduced to
-    // the data support" / basis-degradation notes from the cr/cs/sz cap, #1541
-    // #1542). The CLI prints these via `print_inference_summary`; the Python
-    // path used to drop them on the floor, so a gamfit user whose basis was
-    // silently capped got no signal at all (#1543). Carry them into the
-    // serialized payload so gamfit can surface them as `GamInferenceWarning`s
-    // and via `model.notes`.
-    let mut inference_notes = materialized.inference_notes;
-    // The typed record of scalar terms materialization removed as unidentified,
-    // published beside the notes (#2627).
-    let unidentified_scalar_terms = materialized.unidentified_scalar_terms;
-
-    let mut payload = match request {
-        FitRequest::Standard(standard_request) => {
-            // Fit the request that selected this arm, then hand its converged
-            // result to the same loop owner the CLI uses. Re-entering the
-            // formula entry point here used to materialize the spatial design a
-            // second time; before the adaptive loop landed, the first discarded
-            // design was also the old fully provisioned rank (#1689).
-            let standard_spec = standard_request.spec.clone();
-            let initial_notes = std::mem::take(&mut inference_notes);
-            let outcome = fit_materialized_standard_with_notes(
-                &formula,
-                dataset,
-                fit_config,
-                standard_request,
-                initial_notes,
-            )?;
-            inference_notes = outcome.inference_notes;
-            match outcome.result {
-                FitResult::Standard(standard_result) => {
-                    assemble_standard_payload(StandardPayloadInputs {
-                        formula,
-                        dataset,
-                        fit_config,
-                        result: standard_result,
-                    })?
-                }
-                FitResult::SplineScan(scan) => {
-                    // The scan detection is structural on the materialized
-                    // shape, so the dispatch request's single smooth is the
-                    // same 1-D B-spline the entry point scan-routed.
-                    let feature_col = match &standard_spec.smooth_terms[0].basis {
-                        gam_terms::smooth::SmoothBasisSpec::BSpline1D { feature_col, .. } => {
-                            *feature_col
-                        }
-                        _ => {
-                            return Err(WorkflowError::SchemaMismatch {
-                                reason: "spline-scan detection accepted a non-1D basis".to_string(),
-                            });
-                        }
-                    };
-                    let feature_column =
-                        dataset.headers.get(feature_col).cloned().ok_or_else(|| {
-                            WorkflowError::SchemaMismatch {
-                                reason: format!(
-                                    "spline-scan feature column {feature_col} has no header"
-                                ),
-                            }
-                        })?;
-                    let mut scan_payload = assemble_spline_scan_payload(
-                        formula,
-                        feature_column,
-                        &scan,
-                        dataset.schema.clone(),
-                        dataset.headers.clone(),
-                        dataset.feature_ranges(),
-                    );
-                    scan_payload.weight_column = fit_config.weight_column.clone();
-                    apply_request_metadata(&mut scan_payload, fit_config, inference_notes);
-                    return Ok(scan_payload);
-                }
-                FitResult::ResidualCascade(cascade) => {
-                    // The cascade fires only for a single scattered radial
-                    // smooth; recover its feature columns from the dispatch
-                    // request the same way the CLI does from its parsed
-                    // formula.
-                    let feature_cols = standard_spec
-                        .smooth_terms
-                        .iter()
-                        .find_map(|term| match &term.basis {
-                            gam_terms::smooth::SmoothBasisSpec::ThinPlate {
-                                feature_cols, ..
-                            }
-                            | gam_terms::smooth::SmoothBasisSpec::Duchon {
-                                feature_cols, ..
-                            }
-                            | gam_terms::smooth::SmoothBasisSpec::Matern {
-                                feature_cols, ..
-                            } => Some(feature_cols.clone()),
-                            _ => None,
-                        })
-                        .ok_or_else(|| WorkflowError::SchemaMismatch {
-                            reason: "residual-cascade result has no radial smooth in the \
-                                     materialized request"
-                                .to_string(),
-                        })?;
-                    let feature_columns = feature_cols
-                        .into_iter()
-                        .map(|col| {
-                            dataset.headers.get(col).cloned().ok_or_else(|| {
-                                WorkflowError::SchemaMismatch {
-                                    reason: format!(
-                                        "residual-cascade feature column {col} has no header"
-                                    ),
-                                }
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let mut cascade_payload = assemble_residual_cascade_payload(
-                        formula,
-                        feature_columns,
-                        &cascade,
-                        dataset.schema.clone(),
-                        dataset.headers.clone(),
-                        dataset.feature_ranges(),
-                    )
-                    .map_err(|reason| {
-                        WorkflowError::Fit(crate::fit_orchestration::FitFailure::raised(
-                            gam_problem::FailureCategory::Invariant,
-                            reason,
-                        ))
-                    })?;
-                    apply_request_metadata(&mut cascade_payload, fit_config, inference_notes);
-                    return Ok(cascade_payload);
-                }
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the standard workflow to return a standard fit result"
-                            .to_string(),
-                    });
-                }
-            }
-        }
-        FitRequest::TransformationNormal(tn_request) => {
-            let fit_result = fit_model(FitRequest::TransformationNormal(tn_request))?;
-            let tn_result = match fit_result {
-                FitResult::TransformationNormal(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the transformation-normal workflow to return a transformation-normal fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_transformation_normal(formula, dataset, fit_config, tn_result)?
-        }
-        FitRequest::BernoulliMarginalSlope(ms_request) => {
-            let base_link = ms_request.spec.base_link.clone();
-            let frailty = ms_request.spec.frailty.clone();
-            let fit_result = fit_model(FitRequest::BernoulliMarginalSlope(ms_request))?;
-            let ms_result = match fit_result {
-                FitResult::BernoulliMarginalSlope(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the bernoulli marginal-slope workflow to return a marginal-slope fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_bernoulli_marginal_slope(
-                formula,
-                dataset,
-                fit_config,
-                base_link,
-                frailty,
-                ms_result,
-            )?
-        }
-        FitRequest::SurvivalMarginalSlope(ms_request) => {
-            let frailty = ms_request.spec.frailty.clone();
-            let fit_result = fit_model(FitRequest::SurvivalMarginalSlope(ms_request))?;
-            let ms_result = match fit_result {
-                FitResult::SurvivalMarginalSlope(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the survival marginal-slope workflow to return a survival marginal-slope fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_survival_marginal_slope(formula, dataset, fit_config, frailty, ms_result)?
-        }
-        FitRequest::GaussianLocationScale(ls_request) => {
-            let fit_result = fit_model(FitRequest::GaussianLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::GaussianLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the gaussian location-scale workflow to return a gaussian location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            // Persist the response standardization factor and the σ floor the
-            // fit applied so prediction reconstructs the raw floor at
-            // `response_scale·sigma_floor`, keeping predictive σ
-            // response-scale-equivariant (#884). The fit already mapped the
-            // log-σ `exp(η)` term to raw units via the `+ln(response_scale)`
-            // intercept shift; only the additive floor still needs the factor at
-            // reconstruction time.
-            payload_for_gaussian_location_scale(formula, dataset, fit_config, ls_result)?
-        }
-        FitRequest::BinomialLocationScale(ls_request) => {
-            let link_kind = ls_request.spec.link_kind.clone();
-            let fit_result = fit_model(FitRequest::BinomialLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::BinomialLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the binomial location-scale workflow to return a binomial location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_binomial_location_scale(
-                formula,
-                dataset,
-                fit_config,
-                link_kind,
-                ls_result,
-            )?
-        }
-        FitRequest::SurvivalLocationScale(ls_request) => {
-            let fit_result = fit_model(FitRequest::SurvivalLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::SurvivalLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the survival location-scale workflow to return a survival location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_survival_location_scale(
-                formula,
-                dataset,
-                fit_config,
-                ls_result,
-                survival_time_basis,
-            )?
-        }
-        FitRequest::SurvivalTransformation(rp_request) => {
-            let fit_result = fit_model(FitRequest::SurvivalTransformation(rp_request))?;
-            let rp_result = match fit_result {
-                FitResult::SurvivalTransformation(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the survival transformation workflow to return a survival transformation fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_survival_transformation(formula, dataset, fit_config, rp_result)?
-        }
-        FitRequest::LatentSurvival(lat_request) => {
-            let frailty = lat_request.frailty.clone();
-            let fit_result = fit_model(FitRequest::LatentSurvival(lat_request))?;
-            let lat_result = match fit_result {
-                FitResult::LatentSurvival(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the latent survival workflow to return a latent survival fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_latent_survival(
-                formula,
-                dataset,
-                fit_config,
-                frailty,
-                lat_result,
-                survival_time_basis,
-            )?
-        }
-        FitRequest::LatentBinary(lat_request) => {
-            let frailty = lat_request.frailty.clone();
-            let fit_result = fit_model(FitRequest::LatentBinary(lat_request))?;
-            let lat_result = match fit_result {
-                FitResult::LatentBinary(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the latent binary workflow to return a latent binary fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_latent_binary(
-                formula,
-                dataset,
-                fit_config,
-                frailty,
-                lat_result,
-                survival_time_basis,
-            )?
-        }
-        FitRequest::DispersionLocationScale(ls_request) => {
-            // Genuine-dispersion location-scale family (#913): NB / Gamma / Beta
-            // / Tweedie mean families whose `noise_formula` models the
-            // overdispersion channel. Magic-detected upstream from a
-            // `noise_formula` on one of those families; the FFI freezes the mean
-            // and log-precision specs and persists them via the same shared
-            // location-scale assembler the CLI uses.
-            let kind = ls_request.spec.kind;
-            let fit_result = fit_model(FitRequest::DispersionLocationScale(ls_request))?;
-            let ls_result = match fit_result {
-                FitResult::DispersionLocationScale(result) => result,
-                _ => {
-                    return Err(WorkflowError::SchemaMismatch {
-                        reason: "python binding expected the dispersion location-scale workflow to return a dispersion location-scale fit result"
-                            .to_string(),
-                    });
-                }
-            };
-            payload_for_dispersion_location_scale(formula, dataset, fit_config, kind, ls_result)?
-        }
-    };
-    // A route whose outer driver never received the model's point fitted cold;
-    // that is not the warm start the caller asked for. One that received it says
-    // what it did in the model's notes, so a point it did not use is never silent.
-    if let Some(warm_start) = fit_config.warm_start.as_ref() {
-        match warm_start.recorded() {
-            None => return Err(warm_start_route_refused("this fit's route")),
-            // A point that was used is what the caller asked for; one that was
-            // not is a fit that differs from the request.
-            Some(gam_problem::custom_family::WarmStartOutcome::Resumed) => inference_notes.inform(
-                "warm_start_from: resumed from the model's certified point (same inputs)"
-                    .to_string(),
-            ),
-            Some(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart) => inference_notes.inform(
-                "warm_start_from: the model's certified point joined the multistart as one \
-                 more seed (other inputs)"
-                    .to_string(),
-            ),
-            Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(reason)) => inference_notes.advise(
-                format!("warm_start_from: the model's certified point was not used: {reason}"),
-            ),
-        }
-    }
-    record_input_fingerprint(
-        &mut payload,
-        crate::fit_orchestration::fit_input_fingerprint(
-            &formula_for_fingerprint,
-            dataset,
-            fit_config,
-        ),
-    );
-    payload.unidentified_scalar_terms = unidentified_scalar_terms;
-    apply_request_metadata(&mut payload, fit_config, inference_notes);
-    Ok(payload)
-}
-
-fn payload_for_transformation_normal(
+pub(crate) fn payload_for_transformation_normal(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2107,7 +1230,6 @@ fn payload_for_transformation_normal(
             resolved_covariate_spec: frozen_covariate,
             fit_result: tn_result.fit.clone(),
             family: &tn_result.family,
-            score_calibration: tn_result.score_calibration.clone(),
         },
         SavedModelSourceMetadata {
             training_headers: dataset.headers.clone(),
@@ -2118,7 +1240,7 @@ fn payload_for_transformation_normal(
     )
 }
 
-fn payload_for_bernoulli_marginal_slope(
+pub(crate) fn payload_for_bernoulli_marginal_slope(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2161,7 +1283,6 @@ fn payload_for_bernoulli_marginal_slope(
             resolved_marginalspec: frozen_marginal,
             resolved_slopespec: frozen_slope,
             fit_result: ms_result.fit.clone(),
-            p_marginal: ms_result.marginal_design.design.ncols(),
             baseline_marginal: ms_result.baseline_marginal,
             baseline_slope: ms_result.baseline_slope,
             latent_z_normalization: SavedLatentZNormalization {
@@ -2190,19 +1311,15 @@ fn payload_for_bernoulli_marginal_slope(
     )
 }
 
-fn payload_for_survival_marginal_slope(
+pub(crate) fn payload_for_survival_marginal_slope(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
     frailty: crate::survival::lognormal_kernel::FrailtySpec,
     ms_result: SurvivalMarginalSlopeFitResult,
+    time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    use crate::survival::construction::{
-        build_survival_time_basis, parse_survival_likelihood_mode,
-        parse_survival_time_basis_config, resolve_survival_time_anchor_for_mode,
-        survival_likelihood_modename,
-    };
-    use ndarray::s;
+    use crate::survival::construction::{SurvivalLikelihoodMode, survival_likelihood_modename};
 
     let frozen_marginal = freeze_term_collection_from_design(
         &ms_result.marginalspec_resolved,
@@ -2227,68 +1344,10 @@ fn payload_for_survival_marginal_slope(
         .map_err(|err| format!("failed to re-parse survival marginal formula: {err}"))?;
     let (entryname, exitname, eventname) = parse_surv_response(&parsed.response)?
         .ok_or_else(|| "survival marginal-slope FFI requires Surv(...) response".to_string())?;
-    let col_map: HashMap<String, usize> = dataset
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| (h.clone(), i))
-        .collect();
-    // `entryname == None` is the right-censored shorthand `Surv(time, event)`:
-    // entry times are synthesized as zero, no column lookup required.
-    let entry_idx: Option<usize> = entryname
-        .as_deref()
-        .map(|name| {
-            col_map
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("entry column '{name}' not found"))
-        })
-        .transpose()?;
-    let exit_idx = *col_map
-        .get(&exitname)
-        .ok_or_else(|| format!("exit column '{exitname}' not found"))?;
-    let n = dataset.values.nrows();
-    let mut age_entry = Array1::<f64>::zeros(n);
-    let mut age_exit = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        let entry_val = entry_idx.map_or(0.0, |idx| dataset.values[[i, idx]]);
-        let (t0, t1) = crate::survival::construction::normalize_survival_time_pair(
-            entry_val,
-            dataset.values[[i, exit_idx]],
-            i,
-        )?;
-        age_entry[i] = t0;
-        age_exit[i] = t1;
-    }
     // The request may leave baseline parameters to estimation. Replaying its
     // initial values here would save a different time chart from the one the
     // returned coefficients use; persist the certified fitted chart instead.
     let baseline_cfg = ms_result.baseline_config.clone();
-    let likelihood_mode = parse_survival_likelihood_mode(fit_config.resolved_survival_likelihood())?;
-    let time_cfg = if parsed.timewiggle.is_some() {
-        crate::survival::construction::SurvivalTimeBasisConfig::None
-    } else {
-        parse_survival_time_basis_config(
-            &fit_config.time_basis,
-            fit_config.time_degree,
-            fit_config.time_num_internal_knots,
-        )?
-    };
-    // Re-derivation, so it must ask the same question the fit asked — including
-    // the caller's explicit anchor, which this site used to ignore, persisting
-    // the median exit onto a model whose fit centered somewhere else (#2631).
-    let time_anchor = resolve_survival_time_anchor_for_mode(
-        likelihood_mode,
-        &age_entry,
-        &age_exit,
-        fit_config.survival_time_anchor,
-    )?;
-    let time_build = build_survival_time_basis(
-        &age_entry,
-        &age_exit,
-        time_cfg,
-        Some(fit_config.time_num_internal_knots),
-    )?;
     let timewiggle = match (
         ms_result.time_wiggle_knots.as_ref(),
         ms_result.time_wiggle_degree,
@@ -2304,10 +1363,10 @@ fn payload_for_survival_marginal_slope(
                     "survival marginal-slope FFI fit is missing its time block".to_string()
                 })?
                 .beta;
-            let p_base = time_build.x_exit_time.ncols();
-            if beta_time.len() != p_base + ncols {
+            // A timewiggle replaces the base time basis, so it is the whole block.
+            if beta_time.len() != ncols {
                 return Err(format!(
-                    "survival marginal-slope FFI timewiggle width mismatch: time beta={}, base={p_base}, wiggle={ncols}",
+                    "survival marginal-slope timewiggle width mismatch: time beta={}, wiggle={ncols}",
                     beta_time.len(),
                 ));
             }
@@ -2322,7 +1381,7 @@ fn payload_for_survival_marginal_slope(
                     .timewiggle
                     .as_ref()
                     .map(|config| config.double_penalty),
-                beta: SurvivalTimewiggleBeta::Single(beta_time.slice(s![p_base..]).to_vec()),
+                beta: beta_time.to_vec(),
             })
         }
         _ => {
@@ -2393,11 +1452,6 @@ fn payload_for_survival_marginal_slope(
         }
     };
 
-    // Thin adapter over the shared core assembler. The FFI's source-specific
-    // work is re-deriving the survival response columns, baseline config, and
-    // time basis from the formula + FitConfig and freezing its term collections
-    // from their designs; the semantic payload is assembled by the same core
-    // path the CLI uses, so the two save routes produce identical contracts.
     let mut payload = assemble_survival_marginal_slope_payload(
         SurvivalMarginalSlopeInputs {
             formula,
@@ -2409,8 +1463,11 @@ fn payload_for_survival_marginal_slope(
             survival_event: eventname,
             survivalspec: "net".to_string(),
             baseline_cfg,
-            time_basis: SavedSurvivalTimeBasis::from_build(&time_build, time_anchor),
-            survival_likelihood_label: survival_likelihood_modename(likelihood_mode).to_string(),
+            time_basis,
+            survival_likelihood_label: survival_likelihood_modename(
+                SurvivalLikelihoodMode::MarginalSlope,
+            )
+            .to_string(),
             resolved_marginalspec: frozen_marginal,
             resolved_slopespec: frozen_slope,
             slope_time_basis: ms_result.slope_time_basis.clone(),
@@ -2432,8 +1489,6 @@ fn payload_for_survival_marginal_slope(
             timewiggle,
             score_warp_runtime: ms_result.score_warp_runtime.as_ref(),
             link_dev_runtime: ms_result.link_dev_runtime.as_ref(),
-            influence_absorber_width: ms_result.influence_absorber_width,
-            influence_absorber_design: ms_result.influence_absorber_design.as_ref(),
             score_covariance: ms_result.persistable_score_covariance()?,
         },
         SavedModelSourceMetadata {
@@ -2444,8 +1499,8 @@ fn payload_for_survival_marginal_slope(
         },
     )?;
     if let Some((law, z_columns, surface_specs)) = joint_state {
-        payload.z_columns = Some(z_columns);
-        payload.resolved_slopespecs = Some(surface_specs);
+        payload.z_columns = z_columns;
+        payload.resolved_slopespecs = surface_specs;
         payload.survival_marginal_slope_joint_latent_law = Some(law);
     }
     Ok(payload)
@@ -2505,14 +1560,13 @@ fn joint_latent_law_calibration_save_refusal(
     None
 }
 
-fn payload_for_survival_transformation(
+pub(crate) fn payload_for_survival_transformation(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
     rp_result: crate::fit_orchestration::SurvivalTransformationFitResult,
 ) -> Result<FittedModelPayload, String> {
     use crate::survival::construction::survival_likelihood_modename;
-    use ndarray::s;
 
     let parsed = parse_formula(&formula)
         .map_err(|err| format!("failed to re-parse survival transformation formula: {err}"))?;
@@ -2523,50 +1577,7 @@ fn payload_for_survival_transformation(
     let cause_count = rp_result.fit.blocks.len().max(1);
     let is_joint_cause_specific = cause_count > 1;
 
-    // Source-specific work: extract the baseline-timewiggle coefficients from
-    // the differently-shaped fit struct (one block for net, one per cause for
-    // joint cause-specific). The canonical payload is then assembled by the same
-    // shared core the CLI uses.
-    let timewiggle = rp_result
-        .baseline_timewiggle
-        .as_ref()
-        .map(|timewiggle| -> Result<SurvivalTimewiggle, String> {
-            let start = rp_result.time_base_ncols;
-            let end = start + timewiggle.ncols;
-            let beta = if is_joint_cause_specific {
-                let mut by_cause = Vec::with_capacity(cause_count);
-                for (cause_idx, block) in rp_result.fit.blocks.iter().enumerate() {
-                    if block.beta.len() < end {
-                        return Err(format!(
-                            "joint cause-specific survival timewiggle beta mismatch for cause {}: beta has {}, needs {end}",
-                            cause_idx + 1,
-                            block.beta.len()
-                        ));
-                    }
-                    by_cause.push(block.beta.slice(s![start..end]).to_vec());
-                }
-                SurvivalTimewiggleBeta::ByCause(by_cause)
-            } else {
-                let beta = &rp_result.fit.beta;
-                if beta.len() < end {
-                    return Err(format!(
-                        "survival transformation timewiggle beta mismatch: beta has {}, needs {end}",
-                        beta.len()
-                    ));
-                }
-                SurvivalTimewiggleBeta::Single(beta.slice(s![start..end]).to_vec())
-            };
-            Ok(SurvivalTimewiggle {
-                degree: timewiggle.degree,
-                knots: timewiggle.knots.to_vec(),
-                penalty_orders: parsed.timewiggle.as_ref().map(|cfg| cfg.penalty_orders.clone()),
-                double_penalty: parsed.timewiggle.as_ref().map(|cfg| cfg.double_penalty),
-                beta,
-            })
-        })
-        .transpose()?;
-
-    let payload = assemble_survival_transformation_payload(
+    let mut payload = assemble_survival_transformation_payload(
         SurvivalTransformationInputs {
             formula,
             data_schema: dataset.schema.clone(),
@@ -2584,7 +1595,6 @@ fn payload_for_survival_transformation(
             time_basis: rp_result.time_basis.clone(),
             survival_likelihood_label: likelihood_label,
             resolved_termspec: rp_result.resolvedspec,
-            timewiggle,
         },
         SavedModelSourceMetadata {
             training_headers: dataset.headers.clone(),
@@ -2593,6 +1603,7 @@ fn payload_for_survival_transformation(
             noise_offset_column: None,
         },
     )?;
+    payload.weight_column = fit_config.weight_column.clone();
     Ok(payload)
 }
 
@@ -2657,7 +1668,7 @@ pub fn payload_for_gaussian_location_scale(
 /// Saved payload of a joint multi-level expectile fit: the Gaussian
 /// location-scale payload of its `μ`/`σ` surfaces, tagged with the joint
 /// estimator that turns them into one non-crossing curve per level.
-fn payload_for_joint_expectile(
+pub(crate) fn payload_for_joint_expectile(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2700,7 +1711,7 @@ fn location_scale_wiggle_from_parts(
     }
 }
 
-fn payload_for_binomial_location_scale(
+pub(crate) fn payload_for_binomial_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2754,16 +1765,16 @@ fn payload_for_binomial_location_scale(
 /// the overdispersion channel. Mirrors the CLI dispersion save path
 /// (`assemble_location_scale_payload` + `LocationScaleResponse::Dispersion`),
 /// deriving the persisted likelihood and mean base-link from the single
-/// source of truth on [`DispersionFamilyKind`]. The log-precision block
+/// source of truth on [`DispersionFamilyKind`](crate::gamlss::DispersionFamilyKind). The log-precision block
 /// coefficients are the fit's `BlockRole::Scale` block; there is no
 /// link-wiggle and no response standardization for these families.
-fn payload_for_dispersion_location_scale(
+pub(crate) fn payload_for_dispersion_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    kind: DispersionFamilyKind,
     ls_result: DispersionLocationScaleFitResult,
 ) -> Result<FittedModelPayload, String> {
+    let kind = ls_result.kind;
     let frozen_meanspec = freeze_term_collection_from_design(
         &ls_result.fit.meanspec_resolved,
         &ls_result.fit.mean_design,
@@ -2806,7 +1817,7 @@ fn payload_for_dispersion_location_scale(
     )
 }
 
-fn payload_for_survival_location_scale(
+pub(crate) fn payload_for_survival_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2907,7 +1918,7 @@ fn payload_for_survival_location_scale(
     )
 }
 
-fn payload_for_latent_survival(
+pub(crate) fn payload_for_latent_survival(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -2930,7 +1941,7 @@ fn payload_for_latent_survival(
     )
 }
 
-fn payload_for_latent_binary(
+pub(crate) fn payload_for_latent_binary(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
@@ -3020,11 +2031,6 @@ fn payload_for_latent_window(
     } else {
         "latent-binary".to_string()
     };
-    let likelihood_label = if is_survival {
-        "latent".to_string()
-    } else {
-        "latent-binary".to_string()
-    };
 
     let resolved_termspec = freeze_term_collection_from_design(&resolvedspec, &cov_design)
         .map_err(|err| err.to_string())?;
@@ -3036,7 +2042,6 @@ fn payload_for_latent_window(
             fit_result: fit,
             family: saved_family,
             model_class_label,
-            likelihood_label,
             survival_entry: entryname,
             survival_exit: exitname,
             survival_event: eventname,
@@ -3131,54 +2136,9 @@ mod joint_latent_law_save_tests {
 }
 
 #[cfg(test)]
-mod apply_timewiggle_beta_tests {
-    use super::*;
-
-    /// Minimal payload with both baseline-timewiggle slots unset. Uses the
-    /// fixture-free `LatentBinary` family so the test needs no `LikelihoodSpec`.
-    fn empty_payload() -> FittedModelPayload {
-        FittedModelPayload::new(
-            "y ~ 1".to_string(),
-            ModelKind::Survival,
-            FittedFamily::LatentBinary {
-                frailty: crate::survival::lognormal_kernel::FrailtySpec::None,
-            },
-            "test".to_string(),
-        )
-    }
-
-    #[test]
-    fn by_cause_beta_populates_only_the_by_cause_slot() {
-        let mut payload = empty_payload();
-        apply_timewiggle_beta(
-            &mut payload,
-            SurvivalTimewiggleBeta::ByCause(vec![vec![1.0, 2.0], vec![3.0]]),
-        );
-        assert_eq!(
-            payload.beta_baseline_timewiggle_by_cause,
-            Some(vec![vec![1.0, 2.0], vec![3.0]]),
-            "ByCause coefficients must land in the by-cause slot (regression: the \
-             location-scale assembler used to silently drop them)"
-        );
-        assert!(
-            payload.beta_baseline_timewiggle.is_none(),
-            "ByCause must not populate the single-block slot"
-        );
-    }
-
-    #[test]
-    fn single_beta_populates_only_the_flat_slot() {
-        let mut payload = empty_payload();
-        apply_timewiggle_beta(&mut payload, SurvivalTimewiggleBeta::Single(vec![4.0, 5.0]));
-        assert_eq!(payload.beta_baseline_timewiggle, Some(vec![4.0, 5.0]));
-        assert!(payload.beta_baseline_timewiggle_by_cause.is_none());
-    }
-}
-
-#[cfg(test)]
 mod standard_payload_penalty_topology_tests {
     use super::*;
-    use crate::fit_orchestration::fit_from_formula;
+    use crate::fit_orchestration::{FitResult, fit_from_formula};
     use csv::StringRecord;
     use gam_data::encode_recordswith_inferred_schema;
 
@@ -3288,6 +2248,26 @@ mod standard_payload_penalty_topology_tests {
                 .is_some_and(f64::is_finite),
             "the null-space Hessian log-determinant must be finite",
         );
+
+        // The corrected degrees of freedom take the curvature the criterion reads. The saved
+        // `H − S(λ)` also has the bending of the link in it, which can turn their sign.
+        let trace = fit
+            .artifacts
+            .criterion_correction_trace
+            .expect("a learned link records the trace of its criterion's curvature");
+        assert!(trace > 0.0, "a log-concave link has no negative curvature there: {trace}");
+        let gram = fit.saved_frame_weighted_gram().expect("the gauge of a learned link is square");
+        let observed = (gram.expect("the likelihood's curvature").as_ref()
+            * fit.smoothing_correction_first_order().expect("the smoothing correction"))
+        .sum();
+        assert!(
+            (observed - trace).abs() > 1e-6 * trace,
+            "the fixture's link bends, so the two curvatures differ: {observed} and {trace}",
+        );
+        let edf = gam_solve::inference::information_criteria::information_criteria(&fit, -1.0)
+            .expect("the criteria of a learned link")
+            .edf;
+        assert_eq!(edf.corrected, Some(edf.conditional + trace));
     }
 
     #[test]
@@ -3368,9 +2348,10 @@ mod standard_payload_penalty_topology_tests {
 #[cfg(test)]
 mod latent_saved_baseline_tests {
     use super::*;
+    use crate::fit_orchestration::{FitRequest, FitResult, fit_model, materialize};
     use crate::inference::model::FittedModel;
     use crate::survival::lognormal_kernel::{
-        FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet,
+        FrailtyScale, FrailtySpec, HazardLoading,
     };
     use crate::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_latent_window_survival,
@@ -3462,7 +2443,6 @@ mod latent_saved_baseline_tests {
         let FitRequest::LatentSurvival(request) = materialized.request else {
             panic!("survival_likelihood=latent must materialize a latent survival request");
         };
-        let time_design_entry = request.spec.time_block.design_entry.clone();
         let time_design_exit = request.spec.time_block.design_exit.clone();
         // The fit selects its baseline together with ρ (#2714), so the request's
         // prepared offsets belong to the seed baseline. The in-memory side realizes
@@ -3520,19 +2500,18 @@ mod latent_saved_baseline_tests {
             .beta
             .clone();
         let eta = result.design.design.dot(&mean_beta) + &mean_offset;
-        let q_entry = time_design_entry.dot(&time_beta) + &fitted_offsets.offset_entry;
         let q_exit = time_design_exit.dot(&time_beta) + &fitted_offsets.offset_exit;
         let quadrature = gam_solve::quadrature::QuadratureContext::new();
         let in_memory_log_survival = Array1::from_shape_fn(n, |row| {
-            let latent_row = LatentSurvivalRow::right_censored(
-                q_entry[row].exp(),
-                q_exit[row].exp(),
-                unloaded_entry[row],
-                unloaded_exit[row],
-            );
-            LatentSurvivalRowJet::evaluate(&quadrature, &latent_row, eta[row], sigma)
-                .expect("in-memory latent survival row evaluation")
-                .log_lik
+            crate::survival::latent::latent_window_log_survival(
+                &quadrature,
+                // Every row enters at time zero.
+                (f64::NEG_INFINITY, q_exit[row]),
+                (unloaded_entry[row], unloaded_exit[row]),
+                eta[row],
+                sigma,
+            )
+            .expect("in-memory latent survival row evaluation")
         });
 
         let payload = payload_for_latent_survival(
@@ -3689,7 +2668,6 @@ mod survival_payload_decline_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

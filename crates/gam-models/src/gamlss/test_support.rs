@@ -3,9 +3,7 @@
 //! Items here exist purely to pin production fast paths against a dense,
 //! single-source reference. They are exercised from more than one gamlss test
 //! module (the `dispersion_family` unit tests and the family-level behaviour
-//! tests in `tests.rs`), so they live at the common parent rather than as
-//! `#[cfg(test)]` items dangling off a production `src/` module — which is the
-//! shape `dead_code` cannot see and the build-time ban-scanner rejects.
+//! tests in `tests.rs`), so they live at the common parent.
 
 use gam_math::jet_scalar::JetScalar;
 use gam_problem::InverseLink;
@@ -32,54 +30,14 @@ pub(crate) fn binomial_location_scale_nll_tower(
     d2mu_dq2: f64,
     d3mu_dq3: f64,
     link_kind: &InverseLink,
-    include_fourth: bool,
 ) -> Result<gam_math::jet_tower::Tower4<2>, String> {
-    use gam_math::jet_tower::Tower4;
-
-    binomial_location_scale_nll_in_predictors::<Tower4<2>>(
-        y,
-        weight,
-        eta_t,
-        eta_ls,
-        q_value,
-        mu,
-        dmu_dq,
-        d2mu_dq2,
-        d3mu_dq3,
-        link_kind,
-        include_fourth,
-    )
-}
-
-#[inline]
-fn binomial_location_scale_nll_in_predictors<S: JetScalar<2>>(
-    y: f64,
-    weight: f64,
-    eta_t: f64,
-    eta_ls: f64,
-    q_value: f64,
-    mu: f64,
-    dmu_dq: f64,
-    d2mu_dq2: f64,
-    d3mu_dq3: f64,
-    link_kind: &InverseLink,
-    include_fourth: bool,
-) -> Result<S, String> {
-    let q = S::variable(eta_t, 0)
-        .neg()
-        .mul(&S::variable(eta_ls, 1).scale(-1.0).exp());
+    type Tower = gam_math::jet_tower::Tower4<2>;
+    let q = Tower::variable(eta_t, 0) * -1.0 * (Tower::variable(eta_ls, 1) * -1.0).exp();
     let neg_ll =
         -super::binomial_location_scale_log_likelihood(y, weight, q_value, link_kind, mu)?;
-    let (m1, m2, m3) = super::binomial_neglog_q_derivatives_dispatch(
-        y, weight, q_value, mu, dmu_dq, d2mu_dq2, d3mu_dq3, link_kind,
-    );
-    let m4 = if include_fourth {
-        super::binomial_neglog_q_fourth_derivative_dispatch(
-            y, weight, q_value, mu, dmu_dq, d2mu_dq2, d3mu_dq3, link_kind,
-        )?
-    } else {
-        0.0
-    };
+    let jet = [mu, dmu_dq, d2mu_dq2, d3mu_dq3];
+    let [m1, m2, m3, m4] =
+        super::binomial_neglog_q_derivative_stack(y, weight, q_value, jet, link_kind, true)?;
     Ok(q.compose_unary([neg_ll, m1, m2, m3, m4]))
 }
 
@@ -222,14 +180,8 @@ pub(crate) fn order2_ln_gamma<const K: usize>(
 /// jet (#4252).
 #[inline]
 pub(crate) fn stirling_gap_jet_stack(x: f64) -> [f64; 5] {
-    let derivatives = gam_math::special::stirling_gap_derivative_stack(x, 4);
-    [
-        gam_math::special::stirling_gap(x),
-        derivatives[0],
-        derivatives[1],
-        derivatives[2],
-        derivatives[3],
-    ]
+    let (gap, [first, second, third, fourth, _]) = gam_math::special::stirling_gap_stack(x, 4);
+    [gap, first, second, third, fourth]
 }
 
 /// `[L₁, L₁′, L₁″, L₁‴, L₁⁗]` of `L₁(x) = ln(1 + x) − x` at `x`, with

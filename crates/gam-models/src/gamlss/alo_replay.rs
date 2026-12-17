@@ -1,18 +1,5 @@
 use super::*;
-
-/// Exact row-local saved-model geometry in affine likelihood coordinates.
-///
-/// Coordinates are `[primary predictor, log-scale predictor, wiggle
-/// coefficients...]`. The first two entries use their fitted design rows;
-/// every optional wiggle entry is the scalar coefficient itself and therefore
-/// has a one-column constant design. This augmented coordinate system retains
-/// every second derivative of `B(q0) beta_w` while remaining affine in the
-/// saved coefficient vector.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LocationScaleAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-}
+use gam_solve::inference::alo::AloRowGeometry;
 
 /// Complete saved-row state for exact Gaussian location-scale ALO replay.
 pub struct GaussianLocationScaleAloRowInput<'a> {
@@ -86,6 +73,38 @@ fn dot_slices(left: &[f64], right: &[f64]) -> f64 {
     left.iter().zip(right).map(|(&a, &b)| a * b).sum()
 }
 
+/// The derivatives of `q0 + B(q0) beta` in `q0` that a second-order row reads.
+fn warp_derivatives(basis_d1: &[f64], basis_d2: &[f64], beta: &[f64]) -> [f64; 4] {
+    [1.0 + dot_slices(basis_d1, beta), dot_slices(basis_d2, beta), 0.0, 0.0]
+}
+
+/// One likelihood row in the saved coordinates. Its first two channels are the
+/// predictors, the next two read the wiggle coefficients through `B` and `B'`;
+/// the last two enter only from the third order on.
+fn row_geometry(
+    row: &impl ChannelRow<6>,
+    basis: &[f64],
+    basis_d1: &[f64],
+    indices: [f64; 2],
+    wiggle_beta: &[f64],
+) -> AloRowGeometry {
+    let (gradient, hessian) = row.gradient_hessian();
+    let mut channels = Array2::<f64>::zeros((4, 2 + basis.len()));
+    channels[[0, 0]] = 1.0;
+    channels[[1, 1]] = 1.0;
+    for (j, (&value, &slope)) in basis.iter().zip(basis_d1).enumerate() {
+        channels[[2, 2 + j]] = value;
+        channels[[3, 2 + j]] = slope;
+    }
+    let weights = Array2::from_shape_fn((4, 4), |(c, d)| hessian[c][d]);
+    let product = channels.t().dot(&weights).dot(&channels);
+    AloRowGeometry {
+        nll_score: channels.t().dot(&ndarray::aview1(&gradient[..4])),
+        observed_hessian: (&product + &product.t()) * 0.5,
+        coordinate_values: indices.iter().chain(wiggle_beta).copied().collect(),
+    }
+}
+
 /// Replay one Gaussian location-scale row in the raw saved coefficient frame.
 ///
 /// The production certified kernel is evaluated in the standardized fit frame
@@ -94,7 +113,7 @@ fn dot_slices(left: &[f64], right: &[f64]) -> f64 {
 /// precision persisted after response rescaling.
 pub fn gaussian_location_scale_alo_row_geometry(
     input: GaussianLocationScaleAloRowInput<'_>,
-) -> Result<LocationScaleAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     let GaussianLocationScaleAloRowInput {
         row,
         y,
@@ -134,64 +153,26 @@ pub fn gaussian_location_scale_alo_row_geometry(
         sigma_floor,
         (2.0 * std::f64::consts::PI).ln(),
     )?;
-    // The row derivatives in the standardized fit frame are the order-2 surface
-    // of the one declared Gaussian row, `gaussian_normalized_row`. The raw saved
-    // frame scales the location coordinate by the response scale and shifts the
-    // log-scale coordinate by its logarithm, so only the location entries
-    // rescale.
-    let row_atom = gaussian_normalized_row_order2_at_zero(
-        prior_weight,
-        internal.standardized_residual,
-        internal.inv_sigma,
-        internal.kappa,
-    );
-    let row_gradient = row_atom.gradient();
-    let inverse_scale = response_scale.recip();
-    let nll_q = row_gradient[0] * inverse_scale;
-    let nll_s = row_gradient[1];
-    let h_qq = row_atom.hessian_at(0, 0) * inverse_scale * inverse_scale;
-    let h_qs = row_atom.hessian_at(0, 1) * inverse_scale;
-    let h_ss = row_atom.hessian_at(1, 1);
-
-    let wiggle_dimension = wiggle_beta.len();
-    let dimension = 2 + wiggle_dimension;
-    let warp_d1 = 1.0 + dot_slices(wiggle_basis_d1, wiggle_beta);
-    let warp_d2 = dot_slices(wiggle_basis_d2, wiggle_beta);
-    let mut score = Array1::<f64>::zeros(dimension);
-    let mut hessian = Array2::<f64>::zeros((dimension, dimension));
-    score[0] = nll_q * warp_d1;
-    score[1] = nll_s;
-    hessian[[0, 0]] = h_qq * warp_d1 * warp_d1 + nll_q * warp_d2;
-    hessian[[0, 1]] = h_qs * warp_d1;
-    hessian[[1, 0]] = hessian[[0, 1]];
-    hessian[[1, 1]] = h_ss;
-
-    for j in 0..wiggle_dimension {
-        let wj = 2 + j;
-        score[wj] = nll_q * wiggle_basis[j];
-        hessian[[0, wj]] = h_qq * warp_d1 * wiggle_basis[j] + nll_q * wiggle_basis_d1[j];
-        hessian[[wj, 0]] = hessian[[0, wj]];
-        hessian[[1, wj]] = h_qs * wiggle_basis[j];
-        hessian[[wj, 1]] = hessian[[1, wj]];
-        for k in 0..wiggle_dimension {
-            hessian[[wj, 2 + k]] = h_qq * wiggle_basis[j] * wiggle_basis[k];
-        }
-    }
-
-    Ok(LocationScaleAloRowGeometry {
-        nll_score: score,
-        observed_hessian: hessian,
-    })
+    // The raw saved frame scales the location coordinate by the response scale and
+    // shifts the log-scale coordinate by its logarithm, so of the standardized
+    // row only `1/sigma` rescales.
+    let row = GaussianWiggleRow {
+        warp: warp_derivatives(wiggle_basis_d1, wiggle_basis_d2, wiggle_beta),
+        residual: internal.standardized_residual,
+        inv_sigma: internal.inv_sigma / response_scale,
+        kappa: internal.kappa,
+        obs_weight: prior_weight,
+    };
+    let indices = [base_mean, eta_log_sigma];
+    Ok(row_geometry(&row, wiggle_basis, wiggle_basis_d1, indices, wiggle_beta))
 }
 
 /// Replay one binomial threshold-scale row in affine saved coordinates.
 ///
-/// The q-space NLL derivatives are the same family-aware derivatives used by
-/// fitting. The surrounding chain rule retains the exact second derivatives of
-/// `q0 = -eta_t exp(-eta_s)` and optional `B(q0) beta_w`.
+/// The row and its q-space NLL derivatives are the ones used by fitting.
 pub fn binomial_location_scale_alo_row_geometry(
     input: BinomialLocationScaleAloRowInput<'_>,
-) -> Result<LocationScaleAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     let BinomialLocationScaleAloRowInput {
         y,
         threshold_eta,
@@ -237,7 +218,7 @@ pub fn binomial_location_scale_alo_row_geometry(
         inverse_link,
     )?;
     let q = fitted_row.q0 + wiggle_value;
-    let (nll_q, h_qq, _) = binomial_neglog_q_derivatives_dispatch(
+    let (m1, m2, _) = binomial_neglog_q_derivatives_dispatch(
         y,
         prior_weight,
         q,
@@ -248,44 +229,15 @@ pub fn binomial_location_scale_alo_row_geometry(
         inverse_link,
     );
 
-    let wiggle_dimension = wiggle_beta.len();
-    let dimension = 2 + wiggle_dimension;
-    let q0_derivatives = nonwiggle_q_derivs(threshold_eta, fitted_row.sigma);
-    let warp_d1 = 1.0 + dot_slices(wiggle_basis_d1, wiggle_beta);
-    let warp_d2 = dot_slices(wiggle_basis_d2, wiggle_beta);
-    let mut dq = Array1::<f64>::zeros(dimension);
-    dq[0] = warp_d1 * q0_derivatives.q_t;
-    dq[1] = warp_d1 * q0_derivatives.q_ls;
-    for j in 0..wiggle_dimension {
-        dq[2 + j] = wiggle_basis[j];
-    }
-
-    let mut d2q = Array2::<f64>::zeros((dimension, dimension));
-    d2q[[0, 0]] = warp_d2 * q0_derivatives.q_t * q0_derivatives.q_t;
-    d2q[[0, 1]] =
-        warp_d2 * q0_derivatives.q_t * q0_derivatives.q_ls + warp_d1 * q0_derivatives.q_tl;
-    d2q[[1, 0]] = d2q[[0, 1]];
-    d2q[[1, 1]] =
-        warp_d2 * q0_derivatives.q_ls * q0_derivatives.q_ls + warp_d1 * q0_derivatives.q_ll;
-    for j in 0..wiggle_dimension {
-        let wj = 2 + j;
-        d2q[[0, wj]] = wiggle_basis_d1[j] * q0_derivatives.q_t;
-        d2q[[wj, 0]] = d2q[[0, wj]];
-        d2q[[1, wj]] = wiggle_basis_d1[j] * q0_derivatives.q_ls;
-        d2q[[wj, 1]] = d2q[[1, wj]];
-    }
-
-    let score = dq.mapv(|value| nll_q * value);
-    let mut hessian = Array2::<f64>::zeros((dimension, dimension));
-    for i in 0..dimension {
-        for j in 0..dimension {
-            hessian[[i, j]] = h_qq * dq[i] * dq[j] + nll_q * d2q[[i, j]];
-        }
-    }
-    Ok(LocationScaleAloRowGeometry {
-        nll_score: score,
-        observed_hessian: hessian,
-    })
+    let row = BinomialLsWiggleRow {
+        eta_t: threshold_eta,
+        eta_ls: eta_log_sigma,
+        inv_sigma: fitted_row.sigma.recip(),
+        warp: warp_derivatives(wiggle_basis_d1, wiggle_basis_d2, wiggle_beta),
+        loss: [m1, m2, 0.0, 0.0],
+    };
+    let indices = [threshold_eta, eta_log_sigma];
+    Ok(row_geometry(&row, wiggle_basis, wiggle_basis_d1, indices, wiggle_beta))
 }
 
 #[cfg(test)]

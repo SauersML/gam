@@ -77,35 +77,6 @@ pub(crate) fn constrained_warm_start_from_cached_beta(
     Ok(ConstrainedWarmStart { rho: Array1::zeros(rho_dim), block_beta, agreement: None })
 }
 
-pub(crate) fn nonconverged_outer_efs_result(
-    inner: &BlockwiseInnerResult,
-    rho: &Array1<f64>,
-    theta_dim: usize,
-    context: &str,
-) -> Result<(gam_problem::EfsEval, ConstrainedWarmStart, bool), CustomFamilyError> {
-    Ok((
-        gam_problem::EfsEval {
-            // A non-converged coefficient iterate is not a Laplace mode, so no
-            // determinant exists. This finite scalar is diagnostic only; the
-            // returned `false` makes the outer optimizer reject the sample.
-            cost: checked_penalizedobjective(
-                inner.log_likelihood,
-                inner.penalty_value,
-                0.0,
-                context,
-            )?,
-            steps: vec![0.0; theta_dim],
-            beta: None,
-            psi_gradient: None,
-            psi_indices: None,
-            inner_hessian_scale: None,
-            consecutive_restored_incumbents: None,
-        },
-        constrained_warm_start_from_inner(rho, inner),
-        false,
-    ))
-}
-
 #[derive(Clone)]
 pub struct CustomFamilyWarmStart {
     pub(crate) inner: ConstrainedWarmStart,
@@ -178,21 +149,6 @@ pub struct CustomFamilyOwnedMode {
 /// Analytic joint-hyper result together with its exact owned coefficient mode.
 pub struct CustomFamilyJointHyperOwnedResult {
     pub result: CustomFamilyJointHyperResult,
-    pub mode: CustomFamilyOwnedMode,
-}
-
-pub struct CustomFamilyJointHyperEfsResult {
-    pub efs_eval: gam_problem::EfsEval,
-    pub warm_start: CustomFamilyWarmStart,
-    pub hyper_values: Array1<f64>,
-    /// See [`CustomFamilyJointHyperResult::inner_converged`]. EFS gradients
-    /// also assume a stationary inner solve.
-    pub inner_converged: bool,
-}
-
-/// EFS joint-hyper result together with its exact owned coefficient mode.
-pub struct CustomFamilyJointHyperEfsOwnedResult {
-    pub result: CustomFamilyJointHyperEfsResult,
     pub mode: CustomFamilyOwnedMode,
 }
 

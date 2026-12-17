@@ -6,9 +6,9 @@
 //! at rho = 6. The production analytic gradient must agree with that external
 //! scalar derivative.
 
-use gam::estimate::{ExternalOptimOptions, evaluate_externalgradient};
+use gam::estimate::{ExternalOptimOptions, FitOptions, evaluate_externalgradient};
 use gam::smooth::BlockwisePenalty;
-use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
+use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
 
 const RHO: f64 = 6.0;
@@ -169,28 +169,21 @@ impl ProbitOracle {
 }
 
 fn production_probit_gradient_at_rho_six(oracle: &ProbitOracle) -> f64 {
+    gam::init_parallelism();
     let mut s = Array2::<f64>::zeros((2, 2));
     s[[1, 1]] = 1.0;
     let penalties = vec![BlockwisePenalty::new(0..2, s)];
     let opts = ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family: LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Probit),
         ),
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 400,
-        tol: 1.0e-12,
-        nullspace_dims: vec![1],
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: RhoPrior::Flat,
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 400,
+            tol: 1.0e-12,
+            nullspace_dims: vec![1],
+            ..FitOptions::default()
+        },
     };
     let weights = Array1::<f64>::ones(oracle.y.len());
     let offset = Array1::<f64>::zeros(oracle.y.len());

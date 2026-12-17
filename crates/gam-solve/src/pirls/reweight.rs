@@ -10,26 +10,29 @@
 //! - `test_support` — thread-local penalized-deviance trace harness.
 
 use super::{
-    ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
+    CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
     PirlsStatus, SoftAcceptProgress, WorkingModel, WorkingModelIterationInfo,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
-    add_scaled_diagonal_to_upper_sparse,
+    add_scaled_diagonal,
     compute_constraint_kkt_diagnostics, compute_lm_d2, constraint_geometry_is_certified,
     constrained_stationarity_norm,
     linear_constraints_from_lower_bounds, pirls_soft_acceptance,
     project_coefficients_to_lower_bounds,
     objective_curvature_for_direction, solve_direction_with_dense_factor,
+    newton_solve::gershgorin_min_eigenvalue_lower_bound,
     solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
-    update_scaled_diagonal_in_place,
 };
 use crate::estimate::EstimationError;
 use crate::loop_guard::{
     FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_CAP, MADSEN_DAMPING_FLOOR,
     RejectEscalator,
 };
-use faer::sparse::SparseColMat;
+use faer::Side;
+use gam_linalg::LinalgError;
+use gam_linalg::faer_ndarray::FaerCholesky;
+use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::sparse_exact::{
-    factorize_sparse_spd, solve_sparse_spd_into, sparse_symmetric_upper_matvec_public,
+    factorize_sparse_spd, solve_sparse_spd_into,
 };
 use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
 use gam_problem::Coefficients;
@@ -128,7 +131,7 @@ pub(super) fn exact_newton_decrement_sq(
     }
     let mut solution = Array1::<f64>::zeros(state.gradient.len());
     match &state.hessian {
-        gam_linalg::matrix::SymmetricMatrix::Dense(hessian) => {
+        SymmetricMatrix::Dense(hessian) => {
             if !hessian.iter().all(|value| value.is_finite()) {
                 return None;
             }
@@ -137,7 +140,7 @@ pub(super) fn exact_newton_decrement_sq(
             solve_direction_with_dense_factor(&factor, &state.gradient, &mut solution);
             solution.mapv_inplace(|value| -value);
         }
-        gam_linalg::matrix::SymmetricMatrix::Sparse(hessian) => {
+        SymmetricMatrix::Sparse(hessian) => {
             // A curvature correction is dense, and `update_with_curvature`
             // assembles densely whenever one exists, so a sparse Hessian never
             // has one to fold in. Refuse rather than silently measure the
@@ -339,11 +342,8 @@ where
 /// inner verdict in lockstep with the outer gate, so the fit is cache-
 /// independent.
 ///
-/// The band mirrors the outer gate exactly: a genuinely rank-deficient active
-/// face (the underdetermined I-spline case the plateau branch was built for)
-/// gets the relaxed `ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL`; a
-/// non-degenerate face is held to a strict band (`10 · kkt_tolerance`, the same
-/// near-stationary band `near_stationary_kkt` uses). Stationarity is checked
+/// Stationarity is held to `10 · kkt_tolerance`, the same near-stationary band
+/// `near_stationary_kkt` uses, and checked
 /// relative to `gradient_scale`, the natural scale of the operands that formed
 /// `gradient` (`crate::active_set::exceeds_at_gradient_scale`), exactly as the
 /// outer gate and the inner active-set solver do: an O(n) gradient scale (issue
@@ -377,11 +377,6 @@ pub(crate) fn constraint_kkt_admits_soft_accept(
     match diag {
         None => true,
         Some(kkt) => {
-            let stationarity_band = if kkt.working_set_rank_deficient {
-                crate::active_set::ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL
-            } else {
-                kkt_tolerance * 10.0
-            };
             // Stationarity relative to the gradient's operand scale, through the
             // one predicate the outer gate (`enforce_constraint_kkt`) and the
             // inner active-set solver judge with. An O(n) gradient scale (issue
@@ -390,7 +385,7 @@ pub(crate) fn constraint_kkt_admits_soft_accept(
             kkt.primal_feasibility <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
                 && !crate::active_set::exceeds_at_gradient_scale(
                     kkt.stationarity,
-                    stationarity_band,
+                    kkt_tolerance * 10.0,
                     kkt.gradient_scale,
                 )
         }
@@ -598,6 +593,42 @@ pub(crate) fn iterate_is_primal_feasible(
         .is_none_or(|value| value <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)
 }
 
+/// Certify that the observed Hessian at the mode is positive definite within its
+/// own rounding, or return a lower bound on its spectrum and the tolerance the
+/// bound was read against (NaN where the inertia is unknown).
+fn certify_definite_at_mode(state: &WorkingState) -> Result<(), (f64, f64)> {
+    let hessian = match &state.hessian {
+        // Nothing upstream certified this matrix: the loop accepts indefinite
+        // observed curvature.
+        SymmetricMatrix::Sparse(hessian) => {
+            if factorize_sparse_spd(hessian).is_ok() {
+                return Ok(());
+            }
+            return Err((gershgorin_min_eigenvalue_lower_bound(hessian), 0.0));
+        }
+        SymmetricMatrix::Dense(hessian) => hessian,
+    };
+    if hessian.iter().all(|value| value.is_finite()) && hessian.cholesky(Side::Lower).is_ok() {
+        return Ok(());
+    }
+    let Some((min_eigenvalue, max_eigenvalue)) = gam_linalg::utils::symmetric_extremes(hessian)
+    else {
+        return Err((f64::NAN, f64::NAN));
+    };
+    // A computed eigenvalue is only known to the rounding of the Hessian it came
+    // from: `n` per-row terms and `p²` penalty products, the objective band's own
+    // accounting (`convergence::objective_rounding_band`), at the matrix's
+    // spectral scale. Below that the curvature is resolvably indefinite (#2469).
+    let p = state.gradient.len();
+    let pd_tolerance = gam_linalg::roundoff::accumulation_growth(state.eta.len() + p * p)
+        * min_eigenvalue.abs().max(max_eigenvalue.abs());
+    if min_eigenvalue > -pd_tolerance {
+        Ok(())
+    } else {
+        Err((min_eigenvalue, pd_tolerance))
+    }
+}
+
 /// `iteration_callback` is optional: most callers want the fit and nothing else,
 /// and spelling that as `|_| {}` is a closure whose body is empty. `None` says it
 /// as data at the call site (#780 ban).
@@ -611,15 +642,15 @@ where
     M: WorkingModel + ?Sized,
 {
     fn reuse_regularized_hessian_buffer(
-        existing: Option<gam_linalg::matrix::SymmetricMatrix>,
-        source: &gam_linalg::matrix::SymmetricMatrix,
-    ) -> gam_linalg::matrix::SymmetricMatrix {
+        existing: Option<SymmetricMatrix>,
+        source: &SymmetricMatrix,
+    ) -> SymmetricMatrix {
         match (existing, source.as_dense()) {
-            (Some(gam_linalg::matrix::SymmetricMatrix::Dense(mut buf)), Some(src))
+            (Some(SymmetricMatrix::Dense(mut buf)), Some(src))
                 if buf.nrows() == src.nrows() && buf.ncols() == src.ncols() =>
             {
                 buf.assign(src);
-                gam_linalg::matrix::SymmetricMatrix::Dense(buf)
+                SymmetricMatrix::Dense(buf)
             }
             _ => source.clone(),
         }
@@ -768,15 +799,9 @@ where
     // one O(p) candidate allocation for the whole solve.
     let mut candidate_buf: Array1<f64> = Array1::zeros(beta.len());
     let kkt_tolerance = options.convergence_tolerance;
-    // Only this geometry admits a plain coefficient-space Newton certificate:
-    // Arrow-Schur has latent directions outside beta, so the coefficient-space
-    // Newton system is not the objective's system at all. That is structural and
-    // cannot change during the solve.
-    //
-    // The geometric half of the old predicate — "the fit carries no
-    // inequalities" — was the wrong question (#2705 group B). The mathematical
-    // requirement, stated in the comment this replaces, is that no ACTIVE
-    // constraint carries a multiplier. A fit whose constraint system is present
+    // A plain coefficient-space Newton certificate requires that no ACTIVE
+    // constraint carries a multiplier, not that the fit carries no inequalities
+    // (#2705 group B). A fit whose constraint system is present
     // but whose ACTIVE SET IS EMPTY has no multipliers: its KKT system reduces
     // exactly to the unconstrained one, and the coefficient-space certificate is
     // valid verbatim. Gating on the system's existence denied both the exact
@@ -791,7 +816,7 @@ where
     // than once up front.
     // Pre-allocated buffer for the regularized hessian to avoid O(p²) clone
     // per PIRLS iteration. Reused across iterations when dimensions match.
-    let mut regularized_buf: Option<gam_linalg::matrix::SymmetricMatrix> = None;
+    let mut regularized_buf: Option<SymmetricMatrix> = None;
 
     // The penalized objective the LM gain ratio and stall detector compare.
     // `dev_scale` is the family's dispersion factor `k` (Gamma shape, Tweedie /
@@ -878,7 +903,7 @@ where
         let mut feasibility_witness_this_iter: Option<FeasibilityWitness> = None;
         let curvature_start = std::time::Instant::now();
         // The previous iter's LM accept path computed `accepted_state` via
-        // `update_candidate(candidate_beta, state.hessian_curvature)` and
+        // `evaluate_candidate(candidate_beta, state.hessian_curvature)` and
         // stored it as `final_state`. The new iter starts at exactly that
         // candidate_beta (line `beta = candidate_beta` in the accept branch),
         // and the working model's `last_*` buffers (eta, mu, weights, ...)
@@ -888,8 +913,7 @@ where
         // the large-scale duchon60 lane (n=320 K, p_eff=42), where it doubled
         // wall-clock per iter on top of the candidate eval that already paid
         // the same cost. Reuse `final_state` only when the cached curvature
-        // kind, Firth mode, exact coefficient bits, and any arrow-Schur latent
-        // snapshot bits match what this iter requests; the Hessian depends on
+        // kind, Firth mode and exact coefficient bits match what this iter requests; the Hessian depends on
         // the working weights/linearization point, so curvature kind alone is
         // not a sufficient freshness predicate.
         // Otherwise fall through to the rebuild path.
@@ -924,7 +948,7 @@ where
         // Per-iter LM-loop accumulators. Surface where the inner Newton
         // spends time when the LM has to halve repeatedly: solve-direction
         // work (assemble + factorize + back-solve), candidate evaluation
-        // (model.update_candidate — for FLEX margslope this is the per-row
+        // (model.evaluate_candidate — for FLEX margslope this is the per-row
         // sextic-kernel intercept root-find, the dominant cost at large-scale
         // shape per memory/scaling_law_margslope_inner_pirls.md), and the
         // predicted-reduction quadratic form. The breakdown emits at
@@ -1028,13 +1052,6 @@ where
         let mut regularized =
             reuse_regularized_hessian_buffer(regularized_buf.take(), &state.hessian);
         let mut applied_lambda = 0.0_f64;
-        // Cache for sparse regularized hessian (reuse for predicted reduction
-        // and for in-place diagonal updates on subsequent LM attempts).
-        let mut cached_sparse_regularized: Option<SparseColMat<usize, f64>> = None;
-        // Track which lambda is currently baked into the cached sparse matrix's
-        // diagonal so we can apply a delta update (loop_lambda - sparse_applied_lambda)
-        // rather than rebuilding the regularized matrix each attempt.
-        let mut sparse_applied_lambda = 0.0_f64;
         // Per-coordinate LM damping scale: D²[i] = H_diag[i], raised to the
         // diagonal's rounding band (`compute_lm_d2`). Held constant within an LM rejection cluster (only λ
         // varies); `state.hessian` is fixed for the whole LM loop of one
@@ -1050,79 +1067,31 @@ where
             let attempt_solve_start = std::time::Instant::now();
 
             // 1. Solve (H + λD²)δ = -g
-            // Update diagonal in-place: add (loop_lambda - applied_lambda)*D²[i]
-            // per coordinate instead of a scalar shift. This makes LM damping
-            // invariant to column-scale anisotropy across basis/penalty blocks.
-            if let gam_linalg::matrix::SymmetricMatrix::Dense(ref mut dense) = regularized {
-                let delta_lambda = loop_lambda - applied_lambda;
-                let dim = dense.nrows();
-                for i in 0..dim {
-                    dense[[i, i]] += delta_lambda * lm_d2[i];
-                }
-                applied_lambda = loop_lambda;
-            }
+            // The diagonal moves by the change in λ alone, scaled per coordinate, so the
+            // damping does not depend on the columns' scales.
+            add_scaled_diagonal(&mut regularized, loop_lambda - applied_lambda, &lm_d2)?;
+            applied_lambda = loop_lambda;
 
             let has_constraints =
                 options.linear_constraints.is_some() || options.coefficient_lower_bounds.is_some();
-            let direction = match if let Some(h_sparse) = state.hessian.as_sparse() {
+            let direction = match if let Some(sparse_reg) = regularized.as_sparse() {
                 if has_constraints {
                     Err(EstimationError::InvalidInput(
                         "sparse-native PIRLS does not support constrained solves".to_string(),
                     ))
                 } else {
-                    // First attempt this LM round: materialize the regularized
-                    // matrix by rebuilding (ensures every diagonal entry is
-                    // present). Subsequent attempts mutate the cached matrix's
-                    // diagonal in place — symbolic structure (col_ptr/row_idx)
-                    // is identical, only diagonal values change.
-                    // `compute_lm_d2` builds this from the Hessian diagonal, so
-                    // it is contiguous in every path that reaches here; a
-                    // non-contiguous view would silently mis-damp rather than
-                    // fail, so refuse instead of panicking.
-                    let lm_d2_slice = lm_d2.as_slice().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "sparse PIRLS LM damping requires a contiguous D^2 diagonal"
-                                .to_string(),
-                        )
-                    })?;
-                    if cached_sparse_regularized.is_none() {
-                        let sparse_reg = add_scaled_diagonal_to_upper_sparse(
-                            h_sparse,
-                            loop_lambda,
-                            lm_d2_slice,
-                        )?;
-                        cached_sparse_regularized = Some(sparse_reg);
-                        sparse_applied_lambda = loop_lambda;
-                    } else {
-                        let delta = loop_lambda - sparse_applied_lambda;
-                        if delta != 0.0 {
-                            let cached = cached_sparse_regularized.as_mut().ok_or_else(|| {
-                                EstimationError::InvalidInput(
-                                    "sparse PIRLS regularized cache went missing between the \
-                                     emptiness test and its in-place diagonal update"
-                                        .to_string(),
-                                )
-                            })?;
-                            update_scaled_diagonal_in_place(cached, delta, lm_d2_slice)
-                                .map_err(|e| {
-                                    EstimationError::InvalidInput(format!(
-                                        "sparse diagonal in-place update failed: {e}"
-                                    ))
-                                })?;
-                            sparse_applied_lambda = loop_lambda;
+                    match factorize_sparse_spd(sparse_reg) {
+                        // More damping makes an indefinite curvature factor. Every
+                        // other refusal is about the pattern or the input.
+                        Err(error @ LinalgError::HessianNotPositiveDefinite { .. }) => {
+                            Err(error.into())
+                        }
+                        factor => {
+                            solve_sparse_spd_into(&factor?, &state.gradient, &mut newton_direction)?;
+                            newton_direction.mapv_inplace(|g| -g);
+                            Ok(())
                         }
                     }
-                    let sparse_reg_ref = cached_sparse_regularized.as_ref().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "sparse PIRLS regularized cache is populated by the branch above \
-                             before it is factorized"
-                                .to_string(),
-                        )
-                    })?;
-                    let factor = factorize_sparse_spd(sparse_reg_ref)?;
-                    solve_sparse_spd_into(&factor, &state.gradient, &mut newton_direction)?;
-                    newton_direction.mapv_inplace(|g| -g);
-                    Ok(())
                 }
             } else {
                 // Dense path: extract the concrete Array2 once — the compiler
@@ -1255,8 +1224,8 @@ where
             // a solver-internal regularizer, not part of F. So:
             //     m(δ) = F(β) + g'δ + 0.5 δ'Hδ
             //     Reduction = m(0) − m(δ) = -(g'δ + 0.5 δ'Hδ)
-            // The cached `regularized` / `cached_sparse_regularized` matrices
-            // are H + loop_lambda·I (built for the LM step solve), so
+            // The `regularized` matrix is H + loop_lambda·D² (built for the LM step
+            // solve), so
             //     δ'(H+λD²)δ = δ'Hδ + λ·Σᵢ D²[i]·δᵢ²
             //               ⇒  δ'Hδ = δ'(H+λD²)δ − λ·Σᵢ D²[i]·δᵢ².
             // Subtracting `0.5·λ·Σᵢ D²[i]·δᵢ²` from the regularized-matrix
@@ -1268,8 +1237,7 @@ where
             // correction term generalises the scalar `λ‖δ‖²` to a D²-weighted
             // norm; this keeps the gain-ratio numerator calibrated regardless
             // of the column-scale anisotropy that exists across
-            // basis/penalty/latent/tensor blocks. Cross-coordinate issue #295
-            // (Arrow-Schur predicted reduction) needs the same generalisation.
+            // basis/penalty/tensor blocks (#295).
             let predred_start = std::time::Instant::now();
             let lin = state.gradient.dot(direction);
             // `step_rayleigh_curvature` = δᵀHδ / δᵀD²δ: the bare model
@@ -1277,11 +1245,7 @@ where
             // rejection update uses to translate Moré's interpolated radius
             // into a damping value (`RejectEscalator::escalate_from_rejected_trial`).
             let (predicted_reduction, step_rayleigh_curvature) = {
-                let q_term = if let Some(sparse_reg) = cached_sparse_regularized.as_ref() {
-                    sparse_symmetric_upper_matvec_public(sparse_reg, direction)
-                } else {
-                    regularized.dot(direction)
-                };
+                let q_term = regularized.dot(direction);
                 // Σᵢ D²[i]·δᵢ²  (D²-weighted squared norm of the step)
                 let d2_weighted_sq: f64 = direction
                     .iter()
@@ -1314,124 +1278,54 @@ where
                 project_coefficients_to_lower_bounds(&mut candidate_buf, lb);
             }
             let candidate_beta = Coefficients::new(std::mem::take(&mut candidate_buf));
+            // When the predicted reduction is inside the objective's own
+            // rounding band, predicted and actual are both arithmetic —
+            // treat the step as neutral (rho = 1) rather than
+            // hard-rejecting on the sign of noise. The band is the
+            // objective's `γ_{n+p²}·u·(|½·s·D| + |½·βᵀSβ|)` (#2469): it
+            // scales as `O(a²)` under `y → a·y` exactly as the reductions do
+            // (#1127), and a converged objective (`F == 0`) yields a `0` band,
+            // so the `predicted_reduction > band` branch still governs.
+            let noise_floor = penalized_objective_rounding_band(&state, penalized_dev_scale);
             let candidate_eval_start = std::time::Instant::now();
-            let candidate_eval_result = model.screen_candidate(
-                &candidate_beta,
-                direction,
-                &state.eta,
-                state.hessian_curvature,
-            );
+            let candidate = model.evaluate_candidate(&candidate_beta, state.hessian_curvature);
             lm_candidate_total += candidate_eval_start.elapsed();
-            match candidate_eval_result {
-                Ok(candidate_eval) => {
-                    let screening_penalized = candidate_eval
-                        .penalized_objective(options.firth_bias_reduction, penalized_dev_scale);
-                    let screening_reduction = current_penalized - screening_penalized;
-
-                    // 4. Gain Ratio
-                    // When the predicted reduction is inside the objective's own
-                    // rounding band, predicted and actual are both arithmetic —
-                    // treat the step as neutral (rho = 1) rather than
-                    // hard-rejecting on the sign of noise. The band is the
-                    // objective's `γ_{n+p²}·u·(|½·s·D| + |½·βᵀSβ|)` (#2469; it
-                    // replaced a `1e-14·|F|` constant): it scales as `O(a²)`
-                    // under `y → a·y` exactly as the reductions do (#1127), and a
-                    // converged objective (`F == 0`) yields a `0` band, so the
-                    // `predicted_reduction > band` branch still governs.
-                    let noise_floor = penalized_objective_rounding_band(&state, penalized_dev_scale);
-                    let screening_rho = if predicted_reduction > noise_floor {
-                        screening_reduction / predicted_reduction
-                    } else if screening_reduction >= -noise_floor {
-                        // Both reductions are noise — accept the step
-                        1.0
-                    } else {
-                        // Genuine increase despite tiny predicted reduction
-                        -1.0
-                    };
-
-                    // Guard: reject steps that produce non-finite gradients
-                    // or extreme linear predictors. Tail size alone is not a
-                    // reason to reject a candidate; only non-finite objective
-                    // or gradient arithmetic is. Saturation is diagnosed later
-                    // by `pirls_soft_acceptance`.
-                    let candidate_arithmetic_finite = candidate_eval.arithmetic_finite();
-
-                    if screening_rho > 0.0
-                        && screening_penalized.is_finite()
-                        && candidate_arithmetic_finite
-                    {
-                        let accepted_state = if let Some(candidate_state) =
-                            candidate_eval.into_full()
-                        {
-                            candidate_state
-                        } else {
-                            let accepted_curv_start = std::time::Instant::now();
-                            let accepted_curv_result = model
-                                .update_with_curvature(&candidate_beta, state.hessian_curvature);
-                            curvature_total += accepted_curv_start.elapsed();
-                            match accepted_curv_result {
-                                Ok(state) => state,
-                                Err(err) => {
-                                    if !is_lm_retriable_candidate_error(&err) {
-                                        return Err(err);
-                                    }
-                                    let witness = feasibility_witness(&err);
-                                    if witness.is_some() {
-                                        feasibility_witness_this_iter = witness;
-                                    }
-                                    if lm_bound.exhausted_at(loop_lambda) {
-                                        // Every damped step, down to the
-                                        // steepest-descent limit, left the
-                                        // feasible set: the iterate is pressed
-                                        // against its boundary.
-                                        if let Some(witness) = witness {
-                                            return Err(boundary_optimum_error(
-                                                witness,
-                                                iter,
-                                                constrained_stationarity_norm(
-                                                    &state.gradient,
-                                                    beta.as_ref(),
-                                                    options.coefficient_lower_bounds.as_ref(),
-                                                    options.linear_constraints.as_ref(),
-                                                ),
-                                            ));
-                                        }
-                                        return Err(lm_nonconvergence_error(
-                                            options,
-                                            iter,
-                                            constrained_stationarity_norm(
-                                                &state.gradient,
-                                                beta.as_ref(),
-                                                options.coefficient_lower_bounds.as_ref(),
-                                                options.linear_constraints.as_ref(),
-                                            ),
-                                        ));
-                                    }
-                                    candidate_buf = candidate_beta.into();
-                                    // Exhaustion was ruled out just above, so
-                                    // the retry is unconditional; the two
-                                    // historical branches here were identical
-                                    // (one indivisible escalation either way).
-                                    madsen_escalator.escalate(&mut loop_lambda);
-                                    continue;
-                                }
-                            }
-                        };
-                        let candidate_penalized =
-                            penalizedobjective(&accepted_state, penalized_dev_scale);
-                        if candidate_penalized.is_finite()
-                            && candidate_penalized < min_penalized_deviance
-                        {
-                            min_penalized_deviance = candidate_penalized;
-                        }
-                        let actual_reduction = current_penalized - candidate_penalized;
-                        let rho = if predicted_reduction > noise_floor {
-                            actual_reduction / predicted_reduction
-                        } else if actual_reduction >= -noise_floor {
-                            1.0
-                        } else {
-                            -1.0
-                        };
+            let evaluated = candidate.and_then(|candidate| {
+                let candidate_penalized = candidate
+                    .penalized_objective(options.firth_bias_reduction, penalized_dev_scale);
+                let actual_reduction = current_penalized - candidate_penalized;
+                let rho = if predicted_reduction > noise_floor {
+                    actual_reduction / predicted_reduction
+                } else if actual_reduction >= -noise_floor {
+                    1.0
+                } else {
+                    -1.0
+                };
+                // Tail size alone is not a reason to reject a trial; only
+                // non-finite objective or gradient arithmetic is.
+                // Saturation is diagnosed later by `pirls_soft_acceptance`.
+                if !(rho > 0.0
+                    && candidate_penalized.is_finite()
+                    && candidate.arithmetic_finite())
+                {
+                    return Ok((actual_reduction, rho, None));
+                }
+                let accepted_state = match candidate {
+                    CandidateEvaluation::Full(state) => state,
+                    CandidateEvaluation::Rows(..) => {
+                        let assembly_start = std::time::Instant::now();
+                        let assembled =
+                            model.complete_candidate(&candidate_beta, state.hessian_curvature)?;
+                        curvature_total += assembly_start.elapsed();
+                        assembled
+                    }
+                };
+                min_penalized_deviance = min_penalized_deviance.min(candidate_penalized);
+                Ok((actual_reduction, rho, Some(accepted_state)))
+            });
+            match evaluated {
+                Ok((actual_reduction, rho, accepted)) => {
+                    if let Some(accepted_state) = accepted {
                         if rho > 100.0 && actual_reduction > noise_floor {
                             log::debug!(
                                 "[PIRLS gain-ratio audit] rho={:.6e} actual_reduction={:.6e} predicted_reduction={:.6e} linear_model_term={:.6e} direction_norm={:.6e} data_reduction={:.6e} penalty_reduction={:.6e} current_deviance={:.6e} candidate_deviance={:.6e} current_penalty={:.6e} candidate_penalty={:.6e}",
@@ -1448,75 +1342,6 @@ where
                                 state.penalty_term,
                                 accepted_state.penalty_term,
                             );
-                        }
-                        if !(rho > 0.0 && candidate_penalized.is_finite()) {
-                            candidate_buf = candidate_beta.into();
-                            // Exhaustion guard, identical to the screening-reject
-                            // branch below. The screening test admitted this trial
-                            // (cheap forward eval looked like a descent) but the full
-                            // penalized gain `rho` came back ≤ 0 — i.e. the step is a
-                            // genuine non-improver at the current iterate. Without
-                            // this guard the loop would bump λ and `continue` forever:
-                            // at a flat optimum (e.g. the larger null space of a
-                            // cyclic `bs='cyclic'` penalty, where the gradient is at
-                            // machine zero and every trial step lies in a direction
-                            // the objective is flat along) `rho` never crosses 0, λ
-                            // grows until it overflows to `inf`, the damped solve then
-                            // returns δ≈0 so the candidate equals the current iterate,
-                            // and `rho` stays ≤ 0 — an unbounded ~0%-CPU spin that
-                            // never increments the outer iteration counter (gam#874).
-                            // When the LM budget is spent we instead recognize a
-                            // genuinely-converged iterate (near-stationary KKT ⇒
-                            // StalledAtValidMinimum) or surface the honest
-                            // non-convergence, mirroring the guarded reject path.
-                            let projected_grad = constrained_stationarity_norm(
-                                &state.gradient,
-                                beta.as_ref(),
-                                options.coefficient_lower_bounds.as_ref(),
-                                options.linear_constraints.as_ref(),
-                            );
-                            let lm_rejection_soft = pirls_soft_acceptance(
-                                &state,
-                                projected_grad,
-                                SoftAcceptProgress::Predicted {
-                                    predicted_reduction,
-                                    current_penalized,
-                                },
-                                options.convergence_tolerance,
-                                kkt_tolerance,
-                            );
-                            if lm_rejection_soft {
-                                log::trace!(
-                                    "[PIRLS] gain-rejection soft acceptance: near-stationary \
-                                     plateau (‖g‖={projected_grad:.3e}, \
-                                     predicted_reduction={predicted_reduction:.3e})"
-                                );
-                                lastgradient_norm = projected_grad;
-                                last_deviance_change = 0.0;
-                                last_step_size = 0.0;
-                                last_step_halving = lm_bound.used();
-                                max_abs_eta = inf_norm(state.eta.iter().copied());
-                                final_state = Some(state);
-                                status = PirlsStatus::StalledAtValidMinimum;
-                                break 'pirls_loop;
-                            }
-                            if lm_bound.exhausted_at(loop_lambda) {
-                                lastgradient_norm = projected_grad;
-                                if state.near_stationary_kkt(projected_grad, kkt_tolerance) {
-                                    status = PirlsStatus::StalledAtValidMinimum;
-                                } else {
-                                    status = PirlsStatus::LmStepSearchExhausted;
-                                }
-                                final_state = Some(state);
-                                break 'pirls_loop;
-                            }
-                            madsen_escalator.escalate_from_rejected_trial(
-                                &mut loop_lambda,
-                                lin,
-                                actual_reduction,
-                                step_rayleigh_curvature,
-                            );
-                            continue;
                         }
                         // Accept Step.
                         // Stash the accepted gain ratio for the
@@ -1596,11 +1421,9 @@ where
                         // a certificate for this state nor, under anisotropic
                         // LM damping, convertible without an independently
                         // certified lower spectral bound for H.  Do not reuse
-                        // it. This exact check is restricted to
-                        // unconstrained coefficient geometry: constrained KKT
-                        // points and Arrow-Schur joint states require their own
-                        // projected/block decrement, so the raw beta Hessian is
-                        // not a valid certificate for them.
+                        // it. The raw beta Hessian is not a valid certificate
+                        // at a constrained KKT point, which requires the
+                        // projected decrement.
                         let numerical_plateau = actual_reduction.abs() <= noise_floor;
                         let should_check_exact_nd =
                             numerical_plateau && !exact_decrement_checked_at_plateau;
@@ -1763,8 +1586,8 @@ where
                         //
                         // The handoff used to be refused whenever an inequality
                         // was active, and a constrained plateau then had no exit
-                        // at all: the convex-shape fixture
-                        // (`convex_shape_smooth_parks_in_linear_corner_1654`)
+                        // at all: the sample of
+                        // `convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k`
                         // sat at `lm_lambda = 1e-9` with `Δdev ∈ {0, −8.9e-16}`
                         // for every one of its 300 iterations, 4 of 18 rows
                         // active, and left with a stationarity residual of
@@ -1881,7 +1704,7 @@ where
                         );
                         let projected_grad = stategrad_norm;
                         // Near stationarity with a noise-floor predicted reduction:
-                        // the screening rejected all candidates, but the gradient
+                        // every trial was rejected, but the gradient
                         // is tiny and the model predicts an essentially-zero step.
                         // Routed through the unified soft-acceptance helper so
                         // this branch stays in lockstep with the per-iter and
@@ -1967,7 +1790,7 @@ where
                         madsen_escalator.escalate_from_rejected_trial(
                             &mut loop_lambda,
                             lin,
-                            screening_reduction,
+                            actual_reduction,
                             step_rayleigh_curvature,
                         );
                     }
@@ -2613,127 +2436,58 @@ where
     // inertia at β̂ is exactly the fact this block must certify rather than
     // assume.
     //
-    // Re-evaluate observed curvature at β̂. If the Hessian is PD within its
-    // own rounding, export `ObservedExact`. If it is indefinite (a saddle),
-    // or its inertia cannot be certified, surface `InvalidObservedCurvature`
-    // with the witness so the outer caller decides loudly. If the model does
-    // not support observed curvature (canonical-link case where
-    // Observed = Fisher, or by-design surrogate family), export
+    // If the Hessian is PD within its own rounding, export `ObservedExact`. If it
+    // is indefinite (a saddle), or its inertia cannot be certified, surface
+    // `InvalidObservedCurvature` with the witness so the outer caller decides
+    // loudly. If the model does not support observed curvature (canonical-link
+    // case where Observed = Fisher, or by-design surrogate family), export
     // `ExpectedInformationSurrogate`.
-    let exported_laplace_curvature: ExportedLaplaceCurvature =
-        if model.supports_observed_information_curvature() {
-            match model.update_with_curvature(&beta, HessianCurvatureKind::Observed) {
-                Ok(observed_state) => {
-                    let g_norm = || {
-                        constrained_stationarity_norm(
-                            &observed_state.gradient,
-                            beta.as_ref(),
-                            options.coefficient_lower_bounds.as_ref(),
-                            options.linear_constraints.as_ref(),
-                        )
-                    };
-                    let label = match observed_state.hessian.as_sparse() {
-                        // Sparse-native Hessian: the sparse Cholesky IS the
-                        // inertia certificate (it succeeds iff H is numerically
-                        // PD). On refusal the Gershgorin disc bound is the
-                        // rigorous witness of how far below zero the spectrum
-                        // can reach. Nothing upstream certified this matrix:
-                        // the loop accepts indefinite observed curvature.
-                        Some(h_sparse) => {
-                            if factorize_sparse_spd(h_sparse).is_ok() {
-                                ExportedLaplaceCurvature::ObservedExact
-                            } else {
-                                let min_eigenvalue =
-                                    super::newton_solve::gershgorin_min_eigenvalue_lower_bound(
-                                        h_sparse,
-                                    );
-                                let gradient_norm = g_norm();
-                                log::debug!(
-                                    "[PIRLS] post-convergence sparse observed Hessian refused \
-                                     sparse Cholesky: gershgorin λ_min ≥ {min_eigenvalue:.3e}, \
-                                     ‖g‖={gradient_norm:.3e}"
-                                );
-                                ExportedLaplaceCurvature::InvalidObservedCurvature {
-                                    min_eigenvalue,
-                                    pd_tolerance: 0.0,
-                                    gradient_norm,
-                                }
-                            }
-                        }
-                        None => match observed_state
-                            .hessian
-                            .as_dense()
-                            .and_then(gam_linalg::utils::symmetric_extremes)
-                        {
-                            Some((min_eig, max_eig)) => {
-                                // A computed eigenvalue is only known to the
-                                // rounding of the Hessian it came from: `n`
-                                // per-row terms and `p²` penalty products, the
-                                // objective band's own accounting
-                                // (`convergence::objective_rounding_band`), at the
-                                // matrix's spectral scale. Below that the
-                                // curvature is resolvably indefinite (#2469).
-                                let pd_tolerance = gam_linalg::roundoff::accumulation_growth(
-                                    observed_state.eta.len()
-                                        + observed_state.gradient.len()
-                                            * observed_state.gradient.len(),
-                                ) * min_eig.abs().max(max_eig.abs());
-                                if min_eig > -pd_tolerance {
-                                    ExportedLaplaceCurvature::ObservedExact
-                                } else {
-                                    let gradient_norm = g_norm();
-                                    log::debug!(
-                                        "[PIRLS] post-convergence observed Hessian indefinite: \
-                                         λ_min={min_eig:.3e}, pd_tol={pd_tolerance:.3e}, \
-                                         ‖g‖={gradient_norm:.3e}"
-                                    );
-                                    ExportedLaplaceCurvature::InvalidObservedCurvature {
-                                        min_eigenvalue: min_eig,
-                                        pd_tolerance,
-                                        gradient_norm,
-                                    }
-                                }
-                            }
-                            // The symmetric eigensolver did not return: the
-                            // inertia is unknown, which is not a certificate.
-                            None => ExportedLaplaceCurvature::InvalidObservedCurvature {
-                                min_eigenvalue: f64::NAN,
-                                pd_tolerance: f64::NAN,
-                                gradient_norm: g_norm(),
-                            },
-                        },
-                    };
-                    // The exported `state` carries the matrix the label
-                    // describes, including an indefinite one: the caller is
-                    // told loudly via InvalidObservedCurvature that downstream
-                    // log|H| is not trustworthy.
-                    state = observed_state;
-                    label
-                }
-                Err(err) => {
-                    let g_norm = constrained_stationarity_norm(
-                        &state.gradient,
-                        beta.as_ref(),
-                        options.coefficient_lower_bounds.as_ref(),
-                        options.linear_constraints.as_ref(),
-                    );
-                    log::debug!(
-                        "[PIRLS] post-convergence observed Hessian assembly failed: {err}; \
-                     exporting InvalidObservedCurvature with ‖g‖={g_norm:.3e}"
-                    );
-                    ExportedLaplaceCurvature::InvalidObservedCurvature {
-                        min_eigenvalue: f64::NAN,
-                        pd_tolerance: f64::NAN,
-                        gradient_norm: g_norm,
-                    }
+    let exported_laplace_curvature = if model.supports_observed_information_curvature() {
+        // The loop iterates on this curvature, so `state` is its reading at β̂
+        // unless the model substituted another kind.
+        let reading = if state.hessian_curvature == HessianCurvatureKind::Observed {
+            Ok(())
+        } else {
+            model
+                .update_with_curvature(&beta, HessianCurvatureKind::Observed)
+                .map(|observed| state = observed)
+        };
+        let verdict = match reading {
+            Ok(()) => certify_definite_at_mode(&state),
+            Err(error) => {
+                log::debug!("[PIRLS] post-convergence observed Hessian assembly failed: {error}");
+                Err((f64::NAN, f64::NAN))
+            }
+        };
+        match verdict {
+            Ok(()) => ExportedLaplaceCurvature::ObservedExact,
+            // The exported `state` still carries the matrix the label describes:
+            // the caller is told that downstream log|H| is not trustworthy.
+            Err((min_eigenvalue, pd_tolerance)) => {
+                let gradient_norm = constrained_stationarity_norm(
+                    &state.gradient,
+                    beta.as_ref(),
+                    options.coefficient_lower_bounds.as_ref(),
+                    options.linear_constraints.as_ref(),
+                );
+                log::debug!(
+                    "[PIRLS] post-convergence observed Hessian is not certified positive \
+                     definite: λ_min ≥ {min_eigenvalue:.3e}, pd_tol={pd_tolerance:.3e}, \
+                     ‖g‖={gradient_norm:.3e}"
+                );
+                ExportedLaplaceCurvature::InvalidObservedCurvature {
+                    min_eigenvalue,
+                    pd_tolerance,
+                    gradient_norm,
                 }
             }
-        } else {
-            // Canonical link or surrogate-by-design: Observed = Fisher (canonical)
-            // or Fisher used by explicit family choice. Either way, the exported
-            // curvature is the Fisher information, labeled honestly.
-            ExportedLaplaceCurvature::ExpectedInformationSurrogate
-        };
+        }
+    } else {
+        // Canonical link or surrogate-by-design: Observed = Fisher (canonical)
+        // or Fisher used by explicit family choice. Either way, the exported
+        // curvature is the Fisher information, labeled honestly.
+        ExportedLaplaceCurvature::ExpectedInformationSurrogate
+    };
 
     Ok(WorkingModelPirlsResult {
         constraint_kkt: options

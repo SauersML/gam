@@ -25,13 +25,15 @@ pub struct CanonicalSpecs {
     pub audit: IdentifiabilityAudit,
     /// The raw joint columns the fit runs, ascending.
     kept: Vec<usize>,
+    /// The raw joint columns that yielded although the rows tell them apart.
+    near_copies: Vec<usize>,
 }
 
 /// Audit `specs` at the pilot operating point and drop the columns that yield.
 ///
 /// `coordinates[b]` says whether block `b`'s coefficients may be reduced at all
-/// (#2748), and `joint_penalties` act on the stacked raw coefficients. Returns [`CustomFamilyError::IdentifiabilityFailure`] when a
-/// redundancy has no owner.
+/// (#2748), and `joint_penalties` act on the stacked raw coefficients. Returns
+/// [`CustomFamilyError::IdentifiabilityFailure`] when a redundancy has no owner.
 pub fn canonicalize_for_identifiability_with_operating_scalars(
     specs: &[ParameterBlockSpec],
     coordinates: &[CoefficientCoordinate],
@@ -91,7 +93,7 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
              its raw width: {}",
             verdict.audit.summary
         );
-    } else if verdict.loses_a_column {
+    } else if !verdict.told_apart.is_empty() {
         log::warn!("{}", verdict.audit.summary);
     } else if !verdict.yielding.is_empty() {
         log::info!("{}", verdict.audit.summary);
@@ -119,14 +121,16 @@ pub fn canonicalize_for_identifiability_with_operating_scalars(
         gauge: Gauge::from_block_transforms(&selections),
         audit: verdict.audit,
         kept,
+        near_copies: verdict.told_apart,
     })
 }
 
 /// Refuse a fit whose reduction no longer describes the model at its mode.
 ///
-/// The columns the fit ran must identify as many directions as they did at the
-/// pilot. Where the pilot dropped columns, the raw model must also identify no
-/// more than that: a direction that appears at the mode is one the fit never saw.
+/// The rows must still tell apart as many directions of the columns the fit ran as
+/// the pilot identified, and a column that the pilot dropped must have no part outside
+/// them: that is a direction the fit never saw. A near copy was dropped for the
+/// solver's precision and with a warning, so it may cross that limit at the mode.
 pub fn check_converged_identifiability(
     raw_specs: &[ParameterBlockSpec],
     canonical: &CanonicalSpecs,
@@ -135,19 +139,22 @@ pub fn check_converged_identifiability(
 ) -> Result<(), CustomFamilyError> {
     let information = Information::assemble(raw_specs, joint_penalties, mode)?;
     let pilot: usize = canonical.audit.blocks.iter().map(|block| block.effective_dim).sum();
-    let every_column: Vec<usize> = (0..information.width()).collect();
-    let raw = information.rank_of(&every_column)?;
-    let reduced = canonical.kept.len() < every_column.len();
-    let run = if reduced { information.rank_of(&canonical.kept)? } else { raw };
-    if run < pilot || (reduced && raw > pilot) {
+    let dropped: Vec<usize> = (0..information.width())
+        .filter(|column| {
+            [&canonical.kept, &canonical.near_copies]
+                .iter()
+                .all(|columns| columns.binary_search(column).is_err())
+        })
+        .collect();
+    let (run, unseen) = information.identified_by(&canonical.kept, &dropped)?;
+    if run < pilot || unseen > 0 {
         return Err(CustomFamilyError::Optimization {
             context: "converged identifiability audit",
             reason: format!(
                 "the identified directions changed between the pilot and the mode: the pilot \
                  identified {pilot}, and at the mode the {} columns the fit ran identify {run} \
-                 and all {} columns identify {raw}",
-                canonical.kept.len(),
-                every_column.len()
+                 and the columns it dropped identify {unseen} more",
+                canonical.kept.len()
             ),
         });
     }

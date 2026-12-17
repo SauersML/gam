@@ -1,95 +1,60 @@
-//! #3039: on seed 1001 at τ = 0.9 the LAWS sign map has no fixed point. One
-//! boundary row's weight flip moves the REML-selected λ̂ enough to flip that
-//! row's own residual back, so the map cycles with period 2 and the fit used
-//! to end in a typed "sign-pattern cycle" error. The estimator is the
-//! generalized (Clarke) fixed point of the subgradient weight map, where a row
-//! at `r = 0` carries a fractional asymmetry; it exists by the intermediate
-//! value theorem and the fit must reach it.
-//!
-//! The data are the heteroscedastic-truth draws of the expectile band coverage
-//! quality test, `simulate(1001)`.
+//! Each residual has the weight τ or 1 − τ by its sign. For some data one row next to the curve
+//! changes its sign with every step, so the steps never end, and the fit was refused (#3039). At
+//! the minimum the residual of that row is 0, and its weight is in between. At τ = 0.95 the
+//! residual has to come nearer to 0 than a new search for the smoothing parameter can place it.
 
-use csv::StringRecord;
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use crate::common::{config, dataset};
+use gam::{FitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 use std::f64::consts::TAU;
 
-const N: usize = 800;
+const ROWS: usize = 800;
 
-fn simulate(seed: u64) -> (Vec<f64>, Vec<f64>) {
+/// The relative sum of the weighted residuals of a fit, and the share of rows above the curve.
+/// The intercept has no penalty and the smooth has the mean 0, so the sum is 0 at the minimum.
+fn residuals(seed: u64, level: f64) -> Result<(f64, f64), String> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let unif = Uniform::new(0.0_f64, 1.0).expect("uniform x");
-    let z = Normal::new(0.0, 1.0).expect("normal");
-    let x: Vec<f64> = (0..N).map(|_| unif.sample(&mut rng)).collect();
-    let y = x
-        .iter()
-        .map(|&t| (TAU * t).sin() + (0.2 + 0.8 * t) * z.sample(&mut rng))
-        .collect();
-    (x, y)
-}
-
-fn encode(x: &[f64], y: &[f64]) -> gam::data::EncodedDataset {
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows = x
-        .iter()
-        .zip(y)
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode expectile data")
+    let unit = Uniform::new(0.0_f64, 1.0).expect("a law");
+    let normal = Normal::new(0.0, 1.0).expect("a law");
+    let x: Vec<f64> = (0..ROWS).map(|_| unit.sample(&mut rng)).collect();
+    let mut row = |x: &f64| (TAU * x).sin() + (0.2 + 0.8 * x) * normal.sample(&mut rng);
+    let y: Vec<f64> = x.iter().map(&mut row).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let fit = fit_from_formula("y ~ s(x)", &data, &config(&format!("expectile({level})")))
+        .map_err(|error| error.to_string())?;
+    let FitResult::Standard(fit) = fit else {
+        return Err("not a standard fit".to_string());
+    };
+    let curve = fit.design.design.dot(&fit.fit.beta);
+    let [mut sum, mut weights, mut squares, mut above] = [0.0; 4];
+    for (y, curve) in y.iter().zip(&curve) {
+        let residual = y - curve;
+        let weight = if residual > 0.0 { level } else { 1.0 - level };
+        sum += weight * residual;
+        weights += weight;
+        squares += weight * residual * residual;
+        above += f64::from(residual > 0.0) / ROWS as f64;
+    }
+    Ok((sum.abs() / f64::sqrt(weights * squares), above))
 }
 
 #[test]
 fn expectile_laws_reaches_generalized_fixed_point_through_sign_cycle_3039() {
-    let tau = 0.9;
-    let (x, y) = simulate(1001);
-    let cfg = FitConfig {
-        family: Some(format!("expectile({tau})")),
-        ..FitConfig::default()
-    };
-    let fit = match fit_from_formula("y ~ s(x)", &encode(&x, &y), &cfg)
-        .expect("the τ = 0.9 expectile on seed 1001 must reach its certified fixed point")
-    {
-        FitResult::Standard(fit) => fit,
-        _ => panic!("an expectile fit is a standard fit"),
-    };
-    let mu = fit
-        .design
-        .apply(fit.fit.beta.view())
-        .expect("fitted expectile surface");
-    assert!(mu.iter().all(|v| v.is_finite()));
+    let (sum, above) = residuals(1001, 0.9).expect("a fit");
+    assert!(sum <= 1e-8, "the weighted residuals sum to {sum:e}");
+    // The expectile of the normal law is 0.8617, and 0.194 of the law is above it.
+    assert!((above - 0.194).abs() <= 5.0 * 0.014, "{above} of the rows are above the curve");
+}
 
-    // Independent consequence of stationarity: the intercept column is
-    // unpenalized and every smooth column is sum-to-zero centred, so the
-    // intercept component of ∇J is the scalar balance Σ w_τ(r_i)·r_i. The
-    // certificate bounds it by tol·sqrt(Σw · Σw r²) (Cauchy–Schwarz scale of
-    // the all-ones column); the inner WLS stationarity adds its own
-    // solver-precision residual, well below that scale.
-    let (mut balance, mut weight_sum, mut energy) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for i in 0..N {
-        let r = y[i] - mu[i];
-        let w = if r > 0.0 { tau } else { 1.0 - tau };
-        balance += w * r;
-        weight_sum += w;
-        energy += w * r * r;
-    }
-    let scale = (weight_sum * energy).sqrt();
-    let relative_balance = balance.abs() / scale;
-    eprintln!("#3039 seed 1001 tau 0.9: |Σ w r| / sqrt(Σw Σw r²) = {relative_balance:.3e}");
-    assert!(
-        relative_balance <= 1e-8,
-        "expectile balance defect {relative_balance:.3e} is not at a stationary point"
-    );
-
-    // The fitted curve is the τ-expectile of y | x: the planted truth is
-    // sin(2πx) + (0.2 + 0.8x)·e_τ with e_0.9 ≈ 0.8617, so the fraction of
-    // responses above it is 1 − Φ(e_0.9) ≈ 0.194, with binomial SE ≈ 0.014 at
-    // n = 800.
-    let above = (0..N).filter(|&i| y[i] > mu[i]).count() as f64 / N as f64;
-    eprintln!("#3039 seed 1001 tau 0.9: fraction above fitted expectile = {above:.4}");
-    assert!(
-        (above - 0.194).abs() <= 5.0 * 0.014,
-        "fraction above the fitted 0.9-expectile {above:.4} is far from 1 − Φ(e_0.9) ≈ 0.194"
-    );
+#[test]
+fn expectile_fits_at_the_95th_level_reach_their_certificate() {
+    let failures: Vec<String> = (1020..1040)
+        .filter_map(|seed| match residuals(seed, 0.95) {
+            Ok((sum, _)) if sum <= 1e-8 => None,
+            other => Some(format!("seed {seed}: {other:?}")),
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -15,7 +15,7 @@ def test_ctn_small_score_units_keep_affine_directions(tmp_path):
         data,
         "PGS ~ s(age0, k=5) + sex + "
         "duchon(PC1, PC2, PC3, PC4, PC5, PC6, centers=8, scale_dims=true)",
-        transformation_normal=True,
+        family="transformation-normal",
         config={"transformation_normal_config": {"response_num_internal_knots": 2}},
     )
     # Vary only the observed score to check the frozen conditional transform.

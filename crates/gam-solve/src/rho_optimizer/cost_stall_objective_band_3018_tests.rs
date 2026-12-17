@@ -190,6 +190,7 @@ fn objective_band_is_formed_from_the_evaluations_own_evidence_3018() {
         quadrature: None,
         inner_factor: Some(InnerFactorCondition {
             logdet_forward_error: 4.0e-12,
+            penalty_forward_error: 0.0,
         }),
         ..with_criterion.clone()
     };
@@ -525,6 +526,16 @@ fn the_operator_route_stops_on_the_band_sum_not_the_relative_floor_3018() {
 /// stalls it let continue at the non-stationary `|g| = 1`) and whether the run
 /// stopped.
 fn drive_first_order_3018(step: f64, inner_residual: Option<f64>, steps: usize) -> (usize, bool) {
+    drive_first_order_batches_3018(step, inner_residual, steps, 1)
+}
+
+/// [`drive_first_order_3018`] with the ledger reporting `batch` accepted steps at a time.
+fn drive_first_order_batches_3018(
+    step: f64,
+    inner_residual: Option<f64>,
+    steps: usize,
+    batch: usize,
+) -> (usize, bool) {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable);
@@ -548,10 +559,12 @@ fn drive_first_order_3018(step: f64, inner_residual: Option<f64>, steps: usize) 
     let mut guard = CostStallGuard::new(&config, exit);
     guard.observe_seed(&array![0.0], V0_3018, resolution_3018(V0_3018, inner_residual), 1.0);
     let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let feedback = terminal_fidelity_feedback();
+    feedback.last_converged.store(true, Ordering::Relaxed);
     let mut bridge = OuterFirstOrderBridge {
         obj: &mut obj,
         layout: OuterThetaLayout::new(1, 0),
-        inner_progress: None,
+        inner_progress: Some(feedback.clone()),
         first_order_evals: 0,
         last_value_grad_rho: None,
         value_probe_cache: Vec::new(),
@@ -569,18 +582,31 @@ fn drive_first_order_3018(step: f64, inner_residual: Option<f64>, steps: usize) 
     };
     // One evaluation past the last accept, so its fold is drained.
     let mut stopped = false;
+    let mut unreported = Vec::new();
     for iter in 0..=steps {
         let rho = (iter + 1) as f64 * step;
-        if FirstOrderObjective::eval_grad(&mut bridge, &array![rho]).is_err() {
+        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
+        let outcome = FirstOrderObjective::eval_grad(&mut bridge, &array![rho]);
+        assert_cold_solves_follow_the_search_3005(
+            &feedback,
+            bridge.cost_stall.as_ref(),
+            escapes,
+            outcome.is_ok(),
+            false,
+        );
+        if outcome.is_err() {
             stopped = true;
             break;
         }
-        ledger.push(AcceptedOuterStep {
+        unreported.push(AcceptedOuterStep {
             iter,
             step_norm: step,
             actual_decrease: step,
             predicted_decrease: step,
         });
+        if unreported.len() == batch {
+            unreported.drain(..).for_each(|accepted| ledger.push(accepted));
+        }
     }
     let escapes = bridge
         .cost_stall
@@ -631,6 +657,11 @@ fn the_first_order_route_resolves_a_decrease_against_the_band_sum_3018() {
         drive_first_order_3018(step, None, steps),
         (0, false),
         "the control: the pair of roundings admits every {step:.3e} step"
+    );
+    assert_eq!(
+        drive_first_order_batches_3018(step, Some(inner_residual), steps, 2),
+        (2, true),
+        "two stalls reported together: the first goes on, the second stops the search"
     );
 }
 

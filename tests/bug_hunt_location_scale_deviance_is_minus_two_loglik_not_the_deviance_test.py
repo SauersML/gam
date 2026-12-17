@@ -105,7 +105,7 @@ def test_location_scale_deviance_is_not_minus_two_loglik(family: str) -> None:
     """The reported number is exactly -2*loglik, which is what makes it wrong."""
     _, location_scale, _ = _pair(family)
     summary = location_scale.summary()
-    log_likelihood = (summary.extras or {}).get("log_likelihood")
+    log_likelihood = summary.log_likelihood
     assert log_likelihood is not None
     assert float(summary.deviance) != pytest.approx(-2.0 * float(log_likelihood), rel=1e-9), (
         f"{family}: summary().deviance is exactly -2*log_likelihood "

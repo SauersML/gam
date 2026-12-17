@@ -1,8 +1,7 @@
-//! Shared host-side scaffolding for every cudarc-backed module under
-//! `src/gpu/*` and `src/solver/gpu/*`.
+//! Shared host-side scaffolding for every cudarc-backed module.
 //!
 //! Before this module existed, each device backend (`bms_flex`,
-//! `survival_flex`, `polya_gamma`, ...) carried its own
+//! `survival_flex`, ...) carried its own
 //! near-identical `OnceLock<Result<{module: Arc<CudaModule>}, GpuError>>` that
 //! NVRTC-compiled one source string the first time the backend dispatched and
 //! cached the resulting module for the process lifetime. That cache is now
@@ -200,7 +199,7 @@ mod linux {
         // #1551: pin the NVRTC virtual arch to the selected device's compute
         // capability. Without it NVRTC defaults below sm_60, where the
         // `atomicAdd(double*, double)` overload is absent — so kernels using
-        // double atomics (the SAE arrow/Schur PCG kernels) fail to compile and
+        // double atomics fail to compile and
         // the device path silently falls back to the CPU (SAE ran at 0% GPU).
         // `arch` is `Option<&'static str>`; `nvrtc_arch()` returns a static
         // `compute_NN` for the device's real capability.

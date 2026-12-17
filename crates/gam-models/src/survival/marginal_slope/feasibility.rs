@@ -113,21 +113,10 @@ impl SurvivalMarginalSlopeFamily {
             .into());
         }
         let guard = self.derivative_guard;
-        // The monotonicity guard `qd1 = design·beta + offset >= guard` is enforced
-        // through `time_linear_constraints`, which the inequality-constrained
-        // active-set Newton solver satisfies only to its primal-feasibility
-        // tolerance measured in the *scaled* constraint-row coordinate system.
-        // `time_derivative_guard_constraints` normalizes each row by
-        // `scale = max(||design_row||, |guard - offset|, 1)`, so a scaled slack
-        // of `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL` corresponds to a raw `qd1`
-        // shortfall of up to `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * scale_row`.
-        // Validating the raw `qd1` against a band of only `256·eps` therefore
-        // demands ~9 orders of magnitude more precision than the solver that
-        // produced `beta` can deliver, and spuriously rejects iterates that sit
-        // exactly on the feasible boundary. The feasibility check here must use
-        // the same scaling the constraint builder applied so that "the solver
-        // calls this feasible" and "this validator calls this feasible" coincide.
-        let derivative_dense = self.design_derivative_exit.to_dense_cow();
+        // The active-set solver meets `qd1 ≥ guard` to its primal tolerance in
+        // the row scaling of `time_derivative_guard_constraints`. This check
+        // uses that same scaling, so the solver and the validator call the same
+        // points feasible.
         let mut worst_scaled_violation = 0.0_f64;
         let mut worst_row = 0usize;
         let mut worst_qd1 = f64::INFINITY;
@@ -144,29 +133,28 @@ impl SurvivalMarginalSlopeFamily {
                 }
                 .into());
             }
-            // Per-row normalization identical to the constraint builder.
-            let mut row_norm_sq = 0.0_f64;
-            for col in 0..derivative_dense.ncols() {
-                let v = derivative_dense[[row, col]];
-                row_norm_sq += v * v;
-            }
-            let row_norm = row_norm_sq.sqrt();
-            let rhs = guard - offset;
-            let scale = row_norm.max(rhs.abs()).max(1.0);
-            // Scaled violation = max(0, (guard - qd1) / scale); immovable rows
-            // contribute no constraint (the bound is then carried by the offset
-            // alone and checked at constraint-build time), so they cannot be
-            // repaired by `beta` and are excluded from the scaled metric. The
-            // predicate is the builder's own.
             let shortfall = guard - qd1;
-            if shortfall > 0.0 && !derivative_row_is_immovable(derivative_dense.row(row)) {
-                let scaled = shortfall / scale;
-                if scaled > worst_scaled_violation {
-                    worst_scaled_violation = scaled;
-                    worst_row = row;
-                    worst_qd1 = qd1;
-                    worst_scale = scale;
-                }
+            if !(shortfall > 0.0) {
+                continue;
+            }
+            let derivative_row = super::block_jacobians::design_row_block(
+                &self.design_derivative_exit,
+                row..row + 1,
+                "survival marginal-slope time derivative",
+            )?;
+            // An immovable row's bound is carried by its offset alone and checked
+            // where the constraints are built, so `beta` cannot repair it.
+            if derivative_row_is_immovable(&derivative_row) {
+                continue;
+            }
+            let row_norm = derivative_row.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let scale = row_norm.max((guard - offset).abs()).max(1.0);
+            let scaled = shortfall / scale;
+            if scaled > worst_scaled_violation {
+                worst_scaled_violation = scaled;
+                worst_row = row;
+                worst_qd1 = qd1;
+                worst_scale = scale;
             }
         }
         // A safety factor of 4 absorbs accumulation of the solver's per-row
@@ -228,32 +216,17 @@ impl SurvivalMarginalSlopeFamily {
     }
 }
 
-// ── The follow-up-varying likelihood domain (gam#2765 / gam#2767) ───────────
+// ── The follow-up-varying likelihood domain (gam#2765, gam#2767) ────────────
 //
-// The row log-density carries `log η′₁`, so the family's domain is
+// The row log-density carries `log η′₁`, so the domain is
 //
 //     η′₁(t) = q′(t)·c(t) + q(t)·c′(t) + b′(t)ᵀz > 0   at every EVENT row,
 //
-// with `c = √(1 + bᵀΣb)`. With a time-CONSTANT slope the last two terms are
-// identically zero and `η′₁ = q′·c ≥ q′`, so the time block's own linear guard
-// `q′ ≥ derivative_guard > 0` IMPLIES the domain — which is exactly why the
-// solver's feasible set has always been that one polytope, and why a per-BLOCK
-// `max_feasible_step_size` sufficed.
-//
-// A follow-up-varying slope breaks the implication: `q·c′` and `b′ᵀz` carry no
-// sign, and they read the marginal and slope blocks. The condition was
-// therefore placed in the likelihood DOMAIN — `+∞` outside, refusal at the row
-// evaluator — rather than in the FEASIBLE SET. Measured on the #2765 acceptance
-// fixture that costs the fit its convergence: the criterion is finite on one
-// side of a surface the outer BFGS cannot see, every probe across it is refused
-// with no gradient information, the line search halves to nothing, and the outer
-// runner reports `cost-stall STUCK (infeasible BFGS probes)` at `|g| = 5.4e1`
-// against its own `1.5e0` escape threshold.
-//
-// The rule below puts the condition back where a solver can use it: a JOINT
-// fraction-to-boundary limit, evaluated on the SAME witness the row program
-// admits on, so "the step limiter says feasible" and "the row program accepts"
-// are the same arithmetic and cannot disagree.
+// with `c = √(1 + bᵀΣb)`. A time-constant slope has `η′₁ = q′·c ≥ q′`, so the
+// time block's linear guard `q′ ≥ derivative_guard > 0` implies it. With a
+// follow-up-varying slope the last two terms have no sign and read the marginal
+// and slope blocks, so the domain needs a joint step limit. The limit reads the
+// witness the row program admits on, so the two cannot disagree.
 impl SurvivalMarginalSlopeFamily {
     /// `min η′₁` over the rows whose likelihood contains `log η′₁` — the EVENT
     /// rows — at the given coefficients.
@@ -313,32 +286,14 @@ impl SurvivalMarginalSlopeFamily {
     /// follow-up-varying likelihood domain, or `None` when the rule does not
     /// apply (time-constant slope, or the whole step is already inside).
     ///
-    /// # Why there is no safety fraction
+    /// There is no safety fraction: the limit and the row program evaluate the
+    /// same function at the same primaries, so the row program admits the
+    /// returned endpoint, and a step that lands close to the boundary is the
+    /// trust region's to judge.
     ///
-    /// The usual interior-point retreat exists because the limiter and the
-    /// objective compute the boundary differently, so a step taken to the
-    /// limiter's boundary can land outside the objective's. Here they are the
-    /// same function evaluated by the same code at the same primaries, so the
-    /// endpoint this returns is admitted by the row program bit for bit. What
-    /// remains — a step that lands legally but very close, where `−log η′₁` is
-    /// large — is not a hazard the limiter should price: the objective there is
-    /// finite and worse, and the trust region rejects it on its own terms. That
-    /// is the mechanism that is supposed to decide step length, and inventing a
-    /// second one would shorten steps the criterion is happy with.
-    ///
-    /// This mirrors [`apply_feasible_step_boundary_backoff`]'s finding on the
-    /// linear guard (gam#2695): a multiplicative retreat is a proportionality
-    /// the geometry does not have, and it can walk a coefficient toward a face
-    /// it never reaches.
-    ///
-    /// # Search
-    ///
-    /// `η′₁(α)` is smooth but not monotone in `α`, so the answer is found by
-    /// bisecting the bracket `[feasible, infeasible]` and returning the
-    /// FEASIBLE end — a point the rule has actually evaluated, never an
-    /// interpolated one. The bracket stops once it is finer than the step's own
-    /// representability, `α·‖δ‖∞ ≲ ε·‖β‖∞`, below which `β + α·δ` is not a
-    /// different point in f64 and no smaller `α` can change the answer.
+    /// `η′₁(α)` is smooth but not monotone, so the bracket `[feasible,
+    /// infeasible]` is bisected and its FEASIBLE end returned. The bracket stops
+    /// at `α·‖δ‖∞ ≲ ε·‖β‖∞`, below which `β + α·δ` is not a different point.
     pub(crate) fn max_feasible_follow_up_joint_step(
         &self,
         block_states: &[ParameterBlockState],
@@ -406,23 +361,12 @@ impl SurvivalMarginalSlopeFamily {
         Ok(Some(feasible))
     }
 
-    /// `(β + α·δ, η + α·Xδ)` for every block: the displaced coefficients AND the
-    /// linear predictors that must travel with them.
+    /// `(β + α·δ, η + α·Xδ)` for every block. `η = X·β + offset` is affine in
+    /// `β`, so the update is exact and needs no block specs. A stale `η` would
+    /// evaluate the domain at a mixture of two coefficient vectors.
     ///
-    /// The predictors are updated INCREMENTALLY rather than rebuilt. Each
-    /// block's `η = X·β + offset` is affine in `β` with a `β`-independent
-    /// offset, so `η(β + αδ) = η(β) + α·(X·δ)` exactly — which is what lets
-    /// this run without the block SPECS, which the joint feasibility hook is
-    /// not handed. Leaving `η` stale instead would silently evaluate the
-    /// domain at a mixture of two coefficient vectors: the marginal index `q`
-    /// reads `states[1].eta` and the slope's exit channel reads
-    /// `states[2].eta`, so a step that moved either block would be graded at
-    /// the OLD one.
-    ///
-    /// The follow-up-varying frame refuses every optional block (score-warp,
-    /// link-deviation, CTN influence absorber, time-wiggle, frailty) at
-    /// construction, so the layout here is exactly `[time, marginal,
-    /// slope]` and each design is one the family itself owns.
+    /// The follow-up-varying frame refuses every optional block at construction,
+    /// so the blocks are exactly `[time, marginal, slope]`.
     pub(crate) fn displaced_block_states(
         &self,
         block_states: &[ParameterBlockState],
@@ -483,63 +427,28 @@ impl SurvivalMarginalSlopeFamily {
     }
 
 
-    /// Bring a WARM-START coefficient vector back inside the follow-up-varying
-    /// likelihood domain, by retreating the slope block toward its own
-    /// origin.
+    /// Bring a warm-start coefficient vector back inside the follow-up-varying
+    /// likelihood domain by retreating the slope block toward its own origin.
     ///
-    /// # Why a seed can be outside a domain it was inside
+    /// `η′₁ > 0` reads the baseline chart, which the outer search moves while
+    /// the warm start carries β unchanged, so a β inside the domain at one θ can
+    /// be outside at the next. The refused evaluation would give the outer line
+    /// search nothing to work with. The time block's warm start is projected
+    /// onto `q′ ≥ derivative_guard` for the same reason.
     ///
-    /// The domain condition `η′₁ > 0` reads the baseline chart through `q′` and
-    /// `q`. The outer search moves that chart (ρ and the parametric-baseline ψ)
-    /// while the warm start carries β forward unchanged, so a β that was
-    /// interior at the previous θ can be exterior at the next one — through no
-    /// property of β at all. The evaluation then refuses the whole trial point,
-    /// and because it refuses rather than returns a value the outer line search
-    /// gets no information from it: measured on the #2765 acceptance fixture the
-    /// BFGS halves its step six times, every probe refuses, and the runner
-    /// halts with `cost-stall (infeasible BFGS probes)` at `|g| = 3.9e1` against
-    /// its own `1.5e0` escape threshold.
+    /// At `β_g = 0` the slope has no rate, so `η′₁ = q′·c ≥ q′ ≥
+    /// derivative_guard`: the retreat has an interior endpoint, the block's own
+    /// cold start, and the bisection terminates.
     ///
-    /// Restoring feasibility is the inner solve's job, not the caller's, and it
-    /// is the exact analogue of what the time block already does: its warm start
-    /// is projected onto `q′ ≥ derivative_guard` before it is used
-    /// (`project_onto_linear_constraints` in the block builder). This is the
-    /// slope block's half of the same contract.
+    /// The retreat stops at the smallest fraction with `min η′₁ ≥
+    /// derivative_guard`, not at `η′₁ > 0`: next to the boundary the gradient
+    /// grows as `1/η′₁` and the curvature as `1/η′₁²`, and the inner solve
+    /// refuses the seed (gam#2627). The time seed meets its guard only to the
+    /// active-set tolerance, so the retreat asks for no more than the origin
+    /// provides. The step limit itself keeps the domain `η′₁ > 0`.
     ///
-    /// # Why the origin is the retreat target
-    ///
-    /// At `β_g = 0` the block's rate channel is `X_ġ · 0 = 0` exactly — the
-    /// layout's exit-derivative design carries no offset — so `ḃ ≡ 0`, both
-    /// follow-up terms of `η′₁` vanish identically, and
-    /// `η′₁ = q′·c ≥ q′ ≥ derivative_guard > 0` because `c = √(1 + bᵀΣb) ≥ 1`.
-    /// The retreat therefore has a PROVABLY interior endpoint, which is what
-    /// makes the bisection below terminate rather than merely usually succeed.
-    /// It is also the block's own cold start, so the worst case is "start this
-    /// evaluation's slope block from scratch", not "start it somewhere
-    /// arbitrary".
-    ///
-    /// # Why the retreat stops at the guard, not at the boundary
-    ///
-    /// The time block's seed contract is `q′ ≥ derivative_guard`, not `q′ > 0`,
-    /// and this is the same contract for `η′₁`: the retreat stops at the
-    /// smallest fraction with `min η′₁ ≥ derivative_guard`. The smallest
-    /// fraction with `min η′₁ > 0` is interior by the bisection's resolution
-    /// only, and the likelihood's `−log η′₁` then hands the inner solve a seed
-    /// whose gradient scales as `1/η′₁` and whose curvature scales as `1/η′₁²`.
-    /// Measured on docs/marginal-slope.md:205 (#2627): every seed started at
-    /// `min η′₁ = 1.9e-14`, with gradient `6e13` and curvature `4e27`, and every
-    /// one was refused at the reduced-face first-order KKT check before the
-    /// solver started.
-    ///
-    /// The time seed meets its guard only to the active-set solver's primal
-    /// tolerance, so the origin's `η′₁ = q′·c ≥ q′` can sit a rounding below
-    /// the guard. The retreat asks for no more than the origin provides, which
-    /// keeps its endpoint provably reachable. This moves a seed only: the step
-    /// limiter keeps the `η′₁ > 0` domain, because a guard margin there would be
-    /// a constraint on the whole search that the likelihood does not have.
-    ///
-    /// Returns the retreat fraction actually applied (`0.0` when the seed
-    /// already met the guard, in which case nothing is written).
+    /// Returns the retreat fraction applied, `0.0` when the seed already met
+    /// the guard and nothing is written.
     pub(crate) fn retreat_seed_into_follow_up_domain(
         &self,
         blocks: &mut [ParameterBlockSpec],

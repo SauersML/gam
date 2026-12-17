@@ -4,27 +4,30 @@ effects and an evidence-selected per-subject latent state.
 The latent chain is marginalised by adaptive Gauss-Hermite filtering, and the
 fit carries a certificate that its coefficients are stationary under a
 refinement of the quadrature and of the time mesh. Forecasts are expectations
-under the filtered state, every probability the chronological integral of a
-killed process. See ``docs/event-history.md``.
+under the filtered state and the coefficients' posterior, every probability the
+chronological integral of a killed process. See ``docs/event-history.md``.
 """
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
 from ._binding import rust_module
+from .errors import DataError, FormulaError
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
     from . import _rust
 
+
 def _positional_index(value: Any, name: str) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must contain integer indices, got {value!r}")
+        raise FormulaError(f"{name} must contain integer indices, got {value!r}")
     if value < 0:
-        raise ValueError(f"{name} indices must be nonnegative, got {value!r}")
+        raise FormulaError(f"{name} indices must be nonnegative, got {value!r}")
     return int(value)
 
 
@@ -58,7 +61,7 @@ def _labels(values: np.ndarray, what: str) -> list[str]:
     for raw, label in zip(values, out):
         seen = first.setdefault(label, raw)
         if seen is not raw and not _same_value(seen, raw):
-            raise ValueError(
+            raise DataError(
                 f"{what} {seen!r} and {raw!r} are different values that spell the same identifier {label!r}"
             )
     return out
@@ -71,6 +74,12 @@ def _same_value(a: Any, b: Any) -> bool:
         return False
 
 
+def _reading(value: Any) -> float | None:
+    """A measured mark's value; ``None`` where a table leaves the cell empty: ``None``,
+    NaN or ``pandas.NA``, of which the last two aren't equal to themselves."""
+    return float(value) if value is not None and _same_value(value, value) else None
+
+
 def _is_categorical(values: np.ndarray) -> bool:
     """A covariate column is categorical when it is not numeric: strings,
     booleans, pandas categoricals. Numeric codes stay continuous; declare
@@ -78,30 +87,180 @@ def _is_categorical(values: np.ndarray) -> bool:
     return values.dtype.kind in ("O", "U", "S", "b")
 
 
-class EventHistoryModel:
-    """A fitted event-history model."""
+class EventHistoryPredictor:
+    """What a fitted event-history model predicts with: its marks and
+    covariates, its probability law and the posterior of its coefficients. It
+    holds no training subject's records, so a history brings its own.
 
-    def __init__(self, native: _rust._EventHistoryModel) -> None:
-        self._native = native
-        self._subject_index = {sid: i for i, sid in enumerate(native.subject_ids())}
+    Every forecast is a posterior mean: the probability averaged over the
+    coefficients' posterior, with its posterior standard deviation beside it.
+    """
+
+    def __init__(self, native: _rust._EventHistoryPredictor) -> None:
+        self._predictor = native
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the predictor to ``path`` for :func:`gamfit.load`. Reloaded, it
+        forecasts what it forecasts here. No training subject's records are in
+        the file."""
+        self._predictor.save(os.fspath(path))
 
     @property
     def mark_names(self) -> list[str]:
-        return list(self._native.mark_names())
+        return list(self._predictor.mark_names())
 
     @property
     def mark_kinds(self) -> dict[str, str]:
-        """Kind of every mark: ``recurrent``, ``once`` or ``terminal``."""
-        return dict(zip(self._native.mark_names(), self._native.mark_kinds()))
+        """Kind of every mark: ``recurrent``, ``once``, ``terminal`` or ``measured``."""
+        return dict(zip(self._predictor.mark_names(), self._predictor.mark_kinds()))
 
     @property
     def covariate_names(self) -> list[str]:
-        return list(self._native.covariate_names())
+        return list(self._predictor.covariate_names())
 
     @property
     def covariate_levels(self) -> dict[str, list[str]]:
         """Level labels of every categorical covariate (empty for continuous)."""
-        return dict(zip(self._native.covariate_names(), self._native.covariate_levels()))
+        return dict(zip(self._predictor.covariate_names(), self._predictor.covariate_levels()))
+
+    @property
+    def rank(self) -> int:
+        """Rank selected by the approximate structure search.
+        Residuals propose rates; differentiated likelihood curvature checks
+        loadings, sampled profiles propose priors, and fitted candidates
+        are compared using a Laplace criterion."""
+        return int(self._predictor.rank())
+
+    def baseline_rates(self, covariates: Mapping[str, Any] | Sequence[Any], times: Sequence[float], *, stratum: int = 0) -> np.ndarray:
+        """Each mark's baseline rate ``exp(η⁰)`` at the given times, times ×
+        marks: its posterior mean. For a measured mark it is the mean reading, in
+        the mark's own unit. The centring law defines what population
+        the rate averages over; a late-start population forecast is a different
+        conditional quantity."""
+        return np.asarray(self._predictor.baseline_rates(
+            self._covariate_values(covariates), [float(t) for t in times],
+            _positional_index(stratum, "stratum"),
+        ))
+
+    def population_forecast(
+        self,
+        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
+        start: float,
+        horizons: Sequence[float],
+        *,
+        stratum: int = 0,
+    ) -> dict[str, Any]:
+        """Forecast from covariate values alone. A reference-centred model
+        conditions its reference law on being alive and free of once-only
+        diagnoses at ``start``, integrating over unobserved recurrent events.
+        A prior-centred model begins with its stationary prior at ``start``.
+        ``covariates`` is one record (constant over the window) or a sequence
+        of ``(start, record)`` pairs whose first start is at or before
+        ``start``."""
+        path = self._future(covariates, float(start))
+        if not path:
+            raise FormulaError("population_forecast needs covariate values")
+        out = self._predictor.population_forecast(
+            float(start), [float(h) for h in horizons], path, _positional_index(stratum, "stratum")
+        )
+        return self._forecast_dict(out)
+
+    def forecast_history(
+        self,
+        entry: float,
+        exit: float,
+        events: Sequence[tuple[float, Any] | tuple[float, Any, float]],
+        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
+        horizons: Sequence[float],
+        *,
+        cutoff: float | None = None,
+        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None = None,
+        stratum: int = 0,
+    ) -> dict[str, Any]:
+        """Forecast a history that is not a training subject's, from its own
+        records: ``entry`` and ``exit``, ``events`` as ``(time, mark)`` pairs
+        (mark names; an event at or before the entry is prior history) and
+        ``(time, mark, value)`` for a reading of a measured mark, and
+        ``covariates`` as one record holding from the entry or ``(start,
+        record)`` pairs whose first start is at or before the entry. With
+        ``cutoff``, the history is cut to what was known then — events at or
+        before it, covariate segments begun before it, follow-up ending
+        there — so the forecast is the one that could have been made at the
+        cutoff, and records after it cannot change it; ``horizons`` and the
+        forecast window then open at the cutoff. ``future`` is the covariate
+        path over the window as in :meth:`EventHistoryModel.forecast`."""
+        event_time = [float(event[0]) for event in events]
+        event_marks = [str(event[1]) for event in events]
+        event_values = [_reading(*event[2:]) if len(event) > 2 else None for event in events]
+        segments = self._future(covariates, float(entry))
+        if not segments:
+            raise FormulaError("forecast_history needs the history's covariate values")
+        records = [values for _, values in segments]
+        starts = [start for start, _ in segments]
+        window_start = float(exit) if cutoff is None else float(cutoff)
+        path = self._future(future, window_start)
+        out = self._predictor.forecast_history(
+            float(entry),
+            float(exit),
+            event_time,
+            event_marks,
+            event_values,
+            starts,
+            records,
+            None if cutoff is None else float(cutoff),
+            [float(h) for h in horizons],
+            path,
+            _positional_index(stratum, "stratum"),
+        )
+        return self._forecast_dict(out)
+
+    def _covariate_values(self, covariates: Mapping[str, Any] | Sequence[Any]) -> list[Any]:
+        """One covariate record in the fitted column order; the native model codes
+        categorical labels against the fitted levels and refuses unknown ones."""
+        if isinstance(covariates, Mapping):
+            names = self.covariate_names
+            missing = [c for c in names if c not in covariates]
+            if missing:
+                raise KeyError(f"missing covariates {missing}")
+            return [covariates[c] for c in names]
+        return list(covariates)
+
+    def _future(
+        self,
+        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None,
+        start: float,
+    ) -> list[tuple[float, list[Any]]]:
+        """A covariate path over a window opening at ``start``: ``None`` (the
+        current row holds), one covariate record (constant over the window),
+        or a sequence of ``(start, record)`` pairs."""
+        if future is None:
+            return []
+        if isinstance(future, Mapping):
+            return [(float(start), self._covariate_values(future))]
+        pairs = list(future)
+        if pairs and all(isinstance(p, tuple) and len(p) == 2 for p in pairs):
+            return [(float(t), self._covariate_values(record)) for t, record in pairs]
+        return [(float(start), self._covariate_values(pairs))]
+
+    @staticmethod
+    def _forecast_dict(out: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "horizons": np.asarray(out["horizons"]),
+            "survival": np.asarray(out["survival"]),
+            "survival_sd": np.asarray(out["survival_sd"]),
+            "expected_counts": np.asarray(out["expected_counts"]),
+            "expected_count_sd": np.asarray(out["expected_count_sd"]),
+        }
+
+
+class EventHistoryModel(EventHistoryPredictor):
+    """A fitted event-history model: its predictor, what the fit found, and the
+    subjects it was fitted to."""
+
+    def __init__(self, native: _rust._EventHistoryModel) -> None:
+        super().__init__(native.predictor())
+        self._native = native
+        self._subject_index = {sid: i for i, sid in enumerate(native.subject_ids())}
 
     @property
     def subject_ids(self) -> list[str]:
@@ -120,14 +279,6 @@ class EventHistoryModel:
         With one formula per mark each note names its mark.
         """
         return [*self._native.inference_notes(), *self._native.informational_notes()]
-
-    @property
-    def rank(self) -> int:
-        """Rank selected by the approximate structure search.
-        Residuals propose rates; differentiated likelihood curvature checks
-        loadings, sampled profiles propose priors, and fitted candidates
-        are compared using a Laplace criterion."""
-        return int(self._native.rank())
 
     @property
     def reference_refinements(self) -> np.ndarray:
@@ -151,6 +302,12 @@ class EventHistoryModel:
         return self._native.reference_certificate()
 
     @property
+    def measurement_noise(self) -> dict[str, float]:
+        """For every measured mark, the standard deviation of a reading about its
+        predictor and the latent state, in the mark's own unit."""
+        return dict(self._native.measurement_noise())
+
+    @property
     def atom_evidence(self) -> np.ndarray:
         """Decrease in the fitted Laplace criterion for each accepted atom.
         This is an approximate structure score, not an exact Bayes factor."""
@@ -164,8 +321,8 @@ class EventHistoryModel:
         log-precision of the loading prior the evidence chose, the evidence
         in nats under the score's model and the realised log-likelihood gain
         of the fitted candidate, whether the rate was held on a plateau,
-        whether the atom was accepted, and whether its model reached a
-        certified optimum."""
+        whether the atom was accepted, and the growth the quadrature could
+        not resolve, when the path stopped for that reason."""
         return [dict(step) for step in self._native.rank_path()]
 
     @property
@@ -173,7 +330,8 @@ class EventHistoryModel:
         """``C(0)``: the posterior mean of the covariance across marks of the
         latent log-intensity deviations at one time, shape ``(marks, marks)``.
         This is the latent object the model identifies; each atom contributes
-        its mode ``a aᵀ`` plus the posterior spread of its loadings."""
+        its mode ``a aᵀ`` plus the posterior spread of its loadings. A measured mark
+        enters in standard deviations of its training readings."""
         return np.asarray(self._native.covariance())
 
     @property
@@ -274,52 +432,6 @@ class EventHistoryModel:
             return self._subject_index[subject]
         return int(subject)
 
-    def baseline_rates(self, covariates: Mapping[str, Any] | Sequence[Any], times: Sequence[float], *, stratum: int = 0) -> np.ndarray:
-        """Evaluate exp(eta0) directly, returning times × marks.
-        The centring law defines the population interpretation of this surface;
-        a late-start population forecast is a different conditional quantity.
-        """
-        return np.asarray(self._native.baseline_rates(
-            self._covariate_values(covariates), [float(t) for t in times],
-            _positional_index(stratum, "stratum"),
-        ))
-
-    def _covariate_values(self, covariates: Mapping[str, Any] | Sequence[Any]) -> list[Any]:
-        """One covariate record in the fitted column order; the native model codes
-        categorical labels against the fitted levels and refuses unknown ones."""
-        if isinstance(covariates, Mapping):
-            names = self.covariate_names
-            missing = [c for c in names if c not in covariates]
-            if missing:
-                raise KeyError(f"missing covariates {missing}")
-            return [covariates[c] for c in names]
-        return list(covariates)
-
-    def _future(
-        self,
-        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None,
-        start: float,
-    ) -> list[tuple[float, list[Any]]]:
-        """A covariate path over a window opening at ``start``: ``None`` (the
-        current row holds), one covariate record (constant over the window),
-        or a sequence of ``(start, record)`` pairs."""
-        if future is None:
-            return []
-        if isinstance(future, Mapping):
-            return [(float(start), self._covariate_values(future))]
-        pairs = list(future)
-        if pairs and all(isinstance(p, tuple) and len(p) == 2 for p in pairs):
-            return [(float(t), self._covariate_values(record)) for t, record in pairs]
-        return [(float(start), self._covariate_values(pairs))]
-
-    @staticmethod
-    def _forecast_dict(out: Mapping[str, Any]) -> dict[str, Any]:
-        return {
-            "horizons": np.asarray(out["horizons"]),
-            "survival": np.asarray(out["survival"]),
-            "expected_counts": np.asarray(out["expected_counts"]),
-        }
-
     def forecast(
         self,
         subject: int | str,
@@ -337,29 +449,6 @@ class EventHistoryModel:
         exit_ = float(self._native.subject_exits()[index])
         path = self._future(future, exit_)
         out = self._native.forecast(index, [float(h) for h in horizons], path)
-        return self._forecast_dict(out)
-
-    def population_forecast(
-        self,
-        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
-        start: float,
-        horizons: Sequence[float],
-        *,
-        stratum: int = 0,
-    ) -> dict[str, Any]:
-        """Forecast from covariate values alone. A reference-centred model
-        conditions its reference law on being alive and free of once-only
-        diagnoses at ``start``, integrating over unobserved recurrent events.
-        A prior-centred model begins with its stationary prior at ``start``.
-        ``covariates`` is one record (constant over the window) or a sequence
-        of ``(start, record)`` pairs whose first start is at or before
-        ``start``."""
-        path = self._future(covariates, float(start))
-        if not path:
-            raise ValueError("population_forecast needs covariate values")
-        out = self._native.population_forecast(
-            float(start), [float(h) for h in horizons], path, _positional_index(stratum, "stratum")
-        )
         return self._forecast_dict(out)
 
     def pit(self, subject: int | str) -> dict[str, Any]:
@@ -396,58 +485,11 @@ class EventHistoryModel:
         calibrated test."""
         return dict(self._native.pit_distance())
 
-    def forecast_history(
-        self,
-        entry: float,
-        exit: float,
-        events: Sequence[tuple[float, Any]],
-        covariates: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]],
-        horizons: Sequence[float],
-        *,
-        cutoff: float | None = None,
-        future: Mapping[str, Any] | Sequence[Any] | Sequence[tuple[float, Any]] | None = None,
-        stratum: int = 0,
-    ) -> dict[str, Any]:
-        """Forecast a history that is not a training subject's, from its own
-        records: ``entry`` and ``exit``, ``events`` as ``(time, mark)`` pairs
-        (mark names; an event at or before the entry is prior history), and
-        ``covariates`` as one record holding from the entry or ``(start,
-        record)`` pairs whose first start is at or before the entry. With
-        ``cutoff``, the history is cut to what was known then — events at or
-        before it, covariate segments begun before it, follow-up ending
-        there — so the forecast is the one that could have been made at the
-        cutoff, and records after it cannot change it; ``horizons`` and the
-        forecast window then open at the cutoff. ``future`` is the covariate
-        path over the window as in :meth:`forecast`."""
-        event_time = [float(time) for time, _ in events]
-        event_marks = [str(mark) for _, mark in events]
-        segments = self._future(covariates, float(entry))
-        if not segments:
-            raise ValueError("forecast_history needs the history's covariate values")
-        records = [values for _, values in segments]
-        starts = [start for start, _ in segments]
-        window_start = float(exit) if cutoff is None else float(cutoff)
-        path = self._future(future, window_start)
-        out = self._native.forecast_history(
-            float(entry),
-            float(exit),
-            event_time,
-            event_marks,
-            starts,
-            records,
-            None if cutoff is None else float(cutoff),
-            [float(h) for h in horizons],
-            path,
-            _positional_index(stratum, "stratum"),
-        )
-        return self._forecast_dict(out)
-
-
 def fit_event_history(
     subjects: Any,
     events: Any,
-    covariates: Any,
-    formula: str | Sequence[str],
+    covariates: Any = None,
+    formula: str | Sequence[str] = "1",
     *,
     marks: Mapping[str, str] | Sequence[str] | None = None,
     id_column: str = "id",
@@ -457,9 +499,10 @@ def fit_event_history(
     """Fit an event-history model.
 
     ``subjects`` has columns ``id, entry, exit``; ``events`` has ``id, time,
-    mark``; ``covariates`` has ``id, start`` and the covariate columns, one row
-    per covariate segment (a subject's covariates are constant from ``start``
-    until its next segment). String, boolean or categorical covariate columns
+    mark``, and ``value`` when a mark is measured; ``covariates`` has ``id, start``
+    and the covariate columns, one row per covariate segment (a subject's
+    covariates are constant from ``start`` until its next segment), or is absent
+    for a model of time alone. String, boolean or categorical covariate columns
     are categorical covariates; numeric columns are continuous. ``formula``
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
@@ -471,6 +514,14 @@ def fit_event_history(
     A terminal mark ends follow-up (the subject's ``exit`` is its time), a
     once-only mark removes the subject from that mark's risk set, a recurrent
     mark can fire any number of times.
+
+    A ``measured`` mark never fires. Its rows in ``events`` are readings, such as
+    laboratory values: each has a ``value``, which is empty (``None`` or NaN) for
+    every other mark. A reading is ``predictor + latent state + noise``: its formula
+    gives the mean, the latent state is the one all marks share, so a reading moves
+    the risks it goes together with, and the noise is Gaussian with a fitted standard
+    deviation (``measurement_noise``). A reading nobody took is no row; readings lie
+    between the subject's ``entry`` and ``exit``.
 
     The rank of the latent covariance is grown from zero by the evidence:
     each atom is proposed by the covariance score of the residuals, its
@@ -492,7 +543,7 @@ def fit_event_history(
     subject_values = _column(subjects, id_column)
     subject_ids = _labels(subject_values, "subject identifiers")
     if len(set(subject_ids)) != len(subject_ids):
-        raise ValueError("subject identifiers must be distinct")
+        raise DataError("subject identifiers must be distinct")
     index = {sid: i for i, sid in enumerate(subject_ids)}
     entry = _column(subjects, "entry").astype(float).tolist()
     exit_ = _column(subjects, "exit").astype(float).tolist()
@@ -501,7 +552,7 @@ def fit_event_history(
     # all recurrent) and refuses events whose mark is outside the vocabulary.
     if marks is None:
         if not mark_values:
-            raise ValueError(
+            raise FormulaError(
                 "the events table has no rows, so the mark vocabulary must be given: marks={name: kind}"
             )
         declared_marks = None
@@ -513,9 +564,15 @@ def fit_event_history(
     for v in _column(events, id_column):
         label = str(v)
         if label not in index:
-            raise ValueError(f"event subject {label!r} is not in the subjects table")
+            raise DataError(f"event subject {label!r} is not in the subjects table")
         event_subject.append(index[label])
     event_time = _column(events, "time").astype(float).tolist()
+    if covariates is None:
+        covariates = {id_column: subject_values, "start": _column(subjects, "entry")}
+    event_values = (
+        [_reading(value) for value in _column(events, "value")]
+        if "value" in _column_names(events) else [None] * len(event_time)
+    )
     covariate_names = [
         c for c in _column_names(covariates) if c not in (id_column, "start")
     ]
@@ -530,7 +587,7 @@ def fit_event_history(
     for v in _column(covariates, id_column):
         label = str(v)
         if label not in index:
-            raise ValueError(f"covariate subject {label!r} is not in the subjects table")
+            raise DataError(f"covariate subject {label!r} is not in the subjects table")
         segment_subject.append(index[label])
     segment_start = _column(covariates, "start").astype(float).tolist()
     segment_row = list(range(len(segment_subject)))
@@ -542,30 +599,30 @@ def fit_event_history(
         else [_positional_index(value, "reference_profiles") for value in reference_profiles]
     )
     if reference_profiles is not None and not reference_rows:
-        raise ValueError("reference_profiles must contain at least one profile row")
+        raise FormulaError("reference_profiles must contain at least one profile row")
     if reference_stratum is not None and not reference_rows:
-        raise ValueError("reference_stratum needs reference_profiles to assign subjects to")
+        raise FormulaError("reference_stratum needs reference_profiles to assign subjects to")
     if not reference_rows:
         subject_stratum: list[int] = []
     elif reference_stratum is None:
         if len(reference_rows) != 1:
-            raise ValueError(
+            raise FormulaError(
                 f"{len(reference_rows)} reference profiles need reference_stratum to say which subject is in which"
             )
         subject_stratum = [0] * len(subject_ids)
     else:
         subject_stratum = [_positional_index(value, "reference_stratum") for value in reference_stratum]
         if len(subject_stratum) != len(subject_ids):
-            raise ValueError(
+            raise FormulaError(
                 f"{len(subject_stratum)} subject strata for {len(subject_ids)} subjects"
             )
         if any(not 0 <= value < len(reference_rows) for value in subject_stratum):
-            raise ValueError(
+            raise FormulaError(
                 f"reference_stratum indices must be in 0..{len(reference_rows) - 1}"
             )
     for row in reference_rows:
         if not 0 <= row < n_segments:
-            raise ValueError(
+            raise FormulaError(
                 f"reference profile row {row} is outside the {n_segments} covariate rows"
             )
     native = rust.fit_event_history(
@@ -578,6 +635,7 @@ def fit_event_history(
         event_subject,
         event_time,
         mark_values,
+        event_values,
         segment_subject,
         segment_start,
         segment_row,

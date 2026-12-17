@@ -4,11 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
-use gam_terms::inference::formula_dsl::{parse_formula, parse_surv_response, parsed_term_column_names};
+use gam_terms::inference::formula_dsl::{
+    formula_text, parse_formula, parsed_term_column_names,
+};
 use ndarray::{Array1, Array2, Axis};
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
-use crate::fit_orchestration::{CtnStage1Recipe, FitConfig, FitFailure, WorkflowError};
+use crate::fit_orchestration::{
+    CtnStage1Recipe, FitConfig, FitFailure, WorkflowError, fit_required_columns,
+};
 use super::model::{FittedModel, FittedModelPayload, PredictModelClass};
 use super::model_payload_builders::fit_formula_to_payload;
 use super::predict_input::build_transformation_normal_observed_scores;
@@ -27,42 +31,12 @@ impl std::fmt::Debug for FrozenCtn {
 
 /// Formula-aware CTN input schema, shared by native fits and both front ends.
 pub(crate) fn recipe_columns(recipe: &CtnStage1Recipe) -> Result<BTreeSet<String>, String> {
-    let parsed = parse_formula(&format!("{} ~ {}", recipe.response_column, recipe.covariate_formula_rhs))
-        .map_err(|error| error.to_string())?;
+    let formula = formula_text(&recipe.response_column, &recipe.covariate_formula_rhs)?;
+    let parsed = parse_formula(&formula).map_err(|error| error.to_string())?;
     let mut names = BTreeSet::from([recipe.response_column.clone()]);
     parsed_term_column_names(&parsed.terms, &mut names);
     names.extend(recipe.weight_column.iter().cloned());
     names.extend(recipe.offset_column.iter().cloned());
-    Ok(names)
-}
-
-/// Required input columns for CTN composition, resolved by the actual DSL parser.
-pub fn required_fit_columns(formula: &str, config: &FitConfig) -> Result<BTreeSet<String>, String> {
-    let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
-    let mut names = BTreeSet::new();
-    parsed_term_column_names(&parsed.terms, &mut names);
-    if let Some((entry, exit, event)) = parse_surv_response(&parsed.response)? {
-        names.extend(entry); names.insert(exit); names.insert(event);
-    } else { names.insert(parsed.response.clone()); }
-    for rhs in [config.slope_formula.as_ref(), config.noise_formula.as_ref()].into_iter().flatten() {
-        if rhs == "same-as-main" { continue; }
-        let text = if rhs.contains('~') { rhs.clone() } else { format!("{} ~ {rhs}", parsed.response) };
-        let auxiliary = parse_formula(&text).map_err(|error| error.to_string())?;
-        parsed_term_column_names(&auxiliary.terms, &mut names);
-    }
-    names.extend(config.weight_column.iter().cloned());
-    names.extend(config.offset_column.iter().cloned());
-    names.extend(config.noise_offset_column.iter().cloned());
-    if let Some(recipe) = config.ctn_stage1.as_ref() {
-        names.extend(recipe_columns(recipe)?);
-        names.extend(recipe.fold_column.iter().cloned());
-        names.extend(recipe.group_column.iter().cloned());
-    }
-    if let Some(frozen) = config.frozen_ctn.as_ref() {
-        let transform = FittedModel::from_payload((*frozen.0).clone());
-        names.extend(transform.prediction_required_columns()?);
-        names.insert(parse_formula(&transform.formula).map_err(|error| error.to_string())?.response);
-    }
     Ok(names)
 }
 
@@ -135,7 +109,7 @@ fn project(data: &EncodedDataset, names: &BTreeSet<String>) -> Result<EncodedDat
 }
 
 /// Evaluate the saved score transform with the native observed-score evaluator.
-pub(crate) fn observed_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f64>,
+pub fn observed_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f64>,
                        columns: &HashMap<String, usize>) -> Result<Array1<f64>, String> {
     if model.predict_model_class() != PredictModelClass::TransformationNormal || model.score_transform.is_some() {
         return Err("score transformation requires one standalone fitted CTN".into());
@@ -186,7 +160,7 @@ pub(crate) fn latent_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f
         return scores_from_schema(&transform, data, columns,
                                   model.require_data_schema().map_err(|error| error.to_string())?);
     }
-    let name = model.z_column.as_ref().ok_or("marginal-slope model lacks score column")?;
+    let name = model.z_column().ok_or("marginal-slope model lacks score column")?;
     Ok(data.column(*columns.get(name).ok_or_else(|| format!("missing score column '{name}'"))?).to_owned())
 }
 
@@ -228,7 +202,8 @@ pub fn structural_inputs(formula: &str, dataset: &EncodedDataset, config: &FitCo
     -> Result<(EncodedDataset, FitConfig), String> {
     validate_chain_inputs(dataset, config)?;
     let columns = dataset.column_map();
-    for name in required_fit_columns(formula, config)? {
+    let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
+    for name in fit_required_columns(&parsed, config).map_err(|error| error.to_string())? {
         if !columns.contains_key(&name) {
             return Err(format!("missing CTN column '{name}'"));
         }
@@ -269,14 +244,15 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
         let stage_data = project(dataset, &recipe_columns(recipe)?)?;
         let stage_columns = stage_data.column_map();
         let mut z = Array1::zeros(dataset.values.nrows());
-        let stage = FitConfig { transformation_normal: true,
+        let stage = FitConfig {
+            family: Some("transformation-normal".to_string()),
             transformation_normal_config: Some(recipe.config.clone()),
             weight_column: recipe.weight_column.clone(), offset_column: recipe.offset_column.clone(),
             scale_dimensions: config.scale_dimensions,
             spatial_optimization: config.spatial_optimization.clone(),
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             ..FitConfig::default() };
-        let stage_formula = format!("{} ~ {}", recipe.response_column, recipe.covariate_formula_rhs);
+        let stage_formula =
+            formula_text(&recipe.response_column, &recipe.covariate_formula_rhs)?;
         for fold in folds.iter().copied().collect::<BTreeSet<_>>() {
             let train: Vec<_> = folds.iter().enumerate().filter(|(_, f)| **f != fold).map(|(i, _)| i).collect();
             let held: Vec<_> = folds.iter().enumerate().filter(|(_, f)| **f == fold).map(|(i, _)| i).collect();
@@ -296,7 +272,7 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
     let mut payload = fit_formula_to_payload(formula, &outcome_data, &outcome_config)?;
     payload.score_transform = Some(Box::new(transform));
     payload.score_crossfit_folds = folds;
-    payload.informational_notes.push("CTN is frozen at prediction. Uncertainty is conditional on that fitted transform; standard normality is assumed, not certified.".into());
+    payload.informational_notes.push("The score calibration is fixed at prediction: intervals leave out its uncertainty and assume that the calibrated score is standard normal.".into());
     Ok(payload)
 }
 
@@ -365,7 +341,8 @@ mod tests {
         recipe.offset_column = Some("score_offset".into());
         let config = FitConfig { ctn_stage1: Some(recipe), slope_formula: Some("1 + x".into()),
             weight_column: Some("outcome_weight".into()), ..FitConfig::default() };
-        let names = required_fit_columns("Surv(entry, exit, event) ~ x", &config).unwrap();
+        let parsed = parse_formula("Surv(entry, exit, event) ~ x").unwrap();
+        let names = fit_required_columns(&parsed, &config).unwrap();
         assert_eq!(names, ["entry", "exit", "event", "x", "pgs", "group", "score_weight", "score_offset", "outcome_weight"]
             .into_iter().map(String::from).collect());
     }

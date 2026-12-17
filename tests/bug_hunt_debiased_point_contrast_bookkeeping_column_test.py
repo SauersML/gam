@@ -1,33 +1,5 @@
-"""Regression test (#1621, follow-on): ``debiased_functional`` ``point`` /
-``contrast`` must not abort when the training frame carries an UNREFERENCED
-categorical bookkeeping column.
-
-The #1621 fix introduced ``debiased_query_design_full_schema``, which lays out
-the ``x0`` / ``x1`` query row over *every* training column (filling any column
-``x0`` does not name with a neutral ``"0"`` placeholder) and encodes the whole
-row against the saved training schema — deliberately WITHOUT the predict-time
-projection to predictor-only columns, so the smooth terms' full-schema feature
-offsets resolve.
-
-That helper, as first written, granted lenient (unseen-OK) encoding only to
-random-effect grouping columns. So a perfectly ordinary frame that carried an
-extra **categorical** bookkeeping column the formula never references —
-``DataFrame({"y": ..., "x": ..., "group": ["a", "b", ...]})`` fit ``y ~ s(x)``
-— filled ``group`` with the ``"0"`` placeholder and re-validated it against the
-saved levels, aborting with
-
-    GamfitError: ... unseen level '0' in categorical column 'group' ...
-
-even though ``group`` never enters the mean design. That is exactly the #840
-"leave-one-group-out" foot-gun ``predict`` avoids by projecting the frame to
-the model's columns (``project_frame_to_model_columns``): a column the model
-does not reference must be ignored, not strict-encoded.
-
-The fix extends the lenient policy to every column NOT in the model's
-required-prediction set (the placeholder-filled columns), so the estimate is
-unaffected by any bookkeeping column. Each assertion is keyed to ``predict``
-(the independent oracle: the ``point`` plug-in of a Gaussian/identity model is
-exactly ``predict(x0)``).
+"""``debiased_functional`` ignores training columns that the formula does not name, also those
+with labels (#1621): at a point it is ``predict`` there.
 """
 
 from __future__ import annotations

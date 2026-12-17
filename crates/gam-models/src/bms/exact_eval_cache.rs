@@ -5,11 +5,6 @@ use super::hessian_paths::{
 };
 use super::*;
 
-#[inline]
-pub(super) fn log_exact_work(n: usize) -> bool {
-    n >= EXACT_WORK_LOG_MIN_ROWS
-}
-
 /// Live cgroup-aware process-memory allowance, resampled on every call.
 ///
 /// This is the OOM guard's reading and only the OOM guard's: it feeds the
@@ -83,42 +78,26 @@ pub(super) fn row_primary_cache_memory_readings(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowPrimaryHessianCacheReason {
-    ReuseTooLow,
     SingleCacheExceedsRamFraction,
     GlobalPinExceedsRamFraction,
-    ReuseAmortizesBuild,
-}
-
-impl RowPrimaryHessianCacheReason {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReuseTooLow => "reuse_too_low",
-            Self::SingleCacheExceedsRamFraction => "single_cache_exceeds_ram_fraction",
-            Self::GlobalPinExceedsRamFraction => "global_pin_exceeds_ram_fraction",
-            Self::ReuseAmortizesBuild => "reuse_amortizes_build",
-        }
-    }
+    Fits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RowPrimaryHessianCachePlan {
     pub(super) materialize: bool,
     pub(super) bytes: u64,
-    pub(super) stable_capacity_bytes: u64,
-    pub(super) runtime_available_bytes: u64,
     pub(super) workspace_pinned_bytes: u64,
     pub(super) single_cache_budget_bytes: u64,
     pub(super) global_pin_budget_bytes: u64,
-    pub(super) expected_reuse_passes: usize,
-    pub(super) materialized_row_hessian_evals: usize,
-    pub(super) streamed_row_hessian_evals: usize,
     pub(super) reason: RowPrimaryHessianCacheReason,
 }
 
+/// Whether the row-primary block of `n` rows is kept. Every inner step reads it
+/// several times, so it is kept wherever it fits.
 pub(super) fn decide_row_primary_hessian_cache(
     n: usize,
     r: usize,
-    expected_reuse_passes: usize,
     // Stable, monotone capacity floor (`max` of available RAM ever observed
     // this process). Drives the per-shape single-cache budget so the decision
     // does not flip mid-fit on a transient available-memory dip.
@@ -147,28 +126,19 @@ pub(super) fn decide_row_primary_hessian_cache(
     let global_pin_budget_bytes = runtime_available_bytes
         .saturating_mul(BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_NUM)
         / BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN.max(1);
-    let streamed_row_hessian_evals = n.saturating_mul(expected_reuse_passes);
-    let materialized_row_hessian_evals = n;
-    let reason = if expected_reuse_passes < BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES {
-        RowPrimaryHessianCacheReason::ReuseTooLow
-    } else if bytes >= single_cache_budget_bytes {
+    let reason = if bytes >= single_cache_budget_bytes {
         RowPrimaryHessianCacheReason::SingleCacheExceedsRamFraction
     } else if workspace_pinned_bytes.saturating_add(bytes) > global_pin_budget_bytes {
         RowPrimaryHessianCacheReason::GlobalPinExceedsRamFraction
     } else {
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     };
     RowPrimaryHessianCachePlan {
-        materialize: matches!(reason, RowPrimaryHessianCacheReason::ReuseAmortizesBuild),
+        materialize: reason == RowPrimaryHessianCacheReason::Fits,
         bytes,
-        stable_capacity_bytes,
-        runtime_available_bytes,
         workspace_pinned_bytes,
         single_cache_budget_bytes,
         global_pin_budget_bytes,
-        expected_reuse_passes,
-        materialized_row_hessian_evals,
-        streamed_row_hessian_evals,
         reason,
     }
 }
@@ -190,16 +160,15 @@ pub(super) const BMS_SEARCH_LIVE_EXACT_CACHES: u64 =
 /// - on the flex path, its row-primary block (`neglog`, `grad`, `hess`:
 ///   `n·(r²+r+1)` f64) at the size `decide_row_primary_hessian_cache` gives it
 ///   on that availability, for as many caches as the global pin budget admits
-///   (every later cache streams), and its per-row flex third and fourth
-///   tensors (two and three `r×r` f64 per row);
+///   (every later cache streams);
+/// - its per-row surface third and fourth derivatives (two and three `r×r` f64
+///   per row);
 /// - on the flex path with the standard-normal latent, its degree-9, -15 and
 ///   -21 cell-moment bundles at `RowCellMomentsBundle::estimated_resident_bytes`
 ///   over the partition's most cells per row, each only when that estimate fits
 ///   `max_operator_cache_bytes` (the build refuses it otherwise), and the cell
 ///   family forest's two row indices per row when the degree-9 bundle is
 ///   refused (the forest's families are sized by its leaves, not by `n`);
-/// - on the rigid path, its per-row third and fourth [`RigidRowTensors`]
-///   tables (a lazy `Result` of 8 and of 16 f64 per row).
 ///
 /// Once per search:
 ///
@@ -225,32 +194,26 @@ pub(super) fn outer_search_working_set_bytes(
     let cell_path =
         flex_active && matches!(family.latent_measure, LatentMeasureKind::StandardNormal);
 
-    let row_contexts =
+    let mut per_cache =
         n.saturating_mul(std::mem::size_of::<BernoulliMarginalSlopeRowExactContext>() as u64);
-    let outer_rows = n.saturating_mul(std::mem::size_of::<WeightedOuterRow>() as u64);
-    let mut per_cache = row_contexts.saturating_add(outer_rows);
 
     let mut row_primary_blocks = 0;
     if flex_active {
         let plan = decide_row_primary_hessian_cache(
             n as usize,
             r as usize,
-            BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
             serial_available_bytes,
             serial_available_bytes,
             0,
         );
-        let tiled = plan.expected_reuse_passes >= BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES
-            && plan.bytes <= plan.global_pin_budget_bytes;
-        if (plan.materialize || tiled) && plan.bytes > 0 {
+        let kept = plan.materialize || plan.bytes <= plan.global_pin_budget_bytes;
+        if kept && plan.bytes > 0 {
             let pinned_caches = (plan.global_pin_budget_bytes / plan.bytes).min(caches);
             row_primary_blocks = pinned_caches.saturating_mul(plan.bytes);
         }
-        let derivative_slot = std::mem::size_of::<BmsFlexRowProgramDerivativeCache>() as u64;
-        let derivative_tensors = (2 + 3) * r * r * f64_bytes;
-        per_cache = per_cache
-            .saturating_add(n.saturating_mul(derivative_slot.saturating_add(derivative_tensors)));
     }
+    let surface_tensors = 2 * RowTensors::<Vec<f64>>::row_bytes() as u64 + (2 + 3) * r * r * f64_bytes;
+    per_cache = per_cache.saturating_add(n.saturating_mul(surface_tensors));
     if cell_path {
         let cells = n.saturating_mul(family.max_denested_partition_cells_per_row() as u64) as usize;
         let limit = family.policy.max_operator_cache_bytes;
@@ -269,11 +232,6 @@ pub(super) fn outer_search_working_set_bytes(
             .saturating_add(bundle(15))
             .saturating_add(bundle(21))
             .saturating_add(forest_rows);
-    }
-    if !flex_active {
-        let row_bytes = RigidRowTensors::<[[[f64; 2]; 2]; 2]>::row_bytes()
-            + RigidRowTensors::<[[[[f64; 2]; 2]; 2]; 2]>::row_bytes();
-        per_cache = per_cache.saturating_add(n.saturating_mul(row_bytes as u64));
     }
     let exact_eval_caches = caches.saturating_mul(per_cache);
 
@@ -314,8 +272,6 @@ pub(super) struct RowPrimaryEvalTile {
 }
 
 pub(crate) struct RowPrimaryEvalTiles {
-    pub(super) n_rows: usize,
-    pub(super) r: usize,
     /// Uniform row stride the tiles were built at (every tile except possibly
     /// the last holds exactly `tile_rows` rows). Lets `tile_for_row` resolve a
     /// global row to its tile by a single division instead of a linear scan —
@@ -326,25 +282,6 @@ pub(crate) struct RowPrimaryEvalTiles {
 }
 
 impl RowPrimaryEvalTiles {
-    pub(super) fn new(
-        n_rows: usize,
-        r: usize,
-        tile_rows: usize,
-        tiles: Vec<RowPrimaryEvalTile>,
-    ) -> Self {
-        Self {
-            n_rows,
-            r,
-            tile_rows,
-            tiles,
-        }
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
     #[inline]
     pub(super) fn tile_for_row(&self, row: usize) -> Option<(&RowPrimaryEvalTile, usize)> {
         // Tiles are built at a uniform `tile_rows` stride starting at row 0, so
@@ -371,10 +308,6 @@ impl RowPrimaryEvalTiles {
         None
     }
 
-    #[inline]
-    pub(super) fn total_bytes(&self) -> u64 {
-        self.tiles.iter().map(|tile| tile.rows.bytes).sum()
-    }
 }
 
 impl RowPrimaryEvalPin {
@@ -382,9 +315,10 @@ impl RowPrimaryEvalPin {
         neglog: Array1<f64>,
         grad: Array2<f64>,
         hess: Array2<f64>,
-        bytes: u64,
         lane: Option<Arc<gam_runtime::resource::SearchLaneBudget>>,
     ) -> Self {
+        let values = neglog.len() + grad.len() + hess.len();
+        let bytes = (values * std::mem::size_of::<f64>()) as u64;
         match lane.as_deref() {
             Some(lane) => lane.pinned_bytes().fetch_add(bytes, Ordering::AcqRel),
             None => bms_row_primary_hessian_pinned_bytes().fetch_add(bytes, Ordering::AcqRel),
@@ -427,10 +361,8 @@ impl Drop for RowPrimaryEvalPin {
 /// Variants:
 /// - `Empty`: cache not materialized (rigid path or caller opted out).
 /// - `Host`: all three arrays live in host RAM.
-///   Consumed by the CPU per-row Hv / diagonal / direct-product loops and by
-///   the fused gradient+dense-H path via
-///   [`BernoulliMarginalSlopeFamily::cached_row_primary_hessian`] and
-///   [`BernoulliMarginalSlopeFamily::cached_row_primary_eval`].
+///   Every host row pass reads them through
+///   [`BernoulliMarginalSlopeFamily::row_order_two`].
 /// - `Device` (Linux/CUDA only): row value, gradient, Hessian, and designs live
 ///   on the GPU. Log-likelihood / score / HVP / diagonal / dense consumers route
 ///   through device entry points. Widths above the direct dense kernel's
@@ -564,60 +496,22 @@ impl RowPrimaryEvalCache {
     }
 }
 
-/// Per-row axis-projected FLEX third/fourth-derivative tensor algebra backing
-/// the outer-derivative fast path (gam#683). Every outer-derivative consumer
-/// contracts the per-row third/fourth tensors against ψ-axis directions that
-/// are *single-axis* in primary space — nonzero only at `primary.q` (block 0,
-/// "q") or `primary.slope` (block 1, "g"). By the (bi)linearity of the
-/// contraction,
-///
-/// ```text
-///   third_contracted(s·e_a)              = s·T3[a]
-///   fourth_contracted(s_u·e_a, s_v·e_b)  = s_u·s_v·T4[a][b]
-/// ```
-///
-/// so caching `T3[a]` for `a ∈ {q, g}` and the symmetric `T4[a][b]` once per
-/// β-cache turns each `(ρ-axis i, ρ-axis j)` pair into a scalar×matrix scale of
-/// a precomputed tensor instead of re-walking every cubic partition cell. All
-/// matrices are `r×r` with `r = primary.total`.
-///
-/// The third and fourth caches are intentionally separate: first-order outer
-/// derivative paths need only degree-15 T3 tensors and must not accidentally
-/// force degree-21 fourth-order cell work.
-pub(super) struct FlexAxisThirdRowTensors {
-    /// Third-derivative tensor contracted with the q-axis basis vector
-    /// (`third[0]`) and the slope-axis basis vector (`third[1]`).
-    pub(super) third: [Array2<f64>; 2],
-}
-
-pub(super) struct FlexAxisFourthRowTensors {
-    /// Symmetric fourth-derivative tensor contracted with `(e_q, e_q)`.
-    pub(super) qq: Array2<f64>,
-    /// Symmetric fourth-derivative tensor contracted with `(e_q, e_g)`.
-    pub(super) qg: Array2<f64>,
-    /// Symmetric fourth-derivative tensor contracted with `(e_g, e_g)`.
-    pub(super) gg: Array2<f64>,
-}
-
-/// A table of per-row rigid tensors, each built once, on its row's first read
-/// (gam#3022). It backs the exact cache's `rigid_third_full` and
-/// `rigid_fourth_full`, and the rigid row kernel's tables.
+/// A table of per-row tensors, each built once, on its row's first read (gam#3022).
 ///
 /// Each row is a `OnceLock`, not a `RayonSafeOnce`: the row's first reader builds
 /// it and every concurrent reader of that row waits for that build instead of
 /// repeating it. `RayonSafeOnce` would let every reader that arrives before the
 /// publish build the row again, up to the reader count when several tasks sweep
 /// the same rows in the same order. Waiting is safe because a row build is serial
-/// arithmetic (the row's closed-form jet and its anchor root, read and written
-/// through atomic slots): it runs no Rayon work, so the builder never steals a
-/// task that could read this row. A failed build's `Err` stays in its row and
+/// arithmetic: it runs no Rayon work, so the builder never steals a task that
+/// could read this row. A failed build's `Err` stays in its row and
 /// reaches every reader of that row. Holders share one table across evaluations
 /// at one β by holding it in their same-β store.
-pub(super) struct RigidRowTensors<T> {
+pub(super) struct RowTensors<T> {
     rows: Vec<std::sync::OnceLock<Result<T, String>>>,
 }
 
-impl<T> RigidRowTensors<T> {
+impl<T> RowTensors<T> {
     /// `n_rows` rows, none built.
     pub(super) fn new(n_rows: usize) -> Self {
         Self {
@@ -641,7 +535,7 @@ impl<T> RigidRowTensors<T> {
             .get(row)
             .ok_or_else(|| {
                 format!(
-                    "rigid row tensor table: row {row} out of range for {} rows",
+                    "row tensor table: row {row} out of range for {} rows",
                     self.rows.len()
                 )
             })?
@@ -666,27 +560,6 @@ impl<T> RigidRowTensors<T> {
             .into_par_iter()
             .map(|row| self.row(row, || build(row)))
             .collect()
-    }
-}
-
-/// Lazy derivative-channel cache for one canonical BMS FLEX row program.
-///
-/// The row has one semantic program identity, while third- and fourth-order
-/// contractions retain independent lazy cells so a VGH/first-outer pass never
-/// forces degree-21 moments. Sharing the outer row slot removes the former
-/// pair of parallel cache hierarchies without coupling their work budgets.
-pub(super) struct BmsFlexRowProgramDerivativeCache {
-    pub(super) third: gam_runtime::resource::RayonSafeOnce<Result<FlexAxisThirdRowTensors, String>>,
-    pub(super) fourth:
-        gam_runtime::resource::RayonSafeOnce<Result<FlexAxisFourthRowTensors, String>>,
-}
-
-impl BmsFlexRowProgramDerivativeCache {
-    pub(super) fn new() -> Self {
-        Self {
-            third: gam_runtime::resource::RayonSafeOnce::new(),
-            fourth: gam_runtime::resource::RayonSafeOnce::new(),
-        }
     }
 }
 
@@ -733,81 +606,11 @@ pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     /// `None` whenever the flex path is inactive (rigid kernel) or the
     /// caller did not opt in to materialization.
     pub(super) row_primary_hessians: RowPrimaryEvalCache,
-    /// Per-row uncontracted third-derivative tensor in the rigid path,
-    /// lazily built on first access. The `PsiCalculus` row pass
-    /// hits `rigid_row_third_contracted` once per (row, ψ-axis) — 32× per
-    /// row at large-scale shape — but the per-row jet is axis-invariant. This
-    /// cache lets the closed-form third-derivative tensor
-    /// (`empirical_rigid_third_full_closed_form`, or `rigid_standard_normal_third_full`
-    /// for the standard-normal measure) run at most once per row per cache
-    /// lifetime; per-axis callers reduce to a 2×2 [`contract_third_full`].
-    ///
-    /// Two-level lazy, like `flex_row_program_derivatives`: the outer slot
-    /// allocates a [`RigidRowTensors`] table on first touch, and each row's
-    /// tensor is built serially by the first reader of that row while any other
-    /// reader of the row waits. Each row is therefore built exactly once however
-    /// many tasks read it, and a subsampled pass builds only the rows it samples.
-    /// Stored per row as `Result` because the build is fallible (a per-row jet
-    /// may surface a non-finite value); a row's failure is sticky and
-    /// propagated identically to every reader of that row.
-    pub(super) rigid_third_full:
-        gam_runtime::resource::RayonSafeOnce<RigidRowTensors<[[[f64; 2]; 2]; 2]>>,
-
-    /// Per-row uncontracted fourth-derivative tensor in the rigid path —
-    /// the second-order analogue of `rigid_third_full`, in the same per-row
-    /// slots. The outer-Hessian build at large-scale shape evaluates
-    /// `rigid_row_fourth_contracted` for
-    /// every (ψ-axis-i, ψ-axis-j) pair: `(rank² + rank)/2 ≈ 528` pairs at
-    /// rank=32. Per-row, the five distinct components are axis-invariant,
-    /// so caching them lets every pair contraction be a 16-multiply 2×2
-    /// bilinear instead of a fresh 8-direction empirical jet.
-    pub(super) rigid_fourth_full:
-        gam_runtime::resource::RayonSafeOnce<RigidRowTensors<[[[[f64; 2]; 2]; 2]; 2]>>,
-
-    /// One lazy slot per canonical FLEX row program. Each slot owns separate
-    /// third/fourth channel cells, preserving order-specific work while making
-    /// the program/cache identity single-sourced.
-    pub(super) flex_row_program_derivatives:
-        gam_runtime::resource::RayonSafeOnce<Vec<BmsFlexRowProgramDerivativeCache>>,
-
-    /// Lazily-built full-data outer row list (`index = position`, `weight = 1.0`,
-    /// `stratum = 0` for every row in `0..n`). The full-data variant of
-    /// `outer_weighted_rows` depends only on `n`, which is constant across the
-    /// cache lifetime, yet the joint-Hessian / ψ directional-derivative
-    /// operator paths call it once per outer eval — re-allocating and filling a
-    /// length-`n` (`n≈3e5`) `Vec<WeightedOuterRow>` (24 B/row, ~8.5 MB) on every
-    /// call. Building it once here and lending a borrowed slice removes that
-    /// per-eval churn; the subsampled path stays a per-call owned `Vec` (it is
-    /// short — only the masked rows — and varies with the mask).
-    pub(super) full_data_outer_rows:
-        gam_runtime::resource::RayonSafeOnce<std::sync::Arc<Vec<WeightedOuterRow>>>,
-}
-
-impl BernoulliMarginalSlopeExactEvalCache {
-    /// Outer row list for an eval, reusing the cached full-data `0..n` list
-    /// when no subsample is active. Bit-identical to calling
-    /// `outer_weighted_rows(options, n)` directly: the full-data branch yields
-    /// the same `(index, 1.0, 0)` rows in the same order, and the subsampled
-    /// branch is the unmodified per-call owned `Vec`.
-    pub(super) fn outer_weighted_rows_cached<'a>(
-        &'a self,
-        options: &crate::custom_family::BlockwiseFitOptions,
-        n: usize,
-    ) -> std::borrow::Cow<'a, [WeightedOuterRow]> {
-        if options.outer_score_subsample.is_some() {
-            return std::borrow::Cow::Owned(outer_weighted_rows(options, n));
-        }
-        let rows = self.full_data_outer_rows.get_or_compute(|| {
-            std::sync::Arc::new(
-                (0..n)
-                    .map(|index| WeightedOuterRow {
-                        index,
-                        weight: 1.0,
-                        stratum: 0,
-                    })
-                    .collect(),
-            )
-        });
-        std::borrow::Cow::Borrowed(rows.as_slice())
-    }
+    /// Each row's `T3[b, ·, ·]` for the marginal and the slope primary `b`, one
+    /// row-major matrix after the other. Every ψ moves a row along one of the two, so
+    /// all ψ read them (gam#683); for a rigid row they are the full tensor.
+    pub(super) surface_thirds: RowTensors<Vec<f64>>,
+    /// Each row's `T4[b, c, ·, ·]` for the pairs of those two primaries, at `b + c`.
+    /// A table of its own, so that a first-order pass never builds a fourth derivative.
+    pub(super) surface_fourths: RowTensors<Vec<f64>>,
 }

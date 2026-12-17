@@ -3,11 +3,11 @@ name = "gam-inference"
 version = "0.3.157"
 edition = "2024"
 rust-version = "1.97"
-description = "Posterior sampling, HMC/NUTS, Polya-Gamma, and inference diagnostics for the gam engine"
+description = "Posterior sampling and inference diagnostics for the gam engine"
 license = "AGPL-3.0-or-later"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 gam-data = { path = "../gam-data", version = "=0.3.157" }
@@ -15,28 +15,15 @@ gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }
-gam-gpu = { path = "../gam-gpu", version = "=0.3.157" }
 gam-terms = { path = "../gam-terms", version = "=0.3.157" }
 gam-solve = { path = "../gam-solve", version = "=0.3.157" }
 gam-models = { path = "../gam-models", version = "=0.3.157" }
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
-rayon = "1.12.0"
 rand = "0.10.1"
-rand_core_06 = { package = "rand_core", version = "0.6.4" }
-polya-gamma = { version = "0.5.3", default-features = false }
 faer = "0.24.4"
 statrs = "0.19.0"
-libm = "0.2.16"
 log = "0.4.29"
 serde = { version = "1.0.228", features = ["derive"] }
-
-[dependencies.general-mcmc]
-workspace = true
-
-# The `gpu_polya_gamma` Linux CUDA path drives cudarc directly (gated by
-# `#[cfg(target_os = "linux")]` in the source), mirroring gam-models' GPU deps.
-[target.'cfg(target_os = "linux")'.dependencies]
-cudarc.workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }

@@ -321,42 +321,36 @@ fn noncanonical_observed_tower_evaluates_on_a_saturated_row_2273() {
 }
 
 /// #2273: the complement must reach the variance, not just the working response.
-///
-/// `inverse_link_complement_for_inverse_link` already existed and the Fisher
-/// working-state path already used it; the observed-curvature path rebuilt the
-/// variance from `mu` alone. This pins the consequence at the seam rather than
-/// through a fit: past the point where `mu` rounds to exactly `1.0`, the
-/// complement-fed variance must still be positive.
+/// Past the point where `mu` rounds to exactly `1.0` a variance built from `mu`
+/// alone is zero, and the Pearson residual it divides is refused.
 #[test]
 fn saturated_binomial_variance_is_positive_past_the_mu_rounding_point_2273() {
-    use gam_problem::InverseLink;
+    use gam_problem::{InverseLink, LikelihoodSpec};
+    use ndarray::array;
 
     for (link, first_saturated_eta) in [
         (StandardLink::CLogLog, 3.62_f64),
         (StandardLink::Probit, 8.29_f64),
     ] {
         let inverse_link = InverseLink::Standard(link);
+        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+            ResponseFamily::Binomial,
+            inverse_link.clone(),
+        ));
         for eta in [first_saturated_eta, first_saturated_eta + 1.0, first_saturated_eta + 2.0] {
-            let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&inverse_link, eta)
-                .expect("the jet is defined");
-            let complement = crate::mixture_link::inverse_link_complement_for_inverse_link(
+            let residual = glm_residuals(
+                array![0.0].view(),
+                array![eta].view(),
+                array![1.0].view(),
+                &likelihood,
                 &inverse_link,
-                eta,
-                jet.mu,
-            );
-            let naive = VarianceJet::bernoulli(jet.mu);
-            let paired = variance_jet_for_weight_family(WeightFamily::Binomial, jet.mu, complement);
+                ResidualKind::Pearson,
+            )
+            .expect("#2273: a saturated row has a representable Pearson residual");
             assert!(
-                paired.v > 0.0 && paired.v.is_finite(),
-                "#2273: {link:?} at eta={eta} has mu={:.17e}, complement={complement:.6e}, and the \
-                 paired variance is {:.6e} — a saturated row's variance must stay positive",
-                jet.mu,
-                paired.v,
-            );
-            eprintln!(
-                "#2273 saturated variance {link:?} eta={eta}: mu={:.17e} \
-                 complement={complement:.6e} V_paired={:.6e} V_naive={:.6e}",
-                jet.mu, paired.v, naive.v,
+                residual[0] < -1.0e6,
+                "#2273: {link:?} at eta={eta} has Pearson residual {}",
+                residual[0]
             );
         }
     }

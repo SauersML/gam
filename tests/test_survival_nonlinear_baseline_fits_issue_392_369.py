@@ -1,5 +1,5 @@
-"""#392 / #369 regression: non-linear survival baselines (and timewiggle) must
-actually fit through the public API.
+"""#392 / #369 regression: non-linear survival baselines must actually fit through
+the public API.
 
 Both issues exposed the same startup-authority failure: a generic outer phase
 invoked a derivative operation that the scalar baseline route did not own, so
@@ -18,7 +18,8 @@ every outer seed was rejected with::
 
 The obsolete gradient-free subsystem and speculative generic startup phase are
 both gone. This test pins the enduring contract: each advertised non-linear
-baseline and the timewiggle path fits to a finite, predictable model.
+baseline fits to a finite, predictable model. A Weibull fit has no time wiggle,
+so that term is refused by name.
 """
 from __future__ import annotations
 
@@ -76,9 +77,9 @@ def test_transformation_survival_nonlinear_baseline_fits(baseline_target: str) -
     )
 
 
-def test_weibull_survival_with_timewiggle_fits() -> None:
-    """#369: weibull survival + timewiggle(...) fits (the term forces the same
-    non-linear baseline optimization that used to crash)."""
+def test_weibull_survival_refuses_timewiggle() -> None:
+    """#369: ``timewiggle(...)`` crashed a Weibull fit, and later was accepted without
+    any effect on it. The Weibull fit has no such term, so it is refused by name."""
     rng = np.random.default_rng(0)
     n = 1500
     x1 = rng.normal(size=n)
@@ -103,17 +104,9 @@ def test_weibull_survival_with_timewiggle_fits() -> None:
         survival_likelihood="weibull",
     )
 
-    # The regression: adding timewiggle(...) must still fit, not raise
-    # "no candidate seeds passed outer startup validation".
-    model = gamfit.fit(
-        data,
-        "Surv(age0, age1, event) ~ x1 + x2 + timewiggle(internal_knots=4)",
-        survival_likelihood="weibull",
-    )
-    pred = model.predict(data)
-    surv = np.asarray(pred.survival_at([1.0, 3.0, 6.0]), dtype=float)
-    assert surv.size > 0
-    assert np.all(np.isfinite(surv)), "weibull + timewiggle produced non-finite survival surface"
-    assert np.all((surv >= -1e-9) & (surv <= 1.0 + 1e-9)), (
-        f"weibull + timewiggle survival probabilities out of [0,1]: {surv.ravel()[:5]}"
-    )
+    with pytest.raises(Exception, match=r"timewiggle\(\.\.\.\) is not defined for .*weibull"):
+        gamfit.fit(
+            data,
+            "Surv(age0, age1, event) ~ x1 + x2 + timewiggle(internal_knots=4)",
+            survival_likelihood="weibull",
+        )

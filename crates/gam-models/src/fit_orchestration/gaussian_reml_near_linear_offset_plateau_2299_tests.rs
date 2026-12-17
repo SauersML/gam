@@ -1,5 +1,5 @@
 //! Regression repro for #2299: the dense outer-REML plateau stall on a
-//! near-linear `y ~ smooth(x)` Gaussian fit with a nonzero model offset.
+//! near-linear `y ~ s(x)` Gaussian fit with a nonzero model offset.
 //!
 //! ROOT CAUSE (see the #2299 entrance-diff investigation): the Python and CLI
 //! entrances build a byte-identical `StandardFitRequest` and both reach the same
@@ -33,12 +33,8 @@
 //! (Same pathology class as #1788,
 //! [`super::gaussian_reml_stall_edf_collapse_1788_tests`], whose interior-optimum
 //! fix does not cover the near-null-space rail case.)
-//!
-//! The top-level `gam` crate cannot build here (a `build.rs` author tripwire), so
-//! the fixture is exercised through `fit_from_formula` in `gam-models`, which
-//! builds standalone — mirroring the #1788 repro.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -49,7 +45,7 @@ use rand_distr::{Distribution, Normal, Uniform};
 /// The #2299 fixture, structurally mirroring the Python repro
 /// (`bug_hunt_2299_affine_design_link_wiggle_test.py`): a near-linear signal
 /// `0.6 + 1.2·x` plus a small non-linear model offset `0.35·sin(1.7·x) − 0.1`,
-/// low Gaussian noise, fit `y ~ smooth(x)` with the offset threaded as a model
+/// low Gaussian noise, fit `y ~ s(x)` with the offset threaded as a model
 /// offset. The exact numpy PCG64 stream is not reproducible under `StdRng`, but
 /// the plateau pathology is a STRUCTURAL property of the near-null-space signal,
 /// not of one seed — so a deterministic near-linear fixture reproduces it and is
@@ -78,10 +74,7 @@ fn fit_near_linear_with_offset(n: usize, seed: u64) -> Result<StandardFitResult,
         offset_column: Some("offset".to_string()),
         ..FitConfig::default()
     };
-    // The nonzero offset routes this to the dense outer-REML path (the exact O(n)
-    // spline scan bails on any nonzero offset), so this exercises exactly the
-    // stalling surface — no explicit forcing needed.
-    match fit_from_formula("y ~ smooth(x)", &ds, &cfg).map_err(|error| error.to_string())? {
+    match fit_from_formula("y ~ s(x)", &ds, &cfg).map_err(|error| error.to_string())? {
         FitResult::Standard(standard) => Ok(standard),
         _ => Err("expected a Standard fit from a single-smooth Gaussian formula".to_string()),
     }
@@ -149,6 +142,9 @@ fn near_linear_offset_fit_converges_railed_off_the_infinite_smoothing_plateau_22
             !rails.is_empty(),
             "#2299: the AsymptoteRail certificate must carry at least one certified rail",
         );
+        let error = certificate.criterion_error.expect("a bound for the next larger basis");
+        let gaps = rails.iter().map(|rail| rail.value_gap).sum::<f64>();
+        assert!(error.decrease_left >= gaps && error.value_band.is_finite(), "{error:?}");
         for rail in rails {
             assert!(
                 rail.tail_constant.is_finite() && rail.tail_constant > 0.0,

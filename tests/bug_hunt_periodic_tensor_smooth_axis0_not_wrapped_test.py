@@ -1,7 +1,7 @@
 """Bug hunt: a periodic tensor-product smooth must wrap on *every* axis it
 declares periodic — but the first tensor axis (axis 0) is not wrapped.
 
-``te(x, z, periodic=c(1,1), period=c(1,1))`` requests a tensor-product smooth
+``te(x, z, periodic=true, period=c(1,1))`` requests a tensor-product smooth
 that is periodic with period 1 on *both* margins. A function that is periodic
 on axis ``a`` with period ``T`` satisfies, by definition,
 
@@ -10,9 +10,8 @@ on axis ``a`` with period ``T`` satisfies, by definition,
 So the fitted surface ``ŝ(x, z)`` must be invariant to shifting *either*
 coordinate by a full period: ``ŝ(x+1, z) == ŝ(x, z)`` and
 ``ŝ(x, z+1) == ŝ(x, z)``, to machine precision (the closed-curve seam is
-exact for a correctly assembled cyclic basis — see the 1-D
-``gamfit.basis.periodic_spline_curve_basis`` whose rows at ``t`` and ``t+1`` agree to
-~1e-16, and the 1-D ``s(x, bs="cyclic")`` smooth whose endpoints coincide exactly).
+exact for a correctly assembled cyclic basis — see the 1-D ``s(x, bs="cyclic")``
+smooth whose endpoints coincide exactly).
 
 Observed: the **second** margin (axis 1, here ``z``) wraps perfectly
 (``|ŝ(x, z+1) − ŝ(x, z)| ~ 3e-16``), but the **first** margin (axis 0, here
@@ -55,7 +54,7 @@ def _fit_periodic_tensor(seed: int):
     y = np.sin(2.0 * np.pi * x) * np.cos(2.0 * np.pi * z) + rng.normal(0.0, 0.05, n)
     df = pd.DataFrame({"x": x, "z": z, "y": y})
     return gamfit.fit(
-        df, "y ~ te(x, z, periodic=c(1,1), period=c(1,1))", family="gaussian"
+        df, "y ~ te(x, z, periodic=true, period=c(1,1))", family="gaussian"
     )
 
 

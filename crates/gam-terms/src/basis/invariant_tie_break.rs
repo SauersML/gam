@@ -18,33 +18,12 @@
 //! * **row-permutation invariant** — it is a sorted multiset, so it cannot see
 //!   the order the rows arrived in.
 //!
-//! It is also the only key that costs `O(n log n)` to evaluate, and that is what
-//! this module exists to charge correctly.
-//!
-//! # Charge the key only where it can decide something
-//!
-//! Written as a two-argument comparator `cmp(i, j)` driving a running-incumbent
-//! scan, the profile key builds **two** profiles per comparison and is quadratic
-//! in the tie class:
-//!
-//! ```text
-//! pivot = candidates.reduce(|a, b| if cmp(a, b).is_lt() { a } else { b });   // 2·(|C| − 1)
-//! candidates.retain(|i| cmp(i, pivot).is_eq());                              // 2·|C|
-//! ```
-//!
-//! On a candidate set of size one — the overwhelmingly common case, since a
-//! cloud with no exact symmetry has a unique maximin winner at every step — the
-//! `reduce` compares nothing and the `retain` still spends two `O(n log n)`
-//! sorts establishing that a row equals itself.
-//!
-//! [`resolve_sorted_profile_tie`] states the same total preorder in
-//! extremum-then-refine form instead. Lexicographic minimization is associative,
-//! so minimizing `(cheap…, profile)` in one pass is the same as minimizing the
-//! cheap prefix and then minimizing `profile` over the rows that attain it — and
-//! in that form a lone candidate is *already* the extremum of any refinement, so
-//! it needs no profile at all. A tie class of size `|C|` builds exactly `|C|`
-//! profiles, each used for both the choice and the class filter, where the
-//! comparator form built `4·|C| − 2`.
+//! It is also the only key that costs `O(n log n)`, so
+//! [`resolve_sorted_profile_tie`] builds it only where it can decide something.
+//! A lone row has already won every refinement of the keys it attains. Rows at
+//! the same place have the same profile, so a tie costs one profile per distinct
+//! place, and none at all when the tied rows all lie at one, which is what a
+//! rounded covariate produces at every step.
 //!
 //! Every row the resolver returns has a profile bit-identical to every other, so
 //! which one a caller treats as the representative cannot change any subsequent
@@ -53,6 +32,7 @@
 //! take the class atomically.
 
 use rayon::prelude::*;
+use std::cmp::Ordering;
 
 /// One row's sorted pairwise profile, with the thread pool spent on the row axis.
 ///
@@ -68,7 +48,7 @@ where
         .into_par_iter()
         .map(|row| pair_key(anchor, row))
         .collect();
-    profile.par_sort_by(f64::total_cmp);
+    profile.par_sort_unstable_by(f64::total_cmp);
     profile
 }
 
@@ -81,7 +61,7 @@ where
     K: Fn(usize, usize) -> f64 + Sync,
 {
     let mut profile: Vec<f64> = (0..n).map(|row| pair_key(anchor, row)).collect();
-    profile.sort_by(f64::total_cmp);
+    profile.sort_unstable_by(f64::total_cmp);
     profile
 }
 
@@ -89,69 +69,79 @@ where
 /// geometry cannot distinguish the two rows: choosing one by row index would
 /// violate permutation invariance, so the selector must treat their whole class
 /// atomically.
-pub(crate) fn sorted_profile_cmp(a: &[f64], b: &[f64]) -> std::cmp::Ordering {
+pub(crate) fn sorted_profile_cmp(a: &[f64], b: &[f64]) -> Ordering {
     for (x, y) in a.iter().zip(b.iter()) {
         let ordering = x.total_cmp(y);
         if !ordering.is_eq() {
             return ordering;
         }
     }
-    std::cmp::Ordering::Equal
+    Ordering::Equal
 }
 
 /// Reduce a candidate list that is already tied on every `O(1)` invariant key to
 /// the sub-list attaining the lexicographically LEAST sorted pairwise profile,
-/// in ascending candidate order.
+/// in ascending row order.
 ///
-/// `n` is the support size (the profile's length), `tied` the candidate rows in
-/// canonical order, and `pair_key(anchor, row)` the isometry-invariant pairwise
-/// scalar whose multiset over `row` forms the profile — a dot product on the
-/// sphere, a squared distance in the plane.
+/// `n` is the support size (the profile's length) and `pair_key(anchor, row)` the
+/// isometry-invariant pairwise scalar whose multiset over `row` forms the profile
+/// — a dot product on the sphere, a squared distance in the plane. `place_cmp`
+/// orders rows by their coordinates: rows it calls equal must have the same
+/// `pair_key` against every row.
 ///
 /// `on_profile_builds` observes the number of `O(n log n)` profiles this
-/// actually constructs. Production callers pass a zero-sized no-op closure that
-/// optimizes away; tests use the same path to state the asymptotic contract in
-/// operation counts rather than in wall-clock noise.
-pub(crate) fn resolve_sorted_profile_tie<K, F>(
+/// actually constructs, so that tests can state the cost in operation counts
+/// rather than in wall-clock noise.
+pub(crate) fn resolve_sorted_profile_tie<P, K, F>(
     n: usize,
     tied: &[usize],
+    place_cmp: P,
     pair_key: K,
     on_profile_builds: &mut F,
 ) -> Vec<usize>
 where
+    P: Fn(usize, usize) -> Ordering,
     K: Fn(usize, usize) -> f64 + Sync,
     F: FnMut(usize),
 {
-    // A lone candidate is already the extremum of any refinement of the keys it
-    // has already won, and is trivially profile-equal to itself. This is the
-    // whole of the saving on data with no exact symmetry.
-    if tied.len() <= 1 {
+    let mut rows = tied.to_vec();
+    rows.sort_unstable_by(|&a, &b| place_cmp(a, b));
+    let places: Vec<&[usize]> = rows.chunk_by(|&a, &b| place_cmp(a, b).is_eq()).collect();
+    if places.len() <= 1 {
         return tied.to_vec();
     }
-    on_profile_builds(tied.len());
-    // Spend the pool on whichever axis actually has work: across candidates once
+    on_profile_builds(places.len());
+    // Spend the pool on whichever axis actually has work: across places while
     // there are enough of them to fill the pool, otherwise across each profile's
     // rows. Both forms produce bit-identical profiles, so this is a scheduling
     // choice only.
-    let profiles: Vec<Vec<f64>> = if tied.len() >= rayon::current_num_threads() {
-        tied.par_iter()
-            .map(|&i| sorted_profile_serial(n, i, &pair_key))
-            .collect()
-    } else {
-        tied.iter()
-            .map(|&i| sorted_profile_row_parallel(n, i, &pair_key))
-            .collect()
-    };
-    let mut least = 0usize;
-    for candidate in 1..profiles.len() {
-        if sorted_profile_cmp(&profiles[candidate], &profiles[least]).is_lt() {
-            least = candidate;
+    let threads = rayon::current_num_threads();
+    let mut least: Vec<f64> = Vec::new();
+    let mut winners: Vec<&[usize]> = Vec::new();
+    for batch in places.chunks(threads) {
+        let profiles: Vec<Vec<f64>> = if batch.len() == threads {
+            batch.par_iter().map(|place| sorted_profile_serial(n, place[0], &pair_key)).collect()
+        } else {
+            batch.iter().map(|place| sorted_profile_row_parallel(n, place[0], &pair_key)).collect()
+        };
+        for (&place, profile) in batch.iter().zip(profiles) {
+            let ordering = if winners.is_empty() {
+                Ordering::Less
+            } else {
+                sorted_profile_cmp(&profile, &least)
+            };
+            if ordering.is_lt() {
+                winners.clear();
+                least = profile;
+            }
+            if ordering.is_le() {
+                winners.push(place);
+            }
         }
     }
-    (0..tied.len())
-        .filter(|&k| sorted_profile_cmp(&profiles[k], &profiles[least]).is_eq())
-        .map(|k| tied[k])
-        .collect()
+    let mut winners = winners.concat();
+    winners.sort_unstable();
+    winners
 }
 
 #[cfg(test)]
@@ -161,7 +151,7 @@ mod tests {
     /// The resolver must agree, row for row, with the running-incumbent
     /// comparator scan it replaces — that equivalence is the entire licence for
     /// the cheaper form. Checked on a fixture with a genuine four-fold orbit
-    /// (the corners of a square) plus asymmetric filler.
+    /// (the corners of a square), two rows at one place, and asymmetric filler.
     #[test]
     fn extremum_then_refine_matches_the_incumbent_comparator_scan() {
         let points: Vec<[f64; 2]> = vec![
@@ -172,6 +162,7 @@ mod tests {
             [0.0, 0.0],
             [0.25, -0.5],
             [-0.75, 0.125],
+            [0.0, 0.0],
         ];
         let n = points.len();
         let pair_key = |i: usize, j: usize| {
@@ -180,11 +171,14 @@ mod tests {
             dx * dx + dy * dy
         };
         let profile = |i: usize| sorted_profile_serial(n, i, &pair_key);
+        // Row 7 lies where row 4 does.
+        let place = |i: usize| if i == 7 { 4 } else { i };
 
         for tied in [
             vec![0_usize, 1, 2, 3],
             vec![0, 1, 2, 3, 4],
-            vec![4, 5, 6],
+            vec![4, 5, 6, 7],
+            vec![4, 7],
             vec![5],
             vec![1, 3],
             (0..n).collect::<Vec<usize>>(),
@@ -209,15 +203,24 @@ mod tests {
                 .collect();
 
             let mut builds = 0usize;
-            let got = resolve_sorted_profile_tie(n, &tied, &pair_key, &mut |b| builds += b);
+            let got = resolve_sorted_profile_tie(
+                n,
+                &tied,
+                |a, b| place(a).cmp(&place(b)),
+                &pair_key,
+                &mut |b| builds += b,
+            );
             assert_eq!(got, expected, "tie class {tied:?} resolved differently");
             // The equivalence above is only worth having at the advertised
             // cost, so hold every class the scan agrees on to the operation
-            // count the module claims: one profile per candidate, none at all
+            // count the module claims: one profile per distinct place, none at all
             // for a lone one — against the `4·|C| − 2` the comparator built.
+            let mut places: Vec<usize> = tied.iter().map(|&i| place(i)).collect();
+            places.sort_unstable();
+            places.dedup();
             assert_eq!(
                 builds,
-                if tied.len() > 1 { tied.len() } else { 0 },
+                if places.len() > 1 { places.len() } else { 0 },
                 "tie class {tied:?} built {builds} profiles"
             );
         }
@@ -230,7 +233,7 @@ mod tests {
     fn a_singleton_tie_class_builds_no_profile() {
         let mut builds = 0usize;
         let got =
-            resolve_sorted_profile_tie(1_000, &[7], |i, j| (i as f64) - (j as f64), &mut |b| {
+            resolve_sorted_profile_tie(1_000, &[7], |a, b| a.cmp(&b), |i, j| (i as f64) - (j as f64), &mut |b| {
                 builds += b
             });
         assert_eq!(got, vec![7]);
@@ -247,7 +250,7 @@ mod tests {
         let mut builds = 0usize;
         let tied = [0_usize, 1, 2, 3, 4];
         let resolved =
-            resolve_sorted_profile_tie(64, &tied, |i, j| ((i * j) % 7) as f64, &mut |b| {
+            resolve_sorted_profile_tie(64, &tied, |a, b| a.cmp(&b), |i, j| ((i * j) % 7) as f64, &mut |b| {
                 builds += b
             });
         assert_eq!(builds, tied.len());

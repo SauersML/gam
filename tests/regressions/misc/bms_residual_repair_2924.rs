@@ -50,10 +50,9 @@ use gam::families::survival::predict::fit_result_from_saved_model_for_prediction
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::input::build_predict_input_for_model;
-use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
-use gam::predict::{FittedModelPredictExt, InferenceCovarianceMode};
+use gam::predict::{FittedModelPredictExt, RowTerms, with_posterior};
 use gam::probability::{normal_cdf, normal_pdf};
-use gam::utils::splitmix64;
+use gam::test_support::rng::TestRng;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array1;
 
@@ -64,16 +63,6 @@ const B1: f64 = 0.25;
 const SIGMA_RR: [[f64; 2]; 2] = [[1.0, 0.3], [0.3, 0.6]];
 const BETA: [f64; 2] = [0.45, -0.35];
 const N_TEST: usize = 200_000;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 fn kappa(beta: &[f64; 2]) -> f64 {
     let mut out = 0.0;
@@ -159,22 +148,22 @@ fn draw(n: usize, beta: &[f64; 2], seed: u64) -> Sample {
     let l11 = SIGMA_RR[0][0].sqrt();
     let l21 = SIGMA_RR[1][0] / l11;
     let l22 = (SIGMA_RR[1][1] - l21 * l21).sqrt();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     let mut x = Vec::with_capacity(n);
     let mut y = Vec::with_capacity(n);
     let mut p_true = Vec::with_capacity(n);
     let mut eta_true = Vec::with_capacity(n);
     for _ in 0..n {
-        let xi = 2.0 * next_unit(&mut state) - 1.0;
-        let z = next_gauss(&mut state);
-        let e1 = next_gauss(&mut state);
-        let e2 = next_gauss(&mut state);
+        let xi = 2.0 * rng.unit() - 1.0;
+        let z = rng.normal();
+        let e1 = rng.normal();
+        let e2 = rng.normal();
         let r1 = l11 * e1;
         let r2 = l21 * e1 + l22 * e2;
         let eta = c_of(xi, kappa) * q_of(xi) + b_of(xi) * z + beta[0] * r1 + beta[1] * r2;
         let p = normal_cdf(eta);
-        let yi = u8::from(next_unit(&mut state) < p);
+        let yi = u8::from(rng.unit() < p);
         rows.push(StringRecord::from(vec![
             yi.to_string(),
             xi.to_string(),
@@ -286,25 +275,14 @@ fn predict(fitted: &Fitted, sample: &Sample) -> Predictions {
         .unwrap_or_else(|e| panic!("marginal-slope predictor: {e}"));
     let predict_fit =
         fit_result_from_saved_model_for_prediction(model).expect("saved fit for prediction");
-    let resolved = resolve_prediction_request(
-        &predictor,
-        &input,
-        &predict_fit,
-        true,
-        &PredictionRequest {
-            interval: None,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            observation_interval: false,
-            observation_prior_weights: None,
-            extrapolation_variance: None,
-        },
-    )
+    let prediction = with_posterior(&predictor, &predict_fit, None, |posterior| {
+        posterior.predict(&input, RowTerms::default())
+    })
+    .and_then(|prediction| prediction)
     .expect("plug-in and posterior-mean prediction");
     Predictions {
-        plugin: resolved.mean_plugin,
-        posterior_mean: resolved
-            .posterior_mean
-            .expect("the curved link reports a posterior mean"),
+        plugin: prediction.mean_plugin,
+        posterior_mean: prediction.mean,
     }
 }
 
@@ -569,21 +547,21 @@ fn draw_skewed(n: usize, beta: &[f64; 2], alpha: &[f64], seed: u64) -> Sample {
     let l11 = SIGMA_RR[0][0].sqrt();
     let l21 = SIGMA_RR[1][0] / l11;
     let l22 = (SIGMA_RR[1][1] - l21 * l21).sqrt();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut rows = Vec::with_capacity(n);
     let (mut x, mut y, mut p_true) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut eta_true = Vec::with_capacity(n);
     for _ in 0..n {
-        let level = ((next_unit(&mut state) * LEVELS as f64) as usize).min(LEVELS - 1);
+        let level = ((rng.unit() * LEVELS as f64) as usize).min(LEVELS - 1);
         let xi = level_x(level);
-        let z = skewed_score(next_gauss(&mut state));
-        let e1 = next_gauss(&mut state);
-        let e2 = next_gauss(&mut state);
+        let z = skewed_score(rng.normal());
+        let e1 = rng.normal();
+        let e2 = rng.normal();
         let r1 = l11 * e1;
         let r2 = l21 * e1 + l22 * e2;
         let eta = alpha[level] + b_of(xi) * z + beta[0] * r1 + beta[1] * r2;
         let p = normal_cdf(eta);
-        let yi = u8::from(next_unit(&mut state) < p);
+        let yi = u8::from(rng.unit() < p);
         rows.push(StringRecord::from(vec![
             yi.to_string(),
             xi.to_string(),
@@ -628,14 +606,10 @@ fn residual_block_anchors_on_a_declared_skewed_score_law() {
     let bins = 8;
     let cal0 = calibration_gap(&test.x, &pred0.plugin, bins);
     let cal1 = calibration_gap(&test.x, &pred1.plugin, bins);
-    // The same block anchored on the standard-normal law this score does not
-    // have: what the declared law is for.
-    let gaussian = fit_with(&train, true, "y ~ x", "x", Some("standard-normal"));
-    let cal_gaussian = calibration_gap(&test.x, &predict(&gaussian, &test).plugin, bins);
     eprintln!(
         "[2924 skewed] n={n}: beta_hat=({:.4}, {:.4}) truth=({:.4}, {:.4}) log_lambda_r={:.3} | \
          held-out Brier gain={gain:.5} nested gain={nested_oracle:.5} | calibration gap \
-         score-only={cal0:.4} repaired={cal1:.4} repaired-on-standard-normal={cal_gaussian:.4}",
+         score-only={cal0:.4} repaired={cal1:.4}",
         beta_hat[0],
         beta_hat[1],
         BETA[0],

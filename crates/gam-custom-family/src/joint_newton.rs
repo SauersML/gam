@@ -82,7 +82,7 @@ pub fn exact_newton_joint_hessian_from_workspace(
     context: &str,
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     ensure_exact_joint_hessian_dense_budget(total, context)?;
-    let matrix = match workspace.hessian_dense_forced()? {
+    let matrix = match workspace.hessian_dense()? {
         Some(matrix) => matrix,
         None if workspace.hessian_matvec_available() => {
             let mut matrix = Array2::<f64>::zeros((total, total));
@@ -322,6 +322,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
         compute_d2h,
         compute_d2h_many,
         second_correction_traces: workspace.cloned().map(second_correction_traces),
+        stationarity: None,
     }
 }
 

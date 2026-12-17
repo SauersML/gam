@@ -404,8 +404,8 @@ fn validate_symmetric_psd_core(matrix: &Array2<f64>, what: &str) -> Result<(), S
     if nrows == 0 || max_abs == 0.0 {
         return Ok(()); // the zero penalty is trivially PSD
     }
-    // The eigensolver decomposes a block whose squares underflow at normal scale, by an exact
-    // power of two ([`gam_linalg::faer_ndarray::self_adjoint_evd`]), so its backward error is
+    // The eigensolver decomposes every block at unit scale, by an exact power of two
+    // ([`gam_linalg::faer_ndarray::self_adjoint_evd`]), so its backward error is
     // `O(p·ε·‖S‖)` at every scale. What no scaling can undo is the entries' own representation:
     // each is known only to half a quantum, which by Weyl moves an eigenvalue by at most
     // `p·2⁻¹⁰⁷⁴` ([`eigenvalue_rounding_unit`]'s absolute term).

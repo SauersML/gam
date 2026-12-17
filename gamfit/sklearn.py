@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 from scipy.sparse import issparse
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.exceptions import NotFittedError as SklearnNotFittedError
-from sklearn.utils.multiclass import check_classification_targets, type_of_target
+from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     check_array,
     check_consistent_length,
@@ -16,17 +17,16 @@ from sklearn.utils.validation import (
 
 from ._binding import rust_module
 if TYPE_CHECKING:
-    # The stub declares the class; `_exceptions` binds it from the loaded
+    # The stub declares the class; `errors` binds it from the loaded
     # extension module, which mypy reads as a variable and so not as a base.
     from ._rust import NotFittedError
 else:
-    from ._exceptions import NotFittedError
+    from .errors import NotFittedError
 from ._api import fit as fit_model
-from ._api import is_multinomial_family
-from ._model import Model, MultinomialModel
+from ._model import Model
+from ._multinomial import MultinomialModel
 from ._tables import (
     _table_column_views,
-    drop_columns,
     table_column_names,
     table_row_count,
     with_columns,
@@ -36,23 +36,23 @@ __all__ = ["GAMClassifier", "GAMRegressor"]
 
 _BaseT = TypeVar("_BaseT", bound="_BaseGAMEstimator")
 
-# No GAMSurvival wrapper: survival responses (e.g. Surv(time, event)) are a
-# two-column construct that does not fit scikit-learn's (X, y) contract, and
-# survival prediction is a per-time-grid hazard surface rather than a single
-# response vector. Users who want a scikit-style API for survival should call
-# gamfit.fit(...) directly with family="cox" (or equivalent) and operate on
-# the SurvivalPrediction object returned by Model.predict.
+# There is no estimator for survival: a response `Surv(time, event)` has two columns, which does
+# not fit scikit-learn's `(X, y)`, and a prediction is a curve per row instead of one number.
 
 
-def _positional_columns(X: Any) -> dict[str, Any]:
+def _positional_columns(X: Any, min_samples: int = 1) -> dict[str, Any]:
     """Validate an unnamed ``X`` and bind its columns as ``x0, x1, ...``.
 
     Unnamed inputs (numpy arrays, nested lists, ``__array__`` objects, frames
     without string column labels) carry no schema, so they must be numeric;
     scikit-learn's own validator rejects sparse, complex, empty, and
     non-finite input with the messages the estimator contract expects.
+    ``min_samples`` is 2 for a fit: one row leaves no residual contrast to
+    estimate a scale or a smoothing parameter from.
     """
-    array = check_array(X, dtype="numeric", input_name="X")
+    array = check_array(
+        X, dtype="numeric", input_name="X", ensure_min_samples=min_samples
+    )
     columns, _kind = _table_column_views(array)
     return columns
 
@@ -96,21 +96,21 @@ class _BaseGAMEstimator(BaseEstimator):
         formula: str | None = None,
         family: str = "auto",
         offset: str | None = None,
-        config: dict[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> None:
         self.formula = formula
         self.family = family
         self.offset = offset
-        self.config = config
+        self.options = options
 
-    def _prepare_target(self, y: Any) -> tuple[np.ndarray, str]:
+    def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         """Validate the target and return it with the family to fit it under."""
         raise NotImplementedError
 
     def _fit_model(self: _BaseT, X: Any, y: Any, sample_weight: Any) -> _BaseT:
         names = _input_column_names(X)
         if names is None:
-            table: Any = _positional_columns(X)
+            table: Any = _positional_columns(X, min_samples=2)
             columns = list(table)
         else:
             table = X
@@ -123,11 +123,7 @@ class _BaseGAMEstimator(BaseEstimator):
         external_target = y is not None and target_column is None
         fit_formula, feature_names, target_name, weight_column = (
             rust_module().sklearn_fit_metadata(
-                columns,
-                self.formula,
-                target_column,
-                external_target,
-                sample_weight is not None,
+                columns, self.formula, target_column, external_target
             )
         )
         if external_target:
@@ -138,23 +134,26 @@ class _BaseGAMEstimator(BaseEstimator):
         else:
             target = column_or_1d(_table_column_views(table)[0][target_name])
             self._response_column = target_name
-        encoded, family = self._prepare_target(target)
-        extra: dict[str, Any] = {target_name: encoded}
-        if weight_column is not None:
+        weights = None
+        if sample_weight is not None:
             weights = np.asarray(sample_weight, dtype=np.float64)
             if weights.shape != (table_row_count(table),):
                 raise ValueError(
                     f"sample_weight has shape {weights.shape}, but X has "
                     f"{table_row_count(table)} rows; pass one weight per row"
                 )
+            check_consistent_length(target, weights)
+        encoded, family = self._prepare_target(target, weights)
+        extra: dict[str, Any] = {target_name: encoded}
+        if weights is not None:
             extra[weight_column] = weights
         self.model_ = fit_model(
             with_columns(table, extra),
             fit_formula,
             family=family,
             offset=self.offset,
-            weights=weight_column,
-            config=self.config,
+            weights=None if weights is None else weight_column,
+            **(self.options or {}),
         )
         # The fitted formula, with an automatic `.` expanded by the engine.
         self.formula_ = getattr(self.model_, "formula", fit_formula)
@@ -180,15 +179,14 @@ class _BaseGAMEstimator(BaseEstimator):
         """Validate ``X`` against the fitted features and bind it for prediction.
 
         Named inputs must carry exactly the fitted feature names in the fitted
-        order; the fit-time response column, when ``X`` carried it at fit, is
-        dropped first because it is never needed to predict. Unnamed inputs
+        order; the fit-time response column, when ``X`` carried it at fit, may
+        be there or not, because a prediction does not read it. Unnamed inputs
         must have ``n_features_in_`` columns and bind positionally.
         """
         _require_fitted(self)
         estimator = type(self).__name__
         names = _input_column_names(X)
         if names is not None and self._response_column in names:
-            X = drop_columns(X, [self._response_column])
             names = [name for name in names if name != self._response_column]
         fitted = getattr(self, "feature_names_in_", None)
         if names is not None and fitted is not None:
@@ -219,30 +217,27 @@ class _BaseGAMEstimator(BaseEstimator):
             )
         return dict(zip(fitted, columns.values()))
 
-    def _posterior_mean(self, X: Any) -> np.ndarray:
+    def _predicted(self, X: Any) -> np.ndarray:
         table = self._serving_table(X)
-        predicted = self.model_.predict(table, return_type="dict")
-        return np.asarray(predicted["posterior_mean"], dtype=float)
+        return np.asarray(self.model_.predict(table), dtype=float)
 
     def summary(self) -> Any:
         _require_fitted(self)
         return self.model_.summary()
 
-    def report(self, path: str) -> Any:
+    def report(self, path: str | None = None, *, data: Any = None) -> str:
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "report() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a report() method"
+                "report() needs a model with one response; this one is multinomial"
             )
-        return self.model_.report(path)
+        return self.model_.report(path, data=data)
 
     def check(self, X: Any) -> Any:
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "check() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a check() method"
+                "check() needs a model with one response; this one is multinomial"
             )
         return self.model_.check(X)
 
@@ -263,13 +258,10 @@ def _feature_name_mismatch(names: list[str], expected: list[str]) -> str:
 class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
     """scikit-learn-compatible regressor wrapping :func:`gamfit.fit`.
 
-    Construct with an optional formula string and pipeline kwargs such as
-    ``family``, ``offset``, or a free-form ``config`` dict, then call
-    :meth:`fit` with either a fully-formed table (``X``) or a feature table
-    plus a target column / vector (``y``). After fitting, the estimator
-    exposes the standard ``predict`` / ``score`` interface plus pass-through
-    helpers :meth:`summary`, :meth:`report`, and :meth:`check` from the
-    underlying :class:`Model`.
+    :meth:`fit` takes either a table ``X`` that holds the response or a table
+    of features plus a target ``y``. After fitting, the estimator has the
+    standard ``predict`` / ``score`` interface and the :meth:`summary`,
+    :meth:`report` and :meth:`check` of the underlying :class:`Model`.
 
     Parameters
     ----------
@@ -289,8 +281,10 @@ class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
         Likelihood family forwarded to :func:`gamfit.fit`.
     offset : str or None, optional
         Offset column name, forwarded to :func:`gamfit.fit`.
-    config : dict or None, optional
-        Escape-hatch dict of extra pipeline keys.
+    options : dict or None, optional
+        The other arguments of :func:`gamfit.fit` by name, such as
+        ``{"link": "cloglog"}`` or ``{"noise_formula": "s(x1)"}``. The row
+        weights are the ``sample_weight`` of :meth:`fit`.
 
     Examples
     --------
@@ -346,7 +340,7 @@ class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
         """
         return self._fit_model(X, y, sample_weight)
 
-    def _prepare_target(self, y: Any) -> tuple[np.ndarray, str]:
+    def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         target = check_array(y, ensure_2d=False, dtype="numeric", input_name="y")
         return target, self.family
 
@@ -370,7 +364,7 @@ class GAMRegressor(RegressorMixin, _BaseGAMEstimator):
         >>> reg.predict(X_test)[:3]
         array([1.02, 0.98, 1.41])
         """
-        return self._posterior_mean(X)
+        return self._predicted(X)
 
 
 class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
@@ -411,9 +405,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         tags = super().__sklearn_tags__()  # type: ignore[misc]
         # Any family other than "auto" and the multinomial names a binary
         # likelihood, which refuses a third class.
-        tags.classifier_tags.multi_class = self.family == "auto" or is_multinomial_family(
-            self.family
-        )
+        tags.classifier_tags.multi_class = self.family in ("auto", "multinomial")
         return tags
 
     def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "GAMClassifier":
@@ -440,34 +432,33 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         >>> GAMClassifier(formula="y ~ s(x)", family="binomial").fit(df, y="y")
         """
         self._fit_model(X, y, sample_weight)
-        self._multinomial_columns_: np.ndarray | None = None
+        self._engine_classes_: list[int] | None = None
         if isinstance(self.model_, MultinomialModel):
-            # The multinomial response is categorical and the engine orders its
-            # levels by label text. Each row carries its class INDEX as the
-            # label, and the engine's level order is mapped back to index
-            # order, so column j of `predict_proba` is `classes_[j]` whatever
-            # the label dtype.
-            engine_levels = np.asarray([int(level) for level in self.model_.classes_])
-            self._multinomial_columns_ = np.argsort(engine_levels)
+            # Each row was labelled with its class index. The engine orders its
+            # levels by label text and has none for a class of zero weight.
+            self._engine_classes_ = [int(level) for level in self.model_.classes_]
         return self
 
     def _is_multinomial(self, n_classes: int) -> bool:
-        return n_classes > 2 or is_multinomial_family(self.family)
+        return n_classes > 2 or self.family == "multinomial"
 
-    def _prepare_target(self, y: Any) -> tuple[np.ndarray, str]:
+    def _prepare_target(self, y: Any, weights: np.ndarray | None) -> tuple[np.ndarray, str]:
         check_classification_targets(y)
         classes, class_index = np.unique(y, return_inverse=True)
-        if classes.size < 2:
+        # A row of zero weight is no observation, so it cannot supply a class.
+        observed = classes if weights is None else np.unique(np.asarray(y)[weights > 0.0])
+        if observed.size < 2:
             raise ValueError(
-                "GAMClassifier requires at least two observed classes; "
-                f"got {classes.size} class{'' if classes.size == 1 else 'es'}: {classes!r}"
+                "GAMClassifier requires at least two observed classes with nonzero "
+                f"sample_weight; got {observed.size} "
+                f"class{'' if observed.size == 1 else 'es'}: {observed!r}"
             )
         self.classes_ = classes
         if not self._is_multinomial(classes.size):
             # Positive class is the second sorted label, matching the
             # convention used by sklearn's LabelEncoder and LogisticRegression.
             return (class_index == 1).astype(np.float64), self.family
-        if self.family != "auto" and not is_multinomial_family(self.family):
+        if self.family not in ("auto", "multinomial"):
             raise ValueError(
                 "Only binary classification is supported by "
                 f"GAMClassifier(family={self.family!r}); y has {classes.size} classes. "
@@ -489,20 +480,20 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         -------
         numpy.ndarray
             ``(n, K)`` float array of posterior-mean class probabilities;
-            column ``j`` is ``P(y = classes_[j])`` and every row sums to 1.
+            column ``j`` is ``P(y = classes_[j])`` and every row sums to 1. A row
+            the training data say too little about has no posterior mean and is NaN.
 
         Examples
         --------
         >>> clf.predict_proba(X_test).shape
         (100, 2)
         """
-        if getattr(self, "_multinomial_columns_", None) is not None:
-            table = self._serving_table(X)
-            probabilities = np.asarray(self.model_.predict(table), dtype=float)
-            ordered: np.ndarray = probabilities[:, self._multinomial_columns_]
-            return ordered
-        positive = self._posterior_mean(X)
-        return np.column_stack([1.0 - positive, positive])
+        predicted = self._predicted(X)
+        if self._engine_classes_ is None:
+            return np.column_stack([1.0 - predicted, predicted])
+        probabilities = np.zeros((predicted.shape[0], self.classes_.size))
+        probabilities[:, self._engine_classes_] = predicted
+        return probabilities
 
     def predict(self, X: Any) -> np.ndarray:
         """Predict the highest-probability class label drawn from ``classes_``.
@@ -519,12 +510,23 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
             dtype matches ``classes_`` — strings, ``{-1, +1}`` ints, or
             ``{0, 1}`` ints all round-trip.
 
+        Raises
+        ------
+        ValueError
+            If a row has no posterior mean, because a label cannot say so.
+
         Examples
         --------
         >>> clf.predict(X_test)[:5]
         array([1, 0, 1, 1, 0])
         """
         probabilities = self.predict_proba(X)
+        missing = np.flatnonzero(np.isnan(probabilities).any(axis=1))
+        if missing.size:
+            raise ValueError(
+                f"{missing.size} of {len(probabilities)} rows have no posterior mean and so no "
+                f"class, the first of them row {missing[0]}; predict_proba gives NaN there"
+            )
         labels: np.ndarray = self.classes_.take(np.argmax(probabilities, axis=1))
         return labels
 
@@ -556,7 +558,7 @@ class GAMClassifier(ClassifierMixin, _BaseGAMEstimator):
         0.91
         """
         _require_fitted(self)
-        if self._multinomial_columns_ is not None:
+        if self._engine_classes_ is not None:
             raise ValueError(
                 "GAMClassifier.metrics() is the binary classification panel; "
                 f"this model has {self.classes_.size} classes"

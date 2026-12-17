@@ -30,7 +30,6 @@ pub mod decompose;
 pub mod dense;
 mod error;
 pub mod faer_ndarray;
-pub mod gaussian_weighted_ridge_backward;
 pub mod gpu_hook;
 pub mod gram_schmidt;
 pub mod lanczos;
@@ -39,7 +38,7 @@ pub mod packed_symmetric_spectrum;
 pub mod pairwise_reduce;
 pub mod parallel;
 pub mod pcg;
-pub mod randomized_eigen;
+mod products;
 pub mod roundoff;
 pub mod sparse_exact;
 #[cfg(test)]

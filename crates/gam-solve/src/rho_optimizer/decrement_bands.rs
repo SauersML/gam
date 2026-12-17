@@ -12,11 +12,11 @@ use ndarray::{Array1, Array2};
 /// ([`OuterConfig::native_coordinate_order`]) names coordinates by their slot.
 pub(crate) fn coordinate_parts<'e>(
     config: &OuterConfig,
-    evidence: &'e CertificateEvidence,
+    parts: &'e [RhoGradientParts],
     k: usize,
 ) -> Option<&'e RhoGradientParts> {
     let native = native_coordinate(config.native_coordinate_order.as_deref(), k);
-    evidence.parts.iter().find(|part| part.index == native)
+    parts.iter().find(|part| part.index == native)
 }
 
 /// The error bands of a Newton-decrement stationarity certificate at a point
@@ -43,12 +43,13 @@ pub(crate) fn coordinate_parts<'e>(
 ///     ([`CertificateCriterion`]) on its own magnitude, because the assembled
 ///     `|V|` understates the rounding whenever the channels cancel. A route that
 ///     publishes no channels is charged `γ_1·|V|`;
-///   * the factor term `B_factor = ½·δ_logdet` is the first-order forward error
-///     the inner factorization's own backward error carries into the
-///     `½·log|H_β|` channel ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
+///   * the factor term `B_factor = ½·(δ_logdet + δ_penalty)` is the first-order forward error
+///     the two factorizations' own backward errors carry into the `½·log|H_β|` and
+///     `½·log|S_λ|₊` channels ([`InnerFactorCondition`]), with the `O(‖δH‖²)`
 ///     remainder dropped. The factor in hand derives it for its own kernel: for
 ///     the symmetric eigensolver (Weyl, a normwise backward error `‖E‖₂ ≤
-///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for Cholesky (Higham
+///     p·ε·‖H‖₂`) `δ_logdet = p·ε·‖H‖₂·Σ_active 1/σ_i`; for the SVD of a root
+///     whose singular values have band `b`, `δ_logdet = 2b·Σ 1/√σ_i`; for Cholesky (Higham
 ///     Thm 10.3, componentwise `|δH| ≤ γ_(p+1)·|L||Lᵀ|`) `δ_logdet =
 ///     p·γ_(p+1)·‖H̃⁻¹‖_F` with `H̃ = D⁻¹HD⁻¹`, `D = diag(H)^(1/2)`, the
 ///     equilibrated condition van der Sluis makes the right one there. No
@@ -76,8 +77,7 @@ pub(crate) fn coordinate_parts<'e>(
 /// decides instead: the route declares no problem size (no formation count to
 /// charge), the evaluation published no parts for some coordinate (no term
 /// magnitudes to charge), its `log|H_β|` came from a factor that derives no
-/// forward error for it, it formed no inner residual, or `band_f` exceeds
-/// `τ_stat` or is not finite.
+/// forward error for it, or it formed no inner residual.
 ///
 /// The verdict's tolerance is [`DecrementTolerance::value`], `max(τ_stat −
 /// band_f, band_f)` over the statistical resolution `τ_stat = 1/(2·n_eff)` (C3,
@@ -102,7 +102,7 @@ pub(crate) fn outer_decrement_bands(
     let growth = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients);
     let mut gradient_band = Array1::<f64>::zeros(coordinates);
     for (k, band) in gradient_band.iter_mut().enumerate() {
-        let Some(part) = coordinate_parts(config, evidence, k) else {
+        let Some(part) = coordinate_parts(config, &evidence.parts, k) else {
             return Err(DecrementVerdictNotTaken::NoGradientParts { coordinate: k });
         };
         let envelope = part.fixed_beta + part.logdet_h + part.logdet_s;
@@ -126,15 +126,6 @@ pub(crate) fn outer_decrement_bands(
     // resolution `band_f`, the tightest decidable one, as the per-coordinate
     // band decides at `max(ε, τ − ε)` (#2954); the two meet at `band_f =
     // ½τ_stat`, and the decrease a certificate leaves stays within `τ_stat`.
-    // Past `τ_stat` the evaluator cannot resolve a statistically meaningful
-    // decrease at all, so no verdict is taken there (T1; #3192 makes it a hard
-    // typed failure once the running-error band replaces the a priori one).
-    if !(objective_band.total() <= tau_stat) {
-        return Err(DecrementVerdictNotTaken::ObjectiveNotResolvable {
-            band_f: objective_band.total(),
-            tau_stat,
-        });
-    }
     let tolerance = DecrementTolerance {
         tau_stat,
         band_f: objective_band.total(),
@@ -203,7 +194,7 @@ pub(crate) fn outer_objective_band(
         factor: criterion
             .filter(|criterion| criterion.logdet_h != 0.0)
             .zip(evidence.inner_factor)
-            .map(|(_, factor)| 0.5 * factor.logdet_forward_error.abs())
+            .map(|(_, factor)| 0.5 * (factor.logdet_forward_error + factor.penalty_forward_error))
             .filter(|band| band.is_finite())
             .unwrap_or(0.0),
         inner_residual,
@@ -241,8 +232,32 @@ pub(crate) fn outer_objective_band(
 /// band. One whose inward descent the arithmetic resolves fails its bound's KKT
 /// condition, so it is released and judged free with the rest.
 ///
-/// `Err` is [`outer_decrement_bands`]'s: no verdict is taken.
+/// `Err` is [`outer_decrement_bands`]'s, or `band_f` past `τ_stat`: the evaluator cannot
+/// resolve a statistically meaningful decrease at all there, so no verdict is taken (T1;
+/// #3192 makes it a hard typed failure once the running-error band replaces the a priori
+/// one).
 pub(crate) fn outer_decrement_verdict(
+    config: &OuterConfig,
+    hessian: &Array2<f64>,
+    projected_gradient: &Array1<f64>,
+    railed: &[usize],
+    cost: f64,
+    evidence: &CertificateEvidence,
+) -> Result<OuterDecrementDecision, DecrementVerdictNotTaken> {
+    let decision =
+        decrement_at_own_resolution(config, hessian, projected_gradient, railed, cost, evidence)?;
+    let DecrementTolerance { tau_stat, band_f } = decision.tolerance;
+    if band_f <= tau_stat {
+        Ok(decision)
+    } else {
+        Err(DecrementVerdictNotTaken::ObjectiveNotResolvable { band_f, tau_stat })
+    }
+}
+
+/// [`outer_decrement_verdict`] however large `band_f` is. Past `τ_stat` it is no standard
+/// to stop at, but `λ̂² + band_λ²` still bounds the decrease left at a point another rung
+/// certified.
+pub(crate) fn decrement_at_own_resolution(
     config: &OuterConfig,
     hessian: &Array2<f64>,
     projected_gradient: &Array1<f64>,
@@ -329,7 +344,8 @@ pub(crate) struct ObjectiveBand {
     /// `γ_m·(|fixed_beta| + |logdet_h| + |logdet_s| + |kkt|)`, the rounding of
     /// `V`'s channels (`γ_1·|V|` where the route publishes none).
     pub(crate) channels: f64,
-    /// `½·δ_logdet`, the inner factor's forward error in the `½·log|H_β|` channel.
+    /// `½·(δ_logdet + δ_penalty)`, the forward errors of the factors behind `½·log|H_β|` and
+    /// `½·log|S_λ|₊`.
     pub(crate) factor: f64,
     /// `|½·rᵀH_β⁻¹r|`, the error the inner mode's residual leaves in `V`.
     pub(crate) inner_residual: f64,

@@ -1,7 +1,6 @@
-//! Coefficient-block layout: the canonical block ordering (`HessBlock`),
-//! the per-block coefficient slices (`BlockSlices`), the flex primary-space
-//! index schema (`FlexPrimarySlices`), the GPU row-batch descriptor, and the
-//! per-z score-warp striping that direct-sums scalar warps into a blockspec.
+//! Coefficient-block layout: the per-block coefficient slices (`BlockSlices`), the flex
+//! primary-space index schema (`FlexPrimarySlices`), and the per-z score-warp striping that
+//! direct-sums scalar warps into a blockspec.
 
 use super::*;
 
@@ -54,14 +53,7 @@ pub(crate) fn score_warp_component_beta<'a>(
 /// Stripe a (post-reparam) scalar score-warp `base` across K z coordinates
 /// to produce the direct-sum block `Φ_total = [Φ(z_1) | Φ(z_2) | ... | Φ(z_K)]`.
 ///
-/// Caller is responsible for any cross-block reparameterisation on
-/// `base.runtime` BEFORE calling this — the install path has already
-/// updated `base.runtime.basis_dim()` to the kept dimension `p_kept`,
-/// and `base.block.design / penalties / nullspace_dims` reflect that
-/// reparam. Each per-z stripe then evaluates `runtime.design_at_training_with_residual`
-/// at `z[:, k]` so the cached parametric anchor rows are folded into every
-/// stripe, giving a striped design that is jointly orthogonal (in the W-
-/// metric used during reparam) to span(anchors) at training rows.
+/// The caller has already reparameterised `base` against the other blocks.
 pub(crate) fn stripe_score_warp_across_z_coords(
     base: ParameterBlockInput,
     base_runtime: DeviationRuntime,
@@ -88,11 +80,7 @@ pub(crate) fn stripe_score_warp_across_z_coords(
     //
     // The coefficient vector is laid out as [beta_1 | ... | beta_K],
     // and the row design is the horizontal concatenation of the K scalar
-    // designs. Per-z stripes go through `design_at_training_with_residual`
-    // so that any installed anchor residual (from cross-block reparam) is
-    // subtracted uniformly across all K stripes — each stripe lives in
-    // the SAME orthogonal complement of the parametric anchor span as the
-    // primary z coordinate's basis. Penalties are block-local on each
+    // designs. Penalties are block-local on each
     // coordinate slice, giving each W_k its own smoothing parameter unless
     // a later grouping layer intentionally ties precision labels.
     let p = base_runtime.basis_dim();
@@ -100,7 +88,7 @@ pub(crate) fn stripe_score_warp_across_z_coords(
     let mut design = Array2::<f64>::zeros((n, p * score_dim));
     for coord in 0..score_dim {
         let z_coord = z.column(coord).to_owned();
-        let coord_design = base_runtime.design_at_training_with_residual(&z_coord)?;
+        let coord_design = base_runtime.design(&z_coord)?;
         if coord_design.nrows() != n || coord_design.ncols() != p {
             return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
                 reason: format!(
@@ -140,7 +128,6 @@ pub(crate) fn stripe_score_warp_across_z_coords(
                     local,
                     col_range: col_range.clone(),
                     structure_hint: None,
-                    op: None,
                 });
             // An empty base list means eigenvalue rank detection; defaulting a
             // missing entry to 0 would instead declare the copy full rank.
@@ -200,10 +187,8 @@ pub(crate) fn build_per_z_score_warp_aux_blockspec(
     if prepared.score_dim > 1 {
         // The physical penalty order mirrors the direct-sum coefficient
         // layout: all penalties for beta_1, then beta_2, ..., beta_K.  Giving
-        // each coordinate-local penalty a distinct precision label makes the
-        // default MAP problem one-lambda-per-W_k; task-04 coefficient-group
-        // penalties can still introduce intentionally shared precision
-        // factors without accidentally tying these base smoothness penalties.
+        // each coordinate-local penalty a distinct precision label gives every
+        // W_k a lambda of its own.
         if spec.penalties.len() % prepared.score_dim != 0 {
             return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
                 reason: format!(
@@ -236,67 +221,7 @@ pub(crate) struct BlockSlices {
     pub(crate) slope: std::ops::Range<usize>,
     pub(crate) score_warp: Option<std::ops::Range<usize>>,
     pub(crate) link_dev: Option<std::ops::Range<usize>>,
-    /// Absorbed Stage-1 influence block (#461), trailing the flex blocks. Its
-    /// width is `p₁` (the Stage-1 coefficient count), `None` when no CTN Stage-1
-    /// chain produced an influence Jacobian.
-    pub(crate) influence: Option<std::ops::Range<usize>>,
     pub(crate) total: usize,
-}
-
-/// Identifies one coefficient block of the survival marginal-slope joint
-/// Hessian. The discriminant order *is* the coordinate layout order
-/// (`time | marginal | slope | score_warp? | link_dev?`), so it doubles as
-/// the upper-triangle ordering used to pick the stored half of each symmetric
-/// off-diagonal block. `ScoreWarp` and `LinkDev` are optional: they are absent
-/// from the layout unless the corresponding flex deviation block is active.
-///
-/// This enum and [`BlockHessianAccumulator::block_view`] are the single source
-/// of truth for the block layout. Every Hessian read-out (dense scatter,
-/// matvec, bilinear form, diagonal extraction) is driven by them rather than
-/// re-listing the fifteen blocks and their transpose relationships by hand, so
-/// a layout change lands in exactly one place.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HessBlock {
-    Time,
-    Marginal,
-    Slope,
-    ScoreWarp,
-    LinkDev,
-    /// Absorbed Stage-1 influence block (#461). Placed LAST in the canonical
-    /// layout so the existing `score_warp` (index 3) / `link_dev` (index 4)
-    /// block-state positions are undisturbed; the absorber's coordinate range
-    /// trails them and its β is dropped at predict.
-    Influence,
-}
-
-impl HessBlock {
-    /// Blocks in canonical coordinate-layout order. Iterating this array is how
-    /// every assembler visits blocks; the order fixes floating-point
-    /// accumulation order in the matvec / bilinear paths.
-    pub(crate) const ALL: [HessBlock; 6] = [
-        HessBlock::Time,
-        HessBlock::Marginal,
-        HessBlock::Slope,
-        HessBlock::ScoreWarp,
-        HessBlock::LinkDev,
-        HessBlock::Influence,
-    ];
-}
-
-impl BlockSlices {
-    /// Coordinate range occupied by `block`, or `None` when the (optional)
-    /// flex block is inactive. `time`/`marginal`/`slope` are always present.
-    #[inline]
-    pub(crate) fn range_of(&self, block: HessBlock) -> Option<std::ops::Range<usize>> {
-        match block {
-            HessBlock::Time => Some(self.time.clone()),
-            HessBlock::Marginal => Some(self.marginal.clone()),
-            HessBlock::Slope => Some(self.slope.clone()),
-            HessBlock::ScoreWarp => self.score_warp.clone(),
-            HessBlock::LinkDev => self.link_dev.clone(),
-            HessBlock::Influence => self.influence.clone(),
-        }
-    }
 }
 
 pub(crate) fn block_slices(
@@ -306,8 +231,7 @@ pub(crate) fn block_slices(
     if !block_states.is_empty() {
         let expected_blocks = 3
             + usize::from(family.score_warp.is_some())
-            + usize::from(family.link_dev.is_some())
-            + usize::from(family.influence_absorber.is_some());
+            + usize::from(family.link_dev.is_some());
         assert_eq!(
             block_states.len(),
             expected_blocks,
@@ -329,13 +253,6 @@ pub(crate) fn block_slices(
         cursor = range.end;
         range
     });
-    // Absorbed influence block trails the flex blocks: its width is the
-    // Stage-1 coefficient count `p₁` (= `Z̃_infl.ncols()`).
-    let influence = family.influence_absorber.as_ref().map(|z_tilde| {
-        let range = cursor..cursor + z_tilde.ncols();
-        cursor = range.end;
-        range
-    });
     let total = cursor;
     BlockSlices {
         time,
@@ -343,7 +260,6 @@ pub(crate) fn block_slices(
         slope,
         score_warp,
         link_dev,
-        influence,
         total,
     }
 }
@@ -361,12 +277,6 @@ pub(crate) struct FlexPrimarySlices {
     pub(crate) g: usize,
     pub(crate) h: Option<std::ops::Range<usize>>,
     pub(crate) w: Option<std::ops::Range<usize>>,
-    /// Single trailing primary index for the absorbed Stage-1 influence offset
-    /// `o_infl` (#461). Unlike `g`/`h`/`w`, `o_infl` does NOT enter the de-nested
-    /// calibration cells — it is a pure additive shift of the OBSERVED index η₁,
-    /// so its only non-zero primary partial is `∂η₁/∂o_infl = 1` injected at the
-    /// observed-timepoint reconstruction (cell-coefficient partials stay zero).
-    pub(crate) infl: Option<usize>,
     pub(crate) total: usize,
 }
 
@@ -386,15 +296,6 @@ pub(crate) fn flex_primary_slices(family: &SurvivalMarginalSlopeFamily) -> FlexP
         cursor = range.end;
         range
     });
-    // The absorber contributes a single primary scalar `o_infl` (trailing all
-    // flex bases). Its full coefficient block lives in the `Influence`
-    // ParameterBlockSpec; here it is one primary channel whose row-design is
-    // `Z̃_infl[row,:]`, projected by `add_pullback`.
-    let infl = family.influence_absorber.as_ref().map(|_| {
-        let idx = cursor;
-        cursor += 1;
-        idx
-    });
     FlexPrimarySlices {
         q0,
         q1,
@@ -402,7 +303,6 @@ pub(crate) fn flex_primary_slices(family: &SurvivalMarginalSlopeFamily) -> FlexP
         g,
         h,
         w,
-        infl,
         total: cursor,
     }
 }

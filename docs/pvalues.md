@@ -1,193 +1,85 @@
-# p-values and their calibration
+# p-values
 
-gamfit reports p-values in four places. Each one tests a different null
-hypothesis against a different reference distribution. This page says what
-each one is, and shows how well each holds its nominal size in a seeded
-simulation grid (`bench/pvalue_calibration`).
+`model.summary()` has two kinds of p-value. Each answers its own question.
 
-A p-value is **calibrated** when it is Uniform(0, 1) under its null
-hypothesis: `P(p ≤ a) = a` at every level `a`. An anti-conservative p-value
-(size above nominal) rejects a true null more often than its level promises.
-A conservative one (size below nominal, or a point mass at 1) rejects it less
-often, which hides real effects and misstates the evidence. Both are
-miscalibrated.
+| Where | Question | Small means |
+| --- | --- | --- |
+| The tables of terms, also in `gam summary` | Is this term zero? | The term matters. |
+| `model.summary().basis_checks` | Is this smooth's basis too small? | Raise or drop `k`. |
 
-## What gamfit reports
+```python
+import numpy as np
+import gamfit
 
-| where | tests | statistic | reference distribution |
-|---|---|---|---|
-| `model.summary().smooth_terms[i]["p_value"]`, penalized smooth | the smooth is identically zero | variance-component score statistic `chi_sq` (Lin 1997; Zhang & Lin 2003) | its exact null law `Σ w_i χ²₁` when the scale is known (binomial, Poisson, negative binomial); `P(Σ w_i χ²₁ − (q/ρ)·χ²_ρ > 0)` when the fit estimates it (Gaussian, Gamma) |
-| `model.summary().smooth_terms[i]["p_value"]`, random effect `group(g)` | the variance component is zero | variance-component score statistic `‖X̃_Rᵀv‖²` (Lin 1997) | its exact spectral law `Σ μ_j χ²₁` (Wood 2013), against the residual `χ²_ν` when the scale is estimated |
-| `model.summary().parametric_terms[i]["p_value"]`, unpenalized coefficient | the coefficient is zero | Wald ratio `estimate / std_error` | `t` on the residual degrees of freedom when the fit estimates the scale, `N(0, 1)` when it is known |
-| `model.summary().parametric_terms[i]["p_value"]`, ridged linear term (the default) | the slope is zero | variance-component score statistic of the slope's ridge, reported as its signed square root | `χ²₁` (known scale) or `F_{1, ν}` on the unpenalized residual (estimated scale); for a Gaussian fit it is exactly the partial `t` of the unpenalized slope |
-| `model.smooth_significance(data)[i]["p_value_corrected"]` | the smooth is identically zero | likelihood ratio `statistic_lr` from a constrained refit without the smooth | the statistic's exact null law `Σ w_j χ²₁`, Bartlett-corrected |
-| `model.summary().basis_checks[i]["p_value"]` | the basis of the smooth is rich enough | penalized score (Rao) lack-of-fit statistic | `χ²_{enrichment_rank}` |
+rng = np.random.default_rng(0)
+x, z = rng.uniform(0, 1, 300), rng.uniform(0, 1, 300)
+data = {"x": x, "z": z, "y": np.sin(6 * x) + rng.normal(0, 0.3, 300)}
 
-A bare categorical factor (`g`) is lowered to a penalized random-effect
-block. Like `group(g)`, its `smooth_terms` row carries the recorded
-variance-component score test, or a typed reason why that test is unavailable.
-It has no single-coefficient `parametric_terms` row and no
-`smooth_significance` row.
-
-### The score tests in `summary()`
-
-`summary()` needs only the saved model, so its p-value is the one available
-everywhere. A penalized smooth `f_j = X_j β_j` is the random effect
-`β_j ~ N(0, τ·S_j⁻)`, and "no effect" is the boundary null `τ = 0`. The score
-for `τ` there is a quadratic form in the term's score vector:
-
-```text
-s = b_j − G_jo H_oo⁻¹ b_o,        b = Hβ̂,        Q = sᵀ K s / φ̂,
+model = gamfit.fit(data, "y ~ s(x) + s(z)")
+print(model.summary().smooth_terms_frame())
+for row in model.summary().basis_checks:
+    print(row)
 ```
 
-with `G = XᵀWX`, `H = G + S(λ)`, `o` every other coefficient and
-`K = Σ_l K_l / t_l` the term's structural penalties, each on its own null
-scale. Under the null `Q` has exactly the law `Σ w_i χ²₁` with
-`w = eig(K^½ C K^½)`, `C` the covariance of `s`. When the scale is
-estimated, the tail is the signed weighted chi-square
-`P(Σ w_i χ²₁ − (q/ρ)·χ²_ρ > 0)`. The reported `chi_sq` is scaled so that its
-null mean is `ref_df = (Σw)² / Σw²`.
+## What the tests are
 
-A Wald statistic on `β̂_j` is a function of the term's own fitted smoothing
-parameter, which under the null runs to its boundary in a large share of
-replicates and leaves an atom of p-values at 1. The score test never reads
-`λ_j`: `s` fits the other terms only, and `K` is fixed by the basis. Its
-reference law is therefore exact at the fitted `λ_o`.
+- **Smooths, factors and groups** are tested for a variance of zero, with the
+  likelihood ratio averaged over the possible sizes of the effect. It does not depend
+  on how strongly the term itself was smoothed. A Wald test on the fitted curve does,
+  and is badly calibrated when the curve has been shrunk to nothing.
+- **The other terms** do not matter either, neither their curves nor how strongly they
+  were smoothed. The price is some power: whatever the term shares with the others
+  counts for neither, so a real effect needs more rows when the other terms have many
+  coefficients.
+- **A covariate that is constant within groups** is judged against the variation
+  between the groups. With few groups its p-value can be too small. In 3,000 simulated
+  datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were
+  below 0.05 with 10 groups, and 6.1% with 20. The excess comes from fits that put the
+  variance between groups at zero, which you see as an `edf` near zero for the group.
+  Don't rely on the p-value then. With groups of equal size, a fit to one average row
+  per group avoids the problem. In a model with a second formula, few groups can make
+  the p-value too small in other fits too.
+- **Linear terms** are shrunk by default, so they get the same test, reported as a
+  signed value. Unpenalized coefficients get the usual t or z test.
+- **Expectile regression** has no likelihood, so its p-values are approximate. Far
+  from `tau = 0.5` and with few rows they are too small.
 
-A random effect `group(g)` carries the score test of its variance component
-`σ²_b = 0` (Lin 1997): `T = ‖u‖²`, `u = X̃_Rᵀ v`, with `v` the working
-residual of the model without the random effect and `X̃_R` the random-effect
-design with every other column projected out. Its null law is the exact
-spectral sum `Σ μ_j χ²₁` (Wood 2013). When the scale is estimated, `T` is
-referred to the unpenalized residual, `P(Σ μ_j χ²₁ − t·χ²_ν > 0)`.
+When no valid test exists there is no p-value, and `p_value_unavailable` gives the
+reason:
 
-A row that cannot be scored has no `p_value` and carries a
-`p_value_unavailable` reason instead.
+| Reason | Meaning |
+| --- | --- |
+| `shape_constrained` | The smooth has a `shape=`, so its estimate cannot fall on both sides of zero. |
+| `not_identified` | The other terms already explain everything this one could, or the fit holds one of its coefficients at a bound. |
+| `residual_df_unavailable` | The model has as many coefficients as there are rows. |
+| `indefinite_curvature` | The likelihood curves the wrong way in this term, which happens in custom families. |
+| `fit_curvature_unavailable`, `dispersion_unavailable` | The saved model does not hold what the test needs. |
 
-### Linear coefficient tests in `parametric_terms`
+A coefficient that a fit holds at a bound counts as fixed while the other terms are tested.
 
-An unpenalized coefficient carries its Wald statistic `estimate / std_error`
-and its p-value. The reference is Student-t on the residual degrees of freedom
-when the scale is estimated and N(0, 1) when it is known.
-
-A linear term is ridged by default, and REML picks the ridge from the same
-data, so its estimate is shrunk toward zero and shrinks furthest exactly when
-the slope is null. The Wald ratio of that shrunk estimate is far below its
-nominal law under the null: its p-values pile up near one. The ridged row
-therefore reports the score test of the ridge's variance component, which
-never reads the shrunk estimate (gam#3573). A ridged row on a fit that records
-no such test (the location-scale, GAMLSS and expectile families) has no
-statistic and no p-value, rather than the invalid Wald ratio.
-
-A ridged row reports the signed square root of its score statistic, with
-the sign of the fitted slope, and the score test's p-value.
-
-### The likelihood-ratio test in `smooth_significance(data)`
-
-`smooth_significance` refits the model once per penalized smooth with that
-smooth removed. It needs the training data for this. The statistic is
-`W = 2(ℓ_full − ℓ_null)`.
-
-At fixed smoothing parameters, the penalized LR statistic has exactly the law
-`Σ_j w_j χ²₁`, with `w = eig(2F_jj − F_jj²)` on the tested block of the
-influence matrix. Its p-value is `P(Σ w_j χ²₁ > W)`, computed by Imhof
-inversion of the characteristic function. `reference_source` says which
-reference was used:
-
-- `"null_spectrum"`: the exact law. `reference_weights` holds `w`.
-- `"spectral_moment_match"`: only the first two moments of the spectrum were
-  available, so the reference is `P(χ²_ν > W / g)`, a two-moment match.
-- `"unit_weight_fallback"`.
-
-When the scale is estimated (Gaussian), `W` is a monotone function of the
-spectrum's quadratic form and of the residual sum of squares. The p-value
-inverts that map exactly, as `P(Q − c(W)·V > 0)`, rather than scoring `W`
-against the known-scale law. `reference_residual_df` and
-`reference_deterministic_offset` carry the two constants of the map. The
-estimated-scale score tests in `summary()` use the same signed form.
-
-The raw statistic is then Bartlett-corrected, `W* = W / c`, with the exact
-Lawley factor `c`. The headline value is `p_value_corrected`.
-`correction_provenance` says which factor was used:
-
-- `"lawley_lr_estimated_lambda"`: the factor includes the sampling variation
-  of the estimated smoothing parameters, so the p-value accounts for `λ̂`
-  having been chosen from the same data. `p_value_conditional` is the tail at
-  fixed `λ`, before that adjustment, and `rho_variation_shift` is the part of
-  the factor due to it.
-- `"lawley_lr_fixed_lambda"`: the fixed-`λ` factor alone, used when the
-  estimated-`λ` terms are unavailable.
-- `"none"`: the family has no closed-form cumulants or the null refit did not
-  converge, so the uncorrected reference stands.
-
-`p_value_uncorrected` is the tail of the raw `W`. `p_value_bound` is the
-certified absolute accuracy of the p-values. `material` is `True` when the
-correction moves the p-value or the factor by more than 10%, which means n is
-small for this model.
-
-### The basis check
-
-`basis_checks` asks a different question: whether the residuals still carry
-structure in a smooth's covariates that its basis cannot reach. A small
-`p_value` means `k` is too small. The `basis_check()` section of
-[Diagnostics](diagnostics.md) gives the construction. It is not a test of
-whether the term matters.
+p-values assume that you chose the model before you looked at the data. After
+trying many formulas, they are too small.
 
 ## Calibration
 
-`bench/pvalue_calibration` draws a seeded grid of datasets, fits each one,
-and reads the p-value of one tested term under its null hypothesis and under
-a matched local alternative.
+A p-value is calibrated if, when the term really is zero, it falls below 0.05 in
+5% of datasets. The simulation in
+[`bench/pvalue_calibration`](https://github.com/SauersML/gam/tree/main/bench/pvalue_calibration)
+measures that, with pyGAM on the same datasets.
 
-The grid spans:
+**The table below describes gamfit 0.1.268.** That version still used Wald tests
+in `summary()` and gave groups no p-value. Most of its gamfit rows fail. The rows
+"gamfit LR" are a test that gamfit no longer has. The tests described above replaced
+both and have not been measured in this table yet, so it is not evidence for or
+against them.
 
-- **families:** Gaussian, binomial, Poisson, Gamma, negative binomial;
-- **n:** 60, 200, 1000, 5000;
-- **null structures:** a null smooth beside a real one, a null linear term, a
-  null factor, a null `ti` interaction, a null random effect, and a null
-  smooth whose covariate has latent correlation 0.9 with the real smooth's
-  (concurvity).
+- *size@a* is the share of null datasets with p at most `a`; it should equal `a`.
+- *KS D* is the distance of the null p-values from uniform.
+- *power@0.05* is the share detected when there is an effect of three standard
+  errors.
+- *verdict* is "calibrated" only if every check passes.
 
-The table below is the `quick` plan: every family and null structure at
-n = 200, 100 reps per cell. The `ti` null runs for Gaussian only, because the
-LR test on a `ti` model takes minutes per fit. The `nightly` plan runs the full
-grid at 500 reps. `bench/pvalue_calibration/README.md` gives the plans and the
-data-generating process.
-
-The alternative has the same noncentrality (9, a 3-sigma effect) in every
-cell, so the power column compares like with like across families and
-sample sizes. The pyGAM columns fit pyGAM 0.12 to the same data wherever pyGAM
-has a counterpart. pyGAM has no `ti`, random effect or negative binomial, and
-no LR test.
-
-The committed baseline was measured at the git revision in the table's
-header, before `summary()` carried the score tests and `parametric_terms`.
-At that revision the "Wald (`summary`)" rows measure Wood's (2013)
-rank-truncated Wald test, the "coefficient" rows measure the two-sided normal
-tail of `estimate / std_error`, and a random effect had no p-value. The rows
-describe the current `summary()` only once the baseline is regenerated (gam#3722).
-
-How to read the table:
-
-- **size@a** is the rejection rate at level `a` under the null, `± MCSE`, where
-  MCSE = `sqrt(size (1 − size) / R)`.
-- **KS D** is the Kolmogorov–Smirnov distance of the null p-values from
-  uniform.
-- **power@0.05** is the rejection rate under the matched alternative.
-- **verdict** is **ANTI-CONSERVATIVE** at `a` when the rejection count
-  exceeds what a calibrated p-value reaches except with probability
-  `10⁻³ / (number of checks)`, and **CONSERVATIVE** at `a` when it falls
-  below what a calibrated p-value stays above with the same probability. Both
-  bounds are Binomial(R, a) quantiles, not hand-picked tolerances. It is
-  **NOT UNIFORM** when the KS test of the null p-values against Uniform(0, 1)
-  rejects at the same per-check level. A rep that produced no p-value takes
-  the value worst for each check, so a row passes only if it would pass
-  whatever those reps would have reported. A row passes as **calibrated** only
-  when every check passes.
-
-The table below is generated from the committed baseline
-`bench/pvalue_calibration/baseline/quick/`; do not edit it by hand.
-Regenerate it with:
+To regenerate the table:
 
 ```bash
 python -m bench.pvalue_calibration.run quick --out bench/pvalue_calibration/baseline/quick

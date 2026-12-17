@@ -15,6 +15,7 @@ serialized result.
 
 from __future__ import annotations
 
+import re
 import json
 import math
 import os
@@ -88,10 +89,6 @@ def test_ranking_rows_are_the_summary_information_criteria() -> None:
         assert row["edf_conditional"] == summary.edf_total
         assert row["delta_aic"] == pytest.approx(summary.aic_corrected - best)
         assert row["evidence_ratio"] == pytest.approx(math.exp(0.5 * row["delta_aic"]))
-    # The pairwise ratio is the same criterion as the table.
-    assert math.log(truth.evidence_ratio_vs(noise)) == pytest.approx(
-        0.5 * (rows["noise"]["aic_corrected"] - rows["truth"]["aic_corrected"])
-    )
 
 
 def _binary_data(seed: int) -> dict[str, np.ndarray]:
@@ -151,16 +148,13 @@ def test_compare_models_refuses_a_fit_without_corrected_aic() -> None:
     x = rng.uniform(0.0, 1.0, n)
     data = {"x": x, "y": np.sin(2.0 * np.pi * x) + rng.normal(0.0, 0.3, n)}
     dense = gamfit.fit(data, "y ~ s(x)")
-    scan = gamfit.fit(
-        data, 'y ~ s(x, bs="ps", degree=3, penalty_order=2, double_penalty=False)'
-    )
-    reason = scan.summary().aic_corrected_unavailable
-    assert reason is not None and scan.summary().aic_corrected is None
-    # Never a fallback to the conditional AIC: the refusal carries the reason.
-    with pytest.raises(ValueError, match="spline-scan"):
-        gamfit.compare_models([dense, scan], names=["dense", "scan"])
-    with pytest.raises(ValueError, match="spline-scan"):
-        dense.evidence_ratio_vs(scan)
+    two_predictors = gamfit.fit(data, "y ~ s(x)", noise_formula="s(x)")
+    summary = two_predictors.summary()
+    reason = summary.aic_corrected_unavailable
+    assert reason is not None and summary.aic_corrected is None
+    # Never a fallback: the refusal carries the reason.
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        gamfit.compare_models([dense, two_predictors], names=["dense", "two"])
 
 
 def test_compare_models_takes_models_not_summary_mappings() -> None:
@@ -211,3 +205,36 @@ def test_cli_compare_prints_the_python_comparison(tmp_path: Path) -> None:
     cli_result = json.loads(completed.stdout)
     # One Rust function behind both front ends: the documents are identical.
     assert cli_result == python_result
+
+
+def test_survival_models_with_different_baselines_compare() -> None:
+    """Both have the likelihood of the same event times, whatever their names."""
+    rng = np.random.default_rng(42)
+    n = 400
+    age = rng.uniform(40.0, 75.0, n)
+    time = 20.0 * rng.weibull(1.5, n) * np.exp(-0.03 * (age - 55.0))
+    censored = rng.uniform(5.0, 40.0, n)
+    data = {
+        "entry": np.zeros(n),
+        "exit": np.minimum(time, censored),
+        "event": (time <= censored).astype(float),
+        "age": age,
+    }
+    formula = "Surv(entry, exit, event) ~ s(age)"
+    weibull = gamfit.fit(data, formula, survival_likelihood="weibull")
+    flexible = gamfit.fit(data, formula)
+    assert weibull.family_name != flexible.family_name
+    comparison = gamfit.compare_models([weibull, flexible], names=["weibull", "flexible"])
+    assert len(comparison["ranking"]) == 2
+    # The curve the times were drawn from. A fit's likelihood exceeds its by about half the
+    # effective degrees of freedom; one of log times would be off by the sum of log(time).
+    scaled = data["exit"] / (20.0 * np.exp(-0.03 * (age - 55.0)))
+    log_hazard = np.log(1.5 / data["exit"]) + 1.5 * np.log(scaled)
+    truth = float(np.sum(data["event"] * log_hazard - scaled**1.5))
+    for model in (weibull, flexible):
+        summary = model.summary()
+        assert abs(summary.log_likelihood - truth) < 10.0
+        assert summary.edf_corrected >= summary.edf_total
+        assert summary.aic_corrected == pytest.approx(
+            -2.0 * summary.log_likelihood + 2.0 * summary.edf_corrected
+        )

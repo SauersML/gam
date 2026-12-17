@@ -462,7 +462,7 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 .zip(
                     info.s_psi_components_local
                         .into_iter()
-                        .map(|local| embed_penalty(&local)),
+                        .map(|local| embed_penalty(&local.matrix)),
                 )
                 .collect();
             s_components.extend(std::mem::take(&mut owned.first[psi_idx]));
@@ -552,14 +552,12 @@ mod tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.45),
                         nu: MaternNu::ThreeHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: Some(vec![0.0, 0.0, 0.0]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };

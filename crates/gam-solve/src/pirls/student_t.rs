@@ -53,42 +53,6 @@ struct StudentTRow {
     log1p_q: f64,
 }
 
-/// Fixed-β θ-partials of one row, `θ = (ln σ, ln ν)`, unweighted.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StudentTThetaJet {
-    /// `∂ℓ/∂θ_i`.
-    pub(crate) log_likelihood: [f64; 2],
-    /// `∂²ℓ/∂θ_i∂θ_j`.
-    pub(crate) log_likelihood2: [[f64; 2]; 2],
-    /// `∂u/∂θ_i`, `u = ∂ℓ/∂η`.
-    pub(crate) score: [f64; 2],
-    /// `∂²u/∂θ_i∂θ_j`.
-    pub(crate) score2: [[f64; 2]; 2],
-    /// `∂W_obs/∂θ_i`.
-    pub(crate) weight: [f64; 2],
-    /// `∂²W_obs/∂θ_i∂θ_j`.
-    pub(crate) weight2: [[f64; 2]; 2],
-    /// `∂²W_obs/∂θ_i∂η`.
-    pub(crate) weight_eta: [f64; 2],
-}
-
-impl StudentTThetaJet {
-    /// Multiply every partial by the row's prior weight.
-    pub(crate) fn scale_by(&mut self, w: f64) {
-        for i in 0..2 {
-            self.log_likelihood[i] *= w;
-            self.score[i] *= w;
-            self.weight[i] *= w;
-            self.weight_eta[i] *= w;
-            for j in 0..2 {
-                self.log_likelihood2[i][j] *= w;
-                self.score2[i][j] *= w;
-                self.weight2[i][j] *= w;
-            }
-        }
-    }
-}
-
 /// Partials of a row quantity `f(A, ν)` in the scale-free form
 /// `[A f_A, f_ν, A² f_AA, A f_Aν, f_νν]`.
 #[derive(Clone, Copy)]
@@ -123,7 +87,7 @@ impl StudentTScale {
         // `O(ν^{−k−1})` against polygammas of size `ln ν` or `ν^{−k}`, and their
         // direct difference keeps only seven digits of the ν-score at `ν ≈ 5·10⁷`.
         let [digamma_gap, trigamma_gap, ..] =
-            gam_math::special::polygamma_half_shift_gap_stack(0.5 * nu, 2);
+            gam_math::special::polygamma_shift_gap_stack(0.5 * nu, 0.5, 2);
         let half_digamma_gap = 0.5 * digamma_gap;
         let quarter_trigamma_gap = 0.25 * trigamma_gap;
         let scale = Self {
@@ -169,21 +133,48 @@ impl StudentTScale {
         )
     }
 
-    /// `(W_obs, ∂W_obs/∂η, ∂²W_obs/∂η²)` with `W_obs = −∂²ℓ/∂η²`.
-    pub(crate) fn observed_weight_jet(
+    /// The EM row: weight `prior·(ν+1)/D` and working response `z = y`, so that
+    /// `W·(z − η)` is the exact score.
+    pub(crate) fn working_row(
         &self,
         row: usize,
         y: f64,
         eta: f64,
-    ) -> Result<(f64, f64, f64), EstimationError> {
+        prior_weight: f64,
+    ) -> Result<WorkingRow, EstimationError> {
+        require_finite_eta("standard identity inverse link", eta)?;
+        let link = [1.0, 0.0, 0.0];
+        if prior_weight == 0.0 {
+            return Ok(WorkingRow::weightless(eta, eta, link));
+        }
+        let (weight, c, d) = self.em_weight_jet(&self.row(row, y, eta)?);
+        Ok(WorkingRow {
+            mu: eta,
+            weight: prior_weight * weight,
+            z: y,
+            c: prior_weight * c,
+            d: prior_weight * d,
+            link,
+        })
+    }
+
+    /// `[W, W′, W″, W‴]` of the observed information `W = −∂²ℓ/∂η²`, from
+    /// `W = (ν+1) Re (√A + i r)⁻²`.
+    pub(crate) fn observed_information(
+        &self,
+        row: usize,
+        y: f64,
+        eta: f64,
+    ) -> Result<[f64; 4], EstimationError> {
         let geometry = self.row(row, y, eta)?;
         let nu1 = self.nu + 1.0;
         let (d, r, s, t) = (geometry.d, geometry.r, geometry.s, geometry.t);
-        Ok((
+        Ok([
             nu1 * (s - t) / d,
             2.0 * nu1 * r * (3.0 * s - t) / (d * d),
             -6.0 * nu1 * (s * s - 6.0 * s * t + t * t) / (d * d),
-        ))
+            -24.0 * nu1 * r * (5.0 * s * s - 10.0 * s * t + t * t) / (d * d * d),
+        ])
     }
 
     /// Fixed-β θ-partials of the row log-likelihood, score, observed weight
@@ -193,7 +184,7 @@ impl StudentTScale {
         row: usize,
         y: f64,
         eta: f64,
-    ) -> Result<StudentTThetaJet, EstimationError> {
+    ) -> Result<ParameterJet<2>, EstimationError> {
         let geometry = self.row(row, y, eta)?;
         let nu = self.nu;
         let nu1 = nu + 1.0;
@@ -230,7 +221,7 @@ impl StudentTScale {
             a_nu: 0.0,
             nu_nu: 0.0,
         };
-        let jet = StudentTThetaJet {
+        let jet = ParameterJet {
             log_likelihood: log_likelihood.first(nu),
             log_likelihood2: log_likelihood.second(nu),
             score: score.first(nu),
@@ -239,17 +230,7 @@ impl StudentTScale {
             weight2: weight.second(nu),
             weight_eta: weight_eta.first(nu),
         };
-        let finite = jet
-            .log_likelihood
-            .iter()
-            .chain(jet.score.iter())
-            .chain(jet.weight.iter())
-            .chain(jet.weight_eta.iter())
-            .chain(jet.log_likelihood2.iter().flatten())
-            .chain(jet.score2.iter().flatten())
-            .chain(jet.weight2.iter().flatten())
-            .all(|value| value.is_finite());
-        if !finite {
+        if !jet.is_finite() {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 row,
                 "Student-t hyperparameter jet",
@@ -496,72 +477,6 @@ pub(crate) fn student_t_reference_scale(
     Ok(scale)
 }
 
-/// Working state for the Student-t identity model: the EM weight
-/// `prior·(ν+1)/D` with working response `z = y`, so that
-/// `W·(z − η) = prior·u` is the exact score, and its η-derivatives in the
-/// curvature buffers.
-pub(crate) fn write_student_t_working_state(
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    scale: &StudentTScale,
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) -> Result<(), EstimationError> {
-    let n = eta.len();
-    let mut rows = Vec::with_capacity(n);
-    for i in 0..n {
-        let prior = priorweights[i];
-        if !(prior.is_finite() && prior >= 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "prior weight",
-                eta[i],
-                prior,
-            ));
-        }
-        if !eta[i].is_finite() {
-            return Err(EstimationError::InverseLinkDomainViolation {
-                link: "standard identity inverse link",
-                eta: eta[i],
-                lower: -f64::MAX,
-                upper: f64::MAX,
-            });
-        }
-        rows.push(if prior == 0.0 {
-            None
-        } else {
-            let geometry = scale.row(i, y[i], eta[i])?;
-            Some(scale.em_weight_jet(&geometry))
-        });
-    }
-    let mut derivatives = derivatives;
-    for (i, jet) in rows.into_iter().enumerate() {
-        mu[i] = eta[i];
-        let (w, c, d, z_i) = match jet {
-            None => (0.0, 0.0, 0.0, eta[i]),
-            Some((w, c, d)) => {
-                let prior = priorweights[i];
-                (prior * w, prior * c, prior * d, y[i])
-            }
-        };
-        weights[i] = w;
-        z[i] = z_i;
-        if let Some(derivs) = derivatives.as_mut() {
-            derivs.c[i] = c;
-            derivs.d[i] = d;
-        }
-    }
-    if let Some(derivs) = derivatives {
-        derivs.dmu_deta.fill(1.0);
-        derivs.d2mu_deta2.fill(0.0);
-        derivs.d3mu_deta3.fill(0.0);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,14 +512,14 @@ mod tests {
             .unwrap()
     }
 
-    fn observed(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> (f64, f64, f64) {
+    fn observed(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> [f64; 4] {
         StudentTScale::new(log_sigma.exp(), log_nu.exp())
             .unwrap()
-            .observed_weight_jet(0, y, eta)
+            .observed_information(0, y, eta)
             .unwrap()
     }
 
-    fn jet(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> StudentTThetaJet {
+    fn jet(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> ParameterJet<2> {
         StudentTScale::new(log_sigma.exp(), log_nu.exp())
             .unwrap()
             .theta_jet(0, y, eta)
@@ -637,22 +552,19 @@ mod tests {
                 score(y, eta, log_sigma, log_nu),
                 fd_eta(&|e| loglik(y, e, log_sigma, log_nu)),
             );
-            let (w, c, d) = observed(y, eta, log_sigma, log_nu);
+            let weight = observed(y, eta, log_sigma, log_nu);
             assert_close(
                 "observed weight",
-                w,
+                weight[0],
                 -fd_eta(&|e| score(y, e, log_sigma, log_nu)),
             );
-            assert_close(
-                "observed c",
-                c,
-                fd_eta(&|e| observed(y, e, log_sigma, log_nu).0),
-            );
-            assert_close(
-                "observed d",
-                d,
-                fd_eta(&|e| observed(y, e, log_sigma, log_nu).1),
-            );
+            for order in 1..4 {
+                assert_close(
+                    "observed weight derivative",
+                    weight[order],
+                    fd_eta(&|e| observed(y, e, log_sigma, log_nu)[order - 1]),
+                );
+            }
 
             let theta = [log_sigma, log_nu];
             let at = |shift: [f64; 2]| (theta[0] + shift[0], theta[1] + shift[1]);
@@ -680,12 +592,12 @@ mod tests {
                 assert_close(
                     "dW/dtheta",
                     analytic.weight[i],
-                    fd_theta(i, &|s, n| observed(y, eta, s, n).0),
+                    fd_theta(i, &|s, n| observed(y, eta, s, n)[0]),
                 );
                 assert_close(
                     "d2W/dtheta deta",
                     analytic.weight_eta[i],
-                    fd_theta(i, &|s, n| observed(y, eta, s, n).1),
+                    fd_theta(i, &|s, n| observed(y, eta, s, n)[1]),
                 );
                 for j in 0..2 {
                     assert_close(
@@ -715,47 +627,19 @@ mod tests {
         let scale = StudentTScale::new(0.4, 2.5).unwrap();
         let y = ndarray::array![0.2, 3.0, -1.5];
         let prior = ndarray::array![1.0, 0.5, 2.0];
-        let weights_at = |eta: &Array1<f64>| {
-            let n = eta.len();
-            let (mut mu, mut w, mut z) = (Array1::zeros(n), Array1::zeros(n), Array1::zeros(n));
-            let (mut c, mut d) = (Array1::zeros(n), Array1::zeros(n));
-            let (mut d1, mut d2, mut d3) = (Array1::zeros(n), Array1::zeros(n), Array1::zeros(n));
-            write_student_t_working_state(
-                y.view(),
-                eta,
-                prior.view(),
-                &scale,
-                &mut mu,
-                &mut w,
-                &mut z,
-                Some(WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut d1,
-                    d2mu_deta2: &mut d2,
-                    d3mu_deta3: &mut d3,
-                }),
-            )
-            .unwrap();
-            (w, z, c, d)
-        };
         let eta = ndarray::array![0.0, 0.1, -0.2];
-        let (w, z, c, d) = weights_at(&eta);
         let h = 1e-5;
         for i in 0..eta.len() {
+            let row_at = |eta: f64| scale.working_row(i, y[i], eta, prior[i]).unwrap();
+            let row = row_at(eta[i]);
             assert_close(
                 "EM score",
-                w[i] * (z[i] - eta[i]),
+                row.weight * (row.z - eta[i]),
                 prior[i] * scale.score(i, y[i], eta[i]).unwrap(),
             );
-            let mut plus = eta.clone();
-            plus[i] += h;
-            let mut minus = eta.clone();
-            minus[i] -= h;
-            let (wp, _, cp, _) = weights_at(&plus);
-            let (wm, _, cm, _) = weights_at(&minus);
-            assert_close("EM c", c[i], (wp[i] - wm[i]) / (2.0 * h));
-            assert_close("EM d", d[i], (cp[i] - cm[i]) / (2.0 * h));
+            let (plus, minus) = (row_at(eta[i] + h), row_at(eta[i] - h));
+            assert_close("EM c", row.c, (plus.weight - minus.weight) / (2.0 * h));
+            assert_close("EM d", row.d, (plus.c - minus.c) / (2.0 * h));
         }
     }
 
@@ -813,7 +697,7 @@ mod tests {
             assert!(gap < tol, "nu={nu}: loglik gap {gap:e}");
             assert!((scale.score(0, y, eta).unwrap() - gaussian_score).abs() < tol);
             assert!(
-                (scale.observed_weight_jet(0, y, eta).unwrap().0 - gaussian_weight).abs() < tol
+                (scale.observed_information(0, y, eta).unwrap()[0] - gaussian_weight).abs() < tol
             );
         }
     }

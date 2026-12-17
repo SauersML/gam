@@ -72,18 +72,15 @@ fn search_flat_top_carrying_the_capped_stop(
     run_outer(objective, &flat_top, label)
 }
 
-/// Search the well from `WELL_START` under `max_iter`, against a cache of its own so no run
-/// resumes another's checkpoint. With `from_flat_top`, that search is the capped stop the search
-/// from the flat top carries.
+/// Search the well from `WELL_START` under `max_iter`. With `from_flat_top`, that search is the
+/// capped stop the search from the flat top carries.
 fn run_well(max_iter: usize, from_flat_top: bool, label: &str) -> Result<OuterResult, EstimationError> {
-    let (_cache_dir, session) = tmp_cache_session(label);
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
         .with_bounds(array![-6.0], array![6.0])
         .with_initial_rho(array![WELL_START])
-        .with_max_iter(max_iter)
-        .with_cache_session(session);
+        .with_max_iter(max_iter);
     let mut objective = problem.build_objective(
         (),
         |_: &mut (), rho: &Array1<f64>| Ok(well_value(rho[0])),
@@ -136,14 +133,12 @@ fn slope_derivative(x: f64) -> f64 {
 /// Search the slope from `SLOPE_START` under `max_iter`, then from the flat top carrying that
 /// stop.
 fn run_slope(max_iter: usize, label: &str) -> Result<OuterResult, EstimationError> {
-    let (_cache_dir, session) = tmp_cache_session(label);
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
         .with_bounds(array![-50.0], array![6.0])
         .with_initial_rho(array![SLOPE_START])
-        .with_max_iter(max_iter)
-        .with_cache_session(session);
+        .with_max_iter(max_iter);
     let mut objective = problem.build_objective(
         (),
         |_: &mut (), rho: &Array1<f64>| Ok(slope_value(rho[0])),
@@ -307,9 +302,8 @@ fn ridge_refusal(state: &mut RidgeState, rho: &Array1<f64>) -> Result<(), Estima
 
 /// The ridge problem from `WELL_START` on the ridge under `max_iter`: a gradient-only search
 /// over a declared analytic Hessian, which the terminal certificate measures.
-fn ridge_problem(max_iter: usize, label: &str) -> (tempfile::TempDir, OuterProblem) {
-    let (cache_dir, session) = tmp_cache_session(label);
-    let problem = OuterProblem::new(2)
+fn ridge_problem(max_iter: usize) -> OuterProblem {
+    OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Dense)
         .with_prefer_gradient_only(true)
@@ -317,8 +311,6 @@ fn ridge_problem(max_iter: usize, label: &str) -> (tempfile::TempDir, OuterProbl
         .with_bounds(array![-6.0, -6.0], array![6.0, 6.0])
         .with_initial_rho(array![WELL_START, 0.0])
         .with_max_iter(max_iter)
-        .with_cache_session(session);
-    (cache_dir, problem)
 }
 
 macro_rules! ridge_objective {
@@ -360,7 +352,7 @@ macro_rules! ridge_objective {
 /// certificate alone: the certified result, or `None` when it does not certify. The callers
 /// check it, since a helper outside a `#[test]` does not panic.
 fn ridge_screening_certified() -> Result<Option<OuterResult>, EstimationError> {
-    let (_cache_dir, problem) = ridge_problem(200, "ridge calibration #2953");
+    let problem = ridge_problem(200);
     let mut objective = ridge_objective!(problem, None, Arc::new(AtomicUsize::new(0)));
     let config = problem.config();
     let capability = objective.capability();
@@ -400,8 +392,7 @@ fn a_declined_optimum_beaten_by_an_unescapable_strict_saddle_is_reported_by_kind
          {unbounded_iterations}"
     );
     let armed_refusals = Arc::new(AtomicUsize::new(0));
-    let (_cache_dir, problem) =
-        ridge_problem(unbounded_iterations - 1, "ridge saddle refusal #2953");
+    let problem = ridge_problem(unbounded_iterations - 1);
     let mut objective = ridge_objective!(
         problem,
         Some(ArmedRefusal::TrialPoint),
@@ -474,8 +465,7 @@ fn a_fatal_failure_of_the_saddle_escape_search_propagates_as_it_is_2953() {
          {unbounded_iterations}"
     );
     let armed_refusals = Arc::new(AtomicUsize::new(0));
-    let (_cache_dir, problem) =
-        ridge_problem(unbounded_iterations - 1, "ridge fatal escape #2953");
+    let problem = ridge_problem(unbounded_iterations - 1);
     let mut objective =
         ridge_objective!(problem, Some(ArmedRefusal::Fatal), Arc::clone(&armed_refusals));
     let error =
@@ -542,10 +532,8 @@ fn reentry_problem(
     max_iter: usize,
     prefer_gradient_only: bool,
     fallback: FallbackPolicy,
-    label: &str,
-) -> (tempfile::TempDir, OuterProblem) {
-    let (cache_dir, session) = tmp_cache_session(label);
-    let problem = OuterProblem::new(1)
+) -> OuterProblem {
+    OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Dense)
         .with_prefer_gradient_only(prefer_gradient_only)
@@ -554,8 +542,6 @@ fn reentry_problem(
         .with_initial_rho(array![REENTRY_START])
         .with_problem_size(REENTRY_N_OBS, 1)
         .with_max_iter(max_iter)
-        .with_cache_session(session);
-    (cache_dir, problem)
 }
 
 macro_rules! reentry_objective {
@@ -594,8 +580,7 @@ macro_rules! reentry_objective {
 fn reentry_calibration(prefer_gradient_only: bool) -> Result<usize, EstimationError> {
     let label =
         format!("re-entry calibration #2953 (prefer_gradient_only={prefer_gradient_only})");
-    let (_cache_dir, problem) =
-        reentry_problem(200, prefer_gradient_only, FallbackPolicy::Disabled, &label);
+    let problem = reentry_problem(200, prefer_gradient_only, FallbackPolicy::Disabled);
     let mut objective = reentry_objective!(problem, 0, Arc::new(AtomicUsize::new(0)));
     Ok(problem.run(&mut objective, &label)?.iterations)
 }
@@ -610,12 +595,7 @@ fn a_checkpoint_that_cannot_be_re_evaluated_still_declines_the_optimum_it_beats_
          {bfgs_iterations}"
     );
     let refusals = Arc::new(AtomicUsize::new(0));
-    let (_cache_dir, problem) = reentry_problem(
-        bfgs_iterations - 1,
-        true,
-        FallbackPolicy::Disabled,
-        "re-entry refusal #2953",
-    );
+    let problem = reentry_problem(bfgs_iterations - 1, true, FallbackPolicy::Disabled);
     let mut objective = reentry_objective!(problem, usize::MAX, Arc::clone(&refusals));
     let error = search_flat_top_carrying_the_capped_stop(
         &problem,
@@ -689,12 +669,7 @@ fn a_later_attempt_that_certifies_below_the_refused_checkpoint_publishes_2953() 
          budget to split them: ARC {arc_iterations}, BFGS {bfgs_iterations}"
     );
     let refusals = Arc::new(AtomicUsize::new(0));
-    let (_cache_dir, problem) = reentry_problem(
-        arc_iterations,
-        true,
-        FallbackPolicy::Automatic,
-        "re-entry continuation #2953",
-    );
+    let problem = reentry_problem(arc_iterations, true, FallbackPolicy::Automatic);
     let mut objective = reentry_objective!(problem, 1, Arc::clone(&refusals));
     let published = search_flat_top_carrying_the_capped_stop(
         &problem,
@@ -855,7 +830,7 @@ macro_rules! continuation_objective {
 /// from inside its core, with nothing refused.
 fn continuation_calibration() -> Result<usize, EstimationError> {
     let label = "continuation calibration #2953";
-    let (_cache_dir, problem) = reentry_problem(200, true, FallbackPolicy::Disabled, label);
+    let problem = reentry_problem(200, true, FallbackPolicy::Disabled);
     let mut objective = continuation_objective!(
         problem,
         0,
@@ -880,8 +855,7 @@ fn run_continuation_fixture(
     let bfgs_iterations = continuation_calibration()?;
     let reentry_refusals = Arc::new(AtomicUsize::new(0));
     let second_order_refusals = Arc::new(AtomicUsize::new(0));
-    let (_cache_dir, problem) =
-        reentry_problem(bfgs_iterations.saturating_sub(1).max(1), true, fallback, label);
+    let problem = reentry_problem(bfgs_iterations.saturating_sub(1).max(1), true, fallback);
     let mut objective = continuation_objective!(
         problem,
         1,
@@ -1003,7 +977,7 @@ fn a_later_attempt_cannot_publish_the_optimum_an_earlier_attempt_declined_2953()
 #[test]
 fn a_carried_checkpoint_is_repriced_under_the_current_criterion_before_it_declines_anything_2953() {
     let label = "carried checkpoint repriced #2953";
-    let (_cache_dir, problem) = reentry_problem(200, true, FallbackPolicy::Disabled, label);
+    let problem = reentry_problem(200, true, FallbackPolicy::Disabled);
     let carried_rho = array![0.0];
     let evaluations_at_carried_rho = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&evaluations_at_carried_rho);

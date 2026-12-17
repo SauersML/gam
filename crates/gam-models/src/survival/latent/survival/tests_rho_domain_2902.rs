@@ -75,12 +75,6 @@ fn loaded_vs_unloaded_rows() -> gam_data::EncodedDataset {
 /// through the builders `fit_latent_survival_terms` uses.
 #[test]
 fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902() {
-    drop(gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-        gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-    )));
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(Box::new(
-        gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator,
-    )));
     let data = loaded_vs_unloaded_rows();
     let cfg = FitConfig {
         survival_likelihood: Some("latent".to_string()),
@@ -109,6 +103,8 @@ fn latent_rho_domain_is_its_realized_blocks_domain_and_rails_at_switch_off_2902(
     let time_prepared = prepare_latent_time_block(
         &seed_spec.time_block,
         seed_spec.time_design_right.as_ref(),
+        &Array1::zeros(seed_spec.event_target.len()),
+        &seed_spec.event_target,
         seed_spec.derivative_guard,
     )
     .expect("prepared time block");

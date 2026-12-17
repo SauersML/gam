@@ -21,7 +21,7 @@ import gamfit
 TOP_LEVEL = {
     "CtnStage1",
     "EventHistoryModel",
-    "JointEventModel",
+    "EventHistoryPredictor",
     "Model",
     "MultinomialModel",
     "ResponseGeometryModel",
@@ -29,30 +29,18 @@ TOP_LEVEL = {
     "build_info",
     "compare_models",
     "competing_risks_cif",
-    "explain_error",
     "fit",
-    "fit_array",
     "fit_event_history",
-    "fit_joint_event_model",
     "load",
-    "load_joint_event_model",
     "loads",
     "validate_formula",
 }
 
 SUBMODULES = {
-    "basis",
     "cuda",
-    "diagnostics",
     "errors",
-    "geometry",
     "inference",
-    "kernels",
-    "kernels_jax",
-    "kernels_torch",
     "manifolds",
-    "penalties",
-    "plot",
     "reml",
     "response_geometry",
     "results",
@@ -92,18 +80,12 @@ def test_dir_lists_the_api_and_the_submodules() -> None:
         "identifiability_check",
         "TopologySphere",
         "SmoothSpec",
-        "plot_atom",
-        "plot_fit",
         "emit_inference_warnings",
-        "SUPPORT_SAE_SCHEMA",
-        "PoincareAtoms",
-        "InterchangeSwapDecoder",
         # Names that now live only in their submodule.
         "GamfitError",
         "Diagnostics",
         "PosteriorSamples",
         "BSpline",
-        "sae_manifold_fit",
         "select_topology",
         "gaussian_reml_fit",
         "bspline_basis",
@@ -115,8 +97,7 @@ def test_removed_names_are_not_top_level(name: str) -> None:
 
 def test_each_name_has_one_public_home() -> None:
     assert gamfit.errors.GamfitError.__name__ == "GamfitError"
-    assert gamfit.topology.Sphere is not gamfit.smooth.Sphere
-    for sub in SUBMODULES - {"sklearn", "kernels_jax", "kernels_torch"}:
+    for sub in SUBMODULES - {"sklearn"}:
         module = getattr(gamfit, sub)
         exported = getattr(module, "__all__", [])
         missing = [name for name in exported if not hasattr(module, name)]
@@ -126,7 +107,7 @@ def test_each_name_has_one_public_home() -> None:
 def test_import_gamfit_does_not_load_research_modules_or_matplotlib() -> None:
     code = (
         "import sys, gamfit\n"
-        "heavy = ['gamfit._select_topology', 'gamfit.plot', 'matplotlib', 'torch']\n"
+        "heavy = ['gamfit.topology', 'matplotlib', 'torch']\n"
         "print(','.join(m for m in heavy if m in sys.modules))\n"
     )
     out = subprocess.run(
@@ -168,18 +149,10 @@ def test_every_module_imports_first_in_a_fresh_interpreter() -> None:
     assert not failures
 
 
-def test_plot_is_a_submodule_that_imports_without_matplotlib(monkeypatch: typing.Any) -> None:
-    for name in [m for m in sys.modules if m == "matplotlib" or m.startswith("matplotlib.")]:
-        monkeypatch.delitem(sys.modules, name)
+def test_a_plot_without_matplotlib_names_the_extra(monkeypatch: typing.Any) -> None:
     monkeypatch.setitem(sys.modules, "matplotlib", None)
-    monkeypatch.delitem(sys.modules, "gamfit.plot", raising=False)
-    monkeypatch.delattr(gamfit, "plot", raising=False)
-
-    plot = importlib.import_module("gamfit.plot")
-    assert set(plot.__all__) == {"model", "trace"}
-
     model = gamfit.fit({"x": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], "y": [0.1, 0.9, 2.1, 2.9, 4.2, 5.0]}, "y ~ x")
     with pytest.raises(ImportError, match=r"pip install 'gamfit\[plot\]'"):
-        plot.model(model, {"x": [0.0, 1.0], "y": [0.0, 1.0]})
-    with pytest.raises(ImportError, match=r"pip install 'gamfit\[plot\]'"):
         model.plot({"x": [0.0, 1.0], "y": [0.0, 1.0]})
+    with pytest.raises(ImportError, match=r"pip install 'gamfit\[plot\]'"):
+        model.plot_terms()

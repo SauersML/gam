@@ -423,7 +423,7 @@ pub fn symmetric_extreme_lanczos_eigenpairs(
             for _ in 0..2 {
                 for qi in &basis {
                     let projection = -dot(&w, qi);
-                    crate::faer_ndarray::fma_axpy_into(projection, qi, &mut w);
+                    crate::products::fma_axpy_into(projection, qi, &mut w);
                 }
             }
         }
@@ -507,36 +507,9 @@ pub fn symmetric_extreme_lanczos_eigenpairs(
     ))
 }
 
-pub fn symmetric_lanczos_log_quadrature(
-    eigenpairs: &SymmetricLanczosEigenpairs,
-    spd_context: &str,
-) -> Result<f64, String> {
-    let k = eigenpairs.eigenvalues.len();
-    if eigenpairs.eigenvectors.nrows() == 0 || eigenpairs.eigenvectors.ncols() != k {
-        return Err(format!(
-            "{spd_context}: Lanczos eigenvector shape mismatch: got ({}, {}), expected first row and {k} columns",
-            eigenpairs.eigenvectors.nrows(),
-            eigenpairs.eigenvectors.ncols(),
-        ));
-    }
-    let mut quad = 0.0_f64;
-    for j in 0..k {
-        let theta = eigenpairs.eigenvalues[j];
-        if !theta.is_finite() || theta <= 0.0 {
-            return Err(format!(
-                "{spd_context}: expected positive finite Ritz value {j}, got {theta:.3e}"
-            ));
-        }
-        let weight = eigenpairs.eigenvectors[[0, j]] * eigenpairs.eigenvectors[[0, j]];
-        quad += weight * theta.ln();
-    }
-    Ok(quad)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
 
     fn no_reortho() -> SymmetricLanczosOptions {
         SymmetricLanczosOptions {
@@ -545,57 +518,6 @@ mod tests {
             local_reorthogonalize: false,
             full_reorthogonalize: false,
         }
-    }
-
-    // ── symmetric_lanczos_log_quadrature ─────────────────────────────────────
-
-    #[test]
-    fn log_quadrature_empty_eigenvectors_is_error() {
-        let ep = SymmetricLanczosEigenpairs {
-            eigenvalues: array![1.0],
-            eigenvectors: ndarray::Array2::zeros((0, 1)),
-            original_eigenvectors: None,
-            residual_norm: 0.0,
-        };
-        assert!(symmetric_lanczos_log_quadrature(&ep, "ctx").is_err());
-    }
-
-    #[test]
-    fn log_quadrature_non_positive_eigenvalue_is_error() {
-        let ep = SymmetricLanczosEigenpairs {
-            eigenvalues: array![0.0],
-            eigenvectors: array![[1.0]],
-            original_eigenvectors: None,
-            residual_norm: 0.0,
-        };
-        let err = symmetric_lanczos_log_quadrature(&ep, "myctx").unwrap_err();
-        assert!(err.contains("myctx"), "error should mention context: {err}");
-    }
-
-    #[test]
-    fn log_quadrature_single_eigenvalue_at_e_gives_one() {
-        let ep = SymmetricLanczosEigenpairs {
-            eigenvalues: array![std::f64::consts::E],
-            eigenvectors: array![[1.0]],
-            original_eigenvectors: None,
-            residual_norm: 0.0,
-        };
-        let result = symmetric_lanczos_log_quadrature(&ep, "ctx").unwrap();
-        assert!((result - 1.0).abs() < 1e-14);
-    }
-
-    #[test]
-    fn log_quadrature_two_eigenvalues_weighted_sum() {
-        // weights 0.5² each, eigenvalues 2 and 8 → 0.25*(ln2 + ln8) = 0.25*4*ln2 = ln2
-        let ep = SymmetricLanczosEigenpairs {
-            eigenvalues: array![2.0, 8.0],
-            eigenvectors: array![[0.5, 0.5]],
-            original_eigenvectors: None,
-            residual_norm: 0.0,
-        };
-        let result = symmetric_lanczos_log_quadrature(&ep, "ctx").unwrap();
-        let expected = 0.25 * (2.0_f64.ln() + 8.0_f64.ln());
-        assert!((result - expected).abs() < 1e-14);
     }
 
     // ── symmetric_lanczos_eigenpairs — validation ─────────────────────────────

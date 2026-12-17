@@ -32,9 +32,8 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CholeskyGuard {
     /// Read the matrix as-is: no up-front scan of the input entries, and a pivot
-    /// is rejected unless the accumulated diagonal value is `> 0.0`. That is the
-    /// device kernel's own test (`!(diag > 0.0)` in `arrow_schur_nvrtc`), so a
-    /// `NaN` accumulator is refused here exactly as it is on the device. Every
+    /// is rejected unless the accumulated diagonal value is `> 0.0`, so a `NaN`
+    /// accumulator is refused. Every
     /// non-finite lower-triangle entry reaches some pivot as `NaN` or `-inf`, so
     /// none of them can yield a factor; only a `+inf` diagonal is admitted.
     NonnegativePivot,
@@ -125,51 +124,6 @@ pub fn back_substitution_lower_transpose<'l, 'y>(
     y: impl Into<ArrayView1<'y, f64>>,
 ) -> Array1<f64> {
     back_kernel(l.into(), y.into())
-}
-
-/// Back-substitution against `Lᵀ x = rhs` into a caller-provided buffer, with a
-/// rank-deficient-pivot guard: rows whose diagonal is inside the factorization's
-/// rounding band, `|L[i,i]| <= p·ε·max_j |L[j,j]|`, set `x[i] = 0` rather than
-/// dividing.
-///
-/// This is the Gaussian-draw form used by the precision-matrix samplers. For
-/// `Q = L Lᵀ`, a draw `x ~ N(0, Q⁻¹)` is obtained from `z ~ N(0, I)` via
-/// `x = L^{-T} z`, i.e. solving `Lᵀ x = z` by back-substitution. Using a
-/// forward solve (`L x = z`) instead would produce `Var(x) = L⁻¹ L^{-T}`,
-/// which equals `Q⁻¹` only when `L` is symmetric — wrong in general.
-///
-/// Unlike [`back_substitution_lower_transpose`], the near-zero-diagonal guard is
-/// retained here because the sampler tolerates rank-deficient conditional
-/// precisions by zeroing the corresponding draw component instead of emitting a
-/// non-finite value.
-pub fn back_substitution_lower_transpose_guarded_into(
-    l: &Array2<f64>,
-    rhs: &Array1<f64>,
-    out: &mut Array1<f64>,
-) {
-    let p = rhs.len();
-    assert_eq!(l.nrows(), p);
-    assert_eq!(l.ncols(), p);
-    assert_eq!(out.len(), p);
-    // A pivot inside the factorization's rounding band is a rank-deficient
-    // direction: its draw component is zero, never a quotient of noise.
-    let pivot_scale = (0..p).fold(0.0_f64, |acc, i| acc.max(l[[i, i]].abs()));
-    let resolvable_pivot = p as f64 * f64::EPSILON * pivot_scale;
-    // Solve Lᵀ x = rhs from the bottom row up. Row i of Lᵀ has nonzeros
-    // at columns j ≥ i (= column i of L at rows j ≥ i), so
-    //   rhs[i] = L[i,i] · x[i] + Σ_{j>i} L[j,i] · x[j].
-    for i in (0..p).rev() {
-        let mut v = rhs[i];
-        for j in (i + 1)..p {
-            v -= l[[j, i]] * out[j];
-        }
-        let d = l[[i, i]];
-        out[i] = if d.abs() > resolvable_pivot {
-            v / d
-        } else {
-            0.0
-        };
-    }
 }
 
 /// Solve `A x = b` where `A = L Lᵀ` and `L` is the lower Cholesky factor.

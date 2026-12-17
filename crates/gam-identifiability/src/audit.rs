@@ -4,8 +4,8 @@
 //! resolve it, or a penalty does where they do not. The rows are read through
 //! their QR factor and not through `JᵀJ`: the Gram squares the singular values,
 //! so a calendar year beside its square would count as redundant although every
-//! row tells the two apart. [`Information`] holds that factor and the
-//! penalties, and every verdict is read off its [`Relations`]: the rank, the
+//! row tells the two apart. `Information` holds that factor and the
+//! penalties, and every verdict is read off its `Relations`: the rank, the
 //! columns that yield, and whether to refuse.
 //!
 //! For a null vector `v`, `β` and `β + t·v` give every row the same predictor
@@ -25,13 +25,13 @@ use faer::Side;
 use gam_linalg::decompose::{QrMode, qr};
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::roundoff::{
-    factor_rank_partition, factor_singular_band, resolved_eigenvalue_band,
+    FactorRankPartition, factor_rank_partition, factor_singular_band, resolved_eigenvalue_band,
     symmetric_spectrum_rounding_band_at_dim,
 };
 use gam_problem::{
     CustomFamilyError, FamilyLinearizationState, JointPenaltySpec, ParameterBlockSpec,
 };
-use ndarray::{Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 pub use gam_problem::{BlockIdentity, DroppedColumn, IdentifiabilityAudit};
@@ -59,6 +59,10 @@ pub(crate) struct Information {
 struct Relations {
     /// An orthonormal basis of them, one per column.
     basis: Array2<f64>,
+    /// The weight each column can get from resolved directions alone in a unit vector
+    /// that counts as unresolved. Only a column with more belongs to a relation, and
+    /// when it yields the others are resolved.
+    reach: Array1<f64>,
     /// How far a neighbouring resolved direction can lean into `basis`: the
     /// rounding of the decomposition over the gap to that direction. A smaller
     /// weight in a relation says nothing.
@@ -67,12 +71,21 @@ struct Relations {
     rounding: f64,
 }
 
+/// Whose precision a direction of the rows has to exceed.
+#[derive(Clone, Copy)]
+pub(crate) enum Precision {
+    /// The rows themselves tell it from zero.
+    Rows,
+    /// Their curvature does, so a step can move along it.
+    Solver,
+}
+
 pub(crate) struct Verdict {
     pub(crate) audit: IdentifiabilityAudit,
     /// Joint columns that yield, ascending.
     pub(crate) yielding: Vec<usize>,
-    /// Whether a column yields that the rows tell from the others.
-    pub(crate) loses_a_column: bool,
+    /// Those of them that the rows tell from the others, ascending.
+    pub(crate) told_apart: Vec<usize>,
 }
 
 impl Information {
@@ -207,25 +220,36 @@ impl Information {
         self.factor.ncols()
     }
 
-    fn relations(&self, columns: &[usize]) -> Result<Relations, CustomFamilyError> {
-        let width = columns.len();
+    /// The singular values and directions of the rows on `columns`.
+    fn rows_on(&self, columns: &[usize]) -> Result<FactorRankPartition, CustomFamilyError> {
         // The factor stands for every row, so it is resolved as the whole
         // Jacobian is and not as a matrix of its own size.
+        let width = columns.len();
         let formation = factor_singular_band(
             self.outputs * self.observations,
             width,
             (width as f64).sqrt(),
         );
-        let data = factor_rank_partition(&self.factor.select(Axis(1), columns), formation)
-            .map_err(undecided)?;
-        // An eigenvalue `σ²` of the curvature is resolved to `√p·ε` of the largest.
-        let largest = data.singular_values.first().copied().unwrap_or(0.0);
-        let solvable = data.band.max(largest * ((width as f64).sqrt() * f64::EPSILON).sqrt());
-        let rank = data.singular_values.partition_point(|&value| value > solvable);
+        factor_rank_partition(&self.factor.select(Axis(1), columns), formation).map_err(undecided)
+    }
+
+    fn relations(
+        &self,
+        columns: &[usize],
+        precision: Precision,
+    ) -> Result<Relations, CustomFamilyError> {
+        let width = columns.len();
+        let data = self.rows_on(columns)?;
+        let limit = match precision {
+            Precision::Rows => data.band,
+            Precision::Solver => solver_limit(&data),
+        };
+        let rank = data.singular_values.partition_point(|&value| value > limit);
         let free = data.right_vectors.slice(s![rank.., ..]).t().to_owned();
         if free.is_empty() {
             return Ok(Relations {
                 basis: free,
+                reach: Array1::zeros(width),
                 resolution: 0.0,
                 rounding: data.band,
             });
@@ -248,20 +272,59 @@ impl Information {
         );
         let null: Vec<usize> =
             (0..curvatures.len()).filter(|&index| curvatures[index] <= band).collect();
-        let softest = curvatures
-            .iter()
-            .filter(|&&curvature| curvature > band)
-            .fold(f64::INFINITY, |softest, &curvature| softest.min(curvature));
+        // A combination `Σ c_k·v_k` of resolved directions that the rows see at most as
+        // `limit` has `Σ σ_k²·c_k² ≤ limit²`, which bounds each of its weights. The
+        // curvature of a penalty stands for `σ²`.
+        let mut reach = Array1::<f64>::zeros(width);
+        for (value, direction) in
+            data.singular_values[..rank].iter().zip(data.right_vectors.rows())
+        {
+            reach.scaled_add((limit / value).powi(2), &direction.mapv(|weight| weight * weight));
+        }
+        let mut softest = f64::INFINITY;
+        for (&curvature, direction) in curvatures.iter().zip(directions.columns()) {
+            if curvature > band {
+                softest = softest.min(curvature);
+                let direction = free.dot(&direction);
+                reach.scaled_add(band / curvature, &direction.mapv(|weight| weight * weight));
+            }
+        }
         Ok(Relations {
             basis: free.dot(&directions.select(Axis(1), &null)),
+            reach: reach.mapv(f64::sqrt),
             resolution: (band / softest).max(lean),
             rounding: data.band,
         })
     }
 
-    /// Identified directions among `columns` alone.
-    pub(crate) fn rank_of(&self, columns: &[usize]) -> Result<usize, CustomFamilyError> {
-        Ok(columns.len() - self.relations(columns)?.basis.ncols())
+    /// How many directions of the columns `kept` the rows or a penalty tell apart, and
+    /// how many a step could resolve that only `dropped` columns have.
+    pub(crate) fn identified_by(
+        &self,
+        kept: &[usize],
+        dropped: &[usize],
+    ) -> Result<(usize, usize), CustomFamilyError> {
+        let identified = kept.len() - self.relations(kept, Precision::Rows)?.basis.ncols();
+        if dropped.is_empty() {
+            return Ok((identified, 0));
+        }
+        let data = self.rows_on(kept)?;
+        let rank = data.singular_values.partition_point(|&value| value > data.band);
+        let mut span = self
+            .factor
+            .select(Axis(1), kept)
+            .dot(&data.right_vectors.slice(s![..rank, ..]).t());
+        for (mut direction, &size) in span.columns_mut().into_iter().zip(&data.singular_values) {
+            direction /= size;
+        }
+        // Below the span, the triangle holds what the dropped columns have outside it.
+        let both = concatenate![Axis(1), span, self.factor.select(Axis(1), dropped)];
+        let triangle = qr(both.view(), QrMode::R).map_err(undecided)?.r;
+        let rest = triangle.slice(s![rank.., rank..]).to_owned();
+        let limit = solver_limit(&data);
+        let sizes = factor_rank_partition(&rest, 0.0).map_err(undecided)?.singular_values;
+        let unseen = sizes.iter().filter(|&&size| size > limit).count();
+        Ok((identified, unseen))
     }
 
     /// Which columns yield, and whether the model decides that.
@@ -273,13 +336,14 @@ impl Information {
         let every_column: Vec<usize> = (0..width).collect();
         let Relations {
             basis: mut relations,
+            reach,
             resolution,
             rounding,
-        } = self.relations(&every_column)?;
+        } = self.relations(&every_column, Precision::Solver)?;
         let block_of: Vec<usize> = (0..width).map(|column| locate(&self.offsets, column).0).collect();
         let priority: Vec<u8> =
             block_of.iter().map(|&block| specs[block].gauge_priority).collect();
-        let solved = solve_for_lowest_priority(&mut relations, &priority, resolution);
+        let solved = solve_for_lowest_priority(&mut relations, &priority, reach.view());
 
         let name = |column: usize| {
             let block = block_of[column];
@@ -287,15 +351,20 @@ impl Information {
         };
         let mut dropped: Vec<(usize, DroppedColumn)> = Vec::with_capacity(solved.len());
         let mut refusals: Vec<String> = Vec::new();
-        let mut loses_a_column = false;
+        let mut near_copies: Vec<usize> = Vec::new();
         for (index, &column) in solved.iter().enumerate() {
             let relation = relations.column(index);
-            let partners = partners(relation, column, resolution);
             let block = block_of[column];
             let predictor = self.factor.dot(&relation);
             let told_apart =
                 predictor.dot(&predictor) > 4.0 * rounding * rounding * relation.dot(&relation);
-            loses_a_column |= told_apart;
+            if told_apart {
+                near_copies.push(column);
+            }
+            // An exact relation holds to the rounding, a near one only to the reach.
+            let partners = partners(relation, column, |other| {
+                if told_apart { reach[other].max(resolution) } else { resolution }
+            });
             let reason = if partners.is_empty() {
                 format!("{} moves no predictor and no penalty", name(column))
             } else {
@@ -346,6 +415,7 @@ impl Information {
             ));
         }
         dropped.sort_by_key(|&(column, _)| column);
+        near_copies.sort_unstable();
         let (yielding, dropped_columns): (Vec<usize>, Vec<DroppedColumn>) =
             dropped.into_iter().unzip();
         let blocks = specs
@@ -384,7 +454,7 @@ impl Information {
                 summary,
             },
             yielding,
-            loses_a_column,
+            told_apart: near_copies,
         })
     }
 }
@@ -399,6 +469,14 @@ pub fn audit_identifiability(
         probit_frailty_scale: 1.0,
     };
     Ok(Information::assemble(specs, &[], &origin)?.verdict(specs)?.audit)
+}
+
+/// The singular value below which a direction is lost in the curvature, whose
+/// eigenvalues `σ²` are resolved to `√p·ε` of the largest.
+fn solver_limit(data: &FactorRankPartition) -> f64 {
+    let largest = data.singular_values.first().copied().unwrap_or(0.0);
+    let resolved = (data.singular_values.len() as f64).sqrt() * f64::EPSILON;
+    data.band.max(largest * resolved.sqrt())
 }
 
 fn undecided(error: impl std::fmt::Display) -> CustomFamilyError {
@@ -457,13 +535,13 @@ fn block_rows(
 /// Column-reduce the null basis `relations` until column `t` reads as "column
 /// `solved[t]` is a combination of the columns that stay", and return `solved`.
 ///
-/// Every pivot comes from the lowest priority that still enters a relation, so
+/// Every pivot comes from the lowest priority with a weight beyond its `reach`, so
 /// the columns that stay have the highest priorities any identified set can have.
 /// Within a priority the largest weight yields, and the later column on a tie.
 fn solve_for_lowest_priority(
     relations: &mut Array2<f64>,
     priority: &[u8],
-    resolution: f64,
+    reach: ArrayView1<'_, f64>,
 ) -> Vec<usize> {
     let nullity = relations.ncols();
     let mut tiers = priority.to_vec();
@@ -476,16 +554,22 @@ fn solve_for_lowest_priority(
             relation /= norm;
         }
         let mut pivot = (0.0_f64, 0, step);
-        for &tier in &tiers {
-            for row in (0..priority.len()).rev().filter(|&row| priority[row] == tier) {
+        // Without a weight beyond its reach, the largest of all yields.
+        for tier in tiers.iter().copied().map(Some).chain([None]) {
+            for row in (0..priority.len()).rev() {
+                let floor = match tier {
+                    Some(tier) if tier != priority[row] => continue,
+                    Some(_) => reach[row],
+                    None => 0.0,
+                };
                 for column in step..nullity {
                     let weight = relations[[row, column]].abs();
-                    if weight > pivot.0 * (1.0 + f64::EPSILON.sqrt()) {
+                    if weight > floor && weight > pivot.0 * (1.0 + f64::EPSILON.sqrt()) {
                         pivot = (weight, row, column);
                     }
                 }
             }
-            if pivot.0 > resolution {
+            if pivot.0 > 0.0 {
                 break;
             }
         }
@@ -507,10 +591,14 @@ fn solve_for_lowest_priority(
 }
 
 /// The columns that reproduce `column` in its solved `relation`, largest first.
-fn partners(relation: ArrayView1<'_, f64>, column: usize, resolution: f64) -> Vec<usize> {
+fn partners(
+    relation: ArrayView1<'_, f64>,
+    column: usize,
+    floor: impl Fn(usize) -> f64,
+) -> Vec<usize> {
     let largest = relation.iter().fold(0.0_f64, |size, weight| size.max(weight.abs()));
     let mut partners: Vec<usize> = (0..relation.len())
-        .filter(|&other| other != column && relation[other].abs() > resolution * largest)
+        .filter(|&other| other != column && relation[other].abs() > floor(other) * largest)
         .collect();
     partners.sort_by(|&a, &b| relation[b].abs().total_cmp(&relation[a].abs()));
     partners
@@ -521,7 +609,7 @@ mod tests {
     use super::*;
     use gam_problem::test_support::{spec_from_dense, spec_from_dense_with_priority};
     use gam_problem::{AdditiveBlockJacobian, PenaltyMatrix};
-    use ndarray::{Array1, array};
+    use ndarray::array;
     use std::sync::Arc;
 
     /// Legendre polynomials on a uniform grid: mutually near-orthogonal, so the
@@ -627,12 +715,29 @@ mod tests {
         assert_clean(&[spec_from_dense("year", powers(2010.0))]);
     }
 
+    /// A column and its single-precision copy differ below the solver's limit, and
+    /// any other column leans into that relation by as much. One of the two yields.
+    #[test]
+    fn a_near_copy_does_not_cost_an_unrelated_column() {
+        let x = legendre(300, &[0, 1, 5]);
+        let single = x.column(1).mapv(|value| f64::from(value as f32));
+        let curve = ndarray::stack![Axis(1), x.column(0), x.column(1), single];
+        let audit = audit_identifiability(&[
+            spec_from_dense_with_priority("curve", curve, 150),
+            spec_from_dense_with_priority("other", x.slice(s![.., 2..]).to_owned(), 120),
+        ])
+        .expect("audit");
+        assert!(!audit.fatal, "{}", audit.summary);
+        assert!(matches!(drops(&audit)[..], [("curve", 1 | 2)]), "{}", audit.summary);
+        assert!(!audit.summary.contains("'other'"), "{}", audit.summary);
+    }
+
     /// Two nearly equal columns lean into the relation of an exact alias beside
     /// them. Neither is part of it, whatever their priority.
     #[test]
     fn a_nearly_redundant_column_does_not_yield_for_an_exact_alias() {
         let x = legendre(500, &[1, 2, 3]);
-        for closeness in [1e-3, 1e-5, 1e-7] {
+        for closeness in [1e-3, 1e-5, 1e-7, 6e-8] {
             let near = &x.column(1) + &(closeness * &x.column(2));
             let pair = ndarray::stack![Axis(1), x.column(1), near];
             let audit = audit_identifiability(&[
@@ -644,6 +749,24 @@ mod tests {
             assert_eq!(drops(&audit), vec![("copy", 0)], "{closeness:e}: {}", audit.summary);
             assert!(!audit.fatal, "{closeness:e}: {}", audit.summary);
         }
+    }
+
+    /// The nearly equal columns' own weights are uncertain by about a half, and the exact alias's
+    /// by nothing. So its lowest priority yields, however small its weight is.
+    #[test]
+    fn a_small_weight_in_an_exact_alias_counts_beside_a_near_copy() {
+        let x = legendre(500, &[1, 2, 3, 4]);
+        let near = &x.column(1) + &(6e-8_f64 * &x.column(2));
+        let sum = &x.column(0) + &(0.02_f64 * &x.column(3));
+        let audit = audit_identifiability(&[
+            spec_from_dense_with_priority("owner", x.slice(s![.., ..1]).to_owned(), 200),
+            spec_from_dense_with_priority("sum", sum.insert_axis(Axis(1)), 150),
+            spec_from_dense_with_priority("third", x.slice(s![.., 3..]).to_owned(), 100),
+            spec_from_dense_with_priority("pair", ndarray::stack![Axis(1), x.column(1), near], 60),
+        ])
+        .expect("audit");
+        assert_eq!(drops(&audit), vec![("third", 0)], "{}", audit.summary);
+        assert!(!audit.fatal, "{}", audit.summary);
     }
 
     #[test]

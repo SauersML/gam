@@ -20,7 +20,7 @@ Root cause (``crates/gam-pyffi/src/lib.rs``): ``dataset_with_model_schema``
 (the single ingestion point for every predict variant) and ``schema_check``
 passed the *full* prediction frame to ``encode_recordswith_schema``, which
 strict-validates any column that exists in the saved schema. The fix projects
-the frame onto ``prediction_consumable_columns(model)`` first, so columns the
+the frame onto the columns that a prediction reads first, so columns the
 model does not reference are dropped before encoding — mirroring
 mgcv / glm / scikit-learn ``Pipeline`` semantics, where extra columns are
 ignored.
@@ -202,3 +202,22 @@ def test_by_smooth_grouping_column_is_not_dropped() -> None:
     with pytest.raises(Exception) as excinfo:
         model.predict(pd.DataFrame({"x": grid_x}))
     assert "w" in str(excinfo.value)
+
+
+def test_a_column_of_dates_the_formula_never_names_blocks_nothing() -> None:
+    df = _make_frame(seed=5)
+    dated = df.assign(when=pd.date_range("2024-01-01", periods=len(df)))
+
+    model = gamfit.fit(dated, "y ~ s(x)")
+
+    np.testing.assert_array_equal(_mean(model.predict(dated)), _mean(model.predict(df)))
+    assert model.check(dated).ok
+    assert model.residuals(dated).shape == (len(df),)
+    draws = model.sample(dated, samples=4, seed=1)
+    assert draws.predict(dated)["posterior_mean"].shape == (len(df),)
+
+
+def test_an_intercept_only_model_counts_the_rows_of_any_table() -> None:
+    df = _make_frame(seed=6)
+    model = gamfit.fit(df, "y ~ 1")
+    assert _mean(model.predict(df[["x"]])).shape == (len(df),)

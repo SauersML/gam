@@ -9,36 +9,66 @@ use gam_math::special::{
     xlogy,
 };
 
-#[inline]
-fn binomial_log_probabilities(mu: f64) -> Option<(f64, f64)> {
-    if mu.is_finite() && mu > 0.0 && mu < 1.0 {
-        Some((mu.ln(), (-mu).ln_1p()))
-    } else {
-        None
+/// Bernoulli log-probabilities and negative-log-likelihood score for a link with
+/// no log-space route, from its mean and complement. Only a side the response
+/// reads has to be representable: a success at `μ = 1` is a row of zero deviance.
+fn mean_binomial_geometry(
+    row: usize,
+    y: f64,
+    eta: f64,
+    inverse_link: &InverseLink,
+) -> Result<(f64, f64, f64), EstimationError> {
+    let refused = |value: f64| {
+        EstimationError::pirls_row_geometry_unrepresentable(
+            row,
+            "inverse-link value/derivative",
+            eta,
+            value,
+        )
+    };
+    let (mu, d1) = crate::mixture_link::inverse_link_mu_d1_for_inverse_link(inverse_link, eta)
+        .map_err(|_| refused(eta))?;
+    let complement =
+        crate::mixture_link::inverse_link_complement_for_inverse_link(inverse_link, eta, mu);
+    if !(d1.is_finite() && d1 >= 0.0 && (y == 0.0 || mu > 0.0) && (y == 1.0 || complement > 0.0)) {
+        return Err(refused(mu));
     }
+    let side = |coefficient: f64, probability: f64| {
+        if coefficient == 0.0 { 0.0 } else { coefficient * (d1 / probability) }
+    };
+    let score = side(1.0 - y, complement) - side(y, mu);
+    // The smaller of the pair carries the full relative precision.
+    let (log_mu, log_complement) = if mu < 0.5 {
+        (mu.ln(), (-mu).ln_1p())
+    } else {
+        ((-complement).ln_1p(), complement.ln())
+    };
+    Ok((log_mu, log_complement, score))
 }
 
 const HALF_LOG_2PI: f64 = 0.918_938_533_204_672_7;
 
 /// Stable Bernoulli log-probabilities and negative-log-likelihood score for
-/// the standard probit link.
+/// the standard probit link. A side whose response coefficient is zero is not
+/// read by any caller and is returned as zero.
 #[inline]
 fn probit_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
-    let (log_mu, dlog_mu) = gam_math::probability::signed_probit_logcdf_and_mills_ratio(eta);
-    let (log_one_minus_mu, dlog_survival_at_neg_eta) =
-        gam_math::probability::signed_probit_logcdf_and_mills_ratio(-eta);
-    let negative_score = if y == 1.0 {
-        -dlog_mu
-    } else if y == 0.0 {
-        dlog_survival_at_neg_eta
-    } else {
-        (1.0 - y) * dlog_survival_at_neg_eta - y * dlog_mu
+    let side = |coefficient: f64, argument: f64| {
+        if coefficient == 0.0 {
+            (0.0, 0.0)
+        } else {
+            gam_math::probability::signed_probit_logcdf_and_mills_ratio(argument)
+        }
     };
-    (log_mu, log_one_minus_mu, negative_score)
+    let (log_mu, dlog_mu) = side(y, eta);
+    let (log_one_minus_mu, dlog_survival_at_neg_eta) = side(1.0 - y, -eta);
+    (
+        log_mu,
+        log_one_minus_mu,
+        (1.0 - y) * dlog_survival_at_neg_eta - y * dlog_mu,
+    )
 }
 
-/// Stable Bernoulli log-probabilities and negative-log-likelihood score for
-/// the complementary-log-log link.
 /// Stable Bernoulli log-probabilities and negative-log-likelihood score for the
 /// sinh-arcsinh (SAS) link, from its latent probit argument.
 ///
@@ -92,6 +122,8 @@ fn beta_logistic_binomial_geometry(
     (log_mu, log_one_minus_mu, negative_score)
 }
 
+/// Stable Bernoulli log-probabilities and negative-log-likelihood score for
+/// the complementary-log-log link.
 #[inline]
 fn cloglog_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
     let t = eta.exp();
@@ -199,21 +231,9 @@ fn finite_signed_from_log(
     }
 }
 
-/// A directly-computed half-deviance, or `None` when it is not representable.
-///
-/// The half-deviance branches assemble their value in log space and hand it to
-/// [`finite_signed_from_log`], which exponentiates. That is the right shape when
-/// an intermediate would overflow, and the wrong one when it would not:
-/// `exp(ln x)` does not round-trip, and at the top of the f64 range the two
-/// roundings cost up to ~1.4e-14 relative — six times the 2e-15 bound the
-/// extreme-value contracts hold these channels to. Families that can name their
-/// half-deviance as a plain product of finite factors compute it and pass it
-/// here first.
-///
-/// On every branch that uses this, the exact value is strictly positive, so a
-/// non-finite or zero product means an overflowing intermediate or an
-/// underflowing weight — precisely the case the log assembly exists for, and
-/// the caller falls back to it.
+/// A half-deviance formed as a plain product, or `None` where the product
+/// overflowed or its weight underflowed and the caller must assemble it in log
+/// space. The exact value is strictly positive on every branch that uses this.
 fn representable_half(direct: f64) -> Option<f64> {
     (direct.is_finite() && direct > 0.0).then_some(direct)
 }
@@ -461,6 +481,20 @@ pub(crate) fn logit_probability_pair(eta: f64) -> (f64, f64) {
     }
 }
 
+/// `KL(y ‖ μ)` of a proportion `0 < y < 1`.
+///
+/// Entropy less cross-entropy rounds below zero where `μ` is close to `y`, the
+/// optimum of a saturated row. The two Poisson divergences sum to the same value,
+/// since `μ + (1 − μ) = 1`, and neither can be negative. The logs are read where
+/// a probability underflows.
+fn proportion_half_deviance_unit(y: f64, log_mu: f64, log_one_minus_mu: f64) -> f64 {
+    let (mu, one_minus_mu) = (log_mu.exp(), log_one_minus_mu.exp());
+    if mu > 0.0 && one_minus_mu > 0.0 {
+        return bd0(y, mu) + bd0(1.0 - y, one_minus_mu);
+    }
+    y * (y.ln() - log_mu) + (1.0 - y) * ((-y).ln_1p() - log_one_minus_mu)
+}
+
 #[inline]
 fn logit_half_deviance_unit(y: f64, eta: f64, mu: f64, one_minus_mu: f64) -> f64 {
     if mu > 0.0 && one_minus_mu > 0.0 {
@@ -510,8 +544,8 @@ fn beta_log_normalizer_from_log_shapes(log_a: f64, log_b: f64, log_phi: f64) -> 
 /// then measured its 1e-12 non-increase guard against that noise, refused
 /// steps that cut the gradient 500-fold, and every beta fit whose precision
 /// refresh reached a large φ was refused at assembly as
-/// `StalledAtValidMinimum` (measured on both `beta_regression_reml_nonfinite`
-/// fixtures at φ ≈ 2.8e5 and 1.5e5).
+/// `StalledAtValidMinimum` (measured at φ ≈ 2.8e5 and 1.5e5 on the two samples of
+/// `a_rising_proportion_is_not_two_separated_classes_499`).
 ///
 /// Writing `δ = a − a_s` (so `b − b_s = −δ`), `lnΓ(a) − lnΓ(a_s)` in Stirling
 /// form is `δ·ln a_s + (a − ½)·ln1p(δ/a_s) − δ + C(a) − C(a_s)`; the same for
@@ -601,114 +635,6 @@ pub(crate) fn beta_fitted_loglikelihood_unit_from_eta(
     )
 }
 
-/// Half-deviance and `∂(half-deviance)/∂η` of one row under a reciprocal-power
-/// link `μ = η^(−a)` (the inverse link `a = 1`, the inverse-squared link
-/// `a = ½`).
-///
-/// Every quantity is assembled in log space from `ln μ = −a ln η`, so the row
-/// stays representable when `μ` itself would overflow or underflow. The score is
-/// the exponential-dispersion identity `w (μ − y) μ′ / V(μ)` with
-/// `μ′ = −a μ / η`. The link is only defined on `η > 0`; outside it the jet
-/// reports [`EstimationError::InverseLinkDomainViolation`], which the inner
-/// solver treats as an infeasible trial step and damps (step-halving to
-/// feasibility) instead of projecting `η`.
-fn reciprocal_link_edm_row(
-    row: usize,
-    family: PowerVarianceEdm,
-    link: StandardLink,
-    exponent: f64,
-    y: f64,
-    eta: f64,
-    log_weight: f64,
-) -> Result<(f64, f64), EstimationError> {
-    require_reciprocal_link_domain(link, eta)?;
-    let log_eta = eta.ln();
-    let log_mu = -exponent * log_eta;
-    let log_score_link = exponent.ln() - log_eta;
-    match family {
-        PowerVarianceEdm::Gaussian => {
-            if !y.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Gaussian response", eta, y));
-            }
-            let mu = log_mu.exp();
-            if !mu.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Gaussian mean", eta, mu));
-            }
-            let (sign, log_abs_residual) = signed_log_difference(y, mu);
-            let half = finite_signed_from_log(
-                row,
-                "Gaussian half-deviance",
-                eta,
-                1.0,
-                log_weight + 2.0 * log_abs_residual - std::f64::consts::LN_2,
-            )?;
-            // w (μ − y) μ′ = w a μ (y − μ) / η.
-            let score = finite_signed_from_log(
-                row,
-                "Gaussian eta score",
-                eta,
-                sign,
-                log_weight + log_score_link + log_mu + log_abs_residual,
-            )?;
-            Ok((half, score))
-        }
-        PowerVarianceEdm::Gamma => {
-            if !(y.is_finite() && y > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Gamma response", eta, y));
-            }
-            let log_r = y.ln() - log_mu;
-            let half = finite_signed_from_log(
-                row,
-                "Gamma half-deviance",
-                eta,
-                1.0,
-                log_weight + log_gamma_ratio_deviance(log_r),
-            )?;
-            // w (μ − y) μ′ / μ² = w a (r − 1) / η.
-            let score_sign = if log_r > 0.0 { 1.0 } else { -1.0 };
-            let score = finite_signed_from_log(
-                row,
-                "Gamma eta score",
-                eta,
-                score_sign,
-                log_weight + log_score_link + log_abs_one_minus_exp(log_r),
-            )?;
-            Ok((half, score))
-        }
-        PowerVarianceEdm::InverseGaussian => {
-            if !(y.is_finite() && y > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "inverse-Gaussian response",
-                    eta,
-                    y,
-                ));
-            }
-            let log_y = y.ln();
-            let (sign, log_abs_residual) = signed_log_exp_difference(log_y, log_mu);
-            let half = finite_signed_from_log(
-                row,
-                "inverse-Gaussian half-deviance",
-                eta,
-                1.0,
-                log_weight + 2.0 * log_abs_residual
-                    - std::f64::consts::LN_2
-                    - log_y
-                    - 2.0 * log_mu,
-            )?;
-            // w (μ − y) μ′ / μ³ = w a (y − μ) / (η μ²).
-            let score = finite_signed_from_log(
-                row,
-                "inverse-Gaussian eta score",
-                eta,
-                sign,
-                log_weight + log_score_link + log_abs_residual - 2.0 * log_mu,
-            )?;
-            Ok((half, score))
-        }
-    }
-}
-
 /// The `eta`-independent factors of one row's likelihood measure: the prior
 /// weight, the log-measure scale, and the weight `w·e^{scale}` and log weight
 /// `ln w + scale` every family branch of the row oracle is assembled from.
@@ -737,6 +663,29 @@ impl DevianceRowMeasure {
             weight: prior_weight * log_measure_scale.exp(),
             log_weight: prior_weight.ln() + log_measure_scale,
         }
+    }
+
+    /// `weight · unit`, by the plain product where it is representable and in log
+    /// space where it overflows or underflows to zero. `exp(ln x)` does not
+    /// round-trip: at the top of the f64 range its roundings cost up to ~1.4e-14
+    /// relative, past the 2e-15 the extreme-value contracts hold a row to.
+    #[inline]
+    fn scaled(
+        &self,
+        row: usize,
+        quantity: &'static str,
+        eta: f64,
+        unit: f64,
+    ) -> Result<f64, EstimationError> {
+        if unit == 0.0 {
+            return Ok(0.0);
+        }
+        let direct = self.weight * unit;
+        if direct.is_finite() && direct != 0.0 {
+            return Ok(direct);
+        }
+        let log_abs = self.log_weight + unit.abs().ln();
+        finite_signed_from_log(row, quantity, eta, unit.signum(), log_abs)
     }
 
     /// One measure per row, all on the same log-measure scale.
@@ -831,23 +780,17 @@ pub fn deviance_eta_row_with_log_measure_scale(
     )
 }
 
-/// [`deviance_eta_row_with_log_measure_scale`] on a row measure formed once.
-/// Whether [`deviance_eta_row_on_measure`] evaluates this family and link through
-/// the reciprocal-power rows, whose domain is `η > 0`
-/// ([`require_reciprocal_link_domain`]). Every other pair it evaluates is defined
-/// on the whole line. A row of zero prior weight is outside either rule: the
-/// oracle returns zeros for it before any domain check.
-pub fn linear_predictor_positive_domain(
+/// The `η` the family's rows are defined on. A row of zero prior weight is
+/// outside this rule: the oracle returns zeros for it before any domain check.
+pub fn linear_predictor_domain(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
-) -> bool {
-    reciprocal_power_link(inverse_link).is_some()
-        && matches!(
-            likelihood.spec.response,
-            ResponseFamily::Gaussian | ResponseFamily::Gamma | ResponseFamily::InverseGaussian
-        )
+) -> gam_problem::EtaFeasibility {
+    EdmCell::classify(&likelihood.spec.response, inverse_link)
+        .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
+/// [`deviance_eta_row_with_log_measure_scale`] on a row measure formed once.
 #[inline]
 pub fn deviance_eta_row_on_measure(
     row: usize,
@@ -883,72 +826,46 @@ pub fn deviance_eta_row_on_measure(
             log_measure_scale,
         ));
     }
-    // `exp(ln x)` does not round-trip at the top of the f64 range: the two
-    // roundings cost up to ~1.4e-14 relative, six times the 2e-15 bound the
-    // extreme-value channel contracts hold this function to. Where a family can
-    // name its half-deviance as a plain product of finite factors, take the
-    // product — one rounding instead of three. `weight` is `log_weight`'s
-    // exponentiated twin, the first of those factors.
-    if let Some(cell) = GenericEdmCell::classify(&likelihood.spec.response, inverse_link) {
-        let (half_deviance, eta_score) = generic_edm_deviance_row(cell, row, y, eta, weight)?;
+    if let Some(cell) = EdmCell::classify(&likelihood.spec.response, inverse_link) {
+        let (half_deviance, eta_score) = cell.deviance_row(row, y, eta, weight)?;
         return Ok(DevianceEtaRow {
             half_deviance,
             eta_score,
         });
     }
-    let reciprocal_link = reciprocal_power_link(inverse_link);
     let (half_deviance, eta_score) = match &likelihood.spec.response {
-        ResponseFamily::Gaussian if reciprocal_link.is_some() => {
-            let (link, exponent) = reciprocal_link.expect("guarded by is_some");
-            reciprocal_link_edm_row(row, PowerVarianceEdm::Gaussian, link, exponent, y, eta, log_weight)?
-        }
-        ResponseFamily::Gamma if reciprocal_link.is_some() => {
-            let (link, exponent) = reciprocal_link.expect("guarded by is_some");
-            reciprocal_link_edm_row(row, PowerVarianceEdm::Gamma, link, exponent, y, eta, log_weight)?
-        }
-        ResponseFamily::InverseGaussian => match reciprocal_link {
-            Some((link, exponent)) => reciprocal_link_edm_row(
-                row,
-                PowerVarianceEdm::InverseGaussian,
-                link,
-                exponent,
-                y,
-                eta,
-                log_weight,
-            )?,
-            None => {
-                // Log link: μ = e^η, so ½d = (y − μ)²/(2yμ²) and the score is
-                // w (μ − y) μ / μ³ = w (1 − y/μ) / μ.
-                if !(y.is_finite() && y > 0.0) {
-                    return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                        row,
-                        "inverse-Gaussian response",
-                        eta,
-                        y,
-                    ));
-                }
-                let log_y = y.ln();
-                let (sign, log_abs_residual) = signed_log_exp_difference(log_y, eta);
-                let half = finite_signed_from_log(
+        ResponseFamily::InverseGaussian => {
+            // Log link: μ = e^η, so ½d = (y − μ)²/(2yμ²) and the score is
+            // w (μ − y) μ / μ³ = w (1 − y/μ) / μ.
+            if !(y.is_finite() && y > 0.0) {
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
                     row,
-                    "inverse-Gaussian half-deviance",
+                    "inverse-Gaussian response",
                     eta,
-                    1.0,
-                    log_weight + 2.0 * log_abs_residual
-                        - std::f64::consts::LN_2
-                        - log_y
-                        - 2.0 * eta,
-                )?;
-                let score = finite_signed_from_log(
-                    row,
-                    "inverse-Gaussian eta score",
-                    eta,
-                    -sign,
-                    log_weight + log_abs_residual - 2.0 * eta,
-                )?;
-                (half, score)
+                    y,
+                ));
             }
-        },
+            let log_y = y.ln();
+            let (sign, log_abs_residual) = signed_log_exp_difference(log_y, eta);
+            let half = finite_signed_from_log(
+                row,
+                "inverse-Gaussian half-deviance",
+                eta,
+                1.0,
+                log_weight + 2.0 * log_abs_residual
+                    - std::f64::consts::LN_2
+                    - log_y
+                    - 2.0 * eta,
+            )?;
+            let score = finite_signed_from_log(
+                row,
+                "inverse-Gaussian eta score",
+                eta,
+                -sign,
+                log_weight + log_abs_residual - 2.0 * eta,
+            )?;
+            (half, score)
+        }
         ResponseFamily::Gaussian => {
             if !y.is_finite() {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Gaussian response", eta, y));
@@ -1119,7 +1036,7 @@ pub fn deviance_eta_row_on_measure(
                     *theta,
                 ));
             }
-            if !valid_count_response(y) {
+            if !gam_problem::is_count_value(y) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(
                     row,
                     "negative-binomial response",
@@ -1203,87 +1120,47 @@ pub fn deviance_eta_row_on_measure(
             if !(y.is_finite() && (0.0..=1.0).contains(&y)) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "binomial response", eta, y));
             }
-            let is_logit = matches!(inverse_link, InverseLink::Standard(StandardLink::Logit));
-            let log_space_geometry = match inverse_link {
-                InverseLink::Standard(StandardLink::Probit) => {
-                    Some(probit_binomial_geometry(y, eta))
-                }
-                InverseLink::Standard(StandardLink::CLogLog) => {
-                    Some(cloglog_binomial_geometry(y, eta))
-                }
-                InverseLink::Standard(StandardLink::LogLog) => {
-                    Some(loglog_binomial_geometry(y, eta))
-                }
-                InverseLink::Standard(StandardLink::Cauchit) => {
-                    Some(cauchit_binomial_geometry(y, eta))
-                }
-                InverseLink::Sas(state) => {
-                    let (z, dz) = crate::mixture_link::sas_latent_probit_argument(
-                        eta,
-                        state.epsilon,
-                        state.log_delta,
-                    )?;
-                    Some(sas_binomial_geometry(y, z, dz))
-                }
-                InverseLink::BetaLogistic(state) => Some(beta_logistic_binomial_geometry(
-                    y,
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                )),
-                _ => None,
-            };
-            let jet = if is_logit || log_space_geometry.is_some() {
-                None
-            } else {
-                let jet =
-                    crate::mixture_link::inverse_link_mu_d1_for_inverse_link(inverse_link, eta)
-                        .map_err(|_| {
-                            EstimationError::pirls_row_geometry_unrepresentable(row, "inverse-link value/derivative", eta, eta)
-                        })?;
-                if !(jet.0.is_finite()
-                    && jet.0 > 0.0
-                    && jet.0 < 1.0
-                    && jet.1.is_finite()
-                    && jet.1 > 0.0)
-                {
-                    return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                        row,
-                        "inverse-link value/derivative",
-                        eta,
-                        jet.0,
-                    ));
-                }
-                Some(jet)
-            };
-            // The logit probabilities, formed once for both channels.
-            let logit_pair = is_logit.then(|| logit_probability_pair(eta));
-            let half_unit = if let Some((mu, one_minus_mu)) = logit_pair {
-                logit_half_deviance_unit(y, eta, mu, one_minus_mu)
-            } else {
-                let (log_mu, log_one_minus_mu) =
-                    if let Some((log_mu, log_one_minus_mu, _)) = log_space_geometry {
-                        (log_mu, log_one_minus_mu)
-                    } else {
-                        let jet = jet.expect("non-logit binomial branch has an inverse-link jet");
-                        binomial_log_probabilities(jet.0).ok_or_else(|| {
-                            EstimationError::pirls_row_geometry_unrepresentable(
-                                row,
-                                "binomial log-probabilities",
-                                eta,
-                                jet.0,
-                            )
-                        })?
-                    };
-                let cross_entropy = if y == 1.0 {
-                    -log_mu
-                } else if y == 0.0 {
-                    -log_one_minus_mu
+            let (half_unit, score_unit) =
+                if matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)) {
+                    let (mu, one_minus_mu) = logit_probability_pair(eta);
+                    let score = if eta >= 0.0 { (1.0 - y) - one_minus_mu } else { mu - y };
+                    (logit_half_deviance_unit(y, eta, mu, one_minus_mu), score)
                 } else {
-                    -y * log_mu - (1.0 - y) * log_one_minus_mu
+                    let (log_mu, log_one_minus_mu, score) = match inverse_link {
+                        InverseLink::Standard(StandardLink::Probit) => {
+                            probit_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Standard(StandardLink::CLogLog) => {
+                            cloglog_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Standard(StandardLink::LogLog) => {
+                            loglog_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Standard(StandardLink::Cauchit) => {
+                            cauchit_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Sas(state) => {
+                            let (z, dz) = crate::mixture_link::sas_latent_probit_argument(
+                                eta,
+                                state.epsilon,
+                                state.log_delta,
+                            )?;
+                            sas_binomial_geometry(y, z, dz)
+                        }
+                        InverseLink::BetaLogistic(state) => {
+                            beta_logistic_binomial_geometry(y, eta, state.log_delta, state.epsilon)
+                        }
+                        _ => mean_binomial_geometry(row, y, eta, inverse_link)?,
+                    };
+                    let half = if y == 1.0 {
+                        -log_mu
+                    } else if y == 0.0 {
+                        -log_one_minus_mu
+                    } else {
+                        proportion_half_deviance_unit(y, log_mu, log_one_minus_mu)
+                    };
+                    (half, score)
                 };
-                xlogy(y, y) + xlogy(1.0 - y, 1.0 - y) + cross_entropy
-            };
             if !(half_unit.is_finite() && half_unit >= 0.0) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(
                     row,
@@ -1292,79 +1169,10 @@ pub fn deviance_eta_row_on_measure(
                     half_unit,
                 ));
             }
-            // Two finite factors, so `w · half_unit` is one rounding against
-            // the log route's three. At `y = 0.5, η = −1e308, w = 1` the unit
-            // half-deviance is exactly `5e307` and the weight is exactly one,
-            // yet the round trip through `ln`/`exp` still moves the answer.
-            let half = if half_unit == 0.0 {
-                0.0
-            } else {
-                match representable_half(weight * half_unit) {
-                    Some(value) => value,
-                    None => finite_signed_from_log(
-                        row,
-                        "binomial half-deviance",
-                        eta,
-                        1.0,
-                        log_weight + half_unit.ln(),
-                    )?,
-                }
-            };
-            // The canonical and log-space scores are a unit score times the
-            // finite weight: one rounding against the log route's three, and no
-            // transcendental. The log route stays for the product that overflows
-            // or underflows to zero.
-            let unit_score = |score_unit: f64| {
-                if score_unit == 0.0 {
-                    return Ok(0.0);
-                }
-                let direct = weight * score_unit;
-                if direct.is_finite() && direct != 0.0 {
-                    Ok(direct)
-                } else {
-                    finite_signed_from_log(
-                        row,
-                        "binomial eta score",
-                        eta,
-                        score_unit.signum(),
-                        log_weight + score_unit.abs().ln(),
-                    )
-                }
-            };
-            let score = if let Some((mu, one_minus_mu)) = logit_pair {
-                unit_score(if eta >= 0.0 {
-                    (1.0 - y) - one_minus_mu
-                } else {
-                    mu - y
-                })?
-            } else if let Some((_, _, score_unit)) = log_space_geometry {
-                if !score_unit.is_finite() {
-                    return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                        row,
-                        "binomial eta score",
-                        eta,
-                        score_unit,
-                    ));
-                }
-                unit_score(score_unit)?
-            } else {
-                let jet = jet.expect("non-logit binomial branch has an inverse-link jet");
-                let residual = jet.0 - y;
-                if residual == 0.0 {
-                    0.0
-                } else {
-                    finite_signed_from_log(
-                        row,
-                        "binomial eta score",
-                        eta,
-                        residual.signum(),
-                        log_weight + jet.1.ln() + residual.abs().ln()
-                            - jet.0.ln()
-                            - (1.0 - jet.0).ln(),
-                    )?
-                }
-            };
-            (half, score)
+            (
+                measure.scaled(row, "binomial half-deviance", eta, half_unit)?,
+                measure.scaled(row, "binomial eta score", eta, score_unit)?,
+            )
         }
         ResponseFamily::Beta { phi } => {
             if !valid_beta_phi(*phi) {
@@ -1462,17 +1270,7 @@ pub fn deviance_eta_row_on_measure(
                     half_unit,
                 ));
             }
-            let half = if half_unit == 0.0 {
-                0.0
-            } else {
-                finite_signed_from_log(
-                    row,
-                    "beta half-deviance",
-                    eta,
-                    half_unit.signum(),
-                    log_weight + half_unit.abs().ln(),
-                )?
-            };
+            let half = measure.scaled(row, "beta half-deviance", eta, half_unit)?;
             let c = *phi * dmu;
             if !c.is_finite() {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta score scale", eta, c));
@@ -1480,20 +1278,7 @@ pub fn deviance_eta_row_on_measure(
             let scaled_psi_a = beta_scaled_digamma(c, a, one_minus_mu);
             let scaled_psi_b = beta_scaled_digamma(c, b, mu);
             let score_unit = scaled_psi_a - scaled_psi_b - c * logit_y;
-            if !score_unit.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta eta score", eta, score_unit));
-            }
-            let score = if score_unit == 0.0 {
-                0.0
-            } else {
-                finite_signed_from_log(
-                    row,
-                    "beta eta score",
-                    eta,
-                    score_unit.signum(),
-                    log_weight + score_unit.abs().ln(),
-                )?
-            };
+            let score = measure.scaled(row, "beta eta score", eta, score_unit)?;
             (half, score)
         }
         ResponseFamily::StudentT { sigma, nu } => {
@@ -1516,7 +1301,7 @@ pub fn deviance_eta_row_on_measure(
 
 fn validate_deviance_row_inputs(
     y: ArrayView1<f64>,
-    eta: &Array1<f64>,
+    eta: ArrayView1<f64>,
     likelihood: &GlmLikelihoodSpec,
     priorweights: ArrayView1<f64>,
 ) -> Result<(), EstimationError> {
@@ -1545,7 +1330,7 @@ pub(crate) fn deviance_eta_rows_with_log_measure_scale(
     priorweights: ArrayView1<f64>,
     log_measure_scale: f64,
 ) -> Result<Vec<DevianceEtaRow>, EstimationError> {
-    validate_deviance_row_inputs(y, eta, likelihood, priorweights)?;
+    validate_deviance_row_inputs(y, eta.view(), likelihood, priorweights)?;
     // Parallel evaluation, ordered certification: the smallest invalid row is
     // deterministic, and no caller-visible output exists until all rows pass.
     super::par_certified_rows(eta.len(), |i| {
@@ -1568,7 +1353,7 @@ pub fn calculate_deviance_from_eta(
     inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<f64, EstimationError> {
-    validate_deviance_row_inputs(y, eta, likelihood, priorweights)?;
+    validate_deviance_row_inputs(y, eta.view(), likelihood, priorweights)?;
     // Only the half-deviance summands are needed; the eta score is never
     // materialized, so the transient is one n-vector.
     let half_values = super::par_certified_rows(eta.len(), |i| {
@@ -1809,41 +1594,21 @@ pub fn calculate_null_deviance(
             })
         };
 
-    let (eta_value, inverse_link, null_likelihood) = match response {
-        ResponseFamily::Gaussian => {
-            let mean = response_mean("Gaussian null model", f64::is_finite)?;
-            (
-                mean,
-                InverseLink::Standard(StandardLink::Identity),
-                likelihood.clone(),
-            )
+    let live = || y.iter().zip(priorweights).filter(|&(_, &weight)| weight != 0.0);
+    let (eta_value, link) = match response {
+        ResponseFamily::Gaussian | ResponseFamily::RoystonParmar => {
+            (response_mean("Gaussian null model", f64::is_finite)?, StandardLink::Identity)
         }
-        ResponseFamily::RoystonParmar => {
-            let mean = response_mean("Royston-Parmar null model", f64::is_finite)?;
-            let inverse_link = InverseLink::Standard(StandardLink::Identity);
-            (
-                mean,
-                inverse_link.clone(),
-                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                    ResponseFamily::Gaussian,
-                    inverse_link,
-                )),
-            )
+        ResponseFamily::StudentT { sigma, nu } => {
+            (student_t_null_location(y, priorweights, *sigma, *nu)?, StandardLink::Identity)
+        }
+        ResponseFamily::Beta { phi } => {
+            (beta_null_eta(y, priorweights, *phi)?, StandardLink::Logit)
         }
         ResponseFamily::Binomial => {
-            let mean = response_mean("Binomial null model", |value| {
-                value.is_finite() && (0.0..=1.0).contains(&value)
-            })?;
-            let mut all_zero = true;
-            let mut all_one = true;
-            for row in 0..y.len() {
-                if priorweights[row] == 0.0 {
-                    continue;
-                }
-                all_zero &= y[row] == 0.0;
-                all_one &= y[row] == 1.0;
-            }
-            if all_zero || all_one {
+            let mean =
+                response_mean("Binomial null model", |value| (0.0..=1.0).contains(&value))?;
+            if live().all(|(&value, _)| value == 0.0) || live().all(|(&value, _)| value == 1.0) {
                 return Ok(0.0);
             }
             if !(mean > 0.0 && mean < 1.0) {
@@ -1851,32 +1616,7 @@ pub fn calculate_null_deviance(
                     "Binomial interior null mean is not representable inside (0,1): {mean}"
                 )));
             }
-            let inverse_link = InverseLink::Standard(StandardLink::Logit);
-            (
-                mean.ln() - (-mean).ln_1p(),
-                inverse_link.clone(),
-                GlmLikelihoodSpec {
-                    spec: LikelihoodSpec::new(response.clone(), inverse_link),
-                    scale: likelihood.scale,
-                },
-            )
-        }
-        ResponseFamily::StudentT { sigma, nu } => (
-            student_t_null_location(y, priorweights, *sigma, *nu)?,
-            InverseLink::Standard(StandardLink::Identity),
-            likelihood.clone(),
-        ),
-        ResponseFamily::Beta { phi } => {
-            let eta = beta_null_eta(y, priorweights, *phi)?;
-            let inverse_link = InverseLink::Standard(StandardLink::Logit);
-            (
-                eta,
-                inverse_link.clone(),
-                GlmLikelihoodSpec {
-                    spec: LikelihoodSpec::new(response.clone(), inverse_link),
-                    scale: likelihood.scale,
-                },
-            )
+            (mean.ln() - (-mean).ln_1p(), StandardLink::Logit)
         }
         ResponseFamily::Poisson
         | ResponseFamily::NegativeBinomial { .. }
@@ -1887,33 +1627,26 @@ pub fn calculate_null_deviance(
             if mean == 0.0 {
                 return Ok(0.0);
             }
-            let inverse_link = InverseLink::Standard(StandardLink::Log);
-            (
-                mean.ln(),
-                inverse_link.clone(),
-                GlmLikelihoodSpec {
-                    spec: LikelihoodSpec::new(response.clone(), inverse_link),
-                    scale: likelihood.scale,
-                },
-            )
+            (mean.ln(), StandardLink::Log)
         }
-        // The intercept-only score `Σ w (y − μ) μ′/V(μ) = 0` has the weighted
-        // response mean as its root under every link, so the null deviance is
-        // evaluated through the log link whatever link the fit uses.
         ResponseFamily::Gamma | ResponseFamily::InverseGaussian => {
             let mean = response_mean("positive-response null model", |value| {
                 value.is_finite() && value > 0.0
             })?;
-            let inverse_link = InverseLink::Standard(StandardLink::Log);
-            (
-                mean.ln(),
-                inverse_link.clone(),
-                GlmLikelihoodSpec {
-                    spec: LikelihoodSpec::new(response.clone(), inverse_link),
-                    scale: likelihood.scale,
-                },
-            )
+            (mean.ln(), StandardLink::Log)
         }
+    };
+    let inverse_link = InverseLink::Standard(link);
+    let null_likelihood = match response {
+        ResponseFamily::Gaussian | ResponseFamily::StudentT { .. } => likelihood.clone(),
+        ResponseFamily::RoystonParmar => GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+            ResponseFamily::Gaussian,
+            inverse_link.clone(),
+        )),
+        _ => GlmLikelihoodSpec {
+            spec: LikelihoodSpec::new(response.clone(), inverse_link.clone()),
+            scale: likelihood.scale,
+        },
     };
     let eta = Array1::from_elem(y.len(), eta_value);
     let deviance =
@@ -1926,7 +1659,7 @@ pub fn calculate_null_deviance(
     Ok(deviance)
 }
 
-fn eta_log_measure_scale(likelihood: &GlmLikelihoodSpec) -> Result<f64, EstimationError> {
+pub(crate) fn eta_log_measure_scale(likelihood: &GlmLikelihoodSpec) -> Result<f64, EstimationError> {
     let scale_error = |error: gam_problem::InvalidLikelihoodScale| {
         EstimationError::InvalidInput(format!(
             "{} eta log-likelihood scale: {error}",
@@ -1958,6 +1691,25 @@ fn eta_log_measure_scale(likelihood: &GlmLikelihoodSpec) -> Result<f64, Estimati
     }
 }
 
+/// A row's log-likelihood from `saturated`, its weight-one value at the best
+/// possible mean, less the half-deviance.
+#[inline]
+fn saturated_less_half_deviance(
+    row: usize,
+    eta: f64,
+    prior_weight: f64,
+    saturated: f64,
+    deviance: DevianceEtaRow,
+) -> Result<f64, EstimationError> {
+    let quantity = "saturated log-likelihood";
+    if !saturated.is_finite() {
+        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, saturated));
+    }
+    let weighted = DevianceRowMeasure::new(prior_weight, 0.0).scaled(row, quantity, eta, saturated)?;
+    stable_finite_signed_sum(&[weighted, -deviance.half_deviance], "log-likelihood row")
+}
+
+/// A row's log-likelihood without its response-only constants.
 #[inline]
 fn omitted_log_likelihood_row(
     row: usize,
@@ -1971,40 +1723,16 @@ fn omitted_log_likelihood_row(
     if prior_weight == 0.0 {
         return Ok(0.0);
     }
-    let log_weight = prior_weight.ln();
-    let weighted_unit = |quantity: &'static str, unit: f64| -> Result<f64, EstimationError> {
-        if unit == 0.0 {
-            Ok(0.0)
-        } else {
-            finite_signed_from_log(
-                row,
-                quantity,
-                eta,
-                unit.signum(),
-                log_weight + unit.abs().ln(),
-            )
-        }
-    };
-    match response {
+    let saturated = match response {
         ResponseFamily::Gaussian
         | ResponseFamily::Gamma
         | ResponseFamily::InverseGaussian
-        | ResponseFamily::Tweedie { .. } => Ok(-deviance.half_deviance),
-        // Off the log link `η` is not `ln μ`: `w (y ln μ − μ)` is the negated
-        // half-deviance plus the response-only `w (y ln y − y)`.
+        | ResponseFamily::Tweedie { .. } => return Ok(-deviance.half_deviance),
         ResponseFamily::Poisson
-            if !matches!(inverse_link, InverseLink::Standard(StandardLink::Log)) =>
+            if matches!(inverse_link, InverseLink::Standard(StandardLink::Log)) =>
         {
-            stable_finite_signed_sum(
-                &[
-                    weighted_unit("Poisson saturated log-likelihood", xlogy(y, y) - y)?,
-                    -deviance.half_deviance,
-                ],
-                "Poisson log-likelihood row",
-            )
-        }
-        ResponseFamily::Poisson => {
-            if y == 0.0 {
+            let log_weight = prior_weight.ln();
+            return if y == 0.0 {
                 finite_signed_from_log(row, "Poisson log-likelihood", eta, -1.0, log_weight + eta)
             } else if eta > 0.0 {
                 let (sign, log_abs) = signed_log_exp_difference(y.ln() + eta.ln(), eta);
@@ -2025,101 +1753,65 @@ fn omitted_log_likelihood_row(
                 )
             } else {
                 Ok(-prior_weight)
-            }
+            };
         }
-        ResponseFamily::Binomial => {
-            let saturated = xlogy(y, y) + xlogy(1.0 - y, 1.0 - y);
-            stable_finite_signed_sum(
-                &[
-                    weighted_unit("binomial saturated log-likelihood", saturated)?,
-                    -deviance.half_deviance,
-                ],
-                "binomial log-likelihood row",
-            )
-        }
+        ResponseFamily::Poisson => xlogy(y, y) - y,
+        ResponseFamily::Binomial => xlogy(y, y) + xlogy(1.0 - y, 1.0 - y),
         ResponseFamily::NegativeBinomial { theta, .. } => {
-            let saturated = negative_binomial_saturated_log_likelihood(y, *theta);
-            if !saturated.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "negative-binomial saturated log-likelihood",
-                    eta,
-                    saturated,
-                ));
-            }
-            stable_finite_signed_sum(
-                &[
-                    weighted_unit("negative-binomial saturated log-likelihood", saturated)?,
-                    -deviance.half_deviance,
-                ],
-                "negative-binomial log-likelihood row",
-            )
+            negative_binomial_saturated_log_likelihood(y, *theta)
         }
         ResponseFamily::Beta { phi } => {
             let logit_y = y.ln() - (-y).ln_1p();
             let saturated_eta = beta_eta_for_logit_target(logit_y, *phi)?;
-            let saturated = beta_fitted_loglikelihood_unit_from_eta(y, saturated_eta, *phi)?;
-            if !saturated.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "beta saturated log-likelihood",
-                    eta,
-                    saturated,
-                ));
-            }
-            stable_finite_signed_sum(
-                &[
-                    weighted_unit("beta saturated log-likelihood", saturated)?,
-                    -deviance.half_deviance,
-                ],
-                "beta log-likelihood row",
-            )
+            beta_fitted_loglikelihood_unit_from_eta(y, saturated_eta, *phi)?
         }
-        ResponseFamily::StudentT { sigma, nu } => stable_finite_signed_sum(
-            &[
-                prior_weight * student_t_log_normalizer(*sigma, *nu)?,
-                -deviance.half_deviance,
-            ],
-            "Student-t log-likelihood row",
-        ),
-        ResponseFamily::RoystonParmar => Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "Royston-Parmar GLM log-likelihood",
-            eta,
-            eta,
-        )),
-    }
+        ResponseFamily::StudentT { sigma, nu } => student_t_log_normalizer(*sigma, *nu)?,
+        ResponseFamily::RoystonParmar => {
+            return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                row,
+                "Royston-Parmar GLM log-likelihood",
+                eta,
+                eta,
+            ));
+        }
+    };
+    saturated_less_half_deviance(row, eta, prior_weight, saturated, deviance)
 }
 
-fn eta_log_likelihood_geometry_omitting_constants(
+/// Every row's deviance geometry, on the measure `e^{log_measure_scale}`, with its
+/// log-likelihood without response-only constants.
+fn log_likelihood_rows(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
-) -> Result<(f64, Vec<DevianceEtaRow>), EstimationError> {
-    let log_measure_scale = eta_log_measure_scale(likelihood)?;
-    let deviance_rows = deviance_eta_rows_with_log_measure_scale(
-        y.view(),
-        eta,
-        likelihood,
-        inverse_link,
-        priorweights.view(),
-        log_measure_scale,
-    )?;
-    let log_likelihood_rows = super::par_certified_rows(y.len(), |i| {
-        omitted_log_likelihood_row(
+    log_measure_scale: f64,
+) -> Result<(Vec<DevianceEtaRow>, Vec<f64>), EstimationError> {
+    validate_deviance_row_inputs(y, eta.view(), likelihood, priorweights)?;
+    let rows = super::par_certified_rows(eta.len(), |i| {
+        let deviance = deviance_eta_row_with_log_measure_scale(
+            i,
+            y[i],
+            eta[i],
+            likelihood,
+            inverse_link,
+            priorweights[i],
+            log_measure_scale,
+        )?;
+        let response = &likelihood.spec.response;
+        let value = omitted_log_likelihood_row(
             i,
             y[i],
             eta[i],
             priorweights[i],
-            &likelihood.spec.response,
+            response,
             inverse_link,
-            deviance_rows[i],
-        )
+            deviance,
+        )?;
+        Ok((deviance, value))
     })?;
-    let value = stable_finite_signed_sum(&log_likelihood_rows, "log-likelihood reduction")?;
-    Ok((value, deviance_rows))
+    Ok(rows.into_iter().unzip())
 }
 
 /// Evaluate one exact GLM log-likelihood surface and its linear-predictor
@@ -2148,17 +1840,13 @@ pub fn eta_log_likelihood_value_and_score_into(
             eta.len(),
         );
     }
-    let (value, rows) = eta_log_likelihood_geometry_omitting_constants(
-        y,
-        eta,
-        likelihood,
-        inverse_link,
-        priorweights,
-    )?;
-    eta_score
-        .iter_mut()
-        .zip(rows.iter())
-        .for_each(|(out, row)| *out = -row.eta_score);
+    let log_measure_scale = eta_log_measure_scale(likelihood)?;
+    let (rows, values) =
+        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
+    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")?;
+    for (out, row) in eta_score.iter_mut().zip(&rows) {
+        *out = -row.eta_score;
+    }
     Ok(value)
 }
 
@@ -2169,31 +1857,10 @@ pub(crate) fn calculate_loglikelihood_omitting_constants_from_eta(
     inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<f64, EstimationError> {
-    validate_deviance_row_inputs(y, eta, likelihood, priorweights)?;
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
-    // The value alone needs only its summands: each row's deviance geometry is
-    // consumed in place instead of being retained for a score.
-    let log_likelihood_rows = super::par_certified_rows(y.len(), |i| {
-        let deviance_row = deviance_eta_row_with_log_measure_scale(
-            i,
-            y[i],
-            eta[i],
-            likelihood,
-            inverse_link,
-            priorweights[i],
-            log_measure_scale,
-        )?;
-        omitted_log_likelihood_row(
-            i,
-            y[i],
-            eta[i],
-            priorweights[i],
-            &likelihood.spec.response,
-            inverse_link,
-            deviance_row,
-        )
-    })?;
-    stable_finite_signed_sum(&log_likelihood_rows, "log-likelihood reduction")
+    let (_, values) =
+        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
+    stable_finite_signed_sum(&values, "log-likelihood reduction")
 }
 
 /// Return the data log-kernel carried by a P-IRLS working state.
@@ -2251,7 +1918,7 @@ pub(crate) fn pirls_data_log_kernel_from_eta(
 /// reductions; each sum runs over the same summands in the same order as the
 /// two-pass path, so both values are bit-identical to it. Returns `None` for a
 /// profiled Gaussian, for Tweedie (whose response validation lives in
-/// `loglik_deviance`) and for a non-zero scale; the caller keeps the two-pass
+/// `calculate_deviance_from_eta`) and for a non-zero scale; the caller keeps the two-pass
 /// path there.
 pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     y: ArrayView1<f64>,
@@ -2268,32 +1935,12 @@ pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     {
         return Ok(None);
     }
-    validate_deviance_row_inputs(y, eta, likelihood, priorweights)?;
     if eta_log_measure_scale(likelihood)? != 0.0 {
         return Ok(None);
     }
-    let rows = super::par_certified_rows(y.len(), |i| {
-        let deviance_row = deviance_eta_row_with_log_measure_scale(
-            i,
-            y[i],
-            eta[i],
-            likelihood,
-            inverse_link,
-            priorweights[i],
-            0.0,
-        )?;
-        let log_likelihood = omitted_log_likelihood_row(
-            i,
-            y[i],
-            eta[i],
-            priorweights[i],
-            &likelihood.spec.response,
-            inverse_link,
-            deviance_row,
-        )?;
-        Ok((deviance_row.half_deviance, log_likelihood))
-    })?;
-    let (half_values, log_likelihood_rows): (Vec<f64>, Vec<f64>) = rows.into_iter().unzip();
+    let (rows, log_likelihood_rows) =
+        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, 0.0)?;
+    let half_values: Vec<f64> = rows.iter().map(|row| row.half_deviance).collect();
     let deviance = 2.0 * stable_finite_signed_sum(&half_values, "deviance half-sum")?;
     if !deviance.is_finite() {
         crate::bail_invalid_estim!("deviance reduction exceeded f64 range");
@@ -2442,6 +2089,49 @@ fn poisson_saturated_log_likelihood(y: f64) -> f64 {
     }
 }
 
+/// What an estimated scale adds to a row's log-likelihood beside the half-deviance: the
+/// log-density at the best possible mean.
+fn scale_normalizer_row(
+    row: usize,
+    response: &ResponseFamily,
+    y: f64,
+    weight: f64,
+    log_measure_scale: f64,
+) -> Result<f64, EstimationError> {
+    Ok(match response {
+        ResponseFamily::Gaussian => -0.5 * (LN_2PI - log_measure_scale - weight.ln()),
+        ResponseFamily::Gamma => gamma_saturated_log_normalizer(log_measure_scale, weight, y),
+        // `−½ ln(2π φ y³ / w)`, with `log_measure_scale = −ln φ`.
+        ResponseFamily::InverseGaussian => {
+            -0.5 * (LN_2PI - log_measure_scale + 3.0 * y.ln() - weight.ln())
+        }
+        ResponseFamily::Tweedie { p } if y > 0.0 => {
+            tweedie_exact_series_loglik_from_eta(row, y, y.ln(), weight, *p, -log_measure_scale)?
+        }
+        _ => 0.0,
+    })
+}
+
+/// [`scale_normalizer_row`] over all rows. `calculate_loglikelihood_omitting_constants_from_eta`
+/// leaves it out, and without it a criterion ranks the noisier of two fits first, because each
+/// estimates its own scale.
+pub(crate) fn scale_log_normalizer(
+    y: ArrayView1<f64>,
+    likelihood: &GlmLikelihoodSpec,
+    priorweights: ArrayView1<f64>,
+) -> Result<f64, EstimationError> {
+    let log_measure_scale = eta_log_measure_scale(likelihood)?;
+    let response = &likelihood.spec.response;
+    let rows: Vec<f64> = super::par_certified_rows(y.len(), |row| {
+        let weight = priorweights[row];
+        if weight == 0.0 {
+            return Ok(0.0);
+        }
+        scale_normalizer_row(row, response, y[row], weight, log_measure_scale)
+    })?;
+    stable_finite_signed_sum(&rows, "scale normalizer")
+}
+
 #[inline]
 fn full_log_likelihood_row(
     row: usize,
@@ -2455,142 +2145,42 @@ fn full_log_likelihood_row(
     if weight == 0.0 {
         return Ok(0.0);
     }
-    let exact_integer = |value: f64| value.is_finite() && value >= 0.0 && value == value.round();
-    match &likelihood.spec.response {
-        ResponseFamily::NegativeBinomial { .. } | ResponseFamily::Beta { .. } => {
-            if !exact_integer(weight) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "fully-normalized frequency weight (exact positive integer required)",
-                    eta,
-                    weight,
-                ));
-            }
-        }
-        // A binomial prior weight need not be an integer trial count: the
-        // normalizer is the continuous extension `ln C(w, wy)` (see
-        // `binomial_log_coefficient_from_proportion`), which is exactly zero for
-        // a 0/1 response under any real weight, so a fractional sample weight on
-        // Bernoulli data is the weighted Bernoulli log-mass.
-        ResponseFamily::Binomial => {
-            if !(weight.is_finite() && weight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "fully-normalized binomial prior weight (finite and positive required)",
-                    eta,
-                    weight,
-                ));
-            }
-        }
-        // gam#4572: the Poisson row's weighted log-mass `w·(y·η − e^η − ln Γ(y+1))`
-        // is the same continuation at any real weight, so a prior weight is a
-        // precision weight here, as it is for the binomial above: a fractional
-        // one is the weighted quasi-likelihood, not an unrepresentable count.
-        ResponseFamily::Poisson => {
-            if !(weight.is_finite() && weight > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "fully-normalized Poisson prior weight (finite and positive required)",
-                    eta,
-                    weight,
-                ));
-            }
-        }
-        // Continuous responses: the weight is a genuine prior weight, not a
-        // frequency count, so there is no integrality contract to enforce.
-        // Enumerated so a newly added count family has to declare itself here
-        // instead of silently skipping the check.
-        ResponseFamily::Gaussian
-        | ResponseFamily::Gamma
-        | ResponseFamily::InverseGaussian
-        | ResponseFamily::Tweedie { .. }
-        | ResponseFamily::StudentT { .. }
-        | ResponseFamily::RoystonParmar => {}
-    }
-    if matches!(&likelihood.spec.response, ResponseFamily::Poisson) {
-        let saturated = poisson_saturated_log_likelihood(y);
-        let weighted_saturated = if saturated == 0.0 {
-            0.0
-        } else {
-            finite_signed_from_log(
-                row,
-                "Poisson saturated log-likelihood",
-                eta,
-                saturated.signum(),
-                weight.ln() + saturated.abs().ln(),
-            )?
-        };
-        return stable_finite_signed_sum(
-            &[weighted_saturated, -deviance.half_deviance],
-            "full Poisson log-likelihood row",
-        );
-    }
-    if let ResponseFamily::Tweedie { p } = &likelihood.spec.response {
-        return tweedie_exact_series_loglik_from_eta(row, y, eta, weight, *p, -log_measure_scale);
-    }
-    let omitted =
-        omitted_log_likelihood_row(
+    let response = &likelihood.spec.response;
+    if weight != weight.round()
+        && matches!(response, ResponseFamily::NegativeBinomial { .. } | ResponseFamily::Beta { .. })
+    {
+        return Err(EstimationError::pirls_row_geometry_unrepresentable(
             row,
-            y,
+            "fully-normalized frequency weight (exact positive integer required)",
             eta,
             weight,
-            &likelihood.spec.response,
-            &likelihood.spec.link,
-            deviance,
-        )?;
-    let normalizer = match &likelihood.spec.response {
-        ResponseFamily::Gaussian => {
-            let log_phi = likelihood.resolved_gaussian_log_phi().map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "fully-normalized Gaussian likelihood scale: {error}"
-                ))
-            })?;
-            -0.5 * (LN_2PI + log_phi - weight.ln())
-        }
-        ResponseFamily::Poisson => 0.0,
-        ResponseFamily::Binomial => {
-            let value = binomial_log_coefficient_from_proportion(weight, y);
-            if !value.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "binomial response normalizer",
-                    eta,
-                    value,
-                ));
-            }
-            value
-        }
-        ResponseFamily::Gamma => {
-            let value = gamma_saturated_log_normalizer(log_measure_scale, weight, y);
-            if !value.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "Gamma response normalizer",
-                    eta,
-                    value,
-                ));
-            }
-            value
-        }
-        // `−½ ln(2π φ y³ / w)`, with `log_measure_scale = −ln φ`.
-        ResponseFamily::InverseGaussian => {
-            -0.5 * (LN_2PI - log_measure_scale + 3.0 * y.ln() - weight.ln())
-        }
-        // The Student-t omitted row already carries its full normalizer:
-        // `(σ, ν)` are hyperparameters, so the LAML surface needs it too.
-        ResponseFamily::Tweedie { .. }
-        | ResponseFamily::NegativeBinomial { .. }
-        | ResponseFamily::Beta { .. }
-        | ResponseFamily::StudentT { .. } => 0.0,
-        ResponseFamily::RoystonParmar => {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row,
-                "Royston-Parmar GLM log-likelihood",
-                eta,
-                eta,
-            ));
-        }
+        ));
+    }
+    if let ResponseFamily::Tweedie { p } = response {
+        return tweedie_exact_series_loglik_from_eta(row, y, eta, weight, *p, -log_measure_scale);
+    }
+    // The weighted log-mass `w·(y·η − e^η − ln Γ(y+1))` holds at any real weight,
+    // so a fractional one is a precision weight (gam#4572).
+    if matches!(response, ResponseFamily::Poisson) {
+        let saturated = poisson_saturated_log_likelihood(y);
+        return saturated_less_half_deviance(row, eta, weight, saturated, deviance);
+    }
+    let link = &likelihood.spec.link;
+    let omitted = omitted_log_likelihood_row(row, y, eta, weight, response, link, deviance)?;
+    let normalizer = match response {
+        // The continuous extension `ln C(w, wy)`, zero for a 0/1 response under any
+        // real weight.
+        ResponseFamily::Binomial => binomial_log_coefficient_from_proportion(weight, y),
+        _ => scale_normalizer_row(row, response, y, weight, log_measure_scale)?,
     };
+    if !normalizer.is_finite() {
+        return Err(EstimationError::pirls_row_geometry_unrepresentable(
+            row,
+            "response normalizer",
+            eta,
+            normalizer,
+        ));
+    }
     stable_finite_signed_sum(&[omitted, normalizer], "full log-likelihood row")
 }
 
@@ -2606,14 +2196,7 @@ pub fn evaluate_full_log_likelihood_from_eta(
     likelihood: &GlmLikelihoodSpec,
     priorweights: ArrayView1<'_, f64>,
 ) -> Result<FullLogLikelihoodEvaluation, EstimationError> {
-    if y.len() != eta.len() || priorweights.len() != eta.len() {
-        crate::bail_invalid_estim!(
-            "full log-likelihood length mismatch: y={}, eta={}, prior_weights={}",
-            y.len(),
-            eta.len(),
-            priorweights.len()
-        );
-    }
+    validate_deviance_row_inputs(y, eta, likelihood, priorweights)?;
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
     let rows: Vec<f64> = super::par_certified_rows(eta.len(), |row| {
         let geometry = deviance_eta_row_with_log_measure_scale(
@@ -2635,15 +2218,8 @@ pub fn evaluate_full_log_likelihood_from_eta(
             geometry,
         )
     })?;
+    let total = stable_finite_signed_sum(&rows, "full log-likelihood reduction")?;
     let pointwise = Array1::from_vec(rows);
-    let total = stable_finite_signed_sum(
-        pointwise.as_slice().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "full log-likelihood pointwise storage is not contiguous".to_string(),
-            )
-        })?,
-        "full log-likelihood reduction",
-    )?;
     Ok(FullLogLikelihoodEvaluation { pointwise, total })
 }
 

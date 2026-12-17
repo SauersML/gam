@@ -105,7 +105,7 @@ impl OuterWalkSignals {
 /// alone names the basin: an outer walk that follows a mode into its saddle-node
 /// fold prices `½log σ → −∞` at a `θ` that no longer moves, with no lower mode to
 /// hand over to, and the search does not terminate (gam#3173, gam#3209,
-/// gam#3005). The latent-survival driver takes this branch's one start and calls
+/// gam#3005). The two location-scale drivers take this branch's one start and call
 /// `evaluate_custom_family_joint_hyper_owned`, which solves it alone.
 pub(crate) struct ExactCoefficientModeBranch {
     /// The incumbent mode every evaluation is solved from, beside the fit's

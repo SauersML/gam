@@ -4,9 +4,9 @@
 //!
 //! - `constants`        — module-level numeric tuning constants and guard policy.
 //! - `error`            — the [`SurvivalLocationScaleError`] type and conversions.
-//! - `residual_dist`    — residual distribution, its derivative ops, link mapping,
+//! - `residual_dist`    — residual distribution, link mapping,
 //!                          and the probit / q0 scalar numeric primitives.
-//! - `spec`             — public input / spec / result / predict-IO types, the
+//! - `spec`             — public input / spec / result types, the
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
 //! - `family`           — the `SurvivalLocationScaleFamily` struct and its small
 //!                          per-row state companions.
@@ -20,22 +20,20 @@
 //!                          and the spatial-ψ transform.
 //! - `time_block`       — time-block identifiability, structural constraints, the
 //!                          reduced-AFT time-warp pinning, and projection helpers.
-//! - `moments`          — exact Gaussian response-moment integration.
+//! - `moments`          — covariance factorization and the finalization gauge.
 //! - `family_solver`    — the `CustomFamily` impl, joint-Hessian / gradient
 //!                          assembly, the parametric-AFT direct MLE, and the
 //!                          exact-Newton workspaces.
 //! - `prepare`          — spec validation and prepared-model assembly / finalization.
 //! - `fit`              — the fit entry points and the reduced-parametric-AFT route.
-//! - `predict`          — the predict entry points and prediction helpers.
+//! - `predict`          — the residual distribution's survival function.
+//! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
 //! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
 
-use gam_terms::basis::BasisOptions;
-
-use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, CustomFamilyHyperLayout, CustomFamilyPsiDesignAction, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_efs_owned, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, shared_dense_arc};
+use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
 
 use gam_problem::{
-    DenseMatrixHyperOperator, ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms,
-    ExactNewtonJointPsiWorkspace, HyperOperator,
+    DenseMatrixHyperOperator, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, HyperOperator,
 };
 
 use gam_linalg::faer_ndarray::{
@@ -46,18 +44,13 @@ use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 
 use crate::parameter_block::ParameterBlockInput;
 
-use crate::scale_design::{
-    ScaleDeviationTransform, build_scale_deviation_operator, infer_non_intercept_start_design,
-};
+use crate::scale_design::infer_non_intercept_start_design;
 
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
 
-use crate::survival::predict::{
-    LocationScaleEtaComponents, PosteriorMoment, location_scale_eta_components,
-};
-
 use crate::survival::time_constraints::{
-    GuardConstraintFailure, GuardPolicy, build_time_derivative_guard_constraints,
+    GuardConstraintFailure, GuardPolicy, TimeDerivativeGuardRows,
+    build_time_derivative_guard_constraints,
 };
 
 use crate::wiggle::{
@@ -67,20 +60,19 @@ use crate::wiggle::{
 };
 
 use gam_linalg::matrix::{
-    BlockDesignOperator, DenseDesignMatrix, DesignBlock, DesignMatrix, MultiChannelOperator,
-    RowwiseKroneckerOperator, SymmetricMatrix,
+    DenseDesignMatrix, DesignMatrix, MultiChannelOperator, RowwiseKroneckerOperator,
+    SymmetricMatrix, symmetrize,
 };
 
 use gam_solve::mixture_link::{
-    component_inverse_link_jet, inverse_link_jet_for_inverse_link,
-    inverse_link_pdffourth_derivative_for_inverse_link,
+    inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
     inverse_link_pdfthird_derivative_for_inverse_link,
 };
 
 use gam_solve::pirls::LinearInequalityConstraints;
 
 use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
@@ -117,6 +109,7 @@ pub(in crate::survival::location_scale) use numeric_guards::{
 };
 
 mod baseline_theta;
+mod channel_rows;
 mod constants;
 mod covariate_blocks;
 mod dense_linalg;
@@ -155,7 +148,8 @@ pub use error::*;
 pub(crate) use family::*;
 pub(crate) use fit::*;
 pub(crate) use moments::*;
-pub use predict::*;
+pub use moments::factorize_psd_covariance;
+pub(crate) use predict::*;
 pub(crate) use prepare::*;
 pub use residual_dist::*;
 pub use row_kernel::*;

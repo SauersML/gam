@@ -1,273 +1,131 @@
-//! Exact PIRLS row geometry shared by every log-link exponential family.
+//! Exact PIRLS rows of the log-link exponential families.
 //!
-//! The statistical map is evaluated on one surface only:
-//! `mu = exp(eta)`, `z = eta + (y - mu) / mu`, and each family's analytic
-//! Fisher-weight jet.  There is no projection of `eta`, floor on `mu` or the
-//! statistical weight, or derivative masking.  The central log-link solver
-//! domain certifies `exp(eta)` first; this module then certifies every
-//! row-dependent product and quotient that PIRLS actually needs.  A trial whose
-//! exact row state is not representable is rejected through a typed
-//! [`EstimationError`] instead of being changed into a different model.
+//! The statistical map is `mu = exp(eta)`, `z = eta + (y - mu) / mu`, and each
+//! family's analytic Fisher-weight jet. There is no projection of `eta` and no
+//! floor on `mu` or the weight: a row whose exact state is not representable is
+//! refused through a typed [`EstimationError`] instead of being changed into a
+//! different model.
 
-use super::{WorkingDerivativeBuffersMut, working_deriv_slices, working_slices};
+use super::{WorkingRow, certify_edm_response, finite_row_value, positive_row_value};
 use crate::estimate::EstimationError;
-use ndarray::{Array1, ArrayView1};
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
-    ParallelIterator,
-};
+use gam_math::edm_row::EdmVariance;
 
-/// Family-specific Fisher working weight, before multiplication by the row's
-/// prior weight.
-pub(super) enum WorkingWeight {
-    /// Poisson: `mu`.
-    PoissonIdentity,
-    /// Gamma(shape): `shape`, independent of `eta`.
-    Constant { factor: f64 },
-    /// Power variance `V(mu) = mu^p` with dispersion `phi`: `mu^(2-p) / phi`.
-    /// Tweedie uses `1 < p < 2`; the inverse Gaussian is `p = 3`.
-    PowerVariance { p: f64, phi: f64 },
-    /// Negative-binomial(theta): `mu * theta / (theta + mu)`.
+/// A log-link family with its nuisance parameters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LogLinkRule {
+    Poisson,
+    Gamma { shape: f64 },
+    /// `V(mu) = mu^p`, `1 < p < 2`.
+    Tweedie { p: f64, phi: f64 },
+    /// `V(mu) = mu + mu^2 / theta`.
     NegativeBinomial { theta: f64 },
+    /// `V(mu) = mu^3`.
+    InverseGaussian { phi: f64 },
 }
 
-/// First two eta derivatives of the Fisher working weight.
-pub(super) enum WorkingCurvature {
-    /// `(c_ratio * weight, d_ratio * weight)`.
-    Proportional { c_ratio: f64, d_ratio: f64 },
-    /// Negative-binomial(theta), evaluated with bounded ratios.
-    NegativeBinomial { theta: f64 },
-}
-
-/// A log-link family's exact statistical row rule.
-pub(super) struct LogLinkRule {
-    pub weight: WorkingWeight,
-    pub curvature: WorkingCurvature,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ExactLogLinkRow {
-    mu: f64,
-    weight: f64,
-    c: f64,
-    d: f64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ExactLogLinkWorkingRow {
-    geometry: ExactLogLinkRow,
-    z: f64,
-}
-
-
-#[inline]
-fn exact_prior_weight(row: usize, eta: f64, prior_weight: f64) -> Result<f64, EstimationError> {
-    if prior_weight.is_finite() && prior_weight >= 0.0 {
-        Ok(prior_weight)
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, "prior weight", eta, prior_weight))
-    }
-}
-
-/// Unit-prior Fisher weight.  Branch forms keep the negative-binomial ratio
-/// bounded without ever forming `theta + mu` when that sum would overflow.
-#[inline]
-fn unit_weight(weight: &WorkingWeight, mu: f64) -> f64 {
-    match *weight {
-        WorkingWeight::PoissonIdentity => mu,
-        WorkingWeight::Constant { factor } => factor,
-        WorkingWeight::PowerVariance { p, phi } => mu.powf(2.0 - p) / phi,
-        WorkingWeight::NegativeBinomial { theta } => {
-            if theta >= mu {
-                mu / (1.0 + mu / theta)
-            } else {
-                theta / (1.0 + theta / mu)
+impl LogLinkRule {
+    /// `(W, W'/W, W''/W')` of the Fisher weight at prior weight one. For a
+    /// weight proportional to `mu^k` both ratios are `k`.
+    #[inline]
+    fn unit_weight_jet(&self, mu: f64) -> (f64, f64, f64) {
+        match *self {
+            Self::Poisson => (mu, 1.0, 1.0),
+            Self::Gamma { shape } => (shape, 0.0, 0.0),
+            Self::Tweedie { p, phi } => (mu.powf(2.0 - p) / phi, 2.0 - p, 2.0 - p),
+            Self::InverseGaussian { phi } => (1.0 / mu / phi, -1.0, -1.0),
+            Self::NegativeBinomial { theta } => {
+                let (r, s) = negative_binomial_shares(theta, mu);
+                (if theta >= mu { mu * r } else { theta * s }, r, r - s)
             }
         }
     }
-}
 
-/// Exact first/second eta derivatives `(c, d)` of a represented row weight.
-#[inline]
-fn curvature_terms(curvature: &WorkingCurvature, mu: f64, weight: f64) -> (f64, f64) {
-    match *curvature {
-        WorkingCurvature::Proportional { c_ratio, d_ratio } => (c_ratio * weight, d_ratio * weight),
-        WorkingCurvature::NegativeBinomial { theta } => {
-            // r = theta / (theta + mu), evaluated without an overflowing sum.
-            let r = if theta >= mu {
-                1.0 / (1.0 + mu / theta)
-            } else {
-                let theta_over_mu = theta / mu;
-                theta_over_mu / (1.0 + theta_over_mu)
-            };
-            let c = weight * r;
-            // theta(theta-mu)/(theta+mu)^2 = r(2r-1).
-            let d = c * (2.0 * r - 1.0);
-            (c, d)
+    #[inline]
+    pub(crate) fn row(
+        &self,
+        row: usize,
+        eta: f64,
+        y: f64,
+        prior_weight: f64,
+    ) -> Result<WorkingRow, EstimationError> {
+        let mu = crate::mixture_link::log_link_solver_exp(eta)?;
+        let link = [mu; 3];
+        if prior_weight == 0.0 {
+            return Ok(WorkingRow::weightless(eta, mu, link));
         }
-    }
-}
-
-/// Evaluate and certify the shared `(mu, W, dW/deta, d2W/deta2)` row state.
-#[inline]
-fn exact_log_link_row(
-    rule: &LogLinkRule,
-    row: usize,
-    eta: f64,
-    prior_weight: f64,
-) -> Result<ExactLogLinkRow, EstimationError> {
-    let mu = crate::mixture_link::log_link_solver_exp(eta)?;
-    let prior_weight = exact_prior_weight(row, eta, prior_weight)?;
-    if prior_weight == 0.0 {
-        return Ok(ExactLogLinkRow {
+        if let Self::InverseGaussian { .. } = self {
+            certify_edm_response(EdmVariance::InverseGaussian, row, eta, y)?;
+        }
+        let (unit_weight, c_ratio, d_ratio) = self.unit_weight_jet(mu);
+        positive_row_value(row, "unit Fisher weight", eta, unit_weight)?;
+        let weight = positive_row_value(row, "Fisher weight", eta, prior_weight * unit_weight)?;
+        let c = finite_row_value(row, "dW/deta", eta, c_ratio * weight)?;
+        Ok(WorkingRow {
             mu,
-            weight: 0.0,
-            c: 0.0,
-            d: 0.0,
-        });
+            weight,
+            // `y / mu - 1` keeps the residual that `y - mu` loses when both are large.
+            z: finite_row_value(row, "working response", eta, eta + y / mu - 1.0)?,
+            c,
+            d: finite_row_value(row, "d2W/deta2", eta, d_ratio * c)?,
+            link,
+        })
     }
 
-    let unit_weight = unit_weight(&rule.weight, mu);
-    if !(unit_weight.is_finite() && unit_weight > 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "unit Fisher weight", eta, unit_weight));
-    }
-    let weight = prior_weight * unit_weight;
-    if !(weight.is_finite() && weight > 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Fisher weight", eta, weight));
-    }
-    let (c, d) = curvature_terms(&rule.curvature, mu, weight);
-    if !c.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "dW/deta", eta, c));
-    }
-    if !d.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "d2W/deta2", eta, d));
-    }
-    Ok(ExactLogLinkRow { mu, weight, c, d })
-}
-
-#[inline]
-fn exact_working_response(row: usize, eta: f64, y: f64, mu: f64) -> Result<f64, EstimationError> {
-    // `y / mu - 1` avoids losing the residual to `y - mu` when both are large,
-    // while retaining the exact algebraic PIRLS score carrier.
-    let z = eta + y / mu - 1.0;
-    if z.is_finite() {
-        Ok(z)
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, "working response", eta, z))
-    }
-}
-
-fn certify_working_rows(
-    rule: &LogLinkRule,
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-) -> Result<Vec<ExactLogLinkWorkingRow>, EstimationError> {
-    // Certified rows land directly in their slots; the smallest bad row is
-    // reported. Output buffers remain untouched unless the entire batch is
-    // certified.
-    super::par_certified_rows(eta.len(), |i| {
-        let geometry = exact_log_link_row(rule, i, eta[i], priorweights[i])?;
-        let z = if geometry.weight == 0.0 {
-            eta[i]
-        } else {
-            exact_working_response(i, eta[i], y[i], geometry.mu)?
+    /// `[W, W′, W″, W‴]` of the observed information `W = −ℓ″`.
+    ///
+    /// Under `V(mu) = mu^p`, with `s = prior / phi`, the weight is a sum of two
+    /// exponentials of `eta`,
+    ///
+    /// ```text
+    /// W = s (p-1) y mu^(1-p) + s (2-p) mu^(2-p),
+    /// ```
+    ///
+    /// so a derivative multiplies each term by its own rate. The equal form
+    /// `W_Fisher - (y - mu) (h'/V)'` cancels at `y = 0` and overflows for a large
+    /// `mu`. For the negative binomial, with shares `r = theta/(theta+mu)` and
+    /// `s = 1 - r`, `W = prior (y + theta) r s`. Everything is read from `eta`, so
+    /// a row keeps its curvature where `mu` has left the range of a double.
+    #[inline]
+    pub(crate) fn observed_information(&self, y: f64, eta: f64, prior_weight: f64) -> [f64; 4] {
+        let (p, scale) = match *self {
+            Self::Poisson => (1.0, prior_weight),
+            Self::Gamma { shape } => (2.0, prior_weight * shape),
+            Self::Tweedie { p, phi } => (p, prior_weight / phi),
+            Self::InverseGaussian { phi } => (3.0, prior_weight / phi),
+            Self::NegativeBinomial { theta } => {
+                let (r, s) = negative_binomial_shares(theta, eta.exp());
+                let weight = prior_weight * (y + theta) * r * s;
+                let (tilt, spread) = (r - s, r * s);
+                return [
+                    weight,
+                    weight * tilt,
+                    weight * (tilt * tilt - 2.0 * spread),
+                    weight * tilt * (tilt * tilt - 8.0 * spread),
+                ];
+            }
         };
-        Ok(ExactLogLinkWorkingRow { geometry, z })
-    })
-}
-
-fn certify_curvature_rows(
-    rule: &LogLinkRule,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-) -> Result<Vec<ExactLogLinkRow>, EstimationError> {
-    super::par_certified_rows(eta.len(), |i| {
-        exact_log_link_row(rule, i, eta[i], priorweights[i])
-    })
-}
-
-/// Write exact log-link `mu`, Fisher weights, working responses, and optional
-/// derivative carriers for every row.
-pub(super) fn write_log_link_working_state(
-    rule: &LogLinkRule,
-    y: ArrayView1<f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    mu: &mut Array1<f64>,
-    weights: &mut Array1<f64>,
-    z: &mut Array1<f64>,
-    derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
-) -> Result<(), EstimationError> {
-    let rows = certify_working_rows(rule, y, eta, priorweights)?;
-    if let Some(mut derivs) = derivatives {
-        let slices = working_slices(mu, weights, z);
-        let deriv_slices = working_deriv_slices(&mut derivs);
-        slices
-            .mu
-            .par_iter_mut()
-            .zip(slices.weights.par_iter_mut())
-            .zip(slices.z.par_iter_mut())
-            .zip(deriv_slices.dmu.par_iter_mut())
-            .zip(deriv_slices.d2.par_iter_mut())
-            .zip(deriv_slices.d3.par_iter_mut())
-            .zip(deriv_slices.c.par_iter_mut())
-            .zip(deriv_slices.d.par_iter_mut())
-            .zip(rows.par_iter())
-            .for_each(
-                |((((((((mu_o, w_o), z_o), dmu_o), d2_o), d3_o), c_o), d_o), row)| {
-                    *mu_o = row.geometry.mu;
-                    *w_o = row.geometry.weight;
-                    *z_o = row.z;
-                    *dmu_o = row.geometry.mu;
-                    *d2_o = row.geometry.mu;
-                    *d3_o = row.geometry.mu;
-                    *c_o = row.geometry.c;
-                    *d_o = row.geometry.d;
-                },
-            );
-        Ok(())
-    } else {
-        let slices = working_slices(mu, weights, z);
-        slices
-            .mu
-            .par_iter_mut()
-            .zip(slices.weights.par_iter_mut())
-            .zip(slices.z.par_iter_mut())
-            .zip(rows.par_iter())
-            .for_each(|(((mu_o, w_o), z_o), row)| {
-                *mu_o = row.geometry.mu;
-                *w_o = row.geometry.weight;
-                *z_o = row.z;
-            });
-        Ok(())
+        let (rate_y, rate_mu) = (1.0 - p, 2.0 - p);
+        // A zero response has no first term, whose power can overflow.
+        let mut term_y = if y == 0.0 { 0.0 } else { -rate_y * scale * y * (rate_y * eta).exp() };
+        let mut term_mu = if rate_mu == 0.0 { 0.0 } else { rate_mu * scale * (rate_mu * eta).exp() };
+        std::array::from_fn(|_| {
+            let value = term_y + term_mu;
+            term_y *= rate_y;
+            term_mu *= rate_mu;
+            value
+        })
     }
 }
 
-/// Write the same exact curvature/link jets used by the working-state seam for
-/// outer derivative reconstruction.
-pub(super) fn write_log_link_eta_curvature(
-    rule: &LogLinkRule,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<f64>,
-    mut buffers: WorkingDerivativeBuffersMut<'_>,
-) -> Result<(), EstimationError> {
-    let rows = certify_curvature_rows(rule, eta, priorweights)?;
-    let slices = working_deriv_slices(&mut buffers);
-    slices
-        .c
-        .par_iter_mut()
-        .zip(slices.d.par_iter_mut())
-        .zip(slices.dmu.par_iter_mut())
-        .zip(slices.d2.par_iter_mut())
-        .zip(slices.d3.par_iter_mut())
-        .zip(rows.par_iter())
-        .for_each(|(((((c_o, d_o), dmu_o), d2_o), d3_o), row)| {
-            *c_o = row.c;
-            *d_o = row.d;
-            *dmu_o = row.mu;
-            *d2_o = row.mu;
-            *d3_o = row.mu;
-        });
-    Ok(())
+/// `(theta, mu) / (theta + mu)`, each formed from the smaller ratio so that
+/// neither the sum overflows nor one share is a cancelled complement.
+#[inline]
+fn negative_binomial_shares(theta: f64, mu: f64) -> (f64, f64) {
+    if theta >= mu {
+        let ratio = mu / theta;
+        (1.0 / (1.0 + ratio), ratio / (1.0 + ratio))
+    } else {
+        let ratio = theta / mu;
+        (ratio / (1.0 + ratio), 1.0 / (1.0 + ratio))
+    }
 }

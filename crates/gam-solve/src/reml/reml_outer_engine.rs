@@ -25,20 +25,19 @@
 //!   linear algebra (logdet, trace, solve) and its exact trace defaults.
 //! - `derivative_providers`: the [`HessianDerivativeProvider`] trait and every
 //!   concrete provider (Gaussian, single-predictor GLM, Firth-aware, Jeffreys,
-//!   guarded-correction, barrier).
+//!   guarded-correction).
 //! - `hyper_operator`: the [`HyperOperator`] trait, all of its concrete
 //!   implementations, the projected-factor cache, and the drift-coordinate
 //!   machinery that assembles ∂H/∂ρ contributions.
 //! - `penalty_coordinate`: the penalty-logdet derivative coordinates
 //!   ([`PenaltyCoordinate`], [`PenaltySubspaceTrace`]) and the constrained /
 //!   KKT-residual subspace kernels.
-//! - `inner_solution`: the converged inner state [`InnerSolution`], its builder,
+//! - `inner_solution`: the converged inner state [`InnerSolution`],
 //!   dispersion handling, [`EvalMode`], and [`RemlLamlResult`].
 //! - `outer_entry_helpers`: the per-coordinate outer gradient / Hessian entry
 //!   helpers and the tangent-projected evaluation path.
 //! - `objective`: the single LAML/REML objective `reml_laml_evaluate`.
-//! - `outer_derivatives`: outer-Hessian routing, scale decisions, the
-//!   derivative-trace computers, and the assembled outer-Hessian operator.
+//! - `outer_derivatives`: the outer Hessian and its KKT-residual addend.
 //! - `efs`: the Extended Fellner–Schall and hybrid-EFS hyperparameter updates.
 //! - `corrected_covariance`: the smooth spectral-regularization helpers
 //!   (`spectral_regularize`, `spectral_epsilon`).
@@ -76,7 +75,7 @@
 //! per-row algebra exploits a rank-r factor projection plus linearity in the
 //! rho direction to compute one length-r vector per row that serves all rho
 //! coordinates in a single row pass.
-//! See `bernoulli_marginal_slope::row_primary_third_trace_gradient_with_moments`.
+//! See `bernoulli_marginal_slope::row_third_trace_gradient`.
 //!
 //! ## Orthogonal axis: row subsampling for large-scale fits
 //!
@@ -97,6 +96,7 @@ pub(crate) use rayon::prelude::*;
 
 pub(crate) use std::sync::Arc;
 
+use gam_linalg::dense;
 pub(crate) use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
 
 use crate::model_types::{ActiveLinearConstraintBlock, KktResidualSubspace, ProjectedKktResidual};
@@ -117,7 +117,6 @@ mod dense_projection;
 mod pseudo_logdet;
 
 pub(crate) use dense_projection::{dense_projected_matrix, dense_trace_projected_factor};
-use gam_linalg::dense;
 pub(crate) use pseudo_logdet::exact_pseudo_logdet;
 // Re-exported at `pub` (#1521) so the lifted gam-models bms deviation-runtime
 // driver can call `gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold`.
@@ -159,9 +158,6 @@ pub use hyper_operator::*;
 pub use inner_solution::*;
 pub(crate) use objective::*;
 pub(crate) use outer_derivatives::*;
-// Re-surface the outer-Hessian route plan at the flat `reml_outer_engine`
-// namespace for the #1521-carve cross-crate family tests.
-pub use outer_derivatives::{OuterHessianRoutePlan, outer_hessian_route_plan};
 pub use outer_entry_helpers::*;
 pub use penalty_coordinate::*;
 pub use sparse_cholesky_backends::*;
@@ -171,7 +167,7 @@ mod cholesky_logdet_1561_tests;
 #[cfg(test)]
 mod fold_crossing_3173_tests;
 #[cfg(test)]
-mod logdet_lane_agreement_2457_tests;
+mod moving_face_tests;
 #[cfg(test)]
 mod psi_logdet_chain_tests;
 #[cfg(test)]

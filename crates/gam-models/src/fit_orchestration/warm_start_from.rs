@@ -19,8 +19,7 @@ use gam_data::EncodedDataset;
 /// values) and every field of its request that defines the model, a frozen CTN's
 /// fitted transform included. Two fits with one fingerprint optimize the same
 /// criteria, which is what lets a certified point of the one resume the other.
-/// Left out are the warm start itself, the persistence store, the container type
-/// of the training table and the resource policy: none of them changes a
+/// Left out are the warm start itself, the container type of the training table and the resource policy: none of them changes a
 /// criterion. `None` when an input cannot be fingerprinted; such a fit's point
 /// can only join a later search, never resume one.
 pub fn fit_input_fingerprint(
@@ -28,16 +27,16 @@ pub fn fit_input_fingerprint(
     dataset: &EncodedDataset,
     config: &FitConfig,
 ) -> Option<String> {
-    let mut request = config.clone();
+    // Two spellings of one request are one request.
+    let mut request = config.clone().resolve().ok()?;
     request.warm_start = None;
-    request.persistent_warm_start_store = None;
     request.training_table_kind = String::new();
     request.resource_policy = None;
-    let mut fingerprint = gam_runtime::warm_start::Fingerprinter::new();
+    let mut fingerprint = gam_runtime::fingerprint::Fingerprinter::new();
     fingerprint.write_str(&formula.split_whitespace().collect::<String>());
     fingerprint.write_str(&format!("{:?}", dataset.headers));
     fingerprint.write_str(&format!("{:?}", dataset.schema));
-    fingerprint.write_f64_array2(&dataset.values);
+    fingerprint.write_f64_array2(dataset.values.view());
     fingerprint.write_str(&format!("{request:?}"));
     // A frozen CTN's `Debug` names only its formula; the transform it froze is an
     // input of every criterion the chain optimizes.
@@ -57,6 +56,8 @@ pub fn resolve_warm_start(
     dataset: &EncodedDataset,
     config: &FitConfig,
 ) -> Result<gam_problem::custom_family::WarmStart, WorkflowError> {
+    // The model was fitted on, and recorded, the rows that carry weight.
+    let dataset = &*crate::fit_orchestration::drop_zero_weight_rows(dataset, config)?;
     // A model stores the formula it fitted, an automatic `.` term expanded, and
     // the fit records its inputs under that formula; so the new fit's formula is
     // expanded the same way before either is compared.

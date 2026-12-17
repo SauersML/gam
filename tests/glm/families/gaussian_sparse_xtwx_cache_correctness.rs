@@ -1,26 +1,14 @@
-//! Exact-equivalence regression for the Gaussian-Identity *sparse* XᵀWX
-//! cache.
-//!
-//! The sparse REML eval path (`assemble_and_factor_sparse_penalized_system`)
-//! historically rebuilt `XᵀWX` per outer evaluation via an SpGEMM. For
-//! Gaussian + Identity the IRLS weights are constant across the outer loop,
-//! so the new fast path caches `XᵀWX` in `SparseXtwxPrecomputed` once and
-//! scatters it into the inner workspace's symbolic pattern instead of
-//! re-running the SpGEMM.
-//!
-//! This test asserts the cached path produces a **bit-identical** sparse
-//! penalized Hessian — same nonzero pattern, same numerical values — as the
-//! per-call recompute. Mathematical equivalence at this level guarantees
-//! every downstream solve, factorization, log-determinant, and selected
-//! inverse is also identical, so the higher-level REML fit cannot diverge.
+//! A Gaussian identity fit forms `XᵀWX` once, because its weights never move, and
+//! the sparse REML path adds each trial penalty to the kept product. The system it
+//! factors has to be the one a fresh product gives, to the last bit, and the one
+//! the dense design gives.
 
-use gam::pirls::{PirlsWorkspace, SparseXtwxPrecomputed};
+use faer::sparse::{SparseColMat, Triplet};
+use gam::matrix::SparseDesignMatrix;
+use gam::pirls::assemble_and_factor_sparse_penalized_system;
 use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-
-use faer::sparse::{SparseColMat, Triplet};
-use gam::pirls::assemble_and_factor_sparse_penalized_system;
 
 const N: usize = 10_000;
 const SEED: u64 = 0xC0FFEE_5EED_1234;
@@ -65,134 +53,34 @@ fn random_weights(n: usize, seed: u64) -> Array1<f64> {
     Array1::from_shape_fn(n, |_| rng.random_range(0.25..2.0))
 }
 
-fn ridge_penalty(p: usize, scale: f64) -> Array2<f64> {
-    // Plain diagonal ridge so the assembly carries a non-trivial penalty
-    // contribution on the diagonal of H.
-    let mut s = Array2::<f64>::zeros((p, p));
-    for j in 0..p {
-        s[[j, j]] = scale;
-    }
-    s
-}
-
-fn dense_from_sparse_upper(m: &SparseColMat<usize, f64>) -> Array2<f64> {
-    let p = m.ncols();
-    let mut out = Array2::<f64>::zeros((p, p));
-    let (symbolic, values) = m.parts();
-    let col_ptr = symbolic.col_ptr();
-    let row_idx = symbolic.row_idx();
-    for col in 0..p {
-        for idx in col_ptr[col]..col_ptr[col + 1] {
-            let row = row_idx[idx];
-            out[[row, col]] += values[idx];
-        }
-    }
-    out
-}
-
 #[test]
-fn sparse_xtwx_cache_matches_per_call_recompute_bitwise() {
-    let x = build_cylinder_design(N);
+fn sparse_system_from_a_kept_product_is_the_fresh_one_bitwise() {
+    let x = SparseDesignMatrix::new(build_cylinder_design(N));
     let p = x.ncols();
     let weights = random_weights(N, SEED ^ 0xA5A5);
-    let s_lambda = ridge_penalty(p, 1.5);
+    let s_lambda = Array2::from_diag_elem(p, 1.5);
 
-    // Baseline: per-call SpGEMM recompute (precomputed_xtwx = None).
-    let mut workspace_no_cache = PirlsWorkspace::new(N, p);
-    let h_no_cache = assemble_and_factor_sparse_penalized_system(
-        &mut workspace_no_cache,
-        &x,
-        &weights,
-        &s_lambda,
-        None,
-    )
-    .expect("per-call sparse assembly");
+    let kept = x.xt_diag_x_upper(&weights).expect("kept product");
+    let [fresh, from_kept] = [None, Some(&kept)].map(|kept| {
+        assemble_and_factor_sparse_penalized_system(&x, &weights, &s_lambda, kept)
+            .expect("sparse penalized system")
+            .h_sparse
+    });
+    assert_eq!(fresh.symbolic().col_ptr(), from_kept.symbolic().col_ptr());
+    assert_eq!(fresh.symbolic().row_idx(), from_kept.symbolic().row_idx());
+    assert_eq!(fresh.val(), from_kept.val());
 
-    // Cached: precompute XᵀWX once, then assemble using the cache.
-    let precomp = SparseXtwxPrecomputed::build(&x, &weights).expect("build precomp");
-    let mut workspace_cached = PirlsWorkspace::new(N, p);
-    let h_cached = assemble_and_factor_sparse_penalized_system(
-        &mut workspace_cached,
-        &x,
-        &weights,
-        &s_lambda,
-        Some(&precomp),
-    )
-    .expect("cached sparse assembly");
-
-    // Symbolic equality: the upper-triangular fill pattern must match
-    // exactly, because the inner penalty scatter relies on positional index
-    // alignment with the X'X pattern.
-    let (sym_no, _) = h_no_cache.h_sparse.parts();
-    let (sym_yes, _) = h_cached.h_sparse.parts();
-    assert_eq!(
-        sym_no.col_ptr(),
-        sym_yes.col_ptr(),
-        "sparse H col_ptr must be identical between cached and per-call paths"
-    );
-    assert_eq!(
-        sym_no.row_idx(),
-        sym_yes.row_idx(),
-        "sparse H row_idx must be identical between cached and per-call paths"
-    );
-
-    // Numerical equality: same SpGEMM math, just sourced from a cache
-    // instead of recomputed — we expect bit-identical f64 results
-    // (the cache stores the exact bits returned by the per-call path).
-    let v_no = h_no_cache.h_sparse.val();
-    let v_yes = h_cached.h_sparse.val();
-    assert_eq!(
-        v_no.len(),
-        v_yes.len(),
-        "sparse H value-vector lengths must match"
-    );
-    let mut max_abs_diff = 0.0_f64;
-    let mut max_ulp_diff: i64 = 0;
-    for (a, b) in v_no.iter().zip(v_yes.iter()) {
-        let d = (a - b).abs();
-        if d > max_abs_diff {
-            max_abs_diff = d;
-        }
-        // ULP diff: should be exactly zero for the SpGEMM dense backend
-        // (deterministic accumulation order), tolerated up to a couple of
-        // ULPs if a future refactor introduces reduction-order variance.
-        let ai = a.to_bits() as i64;
-        let bi = b.to_bits() as i64;
-        let ulp = (ai - bi).abs();
-        if ulp > max_ulp_diff {
-            max_ulp_diff = ulp;
+    let dense = x.to_dense_arc();
+    let weighted = &*dense * &weights.insert_axis(ndarray::Axis(1));
+    let expected = dense.t().dot(&weighted) + &s_lambda;
+    let mut stored = Array2::<f64>::zeros((p, p));
+    for col in 0..p {
+        for index in fresh.symbolic().col_range(col) {
+            stored[[fresh.symbolic().row_idx()[index], col]] = fresh.val()[index];
         }
     }
-    eprintln!(
-        "[sparse-xtwx-cache] N={N} p={p} nnz_upper={} max|Δ|={max_abs_diff:.3e} max_ulp={max_ulp_diff}",
-        v_no.len()
-    );
-
-    // Bit-identical is the design contract here; permit at most ~1 ulp.
-    assert!(
-        max_abs_diff <= 1e-12,
-        "max abs diff = {max_abs_diff:.3e} exceeds 1e-12 (cache must be \
-         numerically equivalent to per-call recompute)"
-    );
-
-    // logdet should also match — it is computed from the Cholesky factor of
-    // the assembled sparse matrix; identical matrices → identical logdet.
-    let dl = (h_no_cache.logdet_h - h_cached.logdet_h).abs();
-    eprintln!(
-        "[sparse-xtwx-cache] logdet_h: no_cache={:.6} cached={:.6} |Δ|={dl:.3e}",
-        h_no_cache.logdet_h, h_cached.logdet_h
-    );
-    assert!(
-        dl <= 1e-9,
-        "logdet drift {dl:.3e} exceeds 1e-9 between cached and per-call paths"
-    );
-
-    // Sanity: ensure the assembled H is actually nontrivial (catches a
-    // degenerate test where both paths silently produce zeros).
-    let dense = dense_from_sparse_upper(&h_no_cache.h_sparse);
-    let frobenius_sq: f64 = dense.iter().map(|v| v * v).sum();
-    assert!(
-        frobenius_sq > 0.0,
-        "sanity: assembled H should have nonzero entries"
-    );
+    for ((row, col), &value) in stored.indexed_iter() {
+        let target = if row <= col { expected[[row, col]] } else { 0.0 };
+        assert!((value - target).abs() <= 1e-9, "[{row}, {col}]: {value} for {target}");
+    }
 }

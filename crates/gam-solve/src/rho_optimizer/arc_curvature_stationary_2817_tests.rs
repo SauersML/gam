@@ -22,6 +22,7 @@
 // to be left, and the most a step may buy for the rung to decide.
 
 use super::*;
+use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::array;
 use opt::OperatorObjective;
 
@@ -148,6 +149,8 @@ fn drive_arc_oracle_publishing_2817(
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Either);
     let scripted_hessian = hessian.clone();
+    let (curvatures, _) = hessian.eigh(faer::Side::Lower).expect("scripted Hessian");
+    let saddle = curvatures.iter().any(|&curvature| curvature < 0.0);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         move |_: &mut (), theta: &Array1<f64>| Ok(value(theta)),
@@ -190,12 +193,14 @@ fn drive_arc_oracle_publishing_2817(
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let guard = CostStallGuard::new(&claim_band_config_2817(CLAIM_BAND_2817), exit.clone());
     let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let feedback = terminal_fidelity_feedback();
+    feedback.last_converged.store(true, Ordering::Relaxed);
     let mut bridge = OuterSecondOrderBridge {
         obj: &mut obj,
         layout: OuterThetaLayout::new(point.len(), 0),
         hessian_source: HessianSource::Analytic,
         eval_count: 0,
-        inner_progress: None,
+        inner_progress: Some(feedback.clone()),
         last_value_grad_rho: None,
         cost_stall: Some(guard),
         cost_stall_bounds: Some(bounds),
@@ -208,11 +213,19 @@ fn drive_arc_oracle_publishing_2817(
     // settling reaches is that evaluation's outcome.
     let mut outcomes = Vec::new();
     for (iter, trial) in points.iter().enumerate() {
+        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
         let outcome = SecondOrderObjective::eval_hessian(&mut bridge, trial)
             .and_then(|sample| {
                 report_accepted_trial_3017(&ledger, iter);
                 bridge.settle_pending_trial().map_or(Ok(sample.value), Err)
             });
+        assert_cold_solves_follow_the_search_3005(
+            &feedback,
+            bridge.cost_stall.as_ref(),
+            escapes,
+            outcome.is_ok(),
+            saddle,
+        );
         match outcome {
             Ok(value) => outcomes.push(Ok(value)),
             Err(err) => {
@@ -679,11 +692,13 @@ fn published_evidence_2954(
     capture::CertificateEvidence {
         quadrature: None,
         missing_curvature: Default::default(),
+        likelier_optimum: None,
         parts: vec![capture::RhoGradientParts {
             index: 0,
             lambda: 0.5f64.exp(),
             block_quadratic: 0.0,
             rank: 1,
+            penalty_share: None,
             dim: 1,
             fixed_beta: gradient,
             logdet_h: 0.0,
@@ -804,6 +819,7 @@ fn certifying_verdict_2954() -> (
     };
     let factor = crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 1.0e-4,
+        penalty_forward_error: 0.0,
     };
     let evidence = published_evidence_2954(CERTIFIED_GRADIENT_2954, Some((criterion, factor)));
     let decision = crate::rho_optimizer::decrement_bands::outer_decrement_verdict(
@@ -820,10 +836,8 @@ fn certifying_verdict_2954() -> (
         "fixture precondition: the certificate accepts this point on its verdict: {:?}",
         decision.verdict
     );
-    assert!(
-        CERTIFIED_GRADIENT_2954 > CLAIM_BAND_2817,
-        "the stop must not come from the claim band"
-    );
+    // The stop must not come from the claim band.
+    const { assert!(CERTIFIED_GRADIENT_2954 > CLAIM_BAND_2817) };
     (config, evidence)
 }
 
@@ -881,62 +895,6 @@ fn a_descending_search_stops_at_the_first_point_its_verdict_certifies_2954() {
     let published = published.expect("the halt publishes its point");
     assert!(published.claim.converged());
     assert_eq!(published.value, COST_2817);
-}
-
-/// A caller's required `|Pg|` (#2568) holds the online stop until it is met
-/// (#3311, #3429).
-///
-/// 6ac3a704e7 took the Newton-decrement verdict at every evaluation and stopped
-/// at the first point it certified, whatever the caller required, so the exact
-/// block Gaussian REML fit returned a point short of its `|Pg| <= 1e-8`. #3429
-/// declines such a point in the online stop. This pins the boundary.
-///
-/// The descending search above halts at its first point, where the verdict
-/// certifies the residual [`CERTIFIED_GRADIENT_2954`]. With a requirement one ulp
-/// below that residual, the same search keeps moving, because the caller asked
-/// for a tighter point than the verdict needs. The exact block Gaussian REML fit
-/// is such a caller: its backward pass needs the optimum's zero gradient. With a
-/// requirement exactly at the residual, the requirement is met, and the search
-/// halts at the same first point (the control).
-#[test]
-fn a_caller_requirement_holds_the_online_stop_until_it_is_met_3311() {
-    let (config, evidence) = certifying_verdict_2954();
-    let run = |required: f64| {
-        let config = OuterConfig {
-            required_projected_gradient_norm: Some(required),
-            ..config.clone()
-        };
-        let samples = descending_2817(array![CERTIFIED_GRADIENT_2954], SECOND_STALL_2817 + 3);
-        drive_arc_oracle_publishing_2817(
-            vec![array![0.5]; samples.len()],
-            samples,
-            array![[1.0]],
-            wide_box_2817(1),
-            Some(RESOLUTION_2817),
-            |_| COST_2817,
-            Some((&config, evidence.clone())),
-        )
-    };
-
-    let (held, published) = run(CERTIFIED_GRADIENT_2954.next_down());
-    assert!(
-        held.iter().all(|outcome| outcome.is_ok()),
-        "a requirement tighter than the certified residual must keep the search moving: {held:?}"
-    );
-    assert!(published.is_none_or(|exit| !exit.claim.converged()));
-
-    let (halted, published) = run(CERTIFIED_GRADIENT_2954);
-    assert_eq!(
-        halted,
-        vec![Err(ARC_CURVATURE_STATIONARY_SENTINEL.to_string())],
-        "a requirement the residual meets must not hold the stop"
-    );
-    assert!(
-        published
-            .expect("the halt publishes its point")
-            .claim
-            .converged()
-    );
 }
 
 /// CONTROL: the curvature-resolvability rung still waits for a stalled
@@ -1300,10 +1258,12 @@ fn drive_operator_oracle_2817(
         Arc::new(Mutex::new(None)),
     );
     let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let feedback = terminal_fidelity_feedback();
+    feedback.last_converged.store(true, Ordering::Relaxed);
     let mut bridge = OuterOperatorBridge {
         obj: &mut obj,
         layout: OuterThetaLayout::new(point.len(), 0),
-        inner_progress: None,
+        inner_progress: Some(feedback.clone()),
         eval_count: 0,
         last_value_grad_rho: None,
         cost_stall: Some(guard),
@@ -1313,11 +1273,19 @@ fn drive_operator_oracle_2817(
     };
     let mut outcomes = Vec::new();
     for iter in 0..samples.len() {
+        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
         let outcome = OperatorObjective::eval_value_grad_op(&mut bridge, &point)
             .and_then(|sample| {
                 report_accepted_trial_3017(&ledger, iter);
                 bridge.settle_pending_trial().map_or(Ok(sample.value), Err)
             });
+        assert_cold_solves_follow_the_search_3005(
+            &feedback,
+            bridge.cost_stall.as_ref(),
+            escapes,
+            outcome.is_ok(),
+            false,
+        );
         match outcome {
             Ok(value) => outcomes.push(Ok(value)),
             Err(err) => {

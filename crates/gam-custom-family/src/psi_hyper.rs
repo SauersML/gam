@@ -1,5 +1,4 @@
-//! Evaluates the custom-family hyper-objective over ρ and ψ (joint and EFS variants,
-//! shared and public entry points).
+//! Evaluates the custom-family hyper-objective over ρ and ψ.
 
 use super::*;
 
@@ -93,39 +92,16 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     )
 }
 
-/// Certify a solved coefficient mode as a mode of the trial point's posterior, and refresh its
-/// block predictors: the solve converged, and the family does not prove the converged point is no
-/// mode of this posterior (gam#3003). Every published mode passes this one certificate, whichever
-/// start it was solved from (gam#3173).
-pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
+/// Certify that a coefficient mode's solve converged. Every mode a trial point is priced at passes
+/// this one certificate, whichever start it was solved from (gam#3173).
+pub(crate) fn certify_inner_mode(
     options: &BlockwiseFitOptions,
-    inner: &mut BlockwiseInnerResult,
+    inner: &BlockwiseInnerResult,
     rho_dim: usize,
     psi_dim: usize,
 ) -> Result<(), CustomFamilyError> {
     if !inner.converged {
         return Err(inner_solve_not_converged_error(inner, options, rho_dim, psi_dim));
-    }
-
-    // gam#3003: a converged mode the family proves is not a mode of this trial
-    // point's posterior refuses the trial point, as an unconverged one does.
-    if let Some(refusal) = family
-        .coefficient_mode_refusal(
-            specs,
-            &inner.block_states,
-            inner.log_likelihood,
-            inner.penalty_value,
-            inner.penalties.s_lambdas(),
-        )
-        .map_err(CustomFamilyError::from)?
-    {
-        return Err(match refusal {
-            CoefficientModeRefusal::NotIdentified { reason } => {
-                CustomFamilyError::ModeNotIdentified { reason }
-            }
-        });
     }
     Ok(())
 }
@@ -189,7 +165,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             warm_start,
         )?,
     };
-    certify_inner_mode(family, specs, options, &mut inner, rho_dim, psi_dim)?;
+    certify_inner_mode(options, &inner, rho_dim, psi_dim)?;
     // gam#2765: the constrained Laplace normalizer's inputs at this mode.
     inner.cone_normalizer = custom_family_cone_normalizer_input(
         family,
@@ -197,7 +173,24 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         hyper_layout.as_ref(),
         &inner,
     )?;
-    let mode = ModeCurvature::at(family, &inner, specs, options)?;
+    let solved = ModeCurvature::at(family, &inner, specs, options)?;
+    // gam#2748: from here on `family` and `mode` have the curvature the criterion reads.
+    let criterion_family = family.criterion_curvature_family();
+    let (stationarity, mode) = match criterion_family.as_ref() {
+        Some(criterion) => {
+            let (remainder, mode) = StationarityRemainder::between(
+                family,
+                criterion,
+                &solved,
+                specs,
+                &hyper_layout,
+                options,
+            )?;
+            (Some(remainder), mode)
+        }
+        None => (None, solved),
+    };
+    let family = criterion_family.as_ref().unwrap_or(family);
     let jeffreys = match inner.jeffreys.take() {
         Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
         // The mode was priced before, and that evaluation took the term.
@@ -230,7 +223,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     } else {
         None
     };
-    let drifts = mode.drifts(family, specs);
+    let drifts = JointDerivProvider { stationarity, ..mode.drifts(family, specs) };
     let mut result = joint_outer_evaluate(
         &inner,
         &per_block,
@@ -374,24 +367,17 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     let criterion_options = criterion_inner_solve_options(family, &eval_options, psi_dim);
     let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
     let certify = |start: Option<&ConstrainedWarmStart>| {
-        let mut inner = inner_blockwise_fit(
+        let inner = inner_blockwise_fit(
             family,
             specs,
             &per_block,
             solve_options,
             start,
         )?;
-        certify_inner_mode(
-            family,
-            specs,
-            &eval_options,
-            &mut inner,
-            rho_current.len(),
-            psi_dim,
-        )?;
+        certify_inner_mode(&eval_options, &inner, rho_current.len(), psi_dim)?;
         Ok(inner)
     };
-    let price = |inner: BlockwiseInnerResult| {
+    let price = |inner: BlockwiseInnerResult, eval_mode: EvalMode| {
         evaluate_custom_family_hyper_internal_shared(
             family,
             specs,
@@ -409,7 +395,9 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         evaluation,
         start: selected_candidate,
         refusals,
-    } = evaluate_lowest_mode(family, rho_current, &starts, certify, price)?;
+    } = evaluate_lowest_mode(
+        family, specs, rho_current, &starts, 0, eval_mode, certify, price,
+    )?;
 
     if !matches!(eval_mode, EvalMode::ValueOnly) {
         validate_requested_best_mode_derivatives(
@@ -740,231 +728,4 @@ pub fn joint_hyper_options_for_outer_tolerance(
     let mut eval_options = options.clone();
     eval_options.outer_tol = eval_options.outer_tol.max(outer_tol);
     eval_options
-}
-
-pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    warm_start: Option<&ConstrainedWarmStart>,
-) -> Result<
-    (
-        gam_problem::EfsEval,
-        ConstrainedWarmStart,
-        bool,
-        BlockwiseInnerResult,
-        Option<Array2<f64>>,
-    ),
-    CustomFamilyError,
-> {
-    if hyper_layout.block_count() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper layout block count mismatch: got {}, expected {}",
-            hyper_layout.block_count(),
-            specs.len()
-        );
-    }
-    if penalty_counts.len() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper penalty-count block mismatch: got {}, expected {}",
-            penalty_counts.len(),
-            specs.len()
-        );
-    }
-
-    let rho_dim = penalty_counts.iter().sum::<usize>();
-    let psi_dim = hyper_layout.len();
-    if psi_dim == 0 {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "evaluate_custom_family_joint_hyper_efs",
-            reason: "joint hyper EFS requires at least one ψ coordinate".to_string(),
-        });
-    }
-    if rho_current.len() != rho_dim {
-        crate::bail_dim_custom!(
-            "joint hyper rho dimension mismatch: got {}, expected {} (psi={})",
-            rho_current.len(),
-            rho_dim,
-            psi_dim
-        );
-    }
-
-    let per_block = split_log_lambdas(rho_current, penalty_counts)?;
-    let inner = inner_blockwise_fit(family, specs, &per_block, options, warm_start)?;
-    if !inner.converged {
-        let theta_dim = rho_dim + psi_dim;
-        log::debug!(
-            "[OUTER] custom-family joint-hyper EFS inner solve did not converge after {} cycle(s); \
-             skipping joint-hyper EFS derivative assembly for theta_dim={} (rho_dim={}, psi_dim={})",
-            inner.cycles,
-            theta_dim,
-            rho_dim,
-            psi_dim,
-        );
-        let (eval, warm, converged) = nonconverged_outer_efs_result(
-            &inner,
-            rho_current,
-            theta_dim,
-            "custom-family joint-hyper EFS non-converged inner solve",
-        )
-        .map_err(CustomFamilyError::from)?;
-        return Ok((eval, warm, converged, inner, None));
-    }
-
-    refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
-    let ranges = block_param_ranges(specs);
-    let mode = ModeCurvature::at(family, &inner, specs, options)?;
-    mode.warm_up(EvalMode::ValueAndGradient)?;
-    let total = mode.beta.len();
-    // The fixed-point criterion carries no Jeffreys term.
-    let ext_bundle = PsiCalculus::coordinates(
-        family,
-        &mode.states,
-        specs,
-        options,
-        &hyper_layout,
-        &inner.penalties,
-        None,
-        false,
-        EvalMode::ValueAndGradient,
-    )?;
-    if let Some(coord) = ext_bundle.coords.iter().find(|coord| coord.g.len() != total) {
-        crate::bail_dim_custom!(
-            "joint-hyper EFS psi score length {}, expected {total}",
-            coord.g.len()
-        );
-    }
-    // The natural-frame ψ scores `g_j = ∂_{ψ_j} ∇_β F` the owned mode carries
-    // to fit assembly (#2677); see `CustomFamilyOwnedMode::psi_scores`.
-    let mut psi_scores = Array2::<f64>::zeros((total, ext_bundle.coords.len()));
-    for (column, coord) in ext_bundle.coords.iter().enumerate() {
-        psi_scores.column_mut(column).assign(&coord.g);
-    }
-    let drifts = mode.drifts(family, specs);
-    let efs_eval = joint_outer_evaluate_efs(
-        &inner,
-        &per_block,
-        &mode.beta,
-        mode.likelihood,
-        drifts,
-        &ranges,
-        options,
-        gam_problem::RhoPrior::Flat,
-        family.pseudo_logdet_mode(),
-        Some(ext_bundle),
-    )?;
-
-    let warm = constrained_warm_start_from_inner(rho_current, &inner);
-
-    Ok((efs_eval, warm, inner.converged, inner, Some(psi_scores)))
-}
-
-/// Evaluate the joint custom-family hyper-surface in fixed-point form for the
-/// outer EFS / hybrid-EFS planners.
-pub fn evaluate_custom_family_joint_hyper_efs<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: &CustomFamilyHyperLayout,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<CustomFamilyJointHyperEfsResult, CustomFamilyError> {
-    Ok(evaluate_custom_family_joint_hyper_efs_owned(
-        family,
-        specs,
-        options,
-        rho_current,
-        hyper_layout,
-        warm_start,
-    )?
-    .result)
-}
-
-/// Evaluate the EFS joint hyperparameter map and retain the exact coefficient
-/// mode that produced it.
-pub fn evaluate_custom_family_joint_hyper_efs_owned<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: &CustomFamilyHyperLayout,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<CustomFamilyJointHyperEfsOwnedResult, CustomFamilyError> {
-    evaluate_custom_family_joint_hyper_efs_owned_shared(
-        family,
-        specs,
-        options,
-        rho_current,
-        Arc::new(hyper_layout.clone()),
-        warm_start,
-    )
-}
-
-/// Shared-layout variant of
-/// [`evaluate_custom_family_joint_hyper_efs_owned`].
-pub(crate) fn evaluate_custom_family_joint_hyper_efs_owned_shared<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<CustomFamilyJointHyperEfsOwnedResult, CustomFamilyError> {
-    let penalty_counts = validate_blockspecs(specs)?;
-    if hyper_layout.block_count() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper layout block count mismatch: got {}, expected {}",
-            hyper_layout.block_count(),
-            specs.len()
-        );
-    }
-    let hyper_values = hyper_layout.values().clone();
-    let (efs_eval, warm_start, inner_converged, inner, psi_scores) = if hyper_layout.is_empty() {
-        let (efs_eval, warm_start, inner_converged, inner) = outerobjectiveefs(
-            family,
-            specs,
-            options,
-            &penalty_counts,
-            rho_current,
-            warm_start.map(|w| &w.inner),
-            gam_problem::RhoPrior::Flat,
-        )
-        .map_err(CustomFamilyError::from)?;
-        (efs_eval, warm_start, inner_converged, inner, None)
-    } else {
-        evaluate_custom_family_joint_hyper_efs_internal_shared(
-            family,
-            specs,
-            options,
-            &penalty_counts,
-            rho_current,
-            Arc::clone(&hyper_layout),
-            warm_start.map(|w| &w.inner),
-        )?
-    };
-    let mode = CustomFamilyOwnedMode {
-        objective: efs_eval.cost,
-        rho: warm_start.rho.clone(),
-        hyper_values: hyper_values.clone(),
-        inner,
-        psi_scores,
-    };
-    Ok(CustomFamilyJointHyperEfsOwnedResult {
-        result: outer_efs_result_to_joint_hyper_efs_result(
-            efs_eval,
-            warm_start,
-            inner_converged,
-            hyper_values,
-        ),
-        mode,
-    })
 }

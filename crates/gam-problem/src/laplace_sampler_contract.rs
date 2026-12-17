@@ -1,39 +1,11 @@
-//! Laplace-correction / mode-posterior sampler contract (trait-inversion #1521).
+//! The data and the traits of the #784 block-local Laplace correction, with its thresholds and
+//! the search for its Gauss–Hermite orders.
 //!
-//! gam-solve's REML inner loop (`#784` block-local quadrature correction)
-//! and the custom-family never-fail covariance path call into the
-//! gam-inference-tier NUTS / importance-sampling engine (`inference::hmc_io`,
-//! ~8k lines) — an UP-edge that keeps gam-solve in the inference SCC.
-//!
-//! The COMPUTATION (NUTS, importance sampling, the directional-cubic eigen
-//! diagnostic) is irreducibly above gam-solve and STAYS UP in `hmc_io`. Only
-//! the neutral surface is contract-downed here, mirroring the `rho_posterior`
-//! data-down (#1521):
-//!
-//! * the plain-DATA result carriers gam-solve reads
-//!   ([`BlockQuadratureMarginal`], [`BlockQuadratureMoments`],
-//!   [`LaplaceTrustworthiness`]);
-//! * the caller-supplied [`BlockExcessTarget`] evaluator gam-solve IMPLEMENTS
-//!   (its `Gam784BlockTarget`), so the trait must live below both;
-//! * the CORRECTOR TRAIT [`LaplaceMarginalCorrector`] gam-solve calls THROUGH; the
-//!   monolith / gam-inference implements it over `hmc_io` and injects the impl
-//!   via the process-level registry below.
-//!
-//! The pure threshold math ([`laplace_skewness_threshold`],
-//! [`laplace_trustworthiness_from_skewness`]) has no sampler dependency, so it is
-//! moved down outright (gam-solve calls it directly), and so does the admission's
-//! order selection ([`select_block_quadrature_orders`]), which only calls the
-//! corrector.
-//!
-//! When no impl is registered (e.g. a build that never links the sampler tier)
-//! the sampler getters return `None` and gam-solve degrades to its existing
-//! decline paths — the `#784` correction returns zero (already a frequent
-//! decline outcome) and the never-fail covariance path keeps the
-//! optimizer-conditional covariance (already the `Err(reason)` fallback). The
-//! contract therefore introduces no behavioral cliff and no stub.
+//! gam-solve implements both sides: the target whose remainder is integrated
+//! ([`BlockExcessTarget`]) and the rules that integrate it ([`LaplaceMarginalCorrector`]). They
+//! live here because `EstimationError` reports a refused order search in these terms.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2};
@@ -42,13 +14,8 @@ use ndarray::{Array1, Array2};
 
 /// Adaptive, block-local Laplace-trustworthiness verdict (issue #784): which
 /// curvature directions are too non-Gaussian for the plain Laplace summary.
-///
-/// Field-for-field the monolith `hmc_io` type; that module re-exports this so
-/// its construction sites name it unchanged.
 #[derive(Clone, Debug)]
 pub struct LaplaceTrustworthiness {
-    /// Per-direction standardized skewness `γ_r`.
-    pub directional_skewness: Array1<f64>,
     /// Indices of the directions whose skewness exceeds the auto-derived
     /// validity threshold (the curvature-heavy, non-Gaussian block).
     pub untrustworthy_directions: Vec<usize>,
@@ -319,7 +286,6 @@ pub fn laplace_trustworthiness_from_skewness(
         }
     }
     LaplaceTrustworthiness {
-        directional_skewness: directional_skewness.clone(),
         untrustworthy_directions,
         threshold,
         max_abs_skewness,
@@ -589,9 +555,7 @@ impl std::fmt::Display for BlockQuadratureOrderStep {
 /// log-posterior, restricted to the curvature-heavy block subspace (issue #784).
 ///
 /// Implemented by gam-solve's `Gam784BlockTarget`; consumed by
-/// [`LaplaceMarginalCorrector::block_quadrature_marginal_correction`]. Lives in this
-/// neutral crate so both the implementor (gam-solve) and the sampler impl (the
-/// gam-inference monolith) name the same trait without an SCC edge.
+/// [`LaplaceMarginalCorrector::block_quadrature_marginal_correction`].
 pub trait BlockExcessTarget {
     /// Dimension `m` of the block subspace (number of untrustworthy directions
     /// being integrated).
@@ -766,21 +730,14 @@ pub trait BlockAxisTruncation {
     fn excess_slope(&self, t: f64, displaced_neg_score: &Array1<f64>) -> f64;
 }
 
-// ───────────────────────── injected sampler traits ───────────────────────────
+// ───────────────────────── integration rules ─────────────────────────────────
 
-/// The gam-inference-tier sampler for the #784 block-local Laplace correction.
-///
-/// Implementable UP in an inference tier over
-/// (`laplace_directional_cubic_diagnostic` + `block_quadrature_marginal_correction`)
-/// and injected DOWN via [`set_laplace_marginal_corrector`]. The standard
-/// estimator installs the deterministic quadrature implementation; alternate
-/// embeddings may install another implementation before process initialization.
+/// The rules the #784 block-local Laplace correction is integrated with.
 pub trait LaplaceMarginalCorrector: Send + Sync {
     /// Per-direction standardized cubic skewness `γ_r` of the local posterior
     /// along the caller's Hessian eigenpairs `(eigenvalues[r], eigenvectors[:, r])`:
     /// returns `(max_r |γ_r|, γ)` with `γ[r]` aligned to pair `r`. Pure
-    /// eigen-diagnostic (no sampling), but kept behind the trait because it
-    /// lives in the sampler module up-tier.
+    /// eigen-diagnostic, no sampling.
     ///
     /// The caller supplies the eigensystem so that `γ` is indexed by the SAME
     /// pairs the caller builds its block from, and so that those pairs can be
@@ -878,24 +835,6 @@ pub trait LaplaceMarginalCorrector: Send + Sync {
     fn is_representable_order(&self, order: usize) -> bool;
 }
 
-// ───────────────────────── process-level injection registry ──────────────────
-
-static LAPLACE_MARGINAL_CORRECTOR: OnceLock<Box<dyn LaplaceMarginalCorrector>> = OnceLock::new();
-
-/// Register the #784 block-local Laplace corrector. First writer wins; a later
-/// call is ignored so a re-init can never swap a live criterion mid-run.
-pub fn set_laplace_marginal_corrector(
-    corrector: Box<dyn LaplaceMarginalCorrector>,
-) -> Result<(), Box<dyn LaplaceMarginalCorrector>> {
-    LAPLACE_MARGINAL_CORRECTOR.set(corrector)
-}
-
-/// The registered #784 block-local Laplace corrector, or `None` when the
-/// embedding has not initialized the inference tier.
-pub fn laplace_marginal_corrector() -> Option<&'static dyn LaplaceMarginalCorrector> {
-    LAPLACE_MARGINAL_CORRECTOR.get().map(|b| b.as_ref())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -972,7 +911,6 @@ mod tests {
     #[test]
     fn fallback_required_true_when_directions_nonempty() {
         let lt = LaplaceTrustworthiness {
-            directional_skewness: array![1.0_f64],
             untrustworthy_directions: vec![0],
             threshold: 0.5,
             max_abs_skewness: 1.0,
@@ -983,7 +921,6 @@ mod tests {
     #[test]
     fn fallback_required_false_when_directions_empty() {
         let lt = LaplaceTrustworthiness {
-            directional_skewness: array![0.1_f64],
             untrustworthy_directions: vec![],
             threshold: 0.5,
             max_abs_skewness: 0.1,

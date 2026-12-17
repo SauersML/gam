@@ -96,13 +96,15 @@ use ndarray::{Array1, Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use gam_geometry::RiemannianManifold;
 use gam_geometry::constant_curvature::{ConstantCurvature, distance_kappa_jet};
 
 use super::{
-    ActivePenalty, BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivativeBundle,
+    BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivativeBundle,
     BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult, CenterStrategy, CenterStrategyKind,
     ConstructiveQuadratic, PenaltyCandidate, PenaltySource, center_strategy_kind,
-    filter_penalty_candidates, select_centers_by_strategy, weighted_coefficient_sum_to_zero_transform,
+    filter_penalty_candidates, realized_center_strategy, select_centers_by_strategy,
+    weighted_coefficient_sum_to_zero_transform,
 };
 
 /// Realized-design identifiability policy for the constant-curvature smooth.
@@ -177,9 +179,6 @@ pub struct ConstantCurvatureBasisSpec {
     /// mistaken for a user pin on the next fit.
     #[serde(default)]
     pub length_scale_fixed: bool,
-    /// Add a whole-function shrinkage penalty, the function mass at the centers
-    /// `Σ_c f(c)²`, alongside the RKHS Gram penalty, with its own λ.
-    pub double_penalty: bool,
     /// Realized-design identifiability policy (see type docs).
     #[serde(default)]
     pub identifiability: ConstantCurvatureIdentifiability,
@@ -193,50 +192,17 @@ impl Default for ConstantCurvatureBasisSpec {
             kappa_fixed: false,
             length_scale: 0.0,
             length_scale_fixed: false,
-            // No double-penalty ridge by default (#1464). The RKHS Gram penalty
-            // zᵀKz is strictly PD/full-rank on distinct centers, so it already
-            // regularizes every coefficient direction — the ridge `I` adds no
-            // stability. Worse, `I` is curvature-BLIND: with its own λ it absorbs
-            // the data fit independently of κ. Curvature-sign identification
-            // remains the separate #1464 problem; an extra curvature-blind
-            // ridge cannot resolve it.
-            double_penalty: false,
             identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
         }
     }
 }
 
-/// Validate that every row of `points` is finite and inside the
-/// κ-stereographic chart: `1 + κ‖x‖² > 0`, the open ball `‖x‖ < 1/√(−κ)` for
-/// κ < 0 and vacuous for κ ≥ 0.
-///
-/// **The vacuity on the κ ≥ 0 branch is not a gap, and this doc used to read as
-/// if it were** (gam#2687 quoted the old wording — *"automatic for κ ≥ 0"* — as
-/// evidence that the code did not implement its own comment). The two branches
-/// have different constraints, of different ARITY, enforced at different sites:
-///
-/// * **κ < 0 — a PER-POINT gauge, enforced here.** `λ(p) = 1 + κ‖p‖²` is the
-///   conformal factor's denominator; it vanishes when `p` reaches the Poincaré
-///   ball's boundary. One point is enough to violate it, so a per-row scan is
-///   the right check and this function is where it belongs. It runs on data
-///   **and** centers, because both are points the kernel evaluates.
-/// * **κ > 0 — a PER-PAIR fold, enforced by the κ box.** `λ` really cannot
-///   vanish for κ ≥ 0, but the quantity that does is
-///   `D = 1 + 2κ⟨x,c⟩ + κ²‖x‖²‖c‖²`, the Möbius denominator of
-///   `w = (−x) ⊕_κ c`, which is `(1 − κ‖x‖‖c‖)²` for an anti-aligned pair and
-///   vanishes at the antipodal fold `κ = 1/(‖x‖‖c‖)`. No per-point predicate can
-///   see it — it is a property of a PAIR — so the retreat is taken upstream, by
-///   [`constant_curvature_kappa_bounds`](crate::smooth::constant_curvature_kappa_bounds),
-///   which caps `|κ|` at `F/R²` over `R = max‖p‖` on `data ∪ centers` (gam#2716:
-///   over `data` alone, a user-provided center past `2·max‖x‖` put the box past
-///   the fold and made it doubly covered).
-///
-/// So there is exactly one wall per branch and each is checked against its own
-/// geometry; neither is the other mirrored. Gated by
-/// `spherical_branch_folds_at_kappa_r2_one_so_the_kappa_window_is_symmetric_2687`
-/// (gam-geometry) and by `crate::smooth::constant_curvature_kappa_box_tests`,
-/// which drives both endpoints of the shipped box through this function and
-/// through the shipped `distance`.
+/// Check that every row of `points` is finite and inside the κ-stereographic chart, where
+/// `1 + κ‖x‖² > 0`: the open ball `‖x‖ < 1/√(−κ)` for κ < 0, and everywhere for κ ≥ 0. What can
+/// go wrong for κ > 0 concerns two points, which are antipodal at `κ‖x‖‖c‖ = 1`; the distance
+/// refuses such a pair, and
+/// [`constant_curvature_kappa_bounds`](crate::smooth::constant_curvature_kappa_bounds) keeps the
+/// search away from it.
 pub(crate) fn validate_chart_points(
     points: ArrayView2<'_, f64>,
     kappa: f64,
@@ -820,40 +786,15 @@ pub fn build_constant_curvature_basis(
     // raising recovery toward the unconstrained RKHS ceiling. The penalty stays
     // exactly proportional to zᵀKz, so the constrained-kernel-Gram contract is
     // unchanged.
-    let mut candidates = vec![PenaltyCandidate {
+    //
+    // It is the only penalty. It is positive definite on distinct centers, so no function
+    // is left free. A second one that does not depend on κ would take over the fit at any
+    // curvature and drive κ̂ to the edge of the chart (#1464).
+    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
         matrix: penalty,
         source: PenaltySource::Primary,
         normalization_scale: 1.0,
-        kronecker_factors: None,
-        op: None,
-    }];
-    if spec.double_penalty {
-        // #1531: the primary here is the RKHS kernel Gram zᵀKz, strictly PD /
-        // full-rank on distinct centers, so there is no unpenalized function
-        // subspace and the second shrinkage coordinate targets the whole
-        // function. SPEC rule 5 puts that penalty on the function, not on the
-        // coefficients: the ridge is the function mass at the centers,
-        // `Σ_c f(c)² = βᵀ(K_CC z)ᵀ(K_CC z)β`, the same center-quadrature metric the
-        // thin-plate double penalty uses, where `‖β‖²` would depend on how the
-        // kernel chart happens to be parameterized. It ships raw
-        // (`normalization_scale = 1`) like the primary, so its ψ-jets in
-        // [`build_constant_curvature_basis_psi_derivatives`] carry no quotient rule.
-        // The regression test `constant_curvature_gram_is_full_rank_so_identity_is_the_only_double_penalty`
-        // locks the full-rank fact that justifies a whole-function ridge.
-        let center_design = gauge.restrict_design(&raw_penalty);
-        let function_mass = symmetrize(&center_design.t().dot(&center_design));
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                function_mass,
-                "constant-curvature whole-function mass ridge",
-            )?,
-            source: PenaltySource::DoublePenaltyNullspace,
-            normalization_scale: 1.0,
-            kronecker_factors: None,
-            op: None,
-        });
-    }
-    let filtered = filter_penalty_candidates(candidates)?;
+    }])?;
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
@@ -865,115 +806,45 @@ pub fn build_constant_curvature_basis(
             length_scale,
             constraint_transform: Some(z),
         },
-        joint_null_rotation: None,
     })
 }
 
-/// Select constant-curvature centers.
-///
-/// Upper bound on `max‖c‖²`, the largest squared chart radius among the centers
-/// `select_constant_curvature_centers` will return for `strategy` on `data` —
-/// computed WITHOUT materializing them.
-///
-/// Every κ bound is denominated in a chart radius, and the set that radius must
-/// be taken over is the one the kernel EVALUATES: `K_κ` calls
-/// `ConstantCurvature::distance(x, c)` for each (data row, center) pair and
-/// `validate_chart_points` checks data **and** centers. Taking the radius over
-/// `data` alone is only correct while every center is inside the data hull
-/// (gam#2716). Two strategies break that:
-///
-/// * [`CenterStrategy::UserProvided`] — left verbatim by
-///   `select_constant_curvature_centers`, so a center may sit at any radius.
-/// * [`CenterStrategy::UniformGrid`] — the Cartesian product of per-axis
-///   linspaces over the data's *bounding box*, so a corner center sits at the
-///   bounding box corner, radius up to `√d·max‖x‖`, outside the hull for `d ≥ 2`.
-///
-/// Every other strategy assigns either a data row verbatim (equal-mass leaves,
-/// farthest point) or a convex combination of data rows (k-means centroids), so
-/// `max‖c‖ ≤ max‖x‖` and this returns exactly the data radius — which is what
-/// makes the κ box bit-identical to its pre-#2716 value on every data-driven
-/// strategy. The origin-snap in `select_constant_curvature_centers` only ever
-/// moves a center toward the origin, so it cannot invalidate an upper bound.
-///
-/// The match is exhaustive rather than wildcarded: a new strategy has to state
-/// its own radius law instead of silently inheriting a wrong one.
-pub(crate) fn constant_curvature_center_chart_radius2(
+/// The largest squared distance from the origin among the points a constant-curvature kernel
+/// evaluates: the rows, and the centers that `strategy` places on them. Centers are rows or means
+/// of rows, except given ones, which may be anywhere (gam#2716), and those of a grid over the
+/// rows' bounding box, which has a corner up to `√d` times as far out as any row. A value that is
+/// not finite is left out here; the basis refuses it by name.
+pub(crate) fn constant_curvature_chart_radius2(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
     strategy: &CenterStrategy,
 ) -> f64 {
-    match strategy {
-        CenterStrategy::Auto(inner) => {
-            constant_curvature_center_chart_radius2(data, feature_cols, inner)
-        }
-        CenterStrategy::DuchonSpectral { knots, .. } => {
-            constant_curvature_center_chart_radius2(data, feature_cols, knots)
-        }
-        CenterStrategy::UserProvided(centers) => {
-            let mut max_r2 = 0.0_f64;
-            for row in centers.outer_iter() {
-                let mut r2 = 0.0_f64;
-                for &v in row.iter() {
-                    if v.is_finite() {
-                        r2 += v * v;
-                    }
-                }
-                max_r2 = max_r2.max(r2);
-            }
-            max_r2
-        }
-        CenterStrategy::UniformGrid { .. } => {
-            // The grid spans `[min_c, max_c]` per axis, so the extreme center
-            // radius is realized at the bounding-box corner whose coordinate is
-            // `max(|min_c|, |max_c|)` on every axis simultaneously.
-            let mut corner_r2 = 0.0_f64;
-            for &c in feature_cols.iter() {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for row in data.outer_iter() {
-                    if let Some(&v) = row.get(c)
-                        && v.is_finite()
-                    {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
-                    }
-                }
-                if lo.is_finite() && hi.is_finite() {
-                    let extreme = lo.abs().max(hi.abs());
-                    corner_r2 += extreme * extreme;
-                }
-            }
-            corner_r2
-        }
-        CenterStrategy::EqualMass { .. }
+    let squared = |value: Option<&f64>| {
+        value.filter(|value| value.is_finite()).map_or(0.0, |value| value * value)
+    };
+    let farthest_row = data
+        .outer_iter()
+        .map(|row| feature_cols.iter().map(|&column| squared(row.get(column))).sum::<f64>())
+        .fold(0.0, f64::max);
+    let farthest_center = match realized_center_strategy(strategy) {
+        CenterStrategy::UserProvided(centers) => centers
+            .outer_iter()
+            .map(|center| center.iter().map(|value| squared(Some(value))).sum::<f64>())
+            .fold(0.0, f64::max),
+        CenterStrategy::UniformGrid { .. } => feature_cols
+            .iter()
+            .map(|&column| {
+                data.outer_iter().map(|row| squared(row.get(column))).fold(0.0, f64::max)
+            })
+            .sum(),
+        CenterStrategy::Auto(_)
+        | CenterStrategy::DuchonSpectral { .. }
+        | CenterStrategy::EqualMass { .. }
         | CenterStrategy::EqualMassCovarRepresentative { .. }
         | CenterStrategy::FarthestPoint { .. }
-        | CenterStrategy::KMeans { .. } => {
-            constant_curvature_data_chart_radius2(data, feature_cols)
-        }
-    }
-}
-
-/// `max‖x‖²` over the term's feature columns of `data`, the other half of the
-/// evaluated pair set. Non-finite coordinates are skipped rather than poisoning
-/// the maximum (the basis build refuses them separately, by row and name).
-pub(crate) fn constant_curvature_data_chart_radius2(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-) -> f64 {
-    let mut max_r2 = 0.0_f64;
-    for row in data.outer_iter() {
-        let mut r2 = 0.0_f64;
-        for &c in feature_cols.iter() {
-            if let Some(&v) = row.get(c)
-                && v.is_finite()
-            {
-                r2 += v * v;
-            }
-        }
-        max_r2 = max_r2.max(r2);
-    }
-    max_r2
+        | CenterStrategy::KMeans { .. } => 0.0,
+    };
+    f64::max(farthest_row, farthest_center)
 }
 
 /// The stereographic constant-curvature chart has a distinguished pole: the
@@ -1055,38 +926,13 @@ pub(crate) fn symmetrize(m: &Array2<f64>) -> Array2<f64> {
     gam_linalg::matrix::symmetrize(m)
 }
 
-/// Map one ψ-derivative of the primary penalty and of the whole-function ridge
-/// onto the active penalty list by source — the constant-curvature analogue of
-/// the Matérn double-penalty derivative selector. Both penalties move with ψ:
-/// the RKHS Gram `zᵀK(C,C)z` and the center function mass `(K(C,C)z)ᵀ(K(C,C)z)`.
-/// Any other source would mean the basis grew a penalty whose ψ-movement is
-/// unaccounted for, so we refuse loudly rather than silently drop a term.
-pub(crate) fn active_constant_curvature_penalty_derivatives(
-    penalties: &[ActivePenalty],
-    primary_derivative: &Array2<f64>,
-    ridge_derivative: &Array2<f64>,
-) -> Result<Vec<Array2<f64>>, BasisError> {
-    penalties
-        .iter()
-        .map(|penalty| match &penalty.info.source {
-            PenaltySource::Primary => Ok(primary_derivative.clone()),
-            PenaltySource::DoublePenaltyNullspace => Ok(ridge_derivative.clone()),
-            other => Err(BasisError::InvalidInput(format!(
-                "unexpected constant-curvature penalty source in κ-derivative path: {other:?}"
-            ))),
-        })
-        .collect()
-}
-
 /// Design and penalty jets of the realized constant-curvature smooth in BOTH
 /// outer coordinates, `ψ = (κ, η)` with `η = ln ℓ` (gam#2747).
 ///
-/// The realized construction is `X = K(data,C)·z`, `S = symm(zᵀK(C,C)z)` and,
-/// with `double_penalty`, the ridge `R = symm((K(C,C)z)ᵀ(K(C,C)z))`, all with `z`
-/// and the centers ψ-FIXED, so every block below is the corresponding kernel jet
-/// pushed through the same ψ-fixed linear maps (the ridge by the product rule).
-/// Both penalties ship raw (`normalization_scale = 1`), so no normalization
-/// quotient rule participates.
+/// The realized construction is `X = K(data,C)·z` and `S = symm(zᵀK(C,C)z)` with
+/// `z` and the centers ψ-FIXED, so every block below is the corresponding kernel
+/// jet pushed through the same ψ-fixed linear maps. The penalty ships raw
+/// (`normalization_scale = 1`), so no normalization quotient rule participates.
 #[derive(Clone, Debug)]
 pub struct ConstantCurvaturePsiJets {
     /// `∂X/∂κ`.
@@ -1099,16 +945,16 @@ pub struct ConstantCurvaturePsiJets {
     pub design_kappa_eta: Array2<f64>,
     /// `∂²X/∂η²`.
     pub design_eta2: Array2<f64>,
-    /// `∂S_m/∂κ`, one per ACTIVE penalty in the realized basis's order.
-    pub penalties_kappa: Vec<Array2<f64>>,
-    /// `∂S_m/∂η`.
-    pub penalties_eta: Vec<Array2<f64>>,
-    /// `∂²S_m/∂κ²`.
-    pub penalties_kappa2: Vec<Array2<f64>>,
-    /// `∂²S_m/∂κ∂η`.
-    pub penalties_kappa_eta: Vec<Array2<f64>>,
-    /// `∂²S_m/∂η²`.
-    pub penalties_eta2: Vec<Array2<f64>>,
+    /// `∂S/∂κ`.
+    pub penalty_kappa: Array2<f64>,
+    /// `∂S/∂η`.
+    pub penalty_eta: Array2<f64>,
+    /// `∂²S/∂κ²`.
+    pub penalty_kappa2: Array2<f64>,
+    /// `∂²S/∂κ∂η`.
+    pub penalty_kappa_eta: Array2<f64>,
+    /// `∂²S/∂η²`.
+    pub penalty_eta2: Array2<f64>,
 }
 
 /// Full `(κ, η)` derivative bundle for the constant-curvature smooth — the
@@ -1182,34 +1028,7 @@ pub fn build_constant_curvature_basis_psi_derivatives(
         length_scale,
     )?;
 
-    // Align each penalty derivative with the realized active penalty list
-    // (primary always; the function-mass ridge only when double_penalty).
-    // Rebuild the realized basis once to read `penaltyinfo`.
-    let base = build_constant_curvature_basis(data, spec)?;
-    let penalty_block =
-        |raw: &Array2<f64>, ridge: &Array2<f64>| -> Result<Vec<Array2<f64>>, BasisError> {
-            let restricted = symmetrize(&gauge.restrict_penalty(raw));
-            active_constant_curvature_penalty_derivatives(&base.active_penalties, &restricted, ridge)
-        };
-
-    // Ridge ψ-jets: `R = symm(AᵀA)` with `A = K(C,C)·z`, so by the product rule
-    // `∂R = cross(∂A, A)` and `∂²R = cross(∂²A, A) + cross(∂A, ∂'A)`, where
-    // `cross(U, V) = UᵀV + VᵀU` is exactly symmetric like the value.
-    let cross = |u: &Array2<f64>, v: &Array2<f64>| -> Array2<f64> {
-        let product = u.t().dot(v);
-        &product + &product.t()
-    };
-    let center_design = gauge.restrict_design(&cc.value);
-    let center_kappa = gauge.restrict_design(&cc.d_kappa);
-    let center_eta = gauge.restrict_design(&cc.d_eta);
-    let ridge_kappa = cross(&center_kappa, &center_design);
-    let ridge_eta = cross(&center_eta, &center_design);
-    let ridge_kappa2 = &cross(&gauge.restrict_design(&cc.d_kappa2), &center_design)
-        + &cross(&center_kappa, &center_kappa);
-    let ridge_kappa_eta = &cross(&gauge.restrict_design(&cc.d_kappa_eta), &center_design)
-        + &cross(&center_kappa, &center_eta);
-    let ridge_eta2 = &cross(&gauge.restrict_design(&cc.d_eta2), &center_design)
-        + &cross(&center_eta, &center_eta);
+    let penalty_block = |raw: &Array2<f64>| symmetrize(&gauge.restrict_penalty(raw));
 
     Ok(ConstantCurvaturePsiJets {
         design_kappa: gauge.restrict_design(&dc.d_kappa),
@@ -1217,11 +1036,11 @@ pub fn build_constant_curvature_basis_psi_derivatives(
         design_kappa2: gauge.restrict_design(&dc.d_kappa2),
         design_kappa_eta: gauge.restrict_design(&dc.d_kappa_eta),
         design_eta2: gauge.restrict_design(&dc.d_eta2),
-        penalties_kappa: penalty_block(&cc.d_kappa, &ridge_kappa)?,
-        penalties_eta: penalty_block(&cc.d_eta, &ridge_eta)?,
-        penalties_kappa2: penalty_block(&cc.d_kappa2, &ridge_kappa2)?,
-        penalties_kappa_eta: penalty_block(&cc.d_kappa_eta, &ridge_kappa_eta)?,
-        penalties_eta2: penalty_block(&cc.d_eta2, &ridge_eta2)?,
+        penalty_kappa: penalty_block(&cc.d_kappa),
+        penalty_eta: penalty_block(&cc.d_eta),
+        penalty_kappa2: penalty_block(&cc.d_kappa2),
+        penalty_kappa_eta: penalty_block(&cc.d_kappa_eta),
+        penalty_eta2: penalty_block(&cc.d_eta2),
     })
 }
 
@@ -1236,12 +1055,12 @@ pub fn build_constant_curvature_basis_kappa_derivatives(
     Ok(BasisPsiDerivativeBundle {
         first: BasisPsiDerivativeResult {
             design_derivative: jets.design_kappa,
-            penalties_derivative: jets.penalties_kappa,
+            penalties_derivative: vec![jets.penalty_kappa.into()],
             implicit_operator: None,
         },
         second: BasisPsiSecondDerivativeResult {
             designsecond_derivative: jets.design_kappa2,
-            penaltiessecond_derivative: jets.penalties_kappa2,
+            penaltiessecond_derivative: vec![jets.penalty_kappa2],
             implicit_operator: None,
         },
         implicit_operator: None,
@@ -1674,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_curvature_gram_is_full_rank_so_identity_is_the_only_double_penalty() {
+    fn constant_curvature_gram_is_full_rank_so_it_needs_no_second_penalty() {
         // Centers inside every κ chart, several curvatures spanning sign.
         let centers = ndarray::array![
             [0.10, 0.05],
@@ -1702,8 +1521,8 @@ mod tests {
             let raw = symmetrize(&z.t().dot(&k).dot(&z));
 
             // (a) The primary is full-rank PD: smallest eigenvalue is strictly
-            // positive (well above the spectral tolerance), so there is no null
-            // space for a Marra-Wood ridge to shrink.
+            // positive (well above the spectral tolerance), so no function is
+            // left unpenalized.
             let (evals, _v) = FaerEigh::eigh(&raw, faer::Side::Lower)
                 .expect("the fixture Gram is symmetric, so eigh converges");
             let max = evals.iter().cloned().fold(0.0_f64, f64::max);
@@ -1713,133 +1532,6 @@ mod tests {
                 "constant-curvature Gram must be full-rank PD at κ={kappa}: \
                  min eig {min:e}, max eig {max:e}"
             );
-        }
-    }
-
-    /// #2901 (SPEC rule 5): with `double_penalty` the second penalty is the center
-    /// function mass `(K(C,C)z)ᵀ(K(C,C)z)`, not a coefficient identity, and its
-    /// ψ-jets are product-rule blocks rather than zeros. Gate both against the
-    /// realized value path: the realized ridge equals that mass, every first-order
-    /// block matches a central difference of the realized ridge in κ and in
-    /// `η = ln ℓ`, and every second-order block matches a central difference of the
-    /// analytic first-order blocks. Finite differences are sanctioned in tests.
-    #[test]
-    fn constant_curvature_function_mass_ridge_psi_jets_match_central_differences() {
-        let centers = ndarray::array![
-            [0.10, 0.05],
-            [-0.20, 0.15],
-            [0.30, -0.10],
-            [-0.05, -0.25],
-            [0.22, 0.20],
-            [-0.30, -0.05],
-            [0.05, 0.30],
-            [-0.15, 0.10],
-        ];
-        let data = ndarray::array![
-            [0.12, -0.08],
-            [-0.18, 0.22],
-            [0.27, 0.11],
-            [-0.09, -0.19],
-            [0.02, 0.26],
-            [-0.28, 0.04],
-            [0.16, -0.21],
-            [-0.11, 0.13],
-            [0.24, -0.02],
-            [-0.04, 0.08],
-        ];
-        let spec_at = |kappa: f64, eta: f64| ConstantCurvatureBasisSpec {
-            center_strategy: CenterStrategy::UserProvided(centers.clone()),
-            kappa,
-            kappa_fixed: true,
-            length_scale: eta.exp(),
-            length_scale_fixed: true,
-            double_penalty: true,
-            identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
-        };
-        let ridge_slot = |penalties: &[ActivePenalty]| -> usize {
-            penalties
-                .iter()
-                .position(|penalty| {
-                    matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace)
-                })
-                .expect("double_penalty realizes the whole-function ridge")
-        };
-        let realized_ridge = |kappa: f64, eta: f64| -> Array2<f64> {
-            let basis = build_constant_curvature_basis(data.view(), &spec_at(kappa, eta))
-                .expect("fixture points are inside every probed κ chart");
-            basis.active_penalties[ridge_slot(&basis.active_penalties)]
-                .matrix
-                .clone()
-        };
-        let jets_at = |kappa: f64, eta: f64| -> ConstantCurvaturePsiJets {
-            build_constant_curvature_basis_psi_derivatives(data.view(), &spec_at(kappa, eta))
-                .expect("fixture points are inside every probed κ chart")
-        };
-        let relative_gap = |analytic: &Array2<f64>, measured: &Array2<f64>| -> f64 {
-            let scale = measured
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-                .max(1e-12);
-            let gap = analytic
-                .iter()
-                .zip(measured.iter())
-                .fold(0.0_f64, |acc, (a, m)| acc.max((a - m).abs()));
-            gap / scale
-        };
-        let eta0 = realized_constant_curvature_length_scale(centers.view(), 0.0)
-            .expect("fixture centers span a positive pairwise distance")
-            .ln();
-        let z = weighted_coefficient_sum_to_zero_transform(Array1::<f64>::ones(centers.nrows()).view())
-            .expect("fixture weights are positive, so the sum-to-zero transform exists");
-        let h = 1e-5;
-
-        for &kappa in &[-0.8_f64, 0.0, 0.7] {
-            // (a) The realized ridge is the function mass at the centers.
-            let kernel = constant_curvature_kernel_matrix(centers.view(), centers.view(), kappa, eta0.exp())
-                .expect("fixture centers are distinct and the length scale is positive");
-            let center_design = kernel.dot(&z);
-            let mass = center_design.t().dot(&center_design);
-            let realized = realized_ridge(kappa, eta0);
-            let gap = relative_gap(&realized, &mass);
-            assert!(
-                gap <= 1e-10,
-                "κ={kappa}: realized ridge must be (K(C,C)z)ᵀ(K(C,C)z); max relative gap {gap:e}"
-            );
-
-            let jets = jets_at(kappa, eta0);
-            let slot = ridge_slot(&build_constant_curvature_basis(data.view(), &spec_at(kappa, eta0))
-                .expect("fixture points are inside every probed κ chart")
-                .active_penalties);
-
-            // (b) First-order blocks against central differences of the realized ridge.
-            let fd_kappa = (&realized_ridge(kappa + h, eta0) - &realized_ridge(kappa - h, eta0)) / (2.0 * h);
-            let fd_eta = (&realized_ridge(kappa, eta0 + h) - &realized_ridge(kappa, eta0 - h)) / (2.0 * h);
-            for (label, analytic, measured) in [
-                ("∂R/∂κ", &jets.penalties_kappa[slot], &fd_kappa),
-                ("∂R/∂η", &jets.penalties_eta[slot], &fd_eta),
-            ] {
-                let gap = relative_gap(analytic, measured);
-                assert!(gap <= 1e-6, "κ={kappa}: {label} analytic vs central difference, max relative gap {gap:e}");
-            }
-
-            // (c) Second-order blocks against central differences of the analytic first-order blocks.
-            let fd_kappa2 = (&jets_at(kappa + h, eta0).penalties_kappa[slot]
-                - &jets_at(kappa - h, eta0).penalties_kappa[slot])
-                / (2.0 * h);
-            let fd_kappa_eta = (&jets_at(kappa, eta0 + h).penalties_kappa[slot]
-                - &jets_at(kappa, eta0 - h).penalties_kappa[slot])
-                / (2.0 * h);
-            let fd_eta2 = (&jets_at(kappa, eta0 + h).penalties_eta[slot]
-                - &jets_at(kappa, eta0 - h).penalties_eta[slot])
-                / (2.0 * h);
-            for (label, analytic, measured) in [
-                ("∂²R/∂κ²", &jets.penalties_kappa2[slot], &fd_kappa2),
-                ("∂²R/∂κ∂η", &jets.penalties_kappa_eta[slot], &fd_kappa_eta),
-                ("∂²R/∂η²", &jets.penalties_eta2[slot], &fd_eta2),
-            ] {
-                let gap = relative_gap(analytic, measured);
-                assert!(gap <= 1e-5, "κ={kappa}: {label} analytic vs central difference, max relative gap {gap:e}");
-            }
         }
     }
 
@@ -1964,7 +1656,7 @@ mod tests {
                 .expect("fixture points lie inside the chart for every probed kappa");
             (
                 bundle.first.design_derivative,
-                bundle.first.penalties_derivative,
+                bundle.first.penalties_derivative.into_iter().map(|penalty| penalty.matrix).collect::<Vec<_>>(),
             )
         };
 

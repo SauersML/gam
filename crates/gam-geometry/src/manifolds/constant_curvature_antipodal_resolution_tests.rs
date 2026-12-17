@@ -26,6 +26,7 @@
 //! — goes as `ε/D^{3/2}`.
 
 use super::constant_curvature::{ConstantCurvature, distance_kappa_jet};
+use crate::manifold::RiemannianManifold;
 
 /// `d(κ) = 4·arctan(R√κ)/√κ` for the anti-aligned pair `(±R, 0)`, and its exact
 /// first and second κ-derivatives. The oracle: no subtraction of comparable

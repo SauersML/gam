@@ -23,8 +23,7 @@ or be rejected *up front* with a clear link/configuration error. Instead:
 The three gates that decide "is this link supported" disagree, and the
 permissive one runs first — so an advertised link config is accepted and then
 blows up with an internal integration error instead of being handled cleanly.
-A dedicated ``InvalidSpecificationError`` type even exists for exactly this
-situation but is not used here.
+``FormulaError`` exists for exactly this situation but is not used here.
 
 This test pins the graceful-handling contract in a way that is robust to either
 reasonable fix (teach the wiggle solver these links, or reject them up front):
@@ -48,14 +47,6 @@ pd = pytest.importorskip("pandas")
 pytest.importorskip("gamfit._rust")
 
 import gamfit
-
-# Reasonable, non-opaque outcomes if a link truly cannot be fit with a flexible
-# warp: an up-front, actionable link/configuration rejection.
-_CLEAN_REJECTIONS = (
-    gamfit.errors.InvalidConfigurationError,
-    gamfit.errors.InvalidSpecificationError,
-    gamfit.errors.FormulaError,
-)
 
 
 def _binomial_frame(seed: int = 0, n: int = 400) -> pd.DataFrame:
@@ -84,7 +75,7 @@ def test_flexible_advertised_link_is_handled_gracefully(link: str) -> None:
     df = _binomial_frame()
     try:
         model = gamfit.fit(df, f"y ~ x + link(type={link})", family="binomial")
-    except _CLEAN_REJECTIONS:
+    except gamfit.errors.FormulaError:
         # Acceptable: a clear, up-front "this link isn't supported here" error.
         return
     except Exception as exc:  # noqa: BLE001 - we specifically indict the opaque crash

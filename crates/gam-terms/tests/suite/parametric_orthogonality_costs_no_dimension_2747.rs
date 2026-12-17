@@ -1,7 +1,7 @@
 //! gam#2747: the span-preserving parametric orthogonalization, end to end
 //! through `build_term_collection_design`.
 //!
-//! `apply_global_smooth_identifiability` exists to enforce one invariant — the
+//! `place_smooth_terms` exists to enforce one invariant — the
 //! realized smooth block is orthogonal to `[intercept | owned linear axes |
 //! owner smooths]` — and it enforced it by DELETING one coefficient direction
 //! per constraint direction. `76a520c45` established that the deletion is
@@ -27,12 +27,14 @@
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy,
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, MaternBasisSpec,
-    MaternIdentifiability, MaternLengthScale, MaternNu, OneDimensionalBoundary,
+    MaternIdentifiability, MaternLengthScale, MaternNu, MeasureJetBasisSpec,
+    OneDimensionalBoundary,
 };
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
     TermCollectionDesign, TermCollectionSpec, build_term_collection_design,
-    freeze_term_collection_from_design,
+    freeze_term_collection_from_design, measure_jet_term_spec, set_constant_curvature_kappa,
+    set_measure_jet_psi_dials,
 };
 use ndarray::{Array2, s};
 
@@ -76,12 +78,10 @@ fn curvature_term(name: &str) -> SmoothTermSpec {
                 kappa_fixed: true,
                 length_scale: 1.0,
                 length_scale_fixed: true,
-                double_penalty: false,
                 identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
         frozen_parametric_residualization: None,
     }
 }
@@ -105,7 +105,6 @@ fn owner_spline_term(name: &str) -> SmoothTermSpec {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
         frozen_parametric_residualization: None,
     }
 }
@@ -113,9 +112,7 @@ fn owner_spline_term(name: &str) -> SmoothTermSpec {
 fn linear_term(name: &str, col: usize) -> LinearTermSpec {
     LinearTermSpec {
         name: name.to_string(),
-        feature_col: col,
         feature_cols: vec![col],
-        categorical_levels: Vec::new(),
         double_penalty: false,
         coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
         coefficient_min: None,
@@ -199,15 +196,13 @@ fn a_kernel_smooth_is_orthogonal_to_the_intercept_and_keeps_its_width_2747() {
 
     // The premise: this basis really does NOT contain the constant, so the test
     // is about the configuration it was written for and not a vacuous one.
-    let contained = gam_terms::basis::contained_constraint_directions(
-        &gam_linalg::matrix::DesignMatrix::from(block.clone()),
-        intercept.view(),
-        None,
-    )
-    .expect("containment test runs");
-    assert_eq!(
-        contained.ncols(),
-        0,
+    let contained =
+        gam_terms::basis::FixedRowSpaceProjector::from_constraint_block(intercept.view())
+            .expect("projector")
+            .is_spanned_by(&gam_linalg::matrix::DesignMatrix::from(block.clone()))
+            .expect("containment test runs");
+    assert!(
+        !contained,
         "premise: the realized kernel span must NOT contain the constant, or the \
          deletion would be free here and this test would be measuring nothing"
     );
@@ -393,6 +388,69 @@ fn the_residualization_chart_replays_bit_for_bit_on_a_row_subset_2747() {
     );
 }
 
+/// An outer search that moves a frozen term's curvature or range keeps its block orthogonal.
+///
+/// The correction `R` belongs to the design it was computed from, so the setters have to say that
+/// the design moved. Replayed at the moved parameter, the old `R` leaves the block overlapping
+/// `[1 | x1]`: the second half shows that these moves are large enough to tell the two apart.
+#[test]
+fn a_moved_curvature_or_range_re_derives_the_frozen_correction() {
+    let data = cloud();
+    let mut constraint = Array2::<f64>::ones((data.nrows(), 2));
+    constraint.slice_mut(s![.., 1]).assign(&data.column(0));
+    let measure_jet = SmoothTermSpec {
+        basis: SmoothBasisSpec::MeasureJet {
+            feature_cols: vec![0, 1],
+            spec: MeasureJetBasisSpec {
+                center_strategy: CenterStrategy::FarthestPoint {
+                    num_centers: CENTERS,
+                },
+                ..MeasureJetBasisSpec::default()
+            },
+            input_scale: None,
+        },
+        ..curvature_term("jet")
+    };
+    for term in [curvature_term("curv"), measure_jet] {
+        let name = term.name.clone();
+        let spec = TermCollectionSpec {
+            linear_terms: vec![linear_term("x1", 0)],
+            random_effect_terms: Vec::new(),
+            smooth_terms: vec![term],
+            level: Default::default(),
+        };
+        let design = build_term_collection_design(data.view(), &spec).expect("design builds");
+        let mut moved = freeze_term_collection_from_design(&spec, &design).expect("freeze");
+        let changed = match measure_jet_term_spec(&moved, 0).map(|jet| jet.length_scale) {
+            Some(length_scale) => {
+                set_measure_jet_psi_dials(&mut moved, 0, &[(1.5 * length_scale).ln()])
+            }
+            None => set_constant_curvature_kappa(&mut moved, 0, &[-0.5]),
+        };
+        assert!(changed.expect("the parameter is in range"));
+
+        let overlap = |spec: &TermCollectionSpec| {
+            let design = build_term_collection_design(data.view(), spec).expect("design rebuilds");
+            relative_cross(&block_of(&design, &name), &constraint)
+        };
+        let rebuilt = overlap(&moved);
+        assert!(
+            rebuilt <= SHIPPED_ORTHOGONALITY_BAR,
+            "{name}: the moved block overlaps [1 | x1] by {rebuilt:e}"
+        );
+        moved.smooth_terms[0]
+            .frozen_parametric_residualization
+            .as_mut()
+            .expect("the term overlaps x1, so it carries a correction")
+            .correction_is_stale = false;
+        let replayed = overlap(&moved);
+        assert!(
+            replayed > 1e3 * SHIPPED_ORTHOGONALITY_BAR,
+            "{name}: the old correction still fits the moved design ({replayed:e})"
+        );
+    }
+}
+
 /// The same two properties on a MATERN smooth, from a spec whose identifiability
 /// is still `CenterSumToZero`.
 ///
@@ -425,14 +483,12 @@ fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
                 length_scale: MaternLengthScale::fixed(1.0),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: None,
             },
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
         frozen_parametric_residualization: None,
     };
     let spec = TermCollectionSpec {
@@ -445,15 +501,13 @@ fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
     let block = block_of(&design, "matern");
     let intercept = Array2::<f64>::ones((data.nrows(), 1));
 
-    let contained = gam_terms::basis::contained_constraint_directions(
-        &gam_linalg::matrix::DesignMatrix::from(block.clone()),
-        intercept.view(),
-        None,
-    )
-    .expect("containment test runs");
-    assert_eq!(
-        contained.ncols(),
-        0,
+    let contained =
+        gam_terms::basis::FixedRowSpaceProjector::from_constraint_block(intercept.view())
+            .expect("projector")
+            .is_spanned_by(&gam_linalg::matrix::DesignMatrix::from(block.clone()))
+            .expect("containment test runs");
+    assert!(
+        !contained,
         "premise: the realized Matern span must NOT contain the constant"
     );
     let cross = relative_cross(&block, &intercept);

@@ -1,8 +1,8 @@
 """Lazy access to the optional matplotlib dependency.
 
 matplotlib is an optional extra (``pip install 'gamfit[plot]'``). Every
-plotting entry point calls :func:`pyplot` at call time so ``import gamfit``
-and ``import gamfit.plot`` never require it.
+plotting method calls :func:`pyplot` at call time, so ``import gamfit`` never
+requires it.
 """
 
 from __future__ import annotations

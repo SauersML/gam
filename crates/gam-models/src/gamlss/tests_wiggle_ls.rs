@@ -1,6 +1,6 @@
 // Child module of `gamlss::tests` (see the `#[path]` declaration there):
 // wiggle-family FD gates, binomial location-scale expected-info and release
-// cells, NB dispersion convergence, and the zz2155 mode-geography probes.
+// cells, and NB dispersion convergence.
 // Split out of tests.rs for the source-file length budget only.
 #![cfg(test)]
 
@@ -452,46 +452,6 @@ pub(crate) fn selected_wiggle_function_penalties_keep_order_one() {
     assert_eq!(selected.block.nullspace_dims, vec![0, 2]);
 }
 
-#[test]
-pub(crate) fn binomial_location_scale_generative_matches_coremu() {
-    let n = 7usize;
-    let y = Array1::from_vec(vec![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
-    let weights = Array1::from_vec(vec![1.0; n]);
-    let eta_t = Array1::from_vec(vec![0.8, -0.4, 0.2, -1.1, 0.0, 0.5, -0.7]);
-    let eta_ls = Array1::from_vec(vec![-3.0, -1.2, -0.1, 0.3, 1.1, 2.0, 4.0]);
-
-    let family = BinomialLocationScaleFamily {
-        y: y.clone(),
-        weights: weights.clone(),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        threshold_design: None,
-        log_sigma_design: None,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-    let states = vec![
-        ParameterBlockState {
-            beta: Array1::zeros(1),
-            eta: eta_t.clone(),
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(1),
-            eta: eta_ls.clone(),
-        },
-    ];
-    let spec = family.generativespec(&states).expect("generative spec");
-    let core = binomial_location_scale_core(&y, &weights, &eta_t, &eta_ls, None, &family.link_kind)
-        .expect("core");
-    for i in 0..n {
-        assert!(
-            (spec.mean[i] - core.mu[i]).abs() < 1e-7,
-            "mean mismatch at {i}: got {}, expected {}",
-            spec.mean[i],
-            core.mu[i]
-        );
-    }
-}
-
 /// The outer gradient of a binomial location-scale fit is the central difference of its cost,
 /// each side at its own converged mode.
 #[test]
@@ -595,10 +555,9 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
         y: array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
         weights: array![1.0, 0.8, 1.2, 1.0, 0.7, 1.1],
         link_kind: InverseLink::Standard(StandardLink::Logit),
-        wiggle_knots: knots,
-        wiggle_degree: degree,
+        warp: CentredWarp::new(&knots, degree).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        frozen_warp_design: None,
+        straight: false,
     };
     let basis = family.wiggle_design(eta.view()).expect("wiggle basis");
     let beta_w = Array1::from_iter((0..basis.ncols()).map(|j| 0.015 * (j as f64 + 1.0)));
@@ -624,8 +583,7 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -637,13 +595,49 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     (family, states, specs, x_eta)
 }
 
+/// Away from the starting index the warp has other columns than the block specs hold, and the
+/// objective is evaluated on those. The joint gradient has to be the derivative of that objective.
+#[test]
+fn mean_wiggle_joint_gradient_moves_with_the_warp_basis_4630() {
+    let (family, start, specs, x_eta) = binomial_mean_wiggle_operator_fixture();
+    let states_at = |beta: &Array1<f64>| {
+        let (mean, warp) = beta.view().split_at(ndarray::Axis(0), x_eta.ncols());
+        let eta = x_eta.dot(&mean);
+        let etaw = family.wiggle_design(eta.view()).expect("warp basis").dot(&warp);
+        vec![
+            ParameterBlockState { beta: mean.to_owned(), eta },
+            ParameterBlockState { beta: warp.to_owned(), eta: etaw },
+        ]
+    };
+    let mut beta = ndarray::concatenate![ndarray::Axis(0), start[0].beta, start[1].beta];
+    beta[0] += 0.1;
+    beta[1] += 0.1;
+    let gradient = family
+        .exact_newton_joint_gradient_evaluation(&states_at(&beta), &specs)
+        .expect("joint gradient")
+        .expect("the family supplies a joint gradient")
+        .gradient;
+    let step = 1e-5;
+    for coordinate in 0..beta.len() {
+        let value_at = |signed: f64| {
+            let mut moved = beta.clone();
+            moved[coordinate] += signed;
+            family.evaluate(&states_at(&moved)).expect("evaluate").log_likelihood
+        };
+        let difference = (value_at(step) - value_at(-step)) / (2.0 * step);
+        assert!(
+            (gradient[coordinate] - difference).abs() <= 1e-7 * (1.0 + difference.abs()),
+            "coordinate {coordinate}: gradient {} but the objective changes by {difference}",
+            gradient[coordinate],
+        );
+    }
+}
 
 #[test]
 pub(crate) fn binomial_location_scale_expected_info_derivatives_match_finite_difference() {
@@ -843,7 +837,7 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
         "the family supplies no expected-information psi motion, so the explicit-psi Jeffreys terms refuse it"
     );
     let observed = family
-        .exact_newton_joint_psi_terms_for_specs(&states, &specs, &derivative_blocks, 0)
+        .exact_newton_joint_psi_terms(&states, &specs, &hyper_layout, 0)
         .expect("observed psi terms")
         .expect("the design axis publishes psi terms");
     let observed = match observed.hessian_psi_operator.as_ref() {
@@ -1241,14 +1235,10 @@ pub(crate) fn binomial_mean_wiggle_hessian_operators_match_dense_derivatives() {
         .exact_newton_joint_hessian_workspace(&states, &specs)
         .expect("workspace")
         .expect("workspace available");
-    let h_columns = Array2::from_shape_fn((total, total), |(i, j)| if i == j { 1.0 } else { 0.0 });
-    let op_h = gam_problem::HyperOperator::mul_mat(
-        family
-            .bmw_static_hessian_operator(&states, Arc::new(x_eta.clone()))
-            .expect("static op")
-            .as_ref(),
-        &h_columns,
-    );
+    let op_h = workspace
+        .hessian_dense()
+        .expect("static H operator")
+        .expect("static H operator available");
     assert_close_matrix(&op_h, &dense_h, 1e-10, "static H operator");
     let hv = workspace
         .hessian_matvec(&dir_u)
@@ -1291,15 +1281,15 @@ pub(crate) fn binomial_mean_wiggle_hessian_operators_match_dense_derivatives() {
 #[test]
 pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
     let n = 50_001usize;
+    let knots = initializewiggle_knots_from_seed(Array1::linspace(-1.0, 1.0, 9).view(), 3, 4)
+        .expect("large-n knots");
     let family = BinomialMeanWiggleFamily {
         y: Array1::zeros(n),
         weights: Array1::ones(n),
         link_kind: InverseLink::Standard(StandardLink::Logit),
-        wiggle_knots: initializewiggle_knots_from_seed(Array1::linspace(-1.0, 1.0, 9).view(), 3, 4)
-            .expect("large-n knots"),
-        wiggle_degree: 3,
+        warp: CentredWarp::new(&knots, 3).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        frozen_warp_design: None,
+        straight: false,
     };
     let specs = vec![
         ParameterBlockSpec {
@@ -1314,8 +1304,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
@@ -1329,8 +1318,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
             initial_beta: None,
             gauge_priority: 100,
             jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         },
     ];
     assert!(family.inner_coefficient_hessian_hvp_available(&specs));
@@ -1437,9 +1425,7 @@ fn nb_dispersion_working_set_stays_bounded_above_optimum_1606() {
 // point (`fit_custom_family_fixed_log_lambdas`, which runs `inner_blockwise_fit`
 // and returns `Err` when the inner solve fails to converge — the same
 // non-convergence the profile-objective evaluator escalates), and must converge
-// and predict finite, strictly positive per-row means. The Python repro
-// (`bug_hunt_nb_location_scale_inner_solve_abort_test`) cannot run under the
-// build.rs author-guard deadlock, so this Rust-level fit stands in for it.
+// and predict finite, strictly positive per-row means.
 #[test]
 fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     use super::super::dispersion_family::{DispersionFamilyKind, DispersionGlmLocationScaleFamily};
@@ -1608,8 +1594,7 @@ fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![
         mk_spec("mean", mean_x, mean_offset),
@@ -1739,36 +1724,13 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
     (family, states)
 }
 
-/// #932 exact-tower oracle for the canonical binomial location-scale WIGGLE
-/// order-two row program.
+/// The Hessian of every row of the binomial location-scale wiggle family against
+/// an independent tower (#932).
 ///
-/// `BinomialLocationScaleWiggleFamily::wiggle_order2_rows` lowers the shared
-/// row expression into per-row joint-Hessian coefficients for the composed
-/// index
-/// `q = q0(η_t, η_ls) + Σ_j βw_j·B_j(q0)` via the chain factors `m = B'·βw + 1`,
-/// `g2 = B''·βw`. The cross-block coefficients (`coeff_tw_*`, `coeff_lw_*`,
-/// `coeff_ww`: threshold/log-sigma × wiggle and wiggle × wiggle) are exactly the
-/// #736 dropped/sign-flipped cross-term genus, and until now no exact oracle
-/// pinned them to an independent tower — only an operator-vs-dense check and
-/// an FD approximation covered them.
-///
-/// This is the #932 single-source guard. For each row `i` and basis column `j`
-/// we build an INDEPENDENT order-2 jet `Tower2<3>` over `(η_t, η_ls, βw_j)`
-/// (the other `βw_k` held at their fixed values), compose the wiggle basis onto
-/// the non-wiggle index tower
-/// (`q = q0_tower + Σ_k coef_k · q0_tower.compose_unary([B_k, B'_k, B''_k])`),
-/// then compose the binomial neglog objective onto `q`
-/// (`nll = q.compose_unary([·, m1, m2])`). The resulting `3×3` Hessian block IS
-/// every `coeff_*` mechanically:
-///   `h[0][0]=coeff_tt`, `h[0][1]=coeff_tl`, `h[1][1]=coeff_ll`,
-///   `h[0][2]=coeff_tw_b·B_j + coeff_tw_d·B'_j`,
-///   `h[1][2]=coeff_lw_b·B_j + coeff_lw_d·B'_j`,
-///   `h[2][2]=coeff_ww·B_j²`.
-/// A dropped or sign-flipped generated coefficient shifts a block well outside
-/// 1e-9
-/// and fails loudly, for probit / logit / cloglog. The value channel is
-/// irrelevant to the Hessian (`compose_unary`'s `h` reads only `f'`/`f''`), so a
-/// placeholder `0.0` is passed for the objective value.
+/// For each row `i` and basis column `j` an order-2 tower over `(η_t, η_ls, βw_j)`
+/// composes `q = q0 + Σ_k βw_k B_k(q0)` and then the loss. Its Hessian block is
+/// the row's channel Hessian with the wiggle channels contracted with
+/// `(B_j, B'_j)`, for probit, logit and cloglog.
 #[test]
 pub(crate) fn binomial_location_scale_wiggle_order2_rows_match_jet_tower_932() {
     use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
@@ -1797,9 +1759,9 @@ pub(crate) fn binomial_location_scale_wiggle_order2_rows_match_jet_tower_932() {
             jeffreys_armed: probit_family.jeffreys_armed,
         };
 
-        let pieces = family
-            .wiggle_order2_rows(&states)
-            .expect("canonical wiggle order-two rows");
+        let LikelihoodRows { rows, basis } = family
+            .likelihood_rows(&states, 0)
+            .expect("wiggle rows");
 
         let eta_t = &states[BinomialLocationScaleWiggleFamily::BLOCK_T].eta;
         let eta_ls = &states[BinomialLocationScaleWiggleFamily::BLOCK_LOG_SIGMA].eta;
@@ -1816,11 +1778,8 @@ pub(crate) fn binomial_location_scale_wiggle_order2_rows_match_jet_tower_932() {
         )
         .expect("binomial location-scale core");
 
-        // Same basis tensors the canonical row program consumes:
-        // pieces.{b0,d0} are exactly B and B' it used; recompute B'' for the
-        // order-2 composition.
-        let b0 = &pieces.b0;
-        let d0 = &pieces.d0;
+        // The bases the rows use, and `B''` for the order-2 composition.
+        let [b0, d0] = [&basis[0], &basis[1]];
         let dd0 = family
             .wiggle_basiswith_options(core0.q0.view(), BasisOptions::second_derivative())
             .expect("wiggle second-derivative basis");
@@ -1862,71 +1821,34 @@ pub(crate) fn binomial_location_scale_wiggle_order2_rows_match_jet_tower_932() {
 
                 let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
 
-                assert!(
-                    close(h[0][0], pieces.coeff_tt[i]),
-                    "{link:?} coeff_tt[{i},{j}]: tower={:.9e} canonical={:.9e}",
-                    h[0][0],
-                    pieces.coeff_tt[i]
-                );
-                assert!(
-                    close(h[0][1], pieces.coeff_tl[i]),
-                    "{link:?} coeff_tl[{i},{j}]: tower={:.9e} canonical={:.9e}",
-                    h[0][1],
-                    pieces.coeff_tl[i]
-                );
-                assert!(
-                    close(h[1][1], pieces.coeff_ll[i]),
-                    "{link:?} coeff_ll[{i},{j}]: tower={:.9e} canonical={:.9e}",
-                    h[1][1],
-                    pieces.coeff_ll[i]
-                );
-
-                let tw = pieces.coeff_tw_b[i] * b0[[i, j]] + pieces.coeff_tw_d[i] * d0[[i, j]];
-                let lw = pieces.coeff_lw_b[i] * b0[[i, j]] + pieces.coeff_lw_d[i] * d0[[i, j]];
-                let ww = pieces.coeff_ww[i] * b0[[i, j]] * b0[[i, j]];
-                assert!(
-                    close(h[0][2], tw),
-                    "{link:?} (η_t,βw) cross[{i},{j}]: tower={:.9e} canonical={:.9e}",
-                    h[0][2],
-                    tw
-                );
-                assert!(
-                    close(h[1][2], lw),
-                    "{link:?} (η_ls,βw) cross[{i},{j}]: tower={:.9e} canonical={:.9e}",
-                    h[1][2],
-                    lw
-                );
-                assert!(
-                    close(h[2][2], ww),
-                    "{link:?} (βw,βw)[{i},{j}]: tower={:.9e} canonical={:.9e}",
-                    h[2][2],
-                    ww
-                );
+                let (_, row) = rows[i].gradient_hessian();
+                let (b, d) = (b0[[i, j]], d0[[i, j]]);
+                for (entry, tower, channels) in [
+                    ("tt", h[0][0], row[0][0]),
+                    ("tl", h[0][1], row[0][1]),
+                    ("ll", h[1][1], row[1][1]),
+                    ("tw", h[0][2], row[0][2] * b + row[0][3] * d),
+                    ("lw", h[1][2], row[1][2] * b + row[1][3] * d),
+                    ("ww", h[2][2], row[2][2] * b * b),
+                ] {
+                    assert!(
+                        close(tower, channels),
+                        "{link:?} {entry}[{i},{j}]: tower={tower:.9e} channels={channels:.9e}"
+                    );
+                }
             }
         }
     }
 }
 
-/// #932 release speed gate for the binomial location-scale WIGGLE order-two
-/// row program: the production typed-probe lowering (`order2_row`, ONE
-/// `Order2<4>` evaluation per row with 8 coefficient channels, cost linear in
-/// the basis width `pw`) must beat the naive per-(row, column) dense-tower
-/// assembly (`pw` independent `Tower2<3>` compositions per row — the generic
-/// shape the oracle above uses as its witness, and the only alternative
-/// representation since the pre-cutover hand ladder was deleted by the #932
-/// single-source migration).
+/// Release speed gate for the Hessian of a binomial location-scale wiggle row
+/// (#932): one evaluation in Taylor coordinates, whose cost does not grow with
+/// the basis width `pw`, must beat `pw` independent `Tower2<3>` compositions.
 ///
-/// The timed unit is one row. Everything a batch shares — the location-scale
-/// core, the wiggle bases through second order, the block etas — is built
-/// once outside the timed region for both arms; the production arm reads it
-/// through the batch's row program, the tower arm through the same core and
-/// bases the oracle uses. The first version of this gate timed
-/// `wiggle_order2_rows` whole-batch against a whole-batch tower assembly on
-/// a 10-row fixture: 11 µs per call of which the row loop was a tenth, so
-/// the ratio (0.97 on an EPYC 9V74 runner) was a race of two setups and the
-/// allocations in them, at a 14% resolution. Each arm is outlined so its
-/// fixture-invariant work cannot be hoisted out of the batch, and the
-/// predictors are nudged per call so no two calls share an input.
+/// The timed unit is one row, over cores, bases and link derivatives built once
+/// for both arms. Each arm is outlined so that its fixture-invariant work cannot
+/// be hoisted out of the batch, and the predictors are nudged per call so that no
+/// two calls share an input.
 #[test]
 pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
@@ -1940,21 +1862,14 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     let etaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].eta;
     let betaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].beta;
 
-    // Production: the batch's row program, built once.
-    let program = family
-        .wiggle_row_program(&states)
-        .expect("production wiggle row program");
+    let LikelihoodRows { rows, .. } = family.likelihood_rows(&states, 0).expect("wiggle rows");
 
     #[inline(never)]
-    fn production_row(
-        program: &BinomialLocationScaleWiggleRowProgram<'_>,
-        row: usize,
-        eta_t: f64,
-        eta_ls: f64,
-    ) -> f64 {
-        let h = program
-            .order2_row(row, eta_t, eta_ls, BinomialWiggleRowOuter::Observed)
-            .expect("production wiggle order-two row");
+    fn production_row(row: &BinomialLsWiggleRow, eta_t: f64, eta_ls: f64) -> f64 {
+        let mut row = *row;
+        row.eta_t = eta_t;
+        row.eta_ls = eta_ls;
+        let (_, h) = row.gradient_hessian();
         h[0][0] + h[0][1] + h[2][2] + h[0][2]
     }
 
@@ -1980,31 +1895,33 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
         .wiggle_basiswith_options(core.q0.view(), BasisOptions::second_derivative())
         .expect("wiggle second-derivative basis");
 
+    let loss: Vec<[f64; 2]> = (0..n)
+        .map(|row| {
+            let (m1, m2, _) = binomial_neglog_q_derivatives_dispatch(
+                family.y[row],
+                family.weights[row],
+                core.q0[row] + etaw[row],
+                core.mu[row],
+                core.dmu_dq[row],
+                core.d2mu_dq2[row],
+                core.d3mu_dq3[row],
+                &family.link_kind,
+            );
+            [m1, m2]
+        })
+        .collect();
+
     struct TowerBatch<'a> {
-        family: &'a BinomialLocationScaleWiggleFamily,
-        core: &'a BinomialLocationScaleCore,
         b0: &'a Array2<f64>,
         d0: &'a Array2<f64>,
         dd0: &'a Array2<f64>,
-        etaw: &'a Array1<f64>,
         betaw: &'a Array1<f64>,
+        loss: &'a [[f64; 2]],
     }
 
     #[inline(never)]
     fn tower_row(batch: &TowerBatch<'_>, row: usize, eta_t: f64, eta_ls: f64) -> f64 {
-        let family = batch.family;
-        let core = batch.core;
-        let qi = core.q0[row] + batch.etaw[row];
-        let (m1, m2, _m3) = binomial_neglog_q_derivatives_dispatch(
-            family.y[row],
-            family.weights[row],
-            qi,
-            core.mu[row],
-            core.dmu_dq[row],
-            core.d2mu_dq2[row],
-            core.d3mu_dq3[row],
-            &family.link_kind,
-        );
+        let [m1, m2] = batch.loss[row];
         let eta_t_t = Tower2::<3>::variable(eta_t, 0);
         let eta_ls_t = Tower2::<3>::variable(eta_ls, 1);
         let q0_tower = (eta_t_t * -1.0) * (eta_ls_t * -1.0).exp();
@@ -2029,25 +1946,22 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     }
 
     let tower_batch = TowerBatch {
-        family: &family,
-        core: &core,
         b0: &b0,
         d0: &d0,
         dd0: &dd0,
-        etaw,
         betaw,
+        loss: &loss,
     };
 
     // Sanity: both arms produce finite folds on every row of the fixture.
     for row in 0..n {
-        assert!(production_row(&program, row, eta_t[row], eta_ls[row]).is_finite());
+        assert!(production_row(&rows[row], eta_t[row], eta_ls[row]).is_finite());
         assert!(tower_row(&tower_batch, row, eta_t[row], eta_ls[row]).is_finite());
     }
 
     // Speed contract, release profile only (`SpeedGate::open` documents why):
-    // the typed-probe lowering must beat the naive per-(row, column) tower
-    // assembly. One arm call is one row; a batch walks the fixture's rows in
-    // turn, each at its own nudged predictors.
+    // one arm call is one row; a batch walks the fixture's rows in turn, each at
+    // its own nudged predictors.
     if cfg!(debug_assertions) {
         return;
     }
@@ -2061,7 +1975,7 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
         batched(n, |nudge| {
             let row = production_cursor % n;
             production_cursor += 1;
-            production_row(&program, row, eta_t[row] + nudge, eta_ls[row] + nudge)
+            production_row(&rows[row], eta_t[row] + nudge, eta_ls[row] + nudge)
         }),
         batched(n, |nudge| {
             let row = tower_cursor % n;
@@ -2976,12 +2890,10 @@ pub(crate) fn gls_wiggle_joint_loglik_gradient_matches_finite_difference_and_leg
     );
 }
 
-/// #932. `GaussianLocationScaleWiggleFamily` reads its predictor-space row tower from
-/// the generated `gaussian_normalized_row` atom, then pulls it back through the warp
-/// `q = q₀ + Σ_j βw_j B_j(q₀)` by hand: `gls_wiggle_first_directional_coeffs`,
-/// `gls_wiggle_second_directional_coeffs` and the dense `_from_designs` blocks. Nothing
-/// compared that pullback with the likelihood it differentiates. This test takes exact
-/// nested num-dual derivatives in β of
+/// #932. `GaussianLocationScaleWiggleFamily` reads its Hessian and directional
+/// derivatives off `gaussian_wiggle_loss`, one row in the Taylor coordinates of the
+/// warp `q = q₀ + Σ_j βw_j B_j(q₀)`. This test takes exact nested num-dual derivatives
+/// in β of
 /// `f(β) = Σ_i w_i (½ (y_i − q_i)² / σ_i² + log σ_i)`, `σ = TEST_SIGMA_FLOOR + e^{η_ls}`,
 /// and requires the dense observed Hessian and its first and second directional
 /// derivatives to match to rounding.
@@ -3057,21 +2969,22 @@ pub(crate) fn gaussian_wiggle_joint_hessian_and_directional_derivatives_match_ex
         .beta
         .len();
     let q0 = states[GaussianLocationScaleWiggleFamily::BLOCK_MU].eta.clone();
-    let geometry = family
-        .wiggle_geometry(
+    let basis = |order: usize| {
+        monotone_wiggle_basis_with_derivative_order(
             q0.view(),
-            states[GaussianLocationScaleWiggleFamily::BLOCK_WIGGLE]
-                .beta
-                .view(),
+            &family.wiggle_knots,
+            family.wiggle_degree,
+            order,
         )
-        .expect("wiggle geometry at the base index");
+        .expect("wiggle basis at the base index")
+    };
     let warp = WarpTables {
+        basis: basis(0),
+        d1: basis(1),
+        d2: basis(2),
+        d3: basis(3),
+        d4q: basis(4).dot(&states[GaussianLocationScaleWiggleFamily::BLOCK_WIGGLE].beta),
         q0,
-        basis: geometry.basis.clone(),
-        d1: geometry.basis_d1.clone(),
-        d2: geometry.basis_d2.clone(),
-        d3: geometry.basis_d3.clone(),
-        d4q: geometry.d4q_dq04.clone(),
     };
     let u = Array1::from_shape_fn(total, |k| 0.3 * ((k as f64) * 0.71 + 0.2).sin());
     let v = Array1::from_shape_fn(total, |k| -0.25 * ((k as f64) * 0.43 + 0.9).cos());
@@ -3192,4 +3105,3 @@ pub(crate) fn gaussian_wiggle_joint_hessian_and_directional_derivatives_match_ex
         );
     }
 }
-

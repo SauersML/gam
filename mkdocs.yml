@@ -1,5 +1,5 @@
 site_name: gamfit
-site_description: Formula-first generalized additive models for Python, backed by a high-performance Rust engine.
+site_description: Formula-first generalized additive models for Python, backed by a Rust engine.
 site_author: SauersML
 site_url: https://gamfit.readthedocs.io/
 repo_url: https://github.com/SauersML/gam
@@ -68,6 +68,7 @@ plugins:
             docstring_section_style: table
             show_source: false
             show_root_heading: true
+            heading_level: 3
             show_root_full_path: false
             show_symbol_type_heading: true
             show_symbol_type_toc: true
@@ -116,34 +117,33 @@ markdown_extensions:
 
 nav:
   - Home: README.md
-  - Getting started:
-    - Install and first model: getting-started.md
+  - Start here:
+    - Getting started: getting-started.md
     - A tour on real data: tour.md
-    - Data input formats: data-input.md
-    - CLI reference: cli.md
-  - Building a model:
-    - Formula DSL: formulas.md
-    - Difference smooths: difference-smooths.md
-    - Families and link functions: families-and-links.md
-    - Manifold smooths gallery: manifold-smooths.md
-    - Survival models: survival.md
-    - Event histories: event-history.md
-    - Marginal-slope models: marginal-slope.md
+  - Describe a model:
+    - Formulas: formulas.md
+    - Families and links: families-and-links.md
     - Location-scale models: location-scale.md
-    - Response geometry: response-geometry.md
-  - Using a fitted model:
+    - Survival models: survival.md
+    - Marginal-slope models: marginal-slope.md
+    - Event histories: event-history.md
+    - Circles, cylinders and spheres: manifold-smooths.md
+    - Responses on manifolds: response-geometry.md
+  - Use a fitted model:
     - Predictions: predictions.md
-    - Inspecting terms: partial-effects.md
+    - Term effects: partial-effects.md
+    - Checking a fit: diagnostics.md
+    - p-values: pvalues.md
     - Posterior sampling: posterior-sampling.md
-    - Diagnostics, summaries, reports: diagnostics.md
-    - p-values and calibration: pvalues.md
-    - scikit-learn integration: sklearn.md
-    - Save and load: persistence.md
-  - Reference:
-    - API reference: api-reference.md
-    - Exceptions: exceptions.md
-    - Cookbook: cookbook.md
-    - Benchmarks against pyGAM: benchmarks.md
-    - GPU acceleration: gpu_acceleration.md
-    - Threads: threads.md
+    - scikit-learn: sklearn.md
+    - Saving and loading: persistence.md
+  - Look something up:
+    - Command line: cli.md
+    - Input data: data-input.md
+    - Python API: api-reference.md
+    - Rust: rust-library-surface.md
+    - Errors: exceptions.md
+    - Threads and GPUs: performance.md
+    - Speed against mgcv and pyGAM: benchmarks.md
+    - Accuracy against mgcv: accuracy.md
   - Changelog: changelog.md

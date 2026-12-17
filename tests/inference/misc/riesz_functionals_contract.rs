@@ -9,7 +9,7 @@
 
 use faer::Side;
 use gam::faer_ndarray::FaerCholesky;
-use gam::inference::riesz::{RieszInput, SmoothFunctional, debias_with_dense_hessian};
+use gam::inference::riesz::{SmoothFunctional, debias_with_penalty};
 use ndarray::{Array1, Array2, array};
 
 const N: usize = 400;
@@ -80,16 +80,14 @@ fn average_derivative_of_linear_term_is_coefficient_one_step_equals_plugin_unpen
     .expect("average-derivative gradient");
 
     let row_scores = gaussian_row_scores(&design, &y, &mu);
-    let penalty_beta = Array1::<f64>::zeros(beta.len()); // unpenalized: S = 0
-    let report = debias_with_dense_hessian(
-        &RieszInput {
-            beta: beta.view(),
-            functional_gradient: gradient.view(),
-            row_scores: row_scores.view(),
-            penalty_beta: penalty_beta.view(),
-            leverage: None,
-        },
+    let unpenalized = Array2::<f64>::zeros(hessian.raw_dim());
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        row_scores.view(),
+        None,
         hessian.view(),
+        unpenalized.view(),
     )
     .expect("Riesz debias report");
 
@@ -141,16 +139,14 @@ fn contrast_equals_prediction_difference_and_se_matches_delta_method() {
     .expect("contrast gradient");
 
     let row_scores = gaussian_row_scores(&design, &y, &mu);
-    let penalty_beta = Array1::<f64>::zeros(beta.len());
-    let report = debias_with_dense_hessian(
-        &RieszInput {
-            beta: beta.view(),
-            functional_gradient: gradient.view(),
-            row_scores: row_scores.view(),
-            penalty_beta: penalty_beta.view(),
-            leverage: None,
-        },
+    let unpenalized = Array2::<f64>::zeros(hessian.raw_dim());
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        row_scores.view(),
+        None,
         hessian.view(),
+        unpenalized.view(),
     )
     .expect("Riesz contrast report");
 
@@ -207,16 +203,14 @@ fn average_value_functional_is_weighted_mean_of_fitted_values() {
     .expect("average-value gradient");
 
     let row_scores = gaussian_row_scores(&design, &y, &mu);
-    let penalty_beta = Array1::<f64>::zeros(beta.len());
-    let report = debias_with_dense_hessian(
-        &RieszInput {
-            beta: beta.view(),
-            functional_gradient: gradient.view(),
-            row_scores: row_scores.view(),
-            penalty_beta: penalty_beta.view(),
-            leverage: None,
-        },
+    let unpenalized = Array2::<f64>::zeros(hessian.raw_dim());
+    let report = debias_with_penalty(
+        beta.view(),
+        gradient.view(),
+        row_scores.view(),
+        None,
         hessian.view(),
+        unpenalized.view(),
     )
     .expect("Riesz average-value report");
 

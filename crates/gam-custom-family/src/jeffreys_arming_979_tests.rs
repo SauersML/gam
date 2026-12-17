@@ -9,6 +9,8 @@
 //! typed evidence refits the armed member exactly once, from no certified mode, and that
 //! refit publishes the evidence; a refusal without evidence, and a failed armed refit, reach
 //! the caller unchanged.
+//!
+//! The same family also pins which mode a not-identified certificate judges (gam#3003).
 
 use super::*;
 use crate::test_support::{
@@ -23,6 +25,9 @@ struct ArmableQuarticFamily {
     linear: f64,
     curvature: f64,
     armed: bool,
+    /// Whether the family refuses the modes it is asked about as not identified, and those modes.
+    refuses: bool,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
 }
 
 impl JeffreysArming for ArmableQuarticFamily {
@@ -40,6 +45,23 @@ impl JeffreysArming for ArmableQuarticFamily {
 impl CustomFamily for ArmableQuarticFamily {
     fn joint_jeffreys_term_required(&self) -> bool {
         self.armed
+    }
+
+    fn coefficient_mode_refusal(
+        &self,
+        specs: &[ParameterBlockSpec],
+        states: &[ParameterBlockState],
+        log_likelihood: f64,
+        block_penalties: Option<&[f64]>,
+        s_lambdas: &[Array2<f64>],
+    ) -> Result<Option<CoefficientModeRefusal>, String> {
+        assert_eq!((specs.len(), s_lambdas.len()), (1, 1), "the quartic family has one block");
+        assert!(log_likelihood.is_finite());
+        assert!(matches!(block_penalties, Some([share]) if *share > 0.0));
+        self.asked.lock().expect("the list of modes").push(states[0].beta[0]);
+        Ok(self.refuses.then(|| CoefficientModeRefusal::NotIdentified {
+            reason: "a lower limit at infinity".to_string(),
+        }))
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -112,6 +134,8 @@ fn quartic_family() -> ArmableQuarticFamily {
         linear: 3.0,
         curvature: 0.5,
         armed: true,
+        refuses: false,
+        asked: Default::default(),
     }
 }
 
@@ -197,6 +221,25 @@ fn a_clean_fit_through_the_arming_lifecycle_is_the_unarmed_fit_979() {
         "the armed member must price a measurably different objective: armed {armed_value:e}, \
          unarmed {unarmed_value:e}"
     );
+}
+
+/// gam#3003: the not-identified certificate judges the mode the fit publishes and no mode the
+/// search passes on its way there, and its refusal ends the fit with its own type.
+#[test]
+fn only_the_fitted_mode_is_judged_not_identified_3003() {
+    let member = quartic_family().with_jeffreys_armed(None);
+    let fit = fit_custom_family(&member, &quartic_specs(), &quartic_options())
+        .expect("the unarmed quartic fit must certify");
+    assert!(fit.outer_iterations > 0, "the search has to move for this test to say anything");
+    assert_eq!(*member.asked.lock().expect("the list of modes"), [fit.blocks[0].beta[0]]);
+
+    let refusing = ArmableQuarticFamily {
+        refuses: true,
+        ..quartic_family().with_jeffreys_armed(None)
+    };
+    let refusal = fit_custom_family(&refusing, &quartic_specs(), &quartic_options())
+        .expect_err("a fitted mode that is not identified must not be published");
+    assert!(matches!(refusal, CustomFamilyError::ModeNotIdentified { .. }), "{refusal}");
 }
 
 #[test]

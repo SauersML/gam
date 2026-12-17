@@ -133,7 +133,7 @@ def render_zoo(
 
     surfaces = [("Matérn", gx, gy, matern_mean)]
     specs = [
-        ("thin-plate", "y ~ thinplate(x1, x2)"),
+        ("thin-plate", "y ~ tps(x1, x2)"),
         ("Duchon",     "y ~ duchon(x1, x2, centers=25)"),
         ("tensor",     "y ~ te(x1, x2)"),
     ]

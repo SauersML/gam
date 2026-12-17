@@ -34,39 +34,6 @@ fn load_survival_dataset() -> gam_data::EncodedDataset {
 }
 
 #[test]
-fn competing_risks_baseline_seed_replicates_to_match_cause_specific_beta_length() {
-    // Regression for #378's downstream break: the cause-specific assembly in
-    // `fit_cause_specific_survival_transformation_custom` requires exactly
-    // `p * cause_count` initial coefficients (it slices `cause * p..(cause +
-    // 1) * p` per cause). The pooled baseline working model returns a
-    // length-`p` seed, so without per-cause replication every `cause_count >
-    // 1` fit aborts with a `SchemaMismatch` length mismatch. This pins that
-    // the replication helper produces the exact length the assembly checks
-    // for, and seeds each cause from the same pooled baseline.
-    let pooled = Array1::from_vec(vec![-1.5_f64, 0.8, 0.0]);
-    let p = pooled.len();
-
-    for cause_count in [1usize, 2, 3] {
-        let flat = replicate_pooled_baseline_seed_per_cause(pooled.view(), cause_count);
-        // The exact invariant the cause-specific length guard enforces.
-        assert_eq!(
-            flat.len(),
-            p * cause_count,
-            "replicated seed must satisfy the `p * cause_count` length contract"
-        );
-        // Every per-cause slice must equal the shared pooled baseline seed.
-        for cause in 0..cause_count {
-            let slice = flat.slice(s![cause * p..(cause + 1) * p]);
-            assert_eq!(
-                slice.to_owned(),
-                pooled,
-                "cause {cause} block must be seeded from the pooled baseline"
-            );
-        }
-    }
-}
-
-#[test]
 fn survival_marginal_slope_materialize_rejects_z_column_in_main_formula() {
     let data = load_survival_dataset();
     let mut config = FitConfig::default();
@@ -281,106 +248,11 @@ fn materialized_survival_time_basis_carries_the_left_truncated_anchor_2470() {
     );
 }
 
-/// A left-truncated `Surv(...)` fixture whose earliest entry (0.5) and median
-/// exit (3.0) are far apart, so which anchor a path chose is unambiguous.
-fn left_truncated_survival_dataset() -> gam_data::EncodedDataset {
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("left_truncated_anchor_2631.csv");
-    fs::write(
-        &data_path,
-        "entry,exit,event,x\n\
-         0.5,1.0,1,-0.8\n\
-         0.5,2.0,0,0.4\n\
-         0.5,3.0,1,-0.2\n\
-         0.5,4.0,1,0.7\n\
-         0.5,5.0,0,0.1\n",
-    )
-    .expect("write left-truncated csv");
-    load_dataset_projected(
-        &data_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-        ],
-    )
-    .expect("load left-truncated dataset")
-}
-
-/// #2631: an explicit `survival_time_anchor` must reach the fit through
-/// `FitConfig`, for EVERY likelihood mode the materializer can build.
-///
-/// This is the half of the divergence that was invisible from the engine side.
-/// The anchor override used to exist only as the CLI's `--survival-time-anchor`,
-/// read by the CLI's own copy of the anchor rule — so on the CLI's *default*
-/// (transformation / Weibull) route, which delegates to `fit_from_formula`, the
-/// flag was parsed, validated, and then dropped on the floor. There was no
-/// `FitConfig` field for it to arrive in.
-///
-/// The override is honored verbatim even where the default would have been the
-/// robust median exit (3.0 here): naming the anchor is overriding the
-/// conditioning heuristic on purpose.
+/// An absent `warm_start_from` leaves every custom-family request without a warm
+/// start, so the default fit is unchanged.
 #[test]
-fn explicit_survival_time_anchor_reaches_the_materialized_fit_2631() {
-    let data = left_truncated_survival_dataset();
-    const EXPLICIT: f64 = 1.25;
-    // `latent` / `latent-binary` are covered at the rule level instead
-    // (`resolve_survival_time_anchor_for_mode` is exercised across all six modes
-    // in `survival::construction`): their materialization RUNS a baseline
-    // optimization, so a mode-coverage assertion here would be gated on that
-    // solve converging (open: #2538, #2600) rather than on the anchor.
-    for mode in ["transformation", "weibull", "location-scale"] {
-        let mut config = FitConfig::default();
-        config.survival_likelihood = Some(mode.to_string());
-        config.survival_time_anchor = Some(EXPLICIT);
-        let materialized = materialize("Surv(entry, exit, event) ~ x", &data, &config)
-            .unwrap_or_else(|error| panic!("{mode} should materialize: {error}"));
-        let carried = materialized
-            .survival_time_basis
-            .unwrap_or_else(|| panic!("{mode} must carry its realised time basis"));
-        assert!(
-            (carried.anchor - EXPLICIT).abs() < 1e-12,
-            "{mode} must center at the explicit anchor {EXPLICIT}, got {}; \
-             the left-truncated default (median exit 3.0) must not win over an \
-             explicit request",
-            carried.anchor
-        );
-    }
-}
-
-/// #2631: the anchor is a survival-only knob, so like `survival_likelihood` it is
-/// refused rather than silently dropped on a non-survival response. The CLI has
-/// always refused `--survival-time-anchor` without a `Surv(...)` response; now
-/// that the knob is model configuration reachable from every front end, the
-/// engine must refuse it identically or the two surfaces disagree again — this
-/// time about which configurations are legal.
-#[test]
-fn survival_time_anchor_rejected_on_nonsurvival_response_2631() {
-    let data = nonsurvival_gaussian_dataset();
-    let mut config = FitConfig::default();
-    config.survival_time_anchor = Some(2.5);
-
-    let err = materialize("time ~ s(x)", &data, &config)
-        .err()
-        .expect("survival_time_anchor on a non-survival response must error");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("survival_time_anchor"),
-        "error must name the offending knob, got: {msg}"
-    );
-    assert!(
-        msg.contains("Surv(...)"),
-        "error must point the user at the Surv(...) wrapper, got: {msg}"
-    );
-}
-
-/// An absent `warm_start_from` leaves every custom-family request without a cache
-/// session, so the default fit is unchanged.
-#[test]
-fn an_absent_warm_start_attaches_no_cache_session() {
-    let absent = blockwise_fit_options(&FitConfig::default());
-    assert!(absent.cache_session.is_none() && absent.warm_start.is_none());
+fn an_absent_warm_start_attaches_none() {
+    assert!(blockwise_fit_options(&FitConfig::default()).warm_start.is_none());
 }
 
 /// The carrier is survival-only: a standard fit has no survival time basis to
@@ -450,19 +322,18 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
     let small = fit_at(small_rows);
     let large = fit_at(large_rows);
 
-    // Two smooths, so the single-smooth spline-scan path is not taken and the
-    // payload is the standard one that carries the conformal penalty.
     let conformal = large
         .get("full_conformal")
         .and_then(serde_json::Value::as_object)
         .expect("an eligible gaussian fit persists its exact full-conformal penalty");
-    // The field holds the p × p frozen penalty and the fit's smoothing-parameter
-    // count (a scalar, gam#3296), and nothing else: no labeled rows.
+    // The field holds the p × p frozen penalty, the fit's smoothing-parameter
+    // count (a scalar, gam#3296) and no component blocks: no labeled rows.
     assert_eq!(
         conformal.keys().collect::<Vec<_>>(),
-        vec!["penalty_count", "s_lambda"],
+        vec!["components", "penalty_count", "s_lambda"],
         "the exact full-conformal field must persist only the frozen penalty and its count"
     );
+    assert_eq!(conformal["components"], serde_json::json!([]));
     assert_eq!(
         conformal.get("penalty_count").and_then(serde_json::Value::as_u64),
         Some(4),
@@ -481,53 +352,6 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
         longest_array(&large),
         "the longest array in the saved payload must not depend on the training rows"
     );
-
-    // A v28 payload of the same fit carried the per-row data this version no
-    // longer writes: the conformal training `x` and `y`, and the working PIRLS
-    // geometry under every fit geometry. It must still load.
-    fn insert_working_geometry(value: &mut serde_json::Value, rows: usize) -> usize {
-        match value {
-            serde_json::Value::Object(fields) => {
-                let mut inserted = 0;
-                if fields.contains_key("coefficient_gauge") && fields.contains_key("penalized_hessian")
-                {
-                    fields.insert(
-                        "working".to_string(),
-                        serde_json::json!({
-                            "weights": vec![1.0; rows],
-                            "working_response": vec![0.5; rows],
-                        }),
-                    );
-                    inserted += 1;
-                }
-                inserted + fields.values_mut().map(|v| insert_working_geometry(v, rows)).sum::<usize>()
-            }
-            serde_json::Value::Array(items) => {
-                items.iter_mut().map(|v| insert_working_geometry(v, rows)).sum()
-            }
-            _ => 0,
-        }
-    }
-    let rows = large_rows as usize;
-    let mut legacy = large.clone();
-    legacy["version"] = serde_json::json!(28);
-    let p = conformal["s_lambda"]["dim"][0].as_u64().expect("s_lambda dim") as usize;
-    legacy["full_conformal"]["x"] = serde_json::to_value(Array2::<f64>::zeros((rows, p))).expect("x");
-    legacy["full_conformal"]["y"] = serde_json::to_value(ndarray::Array1::<f64>::zeros(rows)).expect("y");
-    assert!(
-        insert_working_geometry(&mut legacy, rows) > 0,
-        "the fit payload must carry a fit geometry to plant the v28 working rows in"
-    );
-    let loaded: crate::inference::model::FittedModelPayload =
-        serde_json::from_value(legacy).expect("a v28 standard payload with training rows must load");
-    let penalty = loaded
-        .full_conformal
-        .as_ref()
-        .expect("the v28 conformal field loads as the frozen penalty");
-    assert_eq!(penalty.p(), p);
-    crate::inference::model::FittedModel::from_payload(loaded)
-        .validate_for_persistence()
-        .expect("a loaded v28 standard payload passes the saved-model gate");
 }
 
 #[test]
@@ -826,7 +650,7 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         ..FitConfig::default()
     };
 
-    let result = crate::fit_orchestration::entry::fit_from_formula(
+    let result = crate::fit_orchestration::fit_from_formula(
         "Surv(entry, exit, event) ~ age",
         &data,
         &config,
@@ -965,7 +789,7 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         };
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::fit_orchestration::entry::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
+            crate::fit_orchestration::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
         }));
         let result = caught.unwrap_or_else(|payload| {
             // The payload IS the evidence: without it this reports only that
@@ -1035,8 +859,7 @@ fn issue_1561_secondary_smooth_retains_null_recovery_default() {
 fn issue_789_transformation_normal_rejects_marginal_slope_controls_before_dispatch() {
     let data = workflow_test_dataset();
     let config = FitConfig {
-        transformation_normal: true,
-        family: Some("bernoulli-marginal-slope".to_string()),
+        family: Some("transformation-normal".to_string()),
         slope_formula: Some("1".to_string()),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
@@ -1108,7 +931,7 @@ fn family_transformation_normal_routes_to_ctn_materializer() {
 fn family_transformation_normal_uses_ctn_conflict_validation() {
     let data = workflow_test_dataset();
     let config = FitConfig {
-        family: Some("transformation_normal".to_string()),
+        family: Some("transformation-normal".to_string()),
         // An auxiliary formula is its right-hand side alone; "~ 1" is refused by the
         // formula service before any model is selected, so it cannot reach the conflict.
         noise_formula: Some("1".to_string()),
@@ -1682,6 +1505,28 @@ fn matern_is_excluded_from_generic_adaptive_center_growth() {
     );
 }
 
+/// A measure-jet moves its centers to the middle of the rows nearest to them, so no size of it
+/// contains a smaller one. Started at the small size the growth loop gives other smooths, it
+/// could never leave it, so it keeps its default size.
+#[test]
+fn a_measure_jet_keeps_its_default_size_in_the_growth_loop() {
+    let data = duchon_workflow_dataset();
+    let config = FitConfig {
+        adaptive_resolution: Some(Vec::new()),
+        ..FitConfig::default()
+    };
+    let materialized = materialize("y ~ mjs(ct, st)", &data, &config).expect("a request");
+    let FitRequest::Standard(request) = materialized.request else {
+        panic!("expected a standard request");
+    };
+    let SmoothBasisSpec::MeasureJet { spec, .. } = &request.spec.smooth_terms[0].basis else {
+        panic!("expected a measure-jet smooth");
+    };
+    let n = data.values.nrows();
+    assert!(starting_num_centers(n, 2, 1) < default_num_centers(n, 2), "the two sizes differ");
+    assert_eq!(spec.center_strategy.planned_num_centers(2), default_num_centers(n, 2));
+}
+
 #[test]
 fn adaptive_spatial_start_is_activated_only_by_its_orchestrator() {
     let data = duchon_workflow_dataset();
@@ -1972,13 +1817,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some(
-            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")".to_string(),
+            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=[2, 3])".to_string(),
         ),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
     };
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=1)",
             &data,
             &config,
         )
@@ -2006,13 +1851,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     assert!(
         inference_notes
             .iter()
-            .any(|note| note.contains("link-deviation block")),
+            .any(|note| note.contains("bends the link")),
         "workflow notes should mention main-formula linkwiggle routing"
     );
     assert!(
         inference_notes
             .iter()
-            .any(|note| note.contains("score-warp block")),
+            .any(|note| note.contains("bends the score")),
         "workflow notes should mention slope_formula linkwiggle routing"
     );
 }
@@ -2394,9 +2239,7 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
     let mut spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -2634,7 +2477,7 @@ fn survival_marginal_slope_accepts_explicit_probit_link() {
 fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
     let data = workflow_test_dataset();
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=1)",
             &data,
             &FitConfig::default(),
         )
@@ -2761,23 +2604,6 @@ fn formula_flexible_link_rejected_for_nonbinomial_standard_response() {
 }
 
 #[test]
-fn flexible_link_flag_rejected_for_nonbinomial_standard_response() {
-    let data = workflow_test_dataset();
-    let mut config = FitConfig::default();
-    config.family = Some("gaussian".to_string());
-    config.flexible_link = true;
-
-    let err = materialize("bmi ~ z", &data, &config)
-        .err()
-        .expect("flexible_link=True on a Gaussian response must be rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("flexible(...)") && msg.contains("non-binomial"),
-        "error should explain flexible links are binomial-only, got: {msg}"
-    );
-}
-
-#[test]
 fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
     let data = workflow_test_dataset();
     let mut config = FitConfig::default();
@@ -2794,25 +2620,151 @@ fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
     );
 }
 
+/// Each of these fitted the same model with and without the setting.
 #[test]
-fn timewiggle_still_accepted_in_survival_formula() {
-    // Guard must not regress the legitimate survival path: a Surv(...)
-    // response still consumes timewiggle(...) without hitting the
-    // non-survival rejection. We assert it does not error with the
-    // non-survival "only supported in the main survival formula" message.
+fn a_survival_setting_the_fit_does_not_read_is_refused() {
+    let rows = (0..40)
+        .map(|row| {
+            let exit = 0.5 + 0.25 * f64::from(row);
+            let fields = [0.0, exit, f64::from(row % 3 != 0), (f64::from(row) * 0.7).sin()];
+            csv::StringRecord::from(fields.map(|value| value.to_string()).to_vec())
+        })
+        .collect();
+    let headers = ["entry", "exit", "event", "x"].map(str::to_string).to_vec();
+    let data = gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode the rows");
+    let survival = |likelihood: &str| FitConfig {
+        survival_likelihood: Some(likelihood.to_string()),
+        ..FitConfig::default()
+    };
+    let law = |config: FitConfig| FitConfig {
+        survival_distribution: "gumbel".to_string(),
+        ..config
+    };
+    let plain = "Surv(entry, exit, event) ~ x";
+    let gompertz = |config: FitConfig| FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..config
+    };
+    let cases = [
+        (plain, law(survival("transformation")), "a residual distribution"),
+        (plain, law(survival("weibull")), "a residual distribution"),
+        (
+            "Surv(entry, exit, event) ~ x + survmodel(distribution=gaussian)",
+            survival("transformation"),
+            "a residual distribution",
+        ),
+        (
+            plain,
+            FitConfig {
+                link: Some("logit".to_string()),
+                ..law(survival("location-scale"))
+            },
+            "a link already fixes the residual law",
+        ),
+        (plain, gompertz(survival("weibull")), "supports only baseline_target"),
+        (
+            plain,
+            FitConfig {
+                baseline_rate: Some(0.1),
+                ..survival("weibull")
+            },
+            "does not use baseline_rate",
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_scale: Some(2.0),
+                ..survival("transformation")
+            },
+            "'linear' does not use baseline parameters",
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_makeham: Some(0.1),
+                ..gompertz(survival("transformation"))
+            },
+            "'gompertz' does not use baseline_scale or baseline_makeham",
+        ),
+        (
+            plain,
+            FitConfig {
+                time_num_internal_knots: 4,
+                ..survival("weibull")
+            },
+            "time_num_internal_knots would be ignored",
+        ),
+        (
+            "Surv(entry, exit, event) ~ 1 + timewiggle(internal_knots=2)",
+            FitConfig {
+                time_degree: 2,
+                z_column: Some("x".to_string()),
+                ..gompertz(survival("marginal-slope"))
+            },
+            "time_degree would be ignored",
+        ),
+    ];
+    for (formula, config, expected) in cases {
+        let message = match materialize(formula, &data, &config) {
+            Ok(_) => panic!("`{formula}` was accepted; expected `{expected}`"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains(expected), "expected `{expected}`, got: {message}");
+    }
+    let read = [
+        law(survival("location-scale")),
+        FitConfig {
+            baseline_scale: Some(2.0),
+            baseline_shape: Some(1.2),
+            baseline_target: "weibull".to_string(),
+            ..survival("weibull")
+        },
+        FitConfig {
+            baseline_rate: Some(0.1),
+            time_num_internal_knots: 4,
+            ..gompertz(survival("transformation"))
+        },
+    ];
+    for config in read {
+        materialize(plain, &data, &config)
+            .unwrap_or_else(|error| panic!("a setting this fit reads was refused: {error}"));
+    }
+}
+
+#[test]
+fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     let data = load_survival_dataset();
-    let result = materialize(
-        "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
-        &data,
-        &FitConfig::default(),
-    );
-    if let Err(err) = result {
-        let msg = err.to_string();
+    let request = |likelihood: &str, noise: Option<&str>, z: Option<&str>| {
+        let config = FitConfig {
+            survival_likelihood: Some(likelihood.to_string()),
+            baseline_target: "weibull".to_string(),
+            noise_formula: noise.map(str::to_string),
+            z_column: z.map(str::to_string),
+            ..FitConfig::default()
+        };
+        materialize(
+            "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
+            &data,
+            &config,
+        )
+        .map(|model| matches!(model.request, FitRequest::SurvivalMarginalSlope(_)))
+        .map_err(|err| err.to_string())
+    };
+    for (likelihood, noise, instead) in [
+        ("transformation", None, "already carries a penalized monotone spline"),
+        ("weibull", None, "use survival_likelihood='transformation'"),
+        ("location-scale", None, "let the scale vary with noise_formula"),
+        ("location-scale", Some("x"), "let the scale vary with noise_formula"),
+    ] {
+        let err =
+            request(likelihood, noise, None).expect_err("a term the fit does not read is refused");
         assert!(
-            !(msg.contains("timewiggle(...)") && msg.contains("meaningless")),
-            "survival timewiggle wrongly rejected by the non-survival guard: {msg}"
+            err.contains(&format!("not defined for survival_likelihood='{likelihood}'"))
+                && err.contains(instead),
+            "{err}"
         );
     }
+    assert_eq!(request("marginal-slope", None, Some("z")), Ok(true));
 }
 
 // ---- #430 location-scale wiggle-pilot unification: parity tests ---------
@@ -2877,8 +2829,8 @@ fn binomial_location_scale_dataset() -> Dataset {
         .expect("encode binomial location-scale dataset")
 }
 
-fn small_wiggle_cfg() -> LinkWiggleConfig {
-    LinkWiggleConfig {
+fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
+    LinkWiggleFormulaSpec {
         degree: 3,
         num_internal_knots: 3,
         // Keep this orchestration-parity fixture on the full-rank anchored
@@ -3008,7 +2960,7 @@ fn reference_gaussian_no_wiggle(
 fn reference_gaussian_wiggle(
     data: ArrayView2<'_, f64>,
     mut spec: GaussianLocationScaleTermSpec,
-    wiggle_cfg: &LinkWiggleConfig,
+    wiggle_cfg: &LinkWiggleFormulaSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> GaussianLocationScaleFitResult {
@@ -3021,12 +2973,7 @@ fn reference_gaussian_wiggle(
         .expect("reference gaussian pilot");
     let ref_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference gaussian wiggle basis selection");
@@ -3284,7 +3231,8 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
         sigma_floor,
     };
     let mut rescaled = wrap(fit.clone());
-    let mut composed = wrap(fit);
+    let mut composed = wrap(fit.clone());
+    let mut constrained = wrap(fit);
     rescale_gaussian_location_scale_to_raw_with_units(
         &mut rescaled,
         s,
@@ -3433,6 +3381,31 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
             );
         }
     }
+
+    // A constrained posterior is stated on the active coordinates, so the choice between the
+    // two representations must keep its mode the preimage of the saved coefficients.
+    let geometry = constrained.fit.fit.geometry.as_mut().expect("saved geometry");
+    let mode = constrained.fit.fit.beta.clone();
+    let floor = gam_problem::LinearInequalityConstraints::new(Array2::eye(p), &mode - 1.0)
+        .expect("one floor per coefficient");
+    geometry.constrained_posterior = Some(
+        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
+            floor,
+            mode.clone(),
+            mode,
+            None,
+        ),
+    );
+    rescale_gaussian_location_scale_to_raw(&mut constrained, s, &raw_offsets)
+        .expect("the remap of a constrained fit");
+    let geometry = constrained.fit.fit.geometry.as_ref().expect("remapped geometry");
+    let posterior = geometry.constrained_posterior.as_ref().expect("remapped posterior");
+    assert_eq!(
+        geometry.coefficient_gauge.t_full.dot(&posterior.mode)
+            + &geometry.coefficient_gauge.affine_shift,
+        constrained.fit.fit.beta,
+        "the constrained mode must lift to the saved coefficients"
+    );
 }
 
 #[test]
@@ -3688,12 +3661,7 @@ fn binomial_location_scale_engine_matches_reference_flow() {
             .expect("reference binomial pilot");
     let ref_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference binomial wiggle basis selection");
@@ -3769,7 +3737,6 @@ fn resolve_family_accepts_parenthesized_family_link_syntax() {
         "Binomial(Logit)",
         "binomial(LOGIT)",
         "binomial( logit )",
-        "binomial-logit",
     ] {
         let spec = resolve_family(
             Some(raw),
@@ -3868,9 +3835,8 @@ fn monotone_parity_dataset() -> Dataset {
 /// with the CLI's request-specific inputs and asserts the resulting options are
 /// byte-for-byte identical (Debug form, since `FitOptions` is not `PartialEq`)
 /// to the options `materialize` actually puts on the `StandardFitRequest`.
-/// Before #1196 the CLI used `tol: 1e-6` / `skip_rho_posterior_inference:
-/// false` while the formula path used `1e-10`/`true`, so this would have
-/// diverged — the exact class of defect #1191 exposed.
+/// Before #1196 the CLI used `tol: 1e-6` while the formula path used `1e-10`,
+/// so this would have diverged — the exact class of defect #1191 exposed.
 #[test]
 fn issue_1196_cli_and_formula_standard_fit_options_match() {
     let data = monotone_parity_dataset();
@@ -3900,12 +3866,8 @@ fn issue_1196_cli_and_formula_standard_fit_options_match() {
         "CLI and formula entry points must build identical standard FitOptions (#1196)"
     );
 
-    // The policy fields that diverged pre-#1196 are now the single-sourced
-    // canonical values for BOTH paths.
-    assert!(
-        request.options.skip_rho_posterior_inference,
-        "canonical formula/CLI policy skips the live-rho posterior path"
-    );
+    // The tolerance that diverged pre-#1196 is now the single-sourced canonical
+    // value for BOTH paths.
     assert_eq!(
         request.options.tol, 1e-10,
         "canonical outer-REML tolerance is the gam#893 value, not the stale CLI 1e-6"
@@ -3978,23 +3940,20 @@ fn nonsurvival_gaussian_dataset() -> Dataset {
 #[test]
 fn survival_likelihood_rejected_on_nonsurvival_response() {
     let data = nonsurvival_gaussian_dataset();
-    let mut config = FitConfig::default();
-    // Explicitly request a survival likelihood mode *without* a Surv(...) LHS.
-    config.survival_likelihood = Some("weibull".to_string());
-
-    let err = materialize("time ~ s(x)", &data, &config)
-        .err()
-        .expect("a non-default survival_likelihood on a non-survival response must error (#1767)");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("survival_likelihood"),
-        "error must name the offending knob, got: {msg}"
-    );
-    assert!(
-        msg.contains("Surv(...)"),
-        "error must point the user at the Surv(...) wrapper, got: {msg}"
-    );
+    // The default one is refused too when it is named.
+    for likelihood in ["transformation", "weibull", "location-scale", "latent"] {
+        let config = FitConfig {
+            survival_likelihood: Some(likelihood.to_string()),
+            ..FitConfig::default()
+        };
+        let Err(error) = materialize("time ~ s(x)", &data, &config) else {
+            panic!("{likelihood} was accepted for a response without Surv(...) (#1767)");
+        };
+        let message = error.to_string();
+        for part in ["survival_likelihood", "Surv(...)"] {
+            assert!(message.contains(part), "{likelihood}: no `{part}` in {message}");
+        }
+    }
 }
 
 #[test]
@@ -4066,12 +4025,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
     let refit = |spec: GaussianLocationScaleTermSpec| {
         let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection");
@@ -4284,12 +4238,7 @@ fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
         .expect("face fixture pilot");
     let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("face fixture wiggle basis selection");
@@ -4424,7 +4373,6 @@ fn marginal_slope_base_link_accepts_only_probit() {
     let (resolved, _) = super::marginal_slope::resolve_marginal_slope_link(
         parsed.linkspec.as_ref(),
         None,
-        false,
         "bernoulli marginal-slope",
     )
     .expect("explicit probit base link");
@@ -4443,7 +4391,6 @@ fn marginal_slope_base_link_accepts_only_probit() {
         let err = super::marginal_slope::resolve_marginal_slope_link(
             parsed.linkspec.as_ref(),
             None,
-            false,
             "bernoulli marginal-slope",
         )
         .expect_err("non-probit marginal-slope link should be rejected");
@@ -4460,59 +4407,53 @@ fn marginal_slope_base_link_accepts_only_probit() {
     }
 }
 
-/// gam#2999: the request's `link` and `flexible_link` arguments (gamfit's `link=` and
-/// `flexible_link=`) are read, never dropped. A non-probit link named there is refused
+/// gam#2999: the request's `link` argument is read, never dropped. A non-probit link there is refused
 /// by the argument's name, and a flexible probit link, in either place, comes back as
 /// a flexible choice for the default link deviation.
 #[test]
 fn marginal_slope_link_arguments_are_honoured_or_refused_by_name_2999() {
     use gam_terms::inference::formula_dsl::LinkMode;
-    let resolve = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let resolve = |formula: &str, link: Option<&str>| {
         let parsed =
             gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
         super::marginal_slope::resolve_marginal_slope_link(
             parsed.linkspec.as_ref(),
             link,
-            flexible_link,
             "bernoulli marginal-slope",
         )
     };
-    let mode = |formula: &str, link: Option<&str>, flexible_link: bool| {
-        let (base, choice) = resolve(formula, link, flexible_link)
-            .unwrap_or_else(|err| panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}"));
+    let mode = |formula: &str, link: Option<&str>| {
+        let (base, choice) =
+            resolve(formula, link).unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
         assert_eq!(base, InverseLink::Standard(StandardLink::Probit));
         choice.map(|choice| {
             assert_eq!(choice.link, LinkFunction::Probit);
             matches!(choice.mode, LinkMode::Flexible)
         })
     };
-    assert_eq!(mode("y ~ x", None, false), None);
-    assert_eq!(mode("y ~ x", Some("probit"), false), Some(false));
-    assert_eq!(mode("y ~ x + link(type=probit)", Some("probit"), false), Some(false));
-    for (formula, link, flexible_link) in [
-        ("y ~ x", None, true),
-        ("y ~ x", Some("probit"), true),
-        ("y ~ x", Some("flexible(probit)"), false),
-        ("y ~ x + link(type=flexible(probit))", None, false),
-        ("y ~ x + link(type=probit)", None, true),
-        ("y ~ x + link(type=probit)", Some("flexible(probit)"), false),
+    assert_eq!(mode("y ~ x", None), None);
+    assert_eq!(mode("y ~ x", Some("probit")), Some(false));
+    assert_eq!(mode("y ~ x + link(type=probit)", Some("probit")), Some(false));
+    for (formula, link) in [
+        ("y ~ x", Some("flexible(probit)")),
+        ("y ~ x + link(type=flexible(probit))", None),
+        ("y ~ x + link(type=probit)", Some("flexible(probit)")),
     ] {
         assert_eq!(
-            mode(formula, link, flexible_link),
+            mode(formula, link),
             Some(true),
-            "{formula} link={link:?} flexible_link={flexible_link} must ask for the link deviation"
+            "{formula} link={link:?} must ask for the link deviation"
         );
     }
-    for (formula, link, flexible_link) in [
-        ("y ~ x", "logit", false),
-        ("y ~ x", "cloglog", false),
-        ("y ~ x", "sas", false),
-        ("y ~ x", "cauchit", false),
-        ("y ~ x", "flexible(logit)", false),
-        ("y ~ x", "logit", true),
-        ("y ~ x + link(type=probit)", "logit", false),
+    for (formula, link) in [
+        ("y ~ x", "logit"),
+        ("y ~ x", "cloglog"),
+        ("y ~ x", "sas"),
+        ("y ~ x", "cauchit"),
+        ("y ~ x", "flexible(logit)"),
+        ("y ~ x + link(type=probit)", "logit"),
     ] {
-        let err = resolve(formula, Some(link), flexible_link)
+        let err = resolve(formula, Some(link))
             .expect_err("a non-probit link argument must be refused");
         assert!(
             matches!(
@@ -4531,44 +4472,35 @@ fn marginal_slope_link_arguments_are_honoured_or_refused_by_name_2999() {
     }
 }
 
-/// gam#2999: through materialization, `flexible_link=True` and `link="flexible(probit)"`
-/// give the Bernoulli marginal-slope fit the link deviation the formula's `linkwiggle()`
-/// gives, an explicit `linkwiggle(...)` still wins, and `link="logit"` is refused.
+/// gam#2999: through materialization, `link="flexible(probit)"` gives the Bernoulli
+/// marginal-slope fit the link deviation the formula's `linkwiggle()` gives, an explicit `linkwiggle(...)` still wins, and `link="logit"` is refused.
 #[test]
 fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
     let data = workflow_test_dataset();
-    let link_dev = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let link_dev = |formula: &str, link: Option<&str>| {
         let config = FitConfig {
             slope_formula: Some("1".to_string()),
             z_column: Some("z".to_string()),
             link: link.map(str::to_string),
-            flexible_link,
             ..FitConfig::default()
         };
-        let materialized = materialize(formula, &data, &config).unwrap_or_else(|err| {
-            panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}")
-        });
+        let materialized = materialize(formula, &data, &config)
+            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
         let FitRequest::BernoulliMarginalSlope(request) = materialized.request else {
             panic!("expected a Bernoulli marginal-slope request");
         };
         request.spec.link_dev.map(|config| format!("{config:?}"))
     };
-    let formula_default = link_dev("event ~ bmi + linkwiggle()", None, false)
+    let formula_default = link_dev("event ~ bmi + linkwiggle()", None)
         .expect("linkwiggle() builds the link deviation");
-    assert_eq!(link_dev("event ~ bmi", None, false), None);
-    assert_eq!(link_dev("event ~ bmi", Some("probit"), false), None);
-    for (link, flexible_link) in [(None, true), (Some("flexible(probit)"), false)] {
-        assert_eq!(
-            link_dev("event ~ bmi", link, flexible_link).as_deref(),
-            Some(formula_default.as_str()),
-            "link={link:?} flexible_link={flexible_link} must build linkwiggle()'s block"
-        );
-    }
-    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")";
+    assert_eq!(link_dev("event ~ bmi", None), None);
+    assert_eq!(link_dev("event ~ bmi", Some("probit")), None);
+    assert_eq!(link_dev("event ~ bmi", Some("flexible(probit)")), Some(formula_default));
+    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
     assert_eq!(
-        link_dev(explicit, None, true),
-        link_dev(explicit, None, false),
-        "an explicit linkwiggle(...) wins over flexible_link"
+        link_dev(explicit, Some("flexible(probit)")),
+        link_dev(explicit, None),
+        "an explicit linkwiggle(...) wins over a flexible link"
     );
     let config = FitConfig {
         slope_formula: Some("1".to_string()),
@@ -4598,35 +4530,27 @@ fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
 #[test]
 fn survival_marginal_slope_reads_the_link_arguments_2999() {
     let data = workflow_test_dataset();
-    let link_dev = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let link_dev = |formula: &str, link: Option<&str>| {
         let config = FitConfig {
             survival_likelihood: Some("marginal-slope".to_string()),
             slope_formula: Some("1".to_string()),
             z_column: Some("z".to_string()),
             link: link.map(str::to_string),
-            flexible_link,
             ..FitConfig::default()
         };
-        let materialized = materialize(formula, &data, &config).unwrap_or_else(|err| {
-            panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}")
-        });
+        let materialized = materialize(formula, &data, &config)
+            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
         let FitRequest::SurvivalMarginalSlope(request) = materialized.request else {
             panic!("expected a survival marginal-slope request");
         };
         request.spec.link_dev.map(|config| format!("{config:?}"))
     };
     let formula = "Surv(age_entry, age_exit, event) ~ bmi";
-    let formula_default = link_dev(&format!("{formula} + linkwiggle()"), None, false)
+    let formula_default = link_dev(&format!("{formula} + linkwiggle()"), None)
         .expect("linkwiggle() builds the link deviation");
-    assert_eq!(link_dev(formula, None, false), None);
-    assert_eq!(link_dev(formula, Some("probit"), false), None);
-    for (link, flexible_link) in [(None, true), (Some("flexible(probit)"), false)] {
-        assert_eq!(
-            link_dev(formula, link, flexible_link).as_deref(),
-            Some(formula_default.as_str()),
-            "link={link:?} flexible_link={flexible_link} must build linkwiggle()'s block"
-        );
-    }
+    assert_eq!(link_dev(formula, None), None);
+    assert_eq!(link_dev(formula, Some("probit")), None);
+    assert_eq!(link_dev(formula, Some("flexible(probit)")), Some(formula_default));
 
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
@@ -4850,74 +4774,53 @@ fn survival_marginal_slope_and_latent_refusals_raise_their_category_2937() {
 
 /// PKG-10: one predicate names the multinomial-logit family for the CLI, the
 /// Python `fit_table` entry and the latent fitters, and the scalar resolver
-/// refuses exactly those names.
+/// refuses it, as it does the family's names in other packages.
 #[test]
 fn multinomial_family_names_are_one_predicate() {
-    for name in [
-        "multinomial",
-        "Multinomial_Logit",
-        "categorical",
-        "categorical-logit",
-        "SOFTMAX",
-    ] {
+    for name in ["multinomial", "Multinomial"] {
         assert!(is_multinomial_family_name(name), "{name}");
-        assert!(
-            scalar_family_from_name(name, FamilyNuisanceOverrides::default()).is_err(),
-            "{name}"
-        );
     }
-    for name in ["binomial", "gaussian", "poisson", "ordinal", "auto"] {
+    for name in ["multinomial", "multinomial-logit", "categorical", "softmax"] {
+        assert!(scalar_family_from_name(name, None).is_err(), "{name}");
+    }
+    for name in ["binomial", "gaussian", "auto"] {
         assert!(!is_multinomial_family_name(name), "{name}");
+    }
+    for name in ["categorical", "softmax", "ordinal"] {
+        assert!(!is_multinomial_family_name(name), "{name}");
+        let error = scalar_family_from_name(name, None).expect_err("no family of this name");
+        let expected = format!("unknown family '{name}'; expected auto, multinomial, or one of");
+        assert!(error.contains(&expected), "{error}");
     }
 }
 
 /// gam#3014: on the standard, location-scale and survival paths every link spelling
-/// is read. `flexible_link` flexes the formula's `link(...)` as it flexes a `link`
-/// argument, a `flexible(...)` in either place makes the choice flexible, and a `link`
+/// is read. A `flexible(...)` in either place makes the choice flexible, and a `link`
 /// argument naming a different base link from the formula's is refused by name.
 #[test]
 fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014() {
     use gam_terms::inference::formula_dsl::LinkMode;
-    let resolve = |formula: &str, link: Option<&str>, flexible_link: bool| {
+    let resolve = |formula: &str, link: Option<&str>| {
         let parsed =
             gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
-        super::validation::resolve_link_spellings(parsed.linkspec.as_ref(), link, flexible_link)
+        super::validation::resolve_link_spellings(parsed.linkspec.as_ref(), link)
     };
-    let choice = |formula: &str, link: Option<&str>, flexible_link: bool| {
-        resolve(formula, link, flexible_link)
-            .unwrap_or_else(|err| {
-                panic!("{formula} link={link:?} flexible_link={flexible_link}: {err}")
-            })
+    let choice = |formula: &str, link: Option<&str>| {
+        resolve(formula, link)
+            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"))
             .map(|choice| (choice.link, matches!(choice.mode, LinkMode::Flexible)))
     };
-    assert_eq!(choice("y ~ x", None, false), None);
-    assert_eq!(choice("y ~ x", None, true), Some((LinkFunction::Probit, true)));
-    for (formula, link, flexible_link, expected) in [
-        ("y ~ x + link(type=probit)", None, false, (LinkFunction::Probit, false)),
-        ("y ~ x + link(type=probit)", None, true, (LinkFunction::Probit, true)),
-        ("y ~ x + link(type=logit)", None, true, (LinkFunction::Logit, true)),
-        ("y ~ x + link(type=probit)", Some("probit"), false, (LinkFunction::Probit, false)),
-        ("y ~ x + link(type=probit)", Some("probit"), true, (LinkFunction::Probit, true)),
-        (
-            "y ~ x + link(type=probit)",
-            Some("flexible(probit)"),
-            false,
-            (LinkFunction::Probit, true),
-        ),
-        (
-            "y ~ x + link(type=flexible(probit))",
-            Some("probit"),
-            false,
-            (LinkFunction::Probit, true),
-        ),
-        ("y ~ x", Some("logit"), false, (LinkFunction::Logit, false)),
-        ("y ~ x", Some("logit"), true, (LinkFunction::Logit, true)),
+    assert_eq!(choice("y ~ x", None), None);
+    for (formula, link, expected) in [
+        ("y ~ x + link(type=probit)", None, (LinkFunction::Probit, false)),
+        ("y ~ x + link(type=flexible(logit))", None, (LinkFunction::Logit, true)),
+        ("y ~ x + link(type=probit)", Some("probit"), (LinkFunction::Probit, false)),
+        ("y ~ x + link(type=probit)", Some("flexible(probit)"), (LinkFunction::Probit, true)),
+        ("y ~ x + link(type=flexible(probit))", Some("probit"), (LinkFunction::Probit, true)),
+        ("y ~ x", Some("logit"), (LinkFunction::Logit, false)),
+        ("y ~ x", Some("flexible(logit)"), (LinkFunction::Logit, true)),
     ] {
-        assert_eq!(
-            choice(formula, link, flexible_link),
-            Some(expected),
-            "{formula} link={link:?} flexible_link={flexible_link}"
-        );
+        assert_eq!(choice(formula, link), Some(expected), "{formula} link={link:?}");
     }
     for (formula, link) in [
         ("y ~ x + link(type=probit)", "logit"),
@@ -4925,7 +4828,7 @@ fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014()
         ("y ~ x + link(type=flexible(probit))", "cloglog"),
         ("y ~ x + link(type=logit)", "blended(logit,probit)"),
     ] {
-        let err = resolve(formula, Some(link), false)
+        let err = resolve(formula, Some(link))
             .expect_err("a link argument that disagrees with the formula must be refused");
         let message = err.to_string();
         assert!(
@@ -4935,9 +4838,8 @@ fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014()
             "{formula} link={link}: {message}"
         );
     }
-    // A flexible request of a link the joint wiggle cannot flex is still refused,
-    // now also when the link is named in the formula.
-    assert!(resolve("y ~ x + link(type=sas)", None, true).is_err());
+    // A link the joint wiggle cannot flex is refused.
+    assert!(resolve("y ~ x + link(type=flexible(sas))", None).is_err());
 }
 
 fn with_precision_hyperprior(config: FitConfig) -> FitConfig {
@@ -5032,31 +4934,6 @@ fn precision_hyperpriors_still_reach_the_survival_transformation_fit() {
             );
         }
     }
-}
-
-#[test]
-fn coefficient_groups_are_refused_on_survival_fits() {
-    let survival = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
-    let config = FitConfig {
-        coefficient_groups: vec![gam_terms::smooth::CoefficientGroupSpec {
-            name: "g".to_string(),
-            selectors: vec![gam_terms::smooth::CoefficientSelector::LinearTerm(
-                "bmi".to_string(),
-            )],
-            parent: None,
-            prior: None,
-        }],
-        ..FitConfig::default()
-    };
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &survival, &config)
-        .err()
-        .expect("coefficient groups the survival fit cannot use must be refused");
-    let message = err.to_string();
-    assert!(
-        matches!(err, WorkflowError::InvalidConfig { .. })
-            && message.contains("coefficient_groups is not supported for"),
-        "{message}"
-    );
 }
 
 /// A log-σ formula without an intercept has no column to carry the raw
@@ -5312,12 +5189,7 @@ fn wiggle_face_criterion_value_scale_3228() {
         &pilot,
         select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection"),

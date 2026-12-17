@@ -48,19 +48,11 @@ use gam_solve::mixture_link::{
 
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 
-use gam_linalg::matrix::{DesignBlock, DesignMatrix, RandomEffectOperator, SymmetricMatrix};
-
-use gam_problem::LinearInequalityConstraints;
+use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily,
     SasLinkState, StandardLink,
-};
-
-use gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors;
-
-use gam_terms::smooth::shape_constraints::{
-    linear_constraints_from_lower_bounds_global, merge_linear_constraints_global,
 };
 
 // Every `pub` item that `gam_terms::smooth` exposes (the `term_specs.rs`
@@ -92,41 +84,7 @@ pub struct SpatialLengthScaleOptimizationTiming {
     pub eval_total_s: f64,
     pub efs_calls: usize,
     pub efs_total_s: f64,
-    pub slow_path_resets: u64,
     pub design_revision_delta: u64,
-    /// #1868 deterministic n-independence instrument: the number of length-`n`
-    /// row-element touches the Gaussian zero-iteration inner synthesis performed
-    /// on the #1033 n-free κ-trial *skip* path during this κ-optimisation phase
-    /// (excludes the one-time priming eval). The #1033 architectural invariant
-    /// requires each in-window trial to touch only k×k objects, so this MUST NOT
-    /// scale with `n`. A value that grows with `n` is exactly the #1868
-    /// O(n)-per-callback regression. This replaces the old noisy wall-clock
-    /// per-callback ratio with an exact, millisecond-fast integer gate.
-    pub nfree_skip_row_touches: u64,
-    pub nfree_miss_shape: u64,
-    pub nfree_miss_value: u64,
-    pub nfree_miss_gradient: u64,
-    pub nfree_miss_penalty: u64,
-    pub nfree_miss_revision: u64,
-    pub nfree_miss_second_order: u64,
-    pub nfree_miss_other: u64,
-    /// Whether `begin_exact_polish` retired the #1033b n-free ψ-Gram surrogate
-    /// and the optimizer continued on the exact streamed criterion (gam#2760).
-    ///
-    /// Every counter above is a statement about the SEARCH and stops at this
-    /// boundary — "an in-window hyperparameter TRIAL touches only k×k objects"
-    /// is a claim about trials, and the polish is not a trial phase. The two
-    /// fields below carry the polish's own O(n) cost so it is published rather
-    /// than either hidden or charged to the search.
-    pub exact_polish_ran: bool,
-    /// `slow_path_resets` accrued AFTER the exact-polish boundary. Bounded by
-    /// the polish's own iteration budget, so n-independent; every one of them is
-    /// intended, because the polish exists precisely to leave the n-free lane.
-    pub polish_slow_path_resets: u64,
-    /// `nfree_skip_row_touches` accrued after the exact-polish boundary. The
-    /// surrogate is gone by then, so no evaluation can take the skip path and
-    /// this must stay 0 — a nonzero value would mean the retirement did not take.
-    pub polish_nfree_skip_row_touches: u64,
     pub optim_total_s: f64,
 }
 
@@ -151,19 +109,11 @@ include!("constant_curvature_profile.rs");
 // shape as the κ profile above, and kept out of the driver file for the same
 // reason.
 include!("measure_jet_range_seed.rs");
-// #1063/#2672: the per-term smooth likelihood-ratio test — the constrained
-// refit, the Lawley Bartlett factor and the null law the statistic is scored
-// against. A self-contained inference subsystem that only ever consumed the
-// driver's fit; same reason as the three above.
-include!("smooth_term_lr.rs");
 // #2774: the per-smooth basis-adequacy report — the enrichment each smooth is
-// tested against, and the fit-time advisory a failing term produces. Same shape
-// as the LR test above: a self-contained inference subsystem over the driver's
-// fit, kept out of the driver file for the same reason.
+// tested against, and the fit-time advisory a failing term produces. A
+// self-contained inference subsystem over the driver's fit, kept out of the
+// driver file for the same reason.
 include!("basis_adequacy.rs");
-// The per-term random-effect variance-component test. Reads the same retained
-// IRLS row state as the basis-adequacy report above.
-include!("random_effect_test.rs");
 
 #[cfg(test)]
 mod test_support {
@@ -224,22 +174,6 @@ include!("spatial_aniso_psi_layout_2760_tests.rs");
 // orphaning story — driver deps live HERE post-carve. Self-contained
 // `#[cfg(test)] mod`, so it adds nothing to the non-test build.
 include!("spatial_length_scale_monotone_tests.rs");
-// #1264/#1033 re-home: the production ψ-Gram fast-path skip guard
-// (`reduced_basis_equal` soundness, β̂ vs streamed to 1e-6) and the #1033
-// forced-rotation frontier measurement. Same #1601 orphaning story as the two
-// siblings above — its private driver deps live HERE post-carve, and the
-// monolith `include!` in `gam_terms::smooth::tests` was commented out and never
-// relocated, so both guards compiled into NO binary. Self-contained
-// `#[cfg(test)] mod`, so it adds nothing to the non-test build.
-include!("psi_gram_tensor_fast_path_tests.rs");
-// #1274 re-home: the Matérn n-free penalty re-key topology/byte-identity gates.
-// Authored in the pre-#1521 monolith under `tests/src_modules/smooths/`, they
-// were orphaned by #1601 (the `gam_terms::smooth::tests` `include!` was
-// commented out and the body needs the gam-models-private
-// `FrozenTermCollectionIncrementalRealizer`), so the #1274 guard compiled
-// nowhere. Re-homed HERE where the private realizer lives; self-contained
-// `#[cfg(test)] mod`, so it adds nothing to the non-test build.
-include!("matern_nfree_rekey_topology_tests.rs");
 // #1601 relocation debt: the 88 design-assembly / constraint / IFT-cache
 // regression guards. Same orphaning story as the siblings above — their
 // `build_term_collection_design` / freeze / incremental-realizer / tensor+streamed

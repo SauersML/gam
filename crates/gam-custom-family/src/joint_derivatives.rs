@@ -5,6 +5,7 @@
 
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::formed_second_derivative_corrections_applied;
+use std::sync::PoisonError;
 
 /// `D_βH[δ]` along one direction.
 pub(crate) type DriftFn = Arc<
@@ -74,6 +75,123 @@ pub(crate) struct JointDerivProvider {
     /// The second-order corrections' logdet traces from the workspace's row
     /// kernels (gam#2922), for the drifts `compute_dh` and `compute_d2h` form.
     pub(crate) second_correction_traces: Option<SecondCorrectionTracesFn>,
+    /// Where `H` is not the inner objective's Hessian, what the latter has beyond it.
+    pub(crate) stationarity: Option<StationarityRemainder>,
+}
+
+/// `C = M_stationarity − M_criterion` of a family with a
+/// [`CustomFamily::criterion_curvature_family`] (gam#2748): the inner solve's curvature is the
+/// criterion's plus `C`.
+pub(crate) struct StationarityRemainder {
+    /// `C` at the mode, which the operator of the mode response adds.
+    pub(crate) curvature: Array2<f64>,
+    /// `Ċ_j v_i + ∂_iC v_j`, which the second mode response's right-hand side adds.
+    pub(crate) motion: ModeResponseRhsCorrectionFn,
+}
+
+impl StationarityRemainder {
+    /// What `family`'s curvature at the `solved` mode has beyond the `criterion`'s, and the same
+    /// mode with the latter.
+    pub(crate) fn between<F: CustomFamily + Clone + Send + Sync + 'static>(
+        family: &F,
+        criterion: &F,
+        solved: &ModeCurvature,
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &SharedCustomFamilyHyperLayout,
+        options: &BlockwiseFitOptions,
+    ) -> Result<(Self, ModeCurvature), CustomFamilyError> {
+        let unsupported = |reason: String| CustomFamilyError::UnsupportedConfiguration { reason };
+        let missing = move |part: &str| {
+            unsupported(format!(
+                "a criterion with a curvature of its own needs {part} of both curvatures"
+            ))
+        };
+        if solved.likelihood.rescaled {
+            return Err(unsupported(
+                "a criterion with a curvature of its own takes no rescaled one".to_string(),
+            ));
+        }
+        let stationarity = solved
+            .workspace
+            .clone()
+            .ok_or_else(|| missing("the Hessian workspace"))?;
+        let workspace = criterion
+            .exact_newton_joint_hessian_workspace_with_options(&solved.states, specs, options)?
+            .ok_or_else(|| missing("the Hessian workspace"))?;
+        let hessian = symmetrized_square_matrix(
+            workspace.hessian_dense()?.ok_or_else(|| missing("the Hessian"))?,
+            solved.beta.len(),
+            "the criterion's own joint Hessian",
+        )?;
+        let curvature = &solved.likelihood.hessian - &hessian;
+
+        // `D_βC[u]`, formed once for each response the pairs share.
+        let drifting = Arc::clone(&workspace);
+        let kept = Mutex::new(Vec::<(Array1<f64>, Arc<Array2<f64>>)>::new());
+        let along = move |u: &Array1<f64>| -> Result<Arc<Array2<f64>>, CustomFamilyError> {
+            let kept = || kept.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, drift)) = kept().iter().find(|(seen, _)| seen == u) {
+                return Ok(Arc::clone(drift));
+            }
+            let drift = |workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>| {
+                workspace
+                    .directional_derivative(u)?
+                    .ok_or_else(|| missing("the Hessian's derivative"))
+            };
+            let drift = Arc::new(drift(&stationarity)? - drift(&drifting)?);
+            kept().push((u.clone(), Arc::clone(&drift)));
+            Ok(drift)
+        };
+        let families = [family.clone(), criterion.clone()];
+        let (states, layout) = (Arc::clone(&solved.states), Arc::clone(hyper_layout));
+        let (specs, options) = (specs.to_vec(), options.clone());
+        let moved = OnceLock::<Vec<Array2<f64>>>::new();
+        // `∂C/∂ψ` for every ψ. Neither family answers for one that moves no design.
+        let along_psi = move |psi: usize, v: &Array1<f64>| {
+            if let Some(moved) = moved.get() {
+                return Ok::<_, CustomFamilyError>(moved[psi].dot(v));
+            }
+            let mut curvatures = vec![Array2::<f64>::zeros((v.len(), v.len())); layout.len()];
+            for (family, sign) in families.iter().zip([1.0, -1.0]) {
+                let workspace = family
+                    .exact_newton_joint_psi_workspace_with_options(
+                        &states, &specs, &layout, &options,
+                    )?
+                    .ok_or_else(|| missing("the ψ workspace"))?;
+                for (psi, curvature) in curvatures.iter_mut().enumerate() {
+                    if let Some(terms) = workspace.first_order_terms(psi)? {
+                        let operator = terms.hessian_psi_operator.as_ref();
+                        let hessian = operator.map(|operator| operator.to_dense());
+                        curvature.scaled_add(sign, &hessian.unwrap_or(terms.hessian_psi));
+                    }
+                }
+            }
+            Ok(moved.get_or_init(|| curvatures)[psi].dot(v))
+        };
+        let motion = move |i: Option<usize>,
+                           j: Option<usize>,
+                           v_i: &Array1<f64>,
+                           v_j: &Array1<f64>| {
+            let mut rate = -along(v_j)?.dot(v_i);
+            for (psi, v) in [(j, v_i), (i, v_j)] {
+                if let Some(psi) = psi {
+                    rate += &along_psi(psi, v)?;
+                }
+            }
+            Ok::<_, CustomFamilyError>(rate)
+        };
+        let mode = ModeCurvature {
+            beta: solved.beta.clone(),
+            states: Arc::clone(&solved.states),
+            workspace: Some(workspace),
+            likelihood: LikelihoodCurvature::unscaled(hessian),
+        };
+        // Display boundary: the evaluator's callbacks are `String`-erroring (gam#2689).
+        let motion: ModeResponseRhsCorrectionFn = Arc::new(move |i, j, v_i, v_j| {
+            motion(i, j, v_i, v_j).map_err(|error| error.to_string())
+        });
+        Ok((Self { curvature, motion }, mode))
+    }
 }
 
 impl JointDerivProvider {
@@ -145,6 +263,10 @@ impl JointDerivProvider {
 }
 
 impl HessianDerivativeProvider for JointDerivProvider {
+    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
+        self.stationarity.as_ref().map(|remainder| Arc::clone(&remainder.motion))
+    }
+
     fn hessian_derivative_correction(
         &self,
         v_k: &Array1<f64>,
@@ -260,6 +382,10 @@ impl HessianDerivativeProvider for JointDerivProvider {
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
         x: &Array1<f64>,
     ) -> Result<Vec<Option<Array1<f64>>>, String> {
+        // The derivatives of a curvature that is no objective's Hessian are not symmetric.
+        if self.stationarity.is_some() {
+            return formed_second_derivative_corrections_applied(self, triples, x);
+        }
         match self
             .symmetric_second_derivative_corrections_applied(triples, x)
             .map_err(|error| error.to_string())?
@@ -287,20 +413,6 @@ impl HessianDerivativeProvider for JointDerivProvider {
 
     fn has_corrections(&self) -> bool {
         true
-    }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        // Display boundary: `OuterHessianDerivativeKernel::Callback` (gam-solve)
-        // is declared over `Result<_, String>`, so the adapters render the typed
-        // error explicitly instead of leaning on a blanket `From` (gam#2689).
-        let first = Arc::clone(&self.compute_dh);
-        let second = Arc::clone(&self.compute_d2h);
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |v: &Array1<f64>| first(v).map_err(|error| error.to_string())),
-            second: Arc::new(move |v: &Array1<f64>, u: &Array1<f64>| {
-                second(v, u).map_err(|error| error.to_string())
-            }),
-        })
     }
 }
 
@@ -369,9 +481,7 @@ pub(crate) struct JeffreysAwareJointDerivatives<'a> {
 impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
     /// `D(C)` for `C = M_stationarity − M_logdet`, which is the completion where the criterion
     /// does not price it and zero where it does (gam#2894).
-    fn mode_response_rhs_correction(
-        &self,
-    ) -> Option<gam_solve::estimate::reml::reml_outer_engine::ModeResponseRhsCorrectionFn> {
+    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
         if self.jeffreys.completion_priced {
             return None;
         }
@@ -496,28 +606,6 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        let OuterHessianDerivativeKernel::Callback { first, second } =
-            self.inner.outer_hessian_derivative_kernel()?
-        else {
-            return None;
-        };
-        let (along, along_both) = (self.jeffreys.clone(), self.jeffreys.clone());
-        let p = self.p;
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |direction| {
-                let inner = first(direction)?;
-                let drift = along.first(std::slice::from_ref(direction))?.pop();
-                Ok(drift.map(|drift| add_dense(inner, drift, p)))
-            }),
-            second: Arc::new(move |u, v| {
-                let inner = second(u, v)?;
-                let drift = along_both.second(&[(u.clone(), v.clone())])?.pop();
-                Ok(drift.map(|drift| add_dense(inner, drift, p)))
-            }),
-        })
-    }
 }
 
 impl JeffreysAwareJointDerivatives<'_> {
@@ -600,15 +688,6 @@ pub(crate) fn scale_hypercoord(mut coord: HyperCoord, scale: f64) -> HyperCoord 
         return coord;
     }
     coord.g *= scale;
-    if let Some(firth_g) = coord.firth_g.as_mut() {
-        *firth_g *= scale;
-    }
-    if let Some(tk_eta_fixed) = coord.tk_eta_fixed.as_mut() {
-        *tk_eta_fixed *= scale;
-    }
-    if let Some(tk_x_fixed) = coord.tk_x_fixed.as_mut() {
-        *tk_x_fixed *= scale;
-    }
     coord.drift = scale_hypercoord_drift(coord.drift, scale);
     coord
 }
@@ -1025,6 +1104,7 @@ mod applied_second_corrections_tests {
             }),
             compute_d2h_many: None,
             second_correction_traces: None,
+            stationarity: None,
         }
     }
 

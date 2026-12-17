@@ -24,10 +24,10 @@ def test_normalize_table_preserves_a_missing_numeric_cell() -> None:
     pytest.importorskip("gamfit._rust")
     from gamfit._tables import normalize_table
 
-    headers, table, _ = normalize_table(_frame(float("nan")))
-    assert headers == ["x", "y"]
+    table, _ = normalize_table(_frame(float("nan")))
+    assert table.headers == ["x", "y"]
     assert table.shape == (8, 2)
-    assert np.isnan(float(table[2][0]))
+    assert np.isnan(table[2][0])
 
 
 @pytest.mark.parametrize("bad", [float("nan"), None])

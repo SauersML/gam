@@ -30,12 +30,12 @@ variance.
 
 ## Setup
 
-This harness uses the pyGAM pin of `bench/pygam_compare`. pyGAM is a
+pyGAM is a
 **bench-only** dependency.
 
 ```bash
 maturin develop --release                          # or pip install a built wheel
-pip install -r bench/pygam_compare/requirements.txt
+pip install -r bench/requirements.txt
 ```
 
 ## Running a plan
@@ -64,13 +64,9 @@ These are the plans (see `plans.py`):
 
 | plan | cells | reps |
 |------|-------|------|
-| `ci` | gaussian and poisson `smooth`, gaussian `linear`, at n=200, gamfit only (the CI regression test) | 200 |
-| `quick` | n=200, every family × every null except `ti`, plus gaussian `ti` (the committed baseline) | 100 |
+| `ci` | gaussian and poisson `smooth`, gaussian `concurvity` and `linear`, at n=200, gamfit only (the CI regression test) | 200 |
+| `quick` | n=200, every family × every null (the committed baseline) | 100 |
 | `nightly` | the full grid: every family × every n × every null | 500 |
-
-`quick` runs one `ti` cell instead of five for a cost reason.
-`smooth_significance` on an `s + s + ti` model takes minutes per fit, about ten
-times any other cell, and each rep calls it twice.
 
 Overrides: `--reps`, `--jobs`, `--timeout`, `--memcap-mb` and
 `--only-libs gamfit`.
@@ -88,7 +84,7 @@ records to disk as they arrive.
 
 ## What one rep measures
 
-The worker subprocess runner is `bench/pygam_compare`'s `police`. It gives the
+The worker subprocess runner is `police` in `bench/isolated.py`. It gives the
 same pinned one-thread env (`RAYON_NUM_THREADS=1` and the BLAS equivalents),
 the same process-tree RSS and wall-time polling, and the same scratch working
 directory, so the installed wheel is imported instead of the source tree's
@@ -107,14 +103,13 @@ These are the surfaces a rep reads:
 
 | surface | source |
 |---------|--------|
-| `gamfit.wald` | `summary().smooth_terms[...]["p_value"]`: the variance-component score test for a smooth or a random effect (the key predates the score tests and names the `summary()` table) |
-| `gamfit.lr` | `smooth_significance(data)[...]["p_value_corrected"]` |
+| `gamfit.wald` | `summary().smooth_terms[...]["p_value"]`: the variance-component test of a smooth or a random effect (the key predates these tests and names the `summary()` table) |
 | `gamfit.coef` | `summary().parametric_terms[...]["p_value"]`: the reported linear-term test. A ridged slope (the default) uses its variance-component score test; an unpenalized coefficient uses its Wald test. |
 | `pygam.wald` | pyGAM's `statistics_["p_values"]` at its default fixed lambda |
 | `pygam_gs.wald` | the same, after `gridsearch` |
 
-pyGAM has no `ti`, no random effect, no negative binomial and no LR test, so
-those surfaces are simply not expected. When a gamfit surface is expected but
+pyGAM has no `ti`, no random effect and no negative binomial, so those surfaces
+are simply not expected. When a gamfit surface is expected but
 gives no p-value (a `None`, or no row for the term), the rep records it under
 `missing` with the reason. The report counts that rep as unusable for the
 surface and lists it. It is never dropped.

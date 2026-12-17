@@ -18,24 +18,25 @@
 //! by 8.1× over the conditional `Vb` and 11.1× over the estimator's own
 //! Monte-Carlo sampling spread.
 //!
-//! The cubature is gone: `Vp = Vb + J·V_ρ·Jᵀ` is the analytic first-order
-//! correction for every smoothing dimension, with `V_ρ` the certified inverse
-//! on the identified outer-Hessian subspace; no node is placed anywhere.
+//! The cubature is gone. Each strength's own part is averaged along its whole
+//! line, with the criterion priced at every node, and how the strengths move
+//! together is the analytic `J·V_ρ·Jᵀ`, with `V_ρ` the certified inverse on the
+//! identified outer-Hessian subspace.
 //!
 //! # What is asserted here
 //!
-//! 1. **The method.** The fit publishes the first-order correction, and the
-//!    retained first-order pair is the same matrix.
+//! 1. **The method.** The fit publishes the averaged correction and retains the
+//!    first-order one.
 //! 2. **Calibration against the truth.** With `X` held fixed and only the
 //!    Gaussian noise redrawn, the Monte-Carlo spread of `x'β̂` over refits is
 //!    exactly what the covariance claims to be, with no misspecification in the
 //!    comparison. `Vp` must be within a bounded factor of it.
-//! 3. **Ordering.** `J·V_ρ·Jᵀ` is a Gram, so no corrected SE falls below the
-//!    conditional one.
+//! 3. **Ordering.** `J·V_ρ·Jᵀ` is a Gram, so no first-order SE falls below the
+//!    conditional one. The average has no such bound: at a stronger penalty the
+//!    conditional variance is smaller.
 
 use gam::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
-    duchon_max_active_operator_derivative_order, resolve_duchon_orders,
 };
 use gam::estimate::{FitOptions, UnifiedFitResult};
 use gam::smooth::{
@@ -137,13 +138,6 @@ fn add_noise(y_true: &Array1<f64>, seed: u64) -> Array1<f64> {
 }
 
 fn duchon_aniso_pc_spec() -> TermCollectionSpec {
-    let operator_penalties = DuchonOperatorPenaltySpec::default();
-    let (nullspace_order, power) = resolve_duchon_orders(
-        PC_DIM,
-        DuchonNullspaceOrder::Linear,
-        duchon_max_active_operator_derivative_order(&operator_penalties),
-        Some(HYBRID_LENGTH_SCALE),
-    );
     TermCollectionSpec {
         linear_terms: vec![],
         random_effect_terms: vec![],
@@ -160,18 +154,19 @@ fn duchon_aniso_pc_spec() -> TermCollectionSpec {
                     length_scale: Some(gam::basis::MaternLengthScale::auto_resolved(
                         HYBRID_LENGTH_SCALE,
                     )),
-                    power: power as f64,
-                    nullspace_order,
+                    // The smallest power whose kernel has the first derivatives that the
+                    // default penalties need: 2·(2 + power) > PC_DIM + 1.
+                    power: 1.0,
+                    nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: gam::basis::SpatialIdentifiability::default(),
                     aniso_log_scales: Some(vec![0.0; PC_DIM]),
-                    operator_penalties,
+                    operator_penalties: DuchonOperatorPenaltySpec::default(),
                     periodic: None,
                     boundary: gam::basis::OneDimensionalBoundary::Open,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -179,21 +174,9 @@ fn duchon_aniso_pc_spec() -> TermCollectionSpec {
 
 fn fit_options() -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 30,
         tol: 1e-5,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 
@@ -257,29 +240,19 @@ fn corrected_covariance_is_calibrated_at_a_saturated_direction_2728() {
     let design = eval_design.expect("held-out design");
     let fit = first_fit.expect("at least one fit");
 
-    // ── Angle 1: the analytic first-order correction is what ships ───────
-    let method = fit
-        .smoothing_correction_method()
-        .expect("a fit with smoothing parameters must publish a correction method");
-    let SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-        active_rank,
-        rho_dimension,
-    } = method
-    else {
-        panic!("the corrected covariance must be the analytic first-order one; got {method:?}");
-    };
-    assert!(active_rank <= rho_dimension);
-    let correction = fit
-        .smoothing_correction()
-        .expect("the first-order correction is published");
+    // ── Angle 1: the averaged correction is what ships ───────────────────
+    let published = fit.smoothing_correction_method();
+    assert!(
+        matches!(published, Some(SmoothingCorrectionMethod::AveragedOverStrengths { .. })),
+        "the corrected covariance must be averaged over the strengths; got {published:?}"
+    );
     let first_order = fit
         .smoothing_correction_first_order()
         .expect("the first-order correction is retained");
-    assert_eq!(correction, first_order);
     assert!(
-        trace(correction) >= 0.0,
+        trace(first_order) >= 0.0,
         "J V_rho J^T is a Gram and carries non-negative variance: {:.6e}",
-        trace(correction)
+        trace(first_order)
     );
 
     // ── Angle 2: calibration against the estimator's own sampling spread ──
@@ -315,8 +288,7 @@ fn corrected_covariance_is_calibrated_at_a_saturated_direction_2728() {
     );
     let se_ratio = rms_corr / rms_mc;
     println!(
-        "[#2728] active_rank={active_rank} rho_dimension={rho_dimension} \
-         RMS(se_cond)={rms_cond:.5} RMS(se_corr)={rms_corr:.5} RMS(mc_sd)={rms_mc:.5} \
+        "[#2728] RMS(se_cond)={rms_cond:.5} RMS(se_corr)={rms_corr:.5} RMS(mc_sd)={rms_mc:.5} \
          se_corr/mc_sd={se_ratio:.4}"
     );
     assert!(
@@ -328,13 +300,13 @@ fn corrected_covariance_is_calibrated_at_a_saturated_direction_2728() {
         rms_cond / rms_mc,
     );
 
-    // ── Angle 3: the correction only adds variance ───────────────────────
+    // ── Angle 3: the first-order correction only adds variance ───────────
     let se_cond = row_se(design.view(), vb);
-    let se_corr = row_se(design.view(), vp);
-    for (i, (&corr, &cond)) in se_corr.iter().zip(se_cond.iter()).enumerate() {
+    let se_first = row_se(design.view(), &(vb + first_order));
+    for (i, (&first, &cond)) in se_first.iter().zip(se_cond.iter()).enumerate() {
         assert!(
-            corr.is_finite() && corr >= cond * (1.0 - 1e-12),
-            "row {i}: corrected SE {corr:.6e} must be finite and at least the conditional \
+            first.is_finite() && first >= cond * (1.0 - 1e-12),
+            "row {i}: first-order SE {first:.6e} must be finite and at least the conditional \
              SE {cond:.6e}"
         );
     }

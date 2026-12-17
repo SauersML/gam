@@ -1,5 +1,5 @@
 use super::*;
-use crate::pirls::PirlsWorkspace;
+use crate::pirls::SparsePenalizedSystemStats;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GeometryBackendKind {
@@ -38,35 +38,8 @@ impl<'a> RemlState<'a> {
             };
 
         if self.config.firth_bias_reduction {
-            // Route ALL Firth-active fits (Logit or otherwise) through the
-            // dense-spectral backend.  The sparse bundle assembly at
-            // `prepare_sparse_eval_bundlewithkey` factors
-            // `X'WX + S_λ + barrier`, WITHOUT subtracting the Jeffreys
-            // Hessian `H_φ`.  The dense path at
-            // `prepare_dense_eval_bundlewithkey` (runtime.rs:2175-2194)
-            // explicitly subtracts `H_φ` from `h_total` before caching,
-            // so `bundle.h_total = X'WX + S_λ − H_φ (+ barrier)`.
-            //
-            // The `FirthAwareGlmDerivatives` provider returns
-            // `dH/dρ = A_k + D_β(X'WX − H_φ)[v_k]`, including the
-            // Firth correction term `−D(H_φ)[B_k]`.  If the sparse
-            // logdet operator is factored from `X'WX + S_λ` but the
-            // derivative provider differentiates `X'WX + S_λ − H_φ`,
-            // then `log|H|` and `trace_logdet(dH/dρ)` live on different
-            // Hessian surfaces — the REML cost and its ρ-gradient
-            // would no longer be consistent (see `reml_laml_evaluate`
-            // in unified.rs, where both `log|H|` and
-            // `trace_logdet(dH/dρ)` come from the same `hop`, yet
-            // `dH/dρ` is assembled via `effective_deriv
-            // .hessian_derivative_correction_result(&neg_v_i)`).
-            //
-            // Subtracting `H_φ` inside the sparse factoring path would
-            // require materialising `H_φ` densely (Firth H_φ is a
-            // generally-dense p×p matrix — it's defined on the
-            // identifiable column-space of `X`), which would destroy
-            // the sparsity that justified going sparse in the first
-            // place.  Routing to dense is the only cost-gradient-
-            // consistent option.
+            // The Jeffreys curvature `H_φ` of the inner solve is a dense `p × p`
+            // matrix, so a sparse factorization has nothing to gain.
             return Ok(dense_backend("firth_bias_reduction_active", None, None));
         }
         if has_dense_constraints {
@@ -83,22 +56,21 @@ impl<'a> RemlState<'a> {
                 cp.accumulate_weighted(&mut s_lambda, lambdas[k]);
             }
         }
-        let mut workspace = PirlsWorkspace::new(self.y.len(), self.p);
-        let stats = workspace.sparse_penalized_system_stats(x_sparse, &s_lambda)?;
-        Ok(if stats.density_upper < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
+        let stats = SparsePenalizedSystemStats::new(x_sparse, &s_lambda)?;
+        Ok(if stats.density < Self::SPARSE_HESSIAN_MAX_DENSITY && block_count > 0 {
             SparseRemlDecision {
                 geometry: RemlGeometry::SparseExactSpd,
                 reason: "sparse_exact_spd",
                 p,
                 nnz_x,
-                nnz_h_upper_est: Some(stats.nnz_h_upper),
-                density_h_upper_est: Some(stats.density_upper),
+                nnz_h_upper_est: Some(stats.nnz_h),
+                density_h_upper_est: Some(stats.density),
             }
         } else {
             dense_backend(
                 "penalized_hessian_too_dense",
-                Some(stats.nnz_h_upper),
-                Some(stats.density_upper),
+                Some(stats.nnz_h),
+                Some(stats.density),
             )
         })
     }

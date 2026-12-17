@@ -131,7 +131,6 @@ pub struct TransformationNormalFitResult {
     pub fit: UnifiedFitResult,
     pub covariate_spec_resolved: TermCollectionSpec,
     pub covariate_design: TermCollectionDesign,
-    pub score_calibration: TransformationScoreCalibration,
 }
 
 /// Fit a conditional transformation model with N-block spatial length-scale
@@ -202,27 +201,38 @@ pub(crate) fn fit_transformation_normal(
             FitFailure::from(e).context("failed to freeze bootstrap covariate spatial basis centers")
         })?;
     let mut effective_config = config.clone();
-    // When the caller has already resolved the knot count (cross-fit pins it
-    // once at the smallest fold complement so every fold shares one p_resp),
-    // use it verbatim — re-applying the data-driven complexity cap on this
-    // fold's response subsample would round to a different count and break the
-    // fold-invariant `p₁` the cross-fit OOF assembly requires.
-    if !config.response_num_internal_knots_pinned {
-        effective_config.response_num_internal_knots = effective_response_num_internal_knots(
-            config,
-            response.len(),
-            boot_design.design.ncols(),
-            response.view(),
-        );
-    }
+    effective_config.response_num_internal_knots = effective_response_num_internal_knots(
+        config,
+        response.len(),
+        boot_design.design.ncols(),
+        response.view(),
+    );
 
     // 2. Build response basis ONCE — it is independent of κ once the effective
     // response complexity has been chosen.
     // The response basis validates the response and the configuration it is
     // built from, so its refusals are input refusals.
-    let (resp_val, resp_deriv, resp_penalties, resp_knots, resp_transform) =
+    let response_basis = Arc::new(
         build_response_basis(response, &effective_config)
-            .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
+            .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?,
+    );
+    let make_family = |cov_design: &TermCollectionDesign| {
+        let effective_offset = cov_design
+            .compose_offset(offset.view(), "transformation-normal fit")
+            .map_err(|error| error.to_string())?;
+        TransformationNormalFamily::new(
+            Arc::clone(&response_basis),
+            weights,
+            &effective_offset,
+            &cov_design.design,
+            cov_design
+                .penalties
+                .iter()
+                .map(|bp| bp.to_penalty_matrix(cov_design.design.ncols()))
+                .collect(),
+            &effective_config,
+        )
+    };
 
     // 3. Check whether spatial κ optimization is needed.
     let spatial_terms = spatial_length_scale_term_indices(&covariate_spec);
@@ -233,10 +243,6 @@ pub(crate) fn fit_transformation_normal(
         // ------------------------------------------------------------------
         let cov_design = boot_design;
         let cov_spec_resolved = boot_spec;
-        let effective_offset = cov_design
-            .compose_offset(offset.view(), "transformation-normal fit")
-            .map_err(FitFailure::from)?;
-
         // The family helpers below still return text, so each refusal takes the
         // category of the helper's contract (#2937): the constructor validates
         // the response, weights, offset and design it is handed (input); the
@@ -244,25 +250,8 @@ pub(crate) fn fit_transformation_normal(
         // penalties' scales (input); a block built at the family's own seed and
         // the score calibration of the family's own fit are engine contracts
         // (invariant).
-        let family = TransformationNormalFamily::from_prebuilt_response_basis(
-            response,
-            resp_val,
-            resp_deriv,
-            resp_penalties,
-            resp_knots.clone(),
-            effective_config.response_degree,
-            resp_transform,
-            weights,
-            &effective_offset,
-            cov_design.design.clone(),
-            cov_design
-                .penalties
-                .iter()
-                .map(|bp| bp.to_penalty_matrix(cov_design.design.ncols()))
-                .collect(),
-            &effective_config,
-        )
-        .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
+        let family = make_family(&cov_design)
+            .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
         let rho0 = family
             .penalty_scale_log_lambdas()
             .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
@@ -271,9 +260,9 @@ pub(crate) fn fit_transformation_normal(
                 .block_spec(&rho0)
                 .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?,
         ];
-        let fit = fit_custom_family(&family, &blocks, &options)
+        let mut fit = fit_custom_family(&family, &blocks, &options)
             .map_err(|e| FitFailure::from(e).context("transformation fit failed"))?;
-        let (fit, score_calibration) = calibrate_transformation_scores(&family, fit)
+        publish_transformation_scores(&family, &mut fit)
             .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
 
         return Ok(TransformationNormalFitResult {
@@ -281,7 +270,6 @@ pub(crate) fn fit_transformation_normal(
             fit,
             covariate_spec_resolved: cov_spec_resolved,
             covariate_design: cov_design,
-            score_calibration,
         });
     }
 
@@ -334,30 +322,9 @@ pub(crate) fn fit_transformation_normal(
     let probe_design = build_term_collection_design(covariate_data, &boot_spec).map_err(|e| {
         FitFailure::from(e).context("failed to rebuild frozen probe covariate design")
     })?;
-    let probe_offset = probe_design
-        .compose_offset(offset.view(), "transformation-normal spatial probe")
-        .map_err(FitFailure::from)?;
-
     // Build an initial family + blocks for capability probing.
-    let probe_family = TransformationNormalFamily::from_prebuilt_response_basis(
-        response,
-        resp_val.clone(),
-        resp_deriv.clone(),
-        resp_penalties.clone(),
-        resp_knots.clone(),
-        effective_config.response_degree,
-        resp_transform.clone(),
-        weights,
-        &probe_offset,
-        probe_design.design.clone(),
-        probe_design
-            .penalties
-            .iter()
-            .map(|bp| bp.to_penalty_matrix(probe_design.design.ncols()))
-            .collect(),
-        &effective_config,
-    )
-    .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
+    let probe_family = make_family(&probe_design)
+        .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
     let rho0 = probe_family
         .penalty_scale_log_lambdas()
         .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
@@ -436,41 +403,6 @@ pub(crate) fn fit_transformation_normal(
     .map_err(|failure| failure.context("transformation-normal"))?;
     let joint_setup =
         ExactJointHyperSetup::new(rho0, rho_lower, rho_upper, kappa0, kappa_lower, kappa_upper);
-
-    // Clone response basis parts for use inside closures.
-    let rv = resp_val.clone();
-    let rd = resp_deriv.clone();
-    let rp = resp_penalties.clone();
-    let rk = resp_knots.clone();
-    let rt = resp_transform.clone();
-    let rdeg = effective_config.response_degree;
-    let cfg = effective_config.clone();
-
-    // Helper: build family from prebuilt response basis + covariate design.
-    let make_family =
-        |cov_design: &TermCollectionDesign| -> Result<TransformationNormalFamily, String> {
-            let effective_offset = cov_design
-                .compose_offset(offset.view(), "transformation-normal spatial fit")
-                .map_err(|error| error.to_string())?;
-            TransformationNormalFamily::from_prebuilt_response_basis(
-                response,
-                rv.clone(),
-                rd.clone(),
-                rp.clone(),
-                rk.clone(),
-                rdeg,
-                rt.clone(),
-                weights,
-                &effective_offset,
-                cov_design.design.clone(),
-                cov_design
-                    .penalties
-                    .iter()
-                    .map(|bp| bp.to_penalty_matrix(cov_design.design.ncols()))
-                    .collect(),
-                &cfg,
-            )
-        };
 
     let block_specs_slice = [boot_spec.clone()];
     let block_term_indices_slice = [spatial_terms.clone()];
@@ -561,13 +493,10 @@ pub(crate) fn fit_transformation_normal(
         &joint_setup,
         analytic_gradient,
         analytic_hessian,
-        // Transformation-normal has β-dependent H (through 1/h'²), so the
-        // EFS Wood-Fasiolo PSD invariant fails. Keep fixed-point disabled while
-        // exposing the exact outer Hessian to ARC: hiding it forces this
+        // The exact outer Hessian is exposed to ARC: hiding it forces this
         // three-coordinate problem onto BFGS, whose Strong-Wolfe probes each
         // repeat a full CTN inner solve and caused every large-scale lane to
         // exhaust the 2400-second command budget before marginal-slope began.
-        true,
         Some(walk_signals),
         outer_derivative_policy,
         // fit_fn
@@ -634,47 +563,19 @@ pub(crate) fn fit_transformation_normal(
                 }
             }
             .map_err(|e| FitFailure::from(e).context("transformation fit_fn"))?;
+            // The fitted mode has to lie inside the likelihood's domain; if it does
+            // not, that is a numerical failure of the mode.
             if let Some(block) = fit.block_states.first() {
-                *geometry
-                    .family
-                    .row_quantity_cache
-                    .lock()
-                    .expect("CTN row quantity cache mutex poisoned") = None;
-                // The fitted mode's row quantities: a non-finite value or a
-                // non-positive h' there is a numerical failure of the mode.
-                let final_rows = geometry
+                geometry
                     .family
                     .row_quantities(&block.beta)
                     .map_err(|reason| FitFailure::raised(FailureCategory::Numerical, reason))?;
-                let max_abs_h = final_rows
-                    .h
-                    .iter()
-                    .copied()
-                    .map(f64::abs)
-                    .fold(0.0, f64::max);
-                let cov_chunk = geometry
-                    .family
-                    .covariate_design
-                    .try_row_chunk(0..response.len())
-                    .map_err(|err| {
-                        FitFailure::raised(
-                            materialization_failure_category(&err),
-                            format!("final CTN covariate design validation failed: {err}"),
-                        )
-                    })?;
-                let max_abs_cov = cov_chunk.iter().copied().map(f64::abs).fold(0.0, f64::max);
-                log::debug!(
-                    "[transformation-normal] final fixed-rho CTN validation: max_abs_h={:.6e} max_abs_covariate_basis={:.6e}",
-                    max_abs_h,
-                    max_abs_cov
-                );
             }
             Ok(TransformationNormalFitResult {
                 family: geometry.family.clone(),
                 fit,
                 covariate_spec_resolved: geometry.covariate_spec_resolved.clone(),
                 covariate_design: geometry.covariate_design.clone(),
-                score_calibration: TransformationScoreCalibration::finite_support_pit(),
             })
         },
         // exact_fn
@@ -766,40 +667,11 @@ pub(crate) fn fit_transformation_normal(
                 mode: selection,
             })
         },
-        |_, _: &[TermCollectionSpec], _: &[TermCollectionDesign]| {
-            Err::<ExactJointEfsEvaluation<crate::custom_family::CustomFamilyJointHyperModeSelection>, _>(
-                "transformation-normal EFS callback invoked even though fixed-point optimization is disabled for beta-dependent exact curvature"
-                    .to_string()
-                    .into(),
-            )
-        },
         |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
     )?;
 
     let mut fit = solved.fit;
-    let (calibrated_fit, score_calibration) =
-        calibrate_transformation_scores(&fit.family, fit.fit.clone())
-            .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    fit.fit = calibrated_fit;
-    fit.score_calibration = score_calibration;
+    publish_transformation_scores(&fit.family, &mut fit.fit)
+        .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
     Ok(fit)
-}
-
-/// The category of a design materialization refusal (#2937). A dense footprint
-/// over the policy's or the memory governor's limit, or a mode the policy
-/// forbids, is the problem's size or configuration, which the engine files as
-/// input (`EstimationError::DenseMaterializationRefused`). An operator that
-/// cannot hand out its own rows breaks an engine contract.
-fn materialization_failure_category(
-    err: &MatrixMaterializationError,
-) -> gam_problem::FailureCategory {
-    match err {
-        MatrixMaterializationError::TooLarge { .. }
-        | MatrixMaterializationError::Forbidden { .. }
-        | MatrixMaterializationError::Reservation(_) => gam_problem::FailureCategory::Input,
-        MatrixMaterializationError::MissingRowChunk { .. }
-        | MatrixMaterializationError::RowMaterializationFailed { .. } => {
-            gam_problem::FailureCategory::Invariant
-        }
-    }
 }

@@ -1,38 +1,25 @@
 use crate::estimate::EstimationError;
 use faer::Side;
 use gam_linalg::faer_ndarray::{
-    FaerArrayView, FaerCholesky, FaerLinalgError, FaerSvd, array1_to_col_matmut,
-    col_piv_qr_solve_lstsq, rrqr_nullspace_basis,
+    FaerArrayView, FaerCholesky, FaerSvd, col_piv_qr_solve_lstsq,
 };
 use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
 use gam_linalg::decompose::pseudo_inverse_solve;
 use gam_linalg::roundoff::resolved_singular_count;
-use gam_linalg::utils::{StableSolver, array_is_finite};
+use gam_linalg::utils::array_is_finite;
 use gam_math::sparse_grid::CompensatedSum;
-use gam_problem::{
-    ConstraintRowId, ConstraintSet, KhatriRaoConeConstraints, LinearInequalityConstraints,
-};
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use gam_problem::{ConstraintSet, LinearInequalityConstraints};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
-/// Primal-feasibility tolerance the inequality-constrained active-set Newton
-/// solver guarantees on its returned iterate, measured in the unit-normalized
-/// constraint-row metric `(b_i − a_i·β)/‖a_i‖` that
-/// [`ConstraintSet::max_scaled_violation`] computes.
+/// Primal-feasibility tolerance the inequality-constrained active-set Newton solver guarantees
+/// on its returned iterate, in the unit-normalized constraint-row metric `(b_i − a_i·β)/‖a_i‖`
+/// that [`ConstraintSet::max_scaled_violation`] computes.
 ///
-/// The solver accepts a step when the worst scaled violation is at or below
-/// this threshold (see the acceptance gate in
-/// `solve_linear_constrained_newton_step` and the KKT diagnostics in
-/// `compute_constraint_kkt_diagnostics`).
-///
-/// The definition lives with the metric, in `gam_problem::constraint_set`, and
-/// is re-exported here under the solver-facing name so that the tolerance and
-/// the quantity it bounds cannot drift apart. Every gate, validator and step
-/// rule that decides "is this feasible" must reference this one value; four
-/// sites once re-spelled the literal `1e-8` beside it and one step rule
-/// demanded exact feasibility instead (gam#2719).
+/// It is defined beside that metric. Every gate, validator and step rule that decides "is this
+/// feasible" must read this one value (gam#2719).
 pub use gam_problem::PRIMAL_FEASIBILITY_TOL as ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
 
 /// Scaled slack tolerance for membership in an active working face.
@@ -44,13 +31,10 @@ pub use gam_problem::PRIMAL_FEASIBILITY_TOL as ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
 /// subsegment of the endpoint chord.
 pub const ACTIVE_SET_WORKING_FACE_TOL: f64 = 1e-10;
 
-/// Stationarity tolerance for the strong-KKT acceptance gate: the projected
-/// (working-set) gradient residual ‖∇L − Aᵀλ‖∞, either absolute or relative to
-/// `max(1, ‖∇L‖∞)`, must fall below this to certify a constrained stationary
-/// point. Matched against `ACTIVE_SET_KKT_COMPLEMENTARITY_TOL` so both KKT
-/// residual channels are certified at compatible scales. The metric projection
-/// compares only the part of that residual above its componentwise roundoff
-/// floor (`stationarity_roundoff_excess`, #1561).
+/// Stationarity tolerance of the strong-KKT acceptance gate: the projected (working-set)
+/// gradient residual ‖∇L − Aᵀλ‖∞ relative to the gradient's scale must fall below this to
+/// certify a constrained stationary point. The metric projection compares only the part of that
+/// residual above its componentwise roundoff floor (`stationarity_roundoff_excess`, #1561).
 const ACTIVE_SET_KKT_STATIONARITY_TOL: f64 = 2e-6;
 
 /// Complementarity-slackness tolerance for the KKT acceptance gate:
@@ -62,31 +46,6 @@ pub(crate) const ACTIVE_SET_KKT_COMPLEMENTARITY_TOL: f64 = 1e-6;
 /// multiplier must satisfy `λ_i ≥ −ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL` (a
 /// strictly-negative multiplier means the constraint should be released).
 const ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL: f64 = 1e-8;
-
-/// Relaxed stationarity tolerance accepted only on a *genuinely degenerate
-/// boundary face* — one whose active rows are linearly dependent
-/// (`rank(A_active) < n_active`), so the active-row multipliers are non-unique
-/// and the exact projected gradient cannot reach
-/// `ACTIVE_SET_KKT_STATIONARITY_TOL`. Still requires primal feasibility,
-/// complementarity, and a relative-stationarity backstop.
-///
-/// Public so the outer REML / PIRLS validation gate can apply the same
-/// relaxation when the diagnostic reports a rank-deficient active face — a
-/// strict 5e-6 check there would otherwise refuse iterates that the inner
-/// active-set solver legitimately certified via its own `degenerate_boundary_ok`
-/// clause.
-///
-/// NOTE: this is *not* the mechanism that fixes the `shape=concave` /
-/// `shape=convex` cold-vs-warm cache divergence (#873). The B-spline shape path
-/// reparameterizes curvature into independent *coordinate lower bounds*
-/// `γ_j ≥ 0` (see `shape_lower_bounds_local`); any subset of those active rows
-/// is full rank, so `working_set_rank_deficient` stays `false` and this
-/// relaxation never fires for them — and must not be widened to. That bug is a
-/// *seed* problem (a cold seed landing on the cone vertex with every curvature
-/// row tight); it is fixed at the source by
-/// `project_point_strictly_into_feasible_cone`, which starts the inner solve
-/// strictly inside the cone so the strict tolerance is reachable.
-pub(crate) const ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL: f64 = 1e-3;
 
 /// KKT diagnostics for inequality-constrained Newton subproblems.
 ///
@@ -114,76 +73,28 @@ pub struct ConstraintKktDiagnostics {
     pub stationarity: f64,
     /// Tolerance used to classify active constraints from slacks.
     pub active_tolerance: f64,
-    /// `true` when the active rows are linearly dependent (`rank(A_active) <
-    /// n_active`) — a *degenerate boundary face*. On such a face the active-row
-    /// multipliers are non-unique and the strict stationarity tolerance is
-    /// unreachable by construction. The inner active-set solver certifies these
-    /// iterates via its `ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL` relaxation;
-    /// the outer validation gate must consult this flag to apply the matching
-    /// relaxation, or it will refuse a legitimately-converged constrained
-    /// optimum and abort the REML startup loop.
-    ///
-    /// NOTE: B-spline `shape=concave`/`shape=convex` faces are *not* degenerate
-    /// — that path reparameterizes curvature into independent coordinate lower
-    /// bounds `γ_j ≥ 0` (full-rank active subsets), so this flag stays `false`
-    /// for them. Their cold-start fragility is a seed problem fixed by the
-    /// strictly-interior seed, not by this relaxation.
-    #[serde(default)]
-    pub working_set_rank_deficient: bool,
-    /// `true` when the cone projector REFUSED rather than returning
-    /// multipliers, so `lambda` was never computed and `stationarity` is the
-    /// raw gradient by default rather than by measurement.
-    ///
-    /// Without this, a refusal is indistinguishable from an answer of exactly
-    /// zero: both leave `lambda = 0`, both make `stationarity == ‖grad‖∞`, and
-    /// both print `stat_rel = 1.000e0`. #2601 reports precisely that on a
-    /// fully active convexity face, and the two readings call for opposite
-    /// responses — a genuine `λ = 0` says the point is not stationary, while a
-    /// refusal says nothing was measured at all.
-    #[serde(default)]
+    /// `true` when the cone projector REFUSED rather than returning multipliers. `lambda` is
+    /// then zero because it was never computed, and `stationarity` is the raw gradient (#2601).
     pub cone_projection_refused: bool,
-    /// The natural scale of the gradient at `beta`: the magnitude of the
-    /// operands whose cancellation forms it (for a P-IRLS gradient
-    /// `g = S_λβ − score`, `‖score‖₂ + ‖S_λβ‖₂`), supplied by the caller that
-    /// formed `g`. Every gradient-unit channel (stationarity, a negative
-    /// multiplier, `|λ·slack|`) is certified relative to this scale and only
-    /// relative to it (`exceeds_at_gradient_scale`).
+    /// The natural scale of the gradient at `beta`: the magnitude of the operands whose
+    /// cancellation forms it (for a P-IRLS gradient `g = S_λβ − score`, `‖score‖₂ + ‖S_λβ‖₂`),
+    /// supplied by the caller that formed `g`. Every gradient-unit channel (stationarity, a
+    /// negative multiplier, `|λ·slack|`) is certified relative to this scale and only relative
+    /// to it (`exceeds_at_gradient_scale`).
     ///
-    /// The scale is the OPERANDS', not `‖g‖∞` itself: rescaling the objective
-    /// by `c` scales the operands, `g` and `λ` by `c` and leaves the minimizer
-    /// unchanged, so the ratio is invariant, and it stays small at a genuine
-    /// optimum where `g` cancels. `‖g‖∞` would read the ratio of an interior
-    /// optimum's own gradient to itself, `1`. A converged constrained optimum
-    /// of the profiled REML latent objective carries an O(n) residual (issue
-    /// #879), so no absolute bar is reachable there; the inner solver and the
-    /// outer validation gate
-    /// [`crate::estimate::reml::outer_eval`]`::enforce_constraint_kkt` read this
-    /// one field, so the two stop on the same contract (issue #989). Defaults
-    /// to `0.0` when deserialized from a model saved before this field existed,
-    /// which certifies only an exactly zero residual.
-    #[serde(default)]
+    /// The scale is the OPERANDS', not `‖g‖∞` itself: rescaling the objective by `c` scales the
+    /// operands, `g` and `λ` by `c` and leaves the minimizer unchanged, so the ratio is
+    /// invariant, and it stays small at a genuine optimum where `g` cancels. The inner solver
+    /// and the outer gate [`crate::estimate::reml::outer_eval`]`::enforce_constraint_kkt` read
+    /// this one field, so the two stop on the same contract (#879, #989).
     pub gradient_scale: f64,
 }
 
 impl ConstraintKktDiagnostics {
-    /// The note a rendered KKT verdict must carry when the cone projector
-    /// REFUSED instead of returning multipliers.
-    ///
-    /// `stationarity` is `‖grad − Aᵀλ‖∞`. On a refusal `λ` was never computed,
-    /// so the number reported in that slot is the raw gradient BY DEFAULT rather
-    /// than by measurement — and two failures with opposite remedies then render
-    /// identically: a computed `λ = 0` says this point is not stationary, a
-    /// refusal says nothing was projected at all.
-    ///
-    /// [`Self::cone_projection_refused`] has recorded which since #2601, and
-    /// until this accessor existed every reader of the numbers dropped it — the
-    /// outer REML gate's `ParameterConstraintViolation` and the post-fit
-    /// feasibility audit's `KKT[...]` suffix both rendered `stat` with no way to
-    /// say whether it had been projected. A flag that cannot change what anyone
-    /// sees is not a diagnostic.
-    ///
-    /// Returns the separator too, so a non-refusal contributes nothing rather
-    /// than a dangling one.
+    /// The note a rendered KKT verdict must carry when the cone projector REFUSED instead of
+    /// returning multipliers: the number in the stationarity slot is then the raw gradient,
+    /// which says nothing about the point (#2601). Starts with its separator, and is empty
+    /// without a refusal.
     pub fn cone_projection_note(&self) -> &'static str {
         if self.cone_projection_refused {
             "; cone_projection=REFUSED (no multipliers computed: stat is the UNPROJECTED gradient, \
@@ -199,132 +110,34 @@ fn gradient_inf_norm(gradient: &Array1<f64>) -> f64 {
     gradient.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()))
 }
 
-fn solve_newton_direction_dense(
-    hessian: &Array2<f64>,
-    gradient: &Array1<f64>,
-    direction_out: &mut Array1<f64>,
-) -> Result<(), EstimationError> {
-    if direction_out.len() != gradient.len() {
-        *direction_out = Array1::zeros(gradient.len());
-    }
-
-    let factor = StableSolver::new()
-        .factorize(hessian)
-        .map_err(EstimationError::LinearSystemSolveFailed)?;
-    direction_out.assign(gradient);
-    let mut rhsview = array1_to_col_matmut(direction_out);
-    factor.solve_in_place(rhsview.as_mut());
-    direction_out.mapv_inplace(|v| -v);
-    if array_is_finite(direction_out) {
-        return Ok(());
-    }
-    Err(EstimationError::LinearSystemSolveFailed(
-        FaerLinalgError::FactorizationFailed {
-            context: "active-set newton direction non-finite solve",
-        },
-    ))
-}
-
-fn solve_dense_system_via_pseudoinverse(
-    matrix: &Array2<f64>,
-    rhs: &Array1<f64>,
-    out: &mut Array1<f64>,
-) -> Result<(), EstimationError> {
-    if matrix.nrows() != matrix.ncols() || rhs.len() != matrix.nrows() {
-        crate::bail_invalid_estim!("dense pseudoinverse solve dimension mismatch");
-    }
-    // Truncated at the SVD's own rounding band, relative to σ_max alone: an absolute
-    // `max(σ_max, 1)` floor zeroes a uniformly small but well-conditioned system
-    // purely because of its units, and no extra factor on the band buys safety
-    // (#2469).
-    let solution = pseudo_inverse_solve(matrix.view(), rhs.view().insert_axis(Axis(1)))
-        .map_err(|error| EstimationError::InvalidInput(format!("dense pseudoinverse solve: {error}")))?
-        .remove_axis(Axis(1));
-    if !array_is_finite(&solution) {
-        crate::bail_invalid_estim!("dense pseudoinverse solve produced non-finite values");
-    }
-    if out.len() != solution.len() {
-        *out = Array1::zeros(solution.len());
-    }
-    out.assign(&solution);
-    Ok(())
-}
-
-/// Least-squares `min_z ‖A z − b‖` for `A` of shape `(p, k)` and rhs `b`
-/// (length `p`), returning `z` (length `k`) or `None` on numerical failure.
-///
-/// - Tall or square (`p ≥ k`): the rank-revealing col-pivoted QR (faer
-///   `solve_lstsq`) — the exact prior behavior, byte-for-byte.
-/// - Wide (`k > p`): the system is underdetermined. This arises on a DEGENERATE
-///   active face where more constraint rows are active than the problem has
-///   dimensions — e.g. a monotone coefficient cone plus many binding per-row
-///   derivative guards. The minimum-norm solution `z = Aᵀ (A Aᵀ)⁺ b` is taken
-///   via the SVD pseudoinverse of the square (possibly rank-deficient) Gram
-///   `A Aᵀ`, matching what a wide-capable least-squares would return.
-///
-/// Faer's `solve_lstsq` asserts `nrows ≥ ncols`, so feeding it a wide matrix
-/// panics — and here that panic would cross the Rust/Python FFI boundary,
-/// violating the typed-error contract. Routing the wide case through this helper
-/// keeps the failure typed: callers receive `None` and treat it as
-/// "not certified" (conservative), never a process abort.
-fn least_squares_min_norm_any_shape(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
-    let p = a.nrows();
-    let k = a.ncols();
-    if b.len() != p {
-        return None;
-    }
-    if k == 0 {
-        return Some(Array1::zeros(0));
-    }
-    if k <= p {
-        let mut rhs = Array2::<f64>::zeros((p, 1));
-        rhs.column_mut(0).assign(b);
-        let a_view = FaerArrayView::new(a);
-        let rhs_view = FaerArrayView::new(&rhs);
-        let solved = col_piv_qr_solve_lstsq(a_view.as_ref(), rhs_view.as_ref());
-        let mut z = Array1::<f64>::zeros(k);
-        for c in 0..k {
-            let value = solved[(c, 0)];
-            if !value.is_finite() {
-                return None;
-            }
-            z[c] = value;
-        }
-        Some(z)
+/// Least-squares `min_z ‖A z − b‖`: column-pivoted QR, or the minimum-norm
+/// solution of a wide `A`, on which faer's `solve_lstsq` panics.
+fn least_squares(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
+    let rhs = b.view().insert_axis(Axis(1));
+    let solution = if a.ncols() <= a.nrows() {
+        let solved = col_piv_qr_solve_lstsq(
+            FaerArrayView::new(a).as_ref(),
+            FaerArrayView::new(&rhs).as_ref(),
+        );
+        Array1::from_shape_fn(a.ncols(), |column| solved[(column, 0)])
     } else {
-        // Underdetermined: min-norm `z = Aᵀ (A Aᵀ)⁺ b`. `A Aᵀ` is `p × p`, so it
-        // satisfies the square precondition of the SVD pseudoinverse solve, and
-        // the pseudoinverse absorbs the rank deficiency of an over-complete face.
-        let gram = a.dot(&a.t());
-        let mut y = Array1::<f64>::zeros(p);
-        solve_dense_system_via_pseudoinverse(&gram, b, &mut y).ok()?;
-        let z = a.t().dot(&y);
-        if z.iter().any(|value| !value.is_finite()) {
-            return None;
-        }
-        Some(z)
-    }
+        pseudo_inverse_solve(a.view(), rhs)
+            .ok()?
+            .remove_axis(Axis(1))
+    };
+    array_is_finite(&solution).then_some(solution)
 }
 
-/// How much of a refused stationarity residual is even *closable* by a
-/// multiplier, and how much is not.
+/// How much of a refused stationarity residual `‖grad − Aᵀλ‖∞` a multiplier could close.
 ///
-/// The KKT stationarity residual `‖grad − Aᵀλ‖∞` is one number, and on its own
-/// it cannot distinguish two completely different failures:
+/// * **Unreachable**: the residual has a component ORTHOGONAL to `span(A_activeᵀ)`. No
+///   multiplier vector can remove it; the inner solve has not converged.
+/// * **Blocked**: the residual lies inside `span(A_activeᵀ)` but cannot be written with
+///   `λ ≥ 0`. The point is stationary in the free directions and is pressed against the wrong
+///   side of the cone: the working face is wrong.
 ///
-/// * **Unreachable** — the residual has a component ORTHOGONAL to
-///   `span(A_activeᵀ)`. No multiplier vector, of any sign, can remove it: the
-///   iterate is non-stationary along a direction the constraints do not touch,
-///   i.e. the inner solve simply has not converged.
-/// * **Blocked** — the residual lies inside `span(A_activeᵀ)` but cannot be
-///   written with `λ ≥ 0`. The point is stationary in the free directions and
-///   is pressed against the WRONG side of the cone; the working face is wrong,
-///   not the convergence.
-///
-/// Reported only where a verdict is actually rendered (the refusal message), so
-/// the O(rank · n_active · p) orthogonalization never runs on the hot path.
-/// Returns `(unreachable_inf, blocked_inf)`; `None` when the geometry cannot be
-/// formed (dimension mismatch, no active rows).
+/// Computed only for a refusal's message. Returns `(unreachable_inf, blocked_inf)`; `None` when
+/// the geometry cannot be formed (dimension mismatch, no active rows).
 pub(crate) fn stationarity_residual_reachability(
     beta: &Array1<f64>,
     gradient: &Array1<f64>,
@@ -470,6 +283,23 @@ pub(crate) fn null_space_of_rows(rows: &Array2<f64>) -> Option<(usize, Array2<f6
     Some((rank, null_space_complement(&vt, rank)?))
 }
 
+/// Orthonormal basis of the directions that `rows`, each of norm one, leave free, or `None`
+/// without a row.
+pub(crate) fn free_basis_of_rows(
+    rows: &Array2<f64>,
+) -> Result<Option<Array2<f64>>, EstimationError> {
+    if rows.nrows() == 0 {
+        return Ok(None);
+    }
+    let (rank, free) = null_space_of_rows(rows).ok_or_else(|| {
+        EstimationError::RemlOptimizationFailed(format!(
+            "the null space of {} active constraint rows could not be computed",
+            rows.nrows()
+        ))
+    })?;
+    Ok((rank > 0).then_some(free))
+}
+
 /// Whether a row whose unit-normalized slack is `scaled_slack` is active: the
 /// ONE activity rule of the inequality system, at the resolution the solver
 /// publishes for feasibility ([`ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`]). A
@@ -548,7 +378,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
     // solver's tolerance is expressed in — see `active_face`, which owns that
     // derivation for this function and for
     // [`stationarity_residual_reachability`].
-    let p = constraints.a.ncols();
     let Some(ActiveFace {
         a_scaled,
         slack,
@@ -568,31 +397,14 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
             complementarity: 0.0,
             stationarity: gradient_inf_norm(gradient),
             active_tolerance,
-            working_set_rank_deficient: false,
             cone_projection_refused: false,
             gradient_scale,
         };
     };
 
     let mut lambda = Array1::<f64>::zeros(m);
-    let mut working_set_rank_deficient = false;
-    // A refusal and an answer of zero are not the same fact.
-    //
-    // `project_stationarity_residual_on_constraint_cone` returns `None` on a
-    // non-finite target, a width mismatch, or a Lawson-Hanson iterate that is not
-    // polar at its own resolution -- and this `if let` used to leave `lambda` at its
-    // zeros in every one of those cases, with no trace. That is
-    // indistinguishable from NNLS genuinely reporting `λ = 0`: both give
-    // `stationarity == ‖grad‖∞` and print `stat_rel = 1.000e0`.
-    //
-    // #2601 reports exactly that on a fully active convexity face. A measured
-    // check (`the_kkt_cone_convention_is_grad_equals_a_transpose_lambda_2601`)
-    // rules out the obvious explanation: a gradient in the POLAR cone still
-    // recruits rows and leaves `stat_rel = 0.5` on that face, not 1.0. So a
-    // flipped sign cannot produce the observed number and a silent refusal can.
     let mut cone_projection_refused = false;
     if !active_idx.is_empty() {
-        let n_active = active_idx.len();
         match project_stationarity_residual_on_constraint_cone(gradient, &a_active) {
             Some((_, lambda_active)) => {
                 for (r, &idx) in active_idx.iter().enumerate() {
@@ -601,28 +413,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
             }
             None => cone_projection_refused = true,
         }
-        // Rank-deficiency detection on the (scaled) active rows. Per-row
-        // positive scaling is rank-preserving, so this answers the same
-        // question the finite dual solver's reduced face does —
-        // `rank(A_active) < n_active`. For curvature
-        // constraints the second-difference operator forces dependence
-        // whenever more than `p` rows bind, and for monotonicity the
-        // first-difference operator does so beyond a similar count. The
-        // diagnostic exposes the flag so the outer validation gate can apply
-        // the same `ACTIVE_SET_KKT_DEGENERATE_STATIONARITY_TOL` relaxation
-        // the inner solver does, instead of refusing the iterate at strict
-        // `ACTIVE_SET_KKT_STATIONARITY_TOL`.
-        working_set_rank_deficient = if n_active > p {
-            true
-        } else if n_active > 1 {
-            let groups: Vec<Vec<usize>> = (0..n_active).map(|i| vec![i]).collect();
-            let b_dummy = Array1::<f64>::zeros(n_active);
-            let (reduced_a, _, _, _) =
-                rank_reduce_rows_pivoted_qr_with_dependence(a_active, b_dummy, groups);
-            reduced_a.nrows() < n_active
-        } else {
-            false
-        };
     }
 
     let mut dual_feasibility: f64 = 0.0;
@@ -645,7 +435,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
         complementarity,
         stationarity,
         active_tolerance,
-        working_set_rank_deficient,
         cone_projection_refused,
         gradient_scale,
     }
@@ -726,10 +515,6 @@ where
 
     let solve_passive = |passive: &[usize]| -> Option<Array1<f64>> {
         let k = passive.len();
-        // `design` is `p × k` (each column is a unit active row). On a degenerate
-        // over-complete face `k` can exceed `p` (more active rows than
-        // dimensions); the min-norm least-squares helper handles that wide case
-        // instead of panicking inside faer's tall-only `solve_lstsq`.
         let mut design = Array2::<f64>::zeros((p, k));
         let rows = gather_rows(passive)?;
         if rows.nrows() != k || rows.ncols() != p || rows.iter().any(|value| !value.is_finite()) {
@@ -742,7 +527,7 @@ where
             }
             design.column_mut(col).assign(&(&rows.row(col) / norm));
         }
-        least_squares_min_norm_any_shape(&design, target)
+        least_squares(&design, target)
     };
 
     // Termination is structural, with no step count (#2469):
@@ -914,29 +699,20 @@ where
     Some((multipliers, residual))
 }
 
-/// Lawson–Hanson nonnegative least squares onto a dense finitely generated
-/// cone.
+/// Lawson–Hanson nonnegative least squares onto a dense finitely generated cone.
 ///
-/// Solves `min_{λ ≥ 0} ‖rowsᵀ λ − target‖₂` for a row block `rows` (`m × p`,
-/// original row units) and returns `(λ, projected)` with
-/// `projected = target − rowsᵀ λ`. By the Moreau decomposition `rowsᵀ λ` is
-/// the Euclidean projection of `target` onto the cone generated by the rows,
-/// so `projected` is the projection onto that cone's polar.
+/// Solves `min_{λ ≥ 0} ‖rowsᵀ λ − target‖₂` for a row block `rows` (`m × p`, original row
+/// units) and returns `(λ, projected)` with `projected = target − rowsᵀ λ`. By the Moreau
+/// decomposition `rowsᵀ λ` is the Euclidean projection of `target` onto the cone generated by
+/// the rows, so `projected` is the projection onto that cone's polar.
 ///
-/// This is the existence-form dual-feasibility certificate for degenerate
-/// working faces: multipliers on a rank-deficient face are non-unique, and
-/// any single reconstruction (KKT least-squares, per-group attribution) can
-/// carry huge canceling ± components — reporting `dual ≫ 0` at a point where
-/// a different `λ ≥ 0` closes stationarity exactly (#2298 survival
-/// monotonicity faces, #979 CTN Khatri–Rao faces). NNLS answers the right
-/// question: does ANY nonnegative multiplier close stationarity?
+/// Multipliers on a rank-deficient face are not unique, and any single reconstruction can carry
+/// huge canceling components. This asks whether ANY nonnegative multiplier closes stationarity
+/// (#2298, #979).
 ///
-/// Rows are unit-normalized internally so pivot ordering and tolerances are
-/// scale-invariant; the returned `λ` is in original row units. Zero rows
-/// carry `λ = 0`. Classic LH terminates after finitely many passive-set
-/// changes. Here a passive set repeated at a residual move ends the loop
-/// structurally, with no step count, and the terminal full-row polarity check
-/// refuses rather than returning a non-KKT iterate (#2469).
+/// Rows are unit-normalized internally, so pivot ordering and tolerances are scale-invariant;
+/// the returned `λ` is in original row units, zero for a zero row. The terminal full-row
+/// polarity check refuses rather than returning a non-KKT iterate (#2469).
 pub(crate) fn nonnegative_cone_multipliers(
     rows: &Array2<f64>,
     target: &Array1<f64>,
@@ -946,9 +722,7 @@ pub(crate) fn nonnegative_cone_multipliers(
     if rows.ncols() != p {
         return None;
     }
-    let norms: Vec<f64> = (0..m)
-        .map(|row| rows.row(row).dot(&rows.row(row)).sqrt())
-        .collect();
+    let norms = row_norms(rows);
     let (sparse, projected) = nonnegative_cone_projection_by_rows(
         &norms,
         target,
@@ -979,13 +753,7 @@ pub fn project_stationarity_residual_on_constraint_cone(
     if active_a.nrows() == 0 {
         return Some((residual.clone(), Array1::zeros(0)));
     }
-    // Projection onto a finitely generated cone IS nonnegative least squares
-    // (Moreau): `projected = residual − Aᵀλ*` with
-    // `λ* = argmin_{λ≥0} ‖residual − Aᵀλ‖`. Use that definition directly.
-    // The former two-algorithm cascade first ran a primal working-set QP and
-    // silently substituted Lawson–Hanson when it cycled. A stationarity
-    // projector must be one deterministic map, not a success-dependent choice
-    // between algorithms (#2432).
+    // Projection onto a finitely generated cone IS nonnegative least squares (Moreau).
     nonnegative_cone_multipliers(active_a, residual).map(|(lambda, projected)| (projected, lambda))
 }
 
@@ -1062,252 +830,70 @@ pub(crate) fn interior_seed_margin() -> f64 {
     ACTIVE_SET_INTERIOR_SEED_MARGIN
 }
 
-/// Maximum nesting depth of the strictly-interior feasibility repair before the
-/// solver stops re-projecting and surfaces an honest constraint-violation error.
+/// Project `point` to a *strictly interior* feasible point of the polyhedron `{β : A·β ≥ b}`:
+/// the solution of `min_β ½‖β − point‖²` subject to the margin-shifted system
+/// `A·β ≥ b + δ·‖a_i‖`, with `δ = ACTIVE_SET_INTERIOR_SEED_MARGIN`.
 ///
-/// The operator strict-interior projection and its feasibility repair are
-/// mutually recursive: a failed projected-gradient repair can request another
-/// inward-shifted identity-metric solve. On a well-conditioned cone the repair
-/// converges at depth 0–1. But on near-anti-parallel rows (the clamped / anchored
-/// monotone time-warp constraints an interval-censored survival fit emits, which
-/// are only *near* — not exactly — anti-parallel and so slip past the zero-width
-/// equality lift below), successive inward shifts may never certify. A cone that
-/// cannot be certified within this many levels is degenerate; the projection
-/// surfaces [`EstimationError::ParameterConstraintViolation`] instead of
-/// exhausting the worker stack. Dense strict QPs no longer participate in this
-/// cycle: they use the finite dual metric projection directly (#2432).
-const MAX_FEASIBILITY_REPAIR_DEPTH: u32 = 16;
-
-thread_local! {
-    /// Current nesting depth of the `solve ↔ project` feasibility-repair cycle on
-    /// this thread. Every recursive projected-gradient repair re-enters one of
-    /// the strict-interior projection entry points, so the shared counter bounds
-    /// the whole cycle. Per-thread because each solve runs to completion on a
-    /// single call stack; independent solves on other worker threads carry their
-    /// own counter.
-    static FEASIBILITY_REPAIR_DEPTH: Cell<u32> = const { Cell::new(0) };
-}
-
-/// RAII depth counter for the feasibility-repair recursion. [`enter`] increments
-/// the per-thread depth and returns a guard whose `Drop` restores it on every
-/// exit path — including the projection's many `return None` branches — so the
-/// counter can never leak. It yields `None` once
-/// [`MAX_FEASIBILITY_REPAIR_DEPTH`] is reached, so the caller bails out of the
-/// recursion instead of descending another level.
+/// This is the feasible cold-start seed of a shape-constrained smooth. The minimum-norm
+/// feasible point (`feasible_point_for_linear_constraints`) of a homogeneous cone is its vertex
+/// `β = 0`, where every row is tight, and an active-set solve launched there starts on a
+/// degenerate face (#873). From this seed it starts with an empty active set and adds only the
+/// rows that bind.
 ///
-/// [`enter`]: FeasibilityRepairGuard::enter
-struct FeasibilityRepairGuard;
-
-impl FeasibilityRepairGuard {
-    fn enter() -> Option<Self> {
-        FEASIBILITY_REPAIR_DEPTH.with(|depth| {
-            let current = depth.get();
-            if current >= MAX_FEASIBILITY_REPAIR_DEPTH {
-                None
-            } else {
-                depth.set(current + 1);
-                Some(Self)
-            }
-        })
-    }
-}
-
-impl Drop for FeasibilityRepairGuard {
-    fn drop(&mut self) {
-        FEASIBILITY_REPAIR_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-/// Project `point` to a *strictly interior* feasible point of the polyhedron
-/// `{β : A·β ≥ b}`: the solution of `min_β ½‖β − point‖²` subject to the
-/// margin-shifted system `A·β ≥ b + δ·‖a_i‖`, with `δ =
-/// ACTIVE_SET_INTERIOR_SEED_MARGIN`.
-///
-/// This is the principled feasible cold-start seed for a shape-constrained
-/// (convex / concave / monotone) smooth. It is qualitatively different from
-/// `feasible_point_for_linear_constraints`, which returns the *minimum-norm*
-/// feasible point — for a homogeneous cone (`b = 0`, as the second-difference
-/// convexity / concavity constraints are) that minimum-norm point is the cone
-/// **vertex** `β = 0` (a flat line) where every constraint row is tight. A
-/// shape-constrained P-IRLS launched from that vertex hands the inner active-set
-/// QP an all-rows-active working set (every row's slack is `0`), and the QP then
-/// stalls on a degenerate, non-stationary face of the cone. The fit's success
-/// then depends on whether a warm-start seed happens to drop it into the right
-/// basin, so the same fit silently diverges (or aborts) between a cold and a
-/// warm cache (#873).
-///
-/// Requiring a strictly-positive margin on every row makes the returned seed an
-/// interior point: the QP step solver starts from an **empty** active set and
-/// adds only the genuinely binding rows, converging to the certified constrained
-/// stationary point regardless of cache state. The projection is the
-/// identity-Hessian instance of [`solve_quadratic_with_linear_constraints`]
-/// (`H = I`, `rhs = point` ⇒ minimizing `½‖β − point‖²`), so the interior seed is
-/// also the *nearest* strictly-interior point to the supplied data-driven
-/// `point` — it inherits whatever curvature `point` already carries. Returns
-/// `None` if the constraints are malformed or the QP cannot certify a feasible
-/// solution.
+/// It is the identity-Hessian instance of [`solve_quadratic_with_linear_constraints`], so the
+/// seed is also the nearest point to `point` that keeps the margin. Returns `None` if the
+/// constraints are malformed or the QP cannot certify a feasible solution.
 pub fn project_point_strictly_into_feasible_cone(
     point: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Option<Array1<f64>> {
-    // Bound the mutually-recursive `solve ↔ project` feasibility repair. Every
-    // recursion path re-enters here, so a too-deep call returns `None` (a
-    // degenerate cone the strictly-interior QP cannot certify) instead of
-    // recursing until the worker stack overflows. The guard restores the
-    // per-thread depth on every early return via its `Drop`.
-    let repair_guard = FeasibilityRepairGuard::enter()?;
+    const ANTIPARALLEL_COS_TOL: f64 = -1.0 + 1e-9;
     let p = point.len();
     let m = constraints.a.nrows();
     if constraints.a.ncols() != p || m == 0 || constraints.b.len() != m {
         return None;
     }
-    let norms: Vec<f64> = (0..m)
-        .map(|i| constraints.a.row(i).dot(&constraints.a.row(i)).sqrt())
-        .collect();
-
-    // Classify rows. An *anti-parallel pair* with ~zero scaled feasible-slab
-    // width is an EQUALITY `rᵀβ = t` encoded as `{rᵀβ ≥ t, −rᵀβ ≥ −t}` (the
-    // canonical encoding emitted by a clamped / anchored boundary condition).
-    // Representing an equality as two opposing inequalities makes the inequality
-    // active-set QP CYCLE: it adds one side, the equality-split multiplier turns
-    // the other negative, it removes it, and the working set repeats until cycle
-    // detection aborts the solve — so the projection would fail and the caller
-    // would fall back to the cone vertex, silently reintroducing the #873 seed
-    // for the *combined* case (`shape=concave`/`convex` with `bc=clamped`). So we
-    // lift such pairs out as genuine equalities, eliminate them through the null
-    // space, and run the strictly-interior QP only on the one-sided rows. A pure
-    // shape cone has no anti-parallel rows, so `equality_rows` is empty and this
-    // reduces to the original single-QP path verbatim.
-    const ANTIPARALLEL_COS_TOL: f64 = -1.0 + 1e-9;
-    const EQUALITY_WIDTH_TOL: f64 = 1e-9;
-    let mut is_equality_member = vec![false; m];
-    let mut equality_rows: Vec<usize> = Vec::new();
+    let norms = row_norms(&constraints.a);
+    // Anti-parallel rows bound one direction from both sides. A third of the width
+    // keeps the shifted slab non-empty. A clamped boundary condition is such a pair
+    // of zero width, `{rᵀβ ≥ t, −rᵀβ ≥ −t}`: it keeps no margin and stays tight.
     let mut margin = vec![ACTIVE_SET_INTERIOR_SEED_MARGIN; m];
     for i in 0..m {
-        if norms[i] == 0.0 {
-            margin[i] = 0.0;
-            continue;
-        }
         for j in (i + 1)..m {
-            if norms[j] == 0.0 {
-                continue;
-            }
-            let cos = constraints.a.row(i).dot(&constraints.a.row(j)) / (norms[i] * norms[j]);
-            if cos > ANTIPARALLEL_COS_TOL {
-                continue;
-            }
-            // Anti-parallel rows â and −â: row i is `âᵀβ ≥ b_i/‖a_i‖`, row j is
-            // `âᵀβ ≤ −b_j/‖a_j‖`. Scaled feasible-slab width:
-            let width = -constraints.b[j] / norms[j] - constraints.b[i] / norms[i];
-            if width.abs() <= EQUALITY_WIDTH_TOL {
-                // Zero width ⇒ equality. Record it once (row i's orientation) and
-                // exclude both rows from the one-sided interior shift.
-                if !is_equality_member[i] && !is_equality_member[j] {
-                    equality_rows.push(i);
-                }
-                is_equality_member[i] = true;
-                is_equality_member[j] = true;
-            } else {
-                // Genuine (wide) two-sided bound: cap each side's inward shift at
-                // `w/3` so the shifted slab `s_i + s_j ≤ w` stays non-empty.
+            let scale = norms[i] * norms[j];
+            if scale > 0.0
+                && constraints.a.row(i).dot(&constraints.a.row(j)) <= ANTIPARALLEL_COS_TOL * scale
+            {
+                let width = -constraints.b[j] / norms[j] - constraints.b[i] / norms[i];
                 let cap = (width / 3.0).max(0.0);
                 margin[i] = margin[i].min(cap);
                 margin[j] = margin[j].min(cap);
             }
         }
     }
+    let shifted = Array1::from_shape_fn(m, |i| constraints.b[i] + margin[i] * norms[i]);
+    let interior = LinearInequalityConstraints::new(constraints.a.clone(), shifted).ok()?;
+    let (beta, _) = solve_quadratic_with_linear_constraints(
+        &Array2::eye(p),
+        point,
+        point,
+        &interior,
+        None,
+    )
+    .ok()?;
+    // The solver leaves each shifted row violated by at most
+    // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, so a row keeps the rest of its margin.
+    (0..m)
+        .all(|i| {
+            scaled_constraint_slack(&beta, constraints, i)
+                >= margin[i] - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
+        })
+        .then_some(beta)
+}
 
-    // One-sided rows (everything not lifted into an equality), shifted strictly
-    // inward by `margin·‖a‖`.
-    let ineq_rows: Vec<usize> = (0..m).filter(|&i| !is_equality_member[i]).collect();
-    let mut a_ineq = Array2::<f64>::zeros((ineq_rows.len(), p));
-    let mut b_ineq = Array1::<f64>::zeros(ineq_rows.len());
-    for (r, &i) in ineq_rows.iter().enumerate() {
-        a_ineq.row_mut(r).assign(&constraints.a.row(i));
-        b_ineq[r] = constraints.b[i] + margin[i] * norms[i];
-    }
-
-    let beta = if equality_rows.is_empty() {
-        // No equalities: the original single strictly-interior QP
-        // (`min ½‖β − point‖²` s.t. the margin-shifted one-sided rows).
-        let interior = LinearInequalityConstraints::new(a_ineq, b_ineq)
-            .expect("shifted interior constraint shape invariant");
-        let identity = Array2::<f64>::eye(p);
-        solve_quadratic_with_linear_constraints(&identity, point, point, &interior, None)
-            .ok()?
-            .0
-    } else {
-        // Eliminate `E β = e` through its null space. From the thin SVD
-        // `E = U Σ Vᵀ` (rank `r`): the row space is `span(v_0..v_{r-1})`, the
-        // minimum-norm particular solution is `β_p = Σ_{i<r} (uᵢᵀe / σᵢ) vᵢ`, and
-        // an orthonormal null basis `Z` (p × (p−r)) is the complement of the row
-        // space (built by Gram-Schmidt of the standard axes — `p` is a single
-        // smooth-term width, so this is cheap and exact). Writing `β = β_p + Z u`
-        // and using `ZᵀZ = I`, the projection becomes the reduced strictly-
-        // interior QP `min ½‖u − Zᵀ(point − β_p)‖²` s.t. `(A_ineq Z) u ≥ b_ineq −
-        // A_ineq β_p`, whose rows carry no anti-parallel pair, so it can't cycle.
-        let k = equality_rows.len();
-        let mut e_mat = Array2::<f64>::zeros((k, p));
-        let mut e_rhs = Array1::<f64>::zeros(k);
-        for (r, &i) in equality_rows.iter().enumerate() {
-            e_mat.row_mut(r).assign(&constraints.a.row(i));
-            e_rhs[r] = constraints.b[i];
-        }
-        let (u_opt, sing, vt_opt) = e_mat.svd(true, true).ok()?;
-        let (u_mat, vt) = (u_opt?, vt_opt?);
-        // The seed is certified against the original rows below, so the rank is
-        // the SVD's own rounding band (`resolved_singular_count`).
-        let rank = resolved_singular_count(&sing, k, p, 0.0);
-        if rank == 0 || rank >= p {
-            return None;
-        }
-        let mut beta_p = Array1::<f64>::zeros(p);
-        for idx in 0..rank {
-            let coeff = u_mat.column(idx).dot(&e_rhs) / sing[idx];
-            beta_p.scaled_add(coeff, &vt.row(idx));
-        }
-        // Orthonormal null basis completing the row space `vt[0..rank]`.
-        let z = null_space_complement(&vt, rank)?;
-        let a_red = a_ineq.dot(&z);
-        let b_red = &b_ineq - &a_ineq.dot(&beta_p);
-        let u0 = z.t().dot(&(point - &beta_p));
-        let reduced = LinearInequalityConstraints::new(a_red, b_red)
-            .expect("reduced constraint shape invariant");
-        let identity = Array2::<f64>::eye(z.ncols());
-        let (u_sol, _active) =
-            solve_quadratic_with_linear_constraints(&identity, &u0, &u0, &reduced, None).ok()?;
-        &beta_p + &z.dot(&u_sol)
-    };
-
-    if beta.len() != p || beta.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    // Certify against the ORIGINAL constraints with exactly what the strictly-
-    // interior QP guarantees: its iterate violates each shifted row by at most
-    // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL` in scaled units. A genuine one-sided
-    // row therefore keeps `margin − tol` of its requested clearance, and an
-    // equality-pair row, which carries no shift and is legitimately tight, is
-    // feasible to the same contract. The reduced QP's rows `a_iᵀZ` are no longer
-    // than `a_i` (`Z` is orthonormal), so its guarantee holds on the original rows
-    // unchanged (#2469).
-    for i in 0..m {
-        let s = scaled_constraint_slack(&beta, constraints, i);
-        let clearance = if is_equality_member[i] {
-            0.0
-        } else {
-            margin[i]
-        };
-        let lower = clearance - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-        if s < lower {
-            return None;
-        }
-    }
-    // All mutually-recursive `solve ↔ project` calls are complete; release the
-    // per-thread recursion-depth guard explicitly on the success path (early
-    // returns above release it via `Drop`). Named + dropped (not `let _guard`)
-    // to satisfy the underscore-binding ban without changing its lifetime.
-    drop(repair_guard);
-    Some(beta)
+/// Euclidean norm of every row.
+fn row_norms(rows: &Array2<f64>) -> Vec<f64> {
+    rows.rows().into_iter().map(|row| row.dot(&row).sqrt()).collect()
 }
 
 /// Per-row signed scaled slack: `(a_i·beta - b_i) / ‖a_i‖`. A degenerate row
@@ -1343,31 +929,22 @@ impl ActiveEqualityResidualCertificate {
     }
 }
 
-/// Certify an active affine face in the normalized geometry in which it was
-/// solved.
+/// Certify an active affine face in the normalized geometry in which it was solved.
 ///
-/// The bottom block is `a_i' d = r_i`. Its representable residual is governed
-/// by the standard length-`p` dot-product roundoff bound
+/// The bottom block is `a_i' d = r_i`. Its representable residual is governed by the standard
+/// length-`p` dot-product roundoff bound
 ///
 /// `gamma_(p+1) * (sum_j |a_ij d_j| + |r_i|)`,
 ///
-/// where the extra operation is the final subtraction. This is a forward
-/// equality certificate, not only the normwise backward-error certificate for
-/// the whole (potentially very stiff) saddle system: an O(1e-8) equality drift
-/// can be backward-stable against a huge Hessian block while still moving the
-/// constrained quadratic by O(1e-3).
+/// where the extra operation is the final subtraction. This is a forward equality certificate:
+/// an O(1e-8) equality drift can be backward-stable against a huge Hessian block while still
+/// moving the constrained quadratic by O(1e-3).
 ///
-/// The bound also carries the scale at which `direction` was COMPUTED, not only
-/// the scale of the products this row happens to sum. `direction` comes out of a
-/// linear solve, so each component carries an absolute error of order
-/// `eps·‖direction‖`, never `eps·|d_j|`: cancellation inside one row does not buy
-/// that row a smaller input error. Bounding by `sum_j |a_ij d_j|` alone makes the
-/// tolerance shrink with exactly the cancellation it exists to tolerate, and on a
-/// degenerate face it shrinks below anything f64 can deliver. A factored cone
-/// reaches that face routinely — when one coefficient block goes to zero, every
-/// observation row over that block becomes tight while its products underflow, so
-/// the row-local scale is ~1e-65 and the certificate demands an equality residual
-/// no arithmetic can produce. The `‖a_i‖₁·‖direction‖_∞` term is that floor.
+/// `direction` comes out of a linear solve, so each component carries an absolute error of
+/// order `eps·‖direction‖`, never `eps·|d_j|`. The `‖a_i‖₁·‖direction‖_∞` term carries it: on a
+/// face where one coefficient block goes to zero, every row over that block is tight while its
+/// products underflow, and `sum_j |a_ij d_j|` alone would demand a residual no arithmetic can
+/// produce.
 fn certify_active_equalities(
     active_a: &Array2<f64>,
     rhs: &Array1<f64>,
@@ -1442,892 +1019,158 @@ fn compensated_active_residual(
     })
 }
 
-fn minimum_norm_from_svd(
-    u: &Array2<f64>,
-    singular: &Array1<f64>,
-    vt: &Array2<f64>,
-    rank: usize,
-    rhs: &Array1<f64>,
-) -> Array1<f64> {
-    let mut solution = Array1::<f64>::zeros(vt.ncols());
-    for index in 0..rank {
-        let coefficient = u.column(index).dot(rhs) / singular[index];
-        solution.scaled_add(coefficient, &vt.row(index));
-    }
-    solution
-}
-
-fn transposed_minimum_norm_from_svd(
-    u: &Array2<f64>,
-    singular: &Array1<f64>,
-    vt: &Array2<f64>,
-    rank: usize,
-    rhs: &Array1<f64>,
-) -> Array1<f64> {
-    let mut solution = Array1::<f64>::zeros(u.nrows());
-    for index in 0..rank {
-        let coefficient = vt.row(index).dot(rhs) / singular[index];
-        solution.scaled_add(coefficient, &u.column(index));
-    }
-    solution
-}
-
-/// Solve the equality-constrained strictly-convex quadratic
+/// The minimizer of `½βᵀHβ − rhsᵀβ` on the face `Aβ = b`, for `H = LLᵀ`, and the multipliers of
+/// `Hβ − rhs = Aᵀμ`.
 ///
-/// `min_d 1/2 d' H d + g' d  subject to A d = r`
+/// In `y = Lᵀβ` it is the point of the face nearest to `f = L⁻¹rhs`. With the whitened rows
+/// `L⁻¹Aᵀ = QR` this is `y = QR⁻ᵀb + (I − QQᵀ)f`, and `μ = R⁻¹(R⁻ᵀb − Qᵀf)`. A row that depends on
+/// the rows before it adds nothing to the face and has the multiplier 0.
 ///
-/// in an orthonormal null-space coordinate system.
-///
-/// The bordered KKT representation `[H A'; A 0]` mixes the scale of a stiff
-/// positive-definite metric with unit-normalized active equations in one
-/// indefinite factor. On the #979 CTN face that finite LBLT answer missed an
-/// active equation by `6.384e-4`, and even its residual-correction solve became
-/// non-finite. The null-space representation never forms that saddle matrix:
-///
-/// * normalize each active equation;
-/// * use a thin SVD `A = U S V'` for a minimum-norm affine point `d_p` and a
-///   rank-revealing Householder QR of `A'` for its full orthonormal null basis
-///   `Z`;
-/// * solve the positive-definite reduced problem
-///   `(Z' H Z) z = -Z' (g + H d_p)`; and
-/// * recover active multipliers from the stationarity equation.
-///
-/// This is algebraically the same constrained minimizer. Rank-deficient active
-/// equations use the RRQR rank consistently in both decompositions; an
-/// inconsistent affine right-hand side is rejected by the forward equality
-/// certificate rather than hidden by a pseudoinverse rank drop.
-pub(crate) fn solve_kkt_direction(
-    hessian: &Array2<f64>,
-    gradient: &Array1<f64>,
-    active_a: &Array2<f64>,
-    active_residual: Option<&Array1<f64>>,
+/// The dual walk works with the same factor, so its last face gives its own end point again.
+/// `ZᵀHZ` on the null space of `A` would round at `ε‖H‖`, which on a stiff `H` reaches the
+/// softest curvature (#4567).
+fn solve_on_face(
+    lower: ArrayView2<'_, f64>,
+    whitened_rhs: &Array1<f64>,
+    face: &LinearInequalityConstraints,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-    let p = hessian.nrows();
-    let m = active_a.nrows();
-    if hessian.ncols() != p || gradient.len() != p || active_a.ncols() != p {
-        crate::bail_invalid_estim!("null-space constrained solve dimension mismatch");
-    }
-    if let Some(residual) = active_residual
-        && residual.len() != m
-    {
-        crate::bail_invalid_estim!(
-            "active-equality residual length mismatch: got {}, expected {}",
-            residual.len(),
-            m
-        );
-    }
-    if m == 0 {
-        let mut d = Array1::<f64>::zeros(p);
-        solve_newton_direction_dense(hessian, gradient, &mut d)?;
-        return Ok((d, Array1::zeros(0)));
-    }
-
-    let mut scaled_a = active_a.clone();
-    let mut scaled_rhs = active_residual
-        .cloned()
-        .unwrap_or_else(|| Array1::<f64>::zeros(m));
-    let mut row_norms = Array1::<f64>::zeros(m);
-    for row in 0..m {
-        let norm = active_a.row(row).dot(&active_a.row(row)).sqrt();
-        if !(norm.is_finite() && norm > 0.0) {
-            crate::bail_invalid_estim!("active equality row {row} has invalid norm {norm}");
-        }
-        row_norms[row] = norm;
-        let inverse = 1.0 / norm;
-        scaled_a.row_mut(row).mapv_inplace(|value| value * inverse);
-        scaled_rhs[row] *= inverse;
-    }
-
-    let (u_opt, singular, vt_opt) = scaled_a.svd(true, true).map_err(|_| {
-        EstimationError::InvalidInput(
-            "null-space constrained quadratic active-equation SVD failed".to_string(),
-        )
-    })?;
-    let (Some(u), Some(vt)) = (u_opt, vt_opt) else {
-        crate::bail_invalid_estim!("null-space constrained quadratic SVD omitted singular vectors");
+    use gam_linalg::triangular::{
+        back_substitution_lower_transpose, forward_substitution_lower_vector,
     };
-    let (mut null_basis, rank) = rrqr_nullspace_basis(&scaled_a.t()).map_err(|_| {
-        EstimationError::InvalidInput(
-            "null-space constrained quadratic active-equation RRQR failed".to_string(),
-        )
-    })?;
-    if rank == 0 {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic active equations have numerical rank zero"
-        );
-    }
-    if rank > singular.len() || !singular[rank - 1].is_finite() || singular[rank - 1] <= 0.0 {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic RRQR rank {rank} has no positive SVD pivot"
-        );
-    }
-    let nullity = p.saturating_sub(rank);
-    if null_basis.dim() != (p, nullity) {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic RRQR basis has shape {}x{}, expected {}x{}",
-            null_basis.nrows(),
-            null_basis.ncols(),
-            p,
-            nullity,
-        );
-    }
-    // Make the null basis orthogonal to the row space WITHOUT dividing by a
-    // singular value.
-    //
-    // `vt.row(0..rank)` is already an ORTHONORMAL basis of `row(scaled_a)`, so
-    // the row-space component of a column `z` is `sum_i <v_i, z> v_i` and
-    // removing it is Gram-Schmidt against an orthonormal set. In exact
-    // arithmetic that is the same map as the previous correction
-    // (`V Σ⁻¹ Uᵀ (A z)` equals `V Vᵀ z`), but in floating point the two are not
-    // remotely equal: the old form first FORMS `A z` -- catastrophic
-    // cancellation exactly when `z` is nearly in the null space, which is the
-    // only case that matters here -- and then multiplies by `1/σ`, amplifying
-    // whatever survived by `1/σ_min`. On a near-rank-deficient face that is
-    // where the basis loses its accuracy.
-    //
-    // This matters because the reduced Newton solve below zeroes the gradient on
-    // `span(Z)`, while the KKT certificate measures stationarity against the
-    // TRUE tangent, the complement of `row(A)`. If those two subspaces differ,
-    // the solve faithfully zeroes the wrong one and the endpoint is accepted
-    // carrying real tangent mass -- which is what #2592 measures.
-    //
-    // Two passes: one sweep of classical Gram-Schmidt loses orthogonality when
-    // the input is already nearly dependent, and repeating it once is the
-    // standard remedy ("twice is enough").
-    for column in 0..nullity {
-        for _ in 0..2 {
-            let mut basis_column = null_basis.column(column).to_owned();
-            for index in 0..rank {
-                let projection = vt.row(index).dot(&basis_column);
-                basis_column.scaled_add(-projection, &vt.row(index));
-            }
-            null_basis.column_mut(column).assign(&basis_column);
-        }
-        // Keep the columns unit-scaled so `ZᵀHZ` inherits `H`'s conditioning
-        // rather than the basis's. A column that collapses under the projection
-        // was not independent of the row space to begin with; leave it as the
-        // rank checks above left it rather than amplifying noise.
-        let norm = null_basis
-            .column(column)
-            .dot(&null_basis.column(column))
-            .sqrt();
-        if norm.is_finite() && norm > 0.0 {
-            null_basis
-                .column_mut(column)
-                .mapv_inplace(|value| value / norm);
-        }
-    }
-    if !array_is_finite(&null_basis) {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic refined RRQR basis is non-finite"
-        );
-    }
 
-    let mut particular = minimum_norm_from_svd(&u, &singular, &vt, rank, &scaled_rhs);
-    if !array_is_finite(&particular) {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic affine solution is non-finite"
-        );
-    }
-
-    let initial_affine_residual = compensated_active_residual(&scaled_a, &scaled_rhs, &particular);
-    let affine_correction =
-        minimum_norm_from_svd(&u, &singular, &vt, rank, &initial_affine_residual);
-    particular += &affine_correction;
-
-    let mut direction = particular.clone();
-    if nullity > 0 {
-        let mut reduced_hessian = null_basis.t().dot(hessian).dot(&null_basis);
-        for row in 0..nullity {
-            for column in (row + 1)..nullity {
-                let average =
-                    0.5 * (reduced_hessian[[row, column]] + reduced_hessian[[column, row]]);
-                reduced_hessian[[row, column]] = average;
-                reduced_hessian[[column, row]] = average;
-            }
-        }
-        let affine_gradient = gradient + &hessian.dot(&particular);
-        let reduced_rhs = -null_basis.t().dot(&affine_gradient);
-        let factor = reduced_hessian
-            .cholesky(Side::Lower)
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
-        let mut reduced_solution = factor.solvevec(&reduced_rhs);
-        if !array_is_finite(&reduced_solution) {
-            crate::bail_invalid_estim!(
-                "null-space constrained quadratic reduced solve is non-finite"
-            );
-        }
-        // THIS solve is what makes the endpoint stationary on its face: it sets
-        // `Zᵀ(H beta + g) = 0`, and every downstream KKT certificate depends on
-        // it holding. Its residual was never looked at.
-        //
-        // `Z` comes from an RRQR null-space basis that is itself corrected in a
-        // loop above, so `ZᵀHZ` is a product of three inexact factors; when the
-        // face is close to rank-deficient it is ill-conditioned, and a single
-        // Cholesky substitution returns a `w` whose reduced residual is nowhere
-        // near roundoff. The endpoint then satisfies its active equalities
-        // exactly (that IS certified, two blocks below) and is all-row feasible,
-        // so the walk accepts it -- and the failure only surfaces three frames
-        // later as "failed stationarity certification", where it reads as a
-        // solver mystery rather than an unchecked linear solve.
-        //
-        // Measured (#2592): transformation-normal seed 1 reached that refusal
-        // with `residual=1.600e1` against `gradient_scale=9.908e2`, and the
-        // smallest residual ANY multipliers could achieve was `1.600e1` too --
-        // i.e. the whole 1.6% lived in the face TANGENT, which is precisely the
-        // quantity this solve is responsible for zeroing.
-        //
-        // One step of iterative refinement in the same factorization. It costs a
-        // matvec and a substitution, is the standard remedy for exactly this,
-        // and cannot move a solve that was already exact (its correction is then
-        // zero to roundoff).
-        let reduced_residual = &reduced_rhs - &reduced_hessian.dot(&reduced_solution);
-        let reduced_correction = factor.solvevec(&reduced_residual);
-        if array_is_finite(&reduced_correction) {
-            reduced_solution += &reduced_correction;
-        }
-        direction += &null_basis.dot(&reduced_solution);
-    }
-
-    let initial_certificate = certify_active_equalities(&scaled_a, &scaled_rhs, &direction);
-    if !initial_certificate.is_certified() {
-        let affine_residual = compensated_active_residual(&scaled_a, &scaled_rhs, &direction);
-        let correction = minimum_norm_from_svd(&u, &singular, &vt, rank, &affine_residual);
-        if !correction.iter().all(|value| value.is_finite()) {
-            return Err(EstimationError::ParameterConstraintViolation(format!(
-                "null-space active-equality correction produced a non-finite value \
-                 (active_row={}, residual={:.3e}, roundoff_bound={:.3e})",
-                initial_certificate.worst_row,
-                initial_certificate.residual,
-                initial_certificate.allowed,
-            )));
-        }
-        direction += &correction;
-        let refined_certificate = certify_active_equalities(&scaled_a, &scaled_rhs, &direction);
-        if !refined_certificate.is_certified() {
-            return Err(EstimationError::ParameterConstraintViolation(format!(
-                "null-space active equality is unresolved after affine correction \
-                 (active_row={}, residual={:.3e}, roundoff_bound={:.3e}; \
-                 initial_active_row={}, initial_residual={:.3e}, \
-                 initial_roundoff_bound={:.3e})",
-                refined_certificate.worst_row,
-                refined_certificate.residual,
-                refined_certificate.allowed,
-                initial_certificate.worst_row,
-                initial_certificate.residual,
-                initial_certificate.allowed,
-            )));
-        }
-    }
-
-    let stationarity_rhs = -(gradient + &hessian.dot(&direction));
-    let scaled_multiplier =
-        transposed_minimum_norm_from_svd(&u, &singular, &vt, rank, &stationarity_rhs);
-    let multiplier = &scaled_multiplier / &row_norms;
-    if !array_is_finite(&multiplier) {
-        crate::bail_invalid_estim!(
-            "null-space constrained quadratic multiplier recovery is non-finite"
-        );
-    }
-    Ok((direction, multiplier))
-}
-
-/// One dependent row of the WORKING SET expressed against its representative:
-/// `a_dep ≈ coeff · a_rep`.
-///
-/// Recorded ONLY for exactly-parallel (positively-aligned scalar-multiple)
-/// dependents; a general-position dependent is dropped from the working set with
-/// NO entry and re-enters via the next feasibility scan (it never receives a
-/// distributed/phantom multiplier).
-///
-/// `active_pos` is an ACTIVE-SET POSITION: an index into the caller's `active`
-/// slice, so the original constraint id is `active[active_pos]`. Working-face
-/// rank reduction seeds each group with these positions before collapsing
-/// dependent rows. It is NOT a constraint-row id and NOT a coefficient index.
-/// The reduced-face op reports its dependents in constraint-row space instead
-/// and therefore uses its own [`ConstraintRowDependence`] — the two must not be
-/// interchanged.
-#[derive(Clone, Copy, Debug)]
-pub struct ActiveRowDependence {
-    pub active_pos: usize,
-    pub coeff: f64,
-}
-
-/// One tight row of a REDUCED FACE expressed against its representative:
-/// `a_dep ≈ coeff · a_rep`, with the dependent named in constraint-row space.
-///
-/// Same `(A)`-strict recording rule as [`ActiveRowDependence`], different index
-/// space: `row` is the dependent's [`ConstraintRowId`] in the reduced set's own
-/// row space. The representative is identified by the index of the owning
-/// [`ReducedFace::dependence`] slot, which is aligned with
-/// [`ReducedFace::representatives`].
-#[derive(Clone, Copy, Debug)]
-pub struct ConstraintRowDependence {
-    pub row: ConstraintRowId,
-    pub coeff: f64,
-}
-
-/// The result of reducing a tight active face to a minimal independent set — the
-/// shared output of the `ConstraintSet` reduced-face op (Dense arm =
-/// `dense_reduced_face`; KhatriRaoCone / BlockDiagonal arms produce the same
-/// shape). Determinism: representatives are the lowest-flat-index row per
-/// independent direction, ascending, with no float tie-break.
-///
-/// INDEX SPACE: every id here is a [`ConstraintRowId`] in the reduced set's own
-/// constraint-row space (`0..nrows()`), addressing `values()` / `bound()` /
-/// `row_norm()`. It is NOT a coefficient index, and `ConstraintSet` exposes no
-/// row-to-β map.
-#[derive(Clone, Debug)]
-pub struct ReducedFace {
-    /// Kept independent rows — the lowest-flat-index representative per direction,
-    /// ascending. Flat id space is `0..nrows` (Dense) / `slot*n + obs` (cone) /
-    /// the concatenation of the member row spaces (block-diagonal).
-    pub representatives: Vec<ConstraintRowId>,
-    /// Per-representative parallel-dependent map, index-aligned with
-    /// `representatives`. `dependence[i]` lists the exactly-parallel dependents of
-    /// `representatives[i]` (empty when it has none); general-position dependents
-    /// are absent (dropped, re-enter on the next feasibility scan).
-    pub dependence: Vec<Vec<ConstraintRowDependence>>,
-    /// The full tight set that was reduced, ascending flat ids.
-    pub tight_rows: Vec<ConstraintRowId>,
-}
-
-/// The representative a dropped active-face row is exactly parallel to, if any
-/// (#2469).
-///
-/// "Exactly" is the arithmetic's own resolution. The row's residual after
-/// `GRAM_SCHMIDT_PASSES` projections onto the representative's unit direction
-/// must be at or below `gam_math::roundoff::gram_schmidt_residual_band` for one
-/// direction, so the row is not resolved from a multiple of the representative.
-/// The representative with the smallest residual is the candidate. Two nearly
-/// parallel representatives are told apart by their residuals, not by cosines
-/// that round to one.
-///
-/// Returns the representative's position and `coeff = dependentᵀrep / ‖rep‖²`,
-/// so `dependent ≈ coeff·rep`. A zero row has no direction, so it is parallel to
-/// nothing, and a zero representative is never a candidate.
-fn exactly_parallel_representative<'a>(
-    dependent: ArrayView1<'_, f64>,
-    representatives: impl IntoIterator<Item = ArrayView1<'a, f64>>,
-) -> Option<(usize, f64)> {
-    let dependent_norm = dependent.dot(&dependent).sqrt();
-    if !(dependent_norm.is_finite() && dependent_norm > 0.0) {
-        return None;
-    }
-    let band = gam_math::roundoff::gram_schmidt_residual_band(
-        gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-        1,
-        dependent.len(),
-        dependent_norm,
-    );
-    let mut best: Option<(usize, f64, f64)> = None;
-    for (position, representative) in representatives.into_iter().enumerate() {
-        let norm_sq = representative.dot(&representative);
-        if !(norm_sq.is_finite() && norm_sq > 0.0) {
-            continue;
-        }
-        let unit = &representative / norm_sq.sqrt();
-        let mut residual = dependent.to_owned();
-        for _ in 0..gam_math::roundoff::GRAM_SCHMIDT_PASSES {
-            let projection = residual.dot(&unit);
-            residual.scaled_add(-projection, &unit);
-        }
-        let residual_norm = residual.dot(&residual).sqrt();
-        if !residual_norm.is_finite() {
-            continue;
-        }
-        if best.is_none_or(|(_, smallest, _)| residual_norm < smallest) {
-            let coeff = dependent.dot(&representative) / norm_sq;
-            best = Some((position, residual_norm, coeff));
-        }
-    }
-    best.filter(|&(_, residual_norm, _)| residual_norm <= band)
-        .map(|(position, _, coeff)| (position, coeff))
-}
-
-/// Reduce the tight active face of a Khatri–Rao monotonicity cone to its minimal
-/// independent set — the `KhatriRaoCone` arm of the `ConstraintSet` reduced-face
-/// op (gam#2306; the Dense arm is `dense_reduced_face`).
-///
-/// A cone row `(slot, i)` has normal `e_{k} ⊗ ψ_i` (`k = coupled_rows[slot]`),
-/// so two normals' inner product is `δ_{slot,slot'}·(ψ_iᵀ ψ_{i'})`: cross-block
-/// normals are ALWAYS orthogonal and never redundant, and redundancy occurs only
-/// WITHIN a shape block among linearly dependent covariate rows `ψ_i`. The
-/// reduction therefore decomposes into independent per-block Gram–Schmidt scans
-/// over the block's tight `ψ_i` rows — never forming the `n·|coupled|` system.
-///
-/// Contract (matches the Dense arm): FULL rank cut (every dependent row is
-/// dropped from `representatives`, parallel OR general-position); the dependence
-/// map records `(A)`-strict — ONLY exactly-parallel dependents (see
-/// [`exactly_parallel_representative`]) get a [`ConstraintRowDependence`] against their
-/// single representative (`coeff = ψ_depᵀψ_rep / ‖ψ_rep‖²`, so `a_dep ≈ coeff·a_rep`);
-/// general-position drops get no entry and re-enter via the next feasibility
-/// scan. Representatives are the lowest-flat-index row per direction (ascending
-/// obs within a block), host-deterministic with no float tie-break. A row is
-/// independent when `ReorthogonalizedRowBasis` resolves its reorthogonalized
-/// residual, as in the Dense scan, so the two arms cut to the same numerical
-/// rank. Flat id is `slot*n + obs`, matching
-/// [`KhatriRaoConeConstraints::values`].
-pub(crate) fn khatri_rao_cone_reduced_face(
-    cone: &KhatriRaoConeConstraints,
-    beta: ndarray::ArrayView1<'_, f64>,
-    membership_tol: f64,
-) -> Result<ReducedFace, EstimationError> {
-    let psi = cone.factor();
-    let n = psi.nrows();
-    let coupled = cone.coupled_rows();
-    let values = cone.values(beta).map_err(|error| {
-        EstimationError::ParameterConstraintViolation(format!(
-            "Khatri-Rao cone reduced-face values: {error}"
-        ))
-    })?;
-
-    // ‖ψ_i‖ is shared across coupled slots (the same covariate factor).
-    let row_norms: Vec<f64> = (0..n)
-        .map(|i| {
-            let row = psi.row(i);
-            row.dot(&row).sqrt()
+    let mut basis = ReorthogonalizedRowBasis::new();
+    let held: Vec<usize> = (0..face.a.nrows())
+        .filter(|&row| {
+            basis.admit(forward_substitution_lower_vector(lower, face.a.row(row)).view())
         })
         .collect();
-
-    let mut representatives: Vec<ConstraintRowId> = Vec::new();
-    let mut dependence: Vec<Vec<ConstraintRowDependence>> = Vec::new();
-    let mut tight_rows: Vec<ConstraintRowId> = Vec::new();
-
-    for slot in 0..coupled.len() {
-        // Tight obs in this block, ascending. A zero-norm ψ_i is a vacuous row
-        // (0ᵀβ ≥ 0 always holds) — never a constraint direction, never a rep.
-        let mut tight_obs: Vec<usize> = Vec::new();
-        for i in 0..n {
-            let norm_i = row_norms[i];
-            if norm_i <= 0.0 {
-                continue;
-            }
-            let scaled_slack = values[slot * n + i] / norm_i;
-            if scaled_slack <= membership_tol {
-                tight_rows.push(ConstraintRowId(slot * n + i));
-                tight_obs.push(i);
-            }
+    let r = basis.triangular_factor();
+    // `R⁻ᵀ` of the held entries: the coordinates in `Q` of the shortest `y` with these row values.
+    let coordinates = |values: &Array1<f64>| {
+        forward_substitution_lower_vector(r.t(), &values.select(Axis(0), &held))
+    };
+    let add = |y: &mut Array1<f64>, coordinates: &Array1<f64>| {
+        for (direction, &coordinate) in basis.directions().iter().zip(coordinates) {
+            y.scaled_add(coordinate, direction);
         }
-        if tight_obs.is_empty() {
-            continue;
-        }
+    };
 
-        let mut ortho_basis = ReorthogonalizedRowBasis::new();
-        // Kept representatives in THIS block: (obs, index into representatives).
-        let mut kept: Vec<(usize, usize)> = Vec::new();
-        for &i in &tight_obs {
-            let psi_i = psi.row(i);
-            let flat = ConstraintRowId(slot * n + i);
-            if ortho_basis.admit(psi_i) {
-                let out_idx = representatives.len();
-                representatives.push(flat);
-                dependence.push(Vec::new());
-                kept.push((i, out_idx));
-            } else if let Some((position, coeff)) =
-                exactly_parallel_representative(psi_i, kept.iter().map(|&(rep, _)| psi.row(rep)))
-            {
-                // (A)-strict: record ONLY an exactly-parallel single-representative
-                // dependence; general-position drops carry no multiplier.
-                dependence[kept[position].1].push(ConstraintRowDependence { row: flat, coeff });
-            }
+    let target = coordinates(&face.b);
+    let mut free = whitened_rhs.clone();
+    let mut along = Array1::<f64>::zeros(held.len());
+    let mut leave_rows = |free: &mut Array1<f64>| {
+        for (direction, along) in basis.directions().iter().zip(along.iter_mut()) {
+            let part = direction.dot(&*free);
+            free.scaled_add(-part, direction);
+            *along += part;
         }
+        free.dot(&*free)
+    };
+    // Twice is enough: what a second pass halves again was the rounding of the first one, and
+    // then `f` has no part off the rows. Kept, it would be judged by its own size, which no
+    // further pass can satisfy.
+    let once = leave_rows(&mut free);
+    if leave_rows(&mut free) < 0.25 * once {
+        free.fill(0.0);
+    }
+    add(&mut free, &target);
+    let mut beta = back_substitution_lower_transpose(lower, &free);
+    // `L⁻ᵀ` carries its own rounding into the rows. What is missing on them is small, and so is
+    // the error of adding it.
+    for _ in 0..2 {
+        let mut missing = Array1::<f64>::zeros(beta.len());
+        add(&mut missing, &coordinates(&compensated_active_residual(&face.a, &face.b, &beta)));
+        beta += &back_substitution_lower_transpose(lower, &missing);
     }
 
-    Ok(ReducedFace {
-        representatives,
-        dependence,
-        tight_rows,
-    })
+    let mut multipliers = Array1::<f64>::zeros(face.a.nrows());
+    let Some(solved) = upper_triangular_back_substitution(&r, &(target - along)) else {
+        crate::bail_invalid_estim!("the multipliers of a {}-row face are not finite", held.len());
+    };
+    for (&row, &value) in held.iter().zip(&solved) {
+        multipliers[row] = value;
+    }
+    if !(array_is_finite(&beta) && array_is_finite(&multipliers)) {
+        crate::bail_invalid_estim!("the minimizer on a {}-row face is not finite", held.len());
+    }
+    Ok((beta, multipliers))
 }
 
-/// Dense arm of the reduced-face op: reduce the tight rows of an explicit
-/// `A x ≥ b` set at `beta` to a minimal independent set. Mirrors
-/// `khatri_rao_cone_reduced_face` exactly — ascending-index greedy
-/// reorthogonalized MGS through `ReorthogonalizedRowBasis` (independent when the
-/// arithmetic resolves the residual), (A)-strict parallel-only dependence
-/// ([`exactly_parallel_representative`], `coeff = a_depᵀa_rep/‖a_rep‖²`, `row` =
-/// the dependent row's flat id) — so both carriers produce the same `ReducedFace`
-/// contract. Flat id = the constraint row index. A zero-norm row is vacuous
-/// (never a direction, never a representative).
-pub(crate) fn dense_reduced_face(
-    lin: &LinearInequalityConstraints,
-    beta: ndarray::ArrayView1<'_, f64>,
-    membership_tol: f64,
-) -> Result<ReducedFace, EstimationError> {
-    let a = &lin.a;
-    let b = &lin.b;
-    let n = a.nrows();
-
-    let row_norms: Vec<f64> = (0..n)
-        .map(|i| {
-            let row = a.row(i);
-            row.dot(&row).sqrt()
-        })
-        .collect();
-
-    // The scan runs in raw row indices (they address `a` / `row_norms`); the
-    // ids are wrapped into constraint-row space once, at the return boundary.
-    let mut tight: Vec<usize> = Vec::new();
-    for i in 0..n {
-        let norm_i = row_norms[i];
-        if norm_i <= 0.0 {
-            continue;
-        }
-        let scaled_slack = (a.row(i).dot(&beta) - b[i]) / norm_i;
-        if scaled_slack <= membership_tol {
-            tight.push(i);
-        }
-    }
-
-    let mut representatives: Vec<ConstraintRowId> = Vec::new();
-    let mut dependence: Vec<Vec<ConstraintRowDependence>> = Vec::new();
-    if tight.is_empty() {
-        return Ok(ReducedFace {
-            representatives,
-            dependence,
-            tight_rows: Vec::new(),
-        });
-    }
-
-    let mut ortho_basis = ReorthogonalizedRowBasis::new();
-    // Kept representatives: (row, index into `representatives`).
-    let mut kept: Vec<(usize, usize)> = Vec::new();
-    for &i in &tight {
-        let a_i = a.row(i);
-        if ortho_basis.admit(a_i) {
-            let out_idx = representatives.len();
-            representatives.push(ConstraintRowId(i));
-            dependence.push(Vec::new());
-            kept.push((i, out_idx));
-        } else if let Some((position, coeff)) =
-            exactly_parallel_representative(a_i, kept.iter().map(|&(rep, _)| a.row(rep)))
-        {
-            // (A)-strict: record ONLY an exactly-parallel single-representative
-            // dependence; a general-position drop carries no multiplier and
-            // re-enters via the next feasibility scan.
-            dependence[kept[position].1].push(ConstraintRowDependence {
-                row: ConstraintRowId(i),
-                coeff,
-            });
-        }
-    }
-
-    Ok(ReducedFace {
-        representatives,
-        dependence,
-        tight_rows: tight.into_iter().map(ConstraintRowId).collect(),
-    })
-}
-
-/// Lift a MEMBER's constraint-row id into the JOINT block-diagonal row space.
+/// Positions of the rows that each add a direction to the rows before them.
 ///
-/// Derivation: `ConstraintSet::BlockDiagonal` stacks its members' constraint
-/// ROWS in block order — `ConstraintSet::values` writes member `m`'s values into
-/// `out[off .. off + m.nrows()]`, and `bound` / `row_norm` decode a joint row by
-/// walking the same running `nrows()` sum (`block_for_row`). So the joint id of
-/// member row `local` is `local + Σ_{earlier m} m.nrows()`, which is what
-/// `row_offset` accumulates.
-///
-/// The offset is deliberately NOT `col_start`. That is the COEFFICIENT offset,
-/// and it advances by `ncols()`. Using one for the other is only invisible while
-/// every member is square (`nrows() == ncols()`); the moment a member constrains
-/// fewer rows than it has coefficients, the two sequences diverge and the ids
-/// silently name the wrong block. Never reach β coordinates by arithmetic on
-/// these ids: `ConstraintSet` exposes no row-to-β map.
-#[inline]
-fn lift_member_row(local: ConstraintRowId, row_offset: usize) -> ConstraintRowId {
-    ConstraintRowId(local.index() + row_offset)
-}
-
-/// The shared tight-face reduction op over the `ConstraintSet` carrier union.
-/// An extension trait (not an inherent method) so the numeric reduction
-/// stays in gam-solve where the solvers consume it, keeping `gam-problem` a pure
-/// data crate. All three arms produce the same `ReducedFace` contract.
-pub trait ConstraintSetReducedFace {
-    fn reduced_face(
-        &self,
-        beta: ndarray::ArrayView1<'_, f64>,
-        membership_tol: f64,
-    ) -> Result<ReducedFace, EstimationError>;
-}
-
-impl ConstraintSetReducedFace for ConstraintSet {
-    fn reduced_face(
-        &self,
-        beta: ndarray::ArrayView1<'_, f64>,
-        membership_tol: f64,
-    ) -> Result<ReducedFace, EstimationError> {
-        match self {
-            ConstraintSet::Dense(lin) => dense_reduced_face(lin, beta, membership_tol),
-            ConstraintSet::KhatriRaoCone(cone) => {
-                khatri_rao_cone_reduced_face(cone, beta, membership_tol)
-            }
-            ConstraintSet::BlockDiagonal { blocks, .. } => {
-                // Compose per inner block. TWO independent offsets are in play and
-                // they are NOT interchangeable:
-                //   * `block.col_start` slices β — COEFFICIENT space, advancing by
-                //     each member's `ncols()`;
-                //   * `row_offset` lifts the returned ids — CONSTRAINT-ROW space,
-                //     advancing by each member's `nrows()`.
-                // They coincide only when every member is a square carrier, which
-                // is why a mixed block (a constrained sub-basis alongside
-                // unconstrained intercept/covariate columns, `nrows() < ncols()`)
-                // is the case that separates them. See `lift_member_row`.
-                let mut representatives: Vec<ConstraintRowId> = Vec::new();
-                let mut dependence: Vec<Vec<ConstraintRowDependence>> = Vec::new();
-                let mut tight_rows: Vec<ConstraintRowId> = Vec::new();
-                let mut row_offset = 0usize;
-                for block in blocks {
-                    let start = block.col_start;
-                    let end = start + block.set.ncols();
-                    let beta_block = beta.slice(ndarray::s![start..end]);
-                    let sub = block.set.reduced_face(beta_block, membership_tol)?;
-                    for r in sub.representatives {
-                        representatives.push(lift_member_row(r, row_offset));
-                    }
-                    for deps in sub.dependence {
-                        dependence.push(
-                            deps.into_iter()
-                                .map(|d| ConstraintRowDependence {
-                                    row: lift_member_row(d.row, row_offset),
-                                    coeff: d.coeff,
-                                })
-                                .collect(),
-                        );
-                    }
-                    for t in sub.tight_rows {
-                        tight_rows.push(lift_member_row(t, row_offset));
-                    }
-                    row_offset += block.set.nrows();
-                }
-                Ok(ReducedFace {
-                    representatives,
-                    dependence,
-                    tight_rows,
-                })
-            }
-        }
-    }
-}
-
-fn identity_multiplier_dependence(groups: &[Vec<usize>]) -> Vec<Vec<ActiveRowDependence>> {
-    groups
-        .iter()
-        .map(|group| {
-            group
-                .iter()
-                .copied()
-                .map(|active_pos| ActiveRowDependence {
-                    active_pos,
-                    coeff: 1.0,
-                })
-                .collect()
-        })
+/// [`ReorthogonalizedRowBasis`] decides what is resolved (#2469, #2600). The scan
+/// runs in row order with no tie-break on a float, so every machine names the same
+/// rows, where a column-pivoted QR breaks equal-norm ties by its own internals.
+pub fn independent_row_positions(rows: ArrayView2<'_, f64>) -> Vec<usize> {
+    let mut basis = ReorthogonalizedRowBasis::new();
+    (0..rows.nrows())
+        .filter(|&row| basis.admit(rows.row(row)))
         .collect()
 }
 
-pub fn rank_reduce_rows_pivoted_qr_with_dependence(
-    a: Array2<f64>,
-    b: Array1<f64>,
-    groups: Vec<Vec<usize>>,
-) -> (
-    Array2<f64>,
-    Array1<f64>,
-    Vec<Vec<usize>>,
-    Vec<Vec<ActiveRowDependence>>,
-) {
-    let k = a.nrows();
-    let p = a.ncols();
-    if k <= 1 {
-        let multiplier_dependence = identity_multiplier_dependence(&groups);
-        return (a, b, groups, multiplier_dependence);
-    }
-
-    // DETERMINISTIC, host-independent representative selection. The former faer
-    // `col_piv_qr` pivots by largest column norm; on an equal-norm tie
-    // (near-parallel / identical active rows — the degenerate-face case) faer's
-    // internal tie-break can differ across CPU arch / SIMD width / library
-    // version, which would record a host-dependent active face and re-introduce
-    // the nondeterministic cross-host certification the face feeds. Instead do a
-    // greedy ASCENDING-original-index independence scan: iterate rows in index
-    // order and keep row r iff its residual after projecting onto the orthonormal
-    // span of the already-kept rows is resolved; otherwise record it dependent.
-    // This yields the lowest-index representative per independent direction
-    // with no float-comparison tie-break.
-    //
-    // `ReorthogonalizedRowBasis` decides "resolved" (#2469). The residual must
-    // exceed the row's own Gram–Schmidt band plus `Σ_j |w_j|·β_j`, the error the
-    // kept directions carry, weighted by the row's coefficients on the kept rows.
-    // This replaced `100·ε·max(k, p)·max‖a‖`, whose 100 was not derived. Per-row
-    // positive scaling does not change the decision, and there is no absolute
-    // floor: a perfectly independent system in tiny units, e.g. A = 1e-20·I,
-    // keeps full rank rather than being dropped.
-    let mut ortho_basis = ReorthogonalizedRowBasis::new();
-    let mut kept_orig: Vec<usize> = Vec::new();
-    let mut dropped_orig: Vec<usize> = Vec::new();
-    for r in 0..k {
-        // TWO passes (`GRAM_SCHMIDT_PASSES`), and the second one is the rank
-        // decision (gam#2600).
-        //
-        // A single modified-Gram-Schmidt sweep leaves the computed residual
-        // contaminated by the accumulated loss of orthogonality in
-        // `ortho_basis`, which is `O(eps * cond(A_kept))` — NOT `O(eps)`. On an
-        // ill-conditioned face that contamination is larger than the band, so a
-        // row that is genuinely in the span of the kept rows reports a residual
-        // above the floor and is kept as "independent". The face then carries a
-        // numerically redundant row, and every consumer that factors it
-        // afterwards disagrees with this scan about the rank.
-        //
-        // Measured on #2600's `transformation_normal_held_out_pit_is_uniform`
-        // fixture: 90 reduced-face solves where the block this scan returned had
-        // `nrows = svd_rank + 1`, EVERY time — `face_rows=39, rank=38` with the
-        // retained singular values down to `3.86e-5` and the 39th at `~1e-15`,
-        // against this scan's then-tolerance `1.07e-12`. `cond(A_kept) ~ 6e4` puts
-        // the single-pass contamination at `~1.3e-11`, an order above it, which
-        // is exactly the observed miss. The physical reduced face then handed
-        // that block to an SVD that refused it as a singular affine system and
-        // ended the whole fit.
-        //
-        // Reorthogonalizing once ("twice is enough", Kahan) drops the residual
-        // error back to `O(eps)*||a_r||`, so this scan's rank and a
-        // rank-revealing factorization of the same block agree. It is the same
-        // deliberate second pass `active_constraint_tangent_geometry` already
-        // runs when it completes a null basis, for the same reason.
-        if ortho_basis.admit(a.row(r)) {
-            kept_orig.push(r);
-        } else {
-            dropped_orig.push(r);
+/// The rows of `set` tight at `beta` (scaled slack at most `membership_tol`),
+/// reduced to the first row of each independent direction. A zero row has none.
+///
+/// Ids live in the constraint-row space of `set`, which `values`, `bound` and
+/// `row_norm` share. A block-diagonal set stacks its members' rows, so a member's
+/// ids move by the rows before it, not by its coefficient offset. Rows of a
+/// Khatri-Rao cone in different slots have disjoint support, so each slot is
+/// reduced alone, on the covariate factor.
+pub fn independent_tight_rows(
+    set: &ConstraintSet,
+    beta: ArrayView1<'_, f64>,
+    membership_tol: f64,
+) -> Result<Vec<usize>, EstimationError> {
+    let reduce = |rows: ArrayView2<'_, f64>, slack: ArrayView1<'_, f64>| -> Vec<usize> {
+        let mut basis = ReorthogonalizedRowBasis::new();
+        (0..rows.nrows())
+            .filter(|&id| {
+                let row = rows.row(id);
+                let norm = row.dot(&row).sqrt();
+                norm > 0.0 && slack[id] / norm <= membership_tol && basis.admit(row)
+            })
+            .collect()
+    };
+    match set {
+        ConstraintSet::Dense(dense) => {
+            Ok(reduce(dense.a.view(), (dense.a.dot(&beta) - &dense.b).view()))
         }
-    }
-    let rank = kept_orig.len();
-    if rank >= k {
-        let multiplier_dependence = identity_multiplier_dependence(&groups);
-        return (a, b, groups, multiplier_dependence);
-    }
-    if rank == 0 {
-        log::trace!(
-            "rank-reduced active constraints from {} to 0 rows (all active rows numerically zero)",
-            k
-        );
-        return (
-            Array2::<f64>::zeros((0, p)),
-            Array1::<f64>::zeros(0),
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-
-    let mut orig_to_out = std::collections::HashMap::with_capacity(rank);
-    let mut a_out = Array2::<f64>::zeros((rank, p));
-    let mut b_out = Array1::<f64>::zeros(rank);
-    let mut groups_out: Vec<Vec<usize>> = Vec::with_capacity(rank);
-    let mut multiplier_dependence: Vec<Vec<ActiveRowDependence>> = Vec::with_capacity(rank);
-    for (out_idx, &orig_idx) in kept_orig.iter().enumerate() {
-        a_out.row_mut(out_idx).assign(&a.row(orig_idx));
-        b_out[out_idx] = b[orig_idx];
-        groups_out.push(groups[orig_idx].clone());
-        multiplier_dependence.push(
-            groups[orig_idx]
-                .iter()
-                .copied()
-                .map(|active_pos| ActiveRowDependence {
-                    active_pos,
-                    coeff: 1.0,
-                })
-                .collect(),
-        );
-        orig_to_out.insert(orig_idx, out_idx);
-    }
-
-    // (A)-strict merge, matching the shared `dense_reduced_face` /
-    // `khatri_rao_cone_reduced_face` `ReducedFace` contract. A dropped row joins
-    // a representative's group — and receives a distributed multiplier — ONLY
-    // when it is exactly PARALLEL to that representative (the same half-space up
-    // to positive scale). A GENERAL-POSITION dependent — dependent only because
-    // more normals bind than the face dimension (e.g. three normals inside a 2-D
-    // coupled block) — is dropped outright with NO group entry and NO
-    // multiplier: it re-enters the working set via the next feasibility scan and
-    // is never conflated with a different half-space's dual (#979). The former
-    // `best_positive_align` merge folded such a row into whichever kept row it
-    // was most positively aligned with, silently truncating a general-position
-    // active row out of the enforced face and pinning the wrong vertex (#2378).
-    for &dropped_idx in &dropped_orig {
-        // Only an exactly-parallel dependent is recorded
-        // ([`exactly_parallel_representative`]); a general-position drop carries
-        // no phantom distributed dual. The group (whose whole-set release the
-        // working-set loop drives) additionally requires POSITIVE parallelism —
-        // same constraint up to positive scale — so an opposing (anti-parallel)
-        // tight row is never released together with it.
-        let parallel = exactly_parallel_representative(
-            a.row(dropped_idx),
-            kept_orig.iter().map(|&kept_idx| a.row(kept_idx)),
-        );
-        if let Some((position, coeff)) = parallel {
-            let &out_idx = orig_to_out
-                .get(&kept_orig[position])
-                .expect("merge target must be a kept row");
-            for &active_pos in &groups[dropped_idx] {
-                multiplier_dependence[out_idx].push(ActiveRowDependence { active_pos, coeff });
+        ConstraintSet::KhatriRaoCone(cone) => {
+            let slack = cone
+                .values(beta)
+                .map_err(EstimationError::ParameterConstraintViolation)?
+                - cone.all_bounds();
+            let psi = cone.factor();
+            let n = psi.nrows();
+            let mut rows = Vec::new();
+            for start in (0..cone.coupled_rows().len()).map(|slot| slot * n) {
+                let slot_rows = reduce(psi.view(), slack.slice(s![start..start + n]));
+                rows.extend(slot_rows.into_iter().map(|row| start + row));
             }
-            if coeff > 0.0 {
-                groups_out[out_idx].extend_from_slice(&groups[dropped_idx]);
+            Ok(rows)
+        }
+        ConstraintSet::BlockDiagonal { blocks, .. } => {
+            let mut rows = Vec::new();
+            let mut row_offset = 0;
+            for block in blocks {
+                let columns = block.col_start..block.col_start + block.set.ncols();
+                let member =
+                    independent_tight_rows(&block.set, beta.slice(s![columns]), membership_tol)?;
+                rows.extend(member.into_iter().map(|row| row_offset + row));
+                row_offset += block.set.nrows();
             }
+            Ok(rows)
         }
     }
-
-    for group in &mut groups_out {
-        group.sort_unstable();
-        group.dedup();
-    }
-    for dependencies in &mut multiplier_dependence {
-        dependencies.sort_unstable_by_key(|dependency| dependency.active_pos);
-        dependencies.dedup_by_key(|dependency| dependency.active_pos);
-    }
-
-    let mut row_order: Vec<usize> = (0..groups_out.len()).collect();
-    row_order.sort_by_key(|&idx| groups_out[idx].first().copied().unwrap_or(usize::MAX));
-    if row_order.iter().enumerate().any(|(idx, &orig)| idx != orig) {
-        let mut a_sorted = Array2::<f64>::zeros((rank, p));
-        let mut b_sorted = Array1::<f64>::zeros(rank);
-        let mut groups_sorted = Vec::with_capacity(rank);
-        let mut dependence_sorted = Vec::with_capacity(rank);
-        for (out_idx, orig_idx) in row_order.into_iter().enumerate() {
-            a_sorted.row_mut(out_idx).assign(&a_out.row(orig_idx));
-            b_sorted[out_idx] = b_out[orig_idx];
-            groups_sorted.push(groups_out[orig_idx].clone());
-            dependence_sorted.push(multiplier_dependence[orig_idx].clone());
-        }
-        a_out = a_sorted;
-        b_out = b_sorted;
-        groups_out = groups_sorted;
-        multiplier_dependence = dependence_sorted;
-    }
-
-    if rank < k {
-        log::trace!(
-            "rank-reduced active constraints from {} to {} rows (rank deficiency {})",
-            k,
-            rank,
-            k - rank
-        );
-    }
-
-    (a_out, b_out, groups_out, multiplier_dependence)
 }
 
 // ============================================================================
 // Operator constraint geometry and finite dual projection
 //
 // The factored Khatri-Rao monotonicity cone has `n · p_shape` rows over
-// `p_resp · p_cov` coefficients; its dense materialization is gigabytes while
-// every operation the primal active-set method performs factors through the
-// `n × p_cov` covariate design. Every full-row-set sweep (activation scan,
-// ratio test, violation gate) runs on batched constraint values, never on
-// explicit rows. Strict quadratic entry points for both Dense and factored
-// carriers use the finite dual metric projection below; the primal loop remains
-// only for the operator strict-interior construction that permits a feasible
-// tangent chord.
+// `p_resp · p_cov` coefficients, and its dense form is gigabytes. Every sweep over
+// all rows runs on batched constraint values through the `n × p_cov` covariate
+// design; only the rows of a working face are ever gathered.
 // ============================================================================
 
 /// Batched full-row-set geometry for a [`ConstraintSet`].
@@ -2436,63 +1279,23 @@ impl<'a> ConstraintSetOps<'a> {
     }
 }
 
-/// Add every geometrically independent violated separator available at one
-/// operator iterate, in descending scaled-violation order.
+/// Add every geometrically independent violated separator available at one operator iterate, in
+/// descending scaled-violation order.
 ///
-/// A factored cone can expose `m ≫ p` violated observation rows after a
-/// globalized Newton step leaves the previous endpoint face. Adding one row
-/// and re-solving the conditioned `p`-dimensional KKT system after every
-/// separator makes face discovery cost `O(p)` dense factorizations. The #979
-/// CTN witness had `m=24_000`, `p=144`, and only 24 point-tight warm rows; that
-/// serial path spent the remainder of a 300-second command inside one metric
-/// projection.
-///
-/// This routine performs one full value scan (already required by the primal
-/// gate), orders candidates by their geometric violation, and streams their
-/// unit normals in coefficient-sized chunks. Modified Gram--Schmidt extends
-/// the current active normal basis until no coefficient-space direction
-/// remains or the rank reaches `p`. At most `p` dense rows are retained and no
-/// `m × p` matrix is materialized.
+/// A factored cone can expose `m ≫ p` violated observation rows after a globalized Newton step
+/// leaves the previous endpoint face; adding one row per solve would cost `O(p)` dense
+/// factorizations (#979). This takes the violated rows of the caller's scan, worst first, and
+/// streams their unit normals in coefficient-sized chunks. Modified Gram--Schmidt extends the
+/// current active normal basis until no coefficient-space direction remains or the rank reaches
+/// `p`. At most `p` dense rows are retained and no `m × p` matrix is materialized.
 fn independent_violated_operator_rows(
     ops: &ConstraintSetOps<'_>,
-    values: &Array1<f64>,
     active: &[usize],
-    is_active: &[bool],
-    banned: &[bool],
+    violated: &[ViolatedConstraintRow],
     max_new: usize,
 ) -> Result<Vec<usize>, EstimationError> {
     let p = ops.set.ncols();
     if max_new == 0 {
-        return Ok(Vec::new());
-    }
-    if values.len() != ops.nrows() || is_active.len() != ops.nrows() || banned.len() != ops.nrows()
-    {
-        crate::bail_invalid_estim!(
-            "operator batch-separation dimension mismatch: values={}, active_mask={}, \
-             banned_mask={}, constraints={}",
-            values.len(),
-            is_active.len(),
-            banned.len(),
-            ops.nrows(),
-        );
-    }
-
-    let mut candidates = Vec::<(usize, f64)>::new();
-    for row in 0..ops.nrows() {
-        if is_active[row] || banned[row] || ops.norms[row] <= 0.0 {
-            continue;
-        }
-        let violation = (-ops.scaled_slack(values, row)).max(0.0);
-        if violation > ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-            candidates.push((row, violation));
-        }
-    }
-    candidates.sort_unstable_by(|(left_row, left_violation), (right_row, right_violation)| {
-        right_violation
-            .total_cmp(left_violation)
-            .then_with(|| left_row.cmp(right_row))
-    });
-    if candidates.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -2509,8 +1312,8 @@ fn independent_violated_operator_rows(
 
     let chunk_size = p.max(32);
     let mut selected = Vec::with_capacity(max_new.min(p.saturating_sub(basis.len())));
-    for chunk in candidates.chunks(chunk_size) {
-        let chunk_ids = chunk.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+    for chunk in violated.chunks(chunk_size) {
+        let chunk_ids = chunk.iter().map(|entry| entry.row).collect::<Vec<_>>();
         let gathered = ops.gather_unit_rows(&chunk_ids)?;
         for (position, &row) in chunk_ids.iter().enumerate() {
             if basis.admit(gathered.a.row(position)) {
@@ -2592,115 +1395,73 @@ pub fn project_stationarity_residual_on_constraint_set(
     if beta.len() != p || set.ncols() != p {
         return None;
     }
-    match set {
+    // The projection is Euclidean, so pieces over disjoint columns project on their
+    // own, each at its own small size, and columns outside every piece keep their
+    // residual. `(first column, first row, piece)`:
+    let pieces: Vec<(usize, usize, Cow<'_, ConstraintSet>)> = match set {
         ConstraintSet::KhatriRaoCone(cone) if cone.p_left() != 1 || cone.coupled_rows() != &[0] => {
-            // Each coupled response row occupies a disjoint `p_cov` slice,
-            // and the projection Hessian is identity. The global projection is
-            // therefore the exact direct sum of small row projections. Solving
-            // all response rows in one `p_left*p_cov` KKT system needlessly
-            // pays cubic global algebra at the all-tight CTN vertex.
-            let p_cov = cone.factor().ncols();
-            let n = cone.factor().nrows();
-            let mut projected = residual.clone();
-            let mut active = Vec::new();
+            let (n, p_cov) = cone.factor().dim();
+            let mut slots = Vec::with_capacity(cone.coupled_rows().len());
             for (slot, &coefficient_row) in cone.coupled_rows().iter().enumerate() {
-                let start = coefficient_row * p_cov;
-                let end = start + p_cov;
-                let local_residual = residual.slice(s![start..end]).to_owned();
-                let local_beta = beta.slice(s![start..end]).to_owned();
-                let local_set = ConstraintSet::KhatriRaoCone(cone.single_coupled_slot(slot).ok()?);
-                let row_start = slot * n;
-                let row_end = row_start + n;
-                let local_seed: Vec<usize> = seed_active
-                    .iter()
-                    .copied()
-                    .filter(|&row| row >= row_start && row < row_end)
-                    .map(|row| row - row_start)
-                    .collect();
-                let (local_projected, local_active) =
-                    project_stationarity_residual_on_constraint_set(
-                        &local_residual,
-                        &local_beta,
-                        &local_set,
-                        &local_seed,
-                    )?;
-                projected.slice_mut(s![start..end]).assign(&local_projected);
-                active.extend(local_active.into_iter().map(|row| row_start + row));
+                let piece = ConstraintSet::KhatriRaoCone(cone.single_coupled_slot(slot).ok()?);
+                slots.push((coefficient_row * p_cov, slot * n, Cow::Owned(piece)));
             }
-            Some((projected, active))
+            slots
         }
         ConstraintSet::BlockDiagonal { blocks, .. } => {
-            // The same direct-sum identity applies to explicitly placed blocks;
-            // columns outside all blocks are unconstrained and retain their
-            // original residual components.
-            let mut projected = residual.clone();
-            let mut active = Vec::new();
-            let mut row_offset = 0usize;
-            for block in blocks {
-                let width = block.set.ncols();
-                let start = block.col_start;
-                let end = start + width;
-                let local_residual = residual.slice(s![start..end]).to_owned();
-                let local_beta = beta.slice(s![start..end]).to_owned();
-                let row_end = row_offset + block.set.nrows();
-                let local_seed: Vec<usize> = seed_active
-                    .iter()
-                    .copied()
-                    .filter(|&row| row >= row_offset && row < row_end)
-                    .map(|row| row - row_offset)
-                    .collect();
-                let (local_projected, local_active) =
-                    project_stationarity_residual_on_constraint_set(
-                        &local_residual,
-                        &local_beta,
-                        &block.set,
-                        &local_seed,
-                    )?;
-                projected.slice_mut(s![start..end]).assign(&local_projected);
-                active.extend(local_active.into_iter().map(|row| row_offset + row));
-                row_offset = row_end;
+            let mut first_row = 0;
+            blocks
+                .iter()
+                .map(|block| {
+                    let piece = (block.col_start, first_row, Cow::Borrowed(&block.set));
+                    first_row += block.set.nrows();
+                    piece
+                })
+                .collect()
+        }
+        _ => {
+            let ops = ConstraintSetOps::tangent_face(set, beta).ok()?;
+            let (multipliers, projected) = nonnegative_cone_projection_by_rows(
+                &ops.norms,
+                residual,
+                |candidate| ops.values(candidate).ok(),
+                |rows| ops.set.gather_rows(rows).ok().map(|gathered| gathered.a),
+            )?;
+            let mut active: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
+            for &row in seed_active {
+                if row < ops.nrows() && ops.norms[row] > 0.0 && !active.contains(&row) {
+                    active.push(row);
+                }
             }
-            Some((projected, active))
+            return Some((projected, active));
         }
-        _ => project_stationarity_residual_on_constraint_set_undivided(
-            residual,
-            beta,
-            set,
-            seed_active,
-        ),
-    }
-}
-
-fn project_stationarity_residual_on_constraint_set_undivided(
-    residual: &Array1<f64>,
-    beta: &Array1<f64>,
-    set: &ConstraintSet,
-    seed_active: &[usize],
-) -> Option<(Array1<f64>, Vec<usize>)> {
-    let ops = ConstraintSetOps::tangent_face(set, beta).ok()?;
-    let (multipliers, projected) = nonnegative_cone_projection_by_rows(
-        &ops.norms,
-        residual,
-        |candidate| ops.values(candidate).ok(),
-        |rows| ops.set.gather_rows(rows).ok().map(|gathered| gathered.a),
-    )?;
-    let mut active: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
-    for &row in seed_active {
-        if row < ops.nrows() && ops.norms[row] > 0.0 && !active.contains(&row) {
-            active.push(row);
-        }
+    };
+    let mut projected = residual.clone();
+    let mut active = Vec::new();
+    for (first_column, first_row, piece) in pieces {
+        let columns = first_column..first_column + piece.ncols();
+        let rows = first_row..first_row + piece.nrows();
+        let seed: Vec<usize> = seed_active
+            .iter()
+            .filter(|&row| rows.contains(row))
+            .map(|row| row - first_row)
+            .collect();
+        let (piece_projected, piece_active) = project_stationarity_residual_on_constraint_set(
+            &residual.slice(s![columns.clone()]).to_owned(),
+            &beta.slice(s![columns.clone()]).to_owned(),
+            &piece,
+            &seed,
+        )?;
+        projected.slice_mut(s![columns]).assign(&piece_projected);
+        active.extend(piece_active.into_iter().map(|row| first_row + row));
     }
     Some((projected, active))
 }
 
-/// Strictly-interior projection onto a [`ConstraintSet`]: the operator
-/// analogue of [`project_point_strictly_into_feasible_cone`]. Dense sets
-/// delegate to the dense projection (including its anti-parallel equality
-/// lift); the factored cone is homogeneous and one-sided, so the projection
-/// is a single identity-Hessian QP against the margin-shifted rows. The QP uses
-/// the same finite dual active-set solver as production metric projection:
-/// coefficient dimension bounds its dense work, while carrier row count enters
-/// only through operator scans.
+/// Strictly-interior projection onto a [`ConstraintSet`]:
+/// [`project_point_strictly_into_feasible_cone`] for dense rows, and the same
+/// quadratic program on the shifted operator rows otherwise. Those are homogeneous
+/// and one-sided, so every row keeps the full margin.
 ///
 /// A refusal is a typed [`EstimationError::ParameterConstraintViolation`]
 /// naming the failing condition (dimension mismatch, non-finite iterate, or
@@ -2713,9 +1474,6 @@ pub fn project_point_strictly_into_feasible_constraint_set(
 ) -> Result<Array1<f64>, EstimationError> {
     match set {
         ConstraintSet::Dense(dense) => {
-            // The dense arm keeps its `Option` contract (it has other callers);
-            // its refusal is retyped here so this seam carries a diagnostic
-            // rather than a bare `None`.
             project_point_strictly_into_feasible_cone(point, dense).ok_or_else(|| {
                 EstimationError::ParameterConstraintViolation(
                     "dense strict-interior projection could not certify a feasible point"
@@ -2733,14 +1491,6 @@ pub fn project_point_strictly_into_feasible_constraint_set(
             }
             let ops = ConstraintSetOps::new(set, ACTIVE_SET_INTERIOR_SEED_MARGIN)?;
             let identity = Array2::<f64>::eye(p);
-            // min ½‖β − point‖² ⇒ Hessian = I and rhs = point. This is the
-            // same strictly convex operator projection solved by the finite
-            // Goldfarb--Idnani dual path below, not the retired primal add/drop
-            // direction loop. The latter bounded work by the carrier's row
-            // count; a tiny roundoff repair on the 320k-row CTN cone could
-            // therefore spend the entire command budget enumerating row ids.
-            // Here the face rank and transition bounds depend only on p, and m
-            // contributes only full operator scans.
             let factor = identity.cholesky(Side::Lower).map_err(|error| {
                 EstimationError::InvalidInput(format!(
                     "strict-interior identity metric could not be factored: {error}"
@@ -2759,11 +1509,8 @@ pub fn project_point_strictly_into_feasible_constraint_set(
                     "strict-interior projection produced a non-finite iterate".to_string(),
                 ));
             }
-            // Certify against the ORIGINAL (unshifted) rows with what the dual
-            // projection guarantees on the shifted ones, mirroring the dense
-            // projection's exit contract: a scaled violation of at most
-            // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, so every row keeps
-            // `margin − tol` of its clearance (#2469).
+            // The solver leaves each shifted row violated by at most
+            // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, so a row keeps the rest of its margin.
             let unshifted = ConstraintSetOps::new(set, 0.0)?;
             let values = unshifted.values(&beta)?;
             let clearance = ACTIVE_SET_INTERIOR_SEED_MARGIN - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
@@ -2784,36 +1531,19 @@ pub fn project_point_strictly_into_feasible_constraint_set(
     }
 }
 
-/// Re-solve one discovered passive face in the original metric.
+/// Project `point` onto the feasible polyhedron of `set` in the diagonal metric `metric_diag`
+/// (the Euclidean metric when `None`), landing ON the face that binds, and return the rows that
+/// bind there.
 ///
-/// The terminal KKT contract admits multipliers down to
-/// `-ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL`; the transition rule must use that
-/// same numerical cone. Treating every roundoff-sized negative multiplier as a
-/// leaving pivot makes a degenerate face alternate between equivalent bases
-/// that the eventual certificate would accept. Materially negative rows leave
-/// one at a time in Bland order (lowest constraint id), so the conditioned
-/// phase has a deterministic anti-cycling pivot rule.
-/// Project `point` onto the feasible polyhedron of `set` in the diagonal metric
-/// `metric_diag` (the Euclidean metric when `None`), landing ON the face that
-/// binds, and return the rows that bind there.
+/// This is the projection of a trial step.
+/// [`project_point_strictly_into_feasible_constraint_set`] retreats
+/// `ACTIVE_SET_INTERIOR_SEED_MARGIN` into the interior to seed a solve; applied to a trial step
+/// it would move the iterate off the row that clipped it, so the accepted face would stay empty
+/// and the next step be clipped on the same row again (gam#2695, gam#2714).
 ///
-/// This is the projection an active-set step loop needs, and it is not
-/// [`project_point_strictly_into_feasible_constraint_set`]. That one retreats
-/// `ACTIVE_SET_INTERIOR_SEED_MARGIN` into the interior and exists to SEED a
-/// solve away from every face. Applied to a trial step it moves the iterate
-/// off the very row that clipped it, so the row is never tight at the accepted
-/// point, the accepted face stays empty, the reduced-face Newton never runs, and
-/// the next ambient trust step is clipped on the same row again. Measured on
-/// the survival location-scale 1569 witness (gam#2695, gam#2714): one time-block
-/// row held the walk for sixty cycles, the iterate shuttling between scaled
-/// slack `1e-8` and `1e-6` with accepted steps of `1e-22` while the QP already
-/// listed that row as active.
-///
-/// The metric projection is the same strictly convex QP the constrained Newton
-/// step itself solves (`½‖β − point‖²_D` subject to the rows), so its answer
-/// carries the binding rows exactly and at the solver's own face tolerance —
-/// there is no margin to choose. `warm_active_set` seeds the dual active set;
-/// rows in it that are not tight at `point` are ignored.
+/// It is the same strictly convex QP the constrained Newton step solves (`½‖β − point‖²_D`
+/// subject to the rows), so it has no margin to choose. `warm_active_set` seeds the dual active
+/// set; rows in it that are not tight at `point` are ignored.
 pub fn project_point_onto_constraint_set_in_metric(
     point: &Array1<f64>,
     metric_diag: Option<&Array1<f64>>,
@@ -2847,41 +1577,35 @@ pub fn project_point_onto_constraint_set_in_metric(
     solve_quadratic_with_constraint_set(&hessian, &rhs, point, set, warm_active_set)
 }
 
+/// Re-derive the face's minimizer without the drift of the walk's steps, releasing rows whose
+/// multiplier comes out negative.
+///
+/// The dual walk hands over nonnegative multipliers, so a negative one is the
+/// difference between two roundings of the same number. Where the released row
+/// is then violated and comes back, the same rounding would release it again
+/// without end: a row in `released` is therefore kept, and the caller's
+/// certificate judges its multiplier at the gradient's scale.
 fn refine_operator_metric_face(
-    hessian: &Array2<f64>,
-    rhs: &Array1<f64>,
+    lower: ArrayView2<'_, f64>,
+    whitened_rhs: &Array1<f64>,
     unconstrained: &Array1<f64>,
     ops: &ConstraintSetOps<'_>,
     active: &mut Vec<usize>,
     is_active: &mut [bool],
+    released: &mut [bool],
     transitions: &mut usize,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     loop {
         if active.is_empty() {
             return Ok((unconstrained.clone(), Array1::zeros(0)));
         }
-        let rows = ops.gather_unit_rows(active)?;
-        // Solve for the absolute endpoint, not a correction to the free point.
-        // The correction is routinely the negation of an O(1) free point while
-        // the constrained endpoint is O(eps) or smaller. Forming
-        // `unconstrained + correction` then loses absolute digits to
-        // cancellation that no subsequent face solve can recover, and an
-        // active row can drift by O(eps) even though its endpoint-scale
-        // representable residual is O(eps²). The original quadratic is
-        //
-        //     1/2 beta' H beta - rhs' beta,
-        //
-        // so solving it directly with `A beta = b` is algebraically identical
-        // and preserves the endpoint's own scale.
-        let objective_gradient = -rhs;
-        let (candidate, system_multipliers) =
-            solve_kkt_direction(hessian, &objective_gradient, &rows.a, Some(&rows.b))?;
-        let refined_multipliers = -system_multipliers;
+        let (candidate, refined_multipliers) =
+            solve_on_face(lower, whitened_rhs, &ops.gather_unit_rows(active)?)?;
         let leaving_position = refined_multipliers
             .iter()
             .enumerate()
-            .filter(|(_, value)| {
-                !value.is_finite() || **value < -ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL
+            .filter(|(position, value)| {
+                **value < -ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL && !released[active[*position]]
             })
             .min_by_key(|(position, _)| active[*position])
             .map(|(position, _)| position);
@@ -2890,6 +1614,7 @@ fn refine_operator_metric_face(
         };
         let leaving_row = active.remove(leaving_position);
         is_active[leaving_row] = false;
+        released[leaving_row] = true;
         *transitions += 1;
     }
 }
@@ -2963,6 +1688,7 @@ struct ViolatedConstraintRow {
 /// mistaken for an all-row certificate (#979).
 struct OperatorViolationScan {
     worst: ViolatedConstraintRow,
+    /// Worst first, ties by row id.
     inactive: Vec<ViolatedConstraintRow>,
 }
 
@@ -3010,6 +1736,12 @@ fn scan_operator_violations(
             inactive.push(ViolatedConstraintRow { row, violation });
         }
     }
+    inactive.sort_unstable_by(|left, right| {
+        right
+            .violation
+            .total_cmp(&left.violation)
+            .then_with(|| left.row.cmp(&right.row))
+    });
     Ok(OperatorViolationScan {
         worst: ViolatedConstraintRow {
             row: worst_row,
@@ -3019,64 +1751,10 @@ fn scan_operator_violations(
     })
 }
 
-/// Goldfarb--Idnani dual active-set solve of the strictly convex operator
-/// metric projection
-///
-/// ```text
-/// minimize  ½ βᵀHβ − rhsᵀβ    subject to   Aβ ≥ b,   H ≻ 0.
-/// ```
-///
-/// # Why this algorithm and not an add/drop primal face iteration
-///
-/// The predecessor solved the equality-constrained subproblem on a working
-/// face, added violated rows, dropped negative-multiplier rows, and repeated.
-/// That iteration has **no monotone merit function**: nothing forbids it from
-/// returning to a face it has already left, so its only termination argument was
-/// an exact-state memo plus a temporary ban set — and on a degenerate face
-/// (`m ≫ p` with many parallel rows, exactly the shape-constrained
-/// transformation carriers this solver exists for) it duly cycled and refused
-/// (#2432: 565 / 390 / 210 / 70 dual transitions across three shapes).
-///
-/// The dual method removes that failure mode *structurally*:
-///
-/// * between separators, `(β, μ)` is the exact minimizer subject to the active
-///   rows held as EQUALITIES, with `μ ≥ 0`; during a separator pivot, its
-///   cumulative pending multiplier is part of that same primal/dual
-///   representation until the row is fully admitted;
-/// * an entering row is closed by a step `t = min(t₁, t₂)` along
-///   `z = H⁻¹(n_p − Nᵀr)`, where `t₂` reaches that row's boundary and `t₁` is the
-///   largest step keeping every multiplier nonnegative;
-/// * a **full** step (`t = t₂ > 0`) strictly increases the dual objective, so no
-///   active set can ever be revisited;
-/// * a **partial** step (`t = t₁ < t₂`) drops exactly one row and keeps the same
-///   entering row, so at most `|A| ≤ p` of them can occur consecutively without
-///   an intervening strict increase.
-///
-/// Together those are a finite-termination proof that does not assume
-/// non-degeneracy: no anti-cycling rule, no ban set and no state memo is needed,
-/// because a cycle is not representable. Linear independence of the active
-/// normals is maintained rather than assumed — a row dependent on the face
-/// (`‖z_w‖ ≈ 0`) can only be admitted after a dual drop makes room for it, and
-/// if no drop is available the feasible set is empty and the solve refuses with
-/// that diagnosis instead of grinding.
-///
-/// # Operator-native cost
-///
-/// Full constraint scans (`ops.values`) happen only when the candidate queue
-/// empties; an individual entering row costs one single-row gather plus an
-/// `O(p·k²)` face factorization with `k ≤ p`. Observation-row cardinality
-/// therefore affects linear scans only, never the size or number of dense
-/// systems — the #979 property, preserved. The caller's warm active set and the
-/// batched independent-separator scan feed the queue as *ordering hints only*:
-/// the returned minimizer is a function of `(H, rhs, A, b)` alone, so warm-start
-/// history can change how fast this solve runs but never what it returns.
-/// The two dual KKT channels of the metric projection, judged in the same
-/// units as its stationarity channel: relative to `gradient_scale`, the
-/// natural scale of the gradient (`exceeds_at_gradient_scale`). The
-/// multipliers solve `g − A_Aᵀμ = 0` on unit rows, so they carry the
-/// gradient's scale and so does `|μ·slack|`; an absolute bar refused every
-/// high-λ seed of the survival location-scale fits at `|μ·slack| ≈ 1e-6` from
-/// a `1e-15` roundoff slack under `‖g‖∞ ≈ 2e9` (gam#2695, gam#2714).
+/// The two dual KKT channels of the metric projection, judged in the same units as its
+/// stationarity channel: relative to `gradient_scale`, the natural scale of the gradient
+/// (`exceeds_at_gradient_scale`). The multipliers solve `g − A_Aᵀμ = 0` on unit rows, so they
+/// carry the gradient's scale and so does `|μ·slack|` (gam#2695, gam#2714).
 pub(crate) fn kkt_dual_channel_violations(
     dual_violation: f64,
     complementarity: f64,
@@ -3096,20 +1774,15 @@ pub(crate) fn kkt_dual_channel_violations(
     )
 }
 
-/// Whether a gradient-unit KKT residual (stationarity `‖g − Aᵀλ‖∞`, a negative
-/// multiplier, or `|λ·slack|`) exceeds `tolerance` relative to `gradient_scale`,
-/// the natural scale of the gradient: the magnitude of the operands whose
-/// cancellation forms it ([`ConstraintKktDiagnostics::gradient_scale`]).
+/// Whether a gradient-unit KKT residual (stationarity `‖g − Aᵀλ‖∞`, a negative multiplier, or
+/// `|λ·slack|`) exceeds `tolerance` relative to `gradient_scale`, the magnitude of the operands
+/// whose cancellation forms the gradient ([`ConstraintKktDiagnostics::gradient_scale`]).
 ///
-/// All three channels carry the gradient's units: rescaling the objective by
-/// `c` (a response rescale `y → c·y` does, by `c` or `c²`) scales the operands,
-/// `g`, `λ` and therefore every one of these residuals by `c` while leaving the
-/// constrained minimizer unchanged. The verdict is the ratio alone, so it is
-/// the same at every such `c`; an absolute branch or a floor on the scale
-/// would give a unit-dependent verdict for any objective whose scale crosses
-/// it. This is the one contract the inner active-set solver and the outer REML
-/// startup gate both judge by, so a point the solver certifies is never one
-/// the gate then refuses. A non-finite residual or scale is never within
+/// Rescaling the objective by `c` scales the operands, `g`, `λ` and every one of these
+/// residuals by `c` and leaves the constrained minimizer unchanged, so only the ratio gives the
+/// same verdict at every `c`; an absolute branch or a floor on the scale would not. The inner
+/// active-set solver and the outer REML startup gate both judge by this, so a point the solver
+/// certifies is never one the gate refuses. A non-finite residual or scale is never within
 /// tolerance.
 pub(crate) fn exceeds_at_gradient_scale(
     residual: f64,
@@ -3131,30 +1804,23 @@ struct StationarityRoundoff {
     floor: f64,
 }
 
-/// Componentwise roundoff floor of the stationarity residual
-/// `r = H·β − rhs − A_Aᵀμ`, and how far `r` rises above it.
+/// Componentwise roundoff floor of the stationarity residual `r = H·β − rhs − A_Aᵀμ`, and how
+/// far `r` rises above it.
 ///
-/// Every `r_i` is a cancellation: `(Hβ)_i`, `rhs_i` and `(A_Aᵀμ)_i` are each as
-/// large as the products that form them while their sum is meant to vanish. The
-/// Wilkinson bound of `gam_linalg::roundoff` limits what the evaluation of `r_i`
-/// can deliver to
+/// Every `r_i` is a cancellation: `(Hβ)_i`, `rhs_i` and `(A_Aᵀμ)_i` are each as large as the
+/// products that form them while their sum is meant to vanish. The Wilkinson bound of
+/// `gam_linalg::roundoff` limits what the evaluation of `r_i` can deliver to
 ///
 /// `floor_i = γ_k · (Σ_j |H_ij β_j| + |rhs_i| + Σ_k |A_ki μ_k|)`,
 ///
-/// with `k = accumulation_depth`, the deepest rounding path the caller's
-/// evaluation of `r` actually took. This is the Oettli–Prager componentwise
-/// backward-error scale of the stationarity equation, and it also covers `β`'s
-/// own representability: one unit in the last place of `β_j` moves `r_i` by
-/// `|H_ij|·ulp(β_j) ≤ 2u·|H_ij β_j|`.
+/// with `k = accumulation_depth`, the deepest rounding path the caller's evaluation of `r`
+/// took. This is the Oettli–Prager componentwise backward-error scale of the stationarity
+/// equation, and it also covers `β`'s own representability: one unit in the last place of `β_j`
+/// moves `r_i` by `|H_ij|·ulp(β_j) ≤ 2u·|H_ij β_j|`.
 ///
-/// The solve-scale term `‖H_i‖₁·‖β‖∞` that `certify_active_equalities` adds is
-/// deliberately absent, because it is not componentwise. On the survival
-/// location-scale QP of #1561 the time block's first coefficient carries
-/// `H_00 = 4.289375e23` against `‖β‖∞ = 1.62`, so that term measured `6.96e23`
-/// and would have certified any residual up to about `1.8e9`. The refused
-/// residual there was `r_0 = −9.765625e-4 = −2⁻¹⁰`, exactly one unit in the last
-/// place of `(Hβ)_0 ≈ rhs_0 ≈ 5.566932e12`, against `floor_0 ≈ 2.8e-2`; a
-/// `2e-16` refinement of `β` moved it between that one unit and `1.5e-8`.
+/// The solve-scale term `‖H_i‖₁·‖β‖∞` that `certify_active_equalities` adds is deliberately
+/// absent, because it is not componentwise: with one Hessian entry of `4e23` it would certify
+/// any residual up to about `2e9` (#1561).
 fn stationarity_roundoff_excess(
     hessian: &Array2<f64>,
     rhs: &Array1<f64>,
@@ -3201,6 +1867,38 @@ fn stationarity_roundoff_excess(
     worst
 }
 
+/// Goldfarb--Idnani dual active-set solve of the strictly convex operator metric projection
+///
+/// ```text
+/// minimize  ½ βᵀHβ − rhsᵀβ    subject to   Aβ ≥ b,   H ≻ 0.
+/// ```
+///
+/// # Termination
+///
+/// * Between separators, `(β, μ)` is the exact minimizer subject to the active rows held as
+///   EQUALITIES, with `μ ≥ 0`; during a separator pivot, its cumulative pending multiplier is
+///   part of that same primal/dual representation until the row is fully admitted.
+/// * An entering row is closed by a step `t = min(t₁, t₂)` along `z = H⁻¹(n_p − Nᵀr)`, where
+///   `t₂` reaches that row's boundary and `t₁` is the largest step keeping every multiplier
+///   nonnegative.
+/// * A **full** step (`t = t₂ > 0`) strictly increases the dual objective, so no active set can
+///   ever be revisited.
+/// * A **partial** step (`t = t₁ < t₂`) drops exactly one row and keeps the same entering row,
+///   so at most `|A| ≤ p` of them can occur consecutively without an intervening strict increase.
+///
+/// So no cycle is possible, degenerate faces included, and no anti-cycling rule is needed
+/// (#2432). Linear independence of the active normals is maintained rather than assumed: a row
+/// dependent on the face (`‖z_w‖ ≈ 0`) can only be admitted after a dual drop makes room for
+/// it, and if no drop is available the feasible set is empty and the solve refuses with that
+/// diagnosis.
+///
+/// # Operator-native cost
+///
+/// Full constraint scans (`ops.values`) happen only when the candidate queue empties; an
+/// individual entering row costs one single-row gather plus an `O(p·k²)` face factorization
+/// with `k ≤ p`. Observation-row cardinality therefore affects linear scans only (#979). The
+/// caller's warm active set and the batched independent-separator scan feed the queue as
+/// *ordering hints only*: the returned minimizer is a function of `(H, rhs, A, b)` alone.
 fn solve_operator_metric_projection_dual_active_set(
     hessian: &Array2<f64>,
     rhs: &Array1<f64>,
@@ -3216,10 +1914,12 @@ fn solve_operator_metric_projection_dual_active_set(
     let p = unconstrained.len();
     let m = ops.nrows();
     let lower = factor.lower_triangular();
+    let whitened_rhs = forward_substitution_lower_vector(lower.view(), rhs);
 
     let mut beta = unconstrained.clone();
     let mut active = Vec::<usize>::new();
     let mut is_active = vec![false; m];
+    let mut released = vec![false; m];
     // Whitened active normals `L⁻¹n_i`, index-parallel to `active`.
     let mut whitened_active = Vec::<Array1<f64>>::new();
     let mut multipliers = Vec::<f64>::new();
@@ -3262,10 +1962,7 @@ fn solve_operator_metric_projection_dual_active_set(
                          {max_refills} separator scans with {} rows still violated \
                          (worst {:.3e})",
                         scan.inactive.len(),
-                        scan.inactive
-                            .iter()
-                            .map(|entry| entry.violation)
-                            .fold(0.0_f64, f64::max),
+                        scan.inactive[0].violation,
                     )));
                 }
                 // Prefer a batch of mutually independent separators: each is
@@ -3273,25 +1970,15 @@ fn solve_operator_metric_projection_dual_active_set(
                 // a whole face. When the face already spans every violated normal
                 // the batch is empty and plain most-violated order is queued —
                 // those rows are dependent, and the dual drop rule makes room.
-                let no_bans = vec![false; m];
                 let batch = independent_violated_operator_rows(
                     ops,
-                    &values,
                     &active,
-                    &is_active,
-                    &no_bans,
+                    &scan.inactive,
                     p.saturating_sub(active.len()),
                 )?;
                 if batch.is_empty() {
-                    let mut ordered = scan.inactive;
-                    ordered.sort_unstable_by(|left, right| {
-                        right
-                            .violation
-                            .total_cmp(&left.violation)
-                            .then_with(|| left.row.cmp(&right.row))
-                    });
                     queue.extend(
-                        ordered
+                        scan.inactive
                             .iter()
                             .take(p.saturating_add(8))
                             .map(|entry| entry.row),
@@ -3316,16 +2003,14 @@ fn solve_operator_metric_projection_dual_active_set(
                 );
             }
 
-            // Inner dual loop: hold `entering` fixed and take dual steps until it
-            // is admitted (full step) or proven inadmissible (no drop available).
+            // Inner dual loop: hold `entering` fixed and take dual steps until it is admitted
+            // (full step) or proven inadmissible (no drop available).
             //
-            // A partial step already adds a positive multiplier for `entering`
-            // to the primal representation while releasing one old row. The
-            // separator must therefore remain pending across every partial
-            // drop, even if its remaining violation falls inside the public
-            // primal tolerance. Abandoning it there leaves `beta` carrying an
-            // unrecorded normal component; terminal face conditioning erases
-            // that component and recreates the same violation (#979).
+            // A partial step already adds a positive multiplier for `entering` to the primal
+            // representation while releasing one old row, so the separator stays pending across
+            // every partial drop, even if its remaining violation falls inside the public
+            // primal tolerance: abandoned there, `beta` would carry an unrecorded normal
+            // component (#979).
             let mut remaining_violation = bound - normal.dot(&beta);
             if remaining_violation <= ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
                 // The iterate moved since this row was queued; no dual step
@@ -3459,26 +2144,26 @@ fn solve_operator_metric_projection_dual_active_set(
         }
 
         // Terminal conditioning. Every dual step preserved `Nβ = b_N` in exact
-        // arithmetic, so re-deriving the endpoint from the face's KKT system in
-        // the ORIGINAL metric changes nothing mathematically — it removes only
-        // the drift accumulated along the step path, which is exactly what an
-        // absolute feasibility certificate stated in un-whitened row units
+        // arithmetic, so solving the face once more changes nothing mathematically —
+        // it removes only the drift accumulated along the step path, which is exactly
+        // what an absolute feasibility certificate stated in un-whitened row units
         // measures. The refinement also releases any multiplier that
         // conditioning pushed materially negative; a release re-enters the dual
         // iteration from the conditioned face rather than being certified.
         let refined = refine_operator_metric_face(
-            hessian,
-            rhs,
+            lower.view(),
+            &whitened_rhs,
             unconstrained,
             ops,
             &mut active,
             &mut is_active,
+            &mut released,
             &mut transitions,
         )?;
         if transitions > max_transitions {
             return Err(EstimationError::ParameterConstraintViolation(format!(
                 "operator metric projection reached its bounded-work limit of \
-                 {max_transitions} active-set transitions during original-metric face \
+                 {max_transitions} active-set transitions during face \
                  conditioning with {} active rows",
                 active.len(),
             )));
@@ -3513,14 +2198,11 @@ fn solve_operator_metric_projection_dual_active_set(
                 active.len(),
             )));
         }
-        // The conditioned face solve is itself a valid dual state — `β` is the
-        // exact equality-constrained minimizer and every multiplier is
-        // nonnegative — so the dual iteration resumes from it directly. There
-        // is no separate conditioning-round budget: every nonterminal scan now
-        // contains an inactive separator, and the pending-separator invariant
-        // guarantees that processing it records a transition or returns a typed
-        // refusal. The counters above bound operational work; they are not the
-        // exact-arithmetic finite-termination proof.
+        // The conditioned face solve is itself a valid dual state (`β` is the exact
+        // equality-constrained minimizer and no multiplier is materially negative), so the dual
+        // iteration resumes from it. Every nonterminal scan contains an inactive separator, and
+        // processing it records a transition or returns a typed refusal; the counters above
+        // only measure the work.
         beta = refined.0;
         multipliers = refined.1.to_vec();
         whitened_active.clear();
@@ -3604,30 +2286,14 @@ fn solve_operator_metric_projection_dual_active_set(
             gradient_scale,
         )
     {
-        // WHICH of the two things failed is not recoverable from `residual`
-        // alone, and they need opposite repairs (#2592).
+        // The refusal reports, beside `|| g - A_Aᵀ μ ||` for the recovered multipliers, the
+        // smallest residual ANY multipliers could achieve, the norm of `g` projected onto the
+        // face tangent (#2592). Near zero, the point is stationary and the multipliers are
+        // wrong; near `residual`, the point is not the constrained minimizer.
         //
-        // Stationarity here is `|| g - A_Aᵀ μ ||` for the multipliers this walk
-        // recovered. That number is large either because
-        //
-        //   (a) the point is not stationary on its own face -- `g` has real
-        //       mass in the face TANGENT, which no multipliers can absorb, so
-        //       the solve stopped somewhere that is not the constrained
-        //       minimizer; or
-        //   (b) the point IS stationary and the MULTIPLIERS are wrong -- `g`
-        //       lies (nearly) in the row space of `A_A`, and the walk simply
-        //       failed to recover the `μ` that represents it, e.g. on a
-        //       rank-deficient face.
-        //
-        // The discriminator is the smallest residual ANY multipliers could
-        // achieve, `min_μ || g - A_Aᵀ μ ||`, which is exactly the norm of `g`
-        // projected onto the face tangent. Report it beside the achieved one:
-        // near zero means (b), near `residual` means (a). The face rows' thin SVD
-        // gives their row space at its own rounding band, which stays defined on
-        // a rank-deficient face, the very case this diagnostic exists to name.
-        // A singular value inside the band counts as absent, and that can only
-        // enlarge the complement, so the reported achievable residual is an
-        // UPPER bound and can never turn (a) into (b) (#2469).
+        // The face rows' thin SVD gives their row space at its own rounding band, also on a
+        // rank-deficient face. A singular value inside the band counts as absent, which can
+        // only enlarge the complement, so the reported value is an UPPER bound (#2469).
         let achievable = if active_ids.is_empty() {
             Some(gradient_inf_norm(&gradient))
         } else {
@@ -3661,16 +2327,9 @@ fn solve_operator_metric_projection_dual_active_set(
             roundoff.floor,
         )));
     }
-    // The multipliers carry the gradient's units: `μ` solves `g − A_Aᵀ μ = 0`
-    // on unit rows, so a penalty-dominated system (`‖g‖∞ ≈ 1e9` at a high-λ
-    // seed, `β ≈ 1`) has `μ ≈ 1e9` and a roundoff slack of `1e-15` on a
-    // certified-active row reads as `|μ·slack| ≈ 1e-6` — the absolute bar,
-    // met by exact arithmetic on that very face. Stationarity above is
-    // already judged relative to `gradient_scale`; the two dual
-    // channels are certified in the same units so the three KKT residuals
-    // share one scale (gam#2695, gam#2714: every seed of the survival
-    // location-scale fits was refused here with `dual = 0`, `complementarity
-    // ≈ 1e-6`, `rhs_inf ≈ 1.9e9`, and the outer search never started).
+    // The multipliers carry the gradient's units, so the two dual channels are judged relative
+    // to `gradient_scale` as stationarity is: at `‖g‖∞ ≈ 1e9` a roundoff slack of `1e-15` on an
+    // active row reads as `|μ·slack| ≈ 1e-6` (gam#2695, gam#2714).
     let (dual_infeasible, complementarity_violated) =
         kkt_dual_channel_violations(dual_violation, complementarity, gradient_scale);
     if dual_infeasible || complementarity_violated {
@@ -3687,15 +2346,13 @@ fn solve_operator_metric_projection_dual_active_set(
     Ok((candidate, active_ids))
 }
 
-/// Constrained quadratic solve: minimize `½ βᵀHβ − rhsᵀβ` subject to the
-/// [`ConstraintSet`]. Dense and factored carriers use the same dual active-set
-/// metric projection; only row products and row gathering differ.
+/// Constrained quadratic solve: minimize `½ βᵀHβ − rhsᵀβ` subject to the [`ConstraintSet`].
+/// Dense and factored carriers use the same dual active-set metric projection; only row
+/// products and row gathering differ.
 ///
-/// Same public feasibility contract as
-/// [`solve_quadratic_with_linear_constraints`]: the returned point is feasible
-/// to [`ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`] or the solve errors. For an operator
-/// carrier the Hessian must be strictly positive definite; the unique minimizer
-/// then satisfies
+/// Same public feasibility contract as [`solve_quadratic_with_linear_constraints`]: the
+/// returned point is feasible to [`ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`] or the solve errors. The
+/// Hessian must be strictly positive definite; the unique minimizer then satisfies
 ///
 /// ```text
 /// β = u + H⁻¹ Cᵀ μ,   Cβ − d ≥ 0,   μ ≥ 0,   μ ⊙ (Cβ − d) = 0
@@ -3703,9 +2360,6 @@ fn solve_operator_metric_projection_dual_active_set(
 ///
 /// for `u = H⁻¹rhs` and unit-scaled rows `C` with bounds `d`, and
 /// [`solve_operator_metric_projection_dual_active_set`] computes it exactly.
-/// This is also a semantic boundary: a quadratic-projection API either returns
-/// the certified minimizer or an error. It never substitutes a generic feasible
-/// descent direction after exhausting a working-set path (#979).
 fn solve_strictly_convex_quadratic_with_constraint_set_dual(
     hessian: &Array2<f64>,
     rhs: &Array1<f64>,
@@ -3743,7 +2397,7 @@ fn solve_strictly_convex_quadratic_with_constraint_set_dual(
     // other row, so a stale hint costs a skipped queue pop and nothing else.
     let warm_tight =
         constraint_set_rows_tight_at_point(set, beta_start, warm_active_set.unwrap_or(&[]))?;
-    let (candidate, dual_basis) = solve_operator_metric_projection_dual_active_set(
+    let (candidate, mut face) = solve_operator_metric_projection_dual_active_set(
         hessian,
         rhs,
         &unconstrained,
@@ -3752,62 +2406,28 @@ fn solve_strictly_convex_quadratic_with_constraint_set_dual(
         &warm_tight,
     )?;
 
-    // ── what "active" means to a caller ─────────────────────────────────────
-    //
-    // `dual_basis` is what the dual walk ADMITTED, and it admits a row only
-    // when the running candidate VIOLATES it. A row the caller handed in as its
-    // current face, which the answer still lies on, is therefore never admitted
-    // and never listed. Every consumer reads this set as the FACE the answer
-    // lies on: it nulls the set's tangent before certifying curvature, seeds the
-    // next cycle's working set from it, and decides which blockers were
-    // resolved. A silently dropped face row makes the consumer count a direction
-    // free that the polytope pins — which is precisely how a PHANTOM saddle is
-    // manufactured (#2589; #2432 turned six reduced-face tests red on exactly this, each
-    // reporting `[1]` where the face is `[0, 1]`).
-    //
-    // So report the rows the solve actually established the answer on: the ones
-    // it admitted, plus the caller's incoming face rows that the ANSWER is tight
-    // on. Note that is tight at the ANSWER, not at `beta_start`: a warm row can
-    // be slack at entry and pinned at the endpoint, which is exactly the
-    // projection case (`beta_start = 1e-9`, answer `0`), so `warm_tight` above
-    // is the wrong set to widen with.
-    //
-    // Rank-reduce the union, because a degenerate vertex can hand back four
-    // parallel rows for one geometric face and this is a face description, not a
-    // row list. Deliberately NOT a rescan of every row: an operator carrier can
-    // present thousands of equivalent rows (a Khatri-Rao cone tight at one
-    // coefficient point) and expanding to all of them is what
-    // `operator_cone_does_not_materialize_a_whole_tight_face` forbids. The union
-    // is bounded by the rows this solve was already given or found.
-    let dual_basis_rows = dual_basis.len();
-    let mut face_candidates = dual_basis;
+    // The walk admits a row only when its candidate violates it, so a row of the
+    // caller's face that the answer still lies on is missing from `face`. Callers
+    // read this set as the face of the answer: they free every direction it does not
+    // pin, and a dropped row turns into a phantom saddle (#2589). Add the caller's
+    // rows that are tight at the ANSWER, not at `beta_start`. A scan of all rows would
+    // instead gather thousands of equivalent rows of a Khatri-Rao cone.
+    let dual_basis_rows = face.len();
     for row in constraint_set_rows_tight_at_point(set, &candidate, warm_active_set.unwrap_or(&[]))?
     {
-        if !face_candidates.contains(&row) {
-            face_candidates.push(row);
+        if !face.contains(&row) {
+            face.push(row);
         }
     }
-    if face_candidates.len() == dual_basis_rows {
-        return Ok((candidate, face_candidates));
+    if face.len() > dual_basis_rows {
+        let gathered = ops.gather_unit_rows(&face)?;
+        face = independent_row_positions(gathered.a.view())
+            .into_iter()
+            .map(|position| face[position])
+            .collect();
+        face.sort_unstable();
     }
-    // The dual's own rows lead, so rank reduction keeps them as the
-    // representatives when an incoming row is parallel to one of them.
-    let gathered = ops.gather_unit_rows(&face_candidates)?;
-    let groups: Vec<Vec<usize>> = face_candidates.iter().map(|row| vec![*row]).collect();
-    let (_, _, kept, _) =
-        rank_reduce_rows_pivoted_qr_with_dependence(gathered.a, gathered.b, groups);
-    // One id per kept group, not every member of it. Rank reduction MERGES a
-    // parallel class into a single group rather than dropping its members, so
-    // flattening would hand back all four rows of a degenerate vertex and
-    // undo the reduction. The lowest index is the canonical representative,
-    // so the face does not carry the path that produced it.
-    let mut face_rows: Vec<usize> = kept
-        .into_iter()
-        .filter_map(|group| group.into_iter().min())
-        .collect();
-    face_rows.sort_unstable();
-    face_rows.dedup();
-    Ok((candidate, face_rows))
+    Ok((candidate, face))
 }
 
 pub fn solve_quadratic_with_constraint_set(
@@ -3861,11 +2481,9 @@ pub(crate) fn solve_newton_direction_with_linear_constraints(
     {
         crate::bail_invalid_estim!("linear-constrained Newton system dimension mismatch");
     }
-    // `gradient = H·beta - rhs` for the local quadratic model, hence
-    // `rhs = H·beta - gradient`. Solve the strict-convex QP itself rather than
-    // asking the legacy primal face walk for a merely feasible descent chord:
-    // a Newton-step API that returns before KKT stationarity makes the outer
-    // solver optimize a different object on the next cycle (#2366/#2432).
+    // `gradient = H·beta - rhs` for the local quadratic model, hence `rhs = H·beta - gradient`.
+    // The step solves the strictly convex QP itself: one that stopped before KKT stationarity
+    // would make the outer solver optimize a different object on the next cycle (#2366, #2432).
     let rhs = hessian.dot(beta) - gradient;
     let warm_active = active_hint.as_ref().map(|hint| hint.as_slice());
     let (candidate, active) =
@@ -3905,14 +2523,8 @@ pub fn solve_quadratic_with_linear_constraints(
             "constrained quadratic solve: invalid constraint system: {e}"
         ))
     })?;
-    // Dense and factored carriers are the same mathematical problem. The old
-    // Dense arm used a separate primal add/drop walk with no monotone merit
-    // function and, on the competing-risks fixture, stopped on a feasible but
-    // nonstationary 3/332 face. Route it through the finite dual metric
-    // projection already used by operator carriers: every admitted face is an
-    // exact equality-constrained minimizer, multipliers remain nonnegative, and
-    // a full pivot strictly increases the dual objective. Warm rows affect
-    // ordering only, never the unique answer.
+    // Dense and factored carriers are the same mathematical problem; warm rows affect the
+    // ordering only, never the answer.
     let set = ConstraintSet::Dense(constraints);
     solve_strictly_convex_quadratic_with_constraint_set_dual(
         hessian,
@@ -3926,15 +2538,10 @@ pub fn solve_quadratic_with_linear_constraints(
 #[cfg(test)]
 mod tests {
 
-    /// A gradient-unit KKT residual is judged at the gradient's own scale.
-    ///
-    /// The captured cell is a monotone smooth on 300 rows with `y` scaled by
-    /// `1e6`: its solver-certified vertex carried complementarity `9.65e-5`
-    /// against `‖g‖∞ = 1.52e6`, a relative residual of `6e-11`, and the
-    /// absolute `1e-7` gate refused it. The same geometry at every response
-    /// scale must get the same verdict, and a residual that is a genuine
-    /// violation relative to the gradient must stay one at EVERY scale — there
-    /// is no unit floor below which a violation is forgiven.
+    /// A gradient-unit KKT residual is judged at the gradient's own scale: complementarity
+    /// `9.65e-5` against `‖g‖∞ = 1.52e6` is roundoff, and the same geometry gets the same
+    /// verdict at every response scale. A residual that is large relative to the gradient stays
+    /// a violation at every scale.
     #[test]
     fn gradient_unit_kkt_residual_verdict_is_invariant_to_response_scale() {
         use super::exceeds_at_gradient_scale;
@@ -3970,12 +2577,9 @@ mod tests {
         assert!(!exceeds_at_gradient_scale(0.0, tolerance, 0.0));
     }
 
-    /// Rescaling the objective `½βᵀHβ − rhsᵀβ` by `c` leaves its constrained
-    /// minimizer, its active face and every KKT verdict unchanged, so the
-    /// solver and the diagnostics must decide identically at every `c`. A unit
-    /// floor under the gradient scale broke that: at `c = 1e-6` a genuinely
-    /// non-stationary point whose residual had shrunk below the absolute
-    /// tolerance was certified, and at `c = 1e6` the same point was refused.
+    /// Rescaling the objective `½βᵀHβ − rhsᵀβ` by `c` leaves its constrained minimizer, its
+    /// active face and every KKT verdict unchanged, so the solver and the diagnostics decide
+    /// identically at every `c`.
     #[test]
     fn kkt_decisions_do_not_move_when_the_objective_is_rescaled() {
         use super::{exceeds_at_gradient_scale, gradient_inf_norm};
@@ -4069,12 +2673,11 @@ mod tests {
     }
 
     /// #2469: a direction joins the active set's Gram–Schmidt bases when
-    /// `ReorthogonalizedRowBasis` resolves its residual. Against `e₁` in three
-    /// dimensions, `(1, 1e-14, 0)` leaves a residual of `1e-14`. That is above the band
-    /// (`≈1.6e-15`) and below the `100·p·ε ≈ 6.7e-14` cutoff both appends used
-    /// before. A vector already in the span is refused. On the #2600 face the
-    /// dual's thin QR refuses the fourth-difference column that the band alone
-    /// would admit, and factors the six rows it is a difference of.
+    /// `ReorthogonalizedRowBasis` resolves its residual. Against `e₁` in three dimensions,
+    /// `(1, 1e-14, 0)` leaves a residual of `1e-14`, above the band (`≈1.6e-15`). A vector
+    /// already in the span is refused. On the #2600 face the dual's thin QR refuses the
+    /// fourth-difference column that the band alone would admit, and factors the six rows it is
+    /// a difference of.
     #[test]
     fn gram_schmidt_appends_admit_a_residual_resolved_above_their_band_2469() {
         use ndarray::array;
@@ -4164,9 +2767,9 @@ mod tests {
         for &row in &active {
             is_active[row] = true;
         }
-        let selected =
-            independent_violated_operator_rows(&ops, &values, &active, &is_active, &[false; 8], 2)
-                .expect("batch separation");
+        let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
+        let selected = independent_violated_operator_rows(&ops, &active, &scan.inactive, 2)
+            .expect("batch separation");
         assert_eq!(
             selected,
             vec![7],
@@ -4433,22 +3036,23 @@ mod tests {
 
     use super::{
         ACTIVE_SET_INTERIOR_SEED_MARGIN, ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL,
-        ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, ConstraintRowId, ConstraintSet, ConstraintSetOps,
-        ConstraintSetReducedFace, LinearInequalityConstraints, array_is_finite,
+        ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, ConstraintSet, ConstraintSetOps,
+        LinearInequalityConstraints, array_is_finite,
         certify_active_equalities, compute_constraint_kkt_diagnostics,
-        constraint_set_rows_tight_at_point, independent_violated_operator_rows,
-        khatri_rao_cone_reduced_face, least_squares_min_norm_any_shape,
+        constraint_set_rows_tight_at_point, independent_row_positions, independent_tight_rows,
+        independent_violated_operator_rows, least_squares,
         nonnegative_cone_multipliers, project_point_strictly_into_feasible_cone,
         project_point_strictly_into_feasible_constraint_set,
         project_stationarity_residual_on_constraint_cone,
         project_stationarity_residual_on_constraint_set,
-        rank_reduce_rows_pivoted_qr_with_dependence, scaled_constraint_slack,
-        scan_operator_violations, solve_kkt_direction,
+        scaled_constraint_slack,
+        scan_operator_violations, solve_on_face,
         solve_newton_direction_with_linear_constraints, solve_quadratic_with_constraint_set,
         solve_quadratic_with_linear_constraints,
     };
     use crate::estimate::EstimationError;
     use approx::assert_relative_eq;
+    use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_problem::KhatriRaoConeConstraints;
     use ndarray::{Array1, Array2, array};
 
@@ -4504,7 +3108,7 @@ mod tests {
             let gathered = gather_linear_constraint_rows(&constraints, &tangent_active).ok()?;
             let design = gathered.a.t().to_owned();
             let solved =
-                least_squares_min_norm_any_shape(&design, &(residual + &tangent_direction))?;
+                least_squares(&design, &(residual + &tangent_direction))?;
             let scale = residual
                 .iter()
                 .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
@@ -4545,10 +3149,9 @@ mod tests {
 
     #[test]
     fn active_equality_certificate_rejects_public_tolerance_band_drift() {
-        // The #979 production endpoint was accepted by the public 1e-8 primal
-        // gate while carrying this much active-equality drift. Against a
-        // unit-normalized active row, that is many orders above representational
-        // roundoff and must not seed the next reduced-face quadratic.
+        // The public 1e-8 primal gate accepts this much active-equality drift. Against a
+        // unit-normalized active row it is many orders above roundoff and must not seed the
+        // next reduced-face quadratic (#979).
         let active_a = array![[1.0, 0.0]];
         let rhs = array![0.0];
         let direction = array![8.604942e-9, 0.0];
@@ -4564,17 +3167,10 @@ mod tests {
 
     #[test]
     fn active_equality_certificate_uses_the_solve_scale_not_the_collapsed_row_scale() {
-        // A degenerate face: row 0 is supported only on coordinate 2, and the
-        // solve drove that coordinate to a pure-underflow residue while the rest
-        // of the direction stayed O(1). This is the ordinary state of a factored
-        // cone whose coefficient block has gone to zero — every observation row
-        // over that block is tight at once.
-        //
-        // Bounding the row by `sum_j |a_ij d_j|` alone makes the tolerance
-        // collapse WITH the coordinate (~1e-48 here), so the certificate demands
-        // an equality residual no f64 arithmetic can produce and the face can
-        // never be certified. That is the observed #979 refusal signature:
-        // residual/allowed pinned at ~1/eps regardless of the actual geometry.
+        // A degenerate face: row 0 is supported only on coordinate 2, which the solve drove to
+        // a pure-underflow residue while the rest of the direction stayed O(1).
+        // `sum_j |a_ij d_j|` alone would bound the row at ~1e-48, a residual no f64 arithmetic
+        // can produce (#979).
         let active_a = array![[0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
         let rhs = array![0.0, 0.5];
         let collapsed = array![0.5, 0.3, 1.0e-33, 0.0];
@@ -4599,19 +3195,32 @@ mod tests {
         assert_eq!(certificate.worst_row, 0);
     }
 
+    fn on_face(
+        hessian: &Array2<f64>,
+        rhs: &Array1<f64>,
+        a: &Array2<f64>,
+        b: &Array1<f64>,
+    ) -> (Array1<f64>, Array1<f64>) {
+        let lower = hessian
+            .cholesky(faer::Side::Lower)
+            .expect("a definite metric")
+            .lower_triangular();
+        let whitened_rhs = gam_linalg::triangular::forward_substitution_lower_vector(&lower, rhs);
+        let face = LinearInequalityConstraints::new(a.clone(), b.clone()).expect("a face");
+        solve_on_face(lower.view(), &whitened_rhs, &face).expect("the minimizer on the face")
+    }
+
     #[test]
-    fn stiff_null_space_solve_returns_roundoff_resolved_active_equality() {
+    fn stiff_face_solve_returns_roundoff_resolved_active_equality() {
         // A strongly anisotropic SPD metric coupled to an oblique equality.
         // Normwise backward stability against the 1e16 Hessian entry alone is
         // insufficient: the active equality itself must resolve to its
         // length-p dot-product floor.
         let hessian = array![[1.0e16, 1.0e8], [1.0e8, 2.0]];
-        let gradient = array![1.0e8, -3.0];
+        let rhs = array![-1.0e8, 3.0];
         let active_a = array![[0.6, 0.8]];
         let active_residual = array![1.0e-4];
-        let (direction, multiplier) =
-            solve_kkt_direction(&hessian, &gradient, &active_a, Some(&active_residual))
-                .expect("stiff null-space constrained solve");
+        let (direction, multiplier) = on_face(&hessian, &rhs, &active_a, &active_residual);
 
         let certificate = certify_active_equalities(&active_a, &active_residual, &direction);
         assert!(
@@ -4623,18 +3232,39 @@ mod tests {
         assert!(multiplier.iter().all(|value| value.is_finite()));
     }
 
+    /// `½(x² + y² + 10¹⁴z²) + x + 3y` on `x + y + 2z ≥ 0` has its minimum at `x = 1`, `y = −1` and
+    /// `z = 4·10⁻¹⁴`, each up to `10⁻¹³`. An orthonormal basis of the face mixes `z` into `x` and
+    /// `y`, and `10¹⁴` rounds away their digits (#4567).
     #[test]
-    fn dependent_active_equalities_share_one_null_space() {
-        // Two scaled copies of one equality describe one geometric face. The
-        // SVD must retain that rank-one row space, optimize in its orthogonal
-        // complement, and return a direction satisfying both original rows.
+    fn stiff_projection_keeps_the_soft_directions_4567() {
+        let hessian = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0e14]];
+        let rhs = array![-1.0, -3.0, 0.0];
+        let half_space = LinearInequalityConstraints::new(array![[1.0, 1.0, 2.0]], array![0.0])
+            .expect("one half-space");
+        let (point, face) = solve_quadratic_with_linear_constraints(
+            &hessian,
+            &rhs,
+            &Array1::zeros(3),
+            &half_space,
+            None,
+        )
+        .expect("the projection onto one half-space");
+        assert_eq!(face, vec![0]);
+        assert_relative_eq!(point[0], 1.0, epsilon = 1e-12);
+        assert_relative_eq!(point[1], -1.0, epsilon = 1e-12);
+        let off_face = point[0] + point[1] + 2.0 * point[2];
+        assert!(off_face.abs() <= 1e-14, "the end point left its face: {point:?}");
+    }
+
+    #[test]
+    fn dependent_active_equalities_are_one_face() {
+        // Two scaled copies of one equality describe one geometric face, and its
+        // minimizer satisfies both rows.
         let hessian = array![[1.0e12, 0.0, 0.0], [0.0, 3.0, 0.5], [0.0, 0.5, 2.0],];
-        let gradient = array![2.0e5, -4.0, 1.0];
+        let rhs = array![-2.0e5, 4.0, -1.0];
         let active_a = array![[1.0, 2.0, 0.0], [2.0, 4.0, 0.0]];
         let active_residual = array![1.0e-4, 2.0e-4];
-        let (direction, multiplier) =
-            solve_kkt_direction(&hessian, &gradient, &active_a, Some(&active_residual))
-                .expect("rank-deficient active face must have one certified null space");
+        let (direction, multiplier) = on_face(&hessian, &rhs, &active_a, &active_residual);
 
         let residual = &active_a.dot(&direction) - &active_residual;
         assert!(
@@ -4646,12 +3276,10 @@ mod tests {
 
     #[test]
     fn warm_face_rows_are_point_local_for_dense_and_operator_constraints() {
-        // The previous QP endpoint was x=0, where x>=0 binds, but a trust
-        // step accepted only an interior point x=1. Reusing row 0 as an
-        // equality at x=1 would solve the wrong problem and drive x back to
-        // the stale boundary. The actual quadratic has its feasible minimizer
-        // at x=2, so both carriers must discard the slack warm row and return
-        // the unconstrained interior minimizer with an empty face.
+        // The previous QP endpoint was x=0, where x>=0 binds, but a trust step accepted only an
+        // interior point x=1. The quadratic has its feasible minimizer at x=2, so both carriers
+        // must discard the slack warm row and return the unconstrained interior minimizer with
+        // an empty face.
         let hessian = array![[1.0_f64]];
         let rhs = array![2.0_f64];
         let interior = array![1.0_f64];
@@ -4677,14 +3305,10 @@ mod tests {
         assert!(operator_active.is_empty());
     }
 
-    /// A `β = 0` seed sits on the boundary of EVERY row of a homogeneous
-    /// (`b = 0`) convex/concave second-difference cone — it is the cone vertex.
-    /// The strict-interior projection must move it to a point with a strictly
-    /// positive scaled slack on every row, so the inner active-set QP starts
-    /// from an EMPTY working set rather than an all-rows-active degenerate face
-    /// (the #873 cache-dependence root cause). The zero seed is the worst case:
-    /// the nearest interior point is unique up to the margin, and a buggy
-    /// "min-norm" feasibility fallback would return `0` again.
+    /// A `β = 0` seed sits on the boundary of EVERY row of a homogeneous (`b = 0`)
+    /// convex/concave second-difference cone. The strict-interior projection must move it to a
+    /// point with a strictly positive scaled slack on every row, so the inner active-set QP
+    /// starts from an EMPTY working set (#873).
     #[test]
     fn strict_interior_projection_lifts_vertex_seed_off_every_constraint_row() {
         // Signed second-difference rows of a 5-coefficient concave smooth:
@@ -4720,15 +3344,11 @@ mod tests {
         );
     }
 
-    /// Mirrors `s(x, shape=concave, bc=clamped)`: shape curvature reparameterized
-    /// to independent coordinate lower bounds `γ_j ≥ 0` (genuine one-sided rows),
-    /// MERGED with a boundary condition encoded as an anti-parallel inequality
-    /// PAIR `{r·β ≥ t, −r·β ≥ −t}` (an equality `r·β = t`). A naive
-    /// shift-every-row-inward projection turns that pair into the empty set
-    /// `t+δ ≤ r·β ≤ t−δ`, fails, and the caller falls back to the cone vertex —
-    /// silently reintroducing the #873 seed for the combined case. The
-    /// anti-parallel-aware margin must leave the equality pair tight while still
-    /// pushing the genuine shape rows strictly interior.
+    /// Mirrors `s(x, shape=concave, bc=clamped)`: independent coordinate lower bounds `γ_j ≥ 0`
+    /// merged with a boundary condition encoded as an anti-parallel inequality PAIR
+    /// `{r·β ≥ t, −r·β ≥ −t}`, an equality. Shifting every row inward would make that pair the
+    /// empty set `t+δ ≤ r·β ≤ t−δ`. The margin must leave the pair tight while pushing the
+    /// shape rows strictly interior.
     #[test]
     fn strict_interior_projection_keeps_equality_pairs_tight_with_shape_bounds() {
         let p = 5usize;
@@ -4858,33 +3478,19 @@ mod tests {
 
     #[test]
     fn rank_reduce_agrees_with_a_rank_revealing_factorization_on_an_ill_conditioned_face_2600() {
-        // Six unit rows sampled from a smooth basis at closely spaced nodes —
-        // the shape a spline/Khatri-Rao constraint face actually has — plus one
-        // row that is EXACTLY their fourth finite difference. The block's rank
-        // is six and the seventh row is redundant by construction, not by
-        // tolerance: it is a linear combination of rows already present.
+        // Six unit rows sampled from a smooth basis at closely spaced nodes, the shape of a
+        // spline/Khatri-Rao constraint face, plus one row that is EXACTLY their fourth finite
+        // difference. The block's rank is six by construction.
         //
-        // What makes it a gate is the SIZE of that combination's coefficients.
-        // The kept six run `sigma` from `2.8` down to `3.6e-7`, and a fourth
-        // difference of near-collinear rows cancels down to `2e-3`, so
-        // Gram-Schmidt subtracts O(1) projections to leave an O(1e-3) residual
-        // and then has to see that the rest is zero. A single modified sweep
-        // left contamination above the scan's then-tolerance
-        // `100*eps*8 = 1.78e-13`, so the row cleared the floor and the scan
-        // reported rank SEVEN. Reorthogonalizing once brought it back under.
-        // The row's own Gram–Schmidt band (`≈ 1.6e-14`) alone would still keep
-        // it (#2469). Its weights on the kept rows sum to about 8000, so the
-        // kept directions are only good to about `4e-11` for it, and
-        // `ReorthogonalizedRowBasis` calls it dependent.
+        // The kept six run `sigma` from `2.8` down to `3.6e-7`, and a fourth difference of
+        // near-collinear rows cancels down to `2e-3`. Its weights on the kept rows sum to about
+        // 8000, so the kept directions are only good to about `4e-11` for it, far above the
+        // row's own Gram–Schmidt band (`≈ 1.6e-14`), and `ReorthogonalizedRowBasis` calls it
+        // dependent (#2469). Rank seven would hand a singular system to the reduced-face
+        // factorization (#2600).
         //
-        // That is #2600's pit arm in miniature: `face_rows = rank + 1` on 90
-        // consecutive reduced-face solves, handed to a factorization that
-        // refused the block as a singular affine system and ended the fit.
-        //
-        // The assertion is deliberately NOT a hardcoded six. It is that this
-        // scan and a rank-revealing factorization of the same block agree,
-        // which is the invariant the physical reduced face needs and the one
-        // that was violated.
+        // The assertion is not a hardcoded six but that this scan and a rank-revealing
+        // factorization of the same block agree, which is what the reduced face needs.
         use gam_linalg::faer_ndarray::FaerSvd;
 
         let p = 8usize;
@@ -4901,35 +3507,17 @@ mod tests {
              (singular values {singular:?})"
         );
 
-        let b = Array1::<f64>::zeros(independent + 1);
-        let groups: Vec<Vec<usize>> = (0..=independent).map(|row| vec![row]).collect();
-        let (reduced, _b_out, groups_out, _dependence) =
-            rank_reduce_rows_pivoted_qr_with_dependence(rows, b, groups);
-
+        let kept = independent_row_positions(rows.view());
         assert_eq!(
-            reduced.nrows(),
+            kept.len(),
             svd_rank,
-            "the independence scan kept {} rows where a rank-revealing factorization \
-             of the same block at the same floor finds {svd_rank}; a face carrying a \
-             redundant row is what #2600's affine solve then refused",
-            reduced.nrows()
+            "the scan kept rows {kept:?} where the SVD of the same block finds rank {svd_rank}"
         );
-        assert_eq!(groups_out.len(), svd_rank);
     }
 
     #[test]
-    fn rank_reduce_zero_rows_returns_empty_working_set() {
-        let a = array![[0.0, 0.0], [0.0, 0.0],];
-        let b = array![0.0, 0.0];
-        let groups = vec![vec![0], vec![1]];
-
-        let (a_out, b_out, groups_out, _) =
-            rank_reduce_rows_pivoted_qr_with_dependence(a, b, groups);
-
-        assert_eq!(a_out.nrows(), 0);
-        assert_eq!(a_out.ncols(), 2);
-        assert_eq!(b_out.len(), 0);
-        assert!(groups_out.is_empty());
+    fn zero_rows_add_no_direction() {
+        assert!(independent_row_positions(Array2::zeros((2, 2)).view()).is_empty());
     }
 
     #[test]
@@ -5005,16 +3593,13 @@ mod tests {
         }
     }
 
-    /// #2469: the cone projection enters, and certifies polarity for, every
-    /// correlation resolved above its own rounding band `γ_p·‖r‖ + ‖band‖`, not
-    /// above `1e-10·‖t‖∞`.
-    /// - Target `(1e-11, 1)` against the generator `e₁` has correlation `1e-11`: far
-    ///   above the band (`≈ 2.2e-16`) and below the replaced `1e-10` cutoff. That
-    ///   cutoff returned `λ = 0` with `(1e-11, 1)` as the "projection", which is
-    ///   not polar, since `e₁` still has positive correlation with it. The
-    ///   projection is `(0, 1)` with `λ = 1e-11`.
-    /// - A correlation at rounding level is not entered: the target `e₂` against
-    ///   `e₁` is already polar.
+    /// #2469: the cone projection enters, and certifies polarity for, every correlation
+    /// resolved above its own rounding band `γ_p·‖r‖ + ‖band‖`.
+    ///
+    /// * Target `(1e-11, 1)` against the generator `e₁` has correlation `1e-11`, far above the
+    ///   band (`≈ 2.2e-16`). The projection is `(0, 1)` with `λ = 1e-11`.
+    /// * A correlation at rounding level is not entered: the target `e₂` against `e₁` is
+    ///   already polar.
     #[test]
     fn nnls_enters_every_correlation_resolved_above_its_band_2469() {
         let rows = array![[1.0, 0.0]];
@@ -5136,14 +3721,12 @@ mod tests {
         );
     }
 
-    // #2601 — a cone-projection REFUSAL must be visible in what a reader is
-    // shown, not only in a field nobody rendered.
+    // #2601: a cone-projection REFUSAL is visible in what a reader is shown.
     //
-    // `project_stationarity_residual_on_constraint_cone` returns `None` on a
-    // non-finite target, so a non-finite gradient on a fully active face drives
-    // the production diagnostic down the real refusal path. Both facts then have
-    // to hold: the flag is set, and the note that carries it into a rendered
-    // verdict is non-empty and says the residual is unprojected.
+    // `project_stationarity_residual_on_constraint_cone` returns `None` on a non-finite target,
+    // so a non-finite gradient on a fully active face drives the production diagnostic down the
+    // real refusal path. The flag is set, and the note that carries it into a rendered verdict
+    // says that the residual is unprojected.
     #[test]
     fn a_refused_cone_projection_is_named_in_the_rendered_verdict_2601() {
         // β on the boundary of both rows, so the face is fully active and the
@@ -5192,12 +3775,9 @@ mod tests {
         );
     }
 
-    // #500: the KKT primal residual must be the *geometric* distance to the
-    // constraint hyperplane — invariant to how the constraint row is scaled.
-    // A B-spline endpoint-derivative clamp carries a large row norm, so the
-    // raw slack `a·β − b` of a near-feasible iterate is inflated by ‖a‖ and a
-    // downstream raw primal gate would spuriously refuse it. The same geometry
-    // expressed with a unit-norm row must yield the same primal.
+    // #500: the KKT primal residual is the *geometric* distance to the constraint hyperplane,
+    // invariant to how the constraint row is scaled. A B-spline endpoint-derivative clamp
+    // carries a large row norm, which inflates the raw slack `a·β − b`.
     #[test]
     fn kkt_primal_is_per_row_scale_invariant() {
         // β sits 2.071e-8 on the infeasible side of the hyperplane `row·β ≥ 0`
@@ -5241,13 +3821,9 @@ mod tests {
         );
     }
 
-    // A B-spline `bc=clamped`/`bc=anchored` constraint is an EQUALITY
-    // `a·β = b` encoded as two opposing inequalities `a·β ≥ b` and
-    // `−a·β ≥ −b`. The active-set solver must drive the unconstrained
-    // optimum back onto the hyperplane `a·β = b`. This is the isolated
-    // analogue of the `bc=clamped` startup-validation abort: the exact
-    // validation solve left `a·β ≈ 7.76` instead of 0, so the KKT primal
-    // residual blew past tolerance and every seed was refused.
+    // A B-spline `bc=clamped`/`bc=anchored` constraint is an EQUALITY `a·β = b` encoded as two
+    // opposing inequalities `a·β ≥ b` and `−a·β ≥ −b`. The active-set solver must drive the
+    // unconstrained optimum back onto the hyperplane `a·β = b`.
     #[test]
     fn opposing_inequality_pair_pins_equality_to_target() {
         // Minimize ½‖β‖² − rhs·β  (H = I) ⇒ unconstrained optimum β* = rhs.
@@ -5364,12 +3940,10 @@ mod tests {
         );
     }
 
-    // Faithful to the failing fit: the penalized IRLS Hessian `X'WX + λS`
-    // with λ at the over-smoothing ceiling is severely ill-conditioned — the
-    // penalty `S` is rank-deficient (null space = the unpenalized polynomial
-    // part), so directions in null(S) are governed by a tiny `X'WX` block
-    // while penalized directions carry a huge λ. The opposing-inequality
-    // equalities must STILL be pinned under this conditioning.
+    // The penalized IRLS Hessian `X'WX + λS` with λ at the over-smoothing ceiling is severely
+    // ill-conditioned: directions in null(S) are governed by a tiny `X'WX` block while
+    // penalized directions carry a huge λ. The opposing-inequality equalities must still be
+    // pinned.
     #[test]
     fn opposing_inequality_equalities_pinned_under_ill_conditioned_penalty() {
         // H = diag(1, 1, λ, λ) with λ = 1e8 — penalized directions 2,3 are
@@ -5417,6 +3991,47 @@ mod tests {
         );
     }
 
+    /// A row violated by `δ` at the free minimizer has the multiplier `δ / nᵀH⁻¹n`. With
+    /// curvatures from `1e-3` to `1e9` that is below the rounding of the gradient, about
+    /// `1e-7`, so its recomputed sign is noise. Releasing the row on that sign would put it
+    /// back in violation, without end.
+    #[test]
+    fn a_weakly_active_row_on_a_stiff_quadratic_does_not_cycle() {
+        let normal = Array1::<f64>::from_elem(3, 3.0_f64.sqrt().recip());
+        let target = array![1.0, -0.5, 0.7];
+        for step in 0..40 {
+            let (sin, cos) = (0.1 + 0.07 * f64::from(step)).sin_cos();
+            let turn = array![[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]]
+                .dot(&array![[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]);
+            let scaled = &turn * &array![1.0e9, 1.0, 1.0e-3];
+            let hessian = scaled.dot(&turn.t());
+            let hessian = 0.5 * (&hessian + &hessian.t());
+            let rhs = hessian.dot(&target);
+            for violation in [1.0e-6, 1.0e-5, 1.0e-4] {
+                let bound = normal.dot(&target) + violation;
+                let constraints = LinearInequalityConstraints {
+                    a: normal.clone().insert_axis(ndarray::Axis(0)),
+                    b: array![bound],
+                };
+                let (beta, _) = solve_quadratic_with_linear_constraints(
+                    &hessian,
+                    &rhs,
+                    &target,
+                    &constraints,
+                    None,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("step {step}, violation {violation:e}: {error}")
+                });
+                assert!(
+                    normal.dot(&beta) >= bound - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
+                    "step {step}, violation {violation:e}: row left at {:e} below its bound",
+                    bound - normal.dot(&beta)
+                );
+            }
+        }
+    }
+
     // ==== gam#2306: operator (ConstraintSet) solver vs dense oracle ====
 
     /// Small Khatri-Rao cone whose dense materialization is exact: Ψ is
@@ -5427,336 +4042,83 @@ mod tests {
         KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1, 2], 3).expect("small cone")
     }
 
-    /// Parallel tight rows collapse to the lowest-index representative, and the
-    /// duplicate is recorded in the dependence map with its scalar ratio.
+    fn rows_at_origin(set: &ConstraintSet) -> Vec<usize> {
+        independent_tight_rows(set, Array1::zeros(set.ncols()).view(), 1e-8).expect("reduce")
+    }
+
+    fn dense_set(a: Array2<f64>) -> ConstraintSet {
+        let bounds = Array1::zeros(a.nrows());
+        ConstraintSet::Dense(LinearInequalityConstraints::new(a, bounds).expect("dense"))
+    }
+
+    fn cone_set(psi: Array2<f64>, coupled: Vec<usize>) -> ConstraintSet {
+        let blocks = coupled.len() + 1;
+        ConstraintSet::KhatriRaoCone(
+            KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), coupled, blocks).expect("cone"),
+        )
+    }
+
+    /// Every row binds at the origin, so what is left is the first row of each
+    /// direction. #2469: after `e₁`, the residual `3e-14` is above the Gram–Schmidt
+    /// band (`≈1.6e-15`) and is a direction of its own.
     #[test]
-    fn cone_reduced_face_collapses_parallel_rows_to_lowest_index() {
-        // ψ_2 = 2·ψ_0 (parallel); ψ_1 independent. p_cov=2, one coupled row.
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0], [2.0, 0.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2)
-            .expect("parallel cone");
-        // β = 0 ⇒ every Γ = 0 ⇒ every row tight.
-        let beta = Array1::<f64>::zeros(2 * 2);
-        let face = khatri_rao_cone_reduced_face(&cone, beta.view(), 1e-8).expect("reduce");
-        assert_eq!(face.tight_rows, rows(&[0, 1, 2]));
-        // Rank 2: reps are the two independent directions at their lowest obs.
-        assert_eq!(face.representatives, rows(&[0, 1]));
-        assert_eq!(face.dependence.len(), 2);
-        // ψ_2 (flat id 2) is parallel to representative ψ_0 (rep index 0), coeff 2.
-        assert_eq!(face.dependence[0].len(), 1);
-        assert_eq!(face.dependence[0][0].row.index(), 2);
-        assert!((face.dependence[0][0].coeff - 2.0).abs() < 1e-12);
-        assert!(face.dependence[1].is_empty());
-    }
-
-    /// A full-rank tight face keeps every row and records no dependence.
-    #[test]
-    fn cone_reduced_face_full_rank_has_no_dependence() {
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2)
-            .expect("full-rank cone");
-        let beta = Array1::<f64>::zeros(2 * 2);
-        let face = khatri_rao_cone_reduced_face(&cone, beta.view(), 1e-8).expect("reduce");
-        assert_eq!(face.representatives, rows(&[0, 1]));
-        assert!(face.dependence.iter().all(|d| d.is_empty()));
-        assert_eq!(face.tight_rows, rows(&[0, 1]));
-    }
-
-    /// A general-position dependent (in the span but parallel to no single rep)
-    /// is dropped from the working set (full rank cut) but gets NO dependence
-    /// entry — the (A)-strict contract that avoids a phantom distributed dual.
-    #[test]
-    fn cone_reduced_face_general_combination_gets_no_dependence_entry() {
-        // ψ_2 = ψ_0 + ψ_1: in the span, but cos with each rep is 1/√2 < 1.
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0], [1.0, 1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2)
-            .expect("general-combo cone");
-        let beta = Array1::<f64>::zeros(2 * 2);
-        let face = khatri_rao_cone_reduced_face(&cone, beta.view(), 1e-8).expect("reduce");
-        assert_eq!(face.representatives, rows(&[0, 1])); // ψ_2 dropped
-        assert_eq!(face.tight_rows, rows(&[0, 1, 2])); // but still in the tight set
-        assert!(
-            face.dependence.iter().all(|d| d.is_empty()),
-            "a general-position drop must carry no distributed multiplier"
-        );
-    }
-
-    /// The Dense arm's reduced face of `a·β ≥ 0` at `β = 0`, where every row binds.
-    fn dense_face_at_origin(a: Array2<f64>) -> super::ReducedFace {
-        let (m, p) = a.dim();
-        let lin = LinearInequalityConstraints::new(a, Array1::<f64>::zeros(m)).expect("dense");
-        super::dense_reduced_face(&lin, Array1::<f64>::zeros(p).view(), 1e-8).expect("reduce")
-    }
-
-    /// The cone arm's reduced face with one coupled row over the factor `psi` at
-    /// `β = 0`, where every row binds.
-    fn cone_face_at_origin(psi: Array2<f64>) -> super::ReducedFace {
-        let p_cov = psi.ncols();
-        let cone =
-            KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2).expect("cone");
-        khatri_rao_cone_reduced_face(&cone, Array1::<f64>::zeros(2 * p_cov).view(), 1e-8)
-            .expect("reduce")
-    }
-
-    /// #2469: every active-face scan (`dense_reduced_face`, the cone arm and
-    /// `rank_reduce_rows_pivoted_qr_with_dependence`) keeps a row whose
-    /// reorthogonalized residual is resolved above the Gram–Schmidt band. After
-    /// `e₁` in three dimensions, `(1, 3e-14, 0)` leaves a residual of `3e-14`. That is
-    /// above the band (`≈1.6e-15`) and below the replaced `100·ε·max(k, p)·max‖a‖ ≈
-    /// 6.7e-14`, which dropped it.
-    #[test]
-    fn active_face_scans_keep_a_residual_resolved_above_the_gram_schmidt_band_2469() {
-        let gap = 3.0e-14_f64;
-        let band = gam_math::roundoff::gram_schmidt_residual_band(
-            gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-            1,
-            3,
-            1.0,
-        );
-        let replaced = 100.0 * f64::EPSILON * 3.0;
-        assert!(
-            gap > band && gap < replaced,
-            "fixture premise: the residual {gap:.1e} sits between the band {band:.3e} and the \
-             replaced cutoff {replaced:.3e}"
-        );
-        let resolved = array![[1.0_f64, 0.0, 0.0], [1.0, gap, 0.0]];
-        for face in [
-            dense_face_at_origin(resolved.clone()),
-            cone_face_at_origin(resolved.clone()),
-        ] {
-            assert_eq!(
-                face.representatives,
-                rows(&[0, 1]),
-                "a resolved residual is a representative"
-            );
-            assert!(face.dependence.iter().all(|d| d.is_empty()));
-        }
-        let (kept, _, _, _) = rank_reduce_rows_pivoted_qr_with_dependence(
-            resolved,
-            Array1::<f64>::zeros(2),
-            vec![vec![0], vec![1]],
-        );
-        assert_eq!(kept.nrows(), 2, "a resolved residual is a kept row");
-    }
-
-    /// #2469: an active-face scan records a dropped row as parallel only when its
-    /// residual against one representative lies inside the Gram–Schmidt band.
-    /// `e₁ + 1e-6·e₂` lies in the span of `e₁, e₂`, tilted `1e-6` from `e₁`. Its cosine
-    /// with `e₁` (`1 − 5e-13`) passed the replaced `|cos| ≥ 1 − 1e-9`, which recorded it
-    /// as `1·e₁` and grouped it with `e₁`. Its residual against `e₁` is `1e-6`, far above
-    /// the band, so it is a general-position drop. `2·e₁` stays parallel, with
-    /// coefficient 2.
-    #[test]
-    fn active_face_scans_record_a_parallel_dependent_only_inside_the_band_2469() {
-        let tilt = 1.0e-6_f64;
-        let band = gam_math::roundoff::gram_schmidt_residual_band(
-            gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-            1,
-            3,
-            2.0,
-        );
-        assert!(
-            1.0 / (1.0 + tilt * tilt).sqrt() >= 1.0 - 1.0e-9 && tilt > band,
-            "fixture premise: the tilted row passed the replaced cosine test and is resolved"
-        );
-        let tilted = array![
-            [1.0_f64, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [1.0, tilt, 0.0],
-            [2.0, 0.0, 0.0]
-        ];
-        for face in [
-            dense_face_at_origin(tilted.clone()),
-            cone_face_at_origin(tilted.clone()),
-        ] {
-            assert_eq!(face.representatives, rows(&[0, 1]));
-            assert_eq!(
-                face.dependence[0].len(),
-                1,
-                "only 2·e₁ is parallel to e₁: {:?}",
-                face.dependence
-            );
-            assert_eq!(face.dependence[0][0].row.index(), 3);
-            assert!((face.dependence[0][0].coeff - 2.0).abs() <= band);
-            assert!(face.dependence[1].is_empty());
-        }
-        let (kept, _, groups, _) = rank_reduce_rows_pivoted_qr_with_dependence(
-            tilted,
-            Array1::<f64>::zeros(4),
-            (0..4).map(|row| vec![row]).collect(),
-        );
-        assert_eq!(kept.nrows(), 2);
-        assert_eq!(
-            groups,
-            vec![vec![0, 3], vec![1]],
-            "the tilted row joins no group"
-        );
-    }
-
-    /// #2469: of two nearly parallel representatives, a dependent is recorded
-    /// against the one its residual names. `e₁` and `a = e₁ + 1e-10·e₂` are resolved
-    /// independent. `3a` has cosine exactly 1 with both in floating point, and the
-    /// replaced cosine test took the first, `e₁`. The residual names `a`, with
-    /// coefficient 3.
-    #[test]
-    fn active_face_scans_name_the_representative_a_dependent_is_parallel_to_2469() {
-        let band = gam_math::roundoff::gram_schmidt_residual_band(
-            gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-            1,
-            3,
-            3.0,
-        );
-        let near = array![
-            [1.0_f64, 0.0, 0.0],
-            [1.0, 1.0e-10, 0.0],
-            [3.0, 3.0e-10, 0.0]
-        ];
-        for face in [
-            dense_face_at_origin(near.clone()),
-            cone_face_at_origin(near),
-        ] {
-            assert_eq!(face.representatives, rows(&[0, 1]));
-            assert!(
-                face.dependence[0].is_empty(),
-                "3a is not parallel to e₁: {:?}",
-                face.dependence
-            );
-            assert_eq!(face.dependence[1].len(), 1);
-            assert_eq!(face.dependence[1][0].row.index(), 2);
-            assert!((face.dependence[1][0].coeff - 3.0).abs() <= band);
-        }
-    }
-
-    /// Cross-block cone rows are automatically orthogonal (e_k ⊥ e_{k'}), so each
-    /// shape block reduces independently — no cross-block dependence, and flat
-    /// ids stay in the slot*n+obs space.
-    #[test]
-    fn cone_reduced_face_reduces_each_shape_block_independently() {
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1, 2], 3)
-            .expect("two-block cone");
-        let beta = Array1::<f64>::zeros(3 * 2);
-        let face = khatri_rao_cone_reduced_face(&cone, beta.view(), 1e-8).expect("reduce");
-        // Block 0 → flat 0,1; block 1 → flat 2,3 (slot*n+obs, n=2). All independent.
-        assert_eq!(face.representatives, rows(&[0, 1, 2, 3]));
-        assert!(face.dependence.iter().all(|d| d.is_empty()));
-        assert_eq!(face.tight_rows, rows(&[0, 1, 2, 3]));
-    }
-
-    /// The Dense arm of the `ConstraintSet::reduced_face` dispatcher matches the
-    /// cone arm's contract: parallel tight rows collapse to the lowest-index
-    /// representative with the scalar ratio recorded; flat id = the row index.
-    #[test]
-    fn dense_reduced_face_via_dispatcher_collapses_parallel_rows() {
-        // Row 2 = 2·row 0 (parallel); row 1 independent. b = 0 ⇒ every row tight
-        // at β = 0 (scaled slack 0).
-        let a = array![[1.0_f64, 0.0], [0.0, 1.0], [2.0, 0.0]];
-        let set = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(a, Array1::<f64>::zeros(3)).expect("dense"),
-        );
-        let beta = Array1::<f64>::zeros(2);
-        let face = set.reduced_face(beta.view(), 1e-8).expect("reduce");
-        assert_eq!(face.tight_rows, rows(&[0, 1, 2]));
-        assert_eq!(face.representatives, rows(&[0, 1]));
-        assert_eq!(face.dependence[0].len(), 1);
-        assert_eq!(face.dependence[0][0].row.index(), 2);
-        assert!((face.dependence[0][0].coeff - 2.0).abs() < 1e-12);
-        assert!(face.dependence[1].is_empty());
-    }
-
-    /// Constraint-row ids for the `ReducedFace` assertions below.
-    fn rows(ids: &[usize]) -> Vec<ConstraintRowId> {
-        ids.iter().copied().map(ConstraintRowId).collect()
-    }
-
-    /// A block-diagonal set whose FIRST member constrains fewer rows than it has
-    /// coefficients — one `β₀ ≥ 0` row over a 3-wide block whose remaining two
-    /// coordinates are unconstrained (intercept / covariate columns) — followed
-    /// by a square 2×2 member at `col_start = 3`. This is the configuration that
-    /// separates the constraint-row offset (`nrows`: 1) from the coefficient
-    /// offset (`col_start`: 3); every pre-existing multi-block test used square
-    /// members, where the two coincide and nothing can be distinguished.
-    fn mixed_width_block_diagonal() -> ConstraintSet {
-        let narrow = gam_problem::PlacedConstraintBlock {
-            col_start: 0,
-            set: ConstraintSet::Dense(
-                LinearInequalityConstraints::new(
-                    array![[1.0_f64, 0.0, 0.0]],
-                    Array1::<f64>::zeros(1),
-                )
-                .expect("narrow block"),
+    fn tight_rows_reduce_to_the_first_row_of_each_direction() {
+        for (rows, expected) in [
+            (array![[1.0_f64, 0.0], [0.0, 1.0]], vec![0, 1]),
+            (array![[1.0, 0.0], [0.0, 1.0], [2.0, 0.0]], vec![0, 1]),
+            (array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], vec![0, 1]),
+            (array![[1.0, 0.0], [2.0, 0.0], [1.0, 1.0]], vec![0, 2]),
+            (array![[0.0, 0.0], [0.0, 1.0]], vec![1]),
+            (array![[1.0, 0.0, 0.0], [1.0, 3.0e-14, 0.0]], vec![0, 1]),
+            (
+                array![[1.0, 0.0, 0.0], [1.0, 1.0e-10, 0.0], [3.0, 3.0e-10, 0.0]],
+                vec![0, 1],
             ),
-        };
-        let square = gam_problem::PlacedConstraintBlock {
-            col_start: 3,
-            set: ConstraintSet::Dense(
-                LinearInequalityConstraints::new(
-                    array![[1.0_f64, 0.0], [2.0, 0.0]],
-                    Array1::<f64>::zeros(2),
-                )
-                .expect("square block"),
-            ),
-        };
-        ConstraintSet::block_diagonal(vec![narrow, square], 5).expect("block-diagonal")
-    }
-
-    /// Every id a mixed-width block-diagonal reduced face emits addresses the
-    /// JOINT CONSTRAINT-ROW space: it indexes `values()` and resolves through
-    /// `bound()` / `row_norm()` to the member row it came from, and the tight
-    /// rows really are tight there. This pins the id space that #2368 questioned
-    /// — the running-`nrows()` shift is the one consistent with the rest of the
-    /// `ConstraintSet` row API (`values` layout, `block_for_row` decoding).
-    #[test]
-    fn block_diagonal_reduced_face_row_ids_address_the_joint_constraint_row_space() {
-        let set = mixed_width_block_diagonal();
-        let beta = Array1::<f64>::zeros(5);
-        let values = set.values(beta.view()).expect("values");
-        let face = set.reduced_face(beta.view(), 1e-8).expect("reduce");
-
-        // Joint rows: block 0 contributes row 0; block 1 contributes rows 1, 2.
-        assert_eq!(set.nrows(), 3);
-        assert_eq!(face.tight_rows, rows(&[0, 1, 2]));
-        // Block 1's row 1 = 2·row 0, so it collapses onto joint representative 1.
-        assert_eq!(face.representatives, rows(&[0, 1]));
-        assert_eq!(face.dependence[1][0].row.index(), 2);
-
-        for id in &face.tight_rows {
-            let row = id.index();
-            assert!(row < set.nrows(), "id {row} outside the joint row space");
-            let norm = set.row_norm(row).expect("row norm resolves");
-            let bound = set.bound(row).expect("bound resolves");
-            assert!(
-                (values[row] - bound) / norm <= 1e-8,
-                "row {row} reported tight but has slack {}",
-                (values[row] - bound) / norm
-            );
+        ] {
+            assert_eq!(rows_at_origin(&dense_set(rows.clone())), expected, "{rows:?}");
+            assert_eq!(rows_at_origin(&cone_set(rows.clone(), vec![1])), expected, "{rows:?}");
         }
     }
 
-    /// The BlockDiagonal arm composes member reductions and concatenates their
-    /// row ids in order (each member's flat ids shift by the running member row
-    /// count), so a parallel dependent in the second block reports its global id.
+    /// Neither at a point nor at the zero step from it, whose bounds are the slacks there.
     #[test]
-    fn block_diagonal_reduced_face_concatenates_member_row_ids() {
-        // Two Dense blocks over disjoint columns; each: row0 independent, row1 =
-        // 2·row0. b = 0 ⇒ all tight. Block 1's rows shift by block 0's 2 rows.
-        let make = |c0: usize| gam_problem::PlacedConstraintBlock {
-            col_start: c0,
-            set: ConstraintSet::Dense(
-                LinearInequalityConstraints::new(
-                    array![[1.0_f64, 0.0], [2.0, 0.0]],
-                    Array1::<f64>::zeros(2),
-                )
-                .expect("dense block"),
-            ),
+    fn a_slack_row_is_not_on_the_face() {
+        let rows = array![[1.0_f64, 0.0], [0.0, 1.0]];
+        for (set, beta) in [
+            (dense_set(rows.clone()), array![1.0, 0.0]),
+            (cone_set(rows, vec![1]), array![0.0, 0.0, 1.0, 0.0]),
+        ] {
+            let tight = independent_tight_rows(&set, beta.view(), 1e-8).expect("reduce");
+            assert_eq!(tight, vec![1]);
+            let steps = set.shifted_to_delta(beta.view()).expect("the set of steps");
+            assert_eq!(rows_at_origin(&steps), vec![1]);
+        }
+    }
+
+    /// Slots of a cone have disjoint support, and ids run `slot·n + row`.
+    #[test]
+    fn each_cone_slot_is_reduced_on_its_own() {
+        let set = cone_set(array![[1.0_f64, 0.0], [0.0, 1.0]], vec![1, 2]);
+        assert_eq!(rows_at_origin(&set), vec![0, 1, 2, 3]);
+    }
+
+    /// The first member has one row over three columns, so the row offset of the
+    /// second (1) and its coefficient offset (3) differ (#2368).
+    #[test]
+    fn block_diagonal_rows_are_numbered_by_rows_and_not_by_columns() {
+        let place = |col_start, a| gam_problem::PlacedConstraintBlock {
+            col_start,
+            set: dense_set(a),
         };
-        let set = ConstraintSet::block_diagonal(vec![make(0), make(2)], 4).expect("block-diagonal");
-        let beta = Array1::<f64>::zeros(4);
-        let face = set.reduced_face(beta.view(), 1e-8).expect("reduce");
-        assert_eq!(face.tight_rows, rows(&[0, 1, 2, 3]));
-        assert_eq!(face.representatives, rows(&[0, 2]));
-        assert_eq!(face.dependence[0][0].row.index(), 1);
-        assert_eq!(face.dependence[1][0].row.index(), 3);
+        let set = ConstraintSet::block_diagonal(
+            vec![
+                place(0, array![[1.0_f64, 0.0, 0.0]]),
+                place(3, array![[1.0, 0.0], [2.0, 0.0], [0.0, 1.0]]),
+            ],
+            5,
+        )
+        .expect("block-diagonal");
+        assert_eq!(rows_at_origin(&set), vec![0, 1, 3]);
     }
 
     /// Deterministic PD Hessian with off-diagonal coupling so active-set
@@ -5902,13 +4264,11 @@ mod tests {
         assert_relative_eq!(gradient[1], 0.0, epsilon = 1e-14);
     }
 
-    /// Exact reduced analogue of the public competing-risks failure shared by
-    /// #2366/#2432. The supplied point is feasible and exactly three of 332 rows
-    /// are tight, but its face certificate has the observed signature:
-    /// negative dual `6.987e-1` and tangential stationarity residual `1.130e1`.
-    /// Feasibility is therefore not a QP solution. Both a cold solve and a warm
-    /// solve seeded with that wrong face must return the same unique KKT point,
-    /// with strictly-positive multipliers on the two rows that truly bind.
+    /// A point that is feasible, with exactly three of 332 rows tight, but whose face has a
+    /// negative dual of `6.987e-1` and a tangential stationarity residual of `1.130e1` (#2366,
+    /// #2432). Feasibility is not a QP solution: a cold solve and a warm solve seeded with that
+    /// wrong face must return the same unique KKT point, with strictly positive multipliers on
+    /// the two rows that truly bind.
     #[test]
     fn dense_metric_dual_leaves_feasible_nonstationary_three_of_332_face_2432() {
         let p = 5usize;
@@ -5968,10 +4328,7 @@ mod tests {
             constraints.b.select(ndarray::Axis(0), &[1, 2]),
         )
         .expect("true active face");
-        let (_, system_multipliers) =
-            solve_kkt_direction(&hessian, &gradient, &active_rows.a, None)
-                .expect("true-face multiplier reconstruction");
-        let multipliers = -system_multipliers;
+        let (_, multipliers) = on_face(&hessian, &rhs, &active_rows.a, &active_rows.b);
         assert_relative_eq!(multipliers[0], 2.0, epsilon = 1e-13);
         assert_relative_eq!(multipliers[1], 3.0, epsilon = 1e-13);
         assert!(
@@ -6019,16 +4376,10 @@ mod tests {
         for &row in &warm {
             is_active[row] = true;
         }
-        let banned = vec![false; rows];
-        let selected = independent_violated_operator_rows(
-            &ops,
-            &values,
-            &warm,
-            &is_active,
-            &banned,
-            p - warm.len(),
-        )
-        .expect("batch separation");
+        let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
+        let selected =
+            independent_violated_operator_rows(&ops, &warm, &scan.inactive, p - warm.len())
+                .expect("batch separation");
         assert_eq!(
             selected.len(),
             p - warm.len(),
@@ -6049,11 +4400,9 @@ mod tests {
         );
     }
 
-    /// The strict-interior repair is an identity-metric projection, so a
-    /// carrier with many repeated observation rows must cost one finite dual
-    /// face in coefficient space. Row cardinality may increase operator-scan
-    /// work; it must never restore the retired row-count pivot budget that made
-    /// the 320k-row CTN repair grind until the command timeout.
+    /// The strict-interior repair is an identity-metric projection, so a carrier with many
+    /// repeated observation rows costs one finite dual face in coefficient space; the number of
+    /// rows only increases the operator scans.
     #[test]
     fn operator_strict_interior_projection_is_coefficient_bounded_on_repeated_rows_979() {
         let rows = 24_000;
@@ -6133,16 +4482,10 @@ mod tests {
 
     #[test]
     fn operator_metric_projection_finishes_a_separator_after_partial_drop_979() {
-        // Unit normals n0=(1,0) and n1=(c,s), with H=I. The free point is
-        // chosen so admitting n0 first and then pivoting toward n1 releases n0
-        // with only half the public feasibility tolerance left on n1.
-        //
-        // The pre-fix dual loop abandoned n1 at that point. Its partial step
-        // had already added a positive n1 multiplier to beta, but n1 was not
-        // recorded in the active state; terminal conditioning therefore reset
-        // to the free point and row-order refill repeated the same two pivots
-        // through every conditioning round. The true unique optimum has only
-        // n1 active and n0 strictly feasible.
+        // Unit normals n0=(1,0) and n1=(c,s), with H=I. The free point is chosen so that
+        // admitting n0 first and then pivoting toward n1 releases n0 with only half the public
+        // feasibility tolerance left on n1. The unique optimum has only n1 active and n0
+        // strictly feasible: n1 must stay pending until its multiplier is recorded.
         let sine = 0.1_f64;
         let cosine = (1.0 - sine * sine).sqrt();
         let residual_after_drop = 0.5 * ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
@@ -6217,14 +4560,10 @@ mod tests {
             solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, None)
                 .expect("operator solve");
         // Dense unconstrained oracle: H β = rhs.
-        let mut beta_unconstrained = Array1::<f64>::zeros(p);
-        super::solve_newton_direction_dense(
-            &hessian,
-            &(hessian.dot(&beta_start) - &rhs),
-            &mut beta_unconstrained,
-        )
-        .expect("unconstrained newton");
-        let beta_unconstrained = &beta_start + &beta_unconstrained;
+        let beta_unconstrained = hessian
+            .cholesky(faer::Side::Lower)
+            .expect("positive definite")
+            .solvevec(&rhs);
         for j in 0..p {
             assert!(
                 (beta_op[j] - beta_unconstrained[j]).abs() < 1e-8,
@@ -6266,15 +4605,10 @@ mod tests {
         assert!((projected[1] - point[1]).abs() < 1e-8);
     }
 
-    /// #2378 regression, independent oracle. The operator strict-interior
-    /// projection onto an OVER-COMPLETE cone face (three of a 2-D block's four
-    /// half-spaces try to bind — rank 2) must not merely land on *a* feasible
-    /// point; it must be the correct Euclidean projection. The former loose
-    /// rank-reduction truncated the true binding extreme (row 2) out of the
-    /// enforced face and refused the fit; a regression in the over-complete-face
-    /// exchange would release the wrong representative and land on a different
-    /// feasible vertex. Both are caught by matching the dense oracle over the
-    /// same materialized rows AND by pinning which pair binds ({1,2}, not {1,3}).
+    /// #2378: the operator strict-interior projection onto an over-complete cone face (three of
+    /// a 2-D block's four half-spaces try to bind, rank 2) is the correct Euclidean projection,
+    /// not merely a feasible point. It must match the dense oracle over the same materialized
+    /// rows, and the pair that binds is {1,2}, not {1,3}.
     #[test]
     fn operator_projection_adjudicates_the_over_complete_face_2378() {
         let cone = small_cone();
@@ -6300,9 +4634,8 @@ mod tests {
             );
         }
 
-        // The correct binding pair is block-1 rows {1,2} (flat ids 1 and 2 in
-        // slot 0). Row 2 — the extreme the old code truncated — must be TIGHT,
-        // not violated. Rows are `slot*n + obs`, n = 4 Ψ rows, coupled slot 0.
+        // The correct binding pair is block-1 rows {1,2} (flat ids 1 and 2 in slot 0). Rows are
+        // `slot*n + obs`, n = 4 Ψ rows, coupled slot 0.
         let values = set.values(projected.view()).expect("values");
         let scaled = |row: usize| values[row] / set.row_norm(row).expect("norm");
         // Rows 1 and 2 bind at (near) the strict-interior margin floor…
@@ -6325,10 +4658,9 @@ mod tests {
         }
     }
 
-    /// #2378 regression at the QP level (non-identity Hessian): operator-native
-    /// metric projection must reach the same constrained minimizer as the dense
-    /// oracle when a coupled block is loaded so that three of its half-spaces
-    /// contend at the optimum.
+    /// #2378 at the QP level (non-identity Hessian): the operator-native metric projection
+    /// reaches the same constrained minimizer as the dense oracle when three half-spaces of a
+    /// coupled block contend at the optimum.
     #[test]
     fn operator_cone_qp_over_complete_face_matches_dense_oracle_2378() {
         let cone = small_cone();
@@ -6379,11 +4711,9 @@ mod tests {
 
     #[test]
     fn operator_cone_does_not_materialize_a_whole_tight_face() {
-        // All 4,096 observation rows describe the same half-space.  At the
-        // cone vertex every row is tight, but one generator completely
-        // describes the dual support. The operator solver must return that
-        // compact support instead of gathering/rank-reducing all 4,096
-        // redundant rows (the large-scale CTN cycle-2 stall from #979).
+        // All 4,096 observation rows describe the same half-space. At the cone vertex every row
+        // is tight, but one generator describes the dual support, and the operator solver must
+        // return that one (#979).
         let mut psi = Array2::<f64>::zeros((4096, 2));
         psi.column_mut(0).fill(1.0);
         let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2)
@@ -6416,29 +4746,12 @@ mod tests {
         assert!((beta[1] + 0.2).abs() < 1e-10);
     }
 
-    /// The KKT diagnostic's sign convention, pinned on the exact face that
-    /// produces `stat_rel = 1.000e0` in #2601.
+    /// The KKT diagnostic's sign convention (#2601). Constraints are `A β ≥ b`, so for a
+    /// MINIMISED objective the Lagrangian is `f − λᵀ(Aβ − b)` and stationarity is
+    /// `∇f = Aᵀλ, λ ≥ 0`.
     ///
-    /// `[convex]` on clean linear data reports `primal=8.4e-13`,
-    /// `comp=4.4e-16`, `active=10/10`, every multiplier zero, and a
-    /// stationarity residual equal to the whole gradient. Multipliers
-    /// identically zero on a fully active face is not "slightly off": NNLS
-    /// leaves `λ ≡ 0` exactly when NO active row has positive correlation with
-    /// the target, so all ten rows failed the entry test at once. A gradient
-    /// merely falling outside a pointed cone would normally still recruit some
-    /// rows and leave `stat_rel < 1`. All of them failing together is what a
-    /// gradient sitting in the POLAR cone looks like — i.e. a flipped sign.
-    ///
-    /// Before hunting the sign at the four call sites, establish which sign the
-    /// projector itself expects. Constraints are `A β ≥ b`, so for a MINIMISED
-    /// objective the Lagrangian is `f − λᵀ(Aβ − b)` and stationarity is
-    /// `∇f = Aᵀλ, λ ≥ 0`. This test asserts exactly that, and asserts the
-    /// negation produces the observed pathology — so if the projector is ever
-    /// "fixed" by flipping it, this fails and says which direction is which.
-    ///
-    /// The face is the #2601 face: second-difference (convexity) rows, β
-    /// affine so every row is tight to the last bit and `A_active` is
-    /// rank-deficient by construction.
+    /// The face has second-difference (convexity) rows and an affine β, so every row is tight
+    /// to the last bit and `A_active` is rank-deficient by construction.
     #[test]
     fn the_kkt_cone_convention_is_grad_equals_a_transpose_lambda_2601() {
         let p = 6usize;
@@ -6488,26 +4801,10 @@ mod tests {
             diag.dual_feasibility,
         );
 
-        // Now the negation, which is what a flipped sign would look like.
-        //
-        // I expected `λ ≡ 0` and `stat_rel = 1.0` here -- the #2601 signature --
-        // and the measurement said otherwise: `stat = 1.224745` against
-        // `‖g‖∞ = 2.449490`, exactly HALF absorbed. A gradient in the polar
-        // cone still recruits rows on this face, because the cone generated by
-        // second-difference rows is not self-polar: some `−a_iᵀ(Aᵀλ_true)` are
-        // still positive and enter the passive set.
-        //
-        // That refutes the sign explanation for #2601. A flipped sign cannot
-        // produce a stationarity residual EQUAL to the gradient on this face,
-        // so whatever leaves `λ ≡ 0` there is not a convention error. What
-        // remains is a refusal: `project_stationarity_residual_on_constraint_cone`
-        // returns `None` on a non-finite target, a width mismatch, or the
-        // Lawson-Hanson guard, and the caller then leaves `λ` at its zeros --
-        // which IS exactly `stat_rel = 1.0`. Hence `cone_projection_refused`.
-        //
-        // The `0.5` is asserted as a fact about this face, not as a target: it
-        // is what makes the sign hypothesis untenable, and if it ever moves,
-        // the reasoning above needs redoing.
+        // The negated gradient is not absorbed. Exactly half of it is, because the cone
+        // generated by second-difference rows is not self-polar: some `−a_iᵀ(Aᵀλ_true)` are
+        // still positive and enter the passive set. A residual EQUAL to the gradient on this
+        // face therefore means a refusal, not a flipped sign.
         let opposed = aligned.mapv(|v| -v);
         let flipped = compute_constraint_kkt_diagnostics(
             &beta,
@@ -6535,9 +4832,8 @@ mod tests {
             "the face is a property of β, not of the gradient's sign"
         );
     }
-    /// #979 CTN plateau regression: the operator-native Lawson-Hanson Moreau
-    /// solve must certify a degenerate fully-pinned vertex directly instead of
-    /// spending a primal-QP iteration budget on one-row blocker exchanges.
+    /// #979: the operator-native Lawson-Hanson Moreau solve certifies a degenerate fully-pinned
+    /// vertex directly.
     #[test]
     fn operator_nnls_certifies_pinned_degenerate_vertex_projection_979() {
         // Four generators in R^3 (degenerate: a4 = a1 + a2), all tight at the

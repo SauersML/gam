@@ -22,10 +22,6 @@ from gamfit.sklearn import GAMClassifier, GAMRegressor
 matplotlib.use("Agg")
 
 
-class _SurvivalPredictionWithFailure(typing.Protocol):
-    def failure_at(self, times: typing.Any) -> typing.Any: ...
-
-
 class _ModelTermDiagnostics(typing.Protocol):
     def partial_dependence(
         self,
@@ -102,8 +98,6 @@ def test_build_info_reports_real_extension() -> None:
     info = gamfit.build_info()
     assert info["available"] is True
     assert info["module"] == "gamfit._rust"
-    assert "fit" in info["capabilities"]
-    assert "validate_formula" in info["capabilities"]
     # gam#3007: the build names its commit, so engines that share a version
     # string can be told apart. The tests run from a gam checkout.
     commit = info["commit"]
@@ -111,19 +105,6 @@ def test_build_info_reports_real_extension() -> None:
     assert isinstance(info["dirty"], bool), info
     assert isinstance(info["model_payload_version"], int), info
     assert info["model_payload_version"] >= 29, info
-    assert info["supported_model_classes"] == [
-        "standard",
-        "transformation-normal",
-        "survival",
-        "competing-risks-survival",
-        "bernoulli-marginal-slope",
-        "survival-marginal-slope",
-        "survival-location-scale",
-        "latent-survival",
-        "latent-binary",
-        "gaussian-location-scale",
-        "binomial-location-scale",
-    ]
 
 
 def test_validate_formula_reports_model_metadata() -> None:
@@ -132,11 +113,10 @@ def test_validate_formula_reports_model_metadata() -> None:
     # metadata reporting for an identity-link Gaussian model.
     validation = gamfit.validate_formula(training_rows(), "y ~ x", family="gaussian")
 
-    assert validation["formula"] == "y ~ x"
-    assert validation["model_class"] == "standard"
-    assert validation["family_name"] == "Gaussian Identity"
-    assert validation["response_column"] == "y"
-    assert validation.supported_by_python is True
+    assert validation.formula == "y ~ x"
+    assert validation.model_class == "standard"
+    assert validation.family_name == "Gaussian Identity"
+    assert validation.response_column == "y"
 
 
 def test_fit_predict_summary_check_report_and_roundtrip(tmp_path: pathlib.Path) -> None:
@@ -152,7 +132,7 @@ def test_fit_predict_summary_check_report_and_roundtrip(tmp_path: pathlib.Path) 
     assert model.training_table_kind == "records"
     assert not model.is_survival
     assert not model.is_transformation_normal
-    assert summary["convergence"]["outer_iterations"] >= 0
+    assert summary.convergence["outer_iterations"] >= 0
     assert not summary.coefficients_frame().empty
 
     predicted = model.predict(prediction_rows())
@@ -596,8 +576,8 @@ def test_predict_point_estimate_is_invariant_to_interval_request() -> None:
     it is the posterior mean ``E[g⁻¹(Xβ)]`` (matching the ``gam predict`` CLI
     default), not the plug-in mode ``g⁻¹(Xβ̂)``. The binomial/logit case below
     additionally asserts the reported mean really is that integrated posterior
-    mean — it differs from the naive ``sigmoid(linear_predictor)`` and is pulled
-    toward 0.5 by Jensen's inequality.
+    mean: it differs from the naive ``sigmoid(linear_predictor)``, and over the
+    training rows it adds up to the events.
     """
     rng = np.random.default_rng(11)
     n = 2000
@@ -673,19 +653,18 @@ def test_predict_point_estimate_is_invariant_to_interval_request() -> None:
         # SPEC: the default point estimate is the posterior mean, not the
         # plug-in mode. For the logit link this is observable: the reported
         # ``mean`` is the coefficient-uncertainty-integrated ``E[sigmoid(η)]``,
-        # which differs from the naive plug-in ``sigmoid(η̂)`` (bit-identical to
-        # what the old plug-in path emitted) and is shrunk toward 0.5 by
-        # Jensen's inequality on the sigmoid.
+        # which differs from the naive plug-in ``sigmoid(η̂)``. Averaging bends
+        # the curve toward 0.5, and the posterior is centred where that cancels
+        # over the data. Averaged around ``η̂`` instead, every probability was
+        # closer to 0.5 than the plug-in and the total was off.
         if name == "binomial":
             plugin_prob = 1.0 / (1.0 + np.exp(-plain_lp))
             assert not np.allclose(plain, plugin_prob, atol=1e-6), (
                 "binomial default predict must be the posterior mean "
                 "E[sigmoid(η)], not the plug-in sigmoid(η̂)"
             )
-            assert np.all(np.abs(plain - 0.5) <= np.abs(plugin_prob - 0.5) + 1e-9), (
-                "posterior-mean probabilities must be pulled toward 0.5 "
-                "relative to the plug-in"
-            )
+            fitted = np.asarray(model.predict(df), dtype=float)
+            np.testing.assert_allclose(fitted.sum(), y_bin.sum(), rtol=1e-3)
 
         # On identity-link Gaussian, the (now un-shifted) plug-in estimate is
         # the one that tracks the truth; a recentred estimate measurably
@@ -724,7 +703,7 @@ def test_predict_can_passthrough_id_column() -> None:
 # marginal-slope on the calibrated score, and survival prediction surfaces.
 # They go through the Python binding (``gamfit.fit`` / ``model.predict``), not
 # the CLI — the CLI contract is covered separately by
-# ``tests/integration_pit_pipeline.py``.
+# ``tests/test_marginal_slope_commands.py``.
 # ---------------------------------------------------------------------------
 
 
@@ -775,7 +754,7 @@ def test_transformation_normal_pgs_conditional_mean_tracks_response(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     # Transformation-normal models return the per-row response-scale conditional
@@ -820,7 +799,7 @@ def test_transformation_normal_predicts_without_raw_pgs(
     model = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
 
@@ -833,6 +812,23 @@ def test_transformation_normal_predicts_without_raw_pgs(
     cond_mean = np.asarray(model.predict(covariate_only), dtype=float)
     assert cond_mean.shape == (len(df),)
     assert np.all(np.isfinite(cond_mean))
+
+
+def test_transformation_normal_returns_its_observation_interval() -> None:
+    """The documented call: the quantiles of a fresh response beside the posterior mean."""
+    _require_extension()
+    y = np.exp(np.random.default_rng(0).standard_normal(256))
+    model = gamfit.fit({"y": y}, "y ~ 1", family="transformation-normal")
+
+    point = np.asarray(model.predict({"y": y[:3]}), dtype=float)
+    band = model.predict(
+        {"y": y[:3]}, interval=0.95, observation_interval=True, return_type="dict"
+    )
+
+    np.testing.assert_array_equal(band["mean"], point)
+    assert np.all(np.asarray(band["observation_lower"], dtype=float) < point)
+    assert np.all(point < np.asarray(band["observation_upper"], dtype=float))
+    assert "std_error" not in band and "mean_lower" not in band
 
 
 def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
@@ -874,7 +870,7 @@ def test_bernoulli_marginal_slope_roundtrip_tracks_calibrated_score(
     calib = gamfit.fit(
         df,
         f"PGS ~ {_pc_duchon()}",
-        transformation_normal=True,
+        family="transformation-normal",
         scale_dimensions=True,
     )
     df["pgs_ctn_z"] = np.asarray(calib.transformation_score(df), dtype=float)
@@ -938,10 +934,10 @@ def test_survival_marginal_slope_weibull_n3000_returns_under_60s() -> None:
     started = time.monotonic()
     model = gamfit.fit(
         df,
-        "Surv(entry, exit, event) ~ smooth(bmi) + smooth(hba1c)",
+        "Surv(entry, exit, event) ~ s(bmi) + s(hba1c)",
         survival_likelihood="marginal-slope",
         z_column="age",
-        slope_formula="smooth(bmi) + smooth(hba1c)",
+        slope_formula="s(bmi) + s(hba1c)",
     )
     elapsed = time.monotonic() - started
     assert elapsed < 60.0, f"survival marginal-slope fit took {elapsed:.1f}s"
@@ -951,393 +947,6 @@ def test_survival_marginal_slope_weibull_n3000_returns_under_60s() -> None:
     assert survival.shape[0] == 8
     assert np.all(np.isfinite(survival))
     assert np.all((survival > 0.0) & (survival < 1.0))
-
-
-def test_survival_prediction_dense_surfaces_smoke() -> None:
-    """Survival predictions expose finite, monotone interpolated surfaces."""
-    times = np.array([45.0, 55.0, 65.0], dtype=float)
-    cumulative = np.array(
-        [
-            [0.05, 0.15, 0.32],
-            [0.02, 0.08, 0.18],
-        ],
-        dtype=float,
-    )
-    survival_surface = np.exp(-cumulative)
-    hazard_surface = np.array(
-        [
-            [0.004, 0.010, 0.017],
-            [0.002, 0.006, 0.010],
-        ],
-        dtype=float,
-    )
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=np.zeros((2, 1), dtype=float),
-        parameter_names=("linear_predictor",),
-        times=times,
-        hazard=hazard_surface,
-        survival=survival_surface,
-        cumulative_hazard=cumulative,
-    )
-    np.testing.assert_allclose(np.asarray(pred.cumulative_hazard, dtype=float), cumulative)
-    grid = np.array([45.0, 55.0, 65.0], dtype=float)
-
-    hazard = pred.hazard_at(grid)
-    assert hazard.shape == (2, grid.shape[0])
-    assert np.all(np.isfinite(hazard)), (
-        f"survival hazard contains non-finite values; min={np.nanmin(hazard)}, "
-        f"max={np.nanmax(hazard)}"
-    )
-    assert np.all(hazard > 0.0)
-
-    survival = pred.survival_at(grid)
-    assert survival.shape == (2, grid.shape[0])
-    assert np.all(np.isfinite(survival))
-    assert np.all((survival > 0.0) & (survival <= 1.0 + 1e-9)), (
-        f"survival outside (0,1]: min={float(survival.min())}, "
-        f"max={float(survival.max())}"
-    )
-    deltas = np.diff(survival, axis=1)
-    assert np.all(deltas <= 1e-9), (
-        "survival must be non-increasing in time; offending row indices: "
-        f"{np.argwhere(deltas > 1e-9)[:10].tolist()}"
-    )
-    failure_prediction = typing.cast(_SurvivalPredictionWithFailure, pred)
-    np.testing.assert_allclose(failure_prediction.failure_at(grid), 1.0 - survival)
-
-    cumhaz = pred.cumulative_hazard_at(grid)
-    assert cumhaz.shape == (2, grid.shape[0])
-    assert np.all(np.isfinite(cumhaz))
-    assert np.all(cumhaz >= -1e-8), (
-        "cumulative hazard must be non-negative everywhere; "
-        f"min={float(cumhaz.min())}"
-    )
-    cumhaz_deltas = np.diff(cumhaz, axis=1)
-    assert np.all(cumhaz_deltas >= -1e-8), (
-        "cumulative hazard must be non-decreasing in time; offending row indices: "
-        f"{np.argwhere(cumhaz_deltas < -1e-8)[:10].tolist()}"
-    )
-
-    query = np.array([50.0, 60.0], dtype=float)
-    query_survival = np.asarray(pred.survival_at(query), dtype=float)
-    max_abs_diff = float(np.max(np.abs(query_survival[1, :] - query_survival[0, :])))
-    assert max_abs_diff > 1e-3, (
-        "survival prediction rows should retain row-specific curves; "
-        f"max abs diff was {max_abs_diff:.2e}"
-    )
-    assert np.all(query_survival[1, :] > query_survival[0, :])
-
-
-def test_competing_risks_cif_matches_constant_hazard_closed_form() -> None:
-    disease_rates = np.array([0.12, 0.06], dtype=float)
-    death_rates = np.array([0.05, 0.02], dtype=float)
-    disease_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.log(disease_rates).reshape(-1, 1),
-        parameter_names=("log_hazard",),
-    )
-    death_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.log(death_rates).reshape(-1, 1),
-        parameter_names=("log_hazard",),
-    )
-    times = np.array([0.0, 2.0, 5.0, 10.0], dtype=float)
-
-    result = gamfit.competing_risks_cif(
-        {"disease": disease_pred, "death": death_pred},
-        times=times,
-    )
-
-    assert isinstance(result, gamfit.results.CompetingRisksCIF)
-    assert result.endpoint_names == ("disease", "death")
-    np.testing.assert_allclose(result.times, times)
-    assert result.cif.shape == (2, 2, times.size)
-    assert result.overall_survival.shape == (2, times.size)
-    total_rates = disease_rates + death_rates
-    expected_disease = (
-        disease_rates[:, None]
-        / total_rates[:, None]
-        * (1.0 - np.exp(-total_rates[:, None] * times.reshape(1, -1)))
-    )
-    expected_death = (
-        death_rates[:, None]
-        / total_rates[:, None]
-        * (1.0 - np.exp(-total_rates[:, None] * times.reshape(1, -1)))
-    )
-    np.testing.assert_allclose(result.cif[0], expected_disease, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(result.cif[1], expected_death, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(
-        result.cif.sum(axis=0),
-        1.0 - result.overall_survival,
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    assert np.all(np.diff(result.cif, axis=2) >= -1e-12)
-
-
-def test_competing_risks_cif_validates_inputs() -> None:
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.array([[np.log(0.10)]], dtype=float),
-        parameter_names=("log_hazard",),
-    )
-    two_row_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.array([[np.log(0.10)], [np.log(0.20)]], dtype=float),
-        parameter_names=("log_hazard",),
-    )
-
-    with pytest.raises(ValueError, match="time grid"):
-        gamfit.competing_risks_cif([pred], times=[0.0, 1.0, 1.0])
-    with pytest.raises(ValueError, match="time grid"):
-        gamfit.competing_risks_cif([pred], times=[-1.0, 1.0])
-    with pytest.raises(ValueError, match="same \\(n_rows, n_times\\) shape"):
-        gamfit.competing_risks_cif([pred, two_row_pred], times=[0.0, 1.0])
-    with pytest.raises(ValueError, match="endpoint_names must match"):
-        gamfit.competing_risks_cif([pred, two_row_pred], times=[0.0, 1.0], endpoint_names=["one"])
-    with pytest.raises(ValueError, match="endpoint_names must be unique"):
-        gamfit.competing_risks_cif([pred, pred], times=[0.0, 1.0], endpoint_names=["same", "same"])
-    with pytest.raises(TypeError, match="SurvivalPrediction"):
-        gamfit.competing_risks_cif([typing.cast(typing.Any, object())], times=[0.0, 1.0])
-
-
-def test_competing_risks_cif_plateaus_and_probability_bounds() -> None:
-    times = np.array([0.0, 1.0, 3.0, 7.0, 12.0], dtype=float)
-    cumulative = np.array(
-        [
-            [[0.0, 0.2, 0.2, 0.5, 1.1], [0.0, 0.0, 0.4, 0.4, 0.9]],
-            [[0.0, 0.1, 0.3, 0.3, 0.7], [0.0, 0.2, 0.2, 0.8, 0.8]],
-            [[0.0, 0.0, 0.2, 0.6, 0.6], [0.0, 0.1, 0.5, 0.5, 1.5]],
-        ],
-        dtype=float,
-    )
-    preds = {
-        f"cause_{idx + 1}": gamfit.results.SurvivalPrediction(
-            model_class="survival",
-            parameters=np.zeros((2, 1), dtype=float),
-            parameter_names=("linear_predictor",),
-            times=times,
-            cumulative_hazard=cumulative[idx],
-            survival=np.exp(-cumulative[idx]),
-            hazard=np.zeros_like(cumulative[idx]),
-        )
-        for idx in range(3)
-    }
-
-    result = gamfit.competing_risks_cif(preds, times=times)
-
-    assert result.cif.shape == (3, 2, times.size)
-    np.testing.assert_allclose(result.cif.sum(axis=0), 1.0 - result.overall_survival, atol=1e-12)
-    assert np.all((result.cif >= 0.0) & (result.cif <= 1.0))
-    assert np.all((result.overall_survival >= 0.0) & (result.overall_survival <= 1.0))
-    assert np.all(np.diff(result.cif, axis=2) >= -1e-12)
-    assert result.cif[0, 0, 1] == pytest.approx(result.cif[0, 0, 2])
-
-
-def test_survival_prediction_write_csv_preserves_ids(tmp_path: pathlib.Path) -> None:
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.array([[np.log(0.10)], [np.log(0.20)]], dtype=float),
-        parameter_names=("log_hazard",),
-        id_column="person_id",
-        row_ids=("p0", "p1"),
-    )
-
-    out = pred.write_survival_at_csv(
-        tmp_path / "survival_ids.csv",
-        np.array([1.0, 2.0], dtype=float),
-        people_chunk=1,
-        time_grid_chunk=1,
-    )
-    text = pathlib.Path(out).read_text(encoding="utf-8").splitlines()
-
-    assert text[0] == "row,person_id,time,survival"
-    assert [line.split(",")[:2] for line in text[1:]] == [
-        ["0", "p0"],
-        ["0", "p0"],
-        ["1", "p1"],
-        ["1", "p1"],
-    ]
-    assert [float(line.split(",")[2]) for line in text[1:]] == [1.0, 2.0, 1.0, 2.0]
-    values = [float(line.split(",")[3]) for line in text[1:]]
-    assert values[1] < values[0]
-    assert values[3] < values[2]
-    assert values[2] < values[0]
-
-
-def test_survival_prediction_write_csv_matches_survival_at_at_extrapolation_edges(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The streaming CSV writer must equal ``survival_at`` on the FITTED-SURFACE
-    arm, including where the extrapolation law bites (issue #2154).
-
-    ``write_survival_at_csv`` is the streaming counterpart of ``survival_at``:
-    for the same fitted surface they must return byte-for-byte the same numbers.
-    The bug was Python->Rust drift on the extrapolation law -- the writer's arm
-    that reads a stored surface raised unconditionally, and the (now completed)
-    refactor threads the boundary law ``(left, right, inf) = (1.0, None, 0.0)``
-    plus clip ``(0.0, 1.0)`` from the ONE authoritative table so the two paths
-    cannot diverge. The other survival-CSV tests build predictions WITHOUT a
-    stored surface, so they only exercise the pure-Python fallback and never hit
-    this arm; this one supplies a surface and probes the three edges the law
-    governs:
-
-      * below the grid (``t < t_min``) -> ``S = 1`` (left asymptote), which here
-        differs from the nearest grid value (``S(t_min) = 0.9``), so a dropped
-        ``left_value`` would be caught;
-      * a FINITE time past the grid (``t > t_max``) -> flat-clamp to the last
-        fitted value (``right_value = None``), NOT the ``t->inf`` asymptote 0
-        (regressing to a hardcoded ``0.0`` right edge would be caught); and
-      * ``t = +inf`` -> the genuine asymptote ``S = 0`` (``inf_value``), distinct
-        from the finite flat-clamp, so a two-value unpack that dropped the third
-        ``inf_value`` field would be caught.
-    """
-    grid = np.array([1.0, 2.0, 3.0], dtype=float)
-    # Two rows with distinct, strictly decreasing survival curves. Crucially the
-    # first grid value is 0.9 (NOT 1.0) so the below-grid left asymptote (1.0) is
-    # numerically distinguishable from a nearest-endpoint fallback.
-    survival = np.array([[0.9, 0.5, 0.2], [0.8, 0.4, 0.1]], dtype=float)
-    cumulative = -np.log(survival)
-
-    query_times = np.array([0.5, 1.0, 1.5, 3.0, 10.0, np.inf], dtype=float)
-
-    def check(id_column: object, row_ids: object, header_prefix: list[str]) -> None:
-        pred = gamfit.results.SurvivalPrediction(
-            model_class="survival",
-            parameters=np.zeros((2, 1), dtype=float),
-            parameter_names=("linear_predictor",),
-            times=grid,
-            survival=survival,
-            cumulative_hazard=cumulative,
-            hazard=np.zeros_like(survival),
-            id_column=id_column,
-            row_ids=row_ids,
-        )
-
-        # Authoritative in-memory answer for the same surface + query times.
-        in_memory = np.asarray(pred.survival_at(query_times), dtype=float)
-        assert in_memory.shape == (2, query_times.size)
-
-        # Pin the extrapolation semantics independently of survival_at so a
-        # correlated regression in BOTH paths cannot hide.
-        # row0 below-grid -> 1.0; interior t=1.5 -> midpoint(0.9,0.5)=0.7;
-        # t=3.0 -> last node 0.2; finite t=10 past grid -> flat-clamp 0.2;
-        # t=+inf -> genuine asymptote 0.0.
-        np.testing.assert_allclose(in_memory[0], [1.0, 0.9, 0.7, 0.2, 0.2, 0.0])
-        np.testing.assert_allclose(in_memory[1], [1.0, 0.8, 0.6, 0.1, 0.1, 0.0])
-
-        out = pred.write_survival_at_csv(
-            tmp_path / f"edges_{header_prefix[-1]}.csv",
-            query_times,
-            people_chunk=1,
-            time_grid_chunk=2,
-        )
-        lines = pathlib.Path(out).read_text(encoding="utf-8").splitlines()
-        assert lines[0].split(",") == header_prefix + ["time", "survival"]
-        surv_idx = len(header_prefix) + 1
-        csv_values = np.array(
-            [float(line.split(",")[surv_idx]) for line in lines[1:]], dtype=float
-        )
-        # Row-major over (person, time): must equal the in-memory surface.
-        np.testing.assert_allclose(csv_values, in_memory.reshape(-1), atol=1e-12)
-
-    check(None, None, ["row"])
-    check("person_id", ("subject-a", "subject-b"), ["row", "person_id"])
-
-
-def test_survival_prediction_large_curves_auto_chunk_dense_output(tmp_path: pathlib.Path) -> None:
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=np.zeros((1_001, 1), dtype=float),
-        parameter_names=("linear_predictor",),
-    )
-    grid = np.linspace(0.0, 1000.0, 1000, dtype=float)
-
-    survival = np.asarray(pred.survival_at(grid), dtype=float)
-    assert survival.shape == (1_001, 1_000)
-    assert np.all(np.isfinite(survival))
-    assert survival[0, 0] == pytest.approx(1.0)
-    assert survival[0, 1] < survival[0, 0]
-
-    chunks = list(pred.survival_at_chunks(grid, people_chunk=500, time_grid_chunk=128))
-    assert chunks[0][2].shape == (500, 128)
-    assert chunks[-1][2].shape == (1, 104)
-    assembled = np.empty_like(survival)
-    for row_slice, time_slice, block in chunks:
-        assembled[row_slice, time_slice] = block
-    np.testing.assert_allclose(assembled, survival)
-
-    source_grid = np.array([0.0, 10.0, 20.0], dtype=float)
-    row_rates = np.linspace(0.01, 0.03, 1_001, dtype=float).reshape(-1, 1)
-    ffi_survival = np.exp(-row_rates * source_grid.reshape(1, -1))
-    ffi_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=row_rates,
-        parameter_names=("rate",),
-        times=source_grid,
-        hazard=np.repeat(row_rates, source_grid.size, axis=1),
-        survival=ffi_survival,
-        cumulative_hazard=row_rates * source_grid.reshape(1, -1),
-    )
-    query_grid = np.linspace(0.0, 20.0, 1_000, dtype=float)
-
-    ffi_dense = np.asarray(ffi_pred.survival_at(query_grid), dtype=float)
-    assert ffi_dense.shape == (1_001, 1_000)
-    np.testing.assert_allclose(
-        ffi_dense[-1, :],
-        np.interp(query_grid, source_grid, ffi_survival[-1, :]),
-    )
-
-    ffi_chunks = list(
-        ffi_pred.survival_at_chunks(query_grid, people_chunk=500, time_grid_chunk=128)
-    )
-    assert ffi_chunks[0][2].shape == (500, 128)
-    assert ffi_chunks[-1][2].shape == (1, 104)
-    ffi_assembled = np.empty_like(ffi_dense)
-    for row_slice, time_slice, block in ffi_chunks:
-        ffi_assembled[row_slice, time_slice] = block
-    np.testing.assert_allclose(ffi_assembled, ffi_dense)
-
-    ffi_hazard = np.asarray(ffi_pred.hazard_at(query_grid), dtype=float)
-    assert ffi_hazard.shape == (1_001, 1_000)
-    np.testing.assert_allclose(ffi_hazard[:, 0], row_rates[:, 0])
-
-    ffi_cumulative = np.asarray(ffi_pred.cumulative_hazard_at(query_grid), dtype=float)
-    assert ffi_cumulative.shape == (1_001, 1_000)
-    np.testing.assert_allclose(ffi_cumulative[-1, :], row_rates[-1, 0] * query_grid)
-
-    single_time_hazard = np.asarray(pred.hazard_at(np.array([2.0], dtype=float)), dtype=float)
-    assert single_time_hazard.shape == (1_001, 1)
-    np.testing.assert_allclose(single_time_hazard, 1.0)
-
-    chunk_grid = np.array([1.0, 2.0], dtype=float)
-    cumhaz_chunks = list(
-        pred.cumulative_hazard_at_chunks(
-            chunk_grid,
-            people_chunk=500,
-            time_grid_chunk=1,
-        )
-    )
-    hazard_chunks = list(
-        pred.hazard_at_chunks(
-            chunk_grid,
-            people_chunk=500,
-            time_grid_chunk=1,
-        )
-    )
-    assert cumhaz_chunks[0][2].shape == (500, 1)
-    assert hazard_chunks[-1][2].shape == (1, 1)
-
-    out = pred.write_survival_at_csv(
-        tmp_path / "survival.csv",
-        np.array([1.0, 2.0], dtype=float),
-        people_chunk=500,
-        time_grid_chunk=1,
-    )
-    text = pathlib.Path(out).read_text(encoding="utf-8").splitlines()
-    assert text[0] == "row,time,survival"
-    assert len(text) == 1 + 1_001 * 2
 
 
 def _geometric_smoke_dataset(seed: int = 0, n: int = 200) -> pd.DataFrame:
@@ -1391,300 +1000,6 @@ def test_geometric_smooths_round_trip_via_python_binding(formula: str) -> None:
         f"point estimate outside CI for {formula!r}"
 
 
-def test_duchon_function_norm_penalty_2d_smoke() -> None:
-    """Multi-D (d=2) Duchon function-norm penalty matrix builds + is symmetric PSD."""
-    centers = np.array(
-        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-        dtype=float,
-    )
-    s = gamfit.basis.duchon_function_norm_penalty(centers=centers, m=2)
-    s = np.asarray(s, dtype=float)
-    assert s.shape == (3, 3), f"expected (3, 3) penalty, got {s.shape}"
-    _assert_symmetric_psd(s, "2D Duchon penalty")
-
-
-def test_duchon_function_norm_penalty_1d_public_wrapper_arity_issue_880() -> None:
-    """The public wrapper must match the PyO3 binding arity for 1-D centers."""
-    centers = np.linspace(-1.0, 1.0, 16).reshape(-1, 1)
-    s = np.asarray(gamfit.basis.duchon_function_norm_penalty(centers, m=2), dtype=float)
-    assert s.shape == (16, 16)
-    _assert_symmetric_psd(s, "1D Duchon penalty")
-
-
-@pytest.mark.parametrize("d", [1, 2, 3, 4])
-def test_duchon_function_norm_penalty_matches_basis_order_resolution_issue_880(
-    d: int,
-) -> None:
-    """The function-norm penalty must penalize the SAME matrix ``duchon_basis``
-    builds for identical ``(centers, m)``.
-
-    Root-cause guard for gam#880's second defect: the penalty primitive once
-    resolved ``(nullspace_order, power)`` with ``max_op = 2`` while the design
-    primitive ``duchon_basis`` uses ``max_op = 0``. That over-escalated the
-    polynomial null-space order (e.g. d=2 ``Linear`` → ``Degree(2)``) and
-    resolved a *different* spectral power, so the returned penalty did not match
-    the basis and erred outright on low-center-count d ≥ 2 fits.
-
-    The two primitives now agree, which pins two observable invariants per
-    dimension:
-
-    * the penalty is ``(K, K)`` with ``K`` equal to the basis column count
-      (``= n_centers``), so it can actually penalize a ``duchon_basis`` fit; and
-    * the penalty's null space is exactly the ``Linear`` affine trend
-      (``d + 1`` columns: constant + one slope per axis) that the basis leaves
-      unpenalized — not the larger ``Degree(2)`` block the stale ``max_op = 2``
-      path would have produced.
-    """
-    rng = np.random.default_rng(100 + d)
-    n_centers = 12
-    centers = rng.uniform(-1.0, 1.0, size=(n_centers, d))
-    pts = rng.uniform(-1.0, 1.0, size=(40, d))
-
-    basis = np.asarray(gamfit.basis.duchon_basis(pts, centers, m=2), dtype=float)
-    penalty = np.asarray(
-        gamfit.basis.duchon_function_norm_penalty(centers, m=2), dtype=float
-    )
-
-    assert basis.shape == (40, n_centers), basis.shape
-    assert penalty.shape == (n_centers, n_centers), penalty.shape
-    assert penalty.shape[1] == basis.shape[1], (
-        "penalty dimension must equal the basis column count so the penalty "
-        "applies to a duchon_basis fit"
-    )
-    _assert_symmetric_psd(penalty, f"{d}D Duchon penalty")
-
-    eigvals = np.linalg.eigvalsh(0.5 * (penalty + penalty.T))
-    null_dim = int(np.sum(np.abs(eigvals) < 1e-8))
-    assert null_dim == d + 1, (
-        f"d={d}: penalty null space dim {null_dim} != d+1={d + 1}; the cubic "
-        "default leaves only the affine trend free, so an over-escalated "
-        "Degree(2) null space (the stale max_op=2 path) would show here"
-    )
-
-
-@pytest.mark.parametrize("n_centers", [3, 4, 5, 8, 16])
-def test_duchon_function_norm_penalty_2d_low_center_counts_issue_880(
-    n_centers: int,
-) -> None:
-    """The non-periodic d=2 penalty must build + be PSD across center counts,
-    including the few-center regime that the stale ``max_op=2`` escalation
-    broke (gam#880).
-
-    With ``max_op=2`` the d=2 null space was escalated to ``Degree(2)`` (six
-    polynomial columns); with only a handful of centers that degraded all the
-    way to ``Zero`` and left ``2(p+s)=2 ≤ d`` — no admissible kernel. The cubic
-    structural default ``(Linear, s=(d-1)/2)`` keeps the kernel admissible
-    (``2(p+s)=d+3 > d``) even after the null space degrades on sparse centers.
-    """
-    rng = np.random.default_rng(7 + n_centers)
-    centers = rng.uniform(-1.0, 1.0, size=(n_centers, 2))
-    penalty = np.asarray(
-        gamfit.basis.duchon_function_norm_penalty(centers, m=2), dtype=float
-    )
-    assert penalty.shape == (n_centers, n_centers), penalty.shape
-    assert np.all(np.isfinite(penalty)), "penalty has non-finite entries"
-    _assert_symmetric_psd(penalty, f"2D Duchon penalty ({n_centers} centers)")
-
-
-def test_duchon_function_norm_penalty_2d_cylinder_periodic() -> None:
-    """d=2 mixed-periodicity Duchon (cylinder): symmetric, PSD, wraps cleanly."""
-    # Spread centers across the periodic axis [0, 2π] (auto-derived period)
-    # and the non-periodic axis [0, 1].
-    rng = np.random.default_rng(0)
-    # Anchor the periodic axis span to exactly [0, 2π] so the auto-derived
-    # period matches the geometric period; sample the rest inside.
-    theta_inner = rng.uniform(0.0, 2.0 * np.pi, size=10)
-    theta = np.concatenate([[0.0], theta_inner, [2.0 * np.pi]])
-    y = rng.uniform(0.0, 1.0, size=theta.size)
-    centers = np.column_stack([theta, y])
-    K = centers.shape[0]
-
-    s = gamfit.basis.duchon_function_norm_penalty(
-        centers=centers,
-        m=2,
-        periodic_per_axis=(True, False),
-    )
-    s = np.asarray(s, dtype=float)
-    assert s.shape == (K, K), f"expected ({K}, {K}) penalty, got {s.shape}"
-    _assert_symmetric_psd(s, "cylinder Duchon penalty")
-
-    # Periodic identification on the periodic axis: evaluating the basis at
-    # x_1 = 0 and x_1 = 2π (with same x_2) must produce identical basis rows.
-    # Use the design (duchon_basis) to check that.
-    pts_lo = np.array([[0.0, 0.5]], dtype=float)
-    pts_hi = np.array([[2.0 * np.pi, 0.5]], dtype=float)
-    b_lo = np.asarray(
-        gamfit.basis.duchon_basis(pts_lo, centers, m=2, periodic_per_axis=(True, False)),
-        dtype=float,
-    )
-    b_hi = np.asarray(
-        gamfit.basis.duchon_basis(pts_hi, centers, m=2, periodic_per_axis=(True, False)),
-        dtype=float,
-    )
-    assert np.allclose(b_lo, b_hi, atol=1e-9), (
-        "cylinder Duchon design must be periodic on the periodic axis"
-    )
-
-
-def test_duchon_function_norm_penalty_2d_torus_periodic() -> None:
-    """d=2 mixed-periodicity Duchon (torus): symmetric, PSD, wraps cleanly."""
-    rng = np.random.default_rng(1)
-    # Anchor BOTH axes' spans to exactly [0, 2π] so each auto-derived period
-    # matches the geometric period.
-    theta_inner = rng.uniform(0.0, 2.0 * np.pi, size=8)
-    theta = np.concatenate([[0.0], theta_inner, [2.0 * np.pi]])
-    phi_inner = rng.uniform(0.0, 2.0 * np.pi, size=8)
-    phi = np.concatenate([[0.0], phi_inner, [2.0 * np.pi]])
-    centers = np.column_stack([theta, phi])
-    K = centers.shape[0]
-
-    s = gamfit.basis.duchon_function_norm_penalty(
-        centers=centers,
-        m=2,
-        periodic_per_axis=(True, True),
-    )
-    s = np.asarray(s, dtype=float)
-    assert s.shape == (K, K)
-    _assert_symmetric_psd(s, "torus Duchon penalty")
-
-    # Periodic identification on BOTH axes.
-    pts_lo = np.array([[0.0, 1.2]], dtype=float)
-    pts_hi_x = np.array([[2.0 * np.pi, 1.2]], dtype=float)
-    pts_hi_y = np.array([[0.0, 1.2 + 2.0 * np.pi]], dtype=float)
-    b_lo = np.asarray(
-        gamfit.basis.duchon_basis(pts_lo, centers, m=2, periodic_per_axis=(True, True)),
-        dtype=float,
-    )
-    b_hi_x = np.asarray(
-        gamfit.basis.duchon_basis(pts_hi_x, centers, m=2, periodic_per_axis=(True, True)),
-        dtype=float,
-    )
-    b_hi_y = np.asarray(
-        gamfit.basis.duchon_basis(pts_hi_y, centers, m=2, periodic_per_axis=(True, True)),
-        dtype=float,
-    )
-    assert np.allclose(b_lo, b_hi_x, atol=1e-9), (
-        "torus Duchon design must be periodic on axis 0"
-    )
-    assert np.allclose(b_lo, b_hi_y, atol=1e-9), (
-        "torus Duchon design must be periodic on axis 1"
-    )
-
-
-def test_periodic_spline_curve_basis_is_periodic_and_partitions_unity() -> None:
-    """Cyclic B-spline basis wraps cleanly and rows sum to one."""
-    t = np.array([0.0, 0.07, 0.5, 0.999_999, 1.0, 1.07, -0.93], dtype=float)
-    basis, penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=12, degree=3)
-    assert basis.shape == (t.size, 12)
-    assert penalty.shape == (12, 12)
-    # partition of unity
-    assert np.allclose(basis.sum(axis=1), 1.0, atol=1e-12)
-    # endpoints match (t=0 and t=1)
-    assert np.allclose(basis[0], basis[4], atol=1e-12)
-    # cyclic penalty has constant nullspace
-    ones = np.ones((12, 1))
-    assert np.allclose(penalty @ ones, 0.0, atol=1e-10)
-
-
-def test_constrained_reml_backward_envelope_at_interior_cert() -> None:
-    """At an interior cert (the shape constraint is not binding under the
-    data), the constrained Gaussian REML backward must produce gradients
-    that match the unconstrained ``gaussian_reml_fit_backward`` to
-    round-off — both invoke the same envelope-theorem identity in p-space.
-    """
-    from gamfit.reml import (
-        gaussian_reml_fit,
-        gaussian_reml_fit_backward,
-        gaussian_reml_fit_with_constraints_backward,
-        gaussian_reml_fit_with_constraints_forward,
-    )
-
-    rng = np.random.default_rng(7)
-    n = 60
-    p = 8
-    x_np = np.asarray(rng.standard_normal((n, p)), dtype=np.float64)
-    # Truth is a clean linear function so the unpenalised fit is already
-    # monotone-friendly in the coefficient direction — but the constraint
-    # we use here is purely synthetic and never binds under any β̂.
-    beta_true = np.linspace(-0.4, 0.6, p)
-    y_np = (x_np @ beta_true + 0.05 * rng.standard_normal(n)).reshape(-1, 1)
-    # A penalty that is a small ridge so the system is well-conditioned.
-    penalty_np = np.eye(p)
-    a_np = np.zeros((1, p))
-    b_np = -np.ones(1)
-
-    out_fwd = gaussian_reml_fit_with_constraints_forward(
-        x_np,
-        y_np,
-        penalty_np,
-        a_inequality=a_np,
-        b_inequality=b_np,
-    )
-    active_for_backward = np.asarray(out_fwd["active_indices"], dtype=np.uint64)
-    assert active_for_backward.size == 0
-
-    # Pick a downstream loss with non-trivial gradient on every output.
-    grad_coef = np.ones((p, 1)) * 0.7
-    grad_fitted = np.ones((n, 1)) * 0.3
-    grad_lambda = 0.4
-    grad_reml_score = 0.2
-    grad_edf = 0.1
-
-    cstr_grads = gaussian_reml_fit_with_constraints_backward(
-        x_np,
-        y_np,
-        penalty_np,
-        a_inequality=a_np,
-        b_inequality=b_np,
-        log_lambda_at_optimum=out_fwd["log_lambda"],
-        coefficients_at_optimum=out_fwd["coefficients"],
-        fitted_at_optimum=out_fwd["fitted"],
-        active_indices=active_for_backward,
-        grad_coefficients=grad_coef,
-        grad_fitted=grad_fitted,
-        grad_lambda=grad_lambda,
-        grad_reml_score=grad_reml_score,
-        grad_edf=grad_edf,
-    )
-
-    # Compare against the unconstrained backward at the same upstreams.
-    # Both paths should land at (essentially) the same λ̂ because the
-    # constraint is not binding.
-    unc_fit = gaussian_reml_fit(x_np, y_np, penalty_np)
-    assert abs(unc_fit["lambda"] - out_fwd["lambda"]) <= 1e-4 * max(
-        1.0, unc_fit["lambda"]
-    ), (
-        "unconstrained vs constrained λ̂ should agree at an interior cert; "
-        f"got {unc_fit['lambda']} vs {out_fwd['lambda']}"
-    )
-    unc_grads = gaussian_reml_fit_backward(
-        x_np,
-        y_np,
-        penalty_np,
-        grad_lambda=grad_lambda,
-        grad_coefficients=grad_coef,
-        grad_fitted=grad_fitted,
-        grad_reml_score=grad_reml_score,
-        grad_edf=grad_edf,
-    )
-
-    for key in ("grad_x", "grad_y", "grad_penalty"):
-        c = np.asarray(cstr_grads[key], dtype=np.float64)
-        u = np.asarray(unc_grads[key], dtype=np.float64)
-        assert c.shape == u.shape, f"{key} shape mismatch: {c.shape} vs {u.shape}"
-        diff = np.abs(c - u).max()
-        scale = max(1.0, float(np.abs(u).max()))
-        # Both paths run the same closed-form Gaussian REML; the only
-        # source of slop is the inner solver landing at slightly
-        # different λ̂s for the (unbinding) constrained vs unconstrained
-        # problems. A few ULPs of REML-criterion difference produces
-        # ~1e-6-relative gradient differences here.
-        assert diff <= 1e-5 * scale, (
-            f"{key} disagrees between constrained and unconstrained REML "
-            f"backward at interior cert: max|Δ|={diff:.3e}, scale={scale:.3e}"
-        )
-
-
 def test_partial_dependence_and_variance_share() -> None:
     """partial_dependence + variance_share on a multi-term GAM (smoke test)."""
     rng = np.random.default_rng(20260522)
@@ -1704,7 +1019,7 @@ def test_partial_dependence_and_variance_share() -> None:
 
     # term_blocks must include the smooth columns we expect.
     block_names = {b.name for b in model.term_blocks}
-    assert "intercept" in block_names
+    assert "Intercept" in block_names
     assert "x3" in block_names
     assert "s(x1)" in block_names
     assert "s(x2)" in block_names
@@ -1732,188 +1047,7 @@ def test_partial_dependence_and_variance_share() -> None:
     assert 0.0 <= s_x1_share <= 1.0
 
 
-def _assert_symmetric_psd(matrix: np.ndarray, label: str, slack: float = 1e-8) -> None:
-    """Helper: assert ``matrix`` is symmetric and approximately PSD."""
-    assert matrix.ndim == 2 and matrix.shape[0] == matrix.shape[1], (
-        f"{label}: expected square 2D matrix; got shape {matrix.shape}"
-    )
-    assert np.allclose(matrix, matrix.T, atol=1e-9), f"{label} must be symmetric"
-    w = np.linalg.eigvalsh(0.5 * (matrix + matrix.T))
-    assert w.min() > -slack, (
-        f"{label} not PSD; min eigenvalue {w.min():.3e}"
-    )
-
-
-def test_duchon_function_norm_penalty_3d_non_periodic_psd() -> None:
-    """3D centers, no periodic axis — penalty must build and be SPD-like."""
-    rng = np.random.default_rng(2)
-    centers = rng.uniform(-1.0, 1.0, size=(7, 3))
-    s = gamfit.basis.duchon_function_norm_penalty(
-        centers=centers,
-        m=2,
-        periodic_per_axis=(False, False, False),
-    )
-    s = np.asarray(s, dtype=float)
-    assert s.shape == (7, 7), f"expected (7, 7) penalty, got {s.shape}"
-    _assert_symmetric_psd(s, "3D Duchon penalty")
-
-
-@pytest.mark.parametrize("d", [8, 16])
-def test_duchon_basis_hybrid_high_d_builds(d: int) -> None:
-    """Hybrid Duchon (``length_scale=1.0``) at high d builds with the
-    linear polynomial nullspace — the failing case before the binding
-    extension. Polynomial nullspace stays linear (d+1 cols)."""
-    rng = np.random.default_rng(7 + d)
-    n_centers = 4 * d
-    pts = rng.uniform(-1.0, 1.0, size=(64, d))
-    centers = rng.uniform(-1.0, 1.0, size=(n_centers, d))
-    basis = gamfit.basis.duchon_basis(
-        pts, centers, m=2,
-        length_scale=1.0, nullspace_order="linear",
-    )
-    assert basis.ndim == 2 and basis.shape[0] == 64, basis.shape
-    assert basis.shape[1] > 0, "hybrid Duchon basis is empty"
-    assert np.all(np.isfinite(basis)), "hybrid Duchon basis has non-finite entries"
-
-
-# gam#1424: the d=16 (s=7) hybrid case is now genuinely PSD. The kernel is
-# evaluated with the cancellation-free single-integral form
-# (`duchon_hybrid_kernel_stable_integral`) instead of the alternating
-# partial-fraction sum that previously collapsed to the float noise floor
-# (λ_min ≈ −0.26). The xfail marker is removed accordingly.
-@pytest.mark.parametrize("d", [8, 16])
-def test_duchon_function_norm_penalty_hybrid_high_d_psd(d: int) -> None:
-    """Hybrid function-norm penalty at high d builds + symmetric PSD."""
-    rng = np.random.default_rng(11 + d)
-    centers = rng.uniform(-1.0, 1.0, size=(4 * d, d))
-    penalty = gamfit.basis.duchon_function_norm_penalty(
-        centers, m=2,
-        length_scale=1.0, nullspace_order="linear",
-    )
-    penalty = np.asarray(penalty, dtype=float)
-    assert penalty.shape[0] == penalty.shape[1], penalty.shape
-    assert np.all(np.isfinite(penalty)), "hybrid penalty has non-finite entries"
-    _assert_symmetric_psd(penalty, "hybrid Duchon penalty", slack=1e-6)
-
-
-def test_sphere_basis_each_kernel_shapes_and_psd() -> None:
-    """`gamfit.basis.sphere_basis` returns (N, K) basis and (K, K) PSD penalty."""
-    rng = np.random.default_rng(11)
-    n = 50
-    lat = np.degrees(np.arcsin(rng.uniform(-1.0, 1.0, size=n)))
-    lon = rng.uniform(-180.0, 180.0, size=n)
-    points = np.stack([lat, lon], axis=1)
-
-    for kernel in ("sobolev", "harmonic"):
-        n_centers = 10 if kernel != "harmonic" else 4
-        design, penalty = gamfit.basis.sphere_basis(
-            points,
-            n_centers=n_centers,
-            penalty_order=2,
-            kernel=kernel,
-            radians=False,
-        )
-        design = np.asarray(design, dtype=float)
-        penalty = np.asarray(penalty, dtype=float)
-        assert design.ndim == 2 and design.shape[0] == n, (
-            f"kernel={kernel}: design rows {design.shape[0]} != n {n}"
-        )
-        k = design.shape[1]
-        if kernel == "sobolev":
-            # Finite Wahba center kernel: exactly one column per requested center.
-            assert k == n_centers, (
-                f"kernel={kernel}: design cols {k} != {n_centers}"
-            )
-        elif kernel == "harmonic":
-            # Truncated real spherical-harmonic basis of degree L = n_centers.
-            assert k == n_centers * (n_centers + 2), (
-                f"kernel={kernel}: design cols {k} != {n_centers * (n_centers + 2)}"
-            )
-        assert penalty.shape == (k, k), (
-            f"kernel={kernel}: penalty shape {penalty.shape} != ({k}, {k})"
-        )
-        assert np.all(np.isfinite(design)) and np.all(np.isfinite(penalty)), (
-            f"kernel={kernel}: NaN/Inf in basis/penalty"
-        )
-        _assert_symmetric_psd(penalty, f"sphere_basis penalty ({kernel})")
-
-    # The pseudo-spline kernel was removed; its name is refused rather than
-    # silently run as another construction.
-    with pytest.raises(ValueError, match="sobolev', 'harmonic'"):
-        gamfit.basis.sphere_basis(points, n_centers=10, penalty_order=2, kernel="pseudo")
-
-
-def test_periodic_spline_curve_basis_constant_nullspace_and_shapes() -> None:
-    """Cyclic spline returns matching shapes and constant null-space penalty.
-
-    Complements the existing endpoint-equality / partition-of-unity test by
-    inspecting penalty shape and nullspace directly on a smaller knot count.
-    """
-    t = np.linspace(0.0, 1.0, 32, endpoint=False)
-    basis, penalty = gamfit.basis.periodic_spline_curve_basis(t, n_knots=8, degree=3)
-    basis = np.asarray(basis, dtype=float)
-    penalty = np.asarray(penalty, dtype=float)
-    assert basis.shape == (32, 8)
-    assert penalty.shape == (8, 8)
-    # PSD on the penalty (after symmetrising).
-    _assert_symmetric_psd(penalty, "periodic_spline_curve_basis penalty")
-    # Constant vector is in the null-space of the cyclic difference penalty.
-    ones = np.ones((8, 1))
-    np.testing.assert_allclose(penalty @ ones, 0.0, atol=1e-10)
-
-
-def test_gaussian_reml_fit_blocks_forward_recovers_per_smooth_lambda_numpy() -> None:
-    """Direct (numpy) call to gaussian_reml_fit_blocks_forward — λ vector
-    has matching length, λ > 0, EDFs finite, fitted matches design shape."""
-    rng = np.random.default_rng(20260522)
-    n = 60
-    p_per = 5
-    x1 = rng.standard_normal((n, p_per))
-    x2 = rng.standard_normal((n, p_per))
-    s1 = np.eye(p_per)
-    s2 = np.eye(p_per)
-    y = rng.standard_normal((n, 1))
-
-    out = gamfit.reml.gaussian_reml_fit_blocks_forward([x1, x2], [s1, s2], y)
-    assert "lambdas" in out and out["lambdas"].shape == (2,)
-    assert np.all(np.isfinite(out["lambdas"]))
-    assert np.all(out["lambdas"] > 0.0)
-    assert "edf" in out and out["edf"].shape == (2,)
-    assert "fitted" in out and out["fitted"].shape == (n, 1)
-    assert "coefficients" in out and out["coefficients"].shape[0] == 2 * p_per
-
-
-def test_gaussian_reml_fit_blocks_backward_returns_finite_grads_numpy() -> None:
-    """Direct (numpy) call to gaussian_reml_fit_blocks_backward — gradients
-    have correct shapes and are finite given a unit grad_fitted seed."""
-    rng = np.random.default_rng(2026052200)
-    n = 24
-    p_per = 4
-    x1 = rng.standard_normal((n, p_per))
-    x2 = rng.standard_normal((n, p_per))
-    s1 = np.eye(p_per)
-    s2 = np.eye(p_per)
-    y = rng.standard_normal((n, 1))
-    fwd = gamfit.reml.gaussian_reml_fit_blocks_forward([x1, x2], [s1, s2], y)
-    log_lam = np.log(np.maximum(fwd["lambdas"], 1e-12))
-    grad_fitted = np.ones((n, 1), dtype=float)
-    back = gamfit.reml.gaussian_reml_fit_blocks_backward(
-        [x1, x2], [s1, s2], y, log_lam,
-        grad_fitted=grad_fitted,
-    )
-    for k in ("grad_designs", "grad_penalties", "grad_y"):
-        assert k in back, f"missing key {k!r} in backward result"
-    assert len(back["grad_designs"]) == 2
-    assert len(back["grad_penalties"]) == 2
-    assert back["grad_designs"][0].shape == (n, p_per)
-    assert back["grad_designs"][1].shape == (n, p_per)
-    assert back["grad_penalties"][0].shape == (p_per, p_per)
-    assert back["grad_y"].shape == (n, 1)
-    for arr in (*back["grad_designs"], *back["grad_penalties"], back["grad_y"]):
-        assert np.all(np.isfinite(arr)), "non-finite entries in backward result"
-
-
-def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> None:
+def test_a_monotone_smooth_does_not_decrease() -> None:
     """High-level monotone constraint yields non-decreasing fitted values."""
     rng = np.random.default_rng(202605221)
     n = 120
@@ -1923,11 +1057,7 @@ def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> N
         "y": x ** 2 + 0.02 * rng.standard_normal(n),
     })
 
-    model = gamfit.fit(
-        frame,
-        "y ~ s(x)",
-        constraints={"s(x)": "monotone_increasing"},
-    )
+    model = gamfit.fit(frame, "y ~ s(x, shape=monotone_increasing)")
     fitted = np.asarray(model.predict(frame), dtype=float)
     assert fitted.shape == (n,)
     diffs = np.diff(fitted)
@@ -1940,13 +1070,13 @@ def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> N
     "kind",
     ["monotone_increasing", "monotone_decreasing", "convex", "concave"],
 )
-def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None:
+def test_every_shape_constraint_fits_data_that_bind_it(kind: str) -> None:
     """Regression for #376.
 
     All four documented univariate shape-constraint kinds — not just
     ``monotone_increasing`` — must fit clean, well-conditioned 1D data
     through the high-level ``gamfit.fit`` boundary without tripping the
-    ``InnerSolutionBuilder`` penalty-dimension ``assert_eq!`` (which used
+    ``InnerAssembly`` penalty-dimension ``assert_eq!`` (which used
     to cross the FFI as ``fit_table panicked inside Rust boundary``).
 
     The active inequality set from ``monotone_decreasing`` / ``convex`` /
@@ -1965,7 +1095,7 @@ def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None
     y = 2.0 * x + rng.normal(0.0, 0.1, n)
     frame = pd.DataFrame({"y": y, "x": x})
 
-    model = gamfit.fit(frame, "y ~ s(x)", constraints={"s(x)": kind})
+    model = gamfit.fit(frame, f"y ~ s(x, shape={kind})")
     fitted = np.asarray(model.predict(frame), dtype=float)
     assert fitted.shape == (n,)
     assert np.all(np.isfinite(fitted)), (
@@ -2013,23 +1143,6 @@ def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None
             assert (second <= gtol).all(), (
                 f"concave violated; max second-diff={second.max()}"
             )
-
-
-def test_gaussian_reml_fit_with_constraints_forward_no_constraints_matches_unconstrained() -> None:
-    """With no inequality system (``a_inequality=None``), the constrained
-    REML forward must reproduce the unconstrained Gaussian REML fit."""
-    rng = np.random.default_rng(2026052299)
-    n = 50
-    p = 6
-    x = rng.standard_normal((n, p))
-    y = rng.standard_normal((n, 1))
-    s = np.eye(p)
-
-    a = gamfit.reml.gaussian_reml_fit_with_constraints_forward(x, y, s)
-    b = gamfit.reml.gaussian_reml_fit(x, y, s)
-    fit_a = np.asarray(a["fitted"], dtype=float).reshape(-1)
-    fit_b = np.asarray(b["fitted"], dtype=float).reshape(-1)
-    np.testing.assert_allclose(fit_a, fit_b, rtol=1e-6, atol=1e-8)
 
 
 def test_model_term_blocks_sorted_and_typed() -> None:
@@ -2111,85 +1224,6 @@ def test_model_variance_share_is_a_decomposition_summing_to_one() -> None:
     assert abs(total - 1.0) < 1e-8, f"shares must sum to 1 exactly; got {total}"
 
 
-# ---------------------------------------------------------------------------
-# Smooth dataclass construction smoke tests.
-#
-# Construct each subclass with minimal valid arguments. Verify the
-# `shape_constraint` field accepts each Literal value via attribute set —
-# the dataclasses themselves do not perform runtime Literal validation
-# (mypy / pyright catch invalid strings statically), but the field must
-# at least round-trip through construction and assignment without raising.
-# ---------------------------------------------------------------------------
-
-
-def test_smooth_dataclass_subclasses_construct_with_shape_constraint() -> None:
-    """Every Smooth subclass constructs with each ShapeConstraintLiteral value."""
-    from gamfit.smooth import (
-        BSpline,
-        Categorical,
-        Duchon,
-        Matern,
-        PeriodicSplineCurve,
-        Sphere,
-        TensorBSpline,
-    )
-
-    centers_1d = np.linspace(0.0, 1.0, 10).reshape(-1, 1)
-    centers_2d = np.column_stack(
-        [np.linspace(0.0, 1.0, 10), np.linspace(0.0, 1.0, 10)]
-    )
-
-    constraint_values = (
-        None,
-        "none",
-        "monotone_increasing",
-        "monotone_decreasing",
-        "convex",
-        "concave",
-    )
-
-    factories = [
-        ("Duchon", lambda sc: Duchon(centers=centers_1d, m=2, shape_constraint=sc)),
-        ("BSpline", lambda sc: BSpline(degree=3, shape_constraint=sc)),
-        ("TensorBSpline", lambda sc: TensorBSpline(
-            marginals=[BSpline(degree=3), BSpline(degree=3)],
-            shape_constraint=sc,
-        )),
-        ("Matern", lambda sc: Matern(
-            centers=centers_2d, nu=1.5, length_scale=1.0, shape_constraint=sc,
-        )),
-        ("Sphere", lambda sc: Sphere(
-            n_centers=8, kernel="sobolev", shape_constraint=sc,
-        )),
-        ("PeriodicSplineCurve", lambda sc: PeriodicSplineCurve(
-            n_knots=10, degree=3, output_dim=2, shape_constraint=sc,
-        )),
-        ("Categorical", lambda sc: Categorical(
-            levels=np.zeros(5, dtype=int), n_levels=3, shape_constraint=sc,
-        )),
-    ]
-    for label, factory in factories:
-        for sc in constraint_values:
-            obj = factory(sc)
-            # Round-trip — field must survive construction.
-            assert obj.shape_constraint == sc, (
-                f"{label}.shape_constraint mismatch: stored {obj.shape_constraint!r} "
-                f"vs requested {sc!r}"
-            )
-            # Common base-class fields must default sanely.
-            assert obj.by is None
-            # `double_penalty` is tri-state (`bool | None`) since #2149/#2219:
-            # the default `None` means "defer to the formula/engine default"
-            # (true), so shape-reparameterized null-space columns stay penalized.
-            # An explicit `False` would be the old buggy default that left them
-            # unpenalized. None of these factories pass `double_penalty`, so the
-            # correct constructed default is `None`, not `False`.
-            assert obj.double_penalty is None
-            assert obj.name is None
-
-
-
-
 def test_diagnose_auto_selects_classification_metrics_for_binary_family() -> None:
     """`Model.diagnose` reports the classification panel (not RMSE/MAE) for a
     binomial family, auto-selected from the fitted family with no user flag."""
@@ -2231,6 +1265,36 @@ def test_diagnose_keeps_regression_metrics_for_gaussian_family() -> None:
     assert "auc" not in diag.metrics
 
 
+def test_diagnose_reports_no_classes_for_proportions() -> None:
+    """An AUC of proportions would call every response above one half a positive case."""
+    x = np.linspace(-1.0, 1.0, 60)
+    share = np.round(20.0 / (1.0 + np.exp(-x))) / 20.0
+    frame = pd.DataFrame({"x": x, "share": share, "trials": 20.0})
+    model = gamfit.fit(frame, "share ~ x", family="binomial", weights="trials")
+    metrics = model.diagnose(frame).metrics
+    assert "auc" not in metrics
+    assert metrics["rmse"] < 0.05
+
+
+def test_diagnose_reads_a_response_of_labels_as_the_fit_did() -> None:
+    rng = np.random.default_rng(5)
+    x = rng.normal(size=300)
+    case = rng.random(300) < 1.0 / (1.0 + np.exp(-x))
+    text = pd.DataFrame({"x": x, "sick": np.where(case, "yes", "no")})
+    number = text.assign(sick=case.astype(float))
+    from_text, from_number = (
+        gamfit.fit(frame, "sick ~ x", family="binomial").diagnose(frame) for frame in (text, number)
+    )
+    assert from_text.metrics == from_number.metrics
+    assert from_text.observed == number["sick"].tolist()
+
+
+def test_diagnose_needs_a_response_column() -> None:
+    model = gamfit.fit(training_frame(), "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'y'"):
+        model.diagnose(training_frame().drop(columns="y"))
+
+
 def test_gamclassifier_score_is_accuracy_and_metrics_panel_is_sane() -> None:
     """`GAMClassifier.score` is ClassifierMixin accuracy (the sklearn classifier
     contract), and `.metrics` surfaces the full AUC/Brier/... panel."""
@@ -2266,50 +1330,3 @@ def test_gamclassifier_score_is_accuracy_and_metrics_panel_is_sane() -> None:
     assert clf.score(X, y_ranked, sample_weight=weights) == float(
         clf.predict(X.iloc[:1])[0] == y_ranked[0]
     )
-
-
-def test_survival_prediction_concordance_recovers_known_ordering() -> None:
-    """`SurvivalPrediction.concordance` returns Harrell's C-index via the Rust
-    `survival_concordance` routine, with the default cumulative-hazard risk
-    score recovering a perfectly-ordered case."""
-    # Higher cumulative hazard => higher risk => should fail earlier. Build a
-    # prediction whose hazard ordering matches the observed failure ordering
-    # exactly, so the default risk score yields a perfect C-index of 1.0.
-    times = np.array([10.0, 20.0, 30.0], dtype=float)
-    cumulative = np.array(
-        [
-            [0.30, 0.60, 0.90],  # highest risk
-            [0.15, 0.30, 0.45],  # medium risk
-            [0.05, 0.10, 0.15],  # lowest risk
-        ],
-        dtype=float,
-    )
-    survival_surface = np.exp(-cumulative)
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=np.zeros((3, 1), dtype=float),
-        parameter_names=("linear_predictor",),
-        times=times,
-        survival=survival_surface,
-        cumulative_hazard=cumulative,
-    )
-
-    # Observed failure times mirror the risk ranking: the highest-risk subject
-    # fails first. All are observed events.
-    event_times = np.array([5.0, 15.0, 25.0], dtype=float)
-    events = np.array([1.0, 1.0, 1.0], dtype=float)
-
-    c_index = pred.concordance(event_times, events)
-    assert c_index == 1.0, f"perfectly-ordered risk must give C-index 1.0; got {c_index}"
-
-    # Reversing the observed ordering inverts every comparable pair => 0.0.
-    reversed_times = np.array([25.0, 15.0, 5.0], dtype=float)
-    c_reversed = pred.concordance(reversed_times, events)
-    assert c_reversed == 0.0, f"anti-correlated ordering must give 0.0; got {c_reversed}"
-
-    # An explicit risk score is honoured verbatim; a constant score gives the
-    # chance C-index of 0.5 (every comparable pair is a tie).
-    c_tie = pred.concordance(
-        event_times, events, risk_score=np.ones(3, dtype=float)
-    )
-    assert c_tie == 0.5, f"constant risk score must give 0.5; got {c_tie}"

@@ -49,8 +49,10 @@
 //! ρ-gradient survives into the tail and there is no face to certify.
 
 use gam_linalg::utils::frobenius_norm;
-use super::rail_face::{basis_columns, range_null_split, symmetric_eigh, split_face_penalties};
-use super::rail_face::RailFaceLimitOutcome;
+use super::rail_face::{
+    RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split, split_face_penalties,
+    symmetric_eigh,
+};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
@@ -342,28 +344,11 @@ pub(crate) fn gaussian_zero_smoothing_face(
     let weighted_rss: f64 = (0..n).map(|i| weights[i] * residual[i] * residual[i]).sum();
     let penalty_energy = limit_beta.dot(&split.s_rest.dot(&limit_beta));
     let deviance = weighted_rss + penalty_energy;
-    // Same joint structural rank as the λ=∞ form; it does not move on a
-    // covered face, which is the whole point of coverage.
-    let criterion_penalty_rank = match gam_terms::construction::balanced_penalty_structural_rank(
-        penalties
-            .iter()
-            .map(|penalty| (penalty.local_ref().view(), penalty.col_range.clone())),
-        p,
-    ) {
-        Ok(rank) => rank,
-        Err(error) => {
-            return ZeroSmoothingFaceOutcome::FaceUnavailable {
-                reason: format!("the criterion's joint penalty rank is unavailable: {error}"),
-            };
-        }
+    // The same count as the λ=∞ form; it does not move on a covered face.
+    let half_dof = match criterion_residual_dof(weights, penalties, p) {
+        Ok(dof) => 0.5 * dof,
+        Err(reason) => return ZeroSmoothingFaceOutcome::FaceUnavailable { reason },
     };
-    let null_dim = p.saturating_sub(criterion_penalty_rank);
-    if n <= null_dim {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: format!("no residual degrees of freedom at the limit: n={n} <= M_p={null_dim}"),
-        };
-    }
-    let half_dof = 0.5 * (n - null_dim) as f64;
 
     // ── rounding of the fit and the deviance ────────────────────────────
     // `γ` is Wilkinson's accumulation growth for the longest inner product;
@@ -520,5 +505,58 @@ mod zero_smoothing_face_tests {
         assert!((proof.value_gap - expected_gap).abs() <= 1.0e-15 * expected_gap);
         let refused = certify_zero_smoothing_face(&law(vec![3.0, 0.05], vec![0.1, 0.1]));
         assert!(refused.is_err(), "a slope inside its band proves nothing: {refused:?}");
+    }
+
+    /// A row of weight zero is no observation: the criterion's `n` counts positive weights only,
+    /// so appending such rows must move neither face law. The fixture is an intercept and one
+    /// `±1` column over 40 rows, with two unit penalties on that column. At `λ₁ = 0` the slope is
+    /// `½[ν·β̂²/D + 1/41 − 1]`, which at `ν = 39` is negative: the criterion leaves the face. Counting
+    /// 40 further rows of weight zero (`ν = 79`) made it positive and certified the face.
+    #[test]
+    fn zero_weight_rows_move_neither_face_law() {
+        let rows = |weightless: usize| {
+            let n = 40 + weightless;
+            let design = Array2::from_shape_fn((n, 2), |(i, j)| match (j, i % 2) {
+                (0, _) | (1, 0) => 1.0,
+                _ => -1.0,
+            });
+            // The noise is `+ + − −`, orthogonal to both columns.
+            let response = Array1::from_shape_fn(n, |i| {
+                let noise = if i % 4 < 2 { 1.14 } else { -1.14 };
+                if i < 40 { design[[i, 1]] + noise } else { 1.0e3 }
+            });
+            let weights = Array1::from_shape_fn(n, |i| if i < 40 { 1.0 } else { 0.0 });
+            (design, response, weights)
+        };
+        let root = Array2::from_shape_vec((1, 2), vec![0.0, 1.0]).expect("one row, two columns");
+        let penalties = vec![CanonicalPenalty::from_dense_root(root, 2); 2];
+        let rho = Array1::zeros(2);
+        let laws = |weightless: usize| {
+            let (x, y, w) = rows(weightless);
+            let near = gaussian_zero_smoothing_face(
+                x.view(), y.view(), w.view(), &penalties, &rho, &[0], &[0.0],
+            );
+            let far = super::super::rail_face::gaussian_rail_face_limit(
+                x.view(), y.view(), w.view(), &penalties, &rho, &[0],
+            );
+            let near = near.available().expect("the near face has a law");
+            let RailFaceLimitOutcome::Available(far) = far else {
+                panic!("the far face has a law: {far:?}");
+            };
+            (near.slopes[0], near.slope_bands[0], far.limit_dispersion)
+        };
+        let beta = 40.0 / 41.0;
+        let deviance = 40.0 * (1.14 * 1.14 + (1.0 - beta) * (1.0 - beta)) + beta * beta;
+        let slope = 0.5 * (39.0 * beta * beta / deviance + 1.0 / 41.0 - 1.0);
+        let dispersion = 40.0 * (1.0 + 1.14 * 1.14) / 39.0;
+        assert!(slope < 0.0, "the criterion must leave the near face: {slope:.3e}");
+        for weightless in [0, 40] {
+            let (near, band, far) = laws(weightless);
+            let gap = (near - slope).abs();
+            assert!(gap <= band, "{weightless} weightless rows: slope {near:.6e} against {slope:.6e}");
+            let gap = (far - dispersion).abs();
+            let rounding = accumulation_growth(4 * (40 + weightless)) * dispersion;
+            assert!(gap <= rounding, "{weightless} weightless rows: {far:.6e} against {dispersion:.6e}");
+        }
     }
 }

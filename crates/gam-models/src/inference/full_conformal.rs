@@ -103,9 +103,7 @@
 //! have finite support or use a certified tail when one is available. The
 //! numerical engine encloses unresolved candidates conservatively, including
 //! the full support if a tail cannot be certified. Gamma is continuous and
-//! is walked with certified refits and conservative bounds. The
-//! predict route and the Python `glm_full_conformal` instrument both call
-//! that one engine.
+//! is walked with certified refits and conservative bounds.
 //!
 //! # Layer 3: the honest map (see [`honest`])
 //!
@@ -774,13 +772,6 @@ fn solve_lower_triangular_transposed(lower: &Array2<f64>, b: &Array2<f64>) -> Ar
 /// `M₀ = XᵀX + Sλ` (the Gaussian-identity, unit-weight, dispersion-unscaled
 /// normal matrix stored in `FitGeometry`) as `Sλ = M₀ − XᵀX`, so no penalty
 /// re-derivation is needed.
-///
-/// Older payloads persisted the training `x` and `y` beside `s_lambda` under
-/// the same field; deserialization reads `s_lambda` and ignores them. Payloads
-/// written before `penalty_count` existed (v32 and older) read it as `None`, and
-/// their rows are refused with [`ConformalRefusal::UnknownPenaltyStructure`]. A
-/// v32 binary refuses a payload carrying the count by version (v33), so no binary
-/// publishes a frozen-λ set for a fit whose smoothing selection it cannot see.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExactFullConformalPenalty {
     /// Frozen penalty `Sλ = M₀ − XᵀX` at the fitted smoothing parameters (p × p).
@@ -788,31 +779,12 @@ pub struct ExactFullConformalPenalty {
     /// Number of smoothing parameters the fit selected, which decides whether
     /// the REML re-selecting map is computable
     /// ([`honest::honest_full_conformal_with_uniform`]).
-    #[serde(default)]
-    penalty_count: Option<usize>,
-    /// The penalty's COMPONENTS in the fit's own basis, one `S_k` per selected
-    /// smoothing parameter, with [`Self::log_strengths`] their fitted `ln λ_k`
-    /// (v40, gam#4103).
-    ///
-    /// `s_lambda` above is `Σ_k λ_k S_k`, and a sum is not enough to re-select
-    /// against. The honest map's criterion carries `log|Σ_k e^{ρ_k}S_k|₊`, which
-    /// is a function of the components and their scales and not of their sum --
-    /// "an assembled sum has already lost it" (#2644). At ONE penalty the term
-    /// is `rank(S)·ρ` plus a constant that cancels in every comparison, which is
-    /// exactly why the single-penalty arm re-selects off `s_lambda` alone and
-    /// why nothing above one could.
-    ///
-    /// Empty for a v39 or older payload, which carries no components; those rows
-    /// keep the verdict they already had. Never partially filled: the
-    /// constructor below validates the set's structure (one strength per block,
-    /// every block `p × p` and finite) and says why it does not test the sum.
-    // Omitted when empty, so a payload with no components (v39 and older, or a
-    // single-penalty fit) re-serializes to its own shape.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    penalty_count: usize,
+    /// One `p × p` block `S_k` per smoothing parameter in the fit's own basis
+    /// (gam#4103), for the families whose set re-selects several strengths. Its
+    /// criterion carries `log|Σ_k e^{ρ_k}S_k|₊`, which the sum `s_lambda` has
+    /// lost (#2644). Empty for a Gaussian fit.
     components: Vec<Array2<f64>>,
-    /// The fitted `ln λ_k`, aligned 1:1 with [`Self::components`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    log_strengths: Vec<f64>,
 }
 
 impl ExactFullConformalPenalty {
@@ -830,78 +802,28 @@ impl ExactFullConformalPenalty {
         }
         Ok(Self {
             s_lambda: m - gram,
-            penalty_count: Some(penalty_count),
+            penalty_count,
             components: Vec::new(),
-            log_strengths: Vec::new(),
         })
     }
 
-    /// Wrap an already-recovered frozen penalty. The GLM arm recovers it from
-    /// the observed-information Gram with
-    /// [`super::full_conformal_glm::penalty_from_normal_and_gram`].
-    pub fn from_s_lambda(s_lambda: Array2<f64>, penalty_count: usize) -> Result<Self, String> {
-        if s_lambda.nrows() != s_lambda.ncols() {
+    /// A frozen penalty recovered from the observed-information Gram with
+    /// [`super::full_conformal_glm::penalty_from_normal_and_gram`], and its
+    /// component blocks.
+    ///
+    /// The blocks are not checked against `s_lambda`: that is recovered by
+    /// cancellation, so its error is on the scale of the normal matrix, and the
+    /// re-selecting map reads the blocks alone.
+    pub fn from_components(
+        s_lambda: Array2<f64>,
+        components: Vec<Array2<f64>>,
+    ) -> Result<Self, String> {
+        let p = s_lambda.nrows();
+        if s_lambda.ncols() != p {
             return Err("exact full conformal penalty: Sλ is not square".to_string());
         }
-        Ok(Self {
-            s_lambda,
-            penalty_count: Some(penalty_count),
-            components: Vec::new(),
-            log_strengths: Vec::new(),
-        })
-    }
-
-    /// The frozen penalty `Sλ` (p × p).
-    pub fn s_lambda(&self) -> &Array2<f64> {
-        &self.s_lambda
-    }
-
-    /// Coefficient dimension `p`.
-    pub fn p(&self) -> usize {
-        self.s_lambda.nrows()
-    }
-
-    /// Number of smoothing parameters the fit selected; `None` for a payload
-    /// written before the count was persisted.
-    pub fn penalty_count(&self) -> Option<usize> {
-        self.penalty_count
-    }
-
-    /// Carry the penalty's components and their fitted `ln λ_k` (v40, #4103).
-    ///
-    /// Validated for STRUCTURE only: one strength per component, every block
-    /// square at this penalty's own `p`, and every entry finite. It deliberately
-    /// does not test that `Σ_k e^{ρ_k}S_k` reproduces `s_lambda`, and the reason
-    /// is that the two are not formed the same way and the consumer does not need
-    /// them to agree.
-    ///
-    /// `s_lambda` is recovered by CANCELLATION, `M₀ − XᵀX`, so its error is
-    /// denominated in `‖M₀‖` — a scale this constructor does not hold. A band
-    /// derived from the components' own accumulation would be far tighter than
-    /// that and would fire on correct sets; a band loose enough to cover the
-    /// cancellation would certify nothing. Neither is worth having, so neither
-    /// is written.
-    ///
-    /// Nothing is lost by declining the test. The honest map forms
-    /// `Σ_k e^{ρ_k}S_k` from these components at every trial strength and never
-    /// reads `s_lambda`, which stays what it always was: the FROZEN penalty the
-    /// frozen-map arm is defined against. The two quantities answer different
-    /// questions and are not required to be the same matrix to the last ulp.
-    pub fn with_components(
-        mut self,
-        components: Vec<Array2<f64>>,
-        log_strengths: Vec<f64>,
-    ) -> Result<Self, String> {
-        if components.len() != log_strengths.len() {
-            return Err(format!(
-                "exact full conformal penalty: {} penalty component(s) against {} log-strength(s)",
-                components.len(),
-                log_strengths.len()
-            ));
-        }
-        let p = self.p();
         for (index, block) in components.iter().enumerate() {
-            if block.nrows() != p || block.ncols() != p {
+            if block.dim() != (p, p) {
                 return Err(format!(
                     "exact full conformal penalty: component {index} is {}x{} on a {p}-column \
                      penalty",
@@ -915,25 +837,31 @@ impl ExactFullConformalPenalty {
                 ));
             }
         }
-        if log_strengths.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "exact full conformal penalty: a fitted log-strength is not finite".to_string(),
-            );
-        }
-        self.components = components;
-        self.log_strengths = log_strengths;
-        Ok(self)
+        Ok(Self {
+            s_lambda,
+            penalty_count: components.len(),
+            components,
+        })
     }
 
-    /// The penalty's components in the fit's own basis, empty for a v39 or
-    /// older payload.
+    /// The frozen penalty `Sλ` (p × p).
+    pub fn s_lambda(&self) -> &Array2<f64> {
+        &self.s_lambda
+    }
+
+    /// Coefficient dimension `p`.
+    pub fn p(&self) -> usize {
+        self.s_lambda.nrows()
+    }
+
+    /// Number of smoothing parameters the fit selected.
+    pub fn penalty_count(&self) -> usize {
+        self.penalty_count
+    }
+
+    /// The penalty's component blocks, empty for a Gaussian fit.
     pub fn components(&self) -> &[Array2<f64>] {
         &self.components
-    }
-
-    /// The fitted `ln λ_k`, aligned 1:1 with [`Self::components`].
-    pub fn log_strengths(&self) -> &[f64] {
-        &self.log_strengths
     }
 
     /// Join the frozen penalty to labeled rows `(X, y)` for the per-test-row
@@ -989,8 +917,8 @@ pub struct ExactFullConformalSubstrate {
     y: Array1<f64>,
     /// Frozen penalty `Sλ` at the fitted smoothing parameters (p × p).
     s_lambda: Array2<f64>,
-    /// Smoothing parameters the fit selected (`None`: not recorded).
-    penalty_count: Option<usize>,
+    /// Smoothing parameters the fit selected.
+    penalty_count: usize,
 }
 
 /// One test row's full-conformal verdict: the outer `[lower, upper]` envelope
@@ -1012,44 +940,6 @@ pub struct ExactFullConformalInterval {
 }
 
 impl ExactFullConformalSubstrate {
-    /// Build the substrate from the training design, response, prior weights,
-    /// the converged penalized normal matrix `M₀ = XᵀX + Sλ` and the fit's
-    /// smoothing-parameter count. Recovers the frozen penalty `Sλ = M₀ − XᵀX`
-    /// once. Rejects non-unit prior weights and shape mismatches, identically to
-    /// the rest of this module.
-    pub fn from_design_unit_weight_normal_matrix(
-        x: &Array2<f64>,
-        y: &Array1<f64>,
-        prior_weights: &Array1<f64>,
-        m: &Array2<f64>,
-        penalty_count: usize,
-    ) -> Result<Self, String> {
-        let n = x.nrows();
-        let p = x.ncols();
-        if y.len() != n || prior_weights.len() != n {
-            return Err("exact full conformal substrate: row-count mismatch".to_string());
-        }
-        if m.nrows() != p || m.ncols() != p {
-            return Err("exact full conformal substrate: normal-matrix shape mismatch".to_string());
-        }
-        if prior_weights.iter().any(|&w| w != 1.0) {
-            return Err(
-                "exact full conformal requires unit prior weights: a reweighted training row \
-                 is not exchangeable with the test row, so the finite-sample coverage proof \
-                 does not apply"
-                    .to_string(),
-            );
-        }
-        // Sλ = M₀ − XᵀX (frozen at the fitted smoothing parameters).
-        let s_lambda = m - &x.t().dot(x);
-        Ok(Self {
-            x: x.clone(),
-            y: y.clone(),
-            s_lambda,
-            penalty_count: Some(penalty_count),
-        })
-    }
-
     /// Coefficient dimension `p`.
     pub fn p(&self) -> usize {
         self.x.ncols()
@@ -1447,61 +1337,6 @@ mod tests {
                 .is_ok()
         );
     }
-
-    /// A v28 or older payload persisted the training `x` and `y` beside `s_lambda` in the
-    /// conformal field. It must still load (reading `s_lambda` alone), and the
-    /// field it re-serializes to carries no per-row data.
-    #[test]
-    fn legacy_substrate_with_training_rows_loads_as_penalty_only() {
-        let n = 7usize;
-        let p = 3usize;
-        let x = Array2::<f64>::from_shape_fn((n, p), |(i, j)| (i * p + j) as f64 * 0.1);
-        let y = Array1::<f64>::from_shape_fn(n, |i| i as f64);
-        let s_lambda = Array2::<f64>::from_shape_fn((p, p), |(i, j)| if i == j { 2.0 } else { 0.0 });
-        let legacy = serde_json::json!({
-            "x": serde_json::to_value(&x).expect("x"),
-            "y": serde_json::to_value(&y).expect("y"),
-            "s_lambda": serde_json::to_value(&s_lambda).expect("s_lambda"),
-        });
-
-        let penalty: ExactFullConformalPenalty =
-            serde_json::from_value(legacy).expect("a v28 conformal substrate must load");
-        assert_eq!(penalty.p(), p);
-
-        let reencoded = serde_json::to_value(&penalty).expect("serialize penalty");
-        let mut keys: Vec<&str> = reencoded
-            .as_object()
-            .expect("penalty JSON object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec!["penalty_count", "s_lambda"],
-            "only the p x p penalty and its count are persisted"
-        );
-        assert_eq!(penalty.penalty_count, None, "a legacy payload records no count");
-
-        let substrate = penalty
-            .with_labeled_rows(x.clone(), y.clone())
-            .expect("labeled rows of width p join the penalty");
-        assert_eq!(substrate.n(), n);
-        // Without the count the re-selecting map is unknown: the row is refused
-        // loudly and gets the frozen set, never a silent guarantee.
-        let row = substrate
-            .interval(&Array1::from_vec(vec![0.3, 0.1, 0.2]), 0.2, 0)
-            .expect("legacy row");
-        assert_eq!(
-            row.certificate,
-            ConformalCertificate::Refused(ConformalRefusal::UnknownPenaltyStructure)
-        );
-        assert!(
-            penalty
-                .with_labeled_rows(x.slice(ndarray::s![.., ..2]).to_owned(), y)
-                .is_err()
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1717,7 +1552,7 @@ mod smoothed_tests {
                 &y,
                 &weights,
                 &penalty,
-                Some(0),
+                0,
                 &star,
                 0.5,
                 u,
@@ -1736,7 +1571,7 @@ mod smoothed_tests {
                 &y,
                 &weights,
                 &penalty,
-                Some(0),
+                0,
                 &star,
                 0.5,
                 1.0
@@ -1771,7 +1606,7 @@ mod smoothed_tests {
             ],
             y: array![-0.6, 0.2, -0.1, 0.7, 0.4, 1.3],
             s_lambda: array![[0.0, 0.0], [0.0, 0.5]],
-            penalty_count: Some(0),
+            penalty_count: 0,
         };
         let star = array![1.0, 0.3];
         for row_index in [0, 2, 7] {
@@ -1794,7 +1629,7 @@ mod smoothed_tests {
             x: array![[1.0]],
             y: array![0.0],
             s_lambda: array![[0.0]],
-            penalty_count: Some(0),
+            penalty_count: 0,
         };
         let empty = substrate
             .interval_with_uniform(&array![1.0], 0.5, 0.25)

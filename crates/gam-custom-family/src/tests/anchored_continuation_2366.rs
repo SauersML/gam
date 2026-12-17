@@ -323,6 +323,41 @@ fn double_well_options() -> BlockwiseFitOptions {
     }
 }
 
+/// A penalty over all coefficients takes part in the solve of a family with one block and no
+/// Hessian workspace: the mode is the stationary point with that penalty, and the reported penalty
+/// counts it. With both penalties the tilted wells have a single minimum.
+#[test]
+fn a_joint_penalty_takes_part_in_the_solve_of_a_single_block() {
+    let strength = 6.0_f64;
+    let penalty = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0]],
+        initial_log_lambda: strength.ln(),
+        nullspace_dim: 0,
+        group: None,
+    };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(vec![penalty]), vec![strength.ln()], 1)
+        .expect("a penalty on one coefficient");
+    let options = BlockwiseFitOptions {
+        joint_penalties: Some(Arc::new(bundle)),
+        ..double_well_options()
+    };
+    let inner = inner_blockwise_fit(
+        &TiltedDoubleWellFamily::new(TILT),
+        &[double_well_spec(-2.0)],
+        &[array![0.0]],
+        &options,
+        None,
+    )
+    .expect("one minimum");
+    assert!(inner.converged);
+    let beta = inner.block_states[0].beta[0];
+    let slope = 4.0 * beta * (beta * beta - 1.0) + TILT + (1.0 + strength) * beta;
+    assert!(slope.abs() < 1e-7, "at {beta} the objective with both penalties still has slope {slope}");
+    let expected = 0.5 * (1.0 + strength) * beta * beta;
+    assert!((inner.penalty_value - expected).abs() < 1e-9, "{} against {expected}", inner.penalty_value);
+}
+
 /// A coefficient solve assembles no determinant curvature, and the criterion at the mode it
 /// returns assembles it once: a continuation waypoint, which only needs the mode, pays for
 /// nothing else.
@@ -564,10 +599,10 @@ fn a_missing_second_curvature_derivative_is_named() {
 /// The end-to-end property: a whole production fit is a function of the model
 /// and the data, not of the coefficients the caller happened to pass in.
 ///
-/// This is the statement #2363 wants for cache state, obtained here from the
-/// definition rather than from a per-family patch: the persistent cache seeds β,
-/// and once β is selected by the continuation instead of by the seed, a warm
-/// cache can change how fast the fit is reached but not where it lands.
+/// This is the statement #2363 wants, obtained here from the definition rather
+/// than from a per-family patch: once β is selected by the continuation instead
+/// of by the seed, a start can change how fast the fit is reached but not where
+/// it lands.
 /// The measured residual across seeds, `3.4e-14` relative, is far below what the
 /// inner corrector resolves and far above zero. The cross-seed bound is stated
 /// as the inner tolerance for that reason; a repeat-run control pins down which
@@ -873,6 +908,85 @@ fn a_mode_at_its_root_to_rounding_certifies_2973() {
     }
 }
 
+/// A direction held at a place moves the mode as its quadratic `½τ(dᵀβ − c)²` says. The criterion
+/// gets no strength for it, with a penalty across the blocks beside it and without.
+#[test]
+fn a_held_direction_moves_the_mode_and_adds_no_strength() {
+    let family = RoundedQuadraticFamily { center: array![1.3, -0.4], curvature: 1.0 };
+    let specs = [rounded_quadratic_spec()];
+    let direction = array![0.6, 0.8];
+    let (strength, place) = (50.0, 2.0);
+    let held = gam_problem::HeldDirection { direction: direction.clone(), strength, place };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(Vec::new()), Vec::new(), 2)
+        .and_then(|bundle| bundle.holding(held))
+        .expect("a held direction");
+    let options =
+        BlockwiseFitOptions { joint_penalties: Some(Arc::new(bundle)), ..double_well_options() };
+    let across = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0, 0.0], [0.0, 0.0]],
+        initial_log_lambda: 0.0,
+        nullspace_dim: 1,
+        group: None,
+    };
+    for joint in [Vec::new(), vec![across]] {
+        let layout = crate::penalty_labels::penalty_label_layout_with_joint(
+            &specs,
+            vec![1],
+            joint.clone(),
+        )
+        .expect("a valid layout");
+        let evaluate = |rho: &Array1<f64>| {
+            outerobjectivegradienthessian_labeled(
+                &family,
+                &specs,
+                &options,
+                &layout,
+                rho,
+                None,
+                &gam_problem::RhoPrior::Flat,
+                EvalMode::ValueAndGradient,
+            )
+            .expect("an evaluation with a held direction")
+        };
+        let rho = Array1::from_iter([0.3, -0.5].into_iter().take(1 + joint.len()));
+        let evaluation = evaluate(&rho);
+
+        let mut curvature =
+            Array2::<f64>::eye(2) + array![[1.0, -3.0], [-3.0, 9.0]] * rho[0].exp();
+        for (spec, rho) in joint.iter().zip(rho.iter().skip(1)) {
+            curvature.scaled_add(rho.exp(), &spec.matrix);
+        }
+        for ((row, column), value) in curvature.indexed_iter_mut() {
+            *value += strength * direction[row] * direction[column];
+        }
+        let pull = &family.center + &(&direction * (strength * place));
+        let determinant =
+            curvature[[0, 0]] * curvature[[1, 1]] - curvature[[0, 1]] * curvature[[1, 0]];
+        let mode = [
+            (curvature[[1, 1]] * pull[0] - curvature[[0, 1]] * pull[1]) / determinant,
+            (curvature[[0, 0]] * pull[1] - curvature[[1, 0]] * pull[0]) / determinant,
+        ];
+        for (found, exact) in evaluation.warm_start.block_beta[0].iter().zip(mode) {
+            assert!((found - exact).abs() < 1e-8, "coefficient {found}, exactly {exact}");
+        }
+
+        assert_eq!(evaluation.gradient.len(), rho.len());
+        for (index, &slope) in evaluation.gradient.iter().enumerate() {
+            let value = |step: f64| {
+                let mut moved = rho.clone();
+                moved[index] += step;
+                evaluate(&moved).objective
+            };
+            let difference = (value(1e-4) - value(-1e-4)) / 2e-4;
+            assert!(
+                (slope - difference).abs() < 1e-6,
+                "slope {slope} against the difference {difference} along strength {index}"
+            );
+        }
+    }
+}
+
 /// #2973, #3173: every θ of a walk has one published mode, whatever the walk did before.
 ///
 /// From a shallow incumbent the walk goes past the shallow well's fold at
@@ -902,6 +1016,7 @@ fn a_walk_across_a_fold_publishes_one_mode_per_theta_2973() {
             &layout,
             &point,
             &state.mode_starts_for(&point),
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -974,6 +1089,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
             &layout,
             &rho,
             &[Some(incumbent), Some(&deep)],
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -1024,6 +1140,82 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     );
 }
 
+/// The published mode is the lower one. The search hears of the incumbent's where that holds more
+/// mass, and of nothing where the published one does. The likelier incumbent is made by adding to
+/// the deep mode's price, since the tilt alone gives the deep well both. At ρ = 0.5 the shallow
+/// mode is near its fold (its correction's share is 1.46, against 0.40 at ρ = −1), and there its
+/// Laplace value is no measure of its mass.
+#[test]
+fn a_likelier_incumbent_is_named_beside_the_published_mode() {
+    use gam_solve::estimate::outer_eval_capture::{
+        begin_certificate_parts_capture, take_certificate_evidence,
+    };
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
+    let deep = deep_well_seed_3173();
+    type Starts<'a> = [Option<&'a crate::assembly::ConstrainedWarmStart>; 2];
+    let evaluate = |rho: f64, starts: Starts<'_>, added: f64| {
+        let rho = array![rho];
+        begin_certificate_parts_capture();
+        let published = evaluate_lowest_mode(
+            &family,
+            &specs,
+            &rho,
+            &starts,
+            0,
+            EvalMode::ValueAndGradient,
+            |start| {
+                correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
+                    .map(|(inner, _)| inner)
+            },
+            |inner, eval_mode| {
+                let mut priced = outerobjective_from_coefficient_mode_labeled(
+                    &family,
+                    &specs,
+                    &options,
+                    &layout,
+                    &rho,
+                    &gam_problem::RhoPrior::Flat,
+                    inner,
+                    eval_mode,
+                )?;
+                if priced.warm_start.block_beta[0][0] < 0.0 {
+                    priced.objective += added;
+                }
+                Ok(priced)
+            },
+        )
+        .expect("a mode");
+        (published.evaluation, take_certificate_evidence())
+    };
+    let (published, evidence) = evaluate(-1.0, [None, Some(&deep)], 5.0);
+    let beta = published.warm_start.block_beta[0][0];
+    assert!(is_deep_mode_2973(-1.0, beta), "the lower mode is published; got {beta}");
+    let named = evidence.likelier_optimum.expect("the shallow incumbent holds more mass");
+    assert_eq!(named.priced.criterion.to_bits(), published.objective.to_bits());
+    assert_eq!(named.priced.penalized_objective, published.inner.objective.value);
+    assert!(named.priced.penalized_objective < named.likelier.penalized_objective);
+    assert!(named.likelier.criterion < named.priced.criterion);
+    assert!(named.likelier.predictors[0][0] > 0.0 && named.priced.predictors[0][1] < 0.0);
+    let text = named.to_string();
+    assert!(text.contains("two solutions at the same smoothing strengths"), "{text}");
+
+    let (alone, alone_evidence) = evaluate(-1.0, [Some(&deep), None], 5.0);
+    assert_eq!(alone.objective.to_bits(), published.objective.to_bits());
+    assert_eq!(alone_evidence.likelier_optimum, None, "the published mode is the incumbent's own");
+    assert!(!evidence.parts.is_empty());
+    assert_eq!(
+        format!("{:?}", evidence.parts),
+        format!("{:?}", alone_evidence.parts),
+        "the published mode's evidence stays"
+    );
+    let named_at = |rho, added| evaluate(rho, [None, Some(&deep)], added).1.likelier_optimum;
+    assert_eq!(named_at(-1.0, 0.0), None, "the deep well has both");
+    assert_eq!(named_at(0.5, 5.0), None, "the shallow mode is near its fold");
+}
+
 /// Where every start certifies one mode, the search follows it from the accepted iterate alone and
 /// solves the other start again after 1, 2, 4, … steps, and at a followed mode's own θ. The
 /// double well has one minimum while `e^ρ > 4`, and two at ρ = 0.5.
@@ -1040,8 +1232,11 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
         let rho = array![rho];
         *mode = evaluate_lowest_mode(
             &family,
+            &specs,
             &rho,
             &[Some(&*mode), None],
+            0,
+            EvalMode::ValueAndGradient,
             |start| {
                 solves.set(solves.get() + 1);
                 if start.is_some() && incumbent_refuses.get() {
@@ -1050,7 +1245,7 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
                 correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
                     .map(|(inner, _)| inner)
             },
-            |inner| {
+            |inner, eval_mode| {
                 outerobjective_from_coefficient_mode_labeled(
                     &family,
                     &specs,
@@ -1059,7 +1254,7 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
                     &rho,
                     &gam_problem::RhoPrior::Flat,
                     inner,
-                    EvalMode::ValueAndGradient,
+                    eval_mode,
                 )
             },
         )
@@ -1074,6 +1269,13 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
     assert!(mode.was_followed());
     assert_eq!(step(&mut mode, 2.4), 2, "a followed mode is checked at its own θ");
     assert!(!mode.was_followed());
+    // A search that evaluates each point twice checks at every step. The stretch then grows with
+    // the steps made and not with the number of checks.
+    for k in 1..=70 {
+        let rho = 2.4 - 1e-3 * f64::from(k);
+        assert_eq!([step(&mut mode, rho), step(&mut mode, rho)], [1, 2]);
+    }
+    assert_eq!(mode.agreement, Some(StartAgreement { followed: 0, span: 4 + 1 + 70 }));
 
     incumbent_refuses.set(true);
     assert_eq!(step(&mut mode, 2.3), 2, "a refused solve brings the other start back");
@@ -1103,7 +1305,6 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
         canonical_start: None,
-        store: None,
         hessian_declared: true,
     };
     let accepted_steps = Arc::new(AtomicUsize::new(0));
@@ -1127,6 +1328,67 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
     state.reset();
     assert_eq!(trial_follows(&mut state, 2.8), None);
     assert_eq!(trial_follows(&mut state, 2.79), Some(false), "a step of the certificate");
+}
+
+/// #2349: once the search has left a stall that its history of modes caused, the canonical start
+/// leads and the walk's own mode stays among the starts.
+///
+/// The canonical start is in the shallow well and the walk in the deep one. At ρ = 0.5 both are
+/// minima, and the lower one is the walk's. At ρ = 3 the wells are one, so the two starts tie.
+#[test]
+fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start_2349() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = label_layout(&specs);
+    let shallow = crate::assembly::ConstrainedWarmStart {
+        block_beta: vec![array![2.0]],
+        ..deep_well_seed_3173()
+    };
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: Some(&shallow),
+        hessian_declared: true,
+    };
+    let evaluate = |state: &mut CustomOuterState, rho: f64| {
+        let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
+        let eval = criterion.evaluate(&family, state, &array![rho], order).expect("a mode");
+        (eval.cost.to_bits(), eval.gradient[0].to_bits(), eval.inner_beta_hint.expect("a mode")[0])
+    };
+    // A walk that `steps` lead through the deep well before the switch.
+    let walk = |steps: &[f64]| {
+        let (cold, accepted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let mut state = CustomOuterState::new_with_cold_signal(
+            Some(deep_well_seed_3173()),
+            Arc::clone(&cold),
+            Arc::clone(&accepted),
+        );
+        for &rho in steps {
+            evaluate(&mut state, rho);
+            accepted.fetch_add(1, Ordering::Relaxed);
+        }
+        cold.store(true, Ordering::Relaxed);
+        (state, accepted)
+    };
+
+    let (mut state, accepted) = walk(&[0.4, 0.45]);
+    let trial = evaluate(&mut state, 0.5);
+    assert!(is_deep_mode_2973(0.5, trial.2), "the walk's mode is the lower one: {trial:?}");
+    assert_eq!(state.last_incumbent_mode_excess, None, "the walk's own start led there");
+
+    // The certificate reads the same bits after a reset, with another point priced in between.
+    accepted.fetch_add(1, Ordering::Relaxed);
+    evaluate(&mut state, 0.48);
+    state.reset();
+    assert_eq!(evaluate(&mut state, 0.5), trial);
+
+    // Where the starts tie, the walk leaves no trace.
+    let ties = [&[0.4, 0.45][..], &[2.0], &[3.1, 3.05]].map(|steps| evaluate(&mut walk(steps).0, 3.0));
+    let canonical = evaluate(&mut CustomOuterState::new(Some(shallow.clone())), 3.0);
+    assert_eq!(ties, [canonical; 3]);
 }
 
 /// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
@@ -1480,6 +1742,7 @@ fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
             &layout,
             &array![well_rho, quadratic_rho],
             &[None],
+            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )

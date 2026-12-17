@@ -44,9 +44,9 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
 ///
 /// A nonconvex inner objective can hold several modes at one ρ, and then the criterion is a
 /// function of ρ only once a rule picks one (#2366). A family's own homotopy at the caller's
-/// ρ is the strongest rule, the walk from the most smoothed point `rho_anchor` is the next,
-/// and `caller`'s start is what remains. A continuation that cannot certify its choice
-/// declines, and the fit records that its mode came from a seed (#2612).
+/// ρ is the strongest rule, and the walk from the most smoothed point `rho_anchor` is the next.
+/// A continuation that cannot certify its choice declines. The blocks' own start is what
+/// remains then, and the fit records that its mode came from a seed (#2612).
 pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -55,7 +55,6 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     rho_prior: &gam_problem::RhoPrior,
     rho_anchor: &Array1<f64>,
     rho0: &Array1<f64>,
-    caller: Option<ConstrainedWarmStart>,
 ) -> (
     Option<ConstrainedWarmStart>,
     gam_solve::model_types::CoefficientModeSelection,
@@ -72,7 +71,7 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
         Err(refusal) => log::debug!("[OUTER] objective homotopy declined: {refusal}"),
     }
     if !inner_objective_may_have_several_modes(family) {
-        return (caller, CoefficientModeSelection::UniqueMode);
+        return (None, CoefficientModeSelection::UniqueMode);
     }
     match anchored_continuation_seed(family, specs, options, layout, rho_prior, rho_anchor, rho0) {
         Ok(seed) => (
@@ -84,12 +83,7 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
         ),
         Err(refusal) => {
             log::debug!("[OUTER] anchored continuation declined: {refusal}");
-            (
-                caller,
-                CoefficientModeSelection::SeedSelected {
-                    reason: refusal.to_string(),
-                },
-            )
+            (None, CoefficientModeSelection::SeedSelected { reason: refusal.to_string() })
         }
     }
 }
@@ -102,6 +96,7 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     layout: &PenaltyLabelLayout,
     rho: &Array1<f64>,
     starts: &[Option<&ConstrainedWarmStart>],
+    incumbent: usize,
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
@@ -111,15 +106,18 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     let rho_dim = layout.penalty_counts.iter().sum::<usize>();
     evaluate_lowest_mode(
         family,
+        specs,
         rho,
         starts,
+        incumbent,
+        eval_mode,
         |start| {
-            let (mut inner, _) =
+            let (inner, _) =
                 correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
-            certify_inner_mode(family, specs, &labeled_options, &mut inner, rho_dim, 0)?;
+            certify_inner_mode(&labeled_options, &inner, rho_dim, 0)?;
             Ok(inner)
         },
-        |inner| {
+        |inner, eval_mode| {
             outerobjective_from_coefficient_mode_labeled(
                 family, specs, options, layout, rho, rho_prior, inner, eval_mode,
             )
@@ -134,11 +132,8 @@ pub(crate) struct OuterCriterion<'a> {
     pub(crate) options: &'a BlockwiseFitOptions,
     pub(crate) layout: &'a PenaltyLabelLayout,
     pub(crate) rho_prior: &'a gam_problem::RhoPrior,
-    /// Where a cold evaluation starts: the mode the fit's rule chose, so that dropping the
-    /// history does not change the branch (#2349).
+    /// Where a cold evaluation starts first: the mode the fit's rule chose (#2349).
     pub(crate) canonical_start: Option<&'a ConstrainedWarmStart>,
-    pub(crate) store:
-        Option<&'a crate::custom_family_persistent_warm_start::PersistentCustomFamilyCache>,
     pub(crate) hessian_declared: bool,
 }
 
@@ -171,11 +166,7 @@ impl OuterCriterion<'_> {
         if mode != EvalMode::ValueOnly {
             outer.terminal_mode = None;
         }
-        let seed = SeedIdentity::of(if force_cold {
-            self.canonical_start
-        } else {
-            outer.seed_for(rho)
-        });
+        let seed = SeedIdentity::of(outer.seed_for(rho));
         let mut answered = false;
         let priced = match outer.published_at(rho, &seed) {
             Some((published, incumbent_mode_excess)) => match published.answer(mode) {
@@ -202,13 +193,14 @@ impl OuterCriterion<'_> {
             None => {
                 // Its outer Hessian may hold a whole workspace, and this solve needs the room.
                 outer.published = None;
-                let starts: Vec<_> = if force_cold {
-                    std::iter::once(self.canonical_start)
-                        .chain(outer.fixed_starts.iter().map(Option::as_ref))
-                        .collect()
-                } else {
-                    outer.mode_starts_for(rho)
-                };
+                let mut starts = outer.mode_starts_for(rho);
+                let mut incumbent = 0;
+                if force_cold && inner_objective_may_have_several_modes(family) {
+                    starts.insert(0, self.canonical_start);
+                    incumbent = 1;
+                } else if force_cold {
+                    starts = vec![self.canonical_start];
+                }
                 evaluate_labeled_lowest_mode(
                     family,
                     self.specs,
@@ -216,6 +208,7 @@ impl OuterCriterion<'_> {
                     self.layout,
                     rho,
                     &starts,
+                    incumbent,
                     self.rho_prior,
                     mode,
                 )
@@ -255,7 +248,6 @@ impl OuterCriterion<'_> {
         if mode == EvalMode::ValueOnly {
             return Ok(OuterEval::value_only(eval.objective, rho.len(), inner_beta_hint));
         }
-        store_persistent_custom_family_warm_start(self.store, self.specs, &eval.warm_start);
         outer.record_first_order_mode(eval.warm_start);
         outer.terminal_mode = Some(CustomFamilyTerminalMode {
             gradient: eval.gradient.clone(),
@@ -303,9 +295,6 @@ impl OuterCriterion<'_> {
                 }
                 HessianValue::Dense(hessian) if hessian.iter().any(|value| !value.is_finite()) => {
                     "the outer Hessian is non-finite"
-                }
-                HessianValue::Operator(operator) if requested && operator.dim() != dimension => {
-                    "the outer Hessian does not match the outer dimension"
                 }
                 _ => return None,
             }
@@ -365,8 +354,12 @@ pub(crate) struct CustomOuterState {
     pub(crate) last_inner_refusal: Option<CustomFamilyError>,
     /// Raised by the optimizer to leave a stall that the history of modes caused (#2349).
     pub(crate) force_cold_signal: Arc<AtomicBool>,
-    /// Set by the first such signal. Every later evaluation then starts cold, the terminal one
-    /// included, so that the certificate reads the surface the search descended.
+    /// Set by the first such signal. In every later evaluation the canonical start then comes
+    /// before the walk's own mode, which it replaces within a tie. That holds for the terminal
+    /// evaluation too, so that the certificate reads the surface the search descended.
+    ///
+    /// The walk's mode stays among the starts. Without it a trial beside an accepted point could
+    /// publish a higher mode than that point's own, and no step from there was accepted.
     pub(crate) force_cold_latched: bool,
     /// Accepted outer steps, counted by the optimizer.
     pub(crate) accepted_step_signal: Arc<AtomicUsize>,
@@ -556,8 +549,10 @@ impl CustomOuterState {
 
     /// Whether this evaluation starts cold ([`Self::force_cold_latched`]).
     pub(crate) fn take_force_cold(&mut self) -> bool {
-        if self.force_cold_signal.swap(false, Ordering::Relaxed) {
+        if self.force_cold_signal.swap(false, Ordering::Relaxed) && !self.force_cold_latched {
             self.force_cold_latched = true;
+            // The walk's mode won its ties there.
+            self.published = None;
         }
         self.force_cold_latched
     }

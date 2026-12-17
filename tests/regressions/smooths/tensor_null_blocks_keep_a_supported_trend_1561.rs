@@ -18,10 +18,9 @@
 // cannot express that ordering, and a fix that merely added coordinates without
 // letting REML use them would fail it.
 
+use crate::common::{config, fit_standard};
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -45,14 +44,7 @@ fn tensor_null_blocks_keep_a_supported_trend_and_shrink_absent_ones() {
         rows,
     )
     .expect("encode");
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ te(x, z, k=[6,6])", &ds, &cfg).expect("poisson te fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Poisson fit");
-    };
+    let fit = fit_standard("y ~ te(x, z, k=[6,6])", &ds, &config("poisson"));
     let log_lambdas: Vec<f64> = fit.fit.log_lambdas.iter().copied().collect();
     // Four margin roughness coordinates (each margin's roughness through the
     // other margin's null functions and through their complement, #3951), then

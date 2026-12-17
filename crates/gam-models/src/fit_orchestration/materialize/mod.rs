@@ -2,9 +2,9 @@ use super::*;
 
 mod columns;
 mod family;
-mod latent;
 mod location_scale;
 mod marginal_slope;
+mod response;
 mod secondary;
 mod standard;
 mod survival;
@@ -14,15 +14,14 @@ mod transformation;
 mod validation;
 
 pub use columns::{
-    expand_automatic_fit_formula, fit_required_columns, formula_columns,
+    expand_automatic_fit_formula, fit_required_columns, fit_table_columns, formula_columns,
     resolve_fit_weight_column, resolve_offset_column,
     resolve_weight_column,
 };
-pub(crate) use columns::{no_positive_weight_error, resolve_continuous_column};
+pub(crate) use columns::{check_smooths, no_positive_weight_error, resolve_continuous_column};
 pub(crate) use family::code_two_level_label_response;
 pub use family::{
-    FamilyNuisanceOverrides, is_multinomial_family_name, resolve_family, response_column_kind,
-    scalar_family_from_name,
+    is_multinomial_family_name, resolve_family, response_column_kind, scalar_family_from_name,
 };
 pub use survival_time::{PreparedSurvivalTimeStack, prepare_survival_time_stack};
 pub use validation::is_binary_response;
@@ -37,12 +36,12 @@ pub(crate) use terms::{
 };
 pub(crate) use transformation::materialize_transformation_normal;
 pub(crate) use validation::{
-    refuse_link_spellings, reject_marginal_slope_controls_for_transformation_normal,
+    names_bernoulli_marginal_slope, refuse_link_spellings, reject_marginal_slope_controls_for_transformation_normal,
     reject_survival_only_config_for_nonsurvival, reject_survival_only_terms_for_nonsurvival,
-    requests_bernoulli_marginal_slope,
+    reject_unrealized_precision_priors, requests_bernoulli_marginal_slope,
 };
 
-use latent::*;
+use response::{ResponseModel, resolve_response_model};
 use secondary::*;
 use validation::*;
 
@@ -64,7 +63,6 @@ fn blockwise_fit_options(config: &FitConfig) -> BlockwiseFitOptions {
     with_caller_warm_start(
         BlockwiseFitOptions {
             compute_covariance: config.compute_covariance.unwrap_or(true),
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             ..BlockwiseFitOptions::default()
         },
         config,

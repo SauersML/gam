@@ -13,7 +13,7 @@ fn tight_face(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
 ) -> Result<Option<ActiveLinearConstraintBlock>, CustomFamilyError> {
-    let face = gam_solve::active_set::ConstraintSetReducedFace::reduced_face(
+    let rows = gam_solve::active_set::independent_tight_rows(
         constraints,
         beta.view(),
         gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
@@ -21,12 +21,12 @@ fn tight_face(
     .map_err(|error| {
         CustomFamilyError::trial_point(format!("reducing the tight constraint face: {error}"))
     })?;
-    let rows: Vec<usize> = face.representatives.into_iter().map(|row| row.index()).collect();
     if rows.is_empty() {
         return Ok(None);
     }
     Ok(Some(ActiveLinearConstraintBlock {
         a: constraints.gather_rows(&rows)?.a,
+        sources: Some(rows),
     }))
 }
 
@@ -46,6 +46,26 @@ mod accepted_face_tests {
         );
         let face = tight_face(&constraints, &Array1::zeros(2)).expect("canonical face");
         assert_eq!(face.expect("two walls meet here").a, array![[1.0, 0.0], [0.0, 1.0]]);
+    }
+
+    /// The face numbers its rows through every constrained block, the order in which the
+    /// constrained Laplace term stacks them. A row taken for another block's would move with it.
+    #[test]
+    fn active_rows_are_numbered_through_every_constrained_block() {
+        let block = |a: Array2<f64>, b: Array1<f64>| {
+            Some(ConstraintSet::Dense(LinearInequalityConstraints { a, b }))
+        };
+        let blocks = [
+            block(array![[1.0], [2.0]], array![-1.0, -1.0]),
+            None,
+            block(array![[3.0, 0.0], [0.0, 4.0], [5.0, 6.0]], array![-1.0, -1.0, 0.0]),
+        ];
+        let joint = assemble_joint_linear_constraints(&blocks, &[(0, 1), (1, 3), (3, 5)], 5)
+            .expect("joint rows")
+            .expect("two constrained blocks");
+        let face = tight_face(&joint, &Array1::zeros(5)).expect("face").expect("one tight row");
+        assert_eq!(face.sources, Some(vec![4]));
+        assert_eq!(face.a, array![[0.0, 0.0, 0.0, 5.0, 6.0]]);
     }
 }
 
@@ -134,6 +154,12 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
                 )));
             }
         }
+        if let Some(held) = bundle.held().filter(|held| held.direction.len() != total_joint_p) {
+            return Err(CustomFamilyError::trial_point(format!(
+                "held direction: length {} != total compiled p {total_joint_p}",
+                held.direction.len(),
+            )));
+        }
         assert_eq!(bundle.specs().len(), bundle.log_lambdas().len());
     }
     // The penalty as one function (#2954): every value, increment and curvature
@@ -142,12 +168,17 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
     if let Some(seed) = warm_start
         && seed.block_beta.len() == states.len()
     {
-        // A block whose width differs keeps its own start.
+        // A block whose width differs keeps its own start. A constrained block's hook may
+        // only refuse a β outside its constraints, and a start can lie there: the one past
+        // a mode's saddle does. Such a block's start is seated below.
         for (b, beta_seed) in seed.block_beta.iter().enumerate() {
             if beta_seed.len() == states[b].beta.len() {
-                let beta_projected =
-                    family.post_update_block_beta(&states, b, &specs[b], beta_seed.clone())?;
-                states[b].beta.assign(&beta_projected);
+                let start = if family.block_linear_constraints(&states, b, &specs[b])?.is_some() {
+                    beta_seed.clone()
+                } else {
+                    family.post_update_block_beta(&states, b, &specs[b], beta_seed.clone())?
+                };
+                states[b].beta.assign(&start);
             }
         }
         refresh_all_block_etas(family, specs, &mut states)?;

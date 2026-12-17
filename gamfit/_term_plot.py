@@ -10,6 +10,8 @@ from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 
+from ._matplotlib import pyplot
+from .errors import FormulaError
 from ._partial_effect import PartialEffect
 
 if TYPE_CHECKING:
@@ -28,8 +30,7 @@ def plot_terms(
     n_points: int,
     axes: Any | None,
 ) -> list[Any]:
-    import matplotlib.pyplot as plt
-
+    plt = pyplot()
     if terms is None:
         names = [block.name for block in model.term_blocks if block.kind != "intercept"]
     elif isinstance(terms, str):
@@ -37,7 +38,7 @@ def plot_terms(
     else:
         names = [str(term) for term in terms]
     if not names:
-        raise ValueError("plot_terms: the model has no non-intercept term to draw")
+        raise FormulaError("plot_terms: the model has no non-intercept term to draw")
     effects = [model.partial_dependence(name, n_points=n_points, level=level) for name in names]
     if axes is None:
         _, grid = plt.subplots(1, len(effects), figsize=(4.5 * len(effects), 3.6), squeeze=False)
@@ -45,7 +46,7 @@ def plot_terms(
     else:
         ax_list = list(np.atleast_1d(np.asarray(axes, dtype=object)).ravel())
         if len(ax_list) != len(effects):
-            raise ValueError(
+            raise FormulaError(
                 f"plot_terms: got {len(ax_list)} axes for {len(effects)} terms {names}"
             )
     for effect, ax in zip(effects, ax_list):
@@ -66,7 +67,7 @@ def draw_partial_effect(effect: PartialEffect, ax: Any) -> Any:
     elif len(effect.axes) == 2 and effect.axis_values is not None:
         _draw_surface(effect, ax)
     else:
-        raise ValueError(
+        raise FormulaError(
             f"plot_terms: {effect.term} sweeps axes {list(effect.axes)}; a drawing needs one or "
             "two axes on the default grid. Use partial_dependence() for its numbers."
         )

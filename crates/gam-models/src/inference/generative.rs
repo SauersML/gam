@@ -1,6 +1,5 @@
 use crate::inference::predict_io::PredictResult;
 use crate::transformation_normal::CtnTransformTable;
-use gam_custom_family::{CustomFamily, ParameterBlockState};
 use gam_problem::types::{
     LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily, is_valid_tweedie_power,
 };
@@ -382,11 +381,7 @@ fn binomial_trials_from_prior_weights(
 impl NoiseModel {
     /// Single canonical mapping from a fitted `LikelihoodSpec` (response
     /// distribution + dispersion `gaussian_scale`) to the observation
-    /// `NoiseModel` used for generative sampling. Both simulation
-    /// (`FamilyStrategy::simulate_noise`) and generative inference
-    /// (`generativespec_from_predict`) route through this one helper so the
-    /// set of supported likelihoods and the interpretation of dispersion
-    /// parameters can never diverge between the two paths.
+    /// `NoiseModel` used for generative sampling.
     ///
     /// `nobs` is the number of observations the resulting per-observation
     /// Gaussian `sigma` vector should span; it is ignored for families whose
@@ -1068,98 +1063,33 @@ fn indexed_replicate_seed(seed: u64, draw_index: u64) -> u64 {
     )
 }
 
-/// Draw a seekable range of independently seeded replicate chunks.
-///
-/// `draw_start` is the global draw index and `n_draws` is the range length.
-/// Values are a pure function of `(spec, seed, global_draw, observation)`, so
-/// separate calls over adjacent ranges concatenate bit-for-bit to a single
-/// call over their union. The sink receives global, not range-local, starts.
-pub fn sampleobservation_seeded_replicate_chunks<F>(
-    spec: &GenerativeSpec,
-    draw_start: usize,
-    n_draws: usize,
-    chunk_draws: usize,
-    seed: u64,
-    mut consume: F,
-) -> Result<(), EstimationError>
-where
-    F: for<'a> FnMut(usize, ndarray::ArrayView2<'a, f64>) -> Result<(), EstimationError>,
-{
-    use rand::SeedableRng;
-
-    if chunk_draws == 0 {
-        crate::bail_invalid_estim!("replicate chunk size must be strictly positive");
-    }
-    let draw_end = draw_start.checked_add(n_draws).ok_or_else(|| {
-        EstimationError::InvalidInput(format!(
-            "replicate draw range overflows usize: start={draw_start}, count={n_draws}"
-        ))
-    })?;
-    if n_draws == 0 {
-        return Ok(());
-    }
-    let n = spec.nobs();
-    let capacity = chunk_draws.min(n_draws);
-    let mut chunk = Array2::<f64>::zeros((capacity, n));
-    let mut start = draw_start;
-    while start < draw_end {
-        let len = (draw_end - start).min(capacity);
-        for local_draw in 0..len {
-            let global_draw = start + local_draw;
-            let global_draw_u64 = u64::try_from(global_draw).map_err(|_| {
-                EstimationError::InvalidInput(format!(
-                    "replicate draw index {global_draw} is not representable as u64"
-                ))
-            })?;
-            let mut rng =
-                rand::rngs::StdRng::seed_from_u64(indexed_replicate_seed(seed, global_draw_u64));
-            let draw = sampleobservations(spec, &mut rng)?;
-            chunk.row_mut(local_draw).assign(&draw);
-        }
-        consume(start, chunk.slice(ndarray::s![..len, ..]))?;
-        start += len;
-    }
-    Ok(())
-}
-
-/// Collect a seekable range into an allocating `n_draws × nobs` matrix.
+/// Draws replicates `draw_start..draw_start + n_draws` of the stream `seed` names, one per row.
+/// Every replicate has its own generator, seeded from its index, so a caller may cut the stream
+/// anywhere and join the parts.
 pub fn sampleobservation_seeded_replicates(
     spec: &GenerativeSpec,
     draw_start: usize,
     n_draws: usize,
     seed: u64,
 ) -> Result<Array2<f64>, EstimationError> {
+    use rand::SeedableRng;
+    use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+
     let mut out = Array2::<f64>::zeros((n_draws, spec.nobs()));
-    sampleobservation_seeded_replicate_chunks(
-        spec,
-        draw_start,
-        n_draws,
-        n_draws.max(1),
-        seed,
-        |global_start, chunk| {
-            let local_start = global_start - draw_start;
-            let local_end = local_start + chunk.nrows();
-            out.slice_mut(ndarray::s![local_start..local_end, ..])
-                .assign(&chunk);
+    out.outer_iter_mut().into_par_iter().enumerate().try_for_each(
+        |(draw, mut values)| -> Result<(), EstimationError> {
+            let index = (draw_start as u64).wrapping_add(draw as u64);
+            let mut rng = rand::rngs::StdRng::seed_from_u64(indexed_replicate_seed(seed, index));
+            values.assign(&sampleobservations(spec, &mut rng)?);
             Ok(())
         },
     )?;
     Ok(out)
 }
 
-/// Extension trait for custom multi-block families that provide explicit
-/// generative semantics (mean + observation noise) at a fitted state.
-pub trait CustomFamilyGenerative: CustomFamily {
-    fn generativespec(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<GenerativeSpec, String>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family_runtime::{FamilyStrategy, strategy_for_spec};
 
     #[test]
     fn seekable_seeded_ranges_concatenate_bit_exactly() {
@@ -1172,14 +1102,6 @@ mod tests {
         let second = sampleobservation_seeded_replicates(&spec, 91, 166, 2300).unwrap();
         assert_eq!(whole.slice(ndarray::s![..91, ..]), first.view());
         assert_eq!(whole.slice(ndarray::s![91.., ..]), second.view());
-
-        let mut streamed = Vec::<f64>::new();
-        sampleobservation_seeded_replicate_chunks(&spec, 0, 257, 13, 2300, |_, chunk| {
-            streamed.extend(chunk.iter().copied());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(streamed, whole.iter().copied().collect::<Vec<_>>());
     }
 
     /// A weighted Gaussian fit has `Var(y_i) = sigma^2 / w_i`, so the generative
@@ -1430,19 +1352,11 @@ mod tests {
         assert!(refused.to_string().contains("row 1"), "{refused}");
     }
 
-    /// RoystonParmar is not exposed through the generic generative path, and
-    /// both the canonical mapping and the simulation adapter must reject it
-    /// identically so the two paths stay in lockstep.
+    /// RoystonParmar is not exposed through the generic generative path.
     #[test]
-    fn royston_parmar_rejected_on_both_paths() {
+    fn royston_parmar_has_no_noise_model() {
         let spec = LikelihoodSpec::royston_parmar();
-        let mean = Array1::from_elem(3, 0.0_f64);
         assert!(NoiseModel::from_likelihood(&spec, 3, None).is_err());
-        assert!(
-            strategy_for_spec(&spec)
-                .simulate_noise(&mean, None)
-                .is_err()
-        );
     }
 
     #[test]

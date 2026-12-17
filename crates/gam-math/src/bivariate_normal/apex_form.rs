@@ -26,10 +26,10 @@
 //!   and for `w < 0` the same holds with `1 − τ²` in place of `c₊`. In particular `K ≥ R(a)R(β)`.
 //! - **Tail.** `∫_T^∞ g ≤ R(a)e^{−βT − c₊T²/2}/(β + c₊T)`. `T` solves `βT + c₊T²/2 = L`, with the level
 //!   `L = ln(2/u) − ln R(β)`, so the tail is `u/2` of the lower bound on `K`.
-//! - **Rule.** On `[0, T]` the `n`-point Gauss-Legendre rule misses by at most `(32T/15)·M·e^{−2nS₀}/(e^{2S₀} − 1)`
-//!   (Trefethen 2008, Thm 4.5), with `M` the bound of the integrand on the ellipse of log-radius `S₀`. The order is the
-//!   smallest that makes it `u/2` of the lower bound on `K`. `S₀` minimizes `(1 + cosh s)/s`, the growth of the
-//!   ellipse's quadratic exponent against its decay.
+//! - **Rule.** On `[0, T]` the `n`-point Gauss-Legendre rule misses by at most `(32T/15)·M·e^{−2nS₀}/(1 − e^{−2S₀})`
+//!   (Trefethen 2008, Thm 4.5, which counts `n + 1` points), with `M` the bound of the integrand on the ellipse of
+//!   log-radius `S₀`. The order is the smallest that makes it `u/2` of the lower bound on `K`. `S₀` minimizes
+//!   `(1 + cosh s)/s`, the growth of the ellipse's quadratic exponent against its decay.
 //!
 //! Neither the length nor the order is a switch: both come from the leaf's own bounds, and the charged truncation is
 //! the bound evaluated at the chosen `T` and `n`, not the target.
@@ -37,7 +37,7 @@
 //! # Rounding
 //!
 //! The bound is first order in `u`, the parent module's model: the cited `libm::exp` contract (libm 0.2.16,
-//! `src/math/exp.rs:58-60`, pinned by `the_cited_libm_is_the_locked_one`), [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
+//! `src/math/exp.rs:58-60`, pinned by `libm_version_matches_the_cited_error_analysis`), [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and
 //! [`NORMAL_CDF_RELATIVE_ERROR`] for `R` and `Φ`, and the certified rule's node and weight errors. A count of `k`
 //! rounded operations is carried as Wilkinson's `γ_k`. Only a straddling interval `P(lo ≤ Z ≤ hi)` with `lo < 0 < hi`
 //! calls `erf`, charged one ulp, a measurement of the platform library.
@@ -115,8 +115,7 @@ fn with_rule_of_order<R>(order: usize, body: impl FnOnce(&CertifiedGaussLegendre
     })
 }
 
-/// `cosh S₀`, `sinh S₀`, `e^{2S₀} − 1` and its logarithm, which every leaf reads: computed once, by the calls a leaf made
-/// for itself, so each leaf's arithmetic is unchanged.
+/// `cosh S₀`, `sinh S₀`, `1 − e^{−2S₀}` and its logarithm, which every leaf reads.
 struct EllipseConstants {
     cosh: f64,
     sinh: f64,
@@ -125,7 +124,7 @@ struct EllipseConstants {
 }
 
 static ELLIPSE: LazyLock<EllipseConstants> = LazyLock::new(|| {
-    let decay = libm::expm1(2.0 * LOG_RADIUS);
+    let decay = -libm::expm1(-2.0 * LOG_RADIUS);
     EllipseConstants {
         cosh: LOG_RADIUS.cosh(),
         sinh: LOG_RADIUS.sinh(),
@@ -685,6 +684,25 @@ mod tests {
                 bivariate_normal_interval_probability(h, -k, f64::INFINITY, -rho).unwrap(),
                 truth,
             );
+        }
+    }
+
+    /// An `n`-point rule is exact below degree `2n`, so its bound has to cover its error on `T_{2n}`, whose maximum on the
+    /// ellipse is `cosh(2nS₀)` and whose integral is `2/(1 − 4n²)`.
+    #[test]
+    fn the_truncation_bound_covers_the_first_degree_a_rule_misses() {
+        for order in 1..=20_usize {
+            let degree = 2.0 * order as f64;
+            let rule = rule_of_order(order);
+            let sum: f64 = rule
+                .nodes
+                .iter()
+                .zip(&rule.weights)
+                .map(|(node, weight)| weight * (degree * node.acos()).cos())
+                .sum();
+            let missed = (sum - 2.0 / (1.0 - degree * degree)).abs();
+            let bound = 64.0 / 15.0 * (degree * LOG_RADIUS).cosh() * (-degree * LOG_RADIUS).exp() / ELLIPSE.decay;
+            assert!(missed <= bound, "{order} points miss {missed:e}, bound {bound:e}");
         }
     }
 

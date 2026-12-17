@@ -15,7 +15,7 @@
 //! crate's own header gives: a helper owning no model-layer type belongs in a
 //! leaf, so depending on it does not drag the solver stack into an unrelated
 //! test build. `gam-runtime` already owns the observability modules (`span`,
-//! `process_monitor`, `loop_progress`) and already depends on `log`.
+//! `loop_progress`) and already depends on `log`.
 //! `gam-test-support` re-exports it for consumers that use that path.
 //!
 //! Following the workspace convention for `test_support` modules, this is a
@@ -55,9 +55,6 @@ impl log::Log for StderrDiagnosticLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // `record.args()` is formatted through `Display`, never `Debug`: the
-        // ban scanner rejects `{:?}` in `eprintln!`/`eprint!`, and a debug-format
-        // diagnostic is unreadable anyway.
         let mut stderr = std::io::stderr().lock();
         let written = writeln!(stderr, "[{}] {}", record.level(), record.args());
         // Flush per record: the diagnostics worth reading belong to runs that do
@@ -119,10 +116,7 @@ pub fn diagnostic_write_failures() -> usize {
 ///
 /// Holding the first fixed while sweeping the second is what lets a test ask
 /// "does this decision depend on ambient load?" as an assertion instead of an
-/// argument. The returned observation is built by the same constructor the live
-/// probe uses, so its derived `working_set`/`available` arithmetic is the
-/// shipped arithmetic and not a second implementation that could agree with the
-/// first only by luck.
+/// argument.
 ///
 /// The host numbers are taken as parameters too, because the host's own free
 /// memory is the other half of the conflation: the incident this exists for had
@@ -133,17 +127,13 @@ pub fn simulated_cgroup_memory_environment(
     cgroup_limit_bytes: u64,
     cgroup_current_bytes: u64,
 ) -> crate::resource::MemoryAvailability {
-    let cgroup = crate::resource::CgroupMemoryAvailability::from_counters(
-        "/simulated/cgroup/memory",
-        cgroup_limit_bytes,
-        cgroup_current_bytes,
-        0,
-        6,
-    );
     crate::resource::MemoryAvailability::from_observation(
         host_available_bytes,
         host_total_bytes,
-        crate::resource::CgroupMemoryObservation::V1Limited(cgroup),
+        Some(crate::resource::CgroupMemory {
+            limit_bytes: cgroup_limit_bytes,
+            available_bytes: cgroup_limit_bytes.saturating_sub(cgroup_current_bytes),
+        }),
     )
 }
 

@@ -1,6 +1,6 @@
 """Bug hunt: the spherical response-geometry fit is not rotation equivariant.
 
-``gamfit.fit(..., response_geometry="spherical")`` advertises a coordinate-free
+``gamfit.fit(..., response_geometry="sphere")`` advertises a coordinate-free
 directional regression: each response row is mapped to the tangent space at the
 *intrinsic* Fréchet/Karcher mean of the responses, a Gaussian REML fit is run on
 the tangent coordinates, and predictions are mapped back with the geodesic
@@ -71,7 +71,7 @@ def _fit_predict(x, directions, x_eval):
     model = gamfit.fit(
         df,
         "u ~ s(x, k=24)",
-        response_geometry="spherical",
+        response_geometry="sphere",
         response_columns=["u", "v", "w"],
     )
     pred = model.predict(pd.DataFrame({"x": x_eval}))

@@ -1,644 +1,341 @@
-#[test]
-fn test_duchon_radial_jets_t_equals_q_r_over_r_fd() {
-    // Finite-difference check: t = q' / r, so
-    //   t ≈ (q(r+ε) - q(r-ε)) / (2ε·r).
-    // Uses a 4-point Richardson-extrapolated central stencil so the
-    // truncation error is O(h^4) rather than O(h^2), which keeps the
-    // relative error below 1e-3 even at r = 0.1 where q''' is steep.
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 3usize;
-    let k_dim = 4usize;
-    let length_scale = 0.85;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
+// Kernels of the Matérn and Duchon splines, their derivatives and the penalties made of them.
 
-    for &r in &[0.1, 0.5, 1.0, 2.0] {
-        let eps = 1e-3 * r;
-        let jets_2p = duchon_radial_jets(
-            r + 2.0 * eps,
-            length_scale,
-            p_order,
-            s_order,
-            k_dim,
-            &coeffs,
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::f64::consts::PI;
+
+/// The first derivative of `f` at 0, with an error of the order of `h⁴`.
+fn slope(f: impl Fn(f64) -> f64, h: f64) -> f64 {
+    (8.0 * (f(h) - f(-h)) - f(2.0 * h) + f(-2.0 * h)) / (12.0 * h)
+}
+
+/// The second derivative, likewise.
+fn curvature(f: impl Fn(f64) -> f64, h: f64) -> f64 {
+    let sides = 16.0 * (f(h) + f(-h)) - f(2.0 * h) - f(-2.0 * h);
+    (sides - 30.0 * f(0.0)) / (12.0 * h * h)
+}
+
+#[track_caller]
+fn assert_near(got: f64, expected: f64, relative: f64, what: impl std::fmt::Display) {
+    let limit = relative * got.abs().max(expected.abs());
+    assert!((got - expected).abs() <= limit, "{what}: {got:e} is not {expected:e}");
+}
+
+/// The kernel with the transform `ρ^{-2p} (κ² + ρ²)^{-s}` in `d` dimensions.
+#[derive(Clone, Copy)]
+struct Hybrid {
+    p: usize,
+    s: usize,
+    d: usize,
+    length_scale: f64,
+}
+
+impl Hybrid {
+    fn coefficients(self) -> DuchonPartialFractionCoeffs {
+        duchon_partial_fraction_coeffs(self.p, self.s, 1.0 / self.length_scale)
+    }
+
+    fn value(self, r: f64) -> f64 {
+        let Self { p, s, d, length_scale } = self;
+        let coefficients = Some(self.coefficients());
+        duchon_matern_kernel_general_from_distance(
+            r,
+            Some(length_scale),
+            p,
+            s,
+            d,
+            coefficients.as_ref(),
         )
-        .expect("jets+2h");
-        let jets_p = duchon_radial_jets(r + eps, length_scale, p_order, s_order, k_dim, &coeffs)
-            .expect("jets+h");
-        let jets_m = duchon_radial_jets(r - eps, length_scale, p_order, s_order, k_dim, &coeffs)
-            .expect("jets-h");
-        let jets_2m = duchon_radial_jets(
-            r - 2.0 * eps,
-            length_scale,
-            p_order,
-            s_order,
-            k_dim,
-            &coeffs,
+        .expect("the kernel")
+    }
+
+    fn jets(self, r: f64) -> DuchonRadialJets {
+        let Self { p, s, d, length_scale } = self;
+        duchon_radial_jets(r, length_scale, p, s, d, &self.coefficients()).expect("the jets")
+    }
+
+    fn triplet(self, r: f64) -> (f64, f64, f64) {
+        let Self { p, s, d, length_scale } = self;
+        let coefficients = Some(self.coefficients());
+        duchon_kernel_radial_triplet(
+            r,
+            Some(length_scale),
+            p,
+            s as f64,
+            d,
+            coefficients.as_ref(),
         )
-        .expect("jets-2h");
-        let jets =
-            duchon_radial_jets(r, length_scale, p_order, s_order, k_dim, &coeffs).expect("jets");
-        // 5-point central difference: (-f(x+2h) + 8 f(x+h) - 8 f(x-h) + f(x-2h)) / (12h).
-        let q_prime_fd = (-jets_2p.q + 8.0 * jets_p.q - 8.0 * jets_m.q + jets_2m.q) / (12.0 * eps);
-        let t_fd = q_prime_fd / r;
-        let rel = if jets.t.abs() > 1e-15 {
-            ((jets.t - t_fd) / jets.t).abs()
-        } else {
-            (jets.t - t_fd).abs()
-        };
-        assert!(
-            rel < 1e-3,
-            "t FD mismatch at r={r}: jets.t={}, fd={t_fd}, rel_err={rel}",
-            jets.t,
-        );
+        .expect("the kernel and its derivatives")
     }
 }
 
+/// `φ, q, t, t', t''` at a part of the length scale: the sums of the kernel's parts with 150 digits,
+/// `NAN` where they have no finite limit at the center. With `2p < d` the library takes the constant
+/// `φ(0)` off the value, which no constrained basis sees, and the table has no value either.
 #[test]
-fn test_duchon_radial_jets_t_derivatives_match_finite_difference() {
-    // Uses a 5-point central stencil (O(h^4) truncation) for t_r. The
-    // step must be large enough that partial-fraction cancellation in
-    // the double-precision t values does not dominate the difference.
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 3usize;
-    let k_dim = 4usize;
-    let length_scale = 0.85;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-
-    for &r in &[0.1_f64, 0.5, 1.0, 2.0] {
-        let h = 1e-2 * r.max(1e-6);
-        let jets_2p =
-            duchon_radial_jets(r + 2.0 * h, length_scale, p_order, s_order, k_dim, &coeffs)
-                .expect("jets+2h");
-        let jets_p = duchon_radial_jets(r + h, length_scale, p_order, s_order, k_dim, &coeffs)
-            .expect("jets+h");
-        let jets_m = duchon_radial_jets(r - h, length_scale, p_order, s_order, k_dim, &coeffs)
-            .expect("jets-h");
-        let jets_2m =
-            duchon_radial_jets(r - 2.0 * h, length_scale, p_order, s_order, k_dim, &coeffs)
-                .expect("jets-2h");
-        let jets =
-            duchon_radial_jets(r, length_scale, p_order, s_order, k_dim, &coeffs).expect("jets");
-
-        // 5-point central first derivative:
-        //   f'(x) ≈ (-f(x+2h) + 8 f(x+h) - 8 f(x-h) + f(x-2h)) / (12h).
-        let t_r_fd = (-jets_2p.t + 8.0 * jets_p.t - 8.0 * jets_m.t + jets_2m.t) / (12.0 * h);
-        let rel_t_r = if jets.t_r.abs() > 1e-15 {
-            ((jets.t_r - t_r_fd) / jets.t_r).abs()
-        } else {
-            (jets.t_r - t_r_fd).abs()
-        };
-        assert!(
-            rel_t_r < 1e-2,
-            "t_r FD mismatch at r={r}: jets.t_r={}, fd={t_r_fd}, rel_err={rel_t_r}",
-            jets.t_r,
-        );
-        assert!(jets.t_rr.is_finite(), "expected finite t_rr at r={r}");
-    }
-}
-
-#[test]
-fn test_duchon_radial_jets_t_collision_matches_nearby() {
-    // The collision limit t(0) should be close to t at small r.
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 4usize;
-    let k_dim = 4usize;
-    let length_scale = 0.85;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-
-    let jets_0 = duchon_radial_jets(0.0, length_scale, p_order, s_order, k_dim, &coeffs)
-        .expect("jets at origin");
-    // Evaluate at a small radius
-    let r_small = 1e-4 * length_scale;
-    let jets_small = duchon_radial_jets(r_small, length_scale, p_order, s_order, k_dim, &coeffs)
-        .expect("jets at small r");
-
-    let rel = if jets_0.t.abs() > 1e-15 {
-        ((jets_0.t - jets_small.t) / jets_0.t).abs()
-    } else {
-        (jets_0.t - jets_small.t).abs()
-    };
-    assert!(
-        rel < 1e-2,
-        "t collision limit should be close to nearby value: t(0)={}, t(r_small)={}, rel_err={rel}",
-        jets_0.t,
-        jets_small.t,
-    );
-}
-
-#[test]
-fn test_duchon_radial_jets_t_derivative_collision_limits_are_exact() {
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 5usize;
-    let k_dim = 4usize;
-    let length_scale = 0.85;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let t_rr_collision =
-        duchon_phi_rrrrrr_collision(length_scale, p_order, s_order, k_dim, &coeffs)
-            .expect("collision phi''''''")
-            / 15.0;
-
-    let jets_0 = duchon_radial_jets(0.0, length_scale, p_order, s_order, k_dim, &coeffs)
-        .expect("jets at origin");
-    assert!(
-        jets_0.t_r.abs() < 1e-12,
-        "expected t_r(0)=0, got {}",
-        jets_0.t_r
-    );
-    assert!(
-        (jets_0.t_rr - t_rr_collision).abs() < 1e-12,
-        "expected exact t_rr(0) collision limit, got {} vs {}",
-        jets_0.t_rr,
-        t_rr_collision
-    );
-}
-
-#[test]
-fn test_duchon_high_dim_single_matern_block_operator_jets_are_stable() {
-    let p_order = 0usize;
-    let s_order = 1usize;
-    let k_dim = 16usize;
-    let length_scale = 1.0;
-    let kappa = 1.0 / length_scale;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
-    let r = 1e-5;
-
-    let jets = duchon_radial_jets(r, length_scale, p_order, s_order, k_dim, &coeffs).expect("jets");
-
-    // A single Matérn block with p=0, s=1, d=16 sits below the kernel-existence
-    // threshold `2(p+s) > d` that `validate_duchon_collocation_orders` enforces
-    // for every production design: its spectrum `(κ²+|ω|²)^{-1}` is not
-    // integrable in 16 dimensions, the kernel is `~ r^{-14}` at the origin, and
-    // its operator scalars at a near-collision radius are astronomically large
-    // BECAUSE that is their value, not because an evaluator lost digits.
-    //
-    // The previous assertion here demanded `|q|, |t|, |φ''|, |lap| ≤ 1e6`. It
-    // held only because the single-integral evaluator of the time carried a
-    // `1/Γ(p)` prefactor, which is `1/Γ(0) = 0` for `p = 0`: every jet of this
-    // block was returned as exactly `0.0`, and the test pinned that silent zero
-    // as "regularization" (the same evaluator was 1 % off for half-integer `b`
-    // and 100 % off at large `κr`, see `duchon_radial_profile`). The reduction
-    // does not exist for `p = 0`, so the block now takes the bare partial-fraction
-    // path — a single Matérn block, no cancellation — and what this test can
-    // truthfully pin is that its jets are finite, non-zero, and satisfy the
-    // operator identities, mirroring the sibling
-    // `test_duchon_high_dim_*_remain_finite_and_consistent` tests.
-    assert!(jets.q.is_finite(), "q must be finite, got {}", jets.q);
-    assert!(jets.t.is_finite(), "t must be finite, got {}", jets.t);
-    assert!(jets.t_r.is_finite(), "t_r must be finite, got {}", jets.t_r);
-    assert!(
-        jets.t_rr.is_finite(),
-        "t_rr must be finite, got {}",
-        jets.t_rr
-    );
-    assert!(
-        jets.phi_rr.is_finite(),
-        "phi_rr must be finite, got {}",
-        jets.phi_rr
-    );
-    assert!(jets.lap.is_finite(), "lap must be finite, got {}", jets.lap);
-    assert!(
-        jets.phi != 0.0 && jets.q != 0.0 && jets.t != 0.0,
-        "a p=0 block's jets are its own values, never the silent zero of 1/Γ(0): \
-         phi={} q={} t={}",
-        jets.phi,
-        jets.q,
-        jets.t
-    );
-
-    // Internal operator-consistency identities the production jets must satisfy
-    // (φ'' = q + r²·t; Laplacian = d·q + r²·t), independent of the raw block.
-    assert!(
-        ((jets.phi_rr - (jets.q + r * r * jets.t)).abs()) <= 1e-10 * jets.phi_rr.abs().max(1.0)
-    );
-    assert!(
-        ((jets.lap - (k_dim as f64 * jets.q + r * r * jets.t)).abs())
-            <= 1e-10 * jets.lap.abs().max(1.0)
-    );
-}
-
-#[test]
-fn test_duchon_high_dim_single_matern_block_subfloor_jets_stay_stable() {
-    let p_order = 0usize;
-    let s_order = 1usize;
-    let k_dim = 16usize;
-    let length_scale = 1.0;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let r_floor = DUCHON_DERIVATIVE_R_FLOOR_REL * length_scale;
-    let r_small = 0.25 * r_floor;
-
-    let jets_small = duchon_radial_jets(r_small, length_scale, p_order, s_order, k_dim, &coeffs)
-        .expect("sub-floor jets");
-    let jets_floor = duchon_radial_jets(r_floor, length_scale, p_order, s_order, k_dim, &coeffs)
-        .expect("floor jets");
-
-    assert!(jets_small.q.is_finite());
-    assert!(jets_small.t.is_finite());
-    assert!(jets_small.lap.is_finite());
-    assert!((jets_small.q - jets_floor.q).abs() <= 1e-12 * jets_floor.q.abs().max(1.0));
-    assert!((jets_small.t - jets_floor.t).abs() <= 1e-12 * jets_floor.t.abs().max(1.0));
-    assert!((jets_small.lap - jets_floor.lap).abs() <= 1e-12 * jets_floor.lap.abs().max(1.0));
-}
-
-#[test]
-fn test_duchon_high_dim_mixed_operator_jets_remain_finite_and_consistent() {
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 4usize;
-    let k_dim = 16usize;
-    let length_scale = 1.0;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let r = 1e-5;
-
-    let jets = duchon_radial_jets(r, length_scale, p_order, s_order, k_dim, &coeffs).expect("jets");
-
-    assert!(jets.q.is_finite());
-    assert!(jets.t.is_finite());
-    assert!(jets.t_r.is_finite());
-    assert!(jets.t_rr.is_finite());
-    assert!(
-        ((jets.phi_rr - (jets.q + r * r * jets.t)).abs()) <= 1e-10 * jets.phi_rr.abs().max(1.0)
-    );
-    assert!(
-        ((jets.lap - (k_dim as f64 * jets.q + r * r * jets.t)).abs())
-            <= 1e-10 * jets.lap.abs().max(1.0)
-    );
-}
-
-#[test]
-fn test_duchon_kernel_radial_triplet_uses_collisionphi_rr_at_origin() {
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 3usize;
-    let k_dim = 4usize;
-    let length_scale = 0.85;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let (_, phi_r, phi_rr) = duchon_kernel_radial_triplet(
-        0.0,
-        Some(length_scale),
-        p_order,
-        s_order as f64,
-        k_dim,
-        Some(&coeffs),
-    )
-    .expect("radial triplet at origin");
-    let (phi_rr_collision, _, _) =
-        duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, &coeffs)
-            .expect("collision phi_rr");
-
-    assert!(phi_r.abs() < 1e-12);
-    assert!((phi_rr - phi_rr_collision).abs() < 1e-12);
-}
-
-#[test]
-fn test_matern_aniso_operator_penalties_use_cross_provider() {
-    let data = array![
-        [0.0, 0.0],
-        [1.0, 0.2],
-        [0.3, 1.1],
-        [0.9, 0.8],
-        [0.4, 0.5],
-        [0.7, 0.1]
+fn duchon_radial_jets_are_exact_near_a_center() {
+    const NAN: f64 = f64::NAN;
+    let table = [
+        (2, 3, 4, 0.0, [-0.005748286044745337, -0.00041320539936482874, 9.531843122602739e-05, NAN, NAN]),
+        (2, 3, 4, 2e-05, [-0.005748286044805045, -0.0004132053993510552, 9.531843111424388e-05, -1.2590304843091547e-08, -0.0006746418550658351]),
+        (2, 3, 4, 0.01, [-0.005748300971728196, -0.00041320195623454443, 9.530529440447455e-05, -2.810692462361824e-06, -0.0002647161667392774]),
+        (2, 3, 4, 1.0, [-0.005892060568059317, -0.0003841419316172705, 7.074811454170126e-05, -3.477707823178864e-05, 5.756958741153179e-06]),
+        (2, 1, 4, 0.0, [-0.004148983335452923, NAN, NAN, NAN, NAN]),
+        (2, 1, 4, 2e-05, [-0.004148983341028232, -0.037000310896423284, 10956010.333291305, -1288942393127.422, 2.274604223216586e+17]),
+        (2, 1, 4, 0.01, [-0.00414966632575356, -0.017323240082455726, 43.81992350930026, -10311.453222060147, 3639356.647233003]),
+        (2, 1, 4, 1.0, [-0.00579841029079546, -0.003162206243580502, 0.0035501969762682145, -0.009586260419964975, 0.03533455139214573]),
+        (3, 2, 2, 0.0, [-0.015622868202767405, -0.07223509283561871, -0.020286159188225482, 0.0, -0.0011978067331655665]),
+        (3, 2, 2, 2e-05, [-0.015622868213205377, -0.07223509283855006, -0.020286159188398566, -2.0362714451620034e-08, -0.0011978067310734694]),
+        (3, 2, 2, 0.01, [-0.015625477708732977, -0.07223582567390095, -0.020286202457367605, -1.0180623817815923e-05, -0.0011975628528396631]),
+        (3, 2, 2, 1.0, [-0.04305038216954997, -0.07963632973733147, -0.020679033245287155, -0.0008593466048336265, -0.0007670980495096838]),
+        (2, 1, 3, 0.0, [-0.04887051471315511, -0.02254695027135184, NAN, NAN, NAN]),
+        (2, 1, 3, 2e-05, [-0.04887051471641313, -0.02254678117012668, 585.1222259183063, -34419321.60062394, 4049331953284.533]),
+        (2, 1, 3, 0.01, [-0.048871327189527976, -0.022462624208412926, 1.1640350239640704, -137.67500225130738, 32394.654398922514]),
+        (2, 1, 3, 1.0, [-0.05532731442729641, -0.015946931388643528, 0.007036154670879874, -0.012285145092887136, 0.03166798237319731]),
+        (2, 3, 1, 0.0, [0.5066620699945067, 0.3005410202636718, 0.027731582031249997, 0.0, -0.0025588541666666663]),
+        (2, 3, 1, 2e-05, [0.5066620700379348, 0.30054102026767904, 0.02773158203088024, -4.350052082960475e-08, -0.002558854166008684]),
+        (2, 3, 1, 0.01, [0.5066729270569588, 0.30054202206540304, 0.027731489593629796, -2.1749796598850144e-05, -0.0025586907312898036]),
+        (2, 3, 1, 1.0, [0.6170227253607924, 0.3104007493024794, 0.026875456701006894, -0.001882374658127467, -0.0016790664398410008]),
+        (1, 9, 3, 0.0, [NAN, -3.0336126328967637e-05, 1.937894681648186e-06, 0.0, -1.7416929687216877e-07]),
+        (1, 9, 3, 2e-05, [NAN, -3.0336126328687615e-05, 1.9378946816230183e-06, -2.9608780467756935e-12, -1.7416929686313776e-07]),
+        (1, 9, 3, 0.01, [NAN, -3.0336056322635912e-05, 1.9378883897959296e-06, -1.4804326264733839e-09, -1.7416703913301963e-07]),
+        (1, 9, 3, 1.0, [NAN, -2.9647265221081245e-05, 1.8763094408321625e-06, -1.418287738724989e-07, -1.526497957509236e-07]),
+        (1, 9, 16, 2e-05, [NAN, -1.8010195714636004e-15, 2.4354305652302247e-14, -1.3034042627365297e-10, 7.667083928772384e-06]),
+        (1, 9, 16, 0.01, [NAN, -1.8005971980314034e-15, 1.058434397529888e-14, -2.606190188962452e-13, 3.067423036571903e-11]),
+        (1, 9, 16, 1.0, [NAN, -1.129644484904836e-15, 1.0097778469111175e-15, -1.627989124230774e-15, 3.163257783526846e-15]),
     ];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(0.9),
-        nu: MaternNu::FiveHalves,
-        include_intercept: false,
-        double_penalty: false,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: Some(vec![0.1, -0.1]),
-    };
+    for (p, s, d, part, exact) in table {
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
+        let r = part * kernel.length_scale;
+        let jets = kernel.jets(r);
+        let got = [jets.phi, jets.q, jets.t, jets.t_r, jets.t_rr, kernel.value(r)];
+        for (order, (got, exact)) in got.into_iter().zip(exact.into_iter().chain([exact[0]])).enumerate() {
+            if !exact.is_nan() {
+                assert_near(got, exact, 1e-12, format_args!("({p}, {s}, {d}) at {part}, {order}"));
+            }
+        }
+    }
+}
 
-    let basis = build_matern_basis(data.view(), &spec).expect("aniso Matérn basis");
-    let derivs = build_matern_basis_log_kappa_aniso_derivatives(data.view(), &spec)
-        .expect("aniso Matérn derivatives");
-    let expected_cols = basis.design.ncols();
+/// The slope in the length scale reads the kernel's radial derivatives, which are infinite at the
+/// center of a kernel this rough. The slope itself is finite there and is the limit from outside.
+#[test]
+fn the_length_scale_slope_of_a_rough_kernel_has_its_limit_at_a_center() {
+    for (p, s, d) in [(2, 1, 4), (2, 0, 2), (2, 1, 3), (2, 1, 2), (3, 2, 4)] {
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
+        let coefficients = kernel.coefficients();
+        let at = |r: f64| {
+            duchon_partial_fraction_kernel_psi_triplet(r, 0.85, p, s, d, &coefficients)
+                .expect("the kernel and its slopes")
+        };
+        let ((value, first, second), beside) = (at(0.0), at(1e-7));
+        for (order, (center, near)) in
+            [(value, beside.0), (first, beside.1), (second, beside.2)].into_iter().enumerate()
+        {
+            assert!(
+                (center - near).abs() < 1e-6,
+                "({p}, {s}, {d}), order {order}: {center:e} at the center, {near:e} beside it"
+            );
+        }
+    }
+}
 
-    assert_eq!(derivs.penalties_cross_pairs, vec![(0, 1)]);
-    let cross_penalties = derivs
-        .penalties_cross_provider
-        .as_ref()
-        .expect("aniso Matérn cross penalties should be provider-backed")
-        .evaluate(0, 1)
-        .expect("aniso Matérn cross penalties");
-    assert!(!cross_penalties.is_empty());
-    for penalty in &cross_penalties {
-        assert_eq!(penalty.nrows(), expected_cols);
-        assert_eq!(penalty.ncols(), expected_cols);
+/// `q = φ'/r` and `t = q'/r`.
+#[test]
+fn duchon_radial_jets_are_derivatives() {
+    let kernel = Hybrid { p: 2, s: 3, d: 4, length_scale: 0.85 };
+    for r in [0.5, 1.0, 2.0] {
+        let jets = kernel.jets(r);
+        let t = slope(|h| kernel.jets(r + h).q, 1e-2 * r) / r;
+        assert_near(jets.t, t, 1e-7, format_args!("t at {r}"));
+        let t_r = slope(|h| kernel.jets(r + h).t, 1e-2 * r);
+        assert_near(jets.t_r, t_r, 1e-7, format_args!("t' at {r}"));
+        let t_rr = slope(|h| kernel.jets(r + h).t_r, 1e-2 * r);
+        assert_near(jets.t_rr, t_rr, 1e-6, format_args!("t'' at {r}"));
     }
 }
 
 #[test]
-fn test_pure_duchon_default_tuple_rejects_insufficient_nullspace() {
-    let data = array![[0.0, 0.1], [0.2, 0.0], [0.4, 0.2], [0.6, 0.4], [0.8, 0.5]];
-    let centers = data.slice(s![0..4, ..]).to_owned();
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: None,
-        power: 2.0,
-        nullspace_order: DuchonNullspaceOrder::Zero,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: DuchonOperatorPenaltySpec::default(),
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let err = match build_duchon_basis(data.view(), &spec) {
-        Ok(_) => panic!("pure Duchon default tuple violates the nullspace-order condition"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string().contains("power < dimension/2"),
-        "unexpected error: {err}"
+fn duchon_radial_jets_have_their_limits_at_a_center() {
+    let kernel = |s| Hybrid { p: 2, s, d: 4, length_scale: 0.85 };
+    let smooth = kernel(4);
+    assert_near(smooth.jets(0.0).t, smooth.jets(0.85e-4).t, 1e-2, "t");
+    let smoother = kernel(5);
+    let coefficients = smoother.coefficients();
+    let sixth = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
+        0.85,
+        2,
+        5,
+        4,
+        &coefficients,
+        3,
     );
+    let jets = smoother.jets(0.0);
+    assert!(jets.t_r.abs() < 1e-12, "t' is {}", jets.t_r);
+    assert!((jets.t_rr - sixth.expect("the limit").0 / 15.0).abs() < 1e-12, "t'' is {}", jets.t_rr);
+    let (_, first, second) = kernel(3).triplet(0.0);
+    let limit = duchonphi_rr_collision_psi_triplet(0.85, 2, 3, 4, &kernel(3).coefficients());
+    assert!(first.abs() < 1e-12, "φ' is {first}");
+    assert!((second - limit.expect("the limit").0).abs() < 1e-12, "φ'' is {second}");
 }
 
+/// A single Matérn part in 16 dimensions is not a kernel of a spline, and goes as `r⁻¹⁴`. Its
+/// jets were once 0, from a factor `1 / Γ(0)`.
 #[test]
-fn test_pure_duchon_default_counterexample_is_rejected() {
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let block_order = pure_duchon_block_order(
-        duchon_p_from_nullspace_order(DuchonNullspaceOrder::Zero),
-        2.0,
-    );
-    let k23 = polyharmonic_kernel(2.0_f64.sqrt(), (block_order) as f64, 2);
-    let alpha = [-2.0, 1.0, 1.0];
-    let qform = 2.0 * alpha[1] * alpha[2] * k23;
-    assert!(
-        qform < 0.0,
-        "the raw pure Duchon default tuple is indefinite under the constant-only side condition"
-    );
-
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers.clone()),
-        length_scale: None,
-        power: 2.0,
-        nullspace_order: DuchonNullspaceOrder::Zero,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: DuchonOperatorPenaltySpec::default(),
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let err = match build_duchon_basis(centers.view(), &spec) {
-        Ok(_) => panic!("indefinite pure Duchon counterexample should be rejected"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string().contains("power < dimension/2"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-fn test_pure_duchon_10d_a2_diagonal_is_infinite_not_zero() {
-    let value = polyharmonic_kernel(0.0, 2.0, 10);
-    assert!(
-        value.is_infinite() && value.is_sign_positive(),
-        "d=10, a=2 pure polyharmonic diagonal should be +inf, got {value}"
-    );
-
-    let near_zero = polyharmonic_kernel(1.0e-3, 2.0, 10);
-    let expected = 1.0 / (8.0 * std::f64::consts::PI.powi(5)) * 1.0e18;
-    assert!(
-        ((near_zero - expected) / expected).abs() < 1e-12,
-        "unexpected d=10, a=2 near-origin value: got {near_zero}, expected {expected}"
-    );
-}
-
-#[test]
-fn test_matern_radial_triplet_matches_finite_difference() {
-    let r = 0.37;
-    let length_scale = 0.9;
-    let nu = MaternNu::FiveHalves;
-    let (phi, phi_r, phi_rr, _) =
-        matern_kernel_radial_tripletwith_safe_ratio(r, length_scale, nu).expect("triplet");
-    let h = 1e-6;
-    let fp = matern_kernel_from_distance(r + h, length_scale, nu).expect("fp");
-    let fm = matern_kernel_from_distance((r - h).max(0.0), length_scale, nu).expect("fm");
-    let firstfd = (fp - fm) / (2.0 * h);
-    let secondfd = (fp - 2.0 * phi + fm) / (h * h);
-    assert_eq!(phi_r.signum(), firstfd.signum());
-    assert_eq!(phi_rr.signum(), secondfd.signum());
-    assert!((phi_r - firstfd).abs() < 5e-5);
-    assert!((phi_rr - secondfd).abs() < 1e-3);
-}
-
-#[test]
-fn test_matern_safe_ratio_matches_closed_form_limits_atzero() {
-    let ls = 1.7;
-    let kappa = 1.0 / ls;
-    let (_, _, _, r32) =
-        matern_kernel_radial_tripletwith_safe_ratio(0.0, ls, MaternNu::ThreeHalves)
-            .expect("three-halves");
-    let (_, _, _, r52) = matern_kernel_radial_tripletwith_safe_ratio(0.0, ls, MaternNu::FiveHalves)
-        .expect("five-halves");
-    let (_, _, _, r72) =
-        matern_kernel_radial_tripletwith_safe_ratio(0.0, ls, MaternNu::SevenHalves)
-            .expect("seven-halves");
-    let (_, _, _, r92) = matern_kernel_radial_tripletwith_safe_ratio(0.0, ls, MaternNu::NineHalves)
-        .expect("nine-halves");
-    assert!((r32 - (-3.0 * kappa * kappa)).abs() < 1e-12);
-    assert!((r52 - (-(5.0 / 3.0) * kappa * kappa)).abs() < 1e-12);
-    assert!((r72 - (-(7.0 / 5.0) * kappa * kappa)).abs() < 1e-12);
-    assert!((r92 - (-(9.0 / 7.0) * kappa * kappa)).abs() < 1e-12);
-}
-
-/// `φ(r) = exp(−r/ℓ)` has a cusp at a center, so `φ'(r)/r = −s·exp(−s r)/r` has
-/// no limit as `r → 0⁺` (#2469). The ratio is exact at every positive `r`,
-/// including below the retired `r.max(1e-12)` floor, and a collision refuses
-/// instead of returning the floor's `−s·1e12`.
-#[test]
-fn test_matern_ratio_half_is_exact_at_small_r_and_refuses_at_collision() {
-    let ls = 1.3;
-    let s = 1.0 / ls;
-    for r in [1.0e-3_f64, 1.0e-13, 1.0e-200] {
-        let (_, _, _, ratio) = matern_kernel_radial_tripletwith_safe_ratio(r, ls, MaternNu::Half)
-            .expect("nu=1/2 triplet at r > 0");
-        let exact = -s * (-(s * r)).exp() / r;
-        assert!(
-            (ratio - exact).abs() <= 1e-12 * exact.abs(),
-            "nu=1/2 ratio at r={r:e} must be -s exp(-s r)/r = {exact:e}, got {ratio:e}"
-        );
+fn duchon_radial_jets_near_a_center_in_16_dimensions() {
+    let single = Hybrid { p: 0, s: 1, d: 16, length_scale: 1.0 };
+    for kernel in [single, Hybrid { p: 2, s: 4, ..single }] {
+        let r = 1e-5;
+        let jets = kernel.jets(r);
+        for value in [jets.phi, jets.q, jets.t, jets.t_r, jets.t_rr] {
+            assert!(value.is_finite() && value != 0.0, "{value}");
+        }
+        assert_near(jets.phi_rr, jets.q + r * r * jets.t, 1e-10, "φ''");
+        assert_near(jets.lap, 16.0 * jets.q + r * r * jets.t, 1e-10, "Δφ");
     }
-    assert!(
-        matern_kernel_radial_tripletwith_safe_ratio(0.0, ls, MaternNu::Half).is_err(),
-        "nu=1/2 has no radial ratio at a collision"
-    );
-    let center = ndarray::array![[0.4_f64, -0.2]];
-    let refused =
-        matern_input_location_hessian_nd(center.view(), center.view(), ls, MaternNu::Half, None);
-    assert!(
-        matches!(
-            refused,
-            Err(BasisError::DegenerateAtCollision { dim: 2, .. })
+    let [below, floor] =
+        [0.25, 1.0].map(|part| single.jets(part * DUCHON_DERIVATIVE_R_FLOOR_REL));
+    assert_near(below.q, floor.q, 1e-12, "q");
+    assert_near(below.t, floor.t, 1e-12, "t");
+    assert_near(below.lap, floor.lap, 1e-12, "Δφ");
+}
+
+#[test]
+fn radial_triplets_are_derivatives() {
+    let matern = |r| {
+        let nu = MaternNu::FiveHalves;
+        let (value, first, second, _) =
+            matern_kernel_radial_tripletwith_safe_ratio(r, 0.9, nu).expect("the triplet");
+        assert_near(value, matern_kernel_from_distance(r, 0.9, nu).expect("φ"), 1e-14, "φ");
+        (value, first, second)
+    };
+    let duchon = |p, s, d, length_scale| move |r| Hybrid { p, s, d, length_scale }.triplet(r);
+    let kernels: [(f64, &dyn Fn(f64) -> (f64, f64, f64)); 4] = [
+        (0.37, &matern),
+        (0.42, &duchon(2, 3, 4, 1.1)),
+        // This one has a form with Bessel functions, and the next has no Matérn part.
+        (2.0, &duchon(1, 4, 10, 1.0)),
+        (0.73, &duchon(1, 0, 3, 1.0)),
+    ];
+    for (r, triplet) in kernels {
+        let (_, first, second) = triplet(r);
+        let value = |h| triplet(r + h).0;
+        assert_near(first, slope(value, 1e-2 * r), 1e-5, format_args!("φ' at {r}"));
+        assert_near(second, curvature(value, 1e-2 * r), 1e-4, format_args!("φ'' at {r}"));
+    }
+}
+
+#[test]
+fn matern_kernels_are_polynomials_times_an_exponential() {
+    for (nu, square, value, ratio, second) in [
+        (
+            MaternNu::FiveHalves,
+            5.0_f64,
+            &[1.0, 1.0, 1.0 / 3.0][..],
+            &[-5.0 / 3.0, -5.0 / 3.0][..],
+            &[-5.0 / 3.0, -5.0 / 3.0, 5.0 / 3.0][..],
         ),
-        "the nu=1/2 input-location Hessian at a center must refuse with DegenerateAtCollision"
-    );
-    let off_center = ndarray::array![[0.9_f64, 0.1]];
-    let hessian = matern_input_location_hessian_nd(
-        off_center.view(),
-        center.view(),
-        ls,
-        MaternNu::Half,
-        None,
-    )
-    .expect("nu=1/2 input-location Hessian off a center");
-    assert!(hessian.iter().all(|value| value.is_finite()));
+        (
+            MaternNu::SevenHalves,
+            7.0,
+            &[1.0, 1.0, 0.4, 1.0 / 15.0],
+            &[-1.4, -1.4, -7.0 / 15.0],
+            &[-1.4, -1.4, 0.0, 7.0 / 15.0],
+        ),
+        (
+            MaternNu::NineHalves,
+            9.0,
+            &[1.0, 1.0, 3.0 / 7.0, 2.0 / 21.0, 1.0 / 105.0],
+            &[-9.0 / 7.0, -9.0 / 7.0, -18.0 / 35.0, -3.0 / 35.0],
+            &[-9.0 / 7.0, -9.0 / 7.0, -9.0 / 35.0, 6.0 / 35.0, 3.0 / 35.0],
+        ),
+    ] {
+        // At a distance of one length scale, in one dimension.
+        let a = square.sqrt();
+        let expected = [value, ratio, second]
+            .map(|c: &[f64]| c.iter().rev().fold(0.0_f64, |sum, c| sum * a + c) * (-a).exp());
+        let operators = matern_operator_psi_triplet(1.0, 1.0, nu, 1).expect("the operators");
+        let matrices = build_matern_collocation_operator_matrices(
+            array![[0.0], [1.0]].view(),
+            None,
+            1.0,
+            nu,
+            false,
+            None,
+            None,
+        )
+        .expect("the matrices");
+        assert_eq!(matrices.d2.nrows(), 2);
+        for (got, expected) in [
+            (operators.3, expected[1]),
+            (operators.6, expected[2]),
+            (matrices.d0[[1, 0]], expected[0]),
+            // `d1` leaves out the decay to the nearest center.
+            (matrices.d1[[1, 0]] * (-matrices.decay).exp(), expected[1]),
+            (matrices.d2[[1, 0]], expected[2]),
+        ] {
+            assert!((got - expected).abs() < 1e-14, "{nu:?}: {got} is not {expected}");
+        }
+        // The limit of φ'(r)/r at a center.
+        let limit = matern_kernel_radial_tripletwith_safe_ratio(0.0, 1.7, nu).expect("a limit").3;
+        assert!((limit - ratio[0] / (1.7 * 1.7)).abs() < 1e-12, "{nu:?}: {limit}");
+    }
+    let limit = matern_kernel_radial_tripletwith_safe_ratio(0.0, 1.7, MaternNu::ThreeHalves);
+    assert!((limit.expect("a limit").3 + 3.0 / (1.7 * 1.7)).abs() < 1e-12);
+    let polynomial = [0.0, 0.0, -2.0 / 7.0, -2.0 / 7.0, -3.0 / 35.0, 1.0 / 105.0, 1.0 / 105.0];
+    let expected = polynomial.iter().rev().fold(0.0_f64, |sum, c| sum * 3.0 + c) * (-3.0_f64).exp();
+    let got = maternvalue_psi_triplet(1.0, 1.0, MaternNu::NineHalves).expect("the triplet").2;
+    assert!((got - expected).abs() < 1e-14, "{got} is not {expected}");
 }
 
 #[test]
-fn test_duchon_radial_triplet_matches_finite_difference_away_fromzero() {
-    let r = 0.42;
-    let length_scale = 1.1;
-    let p_order = duchon_p_from_nullspace_order(DuchonNullspaceOrder::Linear);
-    let s_order = 3usize;
-    let dim = 4usize;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let (phi, phi_r, phi_rr) = duchon_kernel_radial_triplet(
-        r,
-        Some(length_scale),
-        p_order,
-        s_order as f64,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("triplet");
-    let h = 1e-5;
-    let fp = duchon_matern_kernel_general_from_distance(
-        r + h,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("fp");
-    let fm = duchon_matern_kernel_general_from_distance(
-        r - h,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("fm");
-    let firstfd = (fp - fm) / (2.0 * h);
-    let secondfd = (fp - 2.0 * phi + fm) / (h * h);
-    assert_eq!(phi_r.signum(), firstfd.signum());
-    assert_eq!(phi_rr.signum(), secondfd.signum());
-    assert!((phi_r - firstfd).abs() < 1e-3);
-    assert!((phi_rr - secondfd).abs() < 1e-1);
+fn matern_kernels_vanish_far_away() {
+    let (r, nu) = (1e308, MaternNu::NineHalves);
+    assert_eq!(matern_kernel_from_distance(r, 1.0, nu).expect("the kernel"), 0.0);
+    assert_eq!(maternvalue_psi_triplet(r, 1.0, nu).expect("the triplet"), (0.0, 0.0, 0.0));
+    let t = matern_operator_psi_triplet(r, 1.0, nu, 3).expect("the operators");
+    assert_eq!([t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8], [0.0; 9]);
+}
+
+/// `exp(−r)` has a cusp at a center, where `φ'(r)/r` has no limit. It was once the value at a
+/// distance of 1e-12 (#2469).
+#[test]
+fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
+    let (scale, nu) = (1.3, MaternNu::Half);
+    for r in [1e-3_f64, 1e-13, 1e-200] {
+        let (_, _, _, ratio) =
+            matern_kernel_radial_tripletwith_safe_ratio(r, scale, nu).expect("the ratio");
+        assert_near(ratio, -(-r / scale).exp() / (scale * r), 1e-12, r);
+    }
+    assert!(matern_kernel_radial_tripletwith_safe_ratio(0.0, scale, nu).is_err());
+    let center = array![[0.4, -0.2]];
+    let hessian = |point: Array2<f64>| {
+        matern_input_location_hessian_nd(point.view(), center.view(), scale, nu, None)
+    };
+    let refused = hessian(center.clone());
+    assert!(matches!(refused, Err(BasisError::DegenerateAtCollision { dim: 2, .. })));
+    let beside = hessian(array![[0.9, 0.1]]).expect("a Hessian");
+    assert!(beside.iter().all(|v| v.is_finite()));
 }
 
 #[test]
-fn test_duchon_radial_triplet_closed_form_branch_matches_finite_difference() {
-    // p=1,s=4,k=10 uses the exact K0/K1 branch with analytic derivatives.
-    let r = 2.0;
-    let length_scale = 1.0;
-    let p_order = 1usize;
-    let s_order = 4usize;
-    let dim = 10usize;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let (phi, phi_r, phi_rr) = duchon_kernel_radial_triplet(
-        r,
-        Some(length_scale),
-        p_order,
-        s_order as f64,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("triplet");
-    let h = 1e-5;
-    let fp = duchon_matern_kernel_general_from_distance(
-        r + h,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("fp");
-    let fm = duchon_matern_kernel_general_from_distance(
-        r - h,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("fm");
-    let firstfd = (fp - fm) / (2.0 * h);
-    let secondfd = (fp - 2.0 * phi + fm) / (h * h);
-    assert_eq!(phi_r.signum(), firstfd.signum());
-    assert_eq!(phi_rr.signum(), secondfd.signum());
-    assert!((phi_r - firstfd).abs() < 2e-3);
-    assert!(phi_rr.is_finite());
-    assert!(secondfd.is_finite());
-}
-
-#[test]
-fn test_duchon_radial_triplet_pure_polyharmonic_matches_finite_difference() {
-    let r = 0.73;
-    let length_scale = 1.0;
-    let p_order = 1usize;
-    let s_order = 0usize;
-    let dim = 3usize;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let (phi, phi_r, phi_rr) = duchon_kernel_radial_triplet(
-        r,
-        Some(length_scale),
-        p_order,
-        s_order as f64,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("triplet");
-    let h = 1e-6;
-    let fp = duchon_matern_kernel_general_from_distance(
-        r + h,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("fp");
-    let fm = duchon_matern_kernel_general_from_distance(
-        r - h,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        Some(&coeffs),
-    )
-    .expect("fm");
-    let firstfd = (fp - fm) / (2.0 * h);
-    let secondfd = (fp - 2.0 * phi + fm) / (h * h);
-    assert_eq!(phi_r.signum(), firstfd.signum());
-    assert_eq!(phi_rr.signum(), secondfd.signum());
-    assert!((phi_r - firstfd).abs() < 1e-6);
-    assert!((phi_rr - secondfd).abs() < 1e-4);
-}
-
-#[test]
-fn test_collocation_derivatives_are_finite_at_rzero() {
+fn collocation_matrices_are_finite_at_centers_and_carry_the_weights() {
     let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let m_ops = build_matern_collocation_operator_matrices(
+    let nu = MaternNu::FiveHalves;
+    let matern = |weights: Option<ArrayView1<'_, f64>>| {
+        build_matern_collocation_operator_matrices(
+            centers.view(),
+            weights,
+            0.8,
+            nu,
+            false,
+            None,
+            None,
+        )
+        .expect("the matrices")
+    };
+    let duchon = build_duchon_collocation_operator_matriceswithworkspace(
         centers.view(),
-        None,
-        0.8,
-        MaternNu::FiveHalves,
-        false,
-        None,
-        None,
-    )
-    .expect("matern ops");
-    assert!(m_ops.d1.iter().all(|v| v.is_finite()));
-    assert!(m_ops.d2.iter().all(|v| v.is_finite()));
-
-    let d_ops = build_duchon_collocation_operator_matrices(
         centers.view(),
         None,
         Some(0.8),
@@ -647,3534 +344,327 @@ fn test_collocation_derivatives_are_finite_at_rzero() {
         None,
         None,
         2,
-    )
-    .expect("duchon ops");
-    assert!(d_ops.d1.iter().all(|v| v.is_finite()));
-    assert!(d_ops.d2.iter().all(|v| v.is_finite()));
-}
-
-#[test]
-fn test_matern_collocationweights_scalerows_by_sqrtweight() {
-    let centers = array![[0.0, 0.0], [1.0, 0.0]];
-    let unit = build_matern_collocation_operator_matrices(
-        centers.view(),
         None,
-        0.9,
-        MaternNu::FiveHalves,
-        false,
-        None,
-        None, // aniso_log_scales
+        &mut BasisWorkspace::default(),
     )
-    .expect("unit weights");
-    let weights = array![4.0, 1.0];
-    let weighted = build_matern_collocation_operator_matrices(
-        centers.view(),
-        Some(weights.view()),
-        0.9,
-        MaternNu::FiveHalves,
-        false,
-        None,
-        None, // aniso_log_scales
-    )
-    .expect("weighted");
-    // First collocation row should scale by sqrt(4)=2.
-    for j in 0..unit.d0.ncols() {
-        assert!((weighted.d0[[0, j]] - 2.0 * unit.d0[[0, j]]).abs() < 1e-12);
+    .expect("the matrices");
+    let plain = matern(None);
+    for matrix in [&plain.d1, &plain.d2, &duchon.d1, &duchon.d2] {
+        assert!(matrix.iter().all(|v| v.is_finite()));
     }
-    // Second row has weight 1 -> unchanged.
-    for j in 0..unit.d0.ncols() {
-        assert!((weighted.d0[[1, j]] - unit.d0[[1, j]]).abs() < 1e-12);
-    }
+    let mut expected = plain.d0.clone();
+    expected.row_mut(0).mapv_inplace(|v| 2.0 * v);
+    let gap = &matern(Some(array![4.0, 1.0, 1.0].view())).d0 - &expected;
+    assert!(gap.iter().all(|v| v.abs() < 1e-12), "{gap}");
 }
 
 #[test]
-fn matern_closed_form_should_decay_to_zero_not_nan_at_huge_distance() {
-    let r = 1.0e308;
-    let value = matern_kernel_from_distance(r, 1.0, MaternNu::NineHalves).expect("kernel");
-    assert!(
-        value == 0.0,
-        "the Matérn kernel should decay to 0 for enormous finite distances, not produce NaN/Inf; got {value}"
-    );
-
-    let dpsi = matern_kernel_log_kappa_derivative_from_distance(r, 1.0, MaternNu::NineHalves)
-        .expect("kernel first hyper-derivative");
-    assert!(
-        dpsi == 0.0,
-        "the log-kappa derivative should also decay to 0 for enormous finite distances; got {dpsi}"
-    );
-    let d2psi =
-        matern_kernel_log_kappasecond_derivative_from_distance(r, 1.0, MaternNu::NineHalves)
-            .expect("kernel second hyper-derivative");
-    assert!(
-        d2psi == 0.0,
-        "the second log-kappa derivative should also decay to 0 for enormous finite distances; got {d2psi}"
-    );
-}
-
-#[test]
-fn maternvalue_psi_triplet_should_decay_to_zero_not_nan_at_huge_distance() {
-    let r = 1.0e308;
-    let (value, dpsi, d2psi) =
-        maternvalue_psi_triplet(r, 1.0, MaternNu::NineHalves).expect("psi triplet");
-    assert!(
-        value == 0.0,
-        "maternvalue_psi_triplet value should decay to 0 for enormous finite distances; got {value}"
-    );
-    assert!(
-        dpsi == 0.0,
-        "maternvalue_psi_triplet first psi derivative should decay to 0 for enormous finite distances; got {dpsi}"
-    );
-    assert!(
-        d2psi == 0.0,
-        "maternvalue_psi_triplet second psi derivative should decay to 0 for enormous finite distances; got {d2psi}"
-    );
-}
-
-#[test]
-fn matern_operator_psi_triplet_should_decay_to_zero_not_nan_at_huge_distance() {
-    let r = 1.0e308;
-    let triplet =
-        matern_operator_psi_triplet(r, 1.0, MaternNu::NineHalves, 3).expect("operator psi triplet");
-    for (idx, value) in [
-        triplet.0, triplet.1, triplet.2, triplet.3, triplet.4, triplet.5, triplet.6, triplet.7,
-        triplet.8,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert!(
-            value == 0.0,
-            "matern_operator_psi_triplet component {idx} should decay to 0 for enormous finite distances; got {value}"
-        );
-    }
-}
-
-#[test]
-fn matern_nine_halves_log_kappasecond_derivative_matches_closed_form() {
-    let r = 1.0_f64;
-    let length_scale = 1.0_f64;
-    let a = 3.0 * r / length_scale;
-    let expected = (-a).exp()
-        * (-(2.0 / 7.0) * a * a - (2.0 / 7.0) * a.powi(3) - (3.0 / 35.0) * a.powi(4)
-            + (1.0 / 105.0) * a.powi(5)
-            + (1.0 / 105.0) * a.powi(6));
-    let actual = matern_kernel_log_kappasecond_derivative_from_distance(
-        r,
-        length_scale,
-        MaternNu::NineHalves,
-    )
-    .expect("9/2 second log-kappa derivative");
-    assert!(
-        (actual - expected).abs() < 1e-15,
-        "nu=9/2 second log-kappa derivative should match the closed form at r={r}, length_scale={length_scale}; got {actual} vs {expected}"
-    );
-}
-
-#[test]
-fn matern_operator_psi_triplet_should_match_closed_form_polynomials() {
-    let r = 1.0_f64;
-    let length_scale = 1.0_f64;
-
-    // Pre-baked closed-form `(nu, a, expected_ratio, expected_lap)`
-    // tuples for the three supported smoothnesses; eliminates any
-    // need to match the broader `MaternNu` enum (which has variants
-    // — `Half`, `ThreeHalves` — that this closed-form test does not
-    // cover).
-    let a52 = 5.0_f64.sqrt() * r / length_scale;
-    let a72 = 7.0_f64.sqrt() * r / length_scale;
-    let a92 = 3.0 * r / length_scale;
-    let cases: [(MaternNu, f64, f64, f64); 3] = [
-        (
-            MaternNu::FiveHalves,
-            a52,
-            -(5.0 / 3.0) * (-a52).exp() * (a52 + 1.0),
-            (5.0 / 3.0) * (-a52).exp() * (a52 * a52 - a52 - 1.0),
-        ),
-        (
-            MaternNu::SevenHalves,
-            a72,
-            -(7.0 / 15.0) * (-a72).exp() * (a72 * a72 + 3.0 * a72 + 3.0),
-            (7.0 / 15.0) * (-a72).exp() * (a72.powi(3) - 3.0 * a72 - 3.0),
-        ),
-        (
-            MaternNu::NineHalves,
-            a92,
-            -(3.0 / 35.0) * (-a92).exp() * (a92.powi(3) + 6.0 * a92 * a92 + 15.0 * a92 + 15.0),
-            (3.0 / 35.0)
-                * (-a92).exp()
-                * (a92.powi(4) + 2.0 * a92.powi(3) - 3.0 * a92 * a92 - 15.0 * a92 - 15.0),
-        ),
-    ];
-    for (nu, _a, expected_ratio, expected_lap) in cases {
-        let triplet =
-            matern_operator_psi_triplet(r, length_scale, nu, 1).expect("operator psi triplet");
-        let ratio = triplet.3;
-        let lap = triplet.6;
-        assert!(
-            (ratio - expected_ratio).abs() < 1e-14,
-            "phi'(r)/r closed form mismatch for nu={nu:?}: got {ratio} vs {expected_ratio}"
-        );
-        assert!(
-            (lap - expected_lap).abs() < 1e-14,
-            "phi'' closed form mismatch for nu={nu:?}: got {lap} vs {expected_lap}"
-        );
-    }
-}
-
-#[test]
-fn matern_collocation_operator_matrices_should_match_closed_forms_in_1d() {
-    let centers = array![[0.0], [1.0]];
-    let length_scale = 1.0_f64;
-
-    // Pre-baked `(nu, expected_phi, expected_ratio, expected_second)`
-    // tuples for the three supported smoothnesses; eliminates the
-    // need to match the wider `MaternNu` enum (which has `Half` and
-    // `ThreeHalves` variants this closed-form test does not cover).
-    let r = 1.0_f64;
-    let a52 = 5.0_f64.sqrt() * r / length_scale;
-    let a72 = 7.0_f64.sqrt() * r / length_scale;
-    let a92 = 3.0 * r / length_scale;
-    let cases: [(MaternNu, f64, f64, f64); 3] = [
-        (
-            MaternNu::FiveHalves,
-            (1.0 + a52 + a52 * a52 / 3.0) * (-a52).exp(),
-            -(5.0 / 3.0) * (-a52).exp() * (a52 + 1.0),
-            (5.0 / 3.0) * (-a52).exp() * (a52 * a52 - a52 - 1.0),
-        ),
-        (
-            MaternNu::SevenHalves,
-            (1.0 + a72 + (2.0 / 5.0) * a72 * a72 + (1.0 / 15.0) * a72.powi(3)) * (-a72).exp(),
-            -(7.0 / 15.0) * (-a72).exp() * (a72 * a72 + 3.0 * a72 + 3.0),
-            (7.0 / 15.0) * (-a72).exp() * (a72.powi(3) - 3.0 * a72 - 3.0),
-        ),
-        (
-            MaternNu::NineHalves,
-            (1.0 + a92
-                + (3.0 / 7.0) * a92 * a92
-                + (2.0 / 21.0) * a92.powi(3)
-                + (1.0 / 105.0) * a92.powi(4))
-                * (-a92).exp(),
-            -(3.0 / 35.0) * (-a92).exp() * (a92.powi(3) + 6.0 * a92 * a92 + 15.0 * a92 + 15.0),
-            (3.0 / 35.0)
-                * (-a92).exp()
-                * (a92.powi(4) + 2.0 * a92.powi(3) - 3.0 * a92 * a92 - 15.0 * a92 - 15.0),
-        ),
-    ];
-    for (nu, expected_phi, expected_ratio, expected_second) in cases {
-        let ops = build_matern_collocation_operator_matrices(
-            centers.view(),
-            None,
-            length_scale,
-            nu,
-            false,
-            None,
-            None,
-        )
-        .expect("matern collocation operators");
-
-        assert!(
-            (ops.d0[[1, 0]] - expected_phi).abs() < 1e-14,
-            "D0 off-diagonal mismatch for nu={nu:?}: got {} vs {expected_phi}",
-            ops.d0[[1, 0]]
-        );
-        assert!(
-            (ops.d1[[1, 0]] - expected_ratio).abs() < 1e-14,
-            "D1 off-diagonal mismatch for nu={nu:?}: got {} vs {expected_ratio}",
-            ops.d1[[1, 0]]
-        );
-        // 1D: D2 has p*d*d = 2 rows; the Hessian is a single phi''(r) entry.
-        // Off-diagonal pair (k=1, j=0): row index (k*d + a)*d + b = (1*1+0)*1+0 = 1.
-        assert!(
-            (ops.d2[[1, 0]] - expected_second).abs() < 1e-14,
-            "D2 off-diagonal mismatch for nu={nu:?}: got {} vs {expected_second}",
-            ops.d2[[1, 0]]
-        );
-        assert_eq!(
-            ops.d2.nrows(),
-            centers.nrows() * centers.ncols() * centers.ncols(),
-            "D2 must expose full p*d*d Hessian rows"
-        );
-    }
-}
-
-// ---- anisotropic distance helper tests ----
-
-#[test]
-fn aniso_distance_isotropic_when_eta_zero() {
-    // When all η_a = 0, exp(2·0) = 1, so aniso distance == Euclidean distance.
-    let x = [1.0, 2.0, 3.0];
-    let c = [4.0, 5.0, 6.0];
-    let eta = [0.0, 0.0, 0.0];
-    let iso_r = {
-        let mut d2 = 0.0;
-        for a in 0..3 {
-            let h = x[a] - c[a];
-            d2 += h * h;
-        }
-        d2.sqrt()
+fn matern_penalties_have_mixed_derivatives_for_two_axes() {
+    let data = array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [0.9, 0.8], [0.4, 0.5], [0.7, 0.1]];
+    let spec = MaternBasisSpec {
+        periodic: None,
+        center_strategy: CenterStrategy::UserProvided(array![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 1.0]
+        ]),
+        length_scale: MaternLengthScale::fixed(0.9),
+        nu: MaternNu::FiveHalves,
+        include_intercept: false,
+        identifiability: MaternIdentifiability::CenterSumToZero,
+        aniso_log_scales: Some(vec![0.1, -0.1]),
     };
-    let (r, s) = aniso_distance_and_components(&x, &c, &eta);
-    assert_abs_diff_eq!(r, iso_r, epsilon = 1e-14);
-    assert_abs_diff_eq!(aniso_distance(&x, &c, &eta), iso_r, epsilon = 1e-14);
-    // s_a components should sum to r²
-    let s_sum: f64 = s.iter().sum();
-    assert_abs_diff_eq!(s_sum, r * r, epsilon = 1e-14);
+    let width = build_matern_basis(data.view(), &spec).expect("a basis").design.ncols();
+    let derivatives = build_matern_basis_log_kappa_aniso_derivatives(data.view(), &spec)
+        .expect("the derivatives");
+    assert_eq!(derivatives.penalties_cross_pairs, vec![(0, 1)]);
+    let mixed = derivatives.penalties_cross_provider.as_ref().expect("a source").evaluate(0, 1);
+    let mixed = mixed.expect("the mixed derivatives");
+    assert!(!mixed.is_empty() && mixed.iter().all(|penalty| penalty.dim() == (width, width)));
+}
+
+/// With this power and only the constants free, some weights on three centers have a negative
+/// penalty.
+#[test]
+fn a_duchon_kernel_that_is_not_definite_is_refused() {
+    let zero = DuchonNullspaceOrder::Zero;
+    let order = pure_duchon_block_order(duchon_p_from_nullspace_order(zero), 2.0);
+    // The weights are −2, 1 and 1, and the kernel is 0 at distances 0 and 1.
+    assert!(2.0 * polyharmonic_kernel(2.0_f64.sqrt(), order as f64, 2) < 0.0);
+    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let spec = DuchonBasisSpec {
+        radial_reparam: None,
+        periodic: None,
+        center_strategy: CenterStrategy::UserProvided(centers.clone()),
+        length_scale: None,
+        power: 2.0,
+        nullspace_order: zero,
+        identifiability: SpatialIdentifiability::None,
+        aniso_log_scales: None,
+        operator_penalties: DuchonOperatorPenaltySpec::default(),
+        boundary: OneDimensionalBoundary::Open,
+    };
+    let refused = build_duchon_basis(centers.view(), &spec).err().expect("a refusal").to_string();
+    assert!(refused.contains("power < dimension/2"), "{refused}");
 }
 
 #[test]
-fn aniso_distance_weighted_correctly() {
-    // Two axes, η = [ln2, -ln2] so exp(2η) = [4, 1/4].
-    // h = [1, 2], so s = [4·1, 0.25·4] = [4, 1], r = √5.
-    let x = [3.0, 5.0];
-    let c = [2.0, 3.0];
-    let eta = [2.0_f64.ln(), -(2.0_f64.ln())];
-    let (r, s) = aniso_distance_and_components(&x, &c, &eta);
-    assert_abs_diff_eq!(s[0], 4.0, epsilon = 1e-12);
-    assert_abs_diff_eq!(s[1], 1.0, epsilon = 1e-12);
-    assert_abs_diff_eq!(r, 5.0_f64.sqrt(), epsilon = 1e-12);
-    assert_abs_diff_eq!(
-        aniso_distance(&x, &c, &eta),
-        5.0_f64.sqrt(),
-        epsilon = 1e-12
-    );
+fn a_singular_polyharmonic_kernel_is_infinite_at_a_center() {
+    assert_eq!(polyharmonic_kernel(0.0, 2.0, 10), f64::INFINITY);
+    assert_near(polyharmonic_kernel(1e-3, 2.0, 10), 1e18 / (8.0 * PI.powi(5)), 1e-12, "1e-3");
 }
 
 #[test]
-fn aniso_distance_components_sum_to_r_squared() {
-    let x = [1.5, -0.3, 2.7, 0.1];
-    let c = [0.2, 1.1, -0.5, 3.3];
-    let eta = [0.5, -0.2, 0.1, -0.4];
-    let (r, s) = aniso_distance_and_components(&x, &c, &eta);
-    let s_sum: f64 = s.iter().sum();
-    assert_abs_diff_eq!(s_sum, r * r, epsilon = 1e-12);
+fn each_axis_has_its_scale_in_the_distance() {
+    // The scales are 2, 1/2 and 1, and the third axis has no distance.
+    let (x, center) = ([3.0, 5.0, 7.0], [2.0, 3.0, 7.0]);
+    let eta = [2.0_f64.ln(), -(2.0_f64.ln()), 0.0];
+    let (r, parts) = aniso_distance_and_components(&x, &center, &eta);
+    assert_eq!(parts[2], 0.0);
+    for (got, expected) in [
+        (parts[0], 4.0),
+        (parts[1], 1.0),
+        (r, 5.0_f64.sqrt()),
+        (aniso_distance_with_scales(&x, &center, &aniso_axis_scales(&eta)), 5.0_f64.sqrt()),
+        (aniso_distance_with_scales(&x, &center, &[1.0; 3]), 5.0_f64.sqrt()),
+    ] {
+        assert_abs_diff_eq!(got, expected, epsilon = 1e-12);
+    }
 }
 
 #[test]
-fn aniso_distance_zero_displacement_gives_zero_component() {
-    // When h_a = 0 for some axis, that s_a must be exactly 0.
-    let x = [1.0, 5.0, 3.0];
-    let c = [1.0, 2.0, 3.0]; // axis 0 and 2 have h=0
-    let eta = [10.0, -5.0, -5.0]; // large eta on axis 0 should not matter
-    let (r, s) = aniso_distance_and_components(&x, &c, &eta);
-    assert_eq!(s[0], 0.0, "s_a should be exactly 0 when h_a = 0");
-    assert_eq!(s[2], 0.0, "s_a should be exactly 0 when h_a = 0");
-    assert!(s[1] > 0.0);
-    // r should equal sqrt(s[1])
-    assert_abs_diff_eq!(r, s[1].sqrt(), epsilon = 1e-14);
-}
-
-// ── knot_cloud_axis_scales tests ─────────────────────────────────────
-
-#[test]
-fn test_knot_cloud_axis_scales_basic() {
-    // 5x3 center matrix with known std devs per axis.
-    // Axis 0: values 1,2,3,4,5 → std = sqrt(2.5) ≈ 1.5811
-    // Axis 1: values 10,20,30,40,50 → std = sqrt(250) ≈ 15.811
-    // Axis 2: values 0,0,0,0,1 → std = sqrt(0.2) ≈ 0.4472
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec(
-        (5, 3),
-        vec![
-            1.0, 10.0, 0.0, 2.0, 20.0, 0.0, 3.0, 30.0, 0.0, 4.0, 40.0, 0.0, 5.0, 50.0, 1.0,
-        ],
-    )
-    .unwrap();
+fn the_centers_give_a_scale_for_each_axis() {
+    // The second axis is constant and takes the mean of the others.
+    let centers = array![[1.0, 5.0, 10.0], [2.0, 5.0, 20.0], [3.0, 5.0, 30.0], [4.0, 5.0, 40.0]];
+    let sd = (5.0_f64 / 3.0).sqrt();
     let scales = knot_cloud_axis_scales(centers.view());
-    assert_eq!(scales.len(), 3);
-    // Axis 0: sample std of [1,2,3,4,5]
-    let expected_0 = (2.5_f64).sqrt(); // sqrt(10/4)
-    assert_abs_diff_eq!(scales[0], expected_0, epsilon = 1e-10);
-    // Axis 1: 10x axis 0
-    assert_abs_diff_eq!(scales[1], expected_0 * 10.0, epsilon = 1e-10);
-    // Axis 2: sample std of [0,0,0,0,1]
-    let var2 = (4.0 * 0.04 + 0.64) / 4.0; // mean=0.2, var = sum((xi-0.2)^2)/4
-    let expected_2 = var2.sqrt();
-    // Re-derive: mean=0.2, deviations: -0.2,-0.2,-0.2,-0.2,0.8
-    // sum of sq = 4*0.04 + 0.64 = 0.8, var = 0.8/4 = 0.2, std = sqrt(0.2)
-    assert_abs_diff_eq!(scales[2], expected_2, epsilon = 1e-10);
-}
-
-#[test]
-fn test_knot_cloud_axis_scales_zero_variance() {
-    // One axis is constant: it carries no shape, so it takes the informative
-    // axes' geometric mean σ (here axis 0's own σ) and its contrast is zero.
-    use ndarray::Array2;
-    let centers =
-        Array2::from_shape_vec((4, 2), vec![1.0, 5.0, 2.0, 5.0, 3.0, 5.0, 4.0, 5.0]).unwrap();
-    let scales = knot_cloud_axis_scales(centers.view());
-    assert_eq!(scales.len(), 2);
-    // Axis 0: sample std of [1, 2, 3, 4].
-    assert_abs_diff_eq!(scales[0], (5.0_f64 / 3.0).sqrt(), epsilon = 1e-12);
-    assert_abs_diff_eq!(scales[1], scales[0], epsilon = 1e-12 * scales[0]);
-    let eta = initial_aniso_contrasts(centers.view());
-    assert_abs_diff_eq!(eta[1], 0.0, epsilon = 1e-12);
-    // No clamp: a common rescaling of the cloud rescales every σ and leaves the
-    // contrasts where they were, however far from unit scale it goes.
-    let tiny = centers.mapv(|v| v * 1.0e-9);
-    let tiny_scales = knot_cloud_axis_scales(tiny.view());
-    assert_abs_diff_eq!(
-        tiny_scales[0],
-        scales[0] * 1.0e-9,
-        epsilon = 1e-12 * scales[0] * 1.0e-9
-    );
-    let tiny_eta = initial_aniso_contrasts(tiny.view());
-    assert_abs_diff_eq!(tiny_eta[0], eta[0], epsilon = 1e-12);
-}
-
-#[test]
-fn test_knot_cloud_axis_scales_single_center() {
-    // Fewer than 2 centers → returns vec![1.0; d].
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec((1, 3), vec![1.0, 2.0, 3.0]).unwrap();
-    let scales = knot_cloud_axis_scales(centers.view());
-    assert_eq!(scales, vec![1.0, 1.0, 1.0]);
-}
-
-// ── initial_aniso_contrasts tests ────────────────────────────────────
-
-#[test]
-fn test_initial_aniso_contrasts_sum_to_zero() {
-    // Create centers with different axis scales; verify sum of η ≈ 0.
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec(
-        (5, 3),
-        vec![
-            1.0, 10.0, 100.0, 2.0, 20.0, 200.0, 3.0, 30.0, 300.0, 4.0, 40.0, 400.0, 5.0, 50.0,
-            500.0,
-        ],
-    )
-    .unwrap();
-    let eta = initial_aniso_contrasts(centers.view());
-    assert_eq!(eta.len(), 3);
-    let sum: f64 = eta.iter().sum();
-    assert_abs_diff_eq!(sum, 0.0, epsilon = 1e-12);
-}
-
-#[test]
-fn test_initial_aniso_contrasts_1d_returns_empty() {
-    // 1-D centers → empty vec (anisotropy meaningless).
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec((4, 1), vec![1.0, 2.0, 3.0, 4.0]).unwrap();
-    let eta = initial_aniso_contrasts(centers.view());
-    assert!(eta.is_empty());
-}
-
-#[test]
-fn test_initial_aniso_contrasts_equal_scales() {
-    // All axes have same std dev → all η should be ~0.
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec(
-        (4, 3),
-        vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0],
-    )
-    .unwrap();
-    let eta = initial_aniso_contrasts(centers.view());
-    assert_eq!(eta.len(), 3);
-    for &e in &eta {
-        assert_abs_diff_eq!(e, 0.0, epsilon = 1e-12);
+    for (got, factor) in scales.iter().zip([1.0, 10.0_f64.sqrt(), 10.0]) {
+        assert_near(*got, factor * sd, 1e-12, factor);
     }
-}
-
-#[test]
-fn test_initial_aniso_contrasts_unequal_scales() {
-    // Axis 0 has 10x the std dev of axis 1.
-    // η_a = −ln(σ_a) + mean(−ln(σ_b))
-    // Axis with larger σ → more negative −ln(σ) → η_a < 0
-    // Axis with smaller σ → more positive −ln(σ) → η_a > 0
-    use ndarray::Array2;
-    let centers =
-        Array2::from_shape_vec((4, 2), vec![10.0, 1.0, 20.0, 2.0, 30.0, 3.0, 40.0, 4.0]).unwrap();
-    let eta = initial_aniso_contrasts(centers.view());
-    assert_eq!(eta.len(), 2);
-    // Axis 0 has 10x spread → negative η (larger scale → smaller κ)
-    assert!(
-        eta[0] < 0.0,
-        "axis with larger spread should have negative η, got {}",
-        eta[0]
-    );
-    // Axis 1 has smaller spread → positive η
-    assert!(
-        eta[1] > 0.0,
-        "axis with smaller spread should have positive η, got {}",
-        eta[1]
-    );
-    // Sum should be zero
-    assert_abs_diff_eq!(eta[0] + eta[1], 0.0, epsilon = 1e-12);
-    // |η| should be ln(10)/2 for d=2 zero-sum contrasts
-    assert_abs_diff_eq!(eta[0].abs(), 10.0_f64.ln() / 2.0, epsilon = 1e-12);
-}
-
-// ── auto_seed_aniso_contrasts tests (Duchon scale_dims seeding) ──────
-
-#[test]
-fn test_auto_seed_replaces_zeros() {
-    // Input: Some(&[0.0, 0.0, 0.0]) → the Duchon scale_dims seeding sentinel:
-    // replaced with knot-derived geometry contrasts.
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec(
-        (5, 3),
-        vec![
-            1.0, 10.0, 100.0, 2.0, 20.0, 200.0, 3.0, 30.0, 300.0, 4.0, 40.0, 400.0, 5.0, 50.0,
-            500.0,
-        ],
-    )
-    .unwrap();
-    let zeros = vec![0.0, 0.0, 0.0];
-    let result = auto_seed_aniso_contrasts(centers.view(), Some(&zeros));
-    let eta = result.expect("should return Some");
-    assert_eq!(eta.len(), 3);
-    // Should NOT be all zeros any more — should match initial_aniso_contrasts
-    let expected = initial_aniso_contrasts(centers.view());
-    for (a, b) in eta.iter().zip(expected.iter()) {
-        assert_abs_diff_eq!(a, b, epsilon = 1e-14);
-    }
-}
-
-#[test]
-fn test_auto_seed_preserves_nonzero() {
-    // Input: Some(&[0.1, -0.05, -0.05]) → should be returned unchanged.
-    use ndarray::Array2;
-    let centers = Array2::from_shape_vec(
-        (4, 3),
-        vec![
-            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
-        ],
-    )
-    .unwrap();
-    let input = vec![0.1, -0.05, -0.05];
-    let result = auto_seed_aniso_contrasts(centers.view(), Some(&input));
-    let eta = result.expect("should return Some");
-    assert_eq!(eta, input);
-}
-
-// ── centered_aniso_contrasts tests (pure Matérn forward transform) ───
-
-#[test]
-fn test_centered_aniso_honors_explicit_all_zero_as_isotropic() {
-    // The pure forward transform must NOT reinterpret an explicit all-zero
-    // vector as a geometry-seeding sentinel: [0,0,0] → [0,0,0] (isotropic),
-    // independent of any center geometry. This is the unit-level guard for
-    // the discontinuity-at-η=0 bug (#1042); the geometry-driven override is
-    // exclusively the Duchon-only `auto_seed_aniso_contrasts` behavior.
-    let zeros = vec![0.0, 0.0, 0.0];
-    let eta = centered_aniso_contrasts(Some(&zeros)).expect("should return Some");
-    assert_eq!(eta, vec![0.0, 0.0, 0.0]);
-}
-
-#[test]
-fn test_centered_aniso_subtracts_mean() {
-    // A non-zero vector is centered (Σ η = 0), zeroing tiny residuals.
-    let input = vec![0.5, 0.5];
-    let eta = centered_aniso_contrasts(Some(&input)).expect("should return Some");
-    // mean is 0.5, so both center to 0 → isotropic, matching the all-zero case.
-    assert_eq!(eta, vec![0.0, 0.0]);
-
-    let input = vec![0.3, -0.1, -0.2];
-    let eta = centered_aniso_contrasts(Some(&input)).expect("should return Some");
-    assert_abs_diff_eq!(eta.iter().sum::<f64>(), 0.0, epsilon = 1e-15);
-    // Already zero-sum, so returned essentially unchanged.
-    for (a, b) in eta.iter().zip(input.iter()) {
-        assert_abs_diff_eq!(a, b, epsilon = 1e-15);
-    }
-}
-
-#[test]
-fn test_centered_aniso_preserves_none() {
-    assert!(centered_aniso_contrasts(None).is_none());
-}
-
-#[test]
-fn test_centered_aniso_one_d_is_passthrough() {
-    // A 1-D contrast is a no-op (anisotropy is meaningless for d=1).
-    let input = vec![0.7];
-    let eta = centered_aniso_contrasts(Some(&input)).expect("should return Some");
-    assert_eq!(eta, vec![0.7]);
-}
-
-#[test]
-fn test_auto_seed_preserves_none() {
-    // Input: None → should remain None.
-    use ndarray::Array2;
-    let centers =
-        Array2::from_shape_vec((4, 2), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).unwrap();
-    let result = auto_seed_aniso_contrasts(centers.view(), None);
-    assert!(result.is_none());
-}
-
-#[test]
-fn overlap_vs_no_overlap_diag_differs_by_2q_sum() {
-    // Pin the streaming-overlap helper itself: for L = R = e_0 - e_last,
-    // each l_a² ∈ {0, 1}, so overlap = Σ_a l_a² s_a = s_0 + s_last.
-    let s = [1.3_f64, 0.7, 2.1];
-    let q = -0.5;
-    let l: &[(usize, f64)] = &[(0, 1.0), (2, -1.0)];
-
-    let overlap = ImplicitDesignPsiDerivative::transformed_combo_overlap_streaming(l, l, &s);
-    let expected_overlap = s[0] + s[2];
-    assert!(
-        (overlap - expected_overlap).abs() < 1e-14,
-        "overlap helper mismatch: got={overlap} expected={expected_overlap}"
-    );
-
-    let overlap_contribution = 2.0 * q * overlap;
-    let expected = 2.0 * q * (s[0] + s[2]);
-    assert!(
-        (overlap_contribution - expected).abs() < 1e-14,
-        "overlap contribution mismatch: got={overlap_contribution} expected={expected}"
-    );
-}
-
-// ----------------------------------------------------------------------
-// Closed-form Riesz / Matérn / hybrid Duchon kernel tests
-// ----------------------------------------------------------------------
-
-use super::closed_form_penalty::bessel_k;
-
-// Production's small-χ chart (Riesz tail plus analytic part), value only.
-// The test-local `isotropic_duchon_penalty` routes through it inside the
-// basin where the partial fractions below cancel catastrophically.
-fn duchon_small_chi_riesz_series_value(d: usize, a: usize, b: usize, kappa: f64, r: f64) -> f64 {
-    super::closed_form_penalty::duchon_small_chi_riesz_series_radial_derivatives(
-        d, a, b, kappa, r, 0, 0,
-    )[0]
-}
-
-/// Hybrid isotropic Duchon penalty
-/// g_q^iso(R; m, s, κ) = F^{-1}{1/(ρ^{2(2m-q)} (κ² + ρ²)^{2s})}(R).
-///
-/// One kernel, two charts: outside the small-κR basin the partial-fraction
-/// Green's function ([`hybrid_partial_fraction_value`]); inside it,
-/// production's small-χ series, the Riesz tail plus the analytic part
-/// `Σ_i e_i R^{2i}`, which is the same kernel expanded where the partial
-/// fractions cancel catastrophically. Value, radial derivatives, and κ
-/// partials all use the same chart switch, so production never mixes a
-/// stable value formula with cancelled derivative formulas.
-///
-/// Edge cases:
-/// - s = 0: g_q^iso(R) = R_{2m-q}^d(R) (no Matérn factor).
-/// - κ = 0, s ≥ 1: g_q^iso(R) = R_{2m+2s-q}^d(R) (Riesz pure).
-/// - General: small-κR series or, outside that chart, the
-///   partial-fraction decomposition with a = 2m - q, b = 2s.
-///
-/// Requires a := 2m - q ≥ 1.
-fn isotropic_duchon_penalty(q: usize, d: usize, m: usize, s: f64, kappa: f64, r: f64) -> f64 {
-    assert!(2 * m >= q + 1, "isotropic_duchon_penalty: need 2m - q ≥ 1");
-    assert!(
-        s.is_finite() && s >= 0.0,
-        "isotropic_duchon_penalty: s must be finite and ≥ 0, got {s}"
-    );
-    let a = 2 * m - q;
-
-    if s == 0.0 {
-        return riesz_kernel_value(d, a as f64, r);
-    }
-    if kappa == 0.0 {
-        // Pure-Riesz scale-free: fractional `s` rides directly into
-        // the kernel via `j = a + 2s`. No partial-fraction expansion
-        // needed (that path is for the hybrid Matérn-blend regime
-        // below).
-        return riesz_kernel_value(d, a as f64 + 2.0 * s, r);
-    }
-
-    // Hybrid Matérn-blend (κ > 0) uses the partial-fraction
-    // expansion with integer `b = 2s`. Fractional `s` is not yet
-    // supported on this branch — its expansion uses integer
-    // binomials and powers of `κ²` that have no clean fractional
-    // generalisation. Reject up front rather than silently
-    // truncating.
-    assert!(
-        s.fract() == 0.0,
-        "isotropic_duchon_penalty: hybrid Matérn (κ > 0) requires integer s, got {s}"
-    );
-    let s_int = s as usize;
-    let b = 2 * s_int;
-    if super::closed_form_penalty::use_duchon_small_chi_riesz_series(kappa, r) {
-        return duchon_small_chi_riesz_series_value(d, a, b, kappa, r);
-    }
-    hybrid_partial_fraction_value(d, a, b, kappa, r)
-}
-
-/// Partial-fraction form of the hybrid kernel
-/// `F^{-1}{ρ^{-2a}(κ²+ρ²)^{-b}}(R) = Σ_j A_j R_j^d(R) + Σ_ℓ B_ℓ M_ℓ^d(κ, R)`,
-/// exact at every `κ, R > 0`; its alternating terms cancel as `κR → 0`.
-fn hybrid_partial_fraction_value(d: usize, a: usize, b: usize, kappa: f64, r: f64) -> f64 {
-    let kappa_sq = kappa * kappa;
-
-    // A_j = (-1)^{a-j} · C(a+b-j-1, a-j) · κ^{-2(a+b-j)}, j = 1..a
-    let mut sum = gam_math::sparse_grid::CompensatedSum::default();
-    for j in 1..=a {
-        let sign = if (a - j).is_multiple_of(2) { 1.0 } else { -1.0 };
-        let binom = gam_math::special::binomial_coefficient_f64(a + b - j - 1, a - j);
-        let coeff = sign * binom * kappa_sq.powi(-((a + b - j) as i32));
-        let term = coeff * riesz_kernel_value(d, j as f64, r);
-        sum.add(term);
-    }
-
-    // B_ℓ = (-1)^a · C(a+b-ℓ-1, b-ℓ) · κ^{-2(a+b-ℓ)}, ℓ = 1..b
-    let sign_a = if a.is_multiple_of(2) { 1.0 } else { -1.0 };
-    for ell in 1..=b {
-        let binom = gam_math::special::binomial_coefficient_f64(a + b - ell - 1, b - ell);
-        let coeff = sign_a * binom * kappa_sq.powi(-((a + b - ell) as i32));
-        let term = coeff * matern_kernel_value(d, ell, kappa, r);
-        sum.add(term);
-    }
-
-    sum.value()
-}
-
-#[test]
-fn test_riesz_d3_j1() {
-    // R_1^3(r) = 1/(4π r)
-    for &r in &[0.1_f64, 1.0, 10.0] {
-        let got = riesz_kernel_value(3, 1.0, r);
-        let expected = 1.0 / (4.0 * std::f64::consts::PI * r);
-        assert!(
-            (got - expected).abs() / expected.abs() < 1e-12,
-            "R_1^3({r}) got={got} expected={expected}"
-        );
-    }
-}
-
-#[test]
-fn test_riesz_d3_j2() {
-    // R_2^3(r) = -r/(8π)
-    // Γ(3/2 - 2) = Γ(-1/2) = -2√π. 4^2 π^{3/2} Γ(2) = 16 π^{3/2}.
-    // Coefficient = -2√π / (16 π^{3/2}) = -1/(8π). Times r^{2·2-3} = r.
-    for &r in &[0.1_f64, 1.0, 10.0] {
-        let got = riesz_kernel_value(3, 2.0, r);
-        let expected = -r / (8.0 * std::f64::consts::PI);
-        assert!(
-            (got - expected).abs() / expected.abs() < 1e-12,
-            "R_2^3({r}) got={got} expected={expected}"
-        );
-    }
-}
-
-#[test]
-fn test_matern_d3_ell1() {
-    // M_1^3(r; 1) = e^{-r} / (4π r)
-    for &r in &[0.1_f64, 0.5, 1.0, 2.5, 5.0] {
-        let got = matern_kernel_value(3, 1, 1.0, r);
-        let expected = (-r).exp() / (4.0 * std::f64::consts::PI * r);
-        assert!(
-            (got - expected).abs() / expected.abs() < 1e-10,
-            "M_1^3({r}; 1) got={got} expected={expected}"
-        );
-    }
-}
-
-#[test]
-fn test_isotropic_pure_polyharmonic() {
-    // s = 0: g_q^iso(R) should equal R_{2m-q}^d(R) regardless of κ.
-    let m = 2;
-    let q = 1;
-    let d = 3;
-    for &kappa in &[0.0_f64, 0.3, 1.0, 5.0] {
-        for &r in &[0.2_f64, 1.0, 4.0] {
-            let got = isotropic_duchon_penalty(q, d, m, 0.0, kappa, r);
-            let expected = riesz_kernel_value(d, (2 * m - q) as f64, r);
-            assert!(
-                (got - expected).abs() / expected.abs().max(1e-300) < 1e-12,
-                "pure polyharmonic mismatch (κ={kappa}, r={r}): got={got} expected={expected}"
-            );
+    assert_eq!(knot_cloud_axis_scales(centers.slice(s![..1, ..])), vec![1.0; 3]);
+    let half = 0.5 * 10.0_f64.ln();
+    let expected = [half, 0.0, -half];
+    let zeros = [0.0; 3];
+    let given = [0.1, -0.05, -0.05];
+    let small = centers.mapv(|v| 1e-9 * v);
+    for eta in [
+        initial_aniso_contrasts(centers.view()),
+        initial_aniso_contrasts(small.view()),
+        auto_seed_aniso_contrasts(centers.view(), Some(&zeros)).expect("contrasts"),
+    ] {
+        assert_eq!(eta.len(), 3);
+        for (got, expected) in eta.iter().zip(expected) {
+            assert_abs_diff_eq!(*got, expected, epsilon = 1e-12);
         }
     }
+    assert!(initial_aniso_contrasts(centers.slice(s![.., ..1])).is_empty());
+    assert_eq!(auto_seed_aniso_contrasts(centers.view(), Some(&given)), Some(given.to_vec()));
+    assert_eq!(auto_seed_aniso_contrasts(centers.view(), None), None);
 }
 
-/// Numerical inverse Fourier transform of a radially symmetric function in d=3:
-///   F^{-1}{f̂(|ρ|)}(R) = (1/(2π² R)) ∫_0^∞ ρ · sin(ρR) · f̂(ρ) dρ.
-/// Compute on [0, ρ_max] with composite Gauss-Legendre to verify partial fractions.
-fn fourier_inv_radial_d3<F: Fn(f64) -> f64>(f_hat: F, r: f64, rho_max: f64) -> f64 {
-    // 64-point Gauss-Legendre on [-1,1]
-    let (nodes, weights) = gauss_legendre_64();
-    // Composite over [0, rho_max] in segments to handle oscillation
-    let n_seg = 200usize;
-    let dseg = rho_max / n_seg as f64;
-    let mut sum = 0.0_f64;
-    for k in 0..n_seg {
-        let a = k as f64 * dseg;
-        let b = a + dseg;
-        let half = 0.5 * (b - a);
-        let mid = 0.5 * (a + b);
-        let mut seg = 0.0_f64;
-        for (xi, wi) in nodes.iter().zip(weights.iter()) {
-            let rho = mid + half * xi;
-            let val = rho * (rho * r).sin() * f_hat(rho);
-            seg += wi * val;
-        }
-        sum += half * seg;
+/// Only the Duchon spline takes zeros as a request for the scales of the centers (#1042).
+#[test]
+fn given_contrasts_are_centered() {
+    for (given, expected) in [
+        (Some(&[0.0, 0.0, 0.0][..]), Some(vec![0.0; 3])),
+        (Some(&[0.5, 0.5]), Some(vec![0.0; 2])),
+        (Some(&[0.7]), Some(vec![0.7])),
+        (None, None),
+    ] {
+        assert_eq!(centered_aniso_contrasts(given), expected);
     }
-    sum / (2.0 * std::f64::consts::PI * std::f64::consts::PI * r)
 }
 
-fn gauss_legendre_64() -> (Vec<f64>, Vec<f64>) {
-    // Build via Golub-Welsch on the Jacobi matrix for Legendre (β_k = k/√(4k²-1))
-    let n = 64usize;
-    let diag = vec![0.0_f64; n];
-    let mut sub = vec![0.0_f64; n - 1];
-    for k in 1..n {
-        let kf = k as f64;
-        sub[k - 1] = kf / (4.0 * kf * kf - 1.0).sqrt();
-    }
-    // Symmetric tridiagonal eigendecomposition via simple QL with implicit shifts
-    let mut z = vec![vec![0.0_f64; n]; n];
-    for i in 0..n {
-        z[i][i] = 1.0;
-    }
-    let mut d = diag.clone();
-    let mut e = sub.clone();
-    e.push(0.0);
-    // Standard tql2 algorithm
-    for l in 0..n {
-        let mut iter = 0;
-        loop {
-            let mut m_ = l;
-            while m_ < n - 1 {
-                let dd = d[m_].abs() + d[m_ + 1].abs();
-                if e[m_].abs() <= 1e-30 + 1e-15 * dd {
-                    break;
-                }
-                m_ += 1;
-            }
-            if m_ == l {
-                break;
-            }
-            iter += 1;
-            if iter > 100 {
-                panic!("tql2 no convergence");
-            }
-            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = (g * g + 1.0).sqrt();
-            let sign = if g >= 0.0 { 1.0 } else { -1.0 };
-            g = d[m_] - d[l] + e[l] / (g + sign * r);
-            let mut s = 1.0;
-            let mut c = 1.0;
-            let mut p = 0.0;
-            let mut i = m_;
-            while i > l {
-                let f = s * e[i - 1];
-                let bb = c * e[i - 1];
-                let rr = (f * f + g * g).sqrt();
-                e[i] = rr;
-                if rr == 0.0 {
-                    d[i] -= p;
-                    e[m_] = 0.0;
-                    break;
-                }
-                s = f / rr;
-                c = g / rr;
-                g = d[i] - p;
-                let rrr = (d[i - 1] - g) * s + 2.0 * c * bb;
-                p = s * rrr;
-                d[i] = g + p;
-                g = c * rrr - bb;
-                for k in 0..n {
-                    let f = z[k][i];
-                    z[k][i] = s * z[k][i - 1] + c * f;
-                    z[k][i - 1] = c * z[k][i - 1] - s * f;
-                }
-                i -= 1;
-            }
-            d[l] -= p;
-            e[l] = g;
-            e[m_] = 0.0;
-        }
-    }
-    // Sort eigenvalues
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| d[a].partial_cmp(&d[b]).unwrap());
-    let nodes: Vec<f64> = idx.iter().map(|&i| d[i]).collect();
-    let weights: Vec<f64> = idx.iter().map(|&i| 2.0 * z[0][i] * z[0][i]).collect();
-    (nodes, weights)
-}
-
-fn symmetric_eigenvalue_bounds_jacobi(matrix: &Array2<f64>) -> (f64, f64) {
-    let n = matrix.nrows();
-    assert_eq!(n, matrix.ncols());
-    if n == 0 {
-        return (0.0, 0.0);
-    }
-
-    let mut a = matrix.to_owned();
-    let diag_scale = (0..n)
-        .map(|i| a[[i, i]].abs())
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let tol = 1e-14 * diag_scale;
-
-    for _ in 0..(100 * n * n).max(1) {
-        let mut p = 0usize;
-        let mut q = 0usize;
-        let mut max_off = 0.0_f64;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let off = a[[i, j]].abs();
-                if off > max_off {
-                    max_off = off;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if max_off <= tol {
-            break;
-        }
-
-        let app = a[[p, p]];
-        let aqq = a[[q, q]];
-        let apq = a[[p, q]];
-        if apq == 0.0 {
-            continue;
-        }
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
+/// In even dimensions the terms with `r^{2j}` have logarithms that cancel (#2315).
+#[test]
+fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
+    for (d, p, s, j, h, limit) in [
+        (2, 2, 2, 1, 5e-3_f64, 1e-5),
+        (4, 3, 2, 1, 5e-3, 1e-5),
+        (2, 3, 2, 2, 4e-2, 1e-3),
+        (4, 4, 2, 2, 4e-2, 1e-3),
+    ] {
+        let kernel = Hybrid { p, s, d, length_scale: 1.0 };
+        let coefficients = kernel.coefficients();
+        let (pure, logarithm) =
+            super::duchon_psi_derivatives::duchon_polyharmonic_block_taylor_r2j(d / 2 + j, d, j);
+        assert!(pure == 0.0 && logarithm != 0.0 && coefficients.a[d / 2 + j] != 0.0);
+        let got = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
+            1.0,
+            p,
+            s,
+            d,
+            &coefficients,
+            j,
+        )
+        .expect("a derivative")
+        .0;
+        let center = kernel.value(0.0);
+        let expected = if j == 1 {
+            2.0 * (kernel.value(h) - center) / (h * h)
         } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            let fourth = |h: f64| {
+                let sides = 2.0 * kernel.value(2.0 * h) - 8.0 * kernel.value(h);
+                (sides + 6.0 * center) / h.powi(4)
+            };
+            (4.0 * fourth(0.5 * h) - fourth(h)) / 3.0
         };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s_rot = t * c;
-
-        for k in 0..n {
-            if k == p || k == q {
-                continue;
-            }
-            let akp = a[[k, p]];
-            let akq = a[[k, q]];
-            let new_kp = c * akp - s_rot * akq;
-            let new_kq = s_rot * akp + c * akq;
-            a[[k, p]] = new_kp;
-            a[[p, k]] = new_kp;
-            a[[k, q]] = new_kq;
-            a[[q, k]] = new_kq;
-        }
-
-        a[[p, p]] = app - t * apq;
-        a[[q, q]] = aqq + t * apq;
-        a[[p, q]] = 0.0;
-        a[[q, p]] = 0.0;
-    }
-
-    let mut min_eval = f64::INFINITY;
-    let mut max_abs_eval = 0.0_f64;
-    for i in 0..n {
-        let value = a[[i, i]];
-        min_eval = min_eval.min(value);
-        max_abs_eval = max_abs_eval.max(value.abs());
-    }
-    (min_eval, max_abs_eval)
-}
-
-#[test]
-fn test_isotropic_hybrid_partial_fraction() {
-    // d=3, m=2, s=2, κ=1, q=2 → a = 2m-q = 2, b = 2s = 4.
-    // f̂(ρ) = 1 / (ρ^{2a} (κ²+ρ²)^b) = 1 / (ρ^4 (1+ρ²)^4)
-    // The Fourier integral diverges at ρ=0 (ρ^4 in denominator with 3D measure ρ²
-    // gives integrand ~ 1/ρ² near 0). So strictly, the partial-fraction sum of
-    // Riesz/Matern includes distributional pieces. To compare numerically, we
-    // verify a *regularized* identity by subtracting the Riesz singular tail:
-    // form g(R) - A_1 R_1^3(R) - A_2 R_2^3(R) (i.e. only keep the Matérn part)
-    // and compare to the numerical inverse FT of f̂(ρ) - (A_1 ρ^{-2} + A_2 ρ^{-4}).
-    let d: usize = 3;
-    let m: usize = 2;
-    let s: usize = 2;
-    let q: usize = 2;
-    let kappa = 1.0_f64;
-    let a: usize = 2 * m - q; // = 2
-    let b: usize = 2 * s; // = 4
-
-    // Compute A_j coefficients
-    let mut a_coeffs: Vec<(usize, f64)> = Vec::new();
-    for j in 1..=a {
-        let sign = if (a - j).is_multiple_of(2) { 1.0 } else { -1.0 };
-        let binom = {
-            // C(n,k) for small n,k
-            fn c(n: usize, k: usize) -> f64 {
-                let mut acc = 1.0_f64;
-                for i in 0..k {
-                    acc *= (n - i) as f64 / (i + 1) as f64;
-                }
-                acc
-            }
-            c(a + b - j - 1, a - j)
-        };
-        let coeff = sign * binom * kappa.powi(-(2 * (a + b - j) as i32));
-        a_coeffs.push((j, coeff));
-    }
-
-    for &r in &[0.5_f64, 1.5, 3.0] {
-        // g_q^iso(R) - sum of Riesz pieces = sum of Matérn pieces.
-        let g_full = isotropic_duchon_penalty(q, d, m, s as f64, kappa, r);
-        let mut riesz_sum = 0.0_f64;
-        for &(j, c) in &a_coeffs {
-            riesz_sum += c * riesz_kernel_value(d, (j) as f64, r);
-        }
-        let matern_part = g_full - riesz_sum;
-
-        // Numerical Fourier inverse of f̂(ρ) - Σ A_j ρ^{-2j}.
-        // Equivalently, inverse FT of Σ B_ℓ (ρ²+1)^{-ℓ}.
-        let f_hat_residual = |rho: f64| -> f64 {
-            let mut val = 1.0 / (rho.powi(4) * (1.0 + rho * rho).powi(4));
-            for &(j, c) in &a_coeffs {
-                val -= c * rho.powi(-(2 * j as i32));
-            }
-            val
-        };
-        // Integrate on [eps, rho_max]; near ρ=0 the residual is finite (it's a
-        // cancellation of the singular part), but rho * sin(ρr) regularizes.
-        let approx = fourier_inv_radial_d3(f_hat_residual, r, 80.0);
-        let rel = (matern_part - approx).abs() / matern_part.abs().max(1e-12);
-        // Numerical inverse-FT truncation at rho_max=80 leaves residual error;
-        // the closed form is the ground truth, this is a sanity bound.
-        assert!(
-            rel < 5e-2,
-            "hybrid partial fraction Matérn part mismatch (r={r}): \
-                 got={matern_part} approx={approx} rel={rel}"
-        );
-    }
-
-    // Sanity: bessel_k matches half-integer closed form for ν=1/2
-    let k_half = bessel_k(0.5, 1.0);
-    let expected = (std::f64::consts::PI / 2.0).sqrt() * (-1.0_f64).exp();
-    assert!((k_half - expected).abs() < 1e-12);
-}
-
-#[test]
-fn test_schoenberg_isotropic_agrees_with_partial_fraction() {
-    // `isotropic_duchon_penalty` is the separately q-loaded
-    // Riesz-Matérn partial-fraction representative. This test checks that
-    // representative directly; the anisotropic radial chain is tested
-    // against `(-Δ)^q` of the q=0 representative below.
-    let cases: &[(usize, usize, usize, usize, f64, f64)] = &[
-        (1, 3, 1, 1, 1.0, 0.5),
-        (1, 3, 1, 1, 1.0, 2.0),
-        (2, 5, 2, 2, 1.0, 1.0),
-    ];
-    for &(q, d, m, s, kappa, big_r) in cases {
-        let iso = isotropic_duchon_penalty(q, d, m, s as f64, kappa, big_r);
-        assert!(
-            iso.is_finite(),
-            "isotropic q-loaded representative is non-finite: q={q} d={d} m={m} s={s} kappa={kappa} R={big_r}"
-        );
+        let scale = got.abs().max(center.abs()).max(1.0);
+        assert!((got - expected).abs() <= limit * scale, "{d} {p} {s} {j}: {got}, {expected}");
     }
 }
 
-/// Product rule for `∫_{ℝ³} f(x) dx` in spherical coordinates: Gauss–Legendre
-/// in `u ∈ (0, 1)` under the radial map `r = ℓ·u/(1 − u)`, which carries the
-/// whole half-line so no tail is truncated; Gauss–Legendre in `cos θ`; and the
-/// trapezoid rule in the periodic azimuth `φ`. Returns the nodes (one per row)
-/// and their volume weights `r² dr d(cos θ) dφ`.
-fn spherical_quadrature_rule_3d(
-    n_radial: usize,
-    n_polar: usize,
-    n_azimuth: usize,
-    radial_scale: f64,
-) -> (Array2<f64>, Array1<f64>) {
-    let (u_nodes, u_weights) = gam_math::special::gauss_legendre(n_radial);
-    let (cos_nodes, cos_weights) = gam_math::special::gauss_legendre(n_polar);
-    let azimuth_weight = 2.0 * std::f64::consts::PI / n_azimuth as f64;
-    let n = n_radial * n_polar * n_azimuth;
-    let mut points = Array2::<f64>::zeros((n, 3));
-    let mut weights = Array1::<f64>::zeros(n);
-    let mut row = 0;
-    for (&u_raw, &u_weight) in u_nodes.iter().zip(u_weights.iter()) {
-        // Gauss–Legendre is on [−1, 1]; u = (u_raw + 1)/2 carries du = ½ du_raw.
-        let u = 0.5 * (u_raw + 1.0);
-        let r = radial_scale * u / (1.0 - u);
-        let dr = radial_scale * 0.5 * u_weight / (1.0 - u).powi(2);
-        for (&cos_theta, &cos_weight) in cos_nodes.iter().zip(cos_weights.iter()) {
-            let sin_theta = (1.0 - cos_theta * cos_theta).sqrt();
-            for step in 0..n_azimuth {
-                let phi = azimuth_weight * step as f64;
-                points[[row, 0]] = r * sin_theta * phi.cos();
-                points[[row, 1]] = r * sin_theta * phi.sin();
-                points[[row, 2]] = r * cos_theta;
-                weights[row] = r * r * dr * cos_weight * azimuth_weight;
-                row += 1;
+/// The product of the first derivatives of the basis, by a rule for all of space: Gauss and
+/// Legendre for `u` with `r = u / (1 − u)` and for the height, and equal steps around the axis.
+fn quadrature_tension(centers: ArrayView2<'_, f64>, rule: [usize; 3]) -> Array2<f64> {
+    let (radial, radial_weights) = gam_math::special::gauss_legendre(rule[0]);
+    let (heights, height_weights) = gam_math::special::gauss_legendre(rule[1]);
+    let step = 2.0 * PI / rule[2] as f64;
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    for (u, radial_weight) in radial.iter().map(|u| 0.5 * (u + 1.0)).zip(&radial_weights) {
+        let r = u / (1.0 - u);
+        for (height, height_weight) in heights.iter().zip(&height_weights) {
+            let around = r * (1.0 - height * height).sqrt();
+            for k in 0..rule[2] {
+                let angle = step * k as f64;
+                points.extend([around * angle.cos(), around * angle.sin(), r * height]);
+                let volume = r * r * 0.5 * radial_weight / (1.0 - u).powi(2);
+                weights.push(volume * height_weight * step);
             }
         }
     }
-    (points, weights)
-}
-
-/// The tension Gram `D_1ᵀ W D_1` of the hybrid Duchon kernel collocated on the
-/// spherical rule `(n_radial, n_polar, n_azimuth)`: a quadrature of the same
-/// `∫_{ℝ³} ∇f·∇f` the closed form evaluates exactly.
-fn quadrature_tension_gram(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    (n_radial, n_polar, n_azimuth): (usize, usize, usize),
-) -> Array2<f64> {
-    let (points, weights) =
-        spherical_quadrature_rule_3d(n_radial, n_polar, n_azimuth, length_scale);
-    let mut workspace = BasisWorkspace::default();
-    let ops = build_duchon_collocation_operator_matriceswithworkspace(
+    let points = Array2::from_shape_vec((weights.len(), 3), points).expect("points");
+    let operators = build_duchon_collocation_operator_matriceswithworkspace(
         centers,
         points.view(),
-        Some(weights.view()),
-        Some(length_scale),
-        power,
-        nullspace_order,
+        Some(Array1::from(weights).view()),
+        Some(1.0),
+        2.0,
+        DuchonNullspaceOrder::Zero,
         None,
         None,
         1,
         None,
-        &mut workspace,
+        &mut BasisWorkspace::default(),
     )
-    .expect("quadrature collocation operator matrices");
-    symmetrize(&fast_ata(&ops.d1))
+    .expect("the matrices");
+    symmetrize(&fast_ata(&operators.d1))
 }
 
-fn build_closed_form_operator_penalty(
-    centers: ArrayView2<'_, f64>,
-    q: usize,
-    length_scale: f64,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-) -> Array2<f64> {
-    let ops = build_duchon_collocation_operator_matrices(
-        centers,
-        None,
-        Some(length_scale),
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        None,
-        q.max(1),
-    )
-    .expect("collocation operator matrices");
-    let p_order =
-        duchon_p_from_nullspace_order(duchon_effective_nullspace_order(centers, nullspace_order));
-    let kappa = 1.0 / length_scale;
-    let s_order = duchon_power_to_usize(power);
-    // The collocated basis carries the kernel block's chart amplitude `α`
-    // (`duchon_kernel_amplification`), so its Grams are `α²` times the raw
-    // integral; the production closed-form operator penalty carries the same `α²`
-    // (`matern_kernel.rs`). The closed form is compared in that chart.
-    let amp2 = ops.kernel_amplification * ops.kernel_amplification;
-    amp2 * closed_form_operator_penalty_in_total_basis(
-        centers,
-        q,
-        p_order,
-        s_order,
-        kappa,
-        aniso_log_scales,
-        ops.kernel_nullspace_transform.as_ref(),
-        ops.polynomial_block_cols,
-        None,
-        closed_form_diagonal_lag(centers, q, p_order, s_order, kappa, aniso_log_scales)
-            .expect("the fixture centres are separated"),
-    )
-}
-
-fn frobenius_distance(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-    assert_eq!(a.dim(), b.dim());
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).powi(2))
-        .sum::<f64>()
-        .sqrt()
-}
-
+/// The error of the finer rule is at most its distance from the coarser one, if it is at most
+/// half of the error of that one (#3890).
 #[test]
-fn test_analytic_vs_collocation_high_k_agreement() {
-    // Synthesize K=200 deterministic knots in d=3 and build s_1 in closed form
-    // (Schoenberg/Riesz-Matérn: the exact ∫_{ℝ^d} ∇f·∇f over the constrained
-    // kernel basis). Convergent regime requires `2m-q ≥ 1` (for the
-    // partial-fraction expansion), `4(m+s) > d + 2q` (UV), `d + 2q > 4m` (IR
-    // with κ>0), and `2(p+s) > d+1` (D1 collocation validity). (d=3, m=1, s=2)
-    // with q=1 is the smallest valid test setup.
-    let k = 200;
-    let d = 3;
-    let length_scale = 1.0; // kappa = 1
-    let power = 2.0; // s_order = 2
-    let nullspace = DuchonNullspaceOrder::Zero; // p_order = 1 (m=1)
-
-    // Deterministic LCG for reproducibility (no rng dep needed).
-    let mut state: u64 = 0xC0FFEE_BEEFu64;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        ((state >> 32) as f64) / (u32::MAX as f64) - 0.5
-    };
-    let mut centers = Array2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for c in 0..d {
-            centers[[i, c]] = next();
-        }
-    }
-
-    let analytic =
-        build_closed_form_operator_penalty(centers.view(), 1, length_scale, power, nullspace, None);
-    assert_eq!(analytic.dim(), (k, k), "closed-form penalty shape");
-    let asym = analytic
-        .iter()
-        .zip(analytic.t().iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        asym < 1e-9,
-        "closed-form penalty not symmetric: max|a-aᵀ|={asym}"
-    );
-    assert!(
-        analytic.iter().all(|v| v.is_finite()),
-        "non-finite closed-form penalty"
-    );
-
-    // gam#3890: the collocation Gram on a rule that covers ℝ³ is a quadrature
-    // of the same integral, so it converges to the closed form itself —
-    // unnormalized, which also pins the chart amplitude both carry. (Collocating
-    // at the K centers inside the unit cube converges to nothing, and a
-    // unit-Frobenius comparison of two PSD matrices is bounded by √2 whatever
-    // they are.) Two nested rules give the rule's own error estimate: when the
-    // refinement at least halves the error, ‖Q_c − S‖ ≥ 2‖Q_f − S‖, the
-    // triangle inequality gives ‖Q_f − S‖ ≤ ‖Q_f − Q_c‖.
-    let coarse =
-        quadrature_tension_gram(centers.view(), length_scale, power, nullspace, (16, 12, 24));
-    let fine =
-        quadrature_tension_gram(centers.view(), length_scale, power, nullspace, (24, 16, 32));
-    let fine_norm = fine.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let estimate = frobenius_distance(&fine, &coarse);
-    // An estimate as large as the Gram itself would admit S = 0; the rule has
-    // to resolve the matrix for the comparison to decide anything.
-    assert!(
-        estimate < fine_norm,
-        "quadrature does not resolve the tension Gram: ‖Q_f − Q_c‖={estimate:.3e}, ‖Q_f‖={fine_norm:.3e}"
-    );
-    let error = frobenius_distance(&fine, &analytic);
-    assert!(
-        error <= estimate,
-        "closed-form tension penalty is not the limit of its quadrature at K={k}: \
-         ‖Q_f − S‖={error:.3e} > ‖Q_f − Q_c‖={estimate:.3e} (‖Q_f‖={fine_norm:.3e})"
-    );
-}
-
-// =====================================================================
-// Adversarial closed-form-penalty tests
-//
-// These tests stay in regimes that satisfy the convergence preconditions
-// documented at `closed_form_penalty`:
-//   * partial-fraction precondition: 2m - q ≥ 1
-//   * UV: 4(m+s) > d + 2q
-//   * IR (κ>0): d + 2q > 4m
-//   * pointwise kernel: 2(p+s) > d  (p = m here)
-// and use tolerances tight enough to catch sign / normalization /
-// partial-fraction-coefficient / ψ-derivative bugs.
-// =====================================================================
-
-#[test]
-fn test_riesz_satisfies_laplacian_identity() {
-    // Numerical inverse-Fourier on |ρ|^{-2j} is unreliable (singular at
-    // ρ = 0, not absolutely integrable in d dimensions for the j values
-    // we care about), so the original test compared the closed form to
-    // a quadrature with no chance of converging. Replace with the
-    // identity that uniquely fixes both sign AND normalization:
-    //   −Δ_radial R_j^d = R_{j-1}^d        (j ≥ 2, non-log cases)
-    // Fourier-side proof: F[R_j^d] = ρ^{-2j}, F[−Δ] = ρ², product =
-    // ρ^{-2(j-1)} = F[R_{j-1}^d]. Any normalization error in
-    // riesz_kernel_value would show up here as a constant offset, and
-    // a sign flip would make the relation fail outright.
-    // Skip log cases (where 2(j-1) ≥ d and 2(j-1)-d is even); restrict
-    // to (d, j) for which both R_j^d and R_{j-1}^d are non-log so the
-    // identity holds without subtracting log terms.
-    // Non-log means 2j != d + 2n for any n ≥ 0, equivalently
-    // 2j < d OR (2j - d) is odd. We pick d odd to keep both R_j and
-    // R_{j-1} in the non-log regime cleanly.
-    let cases: &[(usize, usize)] = &[(3, 2), (3, 3), (5, 2), (5, 3), (7, 3), (7, 4)];
-    for &(d, j) in cases {
-        for &r in &[0.3_f64, 1.0, 3.0] {
-            // 5-point finite-difference stencil for f''(r) and centered
-            // finite difference for f'(r).
-            let h = 1e-3_f64 * r;
-            let f_mm = riesz_kernel_value(d, (j) as f64, r - 2.0 * h);
-            let f_m = riesz_kernel_value(d, (j) as f64, r - h);
-            let f_0 = riesz_kernel_value(d, (j) as f64, r);
-            let f_p = riesz_kernel_value(d, (j) as f64, r + h);
-            let f_pp = riesz_kernel_value(d, (j) as f64, r + 2.0 * h);
-            let f_pp_d2 = (-f_mm + 16.0 * f_m - 30.0 * f_0 + 16.0 * f_p - f_pp) / (12.0 * h * h);
-            let f_p_d1 = (f_mm - 8.0 * f_m + 8.0 * f_p - f_pp) / (12.0 * h);
-            let lap = f_pp_d2 + (d as f64 - 1.0) / r * f_p_d1;
-            let lhs = -lap;
-            let rhs = riesz_kernel_value(d, (j - 1) as f64, r);
-            let rel = (lhs - rhs).abs() / rhs.abs().max(1e-300);
-            assert!(
-                rel < 5e-5,
-                "Riesz Laplacian identity broken (d={d}, j={j}, r={r}): \
-                     -ΔR_j={lhs:.6e}, R_{{j-1}}={rhs:.6e}, rel={rel:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_log_riesz_finite_part_satisfies_laplacian_identity() {
-    // Even-dimensional log-Riesz branches need the finite-part shift
-    // A_n in R_{d/2+n}^d = c_n r^{2n}(log r + A_n). The shift is correct
-    // exactly when the distributional recurrence survives away from the
-    // origin:
-    //   -Δ R_j^d = R_{j-1}^d.
-    // The old A_n = 0 convention fails for n > 0 by a polynomial residue.
-    let cases: &[(usize, usize)] = &[(2, 2), (4, 2), (4, 3), (6, 3), (6, 4)];
-    for &(d, j) in cases {
-        for &r in &[0.37_f64, 0.9, 2.4] {
-            let h = 2e-4_f64 * r;
-            let f_mm = riesz_kernel_value(d, (j) as f64, r - 2.0 * h);
-            let f_m = riesz_kernel_value(d, (j) as f64, r - h);
-            let f_0 = riesz_kernel_value(d, (j) as f64, r);
-            let f_p = riesz_kernel_value(d, (j) as f64, r + h);
-            let f_pp = riesz_kernel_value(d, (j) as f64, r + 2.0 * h);
-            let d2 = (-f_mm + 16.0 * f_m - 30.0 * f_0 + 16.0 * f_p - f_pp) / (12.0 * h * h);
-            let d1 = (f_mm - 8.0 * f_m + 8.0 * f_p - f_pp) / (12.0 * h);
-            let lhs = -(d2 + (d as f64 - 1.0) * d1 / r);
-            let rhs = riesz_kernel_value(d, (j - 1) as f64, r);
-            let abs = (lhs - rhs).abs();
-            let scale = lhs.abs().max(rhs.abs()).max(1.0);
-            assert!(
-                abs / scale < 2e-7,
-                "log-Riesz finite-part recurrence broken: d={d} j={j} r={r} \
-                     -ΔR_j={lhs:.12e} R_{{j-1}}={rhs:.12e} abs={abs:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_matern_matches_half_integer_closed_forms() {
-    // The radial-Fourier-inversion test was unstable at small r: the
-    // 80-segment Gauss-Legendre rule on (ρ² + κ²)^{-ℓ} on [0, 200] never
-    // reaches the asymptotic Bessel oscillation regime cleanly enough
-    // for d odd. Replace with explicit half-integer closed forms that
-    // pin sign and normalization exactly.
-    //
-    // For d odd, ν = ℓ - d/2 is half-integer and K_ν reduces to a finite
-    // sum:
-    //   K_{1/2}(x) = √(π/(2x)) e^{-x}
-    //   K_{3/2}(x) = √(π/(2x)) (1 + 1/x) e^{-x}
-    //   K_{5/2}(x) = √(π/(2x)) (1 + 3/x + 3/x²) e^{-x}
-    //
-    // M_ℓ^d(r; κ) = κ^{d/2-ℓ} (2π)^{-d/2} 2^{1-ℓ} / Γ(ℓ) · r^{ℓ-d/2}
-    //               · K_{ℓ-d/2}(κr)
-    //
-    // We tabulate three (d, ℓ) cells covering ν ∈ {1/2, 3/2, 5/2}, all
-    // half-integer, all positive (so no singular K_ν at r → 0 issues).
-    use std::f64::consts::PI;
-    // (d, ℓ): ν = ℓ - d/2 ∈ {1/2, 3/2, 5/2}.
-    let cases: &[(usize, usize)] = &[(3, 2), (3, 3), (3, 4), (5, 3), (5, 4)];
-    for &(d, ell) in cases {
-        for &kappa in &[0.5_f64, 1.0, 2.0] {
-            for &r in &[0.3_f64, 1.0, 3.0] {
-                let nu_2 = 2 * ell as i64 - d as i64; // 2ν, an odd positive integer
-                assert!(nu_2 >= 1, "test setup: ν must be > 0");
-                let x = kappa * r;
-                // K_ν(x) = √(π/(2x)) e^{-x} P_ν(1/x), where P_ν is the
-                // explicit polynomial in 1/x for half-integer ν.
-                // For ν = (2k+1)/2 (k = 0, 1, 2, …):
-                //   P_ν(y) = Σ_{i=0}^{k} (k+i)! / (i! (k-i)!) · (y/2)^i
-                let k = ((nu_2 - 1) / 2) as usize;
-                let y = 1.0 / x;
-                let mut poly = 0.0_f64;
-                let mut k_minus_i_factorial = (1..=k).map(|i| i as f64).product::<f64>();
-                let mut i_factorial = 1.0_f64;
-                let mut k_plus_i_factorial = k_minus_i_factorial; // (k!)
-                let mut y_half_pow = 1.0_f64;
-                for i in 0..=k {
-                    let coeff = k_plus_i_factorial / (i_factorial * k_minus_i_factorial);
-                    poly += coeff * y_half_pow;
-                    if i < k {
-                        // advance: i → i+1
-                        i_factorial *= i as f64 + 1.0;
-                        k_minus_i_factorial /= (k - i) as f64;
-                        k_plus_i_factorial *= (k + i + 1) as f64;
-                        y_half_pow *= 0.5 * y;
-                    }
-                }
-                let bessel_k = (PI / (2.0 * x)).sqrt() * (-x).exp() * poly;
-                let nu = ell as f64 - 0.5 * d as f64;
-                let pref = kappa.powf(0.5 * d as f64 - ell as f64)
-                    * (2.0 * PI).powf(-0.5 * d as f64)
-                    * 2.0_f64.powf(1.0 - ell as f64)
-                    / statrs::function::gamma::gamma(ell as f64);
-                let expected = pref * r.powf(nu) * bessel_k;
-                let got = matern_kernel_value(d, ell, kappa, r);
-                let rel = (got - expected).abs() / expected.abs().max(1e-300);
-                assert!(
-                    rel < 1e-10,
-                    "Matérn closed form disagrees with half-integer K_ν \
-                         (d={d}, ℓ={ell}, κ={kappa}, r={r}): \
-                         got={got:.10e} expected={expected:.10e} rel={rel:.3e}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn test_matern_satisfies_helmholtz() {
-    // (κ² − Δ_radial) M_ℓ^d = M_{ℓ-1}^d in d=3.
-    let d = 3usize;
-    let kappa = 1.0_f64;
-    for &ell in &[2usize, 3] {
-        for &r in &[0.5_f64, 1.0, 1.7, 2.5] {
-            let h = 1e-4_f64;
-            let m_pp = matern_kernel_value(d, ell, kappa, r + h);
-            let m_mm = matern_kernel_value(d, ell, kappa, r - h);
-            let m_0 = matern_kernel_value(d, ell, kappa, r);
-            let f_pp = (m_pp - 2.0 * m_0 + m_mm) / (h * h);
-            let f_p = (m_pp - m_mm) / (2.0 * h);
-            let lap = f_pp + 2.0 / r * f_p;
-            let lhs = kappa * kappa * m_0 - lap;
-            let rhs = matern_kernel_value(d, ell - 1, kappa, r);
-            let rel = (lhs - rhs).abs() / rhs.abs().max(1e-300);
-            assert!(
-                rel < 5e-3,
-                "Helmholtz relation broken: d={d}, ℓ={ell}, r={r}: \
-                     (κ²−Δ)M_ℓ={lhs:.6e}, M_{{ℓ−1}}={rhs:.6e}, rel={rel:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_isotropic_duchon_satisfies_partial_fraction_identity() {
-    let d = 3usize;
-    let m = 2usize;
-    let s = 2usize;
-    let q = 2usize;
-    let kappa = 1.0_f64;
-    let a = 2 * m - q;
-    let b = 2 * s;
-    let kappa_sq = kappa * kappa;
-
-    fn binom(n: usize, k: usize) -> f64 {
-        let mut acc = 1.0_f64;
-        for i in 0..k {
-            acc *= (n - i) as f64 / (i + 1) as f64;
-        }
-        acc
-    }
-
-    for &r in &[0.4_f64, 0.9, 1.5, 2.5, 5.0] {
-        let mut expected = 0.0_f64;
-        for j in 1..=a {
-            let sign = if (a - j).is_multiple_of(2) { 1.0 } else { -1.0 };
-            let coeff = sign * binom(a + b - j - 1, a - j) * kappa_sq.powi(-((a + b - j) as i32));
-            expected += coeff * riesz_kernel_value(d, (j) as f64, r);
-        }
-        let sign_a = if a.is_multiple_of(2) { 1.0 } else { -1.0 };
-        for ell in 1..=b {
-            let coeff =
-                sign_a * binom(a + b - ell - 1, b - ell) * kappa_sq.powi(-((a + b - ell) as i32));
-            expected += coeff * matern_kernel_value(d, ell, kappa, r);
-        }
-        let got = isotropic_duchon_penalty(q, d, m, s as f64, kappa, r);
-        let rel = (got - expected).abs() / expected.abs().max(1e-300);
-        assert!(
-            rel < 1e-12,
-            "partial-fraction identity broken (r={r}): got={got:.10e} expected={expected:.10e} rel={rel:.3e}"
-        );
-    }
-}
-
-#[test]
-fn test_isotropic_duchon_kappa_to_zero_limit() {
-    // For positive κ,
-    //   ĝ_κ(ρ) = 1 / (ρ^{2a}(κ²+ρ²)^b),  a = 2m-q, b = 2s.
-    // The pointwise κ→0 limit equals the pure Riesz representative only
-    // when the low-frequency tail is uniformly integrable:
-    //
-    //   ∫_0^κ ρ^{d-1-2a} κ^{-2b} dρ = O(κ^{d-2a-2b}) → 0
-    //
-    // hence d > 2(a+b). Use d=13 for a=1,b=4 so the positive-κ kernel
-    // genuinely converges to R_{a+b}^d away from the origin.
-    let d = 13usize;
-    let m = 1usize;
-    let s = 2usize;
-    let q = 1usize;
-    let r = 1.3_f64;
-    let target = riesz_kernel_value(d, (2 * m + 2 * s - q) as f64, r);
-    let kappas = [1.0_f64, 0.1, 0.01, 0.001];
-    let mut prev_err = f64::INFINITY;
-    for &kappa in &kappas {
-        let got = isotropic_duchon_penalty(q, d, m, s as f64, kappa, r);
-        let err = (got - target).abs() / target.abs();
-        if kappa <= 0.5 {
-            assert!(
-                err <= prev_err * 1.05 + 1e-15,
-                "convergence not monotone: κ={kappa}, err={err:.3e}, prev_err={prev_err:.3e}"
-            );
-        }
-        prev_err = err;
-    }
-    let got = isotropic_duchon_penalty(q, d, m, s as f64, 0.001, r);
-    let rel = (got - target).abs() / target.abs();
-    assert!(
-        rel < 5e-3,
-        "κ→0 limit not Riesz: got={got:.6e} target={target:.6e} rel={rel:.3e}"
-    );
-}
-
-#[test]
-fn test_isotropic_duchon_kappa_to_zero_carries_the_ir_divergent_constant() {
-    // Same (m,s,q) as the convergent test but d=5: a=1, b=4 and
-    // d-2a-2b = -5, so the symbol ρ^{-2}(κ²+ρ²)^{-4} loses integrability at
-    // ρ→0 as κ→0. The positive-κ kernel carries that divergence in its
-    // analytic part E = Σ_i e_i R^{2i}. The Mellin–Barnes residues at
-    // z = d/2 + i give
-    //   e_0 = Γ(a+b-d/2) Γ(d/2-a) / (Γ(b) 4^{d/2} π^{d/2} Γ(d/2)) · κ^{-5},
-    //   e_{i+1}/e_i = -(κ²/4)(i+d/2-a)/((i+1)(i+d/2)(a+b-1-d/2-i)),
-    // i.e. e_1/e_0 = -κ²/10 and e_2/e_0 = κ⁴/56, so with C_0 = κ⁵ e_0
-    //   κ⁵ g / C_0 = 1 - κ²R²/10 + κ⁴R⁴/56 - … + κ⁵ S / C_0,
-    // where S = O(1) is the Riesz tail (→ R_{a+b}^d(R) as κ→0). After the
-    // Laplacians of a pair block these R^{2i} are polynomials in the pair
-    // difference that the nullspace side constraints annihilate; that is
-    // where the finite κ→0 limit lives, not in the kernel value itself.
-    //
-    // At κ=1e-3, R=1.3 the first omitted term is κ⁴R⁴/56 = 5.1e-14 and the
-    // Riesz-tail share is κ⁵|S|/C_0 ≈ 3e-17, so the two-term expansion holds
-    // to 1e-12 with a 20x margin. A chart that dropped E misses by O(1).
-    let gamma = statrs::function::gamma::gamma;
-    let d = 5usize;
-    let m = 1usize;
-    let s = 2usize;
-    let q = 1usize;
-    let a = 2 * m - q;
-    let b = 2 * s;
-    let r = 1.3_f64;
-    let kappa = 1.0e-3_f64;
-    let half_d = 0.5 * d as f64;
-    let leading_constant = gamma((a + b) as f64 - half_d) * gamma(half_d - a as f64)
-        / (gamma(b as f64)
-            * 4.0_f64.powf(half_d)
-            * std::f64::consts::PI.powf(half_d)
-            * gamma(half_d));
-    let value = isotropic_duchon_penalty(q, d, m, s as f64, kappa, r);
-    assert!(value.is_finite(), "small-κ kernel must be finite: {value}");
-    let scaled = kappa.powi(5) * value / leading_constant;
-    let expected = 1.0 - 0.1 * kappa * kappa * r * r;
-    let err = (scaled - expected).abs();
-    assert!(
-        err < 1.0e-12,
-        "κ⁵·g/C_0 must follow the IR expansion 1 - κ²R²/10: κ={kappa}, r={r}, \
-             κ⁵g/C_0={scaled:.15e}, expected={expected:.15e}, err={err:.3e}"
-    );
-}
-
-#[test]
-fn test_small_kappa_finite_part_chart_is_shared_by_value_radial_and_kappa_partials() {
-    use super::closed_form_penalty::{
-        radial_derivatives_of_isotropic_duchon,
-        radial_derivatives_of_isotropic_duchon_kappa_partial,
-        radial_derivatives_of_isotropic_duchon_kappa_partial2,
-    };
-
-    fn small_chi_kernel_series(
-        d: usize,
-        a: usize,
-        b: usize,
-        kappa: f64,
-        r: f64,
-        max_order: usize,
-        kappa_derivative_order: usize,
-    ) -> Vec<f64> {
-        fn odd_dim_riesz_block_from_value(
-            d: usize,
-            j: usize,
-            r: f64,
-            max_order: usize,
-        ) -> Vec<f64> {
-            assert_eq!(d % 2, 1);
-            let value = riesz_kernel_value(d, (j) as f64, r);
-            let p = 2 * j as i32 - d as i32;
-            let mut out = Vec::with_capacity(max_order + 1);
-            out.push(value);
-            let mut coef = value;
-            for order in 1..=max_order {
-                coef *= (p - (order as i32 - 1)) as f64 / r;
-                out.push(coef);
-            }
-            out
-        }
-
-        let mut out = vec![0.0_f64; max_order + 1];
-        let mut coeff = 1.0_f64;
-        let kappa_sq = kappa * kappa;
-        for n in 0..96 {
-            let kappa_factor = match kappa_derivative_order {
-                0 => 1.0,
-                other => {
-                    // Closed-form k-th κ-derivative of (κ²)^n; mirrors the
-                    // production routine
-                    // `duchon_small_chi_riesz_series_radial_derivatives`.
-                    if n == 0 {
-                        0.0
-                    } else {
-                        let p = 2.0 * n as f64;
-                        let mut numerator = 1.0_f64;
-                        for j in 0..other {
-                            numerator *= p - j as f64;
-                        }
-                        let denom = kappa.powi(other as i32);
-                        numerator / denom
-                    }
-                }
-            };
-            if kappa_factor != 0.0 {
-                let block = odd_dim_riesz_block_from_value(d, a + b + n, r, max_order);
-                for (order, value) in block.into_iter().enumerate() {
-                    out[order] += coeff * kappa_factor * value;
-                }
-            }
-            coeff *= -((b + n) as f64) * kappa_sq / ((n + 1) as f64);
-        }
-
-        // Analytic part `E = Σ_i e_i R^{2i}`, which the Riesz tail above does
-        // not carry. Odd d: the Mellin–Barnes residues at z = d/2 + i give, in
-        // direct Gamma form (production uses the term ratio instead),
-        //   e_i = (−1)^i Γ(a+b−d/2−i) Γ(d/2−a+i)
-        //         / (Γ(b) 4^{d/2+i} π^{d/2} Γ(d/2+i) i!) · κ^{d−2a−2b+2i}.
-        // Consecutive terms shrink by O((κR)²/4) ≈ 4e-5 here, so 24 terms are
-        // far below f64 resolution.
-        let gamma = statrs::function::gamma::gamma;
-        let half_d = 0.5 * d as f64;
-        for i in 0..24usize {
-            let fi = i as f64;
-            let sign = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
-            let unit = sign * gamma((a + b) as f64 - half_d - fi) * gamma(half_d - a as f64 + fi)
-                / (gamma(b as f64)
-                    * 4.0_f64.powf(half_d + fi)
-                    * std::f64::consts::PI.powf(half_d)
-                    * gamma(half_d + fi)
-                    * gamma(fi + 1.0));
-            let p = d as f64 - 2.0 * (a + b) as f64 + 2.0 * fi;
-            let kappa_part = match kappa_derivative_order {
-                0 => kappa.powf(p),
-                1 => p * kappa.powf(p - 1.0),
-                _ => p * (p - 1.0) * kappa.powf(p - 2.0),
-            };
-            let mut falling = 1.0_f64;
-            for (order, slot) in out.iter_mut().enumerate().take(max_order.min(2 * i) + 1) {
-                *slot += unit * kappa_part * falling * r.powi((2 * i - order) as i32);
-                falling *= (2 * i - order) as f64;
-            }
-        }
-        out
-    }
-
-    // Same singular cell that exposed the κ→0 failure, but q=0 because
-    // `radial_derivatives_of_isotropic_duchon` is the base f(R) before
-    // anisotropic Laplacians apply q. The root invariant is that every
-    // production path uses this same kernel, Riesz tail plus analytic part:
-    // value, radial R-derivatives, and κ-partials.
-    let d = 5usize;
-    let m = 1usize;
-    let s = 2usize;
-    let a = 2 * m;
-    let b = 2 * s;
-    let kappa = 0.01_f64;
-    let r = 1.3_f64;
-    let max_order = 4usize;
-
-    let expected = small_chi_kernel_series(d, a, b, kappa, r, max_order, 0);
-    let expected_dk = small_chi_kernel_series(d, a, b, kappa, r, max_order, 1);
-    let expected_dkk = small_chi_kernel_series(d, a, b, kappa, r, max_order, 2);
-
-    let value = isotropic_duchon_penalty(0, d, m, s as f64, kappa, r);
-    let radial = radial_derivatives_of_isotropic_duchon(d, m, (s) as f64, kappa, r, max_order);
-    let dk = radial_derivatives_of_isotropic_duchon_kappa_partial(d, m, s, kappa, r, max_order);
-    let dkk = radial_derivatives_of_isotropic_duchon_kappa_partial2(d, m, s, kappa, r, max_order);
-
-    let rel0 = (value - expected[0]).abs() / expected[0].abs().max(1e-300);
-    assert!(
-        rel0 < 1e-12,
-        "small-κ value path is not the small-χ kernel series: got={value:.12e} expected={:.12e} rel={rel0:.3e}",
-        expected[0]
-    );
-
-    for order in 0..=max_order {
-        let denom = expected[order].abs().max(radial[order].abs()).max(1e-300);
-        let rel = (radial[order] - expected[order]).abs() / denom;
-        assert!(
-            rel < 1e-12,
-            "small-κ radial derivative order {order} mixed charts: got={:.12e} expected={:.12e} rel={rel:.3e}",
-            radial[order],
-            expected[order]
-        );
-
-        let denom = expected_dk[order].abs().max(dk[order].abs()).max(1e-300);
-        let rel = (dk[order] - expected_dk[order]).abs() / denom;
-        assert!(
-            rel < 1e-11,
-            "small-κ κ-partial radial order {order} mixed charts: got={:.12e} expected={:.12e} rel={rel:.3e}",
-            dk[order],
-            expected_dk[order]
-        );
-
-        let denom = expected_dkk[order].abs().max(dkk[order].abs()).max(1e-300);
-        let rel = (dkk[order] - expected_dkk[order]).abs() / denom;
-        assert!(
-            rel < 1e-10,
-            "small-κ κκ-partial radial order {order} mixed charts: got={:.12e} expected={:.12e} rel={rel:.3e}",
-            dkk[order],
-            expected_dkk[order]
-        );
-    }
-}
-
-/// #4135: inside the small-χ basin (κR ≤ 1/8), the hybrid kernel's radial
-/// table must be the kernel itself. It must not be only the Riesz tail
-/// `Σ_n (−1)^n C(b+n−1,n) κ^{2n} R_{a+b+n}`. The analytic part
-/// `E(R) = Σ_i e_i R^{2i}` it dropped is a constant `≈ 1/(8πκ³)` here. The
-/// partial-fraction chart and the diagonal both carry that constant, so
-/// close pairs came out near zero while every other entry was about 0.116,
-/// and the constrained pair block was indefinite.
-///
-/// These are cases whose `(−Δ)^q f` spectrum is integrable, so `g_q` is an
-/// ordinary function with an elementary closed form:
-/// - d = 3, m = s = 1, q = 1: `ĝ = ρ^{-2}(κ²+ρ²)^{-2}`, and
-///   `g(r) = (1 − e^{−κr})/(4πκ⁴r) − e^{−κr}/(8πκ³)` by residues of the
-///   3-D radial transform `g = (2π²r)^{-1} ∫_0^∞ ρ sin(ρr) ĝ(ρ) dρ`.
-/// - d = 2, m = s = 1, q = 2: `ĝ = (κ²+ρ²)^{-2}`, the order-2 Matérn block
-///   `g(r) = r K_1(κr)/(4πκ)`.
-///
-/// Each side is a short sum of terms that are each accurate to a few ulps
-/// (statrs Γ is Lanczos, relative error below 1e-15). The comparison is
-/// therefore charged at `1e-12` of the sum of those terms' magnitudes:
-/// several decades above the accumulated rounding, and ten decades below the
-/// O(1) relative defect this pins.
-#[test]
-fn test_small_chi_chart_is_the_kernel_not_its_riesz_tail() {
-    use super::closed_form_penalty::{
-        DUCHON_SMALL_CHI_SERIES_MAX, radial_derivatives_of_isotropic_duchon,
-        radial_derivatives_of_isotropic_duchon_kappa_partial,
-    };
-    use std::f64::consts::PI;
-    let rel = 1e-12_f64;
-
-    // d = 3, m = s = 1, q = 1: g = −(f'' + 2 f'/r).
-    let kappa = 0.7_f64;
-    let edge = DUCHON_SMALL_CHI_SERIES_MAX / kappa;
-    for &r in &[0.01_f64, 0.05, 0.1, 0.17, edge] {
-        let f = radial_derivatives_of_isotropic_duchon(3, 1, 1.0, kappa, r, 2);
-        let got = -(f[2] + 2.0 * f[1] / r);
-        let got_scale = f[2].abs() + (2.0 * f[1] / r).abs();
-        let x = kappa * r;
-        let decay = (-x).exp();
-        let first = -(-x).exp_m1() / (4.0 * PI * kappa.powi(4) * r);
-        let second = decay / (8.0 * PI * kappa.powi(3));
-        let expected = first - second;
-        let tol = rel * (got_scale + first.abs() + second.abs());
-        assert!(
-            (got - expected).abs() <= tol,
-            "d=3 m=s=1 q=1 κ={kappa} r={r}: g_1 got={got:.15e} expected={expected:.15e} tol={tol:.3e}"
-        );
-
-        // ∂g/∂κ of the same closed form, against the chart's κ-partial.
-        let fk = radial_derivatives_of_isotropic_duchon_kappa_partial(3, 1, 1, kappa, r, 2);
-        let got_k = -(fk[2] + 2.0 * fk[1] / r);
-        let got_k_scale = fk[2].abs() + (2.0 * fk[1] / r).abs();
-        let terms_k = [
-            decay / (4.0 * PI * kappa.powi(4)),
-            (-x).exp_m1() / (PI * kappa.powi(5) * r),
-            r * decay / (8.0 * PI * kappa.powi(3)),
-            3.0 * decay / (8.0 * PI * kappa.powi(4)),
-        ];
-        let expected_k: f64 = terms_k.iter().sum();
-        let tol_k = rel * (got_k_scale + terms_k.iter().map(|t| t.abs()).sum::<f64>());
-        assert!(
-            (got_k - expected_k).abs() <= tol_k,
-            "d=3 m=s=1 q=1 κ={kappa} r={r}: ∂_κ g_1 got={got_k:.15e} expected={expected_k:.15e} tol={tol_k:.3e}"
-        );
-    }
-
-    // d = 2, m = s = 1, q = 2: g = Δ² f = f'''' + 2f'''/r − f''/r² + f'/r³.
-    let kappa = 0.4_f64;
-    let edge = DUCHON_SMALL_CHI_SERIES_MAX / kappa;
-    for &r in &[0.02_f64, 0.1, 0.25, edge] {
-        let f = radial_derivatives_of_isotropic_duchon(2, 1, 1.0, kappa, r, 4);
-        let terms = [
-            f[4],
-            2.0 * f[3] / r,
-            -f[2] / (r * r),
-            f[1] / (r * r * r),
-        ];
-        let got: f64 = terms.iter().sum();
-        let got_scale: f64 = terms.iter().map(|t| t.abs()).sum();
-        let expected = r * bessel_k(1.0, kappa * r) / (4.0 * PI * kappa);
-        let tol = rel * (got_scale + expected.abs());
-        assert!(
-            (got - expected).abs() <= tol,
-            "d=2 m=s=1 q=2 κ={kappa} r={r}: g_2 got={got:.15e} expected={expected:.15e} tol={tol:.3e}"
-        );
-    }
-}
-
-#[test]
-fn test_even_log_riesz_small_kappa_uses_full_taylor_series() {
-    // Even-dimensional log-Riesz case: d/2 <= N = 2m - q + 2s, inside the
-    // small-χ basin (κR = 0.088). This used to return only the leading R_N
-    // term, and then only the Riesz tail Σ_n (−1)^n C(b+n−1,n) κ^{2n} R_{N+n},
-    // which is ≈ −4e-10 of the kernel here (#4135). The oracle is the
-    // partial-fraction Green's function, exact at every κR > 0. Its
-    // alternating terms cancel by Σ|terms|/|Σ| = 3.1e3 at this point, so a
-    // few ulps of error in each term and in their compensated sum reach the
-    // value as about 3.1e3 · 4u ≈ 2.8e-12; the `1e-11` bound leaves a 3x
-    // margin above that and sits ten decades below the O(1) defect of the
-    // tail alone.
-    let d = 4usize;
-    let m = 1usize;
-    let s = 2usize;
-    let q = 1usize;
-    let a = 2 * m - q;
-    let b = 2 * s;
-    let n0 = a + b;
-    let kappa = 0.08_f64;
-    let r = 1.1_f64;
-
-    let expected = hybrid_partial_fraction_value(d, a, b, kappa, r);
-    let mut coeff = 1.0_f64;
-    let mut riesz_tail = 0.0_f64;
-    for n in 0..80 {
-        riesz_tail += coeff * riesz_kernel_value(d, (n0 + n) as f64, r);
-        coeff *= -((b + n) as f64) * kappa * kappa / ((n + 1) as f64);
-    }
-    let got = isotropic_duchon_penalty(q, d, m, s as f64, kappa, r);
-    let rel = (got - expected).abs() / expected.abs().max(1e-300);
-    assert!(
-        rel < 1e-11,
-        "even log-Riesz small-χ kernel mismatch: got={got:.12e} expected={expected:.12e} rel={rel:.3e}"
-    );
-    assert!(
-        (expected - riesz_tail).abs() > 0.5 * expected.abs(),
-        "test must exercise the analytic part the Riesz tail lacks: \
-             kernel={expected:.12e} tail={riesz_tail:.12e}"
-    );
-}
-
-#[test]
-fn test_even_log_riesz_small_kappa_derivative_bundle_matches_fd() {
-    // Same even-dimensional log-Riesz cancellation basin as the value
-    // Taylor test, but through the production derivative bundle. This
-    // pins the important wiring: value, η, κ, ηκ, and κκ must all use
-    // one analytic positive-κ representation rather than mixing a stable
-    // value path with cancelled partial-fraction derivatives.
-    let q = 1usize;
-    let m = 1usize;
-    let s = 2usize;
-    let kappa = 0.08_f64;
-    let eta = vec![0.15_f64, -0.10, 0.05, -0.02];
-    let r = vec![0.7_f64, -0.4, 0.3, 0.2];
-    let big_j = eta.iter().sum::<f64>().exp();
-    let bundle = pair_block_radial_with_j_second_derivatives(q, m, s, kappa, &eta, &r);
-    assert!(bundle.value.is_finite());
-
-    let v_eta = |eta_use: &[f64]| -> f64 {
-        eta_use.iter().sum::<f64>().exp()
-            * anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, eta_use, &r)
-    };
-    let h_eta = 2.0e-5_f64;
-    for axis in 0..eta.len() {
-        let mut ep = eta.clone();
-        let mut em = eta.clone();
-        ep[axis] += h_eta;
-        em[axis] -= h_eta;
-        let fd = (v_eta(&ep) - v_eta(&em)) / (2.0 * h_eta);
-        let denom = fd.abs().max(bundle.d_eta[axis].abs()).max(1.0e-12);
-        let rel = (bundle.d_eta[axis] - fd).abs() / denom;
-        assert!(
-            rel < 2.0e-6,
-            "even log-Riesz η derivative mismatch on axis {axis}: bundle={:.12e} fd={:.12e} rel={rel:.3e}",
-            bundle.d_eta[axis],
-            fd
-        );
-    }
-
-    let v_kappa = |kk: f64| -> f64 {
-        big_j * anisotropic_duchon_penalty_radial(q, m, (s) as f64, kk, &eta, &r)
-    };
-    let h_kappa = 1.0e-4 * kappa;
-    let dk_fd = (v_kappa(kappa + h_kappa) - v_kappa(kappa - h_kappa)) / (2.0 * h_kappa);
-    let denom = dk_fd.abs().max(bundle.d_kappa.abs()).max(1.0e-12);
-    let rel = (bundle.d_kappa - dk_fd).abs() / denom;
-    assert!(
-        rel < 5.0e-6,
-        "even log-Riesz κ derivative mismatch: bundle={:.12e} fd={:.12e} rel={rel:.3e}",
-        bundle.d_kappa,
-        dk_fd
-    );
-}
-
-/// Closed-set tag for the q values the closed-form radial Laplacian
-/// helper supports. Lets call sites discharge the q ∈ {0, 1, 2}
-/// restriction at the type level instead of via a runtime check.
-#[derive(Copy, Clone)]
-enum RadialLaplacianPower {
-    Q0,
-    Q1,
-    Q2,
-}
-
-impl RadialLaplacianPower {
-    fn from_usize(q: usize) -> Self {
-        match q {
-            0 => Self::Q0,
-            1 => Self::Q1,
-            2 => Self::Q2,
-            // Saturate higher q to Q2: the call sites in this test module
-            // only ever pass q ∈ {0, 1, 2}, so the saturation never fires
-            // in practice but keeps the conversion total.
-            _ => Self::Q2,
-        }
-    }
-    fn fr_len(self) -> usize {
-        match self {
-            Self::Q0 => 1,
-            Self::Q1 => 3,
-            Self::Q2 => 5,
-        }
-    }
-}
-
-fn isotropic_radial_laplacian_power_from_q0(
-    q: usize,
-    d: usize,
-    m: usize,
-    s: usize,
-    kappa: f64,
-    big_r: f64,
-) -> f64 {
-    use super::closed_form_penalty::radial_derivatives_of_isotropic_duchon;
-
-    let power = RadialLaplacianPower::from_usize(q);
-    let fr_needed = power.fr_len();
-    let fr = radial_derivatives_of_isotropic_duchon(d, m, (s) as f64, kappa, big_r, 2 * q);
-    // Defensive bound check: `fr_needed` derivatives must be returned.
-    assert!(
-        fr.len() >= fr_needed,
-        "radial_derivatives_of_isotropic_duchon returned {} values, need {}",
-        fr.len(),
-        fr_needed
-    );
-    match power {
-        RadialLaplacianPower::Q0 => fr[0],
-        RadialLaplacianPower::Q1 => -(fr[2] + ((d as f64) - 1.0) * fr[1] / big_r),
-        RadialLaplacianPower::Q2 => {
-            let r2 = big_r * big_r;
-            let r3 = r2 * big_r;
-            let dm1 = (d as f64) - 1.0;
-            let dm3 = (d as f64) - 3.0;
-            fr[4] + 2.0 * dm1 * fr[3] / big_r + dm1 * dm3 * fr[2] / r2 - dm1 * dm3 * fr[1] / r3
-        }
-    }
-}
-
-#[test]
-fn test_value_against_completely_independent_brute_force() {
-    // (d=3, m=1, s=2, κ=1, q=1) — UV 12>5 ✓, IR 5>4 ✓, 2m-q=1 ✓.
-    // f̂(ρ) = 1 / (ρ² (1+ρ²)^4) — both ends integrable in d=3 sin form.
-    let q = 1usize;
-    let d = 3usize;
-    let m = 1usize;
-    let s = 2usize;
-    let kappa = 1.0_f64;
-    let f_hat = |rho: f64| 1.0 / (rho * rho * (1.0 + rho * rho).powi(4));
-    for &big_r in &[0.5_f64, 1.5, 3.0] {
-        let closed = isotropic_duchon_penalty(q, d, m, s as f64, kappa, big_r);
-        let approx = fourier_inv_radial_d3(f_hat, big_r, 100.0);
-        let rel = (closed - approx).abs() / closed.abs().max(1e-300);
-        assert!(
-            rel < 1e-3,
-            "brute-force FT vs closed-form mismatch (R={big_r}): \
-                 closed={closed:.6e} approx={approx:.6e} abs={:.3e} rel={rel:.3e}",
-            (closed - approx).abs()
-        );
-    }
-}
-
-#[test]
-fn test_radial_form_isotropic_limit_matches_radial_laplacian_chain() {
-    // η = 0 collapses the radial-form anisotropic penalty to
-    //   J · (-Δ)^q f(R) on the q=0 constrained radial representative:
-    //   q = 0:  f(R)
-    //   q = 1: -[ f''(R) + (d-1) f'(R)/R ]
-    //   q = 2:  Δ²f(R) (well-known closed form on radial fns)
-
-    // Use parameter triples covering both Riesz-only (s=0) and
-    // hybrid (s>0). All require 2m - q ≥ 1 from
-    // isotropic_duchon_penalty's invariant.
-    // For q=1: m=1 is fine.
-    // For q=2: m=2 is needed.
-    let cases: &[(usize, usize, usize, usize, f64)] = &[
-        // (q, d, m, s, kappa)
-        (0, 3, 2, 0, 0.0), // pure Riesz, q=0
-        (1, 3, 1, 0, 0.0), // pure Riesz, q=1
-        (1, 3, 1, 1, 1.0), // hybrid q=1
-        (2, 3, 2, 0, 0.0), // pure Riesz, q=2
-        (2, 4, 2, 0, 0.0), // pure Riesz, q=2 (log-Riesz case)
-        (2, 5, 2, 1, 1.5), // hybrid q=2
-    ];
-    for &(q, d, m, s, kappa) in cases {
-        let eta = vec![0.0_f64; d];
-        // R varies: place lag along one axis with various magnitudes.
-        for &big_r in &[0.4_f64, 1.0, 2.5] {
-            let mut r = vec![0.0_f64; d];
-            r[0] = big_r;
-            let radial = anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, &eta, &r);
-            let expected = isotropic_radial_laplacian_power_from_q0(q, d, m, s, kappa, big_r);
-            let abs = (radial - expected).abs();
-            let scale = expected.abs().max(radial.abs()).max(1.0);
-            assert!(
-                abs / scale < 1e-8,
-                "radial form (η=0) disagrees with radial Laplacian chain: \
-                     q={q} d={d} m={m} s={s} kappa={kappa} R={big_r} \
-                     radial={radial:.6e} expected={expected:.6e} abs={abs:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_radial_derivatives_match_finite_differences() {
-    use super::closed_form_penalty::radial_derivatives_of_isotropic_duchon;
-
-    // (d=3, m=2, s=1, κ=1.5) — 2m=4, plenty of derivatives.
-    let d = 3usize;
-    let m = 2usize;
-    let s = 1usize;
-    let kappa = 1.5_f64;
-    let r = 0.7_f64;
-    let h = 1e-3_f64;
-
-    let derivs = radial_derivatives_of_isotropic_duchon(d, m, (s) as f64, kappa, r, 4);
-    // Cross-check derivs[0] against isotropic_duchon_penalty(q=0, …)
-    let f0 = isotropic_duchon_penalty(0, d, m, s as f64, kappa, r);
-    assert!(
-        (derivs[0] - f0).abs() / f0.abs().max(1e-300) < 1e-12,
-        "radial deriv 0 mismatch: got={} f0={f0}",
-        derivs[0]
-    );
-    // FD 1st derivative of f via 2-pt central difference.
-    let f_at = |rr: f64| isotropic_duchon_penalty(0, d, m, s as f64, kappa, rr);
-    let fd1 = (f_at(r + h) - f_at(r - h)) / (2.0 * h);
-    let rel1 = (derivs[1] - fd1).abs() / fd1.abs().max(1e-300);
-    assert!(
-        rel1 < 1e-5,
-        "f'(R): analytic={} fd={fd1} rel={rel1}",
-        derivs[1]
-    );
-    // FD 2nd derivative
-    let fd2 = (f_at(r + h) - 2.0 * f_at(r) + f_at(r - h)) / (h * h);
-    let rel2 = (derivs[2] - fd2).abs() / fd2.abs().max(1e-300);
-    assert!(
-        rel2 < 1e-3,
-        "f''(R): analytic={} fd={fd2} rel={rel2}",
-        derivs[2]
-    );
-}
-
-// ------------------------------------------------------------------
-// Adversarial closed-form Duchon stress tests.
-// ------------------------------------------------------------------
-
-fn det_rand(seed: &mut u64) -> f64 {
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    ((*seed >> 11) as f64) / ((1u64 << 53) as f64)
-}
-
-#[test]
-fn test_aniso_scale_invariance_via_letter_a_section_9() {
-    let cases: &[(usize, usize, usize, usize, f64)] = &[
-        (0, 3, 1, 1, 0.7),
-        (1, 3, 1, 1, 1.3),
-        (1, 5, 1, 2, 0.4),
-        (2, 5, 2, 2, 0.9),
-        (0, 7, 1, 1, 1.1),
-    ];
-
-    let mut seed = 0xC0FFEE_u64;
-    for &(q, d, m, s, kappa) in cases {
-        for _trial in 0..6 {
-            let eta_raw: Vec<f64> = (0..d).map(|_| (det_rand(&mut seed) - 0.5) * 1.6).collect();
-            let r: Vec<f64> = (0..d).map(|_| 0.4 + 1.6 * det_rand(&mut seed)).collect();
-
-            let mu: f64 = eta_raw.iter().sum::<f64>() / d as f64;
-            let eta_c: Vec<f64> = eta_raw.iter().map(|&e| e - mu).collect();
-            let kappa_new = kappa * (-mu).exp();
-
-            let j_raw = eta_raw.iter().sum::<f64>().exp();
-            let g_raw =
-                j_raw * anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, &eta_raw, &r);
-
-            let j_c = eta_c.iter().sum::<f64>().exp();
-            let g_c =
-                j_c * anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa_new, &eta_c, &r);
-
-            let prefactor = (((2 * d) as f64 - (4 * m) as f64 - (4 * s) as f64) * mu).exp();
-            let predicted = prefactor * g_c;
-
-            let denom = predicted.abs().max(g_raw.abs()).max(1e-300);
-            let rel = (g_raw - predicted).abs() / denom;
-            assert!(
-                rel < 1e-9,
-                "Letter A §9 identity violated: q={q} d={d} m={m} s={s} κ={kappa} \
-                     μ={mu:.4} g_raw={g_raw:.6e} predicted={predicted:.6e} rel={rel:.3e} \
-                     η_raw={eta_raw:?} r={r:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_pair_block_psd_in_convergent_regime() {
-    let cases: &[(usize, usize, usize, usize, f64)] = &[
-        (1, 3, 1, 1, 0.7),
-        (1, 5, 1, 2, 1.0),
-        (2, 5, 2, 2, 0.6),
-        (2, 7, 2, 3, 1.1),
-    ];
-
-    let mut seed = 0xDEAD_BEEF_u64;
-    // The linear side condition has d + 1 columns, so k centers leave a
-    // constrained space of dimension k - (d + 1). A fixed k = 6 left that space
-    // empty for d = 5 and d = 7 (a 0x0 block is trivially "PSD"), so three of
-    // the four cases checked nothing. Give every case the same nullity.
-    let constrained_dim = 4_usize;
-
-    for &(q, d, m, s, kappa) in cases {
-        let k = d + 1 + constrained_dim;
-        for _trial in 0..3 {
-            let mut centers = Array2::<f64>::zeros((k, d));
-            for i in 0..k {
-                for c in 0..d {
-                    centers[[i, c]] = det_rand(&mut seed);
-                }
-            }
-            let eta: Vec<f64> = (0..d).map(|_| (det_rand(&mut seed) - 0.5) * 0.4).collect();
-
-            let g = closed_form_anisotropic_pair_block(centers.view(), q, m, s, kappa, Some(&eta))
-                .expect("the sampled centres are separated");
-
-            let order = DuchonNullspaceOrder::Linear;
-            let p_block = polynomial_block_from_order(centers.view(), order);
-            let z = kernel_constraint_nullspace_from_matrix(p_block.view()).unwrap_or_else(|e| {
-                panic!("kernel constraint null space failed: q={q} d={d} k={k}: {e:?}")
-            });
-            // Centers are iid uniform, so the (k, d + 1) side-condition block
-            // has full column rank and the null space has exactly this width.
-            assert_eq!(
-                z.ncols(),
-                constrained_dim,
-                "constrained space must be k - (d + 1): q={q} d={d} k={k}"
-            );
-
-            let gz = g.dot(&z);
-            let zgz = z.t().dot(&gz);
-            let sym = (&zgz + &zgz.t()) * 0.5;
-
-            let (min_eig, scale) = symmetric_eigenvalue_bounds_jacobi(&sym);
-            let tol = 1e-9 * scale + 1e-12;
-            assert!(
-                min_eig > -tol,
-                "constrained pair-block not PSD: q={q} d={d} m={m} s={s} κ={kappa} \
-                     min_eig={min_eig:.3e} tol={tol:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn singular_convergent_derivative_builders_use_analytic_self_pair() {
-    let q = 1usize;
-    let d = 3usize;
-    let m = 1usize;
-    let s = 1usize;
-    let kappa = 0.8_f64;
-    let dp2q = d + 2 * q;
-    assert!(2 * (m + s) <= dp2q && 4 * (m + s) > dp2q && dp2q > 4 * m);
-
-    let centers = array![
-        [0.0, 0.0, 0.0],
-        [0.4, 0.1, 0.2],
-        [0.2, 0.7, 0.3],
-        [0.5, 0.3, 0.9],
-    ];
-    let eta = vec![0.12, -0.08, 0.04];
-
-    let value = closed_form_anisotropic_pair_block(centers.view(), q, m, s, kappa, Some(&eta))
-        .expect("the fixture centres are separated");
-    let (psi_value, _, _) = closed_form_psi_derivatives_in_total_basis(
+fn the_tension_penalty_is_its_integral() {
+    let mut rng = StdRng::seed_from_u64(0xC0FF_EEBE);
+    let centers = Array2::from_shape_simple_fn((60, 3), || rng.random_range(-0.5..0.5));
+    let off = OperatorPenaltySpec::Disabled;
+    let on = OperatorPenaltySpec::Active { initial_log_lambda: 0.0, prior: None };
+    let penalties = duchon_operator_penalty_candidates(
         centers.view(),
-        q,
-        m,
-        s,
-        kappa,
-        Some(&eta),
+        centers.view(),
+        &DuchonOperatorPenaltySpec { mass: off.clone(), tension: on, stiffness: off },
+        Some(1.0),
+        2.0,
+        DuchonNullspaceOrder::Zero,
+        false,
         None,
-        0,
         None,
+        &mut BasisWorkspace::default(),
     )
-    .expect("the fixture centres are separated");
-
-    for i in 0..centers.nrows() {
-        for j in 0..centers.nrows() {
-            let denom = value[[i, j]].abs().max(psi_value[[i, j]].abs()).max(1e-300);
-            assert!(
-                (psi_value[[i, j]] - value[[i, j]]).abs() / denom < 1e-12,
-                "log-kappa derivative builder value must match analytic pair matrix at ({i},{j}): value={:.16e} psi_value={:.16e}",
-                value[[i, j]],
-                psi_value[[i, j]],
-            );
-        }
-    }
-
-    let zero_lag = vec![0.0_f64; d];
-    let diag_bundle = pair_block_radial_with_j_second_derivatives(q, m, s, kappa, &eta, &zero_lag);
-    assert!(
-        (value[[0, 0]] - diag_bundle.value).abs()
-            / value[[0, 0]].abs().max(diag_bundle.value.abs()).max(1e-300)
-            < 1e-12,
-        "diagonal must use the analytic distributional self-pair, not epsilon radial"
-    );
+    .expect("the penalties");
+    assert_eq!(penalties.len(), 1);
+    let penalty = penalties[0].normalization_scale * penalties[0].matrix.dense();
+    assert_eq!(penalty.dim(), (60, 60));
+    let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let fine = quadrature_tension(centers.view(), [24, 16, 32]);
+    let distance = norm(&(&fine - &quadrature_tension(centers.view(), [16, 12, 24])));
+    assert!(distance < norm(&fine), "the rule is off by {distance}");
+    let error = norm(&(&fine - &penalty));
+    assert!(error <= distance, "the penalty is off by {error}, the rule by {distance}");
 }
 
-/// Rounding band of the η = 0 radial-form comparison below (gam#4587).
-///
-/// At η = 0 both sides read the SAME radial derivatives `fr` of the q = 0
-/// kernel: `anisotropic_duchon_penalty_radial` takes the uniform-metric chart,
-/// which calls `radial_derivatives_of_isotropic_duchon` at the same `(d, m, s,
-/// κ, R)` and depth `2q` as the reference. On a common `fr` the anisotropic
-/// Laplacian forms with `s₁ = s₂ = d`, `u₁ = u₂ = R²` are algebraically the
-/// isotropic radial chain, term for term, so the two values differ only by
-/// the rounding of the two combinations: `γ_k · Σ|terms|` over both
-/// (Higham, Lemma 3.1).
-///
-/// `k` is the longest rounding path of one term into either sum. The deepest
-/// term of the q = 2 form is `u₁·u₁·(c·f′/R⁷)`: `R⁷` costs four products
-/// (`R², R⁴, R⁶, R⁷`), the coefficient and the quotient one each, and the
-/// prefactor `u₁·u₁` and its product with the bracket two more, eight in all;
-/// the sixteen terms are then summed in at most seven additions per part chain
-/// plus four between parts. `k = 8 + 7 + 4 = 19` bounds every path of both
-/// forms at q ≤ 2 (the isotropic reference's deepest term, `(d−1)(d−3)f′/R³`,
-/// is shallower).
-fn radial_form_comparison_band(q: usize, d: usize, big_r: f64, fr: &[f64]) -> f64 {
-    const DEPTH: usize = 19;
-    let r = big_r;
-    let (r2, r3) = (r * r, r * r * r);
-    let (r4, r5, r6) = (r2 * r2, r2 * r3, r3 * r3);
-    let r7 = r3 * r4;
-    let dd = d as f64;
-    let (s1, s2, u1, u2) = (dd, dd, r2, r2);
-    let terms: Vec<f64> = match q {
-        0 => Vec::new(),
-        1 => vec![
-            fr[2] * u1 / r2,
-            fr[1] * s1 / r,
-            fr[1] * u1 / r3,
-            fr[2],
-            (dd - 1.0) * fr[1] / r,
-        ],
-        _ => {
-            let (dm1, dm3) = (dd - 1.0, dd - 3.0);
-            vec![
-                u1 * u1 * fr[4] / r4,
-                u1 * u1 * 6.0 * fr[3] / r5,
-                u1 * u1 * 15.0 * fr[2] / r6,
-                u1 * u1 * 15.0 * fr[1] / r7,
-                s1 * u1 * 2.0 * fr[3] / r3,
-                s1 * u1 * 6.0 * fr[2] / r4,
-                s1 * u1 * 6.0 * fr[1] / r5,
-                s1 * s1 * fr[2] / r2,
-                s1 * s1 * fr[1] / r3,
-                u2 * 4.0 * fr[3] / r3,
-                u2 * 12.0 * fr[2] / r4,
-                u2 * 12.0 * fr[1] / r5,
-                s2 * 2.0 * fr[2] / r2,
-                s2 * 2.0 * fr[1] / r3,
-                fr[4],
-                2.0 * dm1 * fr[3] / r,
-                dm1 * dm3 * fr[2] / r2,
-                dm1 * dm3 * fr[1] / r3,
-            ]
-        }
-    };
-    let absolute: f64 = terms.iter().map(|term| term.abs()).sum();
-    gam_linalg::roundoff::accumulation_growth(DEPTH) * absolute
-}
-
+/// Centering takes out the constant, and the ridge keeps the first wave (#874).
 #[test]
-fn test_radial_form_matches_q0_laplacian_chain_at_eta_zero_full_sweep() {
-    let qs = [0_usize, 1, 2];
-    let ds = [1_usize, 3, 5, 7, 9, 11];
-    let ms = [1_usize, 2, 3];
-    let ss = [1_usize, 2, 3, 4];
-    let kappas = [0.1_f64, 0.5, 1.0, 2.0];
-    let big_rs = [0.5_f64, 5.0];
-
-    let mut tested = 0_usize;
-    let mut skipped = 0_usize;
-
-    for &q in &qs {
-        for &d in &ds {
-            for &m in &ms {
-                if 2 * m < q + 1 {
-                    continue;
-                }
-                for &s in &ss {
-                    if d % 2 == 0 {
-                        skipped += 1;
-                        continue;
-                    }
-                    if 4 * m + 4 * s <= d + 2 * q {
-                        skipped += 1;
-                        continue;
-                    }
-                    for &kappa in &kappas {
-                        for &big_r in &big_rs {
-                            let eta = vec![0.0_f64; d];
-                            let mut r_vec = vec![0.0_f64; d];
-                            r_vec[0] = big_r;
-
-                            let radial = anisotropic_duchon_penalty_radial(
-                                q,
-                                m,
-                                (s) as f64,
-                                kappa,
-                                &eta,
-                                &r_vec,
-                            );
-                            let expected =
-                                isotropic_radial_laplacian_power_from_q0(q, d, m, s, kappa, big_r);
-                            if !radial.is_finite() || !expected.is_finite() {
-                                skipped += 1;
-                                continue;
-                            }
-                            let fr = super::closed_form_penalty::radial_derivatives_of_isotropic_duchon(
-                                d,
-                                m,
-                                s as f64,
-                                kappa,
-                                big_r,
-                                2 * q,
-                            );
-                            let band = radial_form_comparison_band(q, d, big_r, &fr);
-                            let gap = (radial - expected).abs();
-                            assert!(
-                                gap <= band,
-                                "η=0 radial vs q0-Laplacian disagreement: q={q} d={d} m={m} \
-                                     s={s} κ={kappa} R={big_r} radial={radial:.6e} \
-                                     expected={expected:.6e} gap={gap:.3e} band={band:.3e}"
-                            );
-                            tested += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        tested >= 30,
-        "sweep tested too few cases: tested={tested} skipped={skipped}"
-    );
-}
-
-#[test]
-fn test_radial_form_uniform_eta_uses_exact_isotropic_metric_identity() {
-    let cases: &[(usize, usize, usize, usize, f64, f64)] = &[
-        (0, 3, 1, 2, 0.5, 0.20),
-        (1, 7, 1, 2, 0.1, -0.35),
-        (2, 5, 2, 2, 0.8, 0.15),
-    ];
-    for &(q, d, m, s, kappa, common_eta) in cases {
-        let eta = vec![common_eta; d];
-        let r: Vec<f64> = (0..d).map(|axis| 0.25 + 0.08 * axis as f64).collect();
-        let euclidean_r = r.iter().map(|&ri| ri * ri).sum::<f64>().sqrt();
-        let b = (-2.0 * common_eta).exp();
-        let expected = b.powi(q as i32)
-            * isotropic_radial_laplacian_power_from_q0(q, d, m, s, kappa, b.sqrt() * euclidean_r);
-        let radial = anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, &eta, &r);
-        let rel = (radial - expected).abs() / expected.abs().max(radial.abs()).max(1e-300);
-        assert!(
-            rel < 1e-12,
-            "uniform-η radial identity failed: q={q} d={d} m={m} s={s} κ={kappa} \
-                 η={common_eta} radial={radial:.16e} expected={expected:.16e} rel={rel:.3e}"
-        );
-    }
-}
-
-#[test]
-fn test_letter_b_taylor_matches_partial_fraction_in_overlap() {
-    let cases: &[(usize, usize, usize, usize, f64, f64)] = &[
-        (3, 1, 2, 1, 0.5, 1.0),
-        (3, 2, 1, 1, 0.5, 0.8),
-        (5, 1, 2, 1, 0.5, 1.2),
-        (5, 2, 2, 2, 0.4, 1.5),
-        (7, 2, 2, 1, 0.6, 1.0),
-    ];
-
-    for &(d, m, s, q, kappa, r) in cases {
-        let v0 = isotropic_duchon_penalty(q, d, m, s as f64, kappa, r);
-        assert!(
-            v0.is_finite(),
-            "primary value not finite: d={d} m={m} s={s} q={q} κ={kappa} r={r}"
-        );
-
-        let v_lo = isotropic_duchon_penalty(q, d, m, s as f64, kappa * 0.999, r);
-        let v_hi = isotropic_duchon_penalty(q, d, m, s as f64, kappa * 1.001, r);
-        let denom = v0.abs().max(1e-300);
-        let jump_lo = (v_lo - v0).abs() / denom;
-        let jump_hi = (v_hi - v0).abs() / denom;
-        assert!(
-            jump_lo < 1e-2 && jump_hi < 1e-2,
-            "discontinuity near χ-gate threshold: d={d} m={m} s={s} q={q} κ={kappa} \
-                 r={r} v0={v0:.6e} v_lo={v_lo:.6e} v_hi={v_hi:.6e}"
-        );
-    }
-}
-
-#[test]
-fn test_g_2_radial_form_matches_letter_a_explicit_formula() {
-    use super::closed_form_penalty::radial_derivatives_of_isotropic_duchon;
-
-    let mut seed = 0xFEED_FACE_u64;
-
-    let cases: &[(usize, usize, usize, f64)] = &[(5, 2, 2, 0.7), (5, 2, 3, 1.1), (7, 2, 3, 0.5)];
-
-    for &(d, m, s, kappa) in cases {
-        for _ in 0..4 {
-            let eta: Vec<f64> = (0..d).map(|_| (det_rand(&mut seed) - 0.5) * 0.6).collect();
-            let r: Vec<f64> = (0..d).map(|_| 0.4 + 1.0 * det_rand(&mut seed)).collect();
-
-            let h2_direct = anisotropic_duchon_penalty_radial(2, m, (s) as f64, kappa, &eta, &r);
-
-            let mut s1 = 0.0_f64;
-            let mut s2 = 0.0_f64;
-            let mut r2 = 0.0_f64;
-            let mut u1 = 0.0_f64;
-            let mut u2 = 0.0_f64;
-            for k in 0..d {
-                let b = (-2.0 * eta[k]).exp();
-                let rk2 = r[k] * r[k];
-                s1 += b;
-                s2 += b * b;
-                r2 += b * rk2;
-                u1 += b * b * rk2;
-                u2 += b * b * b * rk2;
-            }
-            let big_r = r2.sqrt();
-            let fr = radial_derivatives_of_isotropic_duchon(d, m, (s) as f64, kappa, big_r, 4);
-
-            let r1 = big_r;
-            let r2p = r1 * r1;
-            let r3 = r2p * r1;
-            let r4 = r2p * r2p;
-            let r5 = r4 * r1;
-            let r6 = r4 * r2p;
-            let r7 = r6 * r1;
-
-            let big_a = fr[4] / r4 - 6.0 * fr[3] / r5 + 15.0 * fr[2] / r6 - 15.0 * fr[1] / r7;
-            let big_b = 2.0 * fr[3] / r3 - 6.0 * fr[2] / r4 + 6.0 * fr[1] / r5;
-            let big_c = fr[2] / r2p - fr[1] / r3;
-
-            let h2_grouped =
-                big_a * u1 * u1 + big_b * (s1 * u1 + 2.0 * u2) + big_c * (s1 * s1 + 2.0 * s2);
-
-            let denom = h2_direct.abs().max(h2_grouped.abs()).max(1e-300);
-            let abs = (h2_direct - h2_grouped).abs();
-            let rel = abs / denom;
-            assert!(
-                abs <= 5.0e-18 + 1.0e-10 * denom,
-                "g_2 invariant-grouped formula disagrees: d={d} m={m} s={s} κ={kappa} \
-                     direct={h2_direct:.6e} grouped={h2_grouped:.6e} abs={abs:.3e} rel={rel:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_isotropic_limit_at_b_equals_i_recovers_radial_bilaplacian() {
-    use super::closed_form_penalty::radial_derivatives_of_isotropic_duchon;
-
-    let cases: &[(usize, usize, usize, f64)] = &[(3, 2, 1, 0.7), (5, 2, 2, 1.0), (7, 2, 3, 0.5)];
-
-    for &(d, m, s, kappa) in cases {
-        for &big_r in &[0.6_f64, 1.2, 2.4] {
-            let eta = vec![0.0_f64; d];
-            let mut r = vec![0.0_f64; d];
-            r[0] = big_r;
-
-            let g2 = anisotropic_duchon_penalty_radial(2, m, (s) as f64, kappa, &eta, &r);
-
-            let fr = radial_derivatives_of_isotropic_duchon(d, m, (s) as f64, kappa, big_r, 4);
-            let r1 = big_r;
-            let r2 = r1 * r1;
-            let r3 = r2 * r1;
-            let dm1 = (d as f64) - 1.0;
-            let dm3 = (d as f64) - 3.0;
-            let bilap =
-                fr[4] + 2.0 * dm1 / r1 * fr[3] + dm1 * dm3 / r2 * fr[2] - dm1 * dm3 / r3 * fr[1];
-
-            let denom = g2.abs().max(bilap.abs()).max(1e-300);
-            let rel = (g2 - bilap).abs() / denom;
-            assert!(
-                rel < 1e-10,
-                "η=0 g_2 ≠ radial bi-Laplacian: d={d} m={m} s={s} κ={kappa} R={big_r} \
-                     g2={g2:.6e} bilap={bilap:.6e} rel={rel:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_pair_block_symmetric_under_pair_swap() {
-    let mut seed = 0xBADD_F00D_u64;
-    let cases: &[(usize, usize, usize, usize, f64)] = &[
-        (1, 3, 1, 1, 0.7),
-        (1, 5, 1, 2, 1.0),
-        (2, 5, 2, 2, 0.5),
-        (2, 7, 2, 3, 1.2),
-    ];
-
-    for &(q, d, m, s, kappa) in cases {
-        for _ in 0..5 {
-            let eta: Vec<f64> = (0..d).map(|_| (det_rand(&mut seed) - 0.5) * 0.5).collect();
-            let r: Vec<f64> = (0..d).map(|_| 0.3 + 1.5 * det_rand(&mut seed)).collect();
-            let r_neg: Vec<f64> = r.iter().map(|&x| -x).collect();
-
-            let v_pos = anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, &eta, &r);
-            let v_neg = anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, &eta, &r_neg);
-            let denom = v_pos.abs().max(1e-300);
-            let rel = (v_pos - v_neg).abs() / denom;
-            assert!(
-                rel < 1e-13,
-                "pair-block not symmetric under pair swap: q={q} d={d} m={m} s={s} \
-                     κ={kappa} v(r)={v_pos:.6e} v(-r)={v_neg:.6e} rel={rel:.3e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_pair_block_continuous_at_diagonal_via_eps_limit() {
-    // Pure-Duchon (κ=0), q ∈ {1, 2}, with p = 4(m+s)−d > 2q so
-    // the finite-part radial limit is bounded.
-    let cases: &[(usize, usize, usize, usize, f64)] = &[
-        (2, 3, 2, 1, 0.0), // p = 8 - 3 = 5 > 4
-        (2, 5, 2, 2, 0.0), // p = 11 > 4
-    ];
-
-    for &(q, d, m, s, kappa) in cases {
-        let eta: Vec<f64> = (0..d)
-            .map(|i| 0.05 * (i as f64 - (d as f64) / 2.0))
-            .collect();
-        for &big_r in &[1e-1_f64, 1e-2, 1e-3, 1e-4, 1e-5] {
-            let mut r = vec![0.0_f64; d];
-            r[0] = big_r;
-            let v = anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, &eta, &r);
-            assert!(
-                v.is_finite(),
-                "pair-block diverged at small R: q={q} d={d} m={m} s={s} R={big_r}"
-            );
-            assert!(
-                v.abs() < 10.0,
-                "pair-block magnitude exploded near R=0: q={q} d={d} m={m} s={s} \
-                     R={big_r} v={v:.6e}"
-            );
-        }
-    }
-}
-
-#[test]
-fn test_full_dim_validity_d4_d8_d16_with_resolved_orders() {
-    let mut seed = 0xFACE_FEED_u64;
-    let dims = [4_usize, 8, 16];
-    let kappa = 1.0_f64;
-
-    for &d in &dims {
-        let (_ns_order, s) = resolve_duchon_orders(d, DuchonNullspaceOrder::Linear, 2, Some(1.0));
-        let q = 2_usize;
-        let m = 2_usize;
-
-        let k = 4_usize;
-        let mut centers = Array2::<f64>::zeros((k, d));
-        for i in 0..k {
-            for c in 0..d {
-                centers[[i, c]] = det_rand(&mut seed);
-            }
-        }
-        let eta: Vec<f64> = vec![0.0_f64; d];
-
-        let g = closed_form_anisotropic_pair_block(centers.view(), q, m, s, kappa, Some(&eta))
-            .expect("the fixture centres are separated");
-
-        assert_eq!(g.dim(), (k, k), "wrong dim for d={d}");
-        for i in 0..k {
-            for j in 0..k {
-                let v = g[[i, j]];
-                assert!(
-                    v.is_finite(),
-                    "non-finite entry at d={d} (i,j)=({i},{j}): {v}"
-                );
-            }
-        }
-        for i in 0..k {
-            for j in 0..i {
-                let a = g[[i, j]];
-                let b = g[[j, i]];
-                let denom = a.abs().max(b.abs()).max(1e-300);
-                let rel = (a - b).abs() / denom;
-                assert!(
-                    rel < 1e-12,
-                    "asymmetry at d={d} (i,j)=({i},{j}): {a} vs {b} rel={rel:.3e}"
-                );
-            }
-        }
-    }
-}
-
-fn assert_pair_block_bundle_fully_fd_gated<F>(
-    label: &str,
-    eta: &[f64],
-    kappa: f64,
-    bundle: &super::closed_form_penalty::PairBlockBundle,
-    value_at: F,
-) where
-    F: Fn(&[f64], f64) -> f64,
-{
-    fn assert_fd_close(
-        label: &str,
-        channel: &str,
-        analytic: f64,
-        finite_difference: f64,
-        value_scale: f64,
-        relative_tolerance: f64,
-    ) {
-        assert!(
-            analytic.is_finite() && finite_difference.is_finite(),
-            "{label} {channel}: non-finite analytic={analytic} fd={finite_difference}"
-        );
-        let scale = analytic
-            .abs()
-            .max(finite_difference.abs())
-            .max(1e-8 * value_scale)
-            .max(f64::MIN_POSITIVE);
-        let relative_error = (analytic - finite_difference).abs() / scale;
-        assert!(
-            relative_error <= relative_tolerance,
-            "{label} {channel}: analytic={analytic:.12e} fd={finite_difference:.12e} \
-             rel={relative_error:.3e} tol={relative_tolerance:.3e}"
-        );
-    }
-
-    assert!(kappa > 0.0 && kappa.is_finite(), "{label}: invalid kappa");
-    assert_eq!(bundle.d_eta.len(), eta.len(), "{label}: d_eta shape");
-    assert_eq!(bundle.d2_eta.len(), eta.len(), "{label}: d2_eta rows");
-    assert_eq!(
-        bundle.d2_eta_kappa.len(),
-        eta.len(),
-        "{label}: d2_eta_kappa shape"
-    );
-    assert!(
-        bundle.d2_eta.iter().all(|row| row.len() == eta.len()),
-        "{label}: d2_eta columns"
-    );
-
-    let value = value_at(eta, kappa);
-    let value_scale = value.abs().max(1e-14);
-    assert_fd_close(label, "value", bundle.value, value, value_scale, 1e-13);
-
-    // Two axes exercise both the diagonal and off-diagonal eta-Hessian paths
-    // without multiplying the cost of the branch matrix by ambient dimension.
-    let axes = [0usize, eta.len() - 1];
-    let eta_step = 2e-3_f64;
-    let kappa_step = 2e-3 * kappa;
-
-    for &axis in &axes {
-        let eta_value = |delta: f64| {
-            let mut shifted = eta.to_vec();
-            shifted[axis] += delta;
-            value_at(&shifted, kappa)
-        };
-        let eta_m2 = eta_value(-2.0 * eta_step);
-        let eta_m1 = eta_value(-eta_step);
-        let eta_p1 = eta_value(eta_step);
-        let eta_p2 = eta_value(2.0 * eta_step);
-        let eta_first_fd = (eta_m2 - 8.0 * eta_m1 + 8.0 * eta_p1 - eta_p2) / (12.0 * eta_step);
-        let eta_second_fd = (-eta_p2 + 16.0 * eta_p1 - 30.0 * value + 16.0 * eta_m1 - eta_m2)
-            / (12.0 * eta_step * eta_step);
-        assert_fd_close(
-            label,
-            &format!("d_eta[{axis}]"),
-            bundle.d_eta[axis],
-            eta_first_fd,
-            value_scale,
-            5e-5,
-        );
-        assert_fd_close(
-            label,
-            &format!("d2_eta[{axis},{axis}]"),
-            bundle.d2_eta[axis][axis],
-            eta_second_fd,
-            value_scale,
-            2e-3,
-        );
-
-        let mixed_eta_kappa_at = |eta_h: f64, kappa_h: f64| {
-            let mut plus_eta = eta.to_vec();
-            let mut minus_eta = eta.to_vec();
-            plus_eta[axis] += eta_h;
-            minus_eta[axis] -= eta_h;
-            (value_at(&plus_eta, kappa + kappa_h)
-                - value_at(&plus_eta, kappa - kappa_h)
-                - value_at(&minus_eta, kappa + kappa_h)
-                + value_at(&minus_eta, kappa - kappa_h))
-                / (4.0 * eta_h * kappa_h)
-        };
-        let mixed_coarse = mixed_eta_kappa_at(eta_step, kappa_step);
-        let mixed_fine = mixed_eta_kappa_at(0.5 * eta_step, 0.5 * kappa_step);
-        let mixed_fd = (4.0 * mixed_fine - mixed_coarse) / 3.0;
-        assert_fd_close(
-            label,
-            &format!("d2_eta_kappa[{axis}]"),
-            bundle.d2_eta_kappa[axis],
-            mixed_fd,
-            value_scale,
-            2e-3,
-        );
-    }
-
-    let (axis_a, axis_b) = (axes[0], axes[1]);
-    let eta_cross_at = |step: f64| {
-        let mut pp = eta.to_vec();
-        let mut pm = eta.to_vec();
-        let mut mp = eta.to_vec();
-        let mut mm = eta.to_vec();
-        pp[axis_a] += step;
-        pp[axis_b] += step;
-        pm[axis_a] += step;
-        pm[axis_b] -= step;
-        mp[axis_a] -= step;
-        mp[axis_b] += step;
-        mm[axis_a] -= step;
-        mm[axis_b] -= step;
-        (value_at(&pp, kappa) - value_at(&pm, kappa) - value_at(&mp, kappa) + value_at(&mm, kappa))
-            / (4.0 * step * step)
-    };
-    let eta_cross_coarse = eta_cross_at(eta_step);
-    let eta_cross_fine = eta_cross_at(0.5 * eta_step);
-    let eta_cross_fd = (4.0 * eta_cross_fine - eta_cross_coarse) / 3.0;
-    assert_fd_close(
-        label,
-        &format!("d2_eta[{axis_a},{axis_b}]"),
-        bundle.d2_eta[axis_a][axis_b],
-        eta_cross_fd,
-        value_scale,
-        2e-3,
-    );
-    assert_fd_close(
-        label,
-        &format!("d2_eta symmetry [{axis_b},{axis_a}]"),
-        bundle.d2_eta[axis_b][axis_a],
-        bundle.d2_eta[axis_a][axis_b],
-        value_scale,
-        1e-13,
-    );
-
-    let kappa_m2 = value_at(eta, kappa - 2.0 * kappa_step);
-    let kappa_m1 = value_at(eta, kappa - kappa_step);
-    let kappa_p1 = value_at(eta, kappa + kappa_step);
-    let kappa_p2 = value_at(eta, kappa + 2.0 * kappa_step);
-    let kappa_first_fd =
-        (kappa_m2 - 8.0 * kappa_m1 + 8.0 * kappa_p1 - kappa_p2) / (12.0 * kappa_step);
-    let kappa_second_fd = (-kappa_p2 + 16.0 * kappa_p1 - 30.0 * value + 16.0 * kappa_m1 - kappa_m2)
-        / (12.0 * kappa_step * kappa_step);
-    assert_fd_close(
-        label,
-        "d_kappa",
-        bundle.d_kappa,
-        kappa_first_fd,
-        value_scale,
-        5e-5,
-    );
-    assert_fd_close(
-        label,
-        "d2_kappa",
-        bundle.d2_kappa,
-        kappa_second_fd,
-        value_scale,
-        2e-3,
-    );
-
-    // A branch fixture with zero derivative signal would turn its FD gate into
-    // a tautology. Require every derivative family to carry observable signal.
-    let eta_first_signal = axes
-        .iter()
-        .map(|&axis| bundle.d_eta[axis].abs())
-        .fold(0.0_f64, f64::max);
-    let eta_second_signal = axes
-        .iter()
-        .map(|&axis| bundle.d2_eta[axis][axis].abs())
-        .chain(std::iter::once(bundle.d2_eta[axis_a][axis_b].abs()))
-        .fold(0.0_f64, f64::max);
-    let mixed_signal = axes
-        .iter()
-        .map(|&axis| bundle.d2_eta_kappa[axis].abs())
-        .fold(0.0_f64, f64::max);
-    let signal_floor = 1e-10 * value_scale;
-    assert!(
-        eta_first_signal > signal_floor,
-        "{label}: vacuous d_eta gate"
-    );
-    assert!(
-        eta_second_signal > signal_floor,
-        "{label}: vacuous d2_eta gate"
-    );
-    assert!(
-        bundle.d_kappa.abs() > signal_floor,
-        "{label}: vacuous d_kappa gate"
-    );
-    assert!(
-        bundle.d2_kappa.abs() > signal_floor,
-        "{label}: vacuous d2_kappa gate"
-    );
-    assert!(mixed_signal > signal_floor, "{label}: vacuous mixed gate");
-}
-
-#[test]
-fn test_pair_block_derivative_branch_matrix_is_fully_fd_gated_2315() {
-    use super::closed_form_penalty::{
-        AnisoMetricPowers, analytic_self_pair_bundle, aniso_invariants_with_powers,
-        hybrid_self_pair_bundle_odd_d, schoenberg_self_pair_bundle, schwinger_radial_is_convergent,
-        use_duchon_small_chi_riesz_series,
-    };
-
-    // The axis-rescaled lag length R and anisotropy traces the radial form reads,
-    // built from the same metric powers the production chart dispatch uses.
-    fn aniso_invariants(eta: &[f64], r: &[f64]) -> (f64, f64, f64, f64, f64) {
-        aniso_invariants_with_powers(&AnisoMetricPowers::new(eta), r)
-    }
-
-    // Zero lag has two independent analytic implementations. Exercise every
-    // q match arm in convergent odd/even Schoenberg regimes and in the
-    // IR-singular odd-dimensional collision branch that motivated #2291.
-    let zero_lag_cases = [
-        ("zero-schoenberg-odd", 5usize, 1usize, 2usize, true),
-        ("zero-schoenberg-even", 6, 1, 2, true),
-        ("zero-hybrid-ir-singular-odd", 3, 2, 2, false),
-    ];
-    for (case_label, d, m, s, expect_schoenberg) in zero_lag_cases {
-        let eta: Vec<f64> = (0..d).map(|axis| 0.06 * axis as f64 - 0.1).collect();
-        let r = vec![0.0_f64; d];
-        let kappa = 0.9_f64;
-        for q in 0..=2 {
-            let schoenberg = schoenberg_self_pair_bundle(q, m, s, kappa, &eta);
-            let hybrid = hybrid_self_pair_bundle_odd_d(q, m, s, kappa, &eta);
-            if expect_schoenberg {
-                assert!(
-                    schoenberg.is_some(),
-                    "{case_label} q={q}: wrong zero-lag branch"
-                );
-            } else {
-                assert!(
-                    schoenberg.is_none(),
-                    "{case_label} q={q}: IR gate not exercised"
-                );
-                assert!(
-                    hybrid.is_some(),
-                    "{case_label} q={q}: hybrid branch not exercised"
-                );
-            }
-
-            let bundle = pair_block_radial_with_j_second_derivatives(q, m, s, kappa, &eta, &r);
-            let label = format!("{case_label}-q{q}");
-            assert_pair_block_bundle_fully_fd_gated(
-                &label,
-                &eta,
-                kappa,
-                &bundle,
-                |eta_at, kappa_at| {
-                    analytic_self_pair_bundle(q, m, s, kappa_at, eta_at)
-                        .expect("finite analytic self-pair throughout FD stencil")
-                        .value
-                },
-            );
-        }
-    }
-
-    // Nonzero lag has three radial charts: small-chi finite-part series,
-    // ordinary low-d partial fractions, and ordinary high-d Schwinger form.
-    // Include both parities and keep each fixture well away from its dispatch
-    // boundary so the finite-difference stencil never changes charts.
-    let nonzero_cases = [
-        (
-            "ordinary-pf-odd",
-            1usize,
-            1usize,
-            0.9_f64,
-            vec![0.12, -0.08, 0.04],
-            vec![0.7, -0.4, 0.5],
-            false,
-            false,
-        ),
-        (
-            "ordinary-pf-even",
-            1,
-            2,
-            0.8,
-            vec![0.1, -0.07, 0.03, -0.02],
-            vec![0.6, -0.5, 0.4, 0.3],
-            false,
-            false,
-        ),
-        (
-            "ordinary-schwinger-odd",
-            1,
-            2,
-            0.8,
-            vec![0.1, -0.07, 0.03, -0.02, 0.05],
-            vec![0.7, -0.5, 0.4, 0.3, -0.2],
-            false,
-            true,
-        ),
-        (
-            "ordinary-schwinger-even",
-            1,
-            2,
-            0.8,
-            vec![0.1, -0.07, 0.03, -0.02, 0.05, -0.04],
-            vec![0.7, -0.5, 0.4, 0.3, -0.2, 0.6],
-            false,
-            true,
-        ),
-        (
-            "small-chi-odd",
-            1,
-            1,
-            0.9,
-            vec![0.12, -0.08, 0.04],
-            vec![0.03, -0.02, 0.015],
-            true,
-            false,
-        ),
-        (
-            "small-chi-even",
-            1,
-            2,
-            0.8,
-            vec![0.1, -0.07, 0.03, -0.02],
-            vec![0.025, -0.02, 0.015, 0.01],
-            true,
-            false,
-        ),
-    ];
-    for (case_label, m, s, kappa, eta, r, expect_small_chi, expect_schwinger) in nonzero_cases {
-        let big_r = aniso_invariants(&eta, &r).0;
-        assert_eq!(
-            use_duchon_small_chi_riesz_series(kappa, big_r),
-            expect_small_chi,
-            "{case_label}: wrong small-chi fixture classification"
-        );
-        assert_eq!(
-            schwinger_radial_is_convergent(eta.len(), m),
-            expect_schwinger,
-            "{case_label}: wrong ordinary-chart fixture classification"
-        );
-        for q in 0..=2 {
-            let bundle = pair_block_radial_with_j_second_derivatives(q, m, s, kappa, &eta, &r);
-            let label = format!("{case_label}-q{q}");
-            assert_pair_block_bundle_fully_fd_gated(
-                &label,
-                &eta,
-                kappa,
-                &bundle,
-                |eta_at, kappa_at| {
-                    pair_block_radial_with_j_second_derivatives(q, m, s, kappa_at, eta_at, &r).value
-                },
-            );
-        }
-    }
-}
-
-#[test]
-fn test_pair_block_pure_riesz_kappa_independence_is_exactly_gated_2315() {
-    // `s == 0` is a separate production match arm: the hybrid factor is absent,
-    // so the value and every eta derivative are exactly independent of kappa,
-    // while all kappa and eta-kappa derivatives are exactly zero. Exercise both
-    // ambient parities and every supported q arm. Merely checking finiteness or
-    // zero derivatives would be vacuous if the value accidentally acquired a
-    // hidden kappa dependence, so the value itself is compared across 18 orders
-    // of magnitude as the independent semantic authority.
-    for d in [3usize, 4usize] {
-        let eta: Vec<f64> = (0..d).map(|axis| 0.05 * axis as f64 - 0.08).collect();
-        let r: Vec<f64> = (0..d)
-            .map(|axis| if axis % 2 == 0 { 0.7 } else { -0.4 })
-            .collect();
-        for q in 0..=2 {
-            let reference = pair_block_radial_with_j_second_derivatives(q, 2, 0, 1.0, &eta, &r);
-            assert!(
-                reference.value.is_finite() && reference.value != 0.0,
-                "pure-Riesz d={d} q={q}: fixture must carry nonzero value signal"
-            );
-            assert!(
-                reference.d_eta.iter().any(|value| value.abs() > 0.0),
-                "pure-Riesz d={d} q={q}: fixture must carry eta-derivative signal"
-            );
-
-            for kappa in [1e-9_f64, 1.0, 1e9] {
-                let bundle = pair_block_radial_with_j_second_derivatives(q, 2, 0, kappa, &eta, &r);
-                assert_eq!(
-                    bundle.value.to_bits(),
-                    reference.value.to_bits(),
-                    "pure-Riesz d={d} q={q}: value changed with kappa={kappa}"
-                );
-                assert_eq!(
-                    bundle.d_eta, reference.d_eta,
-                    "pure-Riesz d={d} q={q}: eta gradient changed with kappa={kappa}"
-                );
-                assert_eq!(
-                    bundle.d2_eta, reference.d2_eta,
-                    "pure-Riesz d={d} q={q}: eta Hessian changed with kappa={kappa}"
-                );
-                assert_eq!(
-                    bundle.d_kappa, 0.0,
-                    "pure-Riesz d={d} q={q}: d_kappa must vanish"
-                );
-                assert_eq!(
-                    bundle.d2_kappa, 0.0,
-                    "pure-Riesz d={d} q={q}: d2_kappa must vanish"
-                );
-                assert!(
-                    bundle.d2_eta_kappa.iter().all(|&value| value == 0.0),
-                    "pure-Riesz d={d} q={q}: mixed eta-kappa derivatives must vanish"
-                );
-            }
-        }
-    }
-}
-
-/// #2315 Gap 3: DIRECT finite-difference gate on the even-ambient-dimension
-/// Duchon collision derivative `phi^(2j)(0)`
-/// (`duchon_phi_even_derivative_collision`). Until now this branch was reached
-/// only *indirectly*, through the odd-d hybrid self-pair zero-lag path
-/// (`hybrid_self_pair_radial_derivative_with_kappa_derivs_odd_d`), so its
-/// even-d behaviour carried no direct reference.
-///
-/// The even-d regime is the interesting one: the polyharmonic block that lands
-/// on radial order `r^{2j}` sits at `m = d/2 + j >= d/2`, so it is a `ln(r)`
-/// block whose pure Taylor part is zero and whose log part must cancel exactly
-/// against the Matérn-block log parts before the surviving pure coefficient
-/// yields `phi^{(2j)}(0) = (2j)! * a_{2j}`. A wrong `r^{2j}` exponent, a dropped
-/// `(2j)!` factor, or a broken log cancellation is exactly the silent-derivative
-/// class #2315 targets, and each fails here.
-///
-/// The analytic collision derivative is gated against a central finite
-/// difference of the *underlying* radial kernel value
-/// `duchon_matern_kernel_general_from_distance`. The stencil is sampled strictly
-/// OUTSIDE the near-collision Taylor radius (`r > DUCHON_COLLISION_TAYLOR_REL *
-/// ell`), so the finite-difference reference is the independent direct
-/// partial-fraction / single-integral kernel — never the
-/// collision-derivative-based Taylor carrier that the near-collision branch uses
-/// (which would make the gate circular). Every fixture carries a smoothness
-/// margin of two extra orders (`2(p+s) > d + 2j + 2`) so the truncation term is
-/// a bounded higher derivative, not a log-divergent borderline limit.
-#[test]
-fn test_even_d_duchon_collision_derivative_matches_finite_difference_2315() {
-    use super::duchon_kernel_math::{
-        DUCHON_COLLISION_TAYLOR_REL, duchon_matern_kernel_general_from_distance,
-        duchon_partial_fraction_coeffs,
-    };
-    use super::duchon_psi_derivatives::{
-        duchon_phi_even_derivative_collision, duchon_polyharmonic_block_taylor_r2j,
-    };
-
-    // (even d, p_order, s_order, j, fd step h, tol). Each fixture satisfies the
-    // finite-collision smoothness bound with two orders of margin
-    // (2(p+s) > d + 2j + 2) and places the r^{2j} polyharmonic block on the
-    // even-d ln(r) branch at m = d/2 + j <= p, so the log-cancellation path is
-    // genuinely live. j=1 uses the 3-point second-derivative stencil (tol 1e-5,
-    // matching the Matern/Riesz radial ladders); j=2 uses Richardson
-    // extrapolation between two 5-point fourth-derivative stencils.  The latter
-    // deliberately uses a moderate base step: dividing an O(h^4) cancellation
-    // residual by h^4 at h=3e-3 amplifies ordinary kernel-value roundoff by
-    // roughly 1e10 and is not an independent numerical oracle.
-    let cases: &[(usize, usize, usize, usize, f64, f64)] = &[
-        (2, 2, 2, 1, 5e-3, 1e-5),
-        (4, 3, 2, 1, 5e-3, 1e-5),
-        (2, 3, 2, 2, 4e-2, 1e-3),
-        (4, 4, 2, 2, 4e-2, 1e-3),
-    ];
-
-    let length_scale = 1.0_f64;
-    let kappa = 1.0_f64 / length_scale;
-
-    for &(d, p, s, j, h, tol) in cases {
-        assert!(
-            d.is_multiple_of(2),
-            "d={d}: this gate targets even ambient dimension"
-        );
-        assert!(
-            2 * (p + s) > d + 2 * j + 2,
-            "d={d} p={p} s={s} j={j}: fixture must carry the two-order collision-smoothness margin"
-        );
-
-        // Prove the even-d ln(r) branch is genuinely exercised: the polyharmonic
-        // block carrying radial order r^{2j} sits at m = d/2 + j and, for even d,
-        // must be a log block (pure part zero, log part nonzero) whose
-        // contribution has to cancel inside the collision sum.
-        let m_log = d / 2 + j;
-        assert!(
-            m_log <= p,
-            "d={d} j={j}: log-carrying block m={m_log} must be within p={p}"
-        );
-        let (poly_pure, poly_log) = duchon_polyharmonic_block_taylor_r2j(m_log, d, j);
-        assert_eq!(
-            poly_pure, 0.0,
-            "d={d} j={j}: even-d block m={m_log} must be pure-free (ln(r) branch)"
-        );
-        assert!(
-            poly_log != 0.0,
-            "d={d} j={j}: even-d block m={m_log} must carry a nonzero log term that the sum cancels"
-        );
-
-        let coeffs = duchon_partial_fraction_coeffs(p, s, kappa);
-        assert!(
-            coeffs.a[m_log] != 0.0,
-            "d={d} j={j}: log block m={m_log} must have a nonzero partial-fraction coefficient"
-        );
-
-        // Analytic even-order collision derivative phi^{(2j)}(0). `.expect`
-        // panics if the internal log cancellation fails, so this also gates the
-        // even-d cancellation itself.
-        let analytic = duchon_phi_even_derivative_collision(length_scale, p, s, d, &coeffs, j)
-            .expect("even-d collision derivative must take the finite analytic path");
-        assert!(
-            analytic.is_finite(),
-            "d={d} j={j}: analytic collision derivative not finite"
-        );
-
-        // Central finite difference of the underlying kernel value, sampled
-        // strictly outside the near-collision Taylor radius so the reference is
-        // the independent direct kernel evaluation (not the collision-derivative
-        // Taylor carrier).
-        let taylor_radius = DUCHON_COLLISION_TAYLOR_REL * length_scale;
-        let smallest_step = if j == 2 { 0.5 * h } else { h };
-        assert!(
-            smallest_step > taylor_radius,
-            "d={d}: smallest FD step {smallest_step} must exceed the near-collision radius {taylor_radius:.3e} to stay on the independent kernel path"
-        );
-        let phi = |rr: f64| {
-            duchon_matern_kernel_general_from_distance(
-                rr,
-                Some(length_scale),
-                p,
-                s,
-                d,
-                Some(&coeffs),
-            )
-            .expect("underlying Duchon kernel value must be finite across the FD stencil")
-        };
-        let phi0 = phi(0.0);
-        // phi is an even radial function, so phi(-k h) = phi(k h). Central
-        // even-order collision stencils (truncation O(h^2)):
-        //   phi''(0)   = (2 phi(h) - 2 phi(0)) / h^2
-        //   phi''''(0) = (2 phi(2h) - 8 phi(h) + 6 phi(0)) / h^4
-        let fd = match j {
-            1 => (2.0 * phi(h) - 2.0 * phi0) / (h * h),
-            2 => {
-                let fourth_difference = |step: f64| {
-                    (2.0 * phi(2.0 * step) - 8.0 * phi(step) + 6.0 * phi0) / step.powi(4)
-                };
-                let coarse = fourth_difference(h);
-                let fine = fourth_difference(0.5 * h);
-                (4.0 * fine - coarse) / 3.0
-            }
-            other => unreachable!("only j in {{1, 2}} are gated here, got {other}"),
-        };
-
-        let scale = analytic.abs().max(phi0.abs()).max(1.0);
-        assert!(
-            (analytic - fd).abs() <= tol * scale,
-            "even-d collision derivative FD mismatch: d={d} p={p} s={s} j={j} \
-             analytic={analytic:.12e} fd={fd:.12e} diff={:.3e} tol={:.3e}",
-            (analytic - fd).abs(),
-            tol * scale
-        );
-    }
-}
-
-#[test]
-fn test_eta_derivative_matches_finite_difference() {
-    let mut seed = 0xABCD_1234_u64;
-    let cases: &[(usize, usize, usize, usize, f64)] = &[(1, 3, 1, 1, 0.8), (2, 5, 2, 2, 1.0)];
-
-    for &(q, d, m, s, kappa) in cases {
-        for _trial in 0..3 {
-            let eta: Vec<f64> = (0..d).map(|_| (det_rand(&mut seed) - 0.5) * 0.4).collect();
-            let r: Vec<f64> = (0..d).map(|_| 0.4 + 1.2 * det_rand(&mut seed)).collect();
-
-            let bundle = pair_block_radial_with_j_second_derivatives(q, m, s, kappa, &eta, &r);
-
-            for l in 0..d {
-                let v_at = |eta_use: &[f64]| -> f64 {
-                    eta_use.iter().sum::<f64>().exp()
-                        * anisotropic_duchon_penalty_radial(q, m, (s) as f64, kappa, eta_use, &r)
-                };
-                let h1 = 1e-3_f64;
-                let h2 = 0.5 * h1;
-                let mut e_p = eta.clone();
-                let mut e_m = eta.clone();
-                e_p[l] += h1;
-                e_m[l] -= h1;
-                let d1 = (v_at(&e_p) - v_at(&e_m)) / (2.0 * h1);
-                let mut e_p2 = eta.clone();
-                let mut e_m2 = eta.clone();
-                e_p2[l] += h2;
-                e_m2[l] -= h2;
-                let d2 = (v_at(&e_p2) - v_at(&e_m2)) / (2.0 * h2);
-                let de_richardson = (4.0 * d2 - d1) / 3.0;
-
-                let denom = de_richardson.abs().max(bundle.d_eta[l].abs()).max(1e-12);
-                let rel = (bundle.d_eta[l] - de_richardson).abs() / denom;
-                assert!(
-                    rel < 1e-6,
-                    "bundle ∂_η_{l} vs Richardson FD: q={q} d={d} m={m} s={s} κ={kappa} \
-                         bundle={:.6e} richardson={:.6e} rel={rel:.3e}",
-                    bundle.d_eta[l],
-                    de_richardson
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn test_periodic_bspline_wraps_design_at_cylinder_seam() {
+fn periodic_splines_wrap_around() {
     let x = array![0.0, 0.25, 0.5, 0.75, 1.0, 1.25];
-    let spec = BSplineBasisSpec {
-        degree: 3,
-        penalty_order: 2,
-        knotspec: BSplineKnotSpec::PeriodicUniform {
-            data_range: (0.0, 1.0),
-            num_basis: 7,
-            adaptive: false,
-        },
-        double_penalty: false,
-        identifiability: BSplineIdentifiability::None,
-        boundary_conditions: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let built = build_bspline_basis_1d(x.view(), &spec).expect("periodic basis");
-    let design = built.design.to_dense();
-    assert_eq!(design.nrows(), x.len());
-    assert_eq!(design.ncols(), 7);
-    for col in 0..design.ncols() {
-        assert_abs_diff_eq!(design[[0, col]], design[[4, col]], epsilon = 1e-12);
-        assert_abs_diff_eq!(design[[1, col]], design[[5, col]], epsilon = 1e-12);
+    let centered = BSplineIdentifiability::WeightedSumToZero { weights: None };
+    for (identifiability, double_penalty, columns) in
+        [(BSplineIdentifiability::None, false, 7), (centered, true, 6)]
+    {
+        let spec = BSplineBasisSpec {
+            degree: 3,
+            penalty_order: 2,
+            knotspec: BSplineKnotSpec::PeriodicUniform {
+                data_range: (0.0, 1.0),
+                num_basis: 7,
+                adaptive: false,
+            },
+            double_penalty,
+            identifiability,
+            boundary_conditions: Default::default(),
+            boundary: OneDimensionalBoundary::Open,
+        };
+        let basis = build_bspline_basis_1d(x.view(), &spec).expect("a basis");
+        let design = basis.design.to_dense();
+        assert_eq!(design.dim(), (6, columns));
+        for column in design.columns() {
+            assert_abs_diff_eq!(column[0], column[4], epsilon = 1e-12);
+            assert_abs_diff_eq!(column[1], column[5], epsilon = 1e-12);
+            assert!(!double_penalty || column.sum().abs() < 1e-10, "{column}");
+        }
+        assert_eq!(basis.active_penalties.len(), 1 + usize::from(double_penalty));
+        for penalty in &basis.active_penalties {
+            assert_eq!(penalty.matrix.dim(), (columns, columns));
+        }
     }
-    assert_eq!(built.active_penalties.len(), 1);
-    assert_eq!(built.active_penalties[0].matrix.nrows(), design.ncols());
-    assert_eq!(built.active_penalties[0].matrix.ncols(), design.ncols());
 }
 
-#[test]
-fn test_periodic_bspline_with_sum_to_zero_keeps_wrapped_rows_equal() {
-    let x = array![0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
-    let spec = BSplineBasisSpec {
-        degree: 3,
-        penalty_order: 2,
-        knotspec: BSplineKnotSpec::PeriodicUniform {
-            data_range: (0.0, 1.0),
-            num_basis: 6,
-            adaptive: false,
-        },
-        double_penalty: true,
-        identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-        boundary_conditions: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let built = build_bspline_basis_1d(x.view(), &spec).expect("periodic centered basis");
-    let design = built.design.to_dense();
-    for col in 0..design.ncols() {
-        assert_abs_diff_eq!(design[[0, col]], design[[5, col]], epsilon = 1e-12);
-    }
-    let col_sums = design.sum_axis(Axis(0));
-    for sum in col_sums.iter() {
-        assert_abs_diff_eq!(*sum, 0.0, epsilon = 1e-10);
-    }
-    // A centered cyclic basis with `double_penalty=true` ships the harmonic
-    // roughness and its null-function ridge. The sum-to-zero centering removes
-    // the constant, but the fundamental harmonic survives in the constrained
-    // chart, so the ridge keeps rank 2 and an identified smoothing parameter;
-    // only a ridge with no surviving null direction is dropped (see #874 / the
-    // comment in `build_bspline_basis_1d`'s cyclic arm).
-    assert_eq!(built.active_penalties.len(), 2);
-}
-
+/// Both refuse the first order at distance 0, where the kernel is infinite (#2475, #2489).
 #[test]
 fn wahba_sphere_kernel_simd_matches_scalar_within_documented_tolerance() {
-    // SIMD-kind helper should match the scalar-kind helper across lanes.
-    // Sweep the separation across the full closed domain (including both
-    // degenerate endpoints) for every supported penalty order, and require
-    // agreement to 1e-11 abs and rel — loose enough that ULP wiggle between a
-    // lane and a scalar does not trip it, tight enough that a genuine routing
-    // divergence does.
-    //
-    // The sweep is expressed in `cos γ` because that is the readable
-    // coordinate; both kernels take the half-angle pair
-    // `(u, v) = (sin²(γ/2), cos²(γ/2))` (#2489), so the abscissa is converted
-    // once, identically for both paths.
-    //
-    // `cos γ = 1` at `m = 1` is the one point where the scalar path REFUSES:
-    // the untruncated Sobolev `m = 1` kernel is `(−ln u − 1)/4π`, genuinely
-    // `+∞` at coincidence, which is why `spherical_wahba_kernel_matrix` rejects
-    // that combination outright (#2475). The requirement there is that the two
-    // paths agree in refusing — a SIMD lane quietly producing a finite number
-    // where the scalar path errors would be exactly the kind of divergence this
-    // test exists to catch.
-    let xs: [f64; 16] = [
-        -1.0,
-        -0.999_999_999,
-        -0.9,
-        -0.5,
-        -0.123_456,
-        -1.0e-6,
-        0.0,
-        1.0e-6,
-        0.123_456,
-        0.5,
-        0.7,
-        0.9,
-        0.999_9,
-        0.999_999_9,
-        1.0 - 1.0e-12,
-        1.0,
+    let cosines = [
+        [-1.0, -0.999_999_999, -0.9, -0.5],
+        [-0.123_456, -1e-6, 0.0, 1e-6],
+        [0.123_456, 0.5, 0.7, 0.9],
+        [0.999_9, 0.999_999_9, 1.0 - 1e-12, 1.0],
     ];
-    use super::sphere_half_angle::HalfAngleSeparation;
-    let sep_from_cos = |cos_gamma: f64| -> HalfAngleSeparation {
-        let cos_g = cos_gamma.clamp(-1.0, 1.0);
-        HalfAngleSeparation {
-            u: (1.0 - cos_g) * 0.5,
-            v: (1.0 + cos_g) * 0.5,
-        }
-    };
-    let mut max_abs = 0.0f64;
-    let mut max_rel = 0.0f64;
-    let mut refusals = 0usize;
-    for &m in &[1_usize, 2, 3, 4] {
-        for chunk in xs.chunks(4) {
-            let seps: Vec<HalfAngleSeparation> = chunk.iter().map(|&x| sep_from_cos(x)).collect();
-            let u_lane = wide::f64x4::from([seps[0].u, seps[1].u, seps[2].u, seps[3].u]);
-            let v_lane = wide::f64x4::from([seps[0].v, seps[1].v, seps[2].v, seps[3].v]);
-            let simd = wahba_sphere_kernel_simd_kind(u_lane, v_lane, m, SphereWahbaKernel::Sobolev);
-            let simd_arr: [f64; 4] = simd.into();
-            for (i, &x) in chunk.iter().enumerate() {
-                let scalar = match wahba_sphere_kernel_kind(seps[i], m, SphereWahbaKernel::Sobolev)
-                {
-                    Ok(value) => value,
+    let kind = SphereWahbaKernel::Sobolev;
+    let mut refused = Vec::new();
+    for m in 1..=4 {
+        for cosines in cosines {
+            let [u, v] = [cosines.map(|c| 0.5 * (1.0 - c)), cosines.map(|c| 0.5 * (1.0 + c))];
+            let (wide_u, wide_v) = (wide::f64x4::from(u), wide::f64x4::from(v));
+            let lanes: [f64; 4] = wahba_sphere_kernel_simd_kind(wide_u, wide_v, m, kind).into();
+            for i in 0..4 {
+                let pair = super::sphere_half_angle::HalfAngleSeparation { u: u[i], v: v[i] };
+                let what = format!("order {m}, cosine {}", cosines[i]);
+                match wahba_sphere_kernel_kind(pair, m, kind) {
+                    Ok(value) => {
+                        assert_near(lanes[i], value, 1e-11, &what);
+                        assert!((lanes[i] - value).abs() < 1e-11, "{what}");
+                    }
                     Err(_) => {
-                        refusals += 1;
-                        assert!(
-                            !simd_arr[i].is_finite(),
-                            "scalar kernel refused at cos_gamma={x:.6e} penalty_order={m} \
-                             but the SIMD lane returned the finite {s:.17e}; the two paths \
-                             must agree on which separations have no kernel value",
-                            s = simd_arr[i],
-                        );
-                        continue;
-                    }
-                };
-                let abs = (simd_arr[i] - scalar).abs();
-                let rel = abs / scalar.abs().max(1.0e-300);
-                if abs.is_finite() {
-                    max_abs = max_abs.max(abs);
-                }
-                if rel.is_finite() {
-                    max_rel = max_rel.max(rel);
-                }
-                assert!(
-                    abs < 1.0e-11,
-                    "SIMD vs scalar abs diff {abs:.3e} > 1e-11 at \
-                         cos_gamma={x:.6e} penalty_order={m}; \
-                         simd={s:.17e} scalar={c:.17e}",
-                    s = simd_arr[i],
-                    c = scalar,
-                );
-                assert!(
-                    rel < 1.0e-11,
-                    "SIMD vs scalar rel diff {rel:.3e} > 1e-11 at \
-                         cos_gamma={x:.6e} penalty_order={m}; \
-                         simd={s:.17e} scalar={c:.17e}",
-                    s = simd_arr[i],
-                    c = scalar,
-                );
-            }
-        }
-    }
-    // The log-singular m=1 coincident point is the only refusal in the sweep.
-    assert_eq!(
-        refusals, 1,
-        "expected exactly one refusal (Sobolev m=1 at cos γ = 1, where the \
-         kernel is log-singular); got {refusals}"
-    );
-    // Surface the measured maxima in cargo-test output for visibility
-    // when the test is run with --nocapture.
-    eprintln!(
-        "wahba simd-vs-scalar: max abs diff = {max_abs:.3e}, \
-             max rel diff = {max_rel:.3e}",
-    );
-}
-
-#[test]
-fn auto_streaming_skips_small_bspline_basis() {
-    // Representative small B-spline workload: n = 100 rows, k = 10 basis
-    // columns. Its 8000-byte dense buffer fits the governed materialization
-    // ceiling of any process able to run this test, so streaming must not
-    // engage and the helper must return None.
-    let chunk = auto_streaming_chunk_size_for_dense(100, 10);
-    assert!(
-        chunk.is_none(),
-        "auto-streaming engaged for tiny n=100 k=10 basis: {chunk:?}"
-    );
-}
-
-#[test]
-fn auto_streaming_engages_for_large_synthetic_basis() {
-    // The switch is the governed single-materialization ceiling, not a fixed
-    // byte count (SPEC rules 6 and 10): the largest 200-column design whose
-    // dense buffer fits materializes, one more row streams, and the streamed
-    // chunk is the library's one row-chunk rule.
-    let cols = 200usize;
-    let ceiling =
-        gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes;
-    let fitting_rows = ceiling / (cols * std::mem::size_of::<f64>());
-    assert!(
-        fitting_rows > 0,
-        "one 200-column row does not fit the governed ceiling {ceiling}"
-    );
-    assert_eq!(
-        auto_streaming_chunk_size_for_dense(fitting_rows, cols),
-        None,
-        "a {fitting_rows}x{cols} design fits the ceiling {ceiling} and must materialize"
-    );
-    let streamed = auto_streaming_chunk_size_for_dense(fitting_rows + 1, cols)
-        .expect("one row past the governed ceiling must stream");
-    assert_eq!(
-        streamed,
-        gam_runtime::resource::byte_balanced_row_chunk(cols, fitting_rows + 1),
-        "a streamed design must use the library row-chunk rule"
-    );
-}
-
-/// #2735: at `d > 4m` the value is evaluated on the Schwinger chart, so its κ
-/// partials have to be taken under the same integral. The partial-fraction κ
-/// partial cancels catastrophically there: at d = 16, m = 2, s = 9 the operator
-/// penalty's analytic ∂S/∂ψ carried an error growing like κ^−43 against a penalty
-/// scaling like κ^−26 (MSI job 388376).
-///
-/// On the same fixed quadrature nodes the analytic partials are the exact
-/// κ-derivatives of the value, so a Richardson difference differs from them only
-/// by the difference's own error. That error is measured here, not assumed. The
-/// Richardson levels at `h` and `2h` disagree by about 15 times the truncation
-/// error at `h`, so their disagreement bounds the reference; a floor of 1e-9 of
-/// the derivative's scale covers a coincidentally small disagreement. Every
-/// point is scored and all violations are reported together.
-///
-/// The first partial is checked against differences of the value, and the second
-/// partial against differences of the analytic first partial, which the first
-/// check has already tied to the value. A second difference of the value divides
-/// its roundoff by `h²` instead of `h`: at κ = 0.607, κR = 0.3, order 3 it
-/// disagreed with the second partial by rel 8.0e-4, while a first difference of
-/// the first partial agreed to rel 6.2e-7 (MSI job 430394).
-///
-/// Radial orders 4 and 5 are computed but not asserted, because no difference
-/// resolves them. There the values run from 7e-15 down to 2e-26. At κR = 0.3,
-/// order 5 the Richardson levels of the value disagree with each other by rel
-/// 0.28 (κ = 0.607), and those of the first partial by rel 0.38 (κ = 1.0). Over
-/// the 72 scored points, all five violations of the bars below were at orders 4
-/// and 5 (job 430394). Production reads κ-partials up to order `2q + 1 = 5`
-/// (`pair_block_radial_with_j_second_derivatives_with_powers`). This pin does
-/// not cover orders 4 and 5; they are left to the end-to-end gradient acceptance
-/// of #2895.
-///
-/// A hand-derived budget missed at the first point it met. It assumed a power-law
-/// κ-dependence, and at κ = 0.607, κR = 0.3 the third radial derivative agreed to
-/// rel 1.29e-6 against a 1e-6 bar (MSI job 399029), because κ enters through
-/// `M_{n+1}(uκR)` with `n = 22`, far steeper than any power law. The replaced
-/// partial-fraction partial was wrong by rel 1.00 at the same kind of point.
-#[test]
-fn schwinger_kappa_partials_are_the_derivatives_of_the_values_chart_2735() {
-    use super::closed_form_penalty::{
-        radial_derivatives_of_isotropic_duchon,
-        radial_derivatives_of_isotropic_duchon_kappa_partial,
-        radial_derivatives_of_isotropic_duchon_kappa_partial2,
-    };
-
-    let (d, m, s) = (16usize, 2usize, 9usize);
-    let max_order = 5usize;
-    let asserted_orders = 3usize;
-    let mut violations = Vec::new();
-    for &kappa in &[0.607_f64, 1.0, 1.65] {
-        for &chi in &[0.3_f64, 0.6, 1.0, 2.0] {
-            let r = chi / kappa;
-            let value =
-                |k: f64| radial_derivatives_of_isotropic_duchon(d, m, s as f64, k, r, max_order);
-            let partial = |k: f64| {
-                radial_derivatives_of_isotropic_duchon_kappa_partial(d, m, s, k, r, max_order)
-            };
-            let first = partial(kappa);
-            let second =
-                radial_derivatives_of_isotropic_duchon_kappa_partial2(d, m, s, kappa, r, max_order);
-            let f0 = value(kappa);
-            let h = 3.0e-4 * kappa;
-            let steps = [h, 2.0 * h, 4.0 * h];
-            let values: Vec<(Vec<f64>, Vec<f64>)> = steps
-                .iter()
-                .map(|&step| (value(kappa + step), value(kappa - step)))
-                .collect();
-            let partials: Vec<(Vec<f64>, Vec<f64>)> = steps
-                .iter()
-                .map(|&step| (partial(kappa + step), partial(kappa - step)))
-                .collect();
-            for order in 0..=asserted_orders {
-                // Richardson extrapolation of the central differences at levels
-                // `fine` and `fine + 1`: (h, 2h) is the reference, (2h, 4h) the bar.
-                let richardson = |samples: &[(Vec<f64>, Vec<f64>)], fine: usize| {
-                    let central = |level: usize| {
-                        (samples[level].0[order] - samples[level].1[order]) / (2.0 * steps[level])
-                    };
-                    (4.0 * central(fine) - central(fine + 1)) / 3.0
-                };
-                let checks = [
-                    ("∂_κ", first[order], &values[..], f0[order].abs() / kappa),
-                    (
-                        "∂²_κ",
-                        second[order],
-                        &partials[..],
-                        f0[order].abs() / (kappa * kappa),
-                    ),
-                ];
-                for (label, analytic, samples, value_scale) in checks {
-                    let reference = richardson(samples, 0);
-                    let coarse = richardson(samples, 1);
-                    let scale = analytic.abs().max(reference.abs()).max(value_scale);
-                    let bar = 4.0 * (reference - coarse).abs() + 1.0e-9 * scale;
-                    let gap = (analytic - reference).abs();
-                    let within = gap <= bar;
-                    if !within {
-                        violations.push(format!(
-                            "{label} f^({order}) at κ={kappa}, κR={chi}: analytic {analytic:+.10e} vs \
-                             Richardson {reference:+.10e} (gap {gap:.3e} > measured difference bar \
-                             {bar:.3e}; rel {:.3e})",
-                            gap / scale
-                        ));
+                        assert!(!lanes[i].is_finite(), "{what}");
+                        refused.push((m, cosines[i]));
                     }
                 }
             }
         }
     }
-    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    assert_eq!(refused, [(1, 1.0)]);
+}
+
+/// A design goes in chunks of rows from the first size that is above the limit for a matrix.
+#[test]
+fn designs_above_the_memory_limit_are_streamed() {
+    use gam_runtime::resource::{ResourcePolicy, byte_balanced_row_chunk};
+    let limit = ResourcePolicy::default_library().max_single_materialization_bytes;
+    let rows = limit / (200 * 8);
+    assert!(rows > 0);
+    assert_eq!(auto_streaming_chunk_size_for_dense(100, 10), None);
+    assert_eq!(auto_streaming_chunk_size_for_dense(rows, 200), None);
+    let chunk = byte_balanced_row_chunk(200, rows + 1);
+    assert_eq!(auto_streaming_chunk_size_for_dense(rows + 1, 200), Some(chunk));
 }

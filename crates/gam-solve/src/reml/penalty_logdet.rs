@@ -82,8 +82,8 @@ enum SpectrumScale {
     /// `evals[i] = σ_i(A)²` for the stacked scaled roots
     /// `A = [√λ₁C₁; …; √λ_K C_K; √r I]`, `S_λ + rI = AᵀA`
     /// (see [`PenaltyPseudologdet::eigensystem_from_scaled_roots`]).
-    /// Absolute error on `Σ log σ²` is `O(ε·√κ(S_λ))`.
-    Root,
+    /// Absolute error on `Σ log σ²` is `O(ε·√κ(S_λ))`. `rows` is the height of the stack.
+    Root { rows: usize },
     /// Eigenvalues of the ASSEMBLED `Σ_k λ_k S_k + rI`. Absolute error on
     /// `Σ log σ` is `O(ε·κ(S_λ))` whichever factorization is used; reachable
     /// only by callers that never held the per-component roots.
@@ -104,27 +104,53 @@ enum SpectrumScale {
 /// Squaring the residual instead of carrying it linearly is the whole point —
 /// see [`PenaltyPseudologdet::rho_derivatives`] (#2644).
 fn psd_component_root(s: ndarray::ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
-    let dim = s.nrows();
-    if dim == 0 {
-        return Ok(Array2::zeros((0, 0)));
+    let (evals, evecs) = gam_terms::construction::resolved_penalty_eigenpairs(s)
+        .map_err(|e| format!("PenaltyPseudologdet component root: {e}"))?;
+    Ok(Array2::from_shape_fn((evals.len(), s.nrows()), |(mode, column)| {
+        evals[mode].sqrt() * evecs[[column, mode]]
+    }))
+}
+
+/// The spectrum of a penalty sum, from the SVD of its stacked scaled roots.
+struct StackedSpectrum {
+    /// `σ_i²`, ascending.
+    values: Array1<f64>,
+    vectors: Array2<f64>,
+    /// The height of the stack.
+    rows: usize,
+    /// The components that were given without a root: `λ`, the root from the component's own
+    /// eigensystem, and its columns.
+    own_roots: Vec<(f64, Array2<f64>, std::ops::Range<usize>)>,
+}
+
+/// How far `log|S|₊` can move because the root of one component `S_k`, in rows `√σ_i·u_iᵀ`, came
+/// from `S_k`'s eigensystem, whose error is `δ = m·ε·‖S_k‖`. With `S⁺ = WWᵀ` and `U` the `u_i`:
+///
+/// - its eigenvalues move by `δ` each. That is at most `δ·Σ_i 1/σ_i`, since `C·S⁺·Cᵀ ≤ I` for the
+///   scaled root `C` of a summand;
+/// - its eigenvectors tilt out of its range, which moves `S_k` by `δ` between the range and the
+///   rest. That counts as far as `S⁺` couples the two: `2λ_k·δ·‖U·S⁺·(I − UᵀU)‖_F`.
+pub(crate) fn own_root_error(
+    root: ndarray::ArrayView2<'_, f64>,
+    lambda: f64,
+    w_factor: &Array2<f64>,
+    columns: std::ops::Range<usize>,
+) -> f64 {
+    let modes: Vec<f64> = root.rows().into_iter().map(|row| row.dot(&row)).collect();
+    let largest = modes.iter().copied().fold(0.0_f64, f64::max);
+    let mut unit = root.to_owned();
+    for (mut row, mode) in unit.rows_mut().into_iter().zip(&modes) {
+        row /= mode.sqrt();
     }
-    let (evals, evecs) = s
-        .eigh(Side::Lower)
-        .map_err(|e| format!("penalty component root eigendecomposition failed: {e}"))?;
-    let threshold = super::reml_outer_engine::positive_eigenvalue_threshold(
-        evals
-            .as_slice()
-            .expect("eigh returns a freshly allocated contiguous eigenvalue array"),
-    );
-    let kept: Vec<usize> = (0..dim).filter(|&i| evals[i] > threshold).collect();
-    let mut root = Array2::<f64>::zeros((kept.len(), dim));
-    for (r, &i) in kept.iter().enumerate() {
-        let scale = evals[i].sqrt();
-        for c in 0..dim {
-            root[[r, c]] = scale * evecs[[c, i]];
-        }
-    }
-    Ok(root)
+    let through = unit.dot(&w_factor.slice(s![columns.clone(), ..]));
+    let mut outside = through.dot(&w_factor.t());
+    let inside = outside.slice(s![.., columns.clone()]).dot(&unit.t()).dot(&unit);
+    outside.slice_mut(s![.., columns.clone()]).scaled_add(-1.0, &inside);
+    let coupling = outside.iter().map(|value| value * value).sum::<f64>().sqrt();
+    columns.len() as f64
+        * f64::EPSILON
+        * largest
+        * (modes.iter().map(|mode| mode.recip()).sum::<f64>() + 2.0 * lambda * coupling)
 }
 
 /// Check whether penalty ranges decompose into independent exact blocks.
@@ -259,48 +285,15 @@ fn active_components(indices: impl Iterator<Item = usize>, lambdas: &[f64]) -> V
         .collect()
 }
 
-/// A penalty component's λ-free square root: the eigenpairs of its UNIT block
-/// above that block's own positive threshold. `S_k ≈ Σ_j ev_j v_j v_jᵀ` over
-/// these pairs, so `λ S_k` contributes the rows `√(λ·ev_j)·v_jᵀ` to the stacked
-/// roots of [`PenaltyPseudologdet::eigensystem_from_scaled_roots`].
-#[derive(Clone, Debug)]
-pub(crate) struct UnitRoot {
-    evals: Vec<f64>,
-    /// `block × evals.len()`: column `j` is the eigenvector of `evals[j]`.
-    evecs: Array2<f64>,
-}
-
-impl UnitRoot {
-    fn of(local: ndarray::ArrayView2<'_, f64>) -> Result<Self, String> {
-        let (unit_evals, unit_evecs) = local
-            .eigh(Side::Lower)
-            .map_err(|e| format!("PenaltyPseudologdet component eigendecomposition failed: {e}"))?;
-        let unit_threshold = super::reml_outer_engine::positive_eigenvalue_threshold(
-            unit_evals
-                .as_slice()
-                .expect("eigh returns a freshly allocated contiguous eigenvalue array"),
-        );
-        let kept: Vec<usize> = (0..unit_evals.len())
-            .filter(|&idx| unit_evals[idx] > unit_threshold)
-            .collect();
-        let mut evecs = Array2::<f64>::zeros((local.nrows(), kept.len()));
-        for (j, &idx) in kept.iter().enumerate() {
-            evecs.column_mut(j).assign(&unit_evecs.column(idx));
-        }
-        Ok(Self {
-            evals: kept.iter().map(|&idx| unit_evals[idx]).collect(),
-            evecs,
-        })
-    }
-}
-
-/// The cached unit roots of a component list: component `i` is penalty
-/// `penalty_of[i]` of `spectra`'s list. Read lazily, so a component whose λ is
-/// zero, or a block the diagonal fast path serves, never takes an eigh.
-#[derive(Clone, Copy)]
-pub(crate) struct UnitRoots<'a> {
-    spectra: &'a PenaltyUnitSpectra,
-    penalty_of: &'a [usize],
+/// One summand `λ·S` of a penalty sum, on the columns `col_range`.
+struct ScaledComponent<'a> {
+    lambda: f64,
+    local: ndarray::ArrayView2<'a, f64>,
+    /// The root the penalty was built from. `None` where only `S` is known: its
+    /// root is then taken from its eigensystem, which resolves `σ²` to `ε·σ²_max`
+    /// where the root itself resolves `σ` to `ε·σ_max`.
+    root: Option<ndarray::ArrayView2<'a, f64>>,
+    col_range: std::ops::Range<usize>,
 }
 
 /// Where a cached structural rank was taken: one disjoint block of the
@@ -311,19 +304,12 @@ enum RankScope {
     Whole,
 }
 
-/// The λ-free half of [`PenaltyPseudologdet::from_penalties`] for one fixed
-/// penalty list, computed once and reused at every λ.
-///
-/// Every outer evaluation factors `Σ λ_k S_k` afresh, but only the stacked-root
-/// SVD depends on λ: each component's unit eigendecomposition and each block's
-/// structural rank (a function of which components are active, never of their
-/// weights) are the same at every evaluation. Recomputing them was a third of a
-/// small tensor-product fit. The spectra hold the penalty list they were built
-/// from, so they can only ever be read against that list.
+/// The structural ranks of one fixed penalty list, computed once and reused at
+/// every λ: a block's rank is a function of which components are active, never of
+/// their weights. The list is held here, so the ranks can only be read against it.
 #[derive(Debug)]
 pub(crate) struct PenaltyUnitSpectra {
     penalties: std::sync::Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
-    roots: Vec<std::sync::OnceLock<UnitRoot>>,
     ranks: std::sync::Mutex<Vec<(RankScope, Vec<usize>, usize)>>,
 }
 
@@ -331,12 +317,8 @@ impl PenaltyUnitSpectra {
     pub(crate) fn new(
         penalties: std::sync::Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
     ) -> Self {
-        let roots = (0..penalties.len())
-            .map(|_| std::sync::OnceLock::new())
-            .collect();
         Self {
             penalties,
-            roots,
             ranks: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -347,14 +329,6 @@ impl PenaltyUnitSpectra {
         penalties: &std::sync::Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
     ) -> bool {
         std::sync::Arc::ptr_eq(&self.penalties, penalties)
-    }
-
-    fn unit_root(&self, k: usize) -> Result<&UnitRoot, String> {
-        if let Some(root) = self.roots[k].get() {
-            return Ok(root);
-        }
-        let root = UnitRoot::of(self.penalties[k].local.view())?;
-        Ok(self.roots[k].get_or_init(|| root))
     }
 
     fn structural_rank(
@@ -412,34 +386,39 @@ pub struct PenaltyPseudologdet {
     pub(crate) rank: usize,
     /// log|S|₊ = Σ log σ_i for positive eigenvalues.
     pub(crate) value: f64,
+    /// How far rounding can have moved `value`, to first order.
+    pub(crate) value_error: f64,
     /// Block/rank spans when the penalty eigenspace was assembled from disjoint blocks.
     pub(crate) block_spans: Vec<PenaltyBlockSpan>,
 }
 
-impl PenaltyPseudologdet {
-    /// The condition number `σ_max/σ_min` of the eigenspace this factorization
-    /// kept, read off the inverse squared eigenvalues it already holds
-    /// (`inv_evals_sq[i] = σ_i⁻²`, so the largest of them is `σ_min⁻²`).
-    ///
-    /// It is the amplification the pseudo-inverse applies to the spectrum's own
-    /// resolution: a quantity read through `S⁺` from a decomposition that placed
-    /// the spectrum within `p·ε·‖S‖₂` carries a relative `p·ε·κ`. A factorization
-    /// that kept nothing, or whose kept spectrum reaches zero, resolves no ratio
-    /// at all and reports an infinite condition.
-    pub(crate) fn retained_spectral_condition(&self) -> f64 {
-        let (smallest, largest) = self
-            .inv_evals_sq
-            .iter()
-            .fold((f64::INFINITY, 0.0_f64), |(smallest, largest), value| {
-                (smallest.min(*value), largest.max(*value))
-            });
-        if smallest > 0.0 && smallest.is_finite() && largest.is_finite() {
-            (largest / smallest).sqrt()
-        } else {
-            f64::INFINITY
+/// `Y_k = WᵀS_kW` restricted to the W columns of one span. A diagonal
+/// penalty against a span whose W columns are scaled coordinate
+/// vectors gives a diagonal `Y_k`, stored as its diagonal.
+enum ReducedY {
+    Dense(Array2<f64>),
+    Diagonal(Array1<f64>),
+}
+
+struct ReducedPenalty {
+    span: Option<usize>,
+    /// First W column `y` is indexed from.
+    rank_offset: usize,
+    y: ReducedY,
+}
+
+impl ReducedPenalty {
+    /// A projection against every W column.
+    fn over_all_columns(y: Array2<f64>) -> Self {
+        Self {
+            span: None,
+            rank_offset: 0,
+            y: ReducedY::Dense(y),
         }
     }
+}
 
+impl PenaltyPseudologdet {
     /// Compute tr(A B) = Σ_i Σ_k A[i,k] B[k,i] without materializing the product.
     #[inline]
     pub(crate) fn trace_dense_product(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
@@ -485,8 +464,8 @@ impl PenaltyPseudologdet {
     }
 
     /// [`Self::from_penalties`] over the penalty list `spectra` was built
-    /// from, reading each component's unit root and each block's structural
-    /// rank from `spectra` instead of recomputing them. The result is
+    /// from, reading each block's structural rank from `spectra` instead of
+    /// recomputing it. The result is
     /// bit-identical to [`Self::from_penalties`] on the same inputs.
     pub(crate) fn from_penalty_spectra(
         spectra: &PenaltyUnitSpectra,
@@ -509,6 +488,7 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
@@ -541,23 +521,19 @@ impl PenaltyPseudologdet {
             // ROOT scale (stacked scaled square roots), not the assembled
             // matrix's squared conditioning — see
             // `eigensystem_from_scaled_roots`.
-            let components: Vec<(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)> =
-                penalties
-                    .iter()
-                    .enumerate()
-                    .map(|(k, cp)| {
-                        let lambda = if k < lambdas.len() { lambdas[k] } else { 0.0 };
-                        (lambda, cp.local.view(), cp.col_range.clone())
-                    })
-                    .collect();
-            let indices: Vec<usize> = (0..penalties.len()).collect();
+            let components: Vec<ScaledComponent<'_>> = penalties
+                .iter()
+                .enumerate()
+                .map(|(k, cp)| ScaledComponent {
+                    lambda: if k < lambdas.len() { lambdas[k] } else { 0.0 },
+                    local: cp.local.view(),
+                    root: Some(cp.root.view()),
+                    col_range: cp.col_range.clone(),
+                })
+                .collect();
             Self::from_scaled_components_with_rank_hint(
                 &s_total,
                 &components,
-                spectra.map(|spectra| UnitRoots {
-                    spectra,
-                    penalty_of: &indices,
-                }),
                 None,
                 Some(structural_rank),
             )
@@ -635,6 +611,7 @@ impl PenaltyPseudologdet {
             pub(crate) u_null_local: Array2<f64>,
             pub(crate) inv_evals_sq: Vec<f64>,
             pub(crate) value: f64,
+            pub(crate) value_error: f64,
             pub(crate) rank: usize,
             pub(crate) nullity: usize,
             pub(crate) diagonal_rows: Option<Vec<usize>>,
@@ -666,19 +643,19 @@ impl PenaltyPseudologdet {
             // cannot resolve a structurally-positive mode once the block's λ
             // ratio exceeds ~1/ε, and mid-optimization probes do reach that.
             let block_width = bd.end - bd.start;
-            let components: Vec<(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)> = bd
+            let components: Vec<ScaledComponent<'_>> = bd
                 .parts
                 .iter()
-                .map(|&(k, lambda)| (lambda, penalties[k].local.view(), 0..block_width))
+                .map(|&(k, lambda)| ScaledComponent {
+                    lambda,
+                    local: penalties[k].local.view(),
+                    root: Some(penalties[k].root.view()),
+                    col_range: 0..block_width,
+                })
                 .collect();
-            let indices: Vec<usize> = bd.parts.iter().map(|&(k, _)| k).collect();
             let block_pld = Self::from_scaled_components_with_rank_hint(
                 &bd.local,
                 &components,
-                spectra.map(|spectra| UnitRoots {
-                    spectra,
-                    penalty_of: &indices,
-                }),
                 None,
                 Some(structural_rank),
             )?;
@@ -697,6 +674,7 @@ impl PenaltyPseudologdet {
                     .unwrap_or_else(|| Array2::<f64>::zeros((bd.end - bd.start, 0))),
                 inv_evals_sq: block_pld.inv_evals_sq.to_vec(),
                 value: block_pld.value,
+                value_error: block_pld.value_error,
                 rank: block_pld.rank,
                 nullity,
                 diagonal_rows,
@@ -779,6 +757,7 @@ impl PenaltyPseudologdet {
             inv_evals_sq: inv_evals_sq_combined,
             rank: total_rank,
             value: total_value,
+            value_error: block_results.iter().map(|br| br.value_error).sum(),
             block_spans,
         })
     }
@@ -799,6 +778,7 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
@@ -883,19 +863,19 @@ impl PenaltyPseudologdet {
         )?;
         // Root-scale spectrum for the hinted split (see
         // `eigensystem_from_scaled_roots`).
-        let components: Vec<(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)> =
-            s_k_matrices
-                .iter()
-                .enumerate()
-                .map(|(k, s_k)| {
-                    let lambda = if k < lambdas.len() { lambdas[k] } else { 0.0 };
-                    (lambda, s_k.view(), 0..p_dim)
-                })
-                .collect();
+        let components: Vec<ScaledComponent<'_>> = s_k_matrices
+            .iter()
+            .enumerate()
+            .map(|(k, s_k)| ScaledComponent {
+                lambda: if k < lambdas.len() { lambdas[k] } else { 0.0 },
+                local: s_k.view(),
+                root: None,
+                col_range: 0..p_dim,
+            })
+            .collect();
         Self::from_scaled_components_with_rank_hint(
             &s_total,
             &components,
-            None,
             ridge_hint,
             Some(structural_rank),
         )
@@ -951,6 +931,7 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
@@ -988,20 +969,17 @@ impl PenaltyPseudologdet {
     /// `σ_i²` and eigenvectors are the right singular vectors, so the result
     /// plugs into the same [`Self::from_eigensystem`] tail.
     ///
-    /// Each component root is taken from the eigh of its UNIT matrix (a
-    /// λ-free, well-scaled problem thresholded on its own spectrum), placed
-    /// into the stacked matrix at `col_range`.
-    /// `unit_roots`, when given, supplies those roots precomputed (see
-    /// [`PenaltyUnitSpectra`]); the rows built from them are the same bits.
+    /// A component's rows are those of its root, placed at `col_range`. One given without a root
+    /// has it from its own eigensystem, and [`own_root_error`] says what that costs.
     fn eigensystem_from_scaled_roots(
-        components: &[(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)],
-        unit_roots: Option<UnitRoots<'_>>,
+        components: &[ScaledComponent<'_>],
         ridge: Option<f64>,
         p_dim: usize,
-    ) -> Result<(Array1<f64>, Array2<f64>), String> {
+    ) -> Result<StackedSpectrum, String> {
         // Collect scaled root rows.
         let mut rows: Vec<Array1<f64>> = Vec::new();
-        for (component, (lambda, local, col_range)) in components.iter().enumerate() {
+        let mut own_roots = Vec::new();
+        for ScaledComponent { lambda, local, root, col_range } in components {
             if !(lambda.is_finite() && *lambda >= 0.0) {
                 return Err(format!(
                     "PenaltyPseudologdet scaled-root eigensystem requires finite λ ≥ 0, got {lambda}"
@@ -1010,27 +988,26 @@ impl PenaltyPseudologdet {
             if *lambda == 0.0 {
                 continue;
             }
-            let bd = local.nrows();
-            if local.ncols() != bd || col_range.len() != bd || col_range.end > p_dim {
-                return Err(format!(
-                    "PenaltyPseudologdet component block {bd}x{} does not fit col_range {col_range:?} in dimension {p_dim}",
-                    local.ncols()
-                ));
-            }
-            let computed;
-            let root = match &unit_roots {
-                Some(roots) => roots.spectra.unit_root(roots.penalty_of[component])?,
+            let own;
+            let root = match root {
+                Some(root) => *root,
                 None => {
-                    computed = UnitRoot::of(*local)?;
-                    &computed
+                    own = psd_component_root(*local)?;
+                    own_roots.push((*lambda, own.clone(), col_range.clone()));
+                    own.view()
                 }
             };
-            for (j, &ev) in root.evals.iter().enumerate() {
-                let scale = (lambda * ev).sqrt();
+            if root.ncols() != col_range.len() || col_range.end > p_dim {
+                return Err(format!(
+                    "PenaltyPseudologdet component root {}x{} does not fit col_range {col_range:?} in dimension {p_dim}",
+                    root.nrows(),
+                    root.ncols()
+                ));
+            }
+            for root_row in root.rows() {
                 let mut row = Array1::<f64>::zeros(p_dim);
-                for (li, gi) in col_range.clone().enumerate() {
-                    row[gi] = scale * root.evecs[[li, j]];
-                }
+                row.slice_mut(s![col_range.clone()])
+                    .scaled_add(lambda.sqrt(), &root_row);
                 rows.push(row);
             }
         }
@@ -1080,7 +1057,7 @@ impl PenaltyPseudologdet {
                 evecs[[row, j]] = vt[[src, row]];
             }
         }
-        Ok((evals, evecs))
+        Ok(StackedSpectrum { values: evals, vectors: evecs, rows: stacked.nrows(), own_roots })
     }
 
     /// Build with a structural rank hint from the weighted components
@@ -1090,13 +1067,9 @@ impl PenaltyPseudologdet {
     ///
     /// `s_total` must be the assembled `Σ λ_k S_k (+ ridge·I)` over the same
     /// components; it feeds only the full-rank Cholesky value fast path.
-    ///
-    /// `unit_roots`, when given, supplies each component's [`UnitRoot`] from
-    /// the cache in place of the eigendecomposition taken here.
-    pub(crate) fn from_scaled_components_with_rank_hint(
+    fn from_scaled_components_with_rank_hint(
         s_total: &Array2<f64>,
-        components: &[(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)],
-        unit_roots: Option<UnitRoots<'_>>,
+        components: &[ScaledComponent<'_>],
         ridge: Option<f64>,
         rank_hint: Option<usize>,
     ) -> Result<Self, String> {
@@ -1108,15 +1081,21 @@ impl PenaltyPseudologdet {
                 inv_evals_sq: Array1::zeros(0),
                 rank: 0,
                 value: 0.0,
+                value_error: 0.0,
                 block_spans: Vec::new(),
             });
         }
-        if components.iter().all(|(_, local, _)| gam_terms::construction::is_diagonal(*local)) {
+        if components.iter().all(|part| gam_terms::construction::is_diagonal(part.local)) {
             return Self::from_diagonal_components(components, ridge, rank_hint, p_dim);
         }
-        let (evals, evecs) =
-            Self::eigensystem_from_scaled_roots(components, unit_roots, ridge, p_dim)?;
-        Self::from_eigensystem(s_total, evals, evecs, ridge, rank_hint, SpectrumScale::Root)
+        let StackedSpectrum { values, vectors, rows, own_roots } =
+            Self::eigensystem_from_scaled_roots(components, ridge, p_dim)?;
+        let scale = SpectrumScale::Root { rows };
+        let mut pld = Self::from_eigensystem(s_total, values, vectors, ridge, rank_hint, scale)?;
+        for (lambda, root, columns) in own_roots {
+            pld.value_error += own_root_error(root.view(), lambda, &pld.w_factor, columns);
+        }
+        Ok(pld)
     }
 
     /// [`Self::from_scaled_components_with_rank_hint`] when every component is
@@ -1124,19 +1103,18 @@ impl PenaltyPseudologdet {
     /// levels). `Σ λ_k S_k + rI` is then diagonal: its eigenvalues are its
     /// diagonal entries, exact, and its eigenvectors the coordinate vectors,
     /// so the per-component eigendecompositions and the stacked-root SVD
-    /// (O(p³) each) reduce to per-coordinate arithmetic. Each component's
-    /// entries are thresholded on its own spectrum exactly as
-    /// [`Self::eigensystem_from_scaled_roots`] thresholds its eigenvalues, and
-    /// the positive/null split, value and W-factor follow
-    /// [`Self::from_eigensystem`] on the ascending spectrum.
+    /// (O(p³) each) reduce to per-coordinate arithmetic. Each component keeps the
+    /// entries its structural rank counts, and the
+    /// positive/null split, value and W-factor follow [`Self::from_eigensystem`]
+    /// on the ascending spectrum.
     fn from_diagonal_components(
-        components: &[(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)],
+        components: &[ScaledComponent<'_>],
         ridge: Option<f64>,
         rank_hint: Option<usize>,
         p_dim: usize,
     ) -> Result<Self, String> {
         let mut diag = vec![0.0_f64; p_dim];
-        for (lambda, local, col_range) in components {
+        for ScaledComponent { lambda, local, col_range, .. } in components {
             if !(lambda.is_finite() && *lambda >= 0.0) {
                 return Err(format!(
                     "PenaltyPseudologdet scaled-root eigensystem requires finite λ ≥ 0, got {lambda}"
@@ -1152,11 +1130,9 @@ impl PenaltyPseudologdet {
                     local.ncols()
                 ));
             }
-            let unit_evals = local.diag().to_vec();
-            let unit_threshold =
-                super::reml_outer_engine::positive_eigenvalue_threshold(&unit_evals);
-            for (li, &ev) in unit_evals.iter().enumerate() {
-                if ev > unit_threshold {
+            let resolved = gam_terms::construction::resolved_diagonal_entries(local.diag());
+            for (li, &ev) in local.diag().iter().enumerate() {
+                if resolved[li] {
                     diag[col_range.start + li] += lambda * ev;
                 }
             }
@@ -1200,6 +1176,9 @@ impl PenaltyPseudologdet {
             inv_evals_sq,
             rank,
             value,
+            // Each entry is a sum of products without a cancellation, read off a logarithm.
+            value_error: rank as f64
+                * gam_linalg::roundoff::accumulation_growth(components.len() + 2),
             block_spans: vec![PenaltyBlockSpan {
                 start: 0,
                 end: p_dim,
@@ -1334,7 +1313,7 @@ impl PenaltyPseudologdet {
         // above the ridge (gam `test_components_with_stale_nullity_*`).
         let eigen_sum = || -> f64 { positive_indices.iter().map(|&idx| evals[idx].ln()).sum() };
         let value: f64 = match scale {
-            SpectrumScale::Root => eigen_sum(),
+            SpectrumScale::Root { .. } => eigen_sum(),
             SpectrumScale::Assembled => {
                 if nullity == 0
                     && matches!(ridge, Some(r) if r > 0.0)
@@ -1346,6 +1325,21 @@ impl PenaltyPseudologdet {
                 }
             }
         };
+
+        // A singular value `√σ_i` of `m` stacked rows moves by at most `max(m, p)·ε·√σ_max`, an
+        // eigenvalue `σ_i` of the assembled sum by at most `p·ε·σ_max`.
+        let largest = evals.iter().fold(0.0_f64, |largest, &value| largest.max(value));
+        let relative = |idx: &usize| largest / evals[*idx];
+        let value_error = f64::EPSILON
+            * match scale {
+                SpectrumScale::Root { rows } => {
+                    2.0 * rows.max(p_dim) as f64
+                        * positive_indices.iter().map(|idx| relative(idx).sqrt()).sum::<f64>()
+                }
+                SpectrumScale::Assembled => {
+                    p_dim as f64 * positive_indices.iter().map(relative).sum::<f64>()
+                }
+            };
 
         // W factor: p × rank, W_{:,j} = u_j / √σ_j for positive eigenvalues.
         let mut w_factor = Array2::<f64>::zeros((p_dim, rank));
@@ -1379,6 +1373,7 @@ impl PenaltyPseudologdet {
             inv_evals_sq,
             rank,
             value,
+            value_error,
             block_spans: Vec::new(),
         })
     }
@@ -1466,15 +1461,18 @@ impl PenaltyPseudologdet {
                 component_views.iter().map(|(_, view)| *view),
                 width,
             )?;
-            let components: Vec<(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)> =
-                component_views
-                    .into_iter()
-                    .map(|(lambda, view)| (lambda, view, 0..width))
-                    .collect();
+            let components: Vec<ScaledComponent<'_>> = component_views
+                .into_iter()
+                .map(|(lambda, local)| ScaledComponent {
+                    lambda,
+                    local,
+                    root: None,
+                    col_range: 0..width,
+                })
+                .collect();
             let block_pld = Self::from_scaled_components_with_rank_hint(
                 &local,
                 &components,
-                None,
                 ridge,
                 Some(structural_rank),
             )?;
@@ -1493,6 +1491,7 @@ impl PenaltyPseudologdet {
                     .unwrap_or_else(|| Array2::<f64>::zeros((end - start, 0))),
                 inv_evals_sq: block_pld.inv_evals_sq.to_vec(),
                 value: block_pld.value,
+                value_error: block_pld.value_error,
                 rank: block_pld.rank,
                 nullity,
                 diagonal_rows,
@@ -1558,6 +1557,7 @@ impl PenaltyPseudologdet {
             inv_evals_sq,
             rank: total_rank,
             value: total_value,
+            value_error: block_results.iter().map(|br| br.value_error).sum(),
             block_spans,
         })
     }
@@ -1565,6 +1565,11 @@ impl PenaltyPseudologdet {
     /// log|S|₊.
     pub fn value(&self) -> f64 {
         self.value
+    }
+
+    /// How far rounding can have moved [`Self::value`], to first order.
+    pub fn value_error(&self) -> f64 {
+        self.value_error
     }
 
     /// Positive eigenspace rank.
@@ -1685,11 +1690,13 @@ impl PenaltyPseudologdet {
         // `S_k` itself. See `reduced_from_root`.
         // These K projections are independent and dominate derivative time for
         // large bases, so evaluate them in parallel outside existing rayon jobs.
-        let project = |s: &Array2<f64>| -> Result<Array2<f64>, String> {
+        let project = |s: &Array2<f64>| -> Result<ReducedPenalty, String> {
             let root = psd_component_root(s.view())?;
-            Ok(Self::reduced_from_root(&root.dot(&self.w_factor)))
+            Ok(ReducedPenalty::over_all_columns(Self::reduced_from_root(
+                &root.dot(&self.w_factor),
+            )))
         };
-        let y_k: Result<Vec<Array2<f64>>, String> = if !gam_runtime::parallel::at_top_level() {
+        let y_k: Result<Vec<ReducedPenalty>, String> = if !gam_runtime::parallel::at_top_level() {
             s_k_matrices.iter().map(project).collect()
         } else {
             gam_runtime::parallel::fan_out(|| s_k_matrices.par_iter().map(project).collect())
@@ -1698,64 +1705,21 @@ impl PenaltyPseudologdet {
         // malformed input, not a numerical regime: fall back to the direct
         // contraction so this routine keeps its infallible signature and the
         // failure surfaces where the component is built.
-        let y_k: Vec<Array2<f64>> = match y_k {
+        let y_k: Vec<ReducedPenalty> = match y_k {
             Ok(y) => y,
             Err(reason) => {
                 log::debug!(
                     "penalty ρ-derivative root factorization failed ({reason}); falling back to \
                      the direct WᵀS_kW contraction, whose error grows like ε·κ(S_λ)"
                 );
-                s_k_matrices.iter().map(|s| self.reduced(s)).collect()
+                s_k_matrices
+                    .iter()
+                    .map(|s| ReducedPenalty::over_all_columns(self.reduced(s)))
+                    .collect()
             }
         };
 
-        // First derivatives: ∂_ρk L = λ_k tr(Y_k).
-        let first_vals: Vec<f64> = y_k
-            .iter()
-            .enumerate()
-            .map(|(idx, y)| lambdas[idx] * (0..self.rank).map(|i| y[[i, i]]).sum::<f64>())
-            .collect();
-        let mut det1 = Array1::<f64>::zeros(k);
-        for (idx, value) in first_vals.into_iter().enumerate() {
-            det1[idx] = value;
-        }
-
-        // Second derivatives: ∂²_ρk ρl L = δ_{kl} ∂_ρk L − λ_k λ_l tr(Y_k Y_l).
-        // Y_k is symmetric (W^T S_k W with S_k symmetric), so tr(Y_k Y_l) = tr(Y_k Y_l^T).
-        let pairs = (0..k).flat_map(|ki| (0..=ki).map(move |li| (ki, li)));
-        let pair_vals: Vec<(usize, usize, f64)> = if !gam_runtime::parallel::at_top_level() {
-            pairs
-                .map(|(ki, li)| {
-                    let tr_ab = Self::trace_dense_product(&y_k[ki], &y_k[li]);
-                    let mut val = -lambdas[ki] * lambdas[li] * tr_ab;
-                    if ki == li {
-                        val += det1[ki];
-                    }
-                    (ki, li, val)
-                })
-                .collect()
-        } else {
-            gam_runtime::parallel::fan_out(|| {
-                pairs
-                    .par_bridge()
-                    .map(|(ki, li)| {
-                        let tr_ab = Self::trace_dense_product(&y_k[ki], &y_k[li]);
-                        let mut val = -lambdas[ki] * lambdas[li] * tr_ab;
-                        if ki == li {
-                            val += det1[ki];
-                        }
-                        (ki, li, val)
-                    })
-                    .collect()
-            })
-        };
-        let mut det2 = Array2::<f64>::zeros((k, k));
-        for (ki, li, val) in pair_vals {
-            det2[[ki, li]] = val;
-            det2[[li, ki]] = val;
-        }
-
-        (det1, det2)
+        Self::rho_derivatives_from_reduced(&y_k, lambdas)
     }
 
     /// Block-local variant of `rho_derivatives()` that consumes canonical
@@ -1768,20 +1732,6 @@ impl PenaltyPseudologdet {
         let k = penalties.len();
         if k == 0 || self.rank == 0 {
             return (Array1::zeros(k), Array2::zeros((k, k)));
-        }
-
-        /// `Y_k = WᵀS_kW` restricted to the W columns of one span. A diagonal
-        /// penalty against a span whose W columns are scaled coordinate
-        /// vectors gives a diagonal `Y_k`, stored as its diagonal.
-        enum ReducedY {
-            Dense(Array2<f64>),
-            Diagonal(Array1<f64>),
-        }
-        struct ReducedPenalty {
-            span: Option<usize>,
-            /// First W column `y` is indexed from.
-            rank_offset: usize,
-            y: ReducedY,
         }
 
         // `CanonicalPenalty::root` IS the `rank_k × block_dim` factor with
@@ -1844,11 +1794,7 @@ impl PenaltyPseudologdet {
                 } else {
                     w_block.t().dot(&penalty.local.dot(&w_block))
                 };
-                ReducedPenalty {
-                    span: None,
-                    rank_offset: 0,
-                    y: ReducedY::Dense(y),
-                }
+                ReducedPenalty::over_all_columns(y)
             }
         };
 
@@ -1858,6 +1804,15 @@ impl PenaltyPseudologdet {
             gam_runtime::parallel::fan_out(|| penalties.par_iter().map(project).collect())
         };
 
+        Self::rho_derivatives_from_reduced(&y_k, lambdas)
+    }
+
+    /// `∂_ρk L = λ_k tr(Y_k)` and `∂²_ρk ρl L = δ_kl ∂_ρk L − λ_k λ_l tr(Y_k Y_l)`.
+    fn rho_derivatives_from_reduced(
+        y_k: &[ReducedPenalty],
+        lambdas: &[f64],
+    ) -> (Array1<f64>, Array2<f64>) {
+        let k = y_k.len();
         let mut det1 = Array1::<f64>::zeros(k);
         for (idx, reduced) in y_k.iter().enumerate() {
             let tr: f64 = match &reduced.y {
@@ -2425,6 +2380,27 @@ mod tests {
         );
     }
 
+    /// `S = AᵀA` moves as `e^{2ψ}` in both of its directions, so `log|S|` has the slope 4. One
+    /// direction has 1e-12 of the other's strength: the rounding of `S'` counts 1e12 times there.
+    #[test]
+    pub(crate) fn the_slope_along_a_length_scale_reads_the_penaltys_factors() {
+        let turn = array![[0.6, 0.8], [-0.8, 0.6]];
+        let factor = array![[1.0, 0.0], [0.0, 1e-6]].dot(&turn);
+        let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(factor.clone(), 2);
+        let pld = PenaltyPseudologdet::from_penalties(&[penalty], &[1.0], 2).unwrap();
+        assert_eq!(pld.rank(), 2);
+
+        let matrix = factor.t().dot(&factor) * 2.0;
+        let factor = std::sync::Arc::new(factor);
+        let slope = gam_terms::basis::PenaltyPsiDerivative {
+            matrix,
+            factors: Some((factor.clone(), factor)),
+        };
+        let slope = super::super::HyperPenaltyDerivative::from_embedded(slope, 0..2, 2)
+            .trace_within(&pld.w_factor);
+        assert!((slope - 4.0).abs() < 1e-8, "the slope of log|S| is {slope}, not 4");
+    }
+
     #[test]
     pub(crate) fn test_block_factored_tau_hessian_preserves_internal_nullspace() {
         let s1 = 3.0_f64;
@@ -2518,7 +2494,6 @@ mod tests {
                 nullity: 1,
                 local: array![[1.0, 0.0], [0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![1.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[1.0, 0.0]].into_shared(),
@@ -2527,7 +2502,6 @@ mod tests {
                 nullity: 1,
                 local: array![[1.0, 0.0], [0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![1.0],
-                op: None,
             },
         ];
 
@@ -2571,7 +2545,6 @@ mod tests {
                 nullity: 1,
                 local: Array2::from_diag(&array![2.0, 0.5, 3.0, 0.0]).into_shared(),
                 positive_eigenvalues: vec![3.0, 2.0, 0.5],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[0.0, 1.5_f64.sqrt(), 0.0, 0.0]].into_shared(),
@@ -2580,7 +2553,6 @@ mod tests {
                 nullity: 3,
                 local: Array2::from_diag(&array![0.0, 1.5, 0.0, 0.0]).into_shared(),
                 positive_eigenvalues: vec![1.5],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 local: smooth_root.t().dot(&smooth_root).into_shared(),
@@ -2589,7 +2561,6 @@ mod tests {
                 total_dim: p_total,
                 nullity: 1,
                 positive_eigenvalues: vec![3.0, 1.0],
-                op: None,
             },
         ];
 
@@ -2606,15 +2577,19 @@ mod tests {
         for (penalty, &lambda) in penalties.iter().zip(&lambdas) {
             penalty.accumulate_weighted(&mut s_total, lambda);
         }
-        let components: Vec<(f64, ndarray::ArrayView2<'_, f64>, std::ops::Range<usize>)> =
-            penalties
-                .iter()
-                .zip(&lambdas)
-                .map(|(penalty, &lambda)| (lambda, penalty.local.view(), penalty.col_range.clone()))
-                .collect();
+        let components: Vec<ScaledComponent<'_>> = penalties
+            .iter()
+            .zip(&lambdas)
+            .map(|(penalty, &lambda)| ScaledComponent {
+                lambda,
+                local: penalty.local.view(),
+                root: Some(penalty.root.view()),
+                col_range: penalty.col_range.clone(),
+            })
+            .collect();
         let rank = structural_rank_from_canonical_penalties(&penalties, &lambdas, p_total).unwrap();
-        let (evals, evecs) =
-            PenaltyPseudologdet::eigensystem_from_scaled_roots(&components, None, None, p_total)
+        let StackedSpectrum { values: evals, vectors: evecs, rows, .. } =
+            PenaltyPseudologdet::eigensystem_from_scaled_roots(&components, None, p_total)
                 .unwrap();
         let generic = PenaltyPseudologdet::from_eigensystem(
             &s_total,
@@ -2622,7 +2597,7 @@ mod tests {
             evecs,
             None,
             Some(rank),
-            SpectrumScale::Root,
+            SpectrumScale::Root { rows },
         )
         .unwrap();
         assert!(generic.block_spans.is_empty());
@@ -2675,7 +2650,6 @@ mod tests {
                 nullity: 1,
                 local: array![[1.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![1.0, 4.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[0.0, 0.0, 3.0]].into_shared(),
@@ -2684,7 +2658,6 @@ mod tests {
                 nullity: 2,
                 local: array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 9.0]].into_shared(),
                 positive_eigenvalues: vec![9.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[1.5, 0.0, 0.0], [0.0, 0.0, 0.5]].into_shared(),
@@ -2693,7 +2666,6 @@ mod tests {
                 nullity: 1,
                 local: array![[2.25, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.25]].into_shared(),
                 positive_eigenvalues: vec![2.25, 0.25],
-                op: None,
             },
         ];
 
@@ -2735,7 +2707,6 @@ mod tests {
                 nullity: 1,
                 local: array![[100.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]].into_shared(),
                 positive_eigenvalues: vec![100.0, 1.0],
-                op: None,
             },
             gam_terms::construction::CanonicalPenalty {
                 root: array![[0.0, 0.0, 1.0]].into_shared(),
@@ -2744,7 +2715,6 @@ mod tests {
                 nullity: 2,
                 local: array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]].into_shared(),
                 positive_eigenvalues: vec![1.0],
-                op: None,
             },
         ];
 
@@ -2905,6 +2875,29 @@ mod tests {
         m
     }
 
+    /// A mode the structural rank counts must reach the stacked root. The two read different
+    /// bands, `p·ε` and `100·p·ε`, and a mode between them came back as an exact zero, which
+    /// ended the fit.
+    #[test]
+    fn a_counted_mode_keeps_its_eigenvalue() {
+        let (weak, lambda) = (3e-14_f64, 2.0_f64);
+        let spectrum = [0.0, weak, 1.0, 1.0, 1.0, 1.0];
+        let dense = rotated_penalty(&dense_orthogonal(6), &spectrum);
+        let diagonal = Array2::from_diag(&Array1::from_vec(spectrum.to_vec()));
+        let expected = 5.0 * lambda.ln() + weak.ln();
+        for (penalty, tolerance) in [(dense, 0.1), (diagonal, 1e-12)] {
+            let pld = PenaltyPseudologdet::from_components(&[penalty], &[lambda], 0.0)
+                .expect("a counted mode is a positive mode");
+            assert_eq!(pld.rank(), 5);
+            // The dense matrix holds the weak eigenvalue only to its own rounding, about 3%.
+            assert!(
+                (pld.value() - expected).abs() <= tolerance,
+                "log-determinant {} against {expected}",
+                pld.value()
+            );
+        }
+    }
+
     /// #2644 ROOT CAUSE. `log|S_λ|₊` must be priced at ROOT scale, not from any
     /// factorization of the assembled `Σ λ_k S_k`.
     ///
@@ -2973,6 +2966,9 @@ mod tests {
                 l_wiggle / l_shrink,
                 pld.value(),
             );
+            // The stated error covers it, and is the root's, not the assembled matrix's.
+            assert!(error <= pld.value_error(), "{error:.3e} above {:.3e}", pld.value_error());
+            assert!(pld.value_error() <= 1.0e-6, "{:.3e}", pld.value_error());
         }
     }
 
@@ -3029,6 +3025,44 @@ mod tests {
         }
     }
 
+    /// A component's range can tilt by its eigensystem's rounding. `log|S|₊` sees that only where
+    /// `S⁺ = WWᵀ` couples the range, here the first two axes, with the rest.
+    #[test]
+    fn the_tilt_of_a_components_range_counts_only_where_another_component_couples_it() {
+        let root = array![[1.0, 0.0, 0.0], [0.0, 1.0e-3, 0.0]];
+        let spectrum_alone = 3.0 * f64::EPSILON * (1.0 + 1.0e6);
+        let apart = Array2::from_diag(&array![1.0e-6, 1.0e-3, 1.0]);
+        let error = own_root_error(root.view(), 1.0e12, &apart, 0..3);
+        assert!((error / spectrum_alone - 1.0).abs() < 1.0e-12, "{error:.3e}");
+        let coupled = array![[1.0e-6, 0.0, 0.0], [0.0, 1.0e-3, 1.0], [0.0, 0.0, 1.0]];
+        let tilt = 2.0 * 1.0e12 * 3.0 * f64::EPSILON;
+        let error = own_root_error(root.view(), 1.0e12, &coupled, 0..3);
+        assert!((error / (spectrum_alone + tilt) - 1.0).abs() < 1.0e-12, "{error:.3e}");
+    }
+
+    /// A penalty known by its root is priced from that root. This one has a mode at
+    /// `σ²/σ²_max ≈ 1e-13`: its square keeps that mode to three digits, the root to nine.
+    /// `R` is triangular, so `log|λRᵀR| = 3·log λ + 2·log(1e-6)` exactly.
+    #[test]
+    fn a_penalty_is_priced_from_its_own_root_and_not_from_its_square() {
+        let root = array![[1.0, 1.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0e-6]];
+        let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(root, 3);
+        for lambda in [1.0e-5_f64, 1.0, 3.0e4] {
+            let priced =
+                PenaltyPseudologdet::from_penalties(std::slice::from_ref(&penalty), &[lambda], 3)
+                    .expect("a penalty of full rank");
+            assert_eq!(priced.rank(), 3);
+            let exact = 3.0 * lambda.ln() + 2.0 * 1.0e-6_f64.ln();
+            assert!(
+                (priced.value() - exact).abs() < 1.0e-7,
+                "log|S| at λ = {lambda}: {} vs {exact}",
+                priced.value()
+            );
+            assert!((priced.value() - exact).abs() <= priced.value_error());
+            assert!(priced.value_error() < 1.0e-7, "{}", priced.value_error());
+        }
+    }
+
     fn block_penalty(
         local: Array2<f64>,
         col_range: std::ops::Range<usize>,
@@ -3043,7 +3077,6 @@ mod tests {
             total_dim: p_total,
             local: local.into_shared(),
             positive_eigenvalues: Vec::new(),
-            op: None,
         }
     }
 
@@ -3072,9 +3105,9 @@ mod tests {
         assert_eq!(cached.block_spans.len(), fresh.block_spans.len());
     }
 
-    /// The λ-free spectra serve every λ with the same bits as a fresh
-    /// factorization, and take each component's eigh and each (block, active
-    /// set)'s structural rank exactly once however many λ they serve.
+    /// The cached ranks serve every λ with the same bits as a fresh
+    /// factorization, and take each (block, active set)'s structural rank
+    /// exactly once however many λ they serve.
     #[test]
     fn penalty_unit_spectra_reuse_is_bit_identical_and_computed_once() {
         let q = dense_orthogonal(4);
@@ -3104,8 +3137,7 @@ mod tests {
         ];
         for (list, p_dim, distinct_ranks) in [(disjoint, p_total, 3), (overlapping, 6, 2)] {
             let spectra = PenaltyUnitSpectra::new(std::sync::Arc::new(list.clone()));
-            let mut root_addresses = Vec::new();
-            for pass in 0..2 {
+            for _ in 0..2 {
                 for lambdas in &lambda_sets {
                     let lambdas = &lambdas[..list.len()];
                     let cached =
@@ -3113,18 +3145,6 @@ mod tests {
                             .unwrap();
                     let fresh = PenaltyPseudologdet::from_penalties(&list, lambdas, p_dim).unwrap();
                     assert_same_bits(&cached, &fresh);
-                }
-                let addresses: Vec<*const UnitRoot> = spectra
-                    .roots
-                    .iter()
-                    .map(|root| {
-                        root.get().expect("every component was active at some λ") as *const _
-                    })
-                    .collect();
-                if pass == 0 {
-                    root_addresses = addresses;
-                } else {
-                    assert_eq!(addresses, root_addresses, "a unit root was recomputed");
                 }
                 assert_eq!(
                     spectra.ranks.lock().unwrap().len(),

@@ -41,7 +41,7 @@ def _stacklevel_outside_package() -> int:
     Level 1 is the frame that calls ``warnings.warn`` — the caller of this
     helper. Counting from there past every frame whose code lives in the gamfit
     package makes the warning point at the user's line whatever gamfit entry
-    point (``fit``, ``fit_array``, an estimator wrapper) sits in between.
+    point (``fit``, an estimator wrapper) sits in between.
     """
     frame: FrameType | None = sys._getframe(1)
     level = 1

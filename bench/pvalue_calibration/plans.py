@@ -5,8 +5,7 @@ structure (see ``worker.NULLS``). Every rep of a cell draws one dataset under
 the null and one under its matched alternative from the rep's seed, and fits
 every library in ``libs`` to both.
 
-``timeout_s`` and ``memcap_mb`` are a HARNESS SAFETY NET ONLY, as in
-``bench/pygam_compare``. They stop one runaway chunk from stalling the plan.
+``timeout_s`` and ``memcap_mb`` are a HARNESS SAFETY NET ONLY. They stop one runaway chunk from stalling the plan.
 They are not a solver budget. A chunk that trips one is recorded with that
 status, rep by rep, and the report counts those reps as unusable. They are
 never dropped.
@@ -75,6 +74,7 @@ PLANS: dict[str, Plan] = {
             ),
             cells=(
                 Cell("gaussian", 200, "smooth"),
+                Cell("gaussian", 200, "concurvity"),
                 Cell("poisson", 200, "smooth"),
                 Cell("gaussian", 200, "linear"),
             ),
@@ -87,15 +87,10 @@ PLANS: dict[str, Plan] = {
         Plan(
             name="quick",
             description=(
-                "every family x every null structure at n=200, except that the "
-                "ti null runs for Gaussian only; 100 reps, gamfit and pyGAM "
-                "(committed baseline behind docs/pvalues.md)"
+                "every family x every null structure at n=200; 100 reps, gamfit "
+                "and pyGAM (committed baseline behind docs/pvalues.md)"
             ),
-            # smooth_significance on an s + s + ti model takes minutes per fit,
-            # about ten times any other cell, so one ti cell stands in for the
-            # five here. The nightly plan runs all of them.
-            cells=tuple(c for c in _grid(FAMILIES, (200,), NULLS) if c.null != "ti")
-            + (Cell("gaussian", 200, "ti"),),
+            cells=_grid(FAMILIES, (200,), NULLS),
             reps=100,
             chunk=10,
             timeout_s=3_600.0,

@@ -1,17 +1,12 @@
-//! Survival marginal-slope family, organized by concern.
+//! Survival marginal-slope family.
 //!
-//! Each submodule owns one concern; cross-concern items are `pub(crate)`
-//! and re-exported here so every submodule's `use super::*;` sees the
-//! shared surface, while the family's public API (term spec, fit result,
-//! family + scalars, block Jacobians, the entry point, ...) is preserved
-//! at this module root via the glob re-exports (each item keeps its own
-//! `pub`/`pub(crate)` visibility). `poly_arith` holds the dense polynomial
-//! algebra; the other modules split the former monolith into: error/spec
-//! data contracts, the `family` container, block layout, closed-form row
-//! math, primary/time-wiggle geometry, Hessian assembly, the per-concern
-//! evaluation method groups, the inner-Newton workspaces and `RowKernel`,
-//! the `CustomFamily` impl, block Jacobians, fit setup, and the entry point.
-//!
+//! A row's negative log-likelihood is a function of a few primaries: the closed or anchored rigid
+//! row program (`slope_geometry`, `row_derivatives`) or the flexible one (`timepoint_exact`).
+//! `row_composition` composes it with the coefficients through the time wiggle's basis and the
+//! designs, and serves every derivative of the joint objective the solver reads; `row_kernel` is
+//! the batched form of that map for the rigid frames without a wiggle. The other modules hold the
+//! term specification, the coefficient layout, the anchor of a declared latent law, feasibility, and
+//! the fit.
 
 pub(crate) use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyJointHyperModeSelection,
@@ -29,18 +24,17 @@ pub(crate) use gam_problem::{
 
 pub(crate) use crate::model_types::UnifiedFitResult;
 
-pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_xt_diag_x};
+pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_xt_diag_x};
 
-pub(crate) use crate::bms::{
-    CrossBlockIdentifiabilityWarning, DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
-    LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef, ParametricAnchorBlock,
+pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
+    LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
     ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
 };
 
 pub(crate) use crate::bms::{
     FlexCompileOutcome, build_link_deviation_block_from_knots_design_seed_and_weights,
-    build_score_warp_deviation_block_from_seed, install_compiled_flex_block_into_runtime,
+    build_score_warp_deviation_block_from_seed, install_bms_flex_block_on_total_jacobian,
     project_monotone_feasible_beta, push_deviation_aux_blockspecs,
     signed_probit_neglog_derivatives_up_to_fourth, standardize_latent_z_with_policy,
     unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,
@@ -54,11 +48,11 @@ pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 
 pub(crate) use crate::marginal_slope_shared::{
-    ObservedDenestedCellPartials, add_optional_matrix, add_optional_vector,
-    add_two_surface_psi_outer, build_denested_partition_cells as shared_denested_partition_cells,
+    ObservedDenestedCellPartials,
+    build_denested_partition_cells as shared_denested_partition_cells,
     chunked_row_reduction, eval_coeff4_at, first_parameter_directional_order2_terms,
-    observed_denested_cell_partials as shared_observed_denested_cell_partials, outer_row_indices,
-    outer_row_weights_by_index, outer_weighted_rows, parameter_block_specs_match_rows,
+    observed_denested_cell_partials as shared_observed_denested_cell_partials,
+    outer_weighted_rows, parameter_block_specs_match_rows,
     probit_frailty_scale, psi_derivative_location, scale_coeff4,
 };
 
@@ -91,34 +85,31 @@ pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
 pub(crate) use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
 pub(crate) use crate::fit_orchestration::drivers::{
-    ExactJointEfsEvaluation, ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
+    ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
     SpatialFitProvenance, SpatialLengthScaleOptimizationResult,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
 pub(crate) use gam_terms::smooth::{
-    BlockwisePenalty, SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords,
-    TermCollectionDesign, TermCollectionSpec,
+    BlockwisePenalty, SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
+    TermCollectionSpec,
 };
-
-pub(crate) use gam_problem::HyperOperator;
 
 pub(crate) use gam_problem::{InverseLink, StandardLink};
 
 pub(crate) use crate::fnv1a::Fnv1a;
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis, s};
+pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
 pub(crate) use rayon::prelude::*;
 
 pub(crate) use std::cell::RefCell;
 
-
 pub(crate) use std::sync::Arc;
 
-mod accumulate;
 mod alo_replay;
 mod anchor;
+mod baseline_start;
 mod block_jacobians;
 mod block_layout;
 mod calibration;
@@ -132,14 +123,15 @@ mod eval_score;
 mod eval_sigma;
 mod family;
 mod feasibility;
+mod fit_certificates;
 mod fit_entry;
+mod fit_problem;
+mod fit_search;
 mod frozen_time_limit;
 mod fit_setup;
-mod flex_sensitivity;
 #[cfg(test)]
 mod follow_up_domain_tests;
 mod generated_regressor;
-mod hessian;
 mod intercept;
 #[cfg(test)]
 mod jacobian_tile_tests;
@@ -147,26 +139,26 @@ mod joint_eval;
 mod joint_latent_law;
 mod joint_workspace;
 mod latent_measure;
+mod moving_law;
 mod slope_layout;
-mod newton_operators;
 mod primary_geometry;
-mod psi_terms;
 #[cfg(test)]
 mod psi_terms_fd_tests;
 mod pullback;
 pub(crate) mod row_kernel;
 mod information_third;
-mod information_third_dynamic;
+mod row_composition;
+mod row_derivatives;
 mod row_math;
 pub(crate) mod slope_geometry;
 mod spec;
 mod timepoint_exact;
 mod timewiggle_geometry;
-mod timewiggle_third;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
-pub use block_jacobians::*;
+pub(crate) use baseline_start::*;
+pub(crate) use block_jacobians::*;
 pub(crate) use block_layout::*;
 pub use error::*;
 pub(crate) use family::*;
@@ -174,13 +166,16 @@ pub(crate) use generated_regressor::*;
 pub(crate) use fit_entry::*;
 pub(crate) use fit_setup::*;
 pub use frozen_time_limit::*;
-pub(crate) use hessian::*;
+pub(crate) use information_third::*;
 pub(crate) use joint_eval::*;
 pub use joint_latent_law::*;
 pub(crate) use joint_workspace::*;
 pub(crate) use latent_measure::*;
+pub(crate) use moving_law::*;
 pub(crate) use slope_layout::*;
 pub(crate) use primary_geometry::*;
+pub(crate) use row_composition::*;
+pub(crate) use row_derivatives::*;
 pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;

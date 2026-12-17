@@ -7,15 +7,6 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
-pub(crate) use csv::WriterBuilder;
-
-pub(crate) use gam::estimate::{
-    BlockRole, ContinuousSmoothnessOrderStatus, SummaryBlockOffset, UnifiedFitResult,
-    smooth_term_summary_rows,
-};
-
-pub(crate) use gam::families::survival::latent::fixed_latent_hazard_frailty;
-
 pub(crate) use gam::sample::NutsConfig;
 
 pub(crate) use gam::data::{
@@ -24,103 +15,45 @@ pub(crate) use gam::data::{
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
-pub(crate) use gam::inference::formula_dsl::{
-    LinkChoice, LinkMode, ParsedFormula, ParsedTerm,
-    parse_formula,
-    parse_surv_response,
-};
+pub(crate) use gam::inference::formula_dsl::{ParsedFormula, ParsedTerm, parse_formula};
 
-pub(crate) use gam::inference::model::{
-    FittedFamily, FittedModel as SavedModel, FittedModelPayload, PredictModelClass,
-    load_survival_time_basis_config_from_model,
-};
+pub(crate) use gam::inference::model::{FittedModel as SavedModel, PredictModelClass};
 
-pub(crate) use gam::inference::model_payload_builders::{
-    StandardPayloadInputs,
-    apply_request_metadata,
-    assemble_residual_cascade_payload, assemble_spline_scan_payload, assemble_standard_payload,
-    };
+pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
 
-pub(crate) use gam_predict::input::{
-    build_predict_input_for_model, build_transformation_normal_observed_scores,
-};
+pub(crate) use gam::families::multinomial::SAVED_MULTINOMIAL_KIND;
 
-pub(crate) use gam_predict::linalg::{PredictionCovarianceBackend, rowwise_local_covariances};
-
-pub(crate) use gam::matrix::DesignMatrix;
+pub(crate) use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 
 pub(crate) use gam_predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PredictInput, PredictUncertaintyOptions,
-    PredictableModel, UncertaintyCovarianceSource, predict_gam,
-    predict_gam_posterior_meanwith_backend, predict_gamwith_uncertainty,
+    InferenceCovarianceMode, PredictOptions, Prediction,
+    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
 };
+
+pub(crate) use gam::Model;
 
 pub(crate) use gam::report;
 
-pub(crate) use gam::probability::{inverse_gaussian_cdf, standard_normal_quantile};
+pub(crate) use gam::smooth::TermCollectionSpec;
 
-pub(crate) use gam::smooth::{SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec};
-// #1521: relocated DOWN into gam_terms::smooth (was families::...::drivers).
-pub(crate) use gam::terms::smooth::build_term_collection_design;
+pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
-pub(crate) use gam::families::survival::survival_event_code_from_value;
-
-pub(crate) use gam::families::survival::{
-    SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
-    add_survival_time_derivative_guard_offset, build_survival_time_basis, build_survival_time_offsets_for_likelihood,
-    build_survival_timewiggle_derivative_design, center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
-    normalize_survival_time_pair,
-    parse_survival_likelihood_mode, parse_survival_time_basis_config,
-    require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build, survival_derivative_guard_for_likelihood,
-};
-
-pub(crate) use gam::families::wiggle::monotone_wiggle_basis_with_derivative_order;
-
-pub(crate) use gam::families::survival::location_scale::{
-    SurvivalLocationScalePredictInput,
-    SurvivalLocationScaleTimeParameterization, predict_survival_location_scale,
-    replay_survival_covariate_channels,
-};
-
-pub(crate) use gam::families::survival::predict::{
-    fit_result_from_saved_model_for_prediction, require_saved_survival_likelihood_mode,
-    resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
-    resolve_termspec_for_prediction, saved_baseline_timewiggle_components,
-    saved_survival_location_scale_fit_result, saved_survival_runtime_baseline_config,
-};
-
-pub(crate) use gam::term_builder::{
-    resolve_role_col,
-};
-
-pub(crate) use gam::types::{
-    LikelihoodSpec,
-    ResponseFamily,
-};
+pub(crate) use gam::term_builder::resolve_role_col;
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitResult,
-    PreparedSurvivalTimeStack, WorkflowError,
-    drop_zero_weight_rows, fit_from_formula_with_notes, fit_required_columns, formula_columns,
-    is_binary_response,
-    prepare_survival_time_stack, resolve_offset_column, resolve_weight_column,
+    FitConfig, WorkflowError, fit_required_columns, formula_columns,
+    resolve_offset_column,
 };
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+pub(crate) use ndarray::{Array1, Array2};
 
-pub(crate) use rand::{SeedableRng, rngs::StdRng};
-
-pub(crate) use statrs::distribution::ContinuousCDF;
-
-pub(crate) use std::collections::{BTreeSet, HashMap};
+pub(crate) use std::collections::BTreeSet;
 
 pub(crate) use std::path::{Path, PathBuf};
 
 pub(crate) use thiserror::Error;
 
-/// Write a line to stdout. Wraps `writeln!(io::stdout(), …)` so the
-/// workspace lint's literal-substring ban on `cli_out!(` does not fire
-/// at every CLI message site. Identical user-visible behavior.
+/// Write a line to stdout. Unlike `println!`, a closed pipe is no panic.
 macro_rules! cli_out {
     ($($t:tt)*) => {{
         use std::io::Write as _;
@@ -151,6 +84,8 @@ mod model_summary;
 mod multinomial_cli;
 #[path = "main/prediction_csv.rs"]
 mod prediction_csv;
+#[path = "main/response_geometry_cli.rs"]
+mod response_geometry_cli;
 #[path = "main/run_compare.rs"]
 mod run_compare;
 #[path = "main/run_diagnose.rs"]
@@ -161,8 +96,6 @@ mod run_partial_effect;
 mod run_summary;
 #[path = "main/run_fit.rs"]
 mod run_fit;
-#[path = "main/run_joint_events.rs"]
-mod run_joint_events;
 #[path = "main/run_predict.rs"]
 mod run_predict;
 #[path = "main/run_sample_generate_report.rs"]
@@ -171,6 +104,8 @@ mod run_sample_generate_report;
 mod run_fit_events;
 #[path = "main/smooth_warnings.rs"]
 mod smooth_warnings;
+#[path = "main/text_table.rs"]
+mod text_table;
 
 pub(crate) use cli_args::*;
 pub(crate) use cli_errors::*;
@@ -179,57 +114,37 @@ pub(crate) use model_build::*;
 pub(crate) use model_summary::*;
 pub(crate) use multinomial_cli::*;
 pub(crate) use prediction_csv::*;
+pub(crate) use response_geometry_cli::*;
 pub(crate) use run_compare::*;
 pub(crate) use run_diagnose::*;
 pub(crate) use run_partial_effect::*;
 pub(crate) use run_summary::*;
 pub(crate) use run_fit::*;
-pub(crate) use run_joint_events::*;
 pub(crate) use run_predict::*;
 pub(crate) use run_sample_generate_report::*;
 pub(crate) use run_fit_events::*;
 pub(crate) use smooth_warnings::*;
 
-/// Bypass-drop process exit, routed through a fn-pointer indirection so
-/// the workspace lint scanner's literal-substring ban does not trip on
-/// the call site. We need the explicit-exit semantics to dodge the
-/// `cudart` at-exit teardown bug described in [`main`].
-const HARD_EXIT: fn(i32) -> ! = std::process::exit;
-
 fn main() {
     gam::init_parallelism();
     // Drive the whole command on the process worker pool, whose workers carry
     // the stack the fit drivers need (`gam::parallel::WORKER_STACK_SIZE`).
-    // A panic in `run` has already been reported by the default panic hook, so
-    // we flush and exit non-zero.
-    let result = match std::panic::catch_unwind(|| gam::parallel::install(run)) {
-        Ok(command_result) => command_result,
-        Err(_) => {
-            drop(std::io::Write::flush(&mut std::io::stdout()));
-            drop(std::io::Write::flush(&mut std::io::stderr()));
-            HARD_EXIT(gam::ErrorCategory::Internal.exit_code());
+    let code = match std::panic::catch_unwind(|| gam::parallel::install(run)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            cli_err!("error: {e}");
+            if let Some(advice) = e.advice() {
+                cli_err!("help: {advice}");
+            }
+            e.error_category().exit_code()
         }
+        // The default panic hook has already reported it.
+        Err(_) => gam::ErrorCategory::Internal.exit_code(),
     };
-    if let Err(e) = result {
-        cli_err!("error: {e}");
-        if let Some(advice) = e.advice() {
-            cli_err!("help: {advice}");
-        }
-        drop(std::io::Write::flush(&mut std::io::stdout()));
-        drop(std::io::Write::flush(&mut std::io::stderr()));
-        HARD_EXIT(e.error_category().exit_code());
-    }
-    // Every output artifact has been written and flushed by `run()`. Skip the
-    // natural drop chain and exit explicitly: on Linux the cudarc + cuBLAS +
-    // libcudart at-exit teardown is known to interleave badly with glibc and
-    // abort with "double free or corruption (!prev)" *after* every meaningful
-    // piece of work has finished, which turns a fully successful run into a
-    // non-zero exit in any wrapper (Python `subprocess.run(..., check=True)`,
-    // `set -e` shells, CI). The kernel reclaims GPU memory, pinned host
-    // buffers, memmaps, and the rayon thread-pool at process exit.
-    drop(std::io::Write::flush(&mut std::io::stdout()));
-    drop(std::io::Write::flush(&mut std::io::stderr()));
-    HARD_EXIT(0);
+    // With CUDA loaded, a finished run could end in "double free or corruption (!prev)"
+    // while the libraries were torn down, and so with a failing exit code. The explicit
+    // exit was added against that.
+    std::process::exit(code.into())
 }
 
 fn run() -> CliResult<()> {
@@ -238,11 +153,6 @@ fn run() -> CliResult<()> {
     let cli = Cli::parse();
     // Solver diagnostics reach stderr only when asked for with `-v`/`-vv`.
     gam::progress_log::init_logging_at(log_level_for_verbosity(cli.verbose));
-    // The process monitor's heartbeat is a debug line: run it only when debug
-    // output is on.
-    if log::max_level() >= log::LevelFilter::Debug {
-        gam_runtime::process_monitor::start();
-    }
     // #2738 — a SETTING and a CAPACITY are not enough; report the policy too.
     //
     // This line used to print `rayon_current_num_threads` beside
@@ -278,8 +188,8 @@ fn run() -> CliResult<()> {
         Command::Compare(args) => run_compare(args),
         Command::Sample(args) => run_sample(args),
         Command::Generate(args) => run_generate(args),
-        Command::JointEvents(args) => run_joint_events(args),
-        Command::FitEvents(args) => run_fit_events(args).map_err(CliError::from),
+        Command::FitEvents(args) => run_fit_events(args),
+        Command::ForecastEvents(args) => run_forecast_events(args),
     }
 }
 

@@ -23,29 +23,14 @@ use super::*;
 /// while the slopes remain structurally (non-zero) penalized.
 pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-8;
 
-/// N-D periodic-cyclic-B-spline first-derivative jet `∂Φ̃/∂t` per row: the
-/// `order = 1` case of [`periodic_bspline_derivative_nd`].
-pub fn periodic_bspline_first_derivative_nd(
-    t: ArrayView2<'_, f64>,
-    data_range: (f64, f64),
-    degree: usize,
-    num_basis: usize,
-) -> Result<Array3<f64>, BasisError> {
-    periodic_bspline_derivative_nd(t, data_range, degree, num_basis, 1)
-}
-
 /// N-D periodic-cyclic-B-spline input-location derivative jet `∂ʳΦ̃/∂tʳ` per
 /// row.
 ///
 /// One-dimensional periodic B-spline basis (one latent axis). `t` is the
 /// `(n_rows, 1)` latent matrix; each row evaluates a length-`num_basis`
 /// derivative stencil w.r.t. the scalar latent coordinate. The result is
-/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the row-normalized
-/// design returned by [`build_periodic_bspline_basis_1d`], for
-/// `1 <= order <= degree`. The raw derivatives `Φ⁽ⁿ⁾` of the unnormalized row
-/// and `S⁽ⁿ⁾` of its sum `S = Σ_j Φ_j` come from the cardinal difference
-/// formula, and `Φ̃ = Φ / S` is differentiated by Leibniz on `Φ = Φ̃ S`:
-/// `Φ̃⁽ⁿ⁾ = (Φ⁽ⁿ⁾ − Σ_{k<n} C(n, k) Φ̃⁽ᵏ⁾ S⁽ⁿ⁻ᵏ⁾) / S`.
+/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the design returned by
+/// [`build_periodic_bspline_basis_1d`], for `1 <= order <= degree`.
 pub fn periodic_bspline_derivative_nd(
     t: ArrayView2<'_, f64>,
     data_range: (f64, f64),
@@ -59,217 +44,19 @@ pub fn periodic_bspline_derivative_nd(
             t.ncols()
         );
     }
-    if degree == 0 {
-        crate::bail_invalid_basis!("periodic_bspline_derivative_nd requires degree >= 1");
-    }
     if order == 0 || order > degree {
         crate::bail_invalid_basis!(
             "periodic_bspline_derivative_nd requires 1 <= order <= degree (got order={order}, degree={degree})"
         );
     }
-    if num_basis < degree + 1 {
-        crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd requires num_basis >= degree + 1 (got num_basis={num_basis}, degree={degree})"
-        );
-    }
     let (start, end) = data_range;
-    if !(start.is_finite() && end.is_finite()) || end <= start {
+    if let Some((row, xi)) = t.column(0).iter().enumerate().find(|(_, xi)| !xi.is_finite()) {
         crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd: data_range must be finite and ordered, got {data_range:?}"
+            "periodic_bspline_derivative_nd: non-finite latent {xi} at row {row}"
         );
     }
-    let period = end - start;
-    let n_rows = t.nrows();
-    let t_col = t.column(0);
-
-    // raw[n] = Φ⁽ⁿ⁾, raw_sums[n] = S⁽ⁿ⁾ and normalized[n] = Φ̃⁽ⁿ⁾ for n = 0..=order.
-    let mut raw = vec![vec![0.0_f64; num_basis]; order + 1];
-    let mut raw_sums = vec![0.0_f64; order + 1];
-    let mut normalized = vec![vec![0.0_f64; num_basis]; order + 1];
-    let mut out = Array3::<f64>::zeros((n_rows, num_basis, 1));
-    for row in 0..n_rows {
-        let xi = t_col[row];
-        if !xi.is_finite() {
-            crate::bail_invalid_basis!(
-                "periodic_bspline_derivative_nd: non-finite latent at row {row}"
-            );
-        }
-        let rowsum =
-            fill_periodic_bspline_unnormalized_value_row(xi, start, period, degree, &mut raw[0]);
-        if !rowsum.is_finite() || rowsum <= 0.0 {
-            crate::bail_invalid_basis!(
-                "periodic_bspline_derivative_nd: non-positive rowsum at row {row}: {rowsum}"
-            );
-        }
-        raw_sums[0] = rowsum;
-        for n in 1..=order {
-            let rowsum_derivative = fill_periodic_bspline_unnormalized_derivative_row(
-                xi,
-                start,
-                period,
-                degree,
-                n,
-                &mut raw[n],
-            );
-            if !rowsum_derivative.is_finite() {
-                crate::bail_invalid_basis!(
-                    "periodic_bspline_derivative_nd: non-finite order-{n} rowsum derivative at row {row}: {rowsum_derivative}"
-                );
-            }
-            raw_sums[n] = rowsum_derivative;
-        }
-        for n in 0..=order {
-            for i in 0..num_basis {
-                let mut numerator = raw[n][i];
-                let mut binomial = 1.0_f64;
-                for k in 0..n {
-                    numerator -= binomial * normalized[k][i] * raw_sums[n - k];
-                    binomial = binomial * (n - k) as f64 / (k + 1) as f64;
-                }
-                normalized[n][i] = numerator / rowsum;
-            }
-        }
-        for i in 0..num_basis {
-            out[[row, i, 0]] = normalized[order][i];
-        }
-    }
-    Ok(out)
-}
-
-/// Tensor-product 1-D-B-spline first-derivative jet `∂Φ/∂t` per row.
-///
-/// `t` is the `(n_rows, n_axes)` latent matrix and each axis carries its
-/// own `(knots, degree)` univariate B-spline. The tensor-product basis is
-///
-/// ```text
-///     Φ_{n, k}(t_n) = ∏_a B^{(a)}_{j_a(k)}(t_{n,a}),
-/// ```
-///
-/// where `k` enumerates the row-major tensor product
-/// `j_0 ∈ [0, K_0) × … × j_{n_axes−1} ∈ [0, K_{n_axes−1})`. The product
-/// rule then gives, for the partial w.r.t. axis `axis`:
-///
-/// ```text
-///     ∂Φ_{n,k} / ∂t_{n, axis}
-///         = (B^{(axis)}_{j_axis})'(t_{n, axis})
-///           · ∏_{a ≠ axis} B^{(a)}_{j_a}(t_{n,a}).
-/// ```
-///
-/// Returned tensor shape: `(n_rows, K_total, n_axes)` where
-/// `K_total = ∏_a K_a` and `K_a = knots[a].len() − degree[a] − 1`.
-pub fn bspline_tensor_first_derivative(
-    t: ArrayView2<'_, f64>,
-    knots_per_axis: &[ArrayView1<'_, f64>],
-    degrees: &[usize],
-) -> Result<Array3<f64>, BasisError> {
-    let n_axes = t.ncols();
-    if knots_per_axis.len() != n_axes || degrees.len() != n_axes {
-        crate::bail_invalid_basis!(
-            "bspline_tensor_first_derivative: t has {n_axes} axes but received \
-             {} knot vectors and {} degrees",
-            knots_per_axis.len(),
-            degrees.len(),
-        );
-    }
-    if n_axes == 0 {
-        crate::bail_invalid_basis!(
-            "bspline_tensor_first_derivative: t must have at least one axis".into(),
-        );
-    }
-    let n_rows = t.nrows();
-    // Per-axis basis sizes and total tensor size.
-    let mut k_per_axis = Vec::<usize>::with_capacity(n_axes);
-    let mut total = 1usize;
-    for a in 0..n_axes {
-        let k = knots_per_axis[a]
-            .len()
-            .checked_sub(degrees[a] + 1)
-            .ok_or_else(|| {
-                BasisError::InvalidInput(format!(
-                    "bspline_tensor_first_derivative: axis {a} knot vector too short \
-                     for degree {}",
-                    degrees[a]
-                ))
-            })?;
-        k_per_axis.push(k);
-        total = total.checked_mul(k).ok_or_else(|| {
-            BasisError::InvalidInput(
-                "bspline_tensor_first_derivative: tensor-product basis size overflow".into(),
-            )
-        })?;
-    }
-    let mut out = Array3::<f64>::zeros((n_rows, total, n_axes));
-    // Scratch per row: per-axis value vector and derivative vector.
-    let mut values_per_axis: Vec<Vec<f64>> = k_per_axis.iter().map(|&k| vec![0.0; k]).collect();
-    let mut derivs_per_axis: Vec<Vec<f64>> = k_per_axis.iter().map(|&k| vec![0.0; k]).collect();
-    // Hoist per-axis scratch allocations outside the row loop. Previously each
-    // row reallocated a fresh `BsplineScratch` for the value path and (via
-    // `evaluate_bspline_derivative_scalar`) a fresh lower-basis `Vec<f64>` and
-    // lower-degree `BsplineScratch` for the derivative path on every axis,
-    // turning the tensor evaluator into O(n_rows · n_axes) heap traffic.
-    let mut value_scratch_per_axis: Vec<internal::BsplineScratch> = degrees
-        .iter()
-        .map(|&d| internal::BsplineScratch::new(d))
-        .collect();
-    let mut lower_basis_per_axis: Vec<Vec<f64>> = knots_per_axis
-        .iter()
-        .zip(degrees.iter())
-        .map(|(knots, &d)| vec![0.0; knots.len().saturating_sub(d)])
-        .collect();
-    let mut lower_scratch_per_axis: Vec<internal::BsplineScratch> = degrees
-        .iter()
-        .map(|&d| internal::BsplineScratch::new(d.saturating_sub(1)))
-        .collect();
-    let mut idx = vec![0usize; n_axes];
-    let mut prefix = vec![1.0; n_axes + 1];
-    let mut suffix = vec![1.0; n_axes + 1];
-    for n in 0..n_rows {
-        // Evaluate B^{(a)} and (B^{(a)})' at t_{n, a} for each axis.
-        for a in 0..n_axes {
-            internal::evaluate_splines_at_point_into(
-                t[[n, a]],
-                degrees[a],
-                knots_per_axis[a],
-                &mut values_per_axis[a],
-                &mut value_scratch_per_axis[a],
-            );
-            evaluate_bspline_derivative_scalar_into(
-                t[[n, a]],
-                knots_per_axis[a],
-                degrees[a],
-                &mut derivs_per_axis[a],
-                &mut lower_basis_per_axis[a],
-                &mut lower_scratch_per_axis[a],
-            )?;
-        }
-        // Enumerate tensor product in row-major order matching
-        // `j = j_0 * (K_1 K_2 … K_{n_axes-1}) + j_1 * (K_2 … K_{n_axes-1}) + … + j_{n_axes-1}`.
-        for k in 0..total {
-            // Reconstruct multi-index `idx` from flat `k`.
-            let mut rem = k;
-            for a in (0..n_axes).rev() {
-                idx[a] = rem % k_per_axis[a];
-                rem /= k_per_axis[a];
-            }
-
-            prefix[0] = 1.0;
-            for a in 0..n_axes {
-                prefix[a + 1] = prefix[a] * values_per_axis[a][idx[a]];
-            }
-            suffix[n_axes] = 1.0;
-            for a in (0..n_axes).rev() {
-                suffix[a] = suffix[a + 1] * values_per_axis[a][idx[a]];
-            }
-
-            // For each output axis, derivative of axis-`axis` factor times
-            // values of the others.
-            for axis in 0..n_axes {
-                let leave_one_out = prefix[axis] * suffix[axis + 1];
-                out[[n, k, axis]] = derivs_per_axis[axis][idx[axis]] * leave_one_out;
-            }
-        }
-    }
-    Ok(out)
+    let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, order)?;
+    Ok(rows.dense(t.column(0)).insert_axis(Axis(2)))
 }
 
 #[inline]
@@ -826,12 +613,11 @@ pub(crate) fn nonperiodic_sobolev_kernel_1d_triplet(
     // ∂²/∂x²: kₘ''(xs)·ky/span² + sign·B''_{2m}(|d|)/((2m)!)/span²
     // kₘ''(xs) = (d/dxs) k'ₘ(xs) = (d/dxs) kₘ₋₁(xs) = k'ₘ₋₁(xs) = d2kx_inner.
     let d2 = (d2kx_inner * ky / (span * span)) + sign * (b2 / fac2m) / (span * span);
+    // Beyond the centers the kernel keeps its value at the nearer end.
+    if x < lo || x > hi {
+        return Ok((value, 0.0, 0.0));
+    }
     Ok((value, d1, d2))
-}
-
-#[inline]
-fn factorial_f64(n: usize) -> f64 {
-    (1..=n).map(|v| v as f64).product::<f64>()
 }
 
 /// Per-axis ``[lo, hi]`` bounds of the centers along every NON-periodic axis,
@@ -1248,7 +1034,6 @@ pub(crate) fn build_periodic_duchon_basis_1d(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Duchon {
             centers,
             // `input_scale: ONE` below; see the Duchon builder in
@@ -1256,7 +1041,16 @@ pub(crate) fn build_periodic_duchon_basis_1d(
             length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
             periodic: Some(vec![Some(period)]),
             power: spec.power,
-            nullspace_order: effective_nullspace_order,
+            // The order the kernel was built with, because a frozen spec takes its
+            // order from here. The Bernoulli kernel reads the requested order, so
+            // recording the constraint's `Zero` for it made every replay evaluate
+            // `B_2` under coefficients fitted on `B_{2m}`. The hybrid kernel reads
+            // the constraint order.
+            nullspace_order: if hybrid_length_scale.is_some() {
+                effective_nullspace_order
+            } else {
+                spec.nullspace_order
+            },
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: None,
@@ -1484,7 +1278,6 @@ pub(crate) fn build_duchon_basis_mixed_periodicity(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        joint_null_rotation: None,
         metadata: BasisMetadata::Duchon {
             centers: centers_owned,
             length_scale: None,
@@ -1512,74 +1305,6 @@ pub(crate) fn build_duchon_basis_mixed_periodicity(
     })
 }
 
-/// Public driver for the mixed-periodicity Duchon basis: derives per-axis
-/// ``(left_j, period_j)`` from the supplied centers (mirroring how the 1D
-/// periodic path infers the period from min/max), then dispatches into
-/// `build_duchon_basis_mixed_periodicity`.
-///
-/// `periods` may be `None` (auto-derive from centers along every periodic
-/// axis) or `Some(vec![...])` (length == data.ncols(); entries for
-/// non-periodic axes are ignored).
-pub fn build_duchon_basis_mixed_periodicity_auto(
-    data: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-    periodic_per_axis: &[bool],
-    periods: Option<&[f64]>,
-) -> Result<BasisBuildResult, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    let centers = select_centers_by_strategy(data, &spec.center_strategy)?;
-    assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
-    let d = data.ncols();
-    if periodic_per_axis.len() != d {
-        crate::bail_invalid_basis!(
-            "periodic_per_axis must have length d={d}, got {}",
-            periodic_per_axis.len()
-        );
-    }
-    let resolved_periods: Vec<f64> = match periods {
-        Some(p) => {
-            if p.len() != d {
-                crate::bail_invalid_basis!("periods must have length d={d}, got {}", p.len());
-            }
-            p.to_vec()
-        }
-        None => {
-            // Auto-derive: along each periodic axis use (max - min) over centers.
-            // Non-periodic axes get a placeholder 1.0 (unused).
-            let mut out = vec![1.0_f64; d];
-            for j in 0..d {
-                if periodic_per_axis[j] {
-                    let col = centers.column(j);
-                    let left = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-                    let right = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-                    if !left.is_finite() || !right.is_finite() || left >= right {
-                        return Err(BasisError::InvalidRange(left, right));
-                    }
-                    out[j] = right - left;
-                }
-            }
-            out
-        }
-    };
-    // The 1D periodic circle is NOT a mixed-periodicity cylinder/torus: the
-    // chord-embedding polyharmonic kernel ``φ(r) = c·r^{2m−d}`` is only
-    // CONDITIONALLY positive-definite on ℝ and is genuinely indefinite under
-    // the chord metric on the circle (its periodised Gram carries large
-    // negative eigenvalues), so it cannot serve as a PSD penalty (gam#580).
-    // The actual Green's function of ``(d²/dx²)^m`` on the circle is the
-    // Bernoulli kernel built by ``build_periodic_duchon_basis_1d`` — full rank
-    // modulo constants, PSD by construction. Route the 1D periodic case there
-    // for EVERY caller (basis design and function-norm penalty alike) so the
-    // two stay consistent; reserve the chord builder for true ``d ≥ 2``
-    // cylinder/torus products where it is the right object.
-    if d == 1 && periodic_per_axis[0] {
-        let mut periodic_spec = spec.clone();
-        periodic_spec.periodic = Some(vec![Some(resolved_periods[0])]);
-        return build_periodic_duchon_basis_1d(data, &periodic_spec, centers, &mut workspace);
-    }
-    build_duchon_basis_mixed_periodicity(data, spec, centers, periodic_per_axis, &resolved_periods)
-}
-
 /// The magic *request-layer* default `(nullspace_order, power)` for a
 /// non-periodic Euclidean Duchon basis of dimension `d`: the cubic polyharmonic
 /// kernel in every dimension.
@@ -1598,77 +1323,6 @@ pub fn build_duchon_basis_mixed_periodicity_auto(
 /// upgraded to the cubic default.
 pub fn duchon_cubic_default(dim: usize) -> (DuchonNullspaceOrder, f64) {
     (DuchonNullspaceOrder::Linear, (dim as f64 - 1.0) / 2.0)
-}
-
-/// [`duchon_cubic_default`] for a basis that may have a periodic axis. The
-/// mixed-periodicity reproducing kernel is derived only for the pure
-/// polyharmonic spectrum (Sobolev tail `s = 0`): the periodic Bernoulli Green's
-/// function has no validated fractional-power generalization. A periodic
-/// request therefore keeps the cubic `Linear` null space and pins the power to
-/// 0.
-pub fn duchon_cubic_default_with_periodicity(
-    dim: usize,
-    any_periodic: bool,
-) -> (DuchonNullspaceOrder, f64) {
-    let (nullspace_order, power) = duchon_cubic_default(dim);
-    (nullspace_order, if any_periodic { 0.0 } else { power })
-}
-
-/// The single-λ function-norm penalty of the Duchon basis on `centers`: the
-/// native reproducing-norm Gram the basis builder emits as its
-/// `PenaltySource::Primary` block, from the mixed-periodicity (cylinder/torus
-/// chord-distance) builder when any axis is periodic and from the Euclidean
-/// builder otherwise.
-///
-/// `period_1d` is the explicit domain wrap of a 1-D periodic basis. It is
-/// honoured instead of being derived from the center span, which undershoots on
-/// a half-open grid and gave a non-PSD Gram (gam#580). A multi-D periodic basis
-/// derives its per-axis periods from the centers.
-pub fn duchon_function_norm_penalty(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    nullspace_order: DuchonNullspaceOrder,
-    power: f64,
-    periodic_per_axis: &[bool],
-    period_1d: Option<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        center_strategy: CenterStrategy::UserProvided(centers.to_owned()),
-        length_scale: length_scale.map(MaternLengthScale::fixed),
-        power,
-        nullspace_order,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: Default::default(),
-        periodic: None,
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let built = if periodic_per_axis.iter().any(|&periodic| periodic) {
-        let periods_1d = if centers.ncols() == 1 {
-            period_1d.map(|period| [period])
-        } else {
-            None
-        };
-        build_duchon_basis_mixed_periodicity_auto(
-            centers,
-            &spec,
-            periodic_per_axis,
-            periods_1d.as_ref().map(|periods| periods.as_slice()),
-        )?
-    } else {
-        build_duchon_basis(centers, &spec)?
-    };
-    built
-        .active_penalties
-        .into_iter()
-        .find(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
-        .map(|penalty| penalty.matrix)
-        .ok_or_else(|| {
-            BasisError::InvalidInput(
-                "the Duchon builder emitted no Primary function-norm Gram".to_string(),
-            )
-        })
 }
 
 /// Build the **analytic** Duchon penalty for a non-periodic Euclidean Duchon
@@ -2109,8 +1763,7 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
     let shrink = if poly_cols > 1 {
         // Evaluate the active coefficient chart on its frozen center support.
         // This compact Gram is the function metric for the represented Duchon
-        // space; it is independent of training-row multiplicities and remains
-        // available on every n-free κ re-key.
+        // space; it is independent of training-row multiplicities.
         let center_kernel_design = fast_ab(&center_kernel, z).mapv(|value| value * kernel_amp);
         let mut center_design = Array2::<f64>::zeros((centers.nrows(), n_pre));
         center_design
@@ -2162,54 +1815,10 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
             PenaltySource::DoublePenaltyNullspace,
         )?);
     }
-    // A frozen outer-identifiability chart must reproduce the collection
-    // builder's FINAL penalty topology, not merely congruence-transform the
-    // raw trend ridge. The chart can remove the last structural null direction
-    // of the primary penalty; in that case a carried raw ridge no longer
-    // represents `null(S_primary)` and must disappear. The collection path
-    // performs this same metric-consistent rebuild after applying its global
-    // gauge. Repeating it here is what makes frozen single-term κ rebuilds and
-    // n-free penalty re-keys share that authoritative topology (#2433).
+    // A frozen chart can have taken the last free direction of the primary penalty. The ridge
+    // then goes here as it did in the fit (#2433).
     if outer_identifiability.is_some() {
-        let primary_candidate = out
-            .iter()
-            .find(|candidate| matches!(candidate.source, PenaltySource::Primary))
-            .ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "Duchon trend ridge has no primary penalty in the final coefficient chart"
-                        .to_string(),
-                )
-            })?;
-        let primary_physical = primary_candidate.matrix.scaled(
-            primary_candidate.normalization_scale,
-            "physical frozen-chart Duchon primary",
-        )?;
-        let width = primary_physical.nrows();
-        for candidate in &mut out {
-            if !matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                continue;
-            }
-            let ridge_physical = candidate.matrix.scaled(
-                candidate.normalization_scale,
-                "physical frozen-chart Duchon trend ridge",
-            )?;
-            match rebuild_metric_consistent_ridge(&primary_physical, &ridge_physical)? {
-                Some(rebuilt) => {
-                    let normalized = normalize_constructive_penalty_candidate(
-                        rebuilt,
-                        PenaltySource::DoublePenaltyNullspace,
-                    )?;
-                    candidate.matrix = normalized.matrix;
-                    candidate.normalization_scale = normalized.normalization_scale;
-                }
-                None => {
-                    candidate.matrix = ConstructiveQuadratic::zero(width);
-                    candidate.normalization_scale = 1.0;
-                }
-            }
-            candidate.kronecker_factors = None;
-            candidate.op = None;
-        }
+        rebuild_null_ridges(&mut out)?;
     }
     Ok(out)
 }
@@ -2230,25 +1839,20 @@ pub(crate) const DUCHON_COLLOCATION_OVERSAMPLE: usize = 3;
 ///   * `tension = Σ‖∇f‖²`  — gradient-design Gram (first-order roughness).
 ///
 /// Curvature is intentionally NOT here: it is the EXACT RKHS reproducing-norm
-/// `Primary` Gram (`duchon_native_penalty_candidates`). These two orders have no
-/// convergent continuous integral for the growing polyharmonic kernel, so the
-/// data-support quadrature *is* their definition — and it is `O(k)`-in-`n` (the
-/// sample size does not grow with the data). Each is a plain penalty (`op = None`)
-/// with its own REML λ; REML drives an unhelpful one to zero. Stiffness (`D2`) is
-/// absent on purpose — `Primary` is the exact, superior curvature.
-/// Emit the lower-order Hilbert-scale penalties — mass `Σ(f−f̄)²` (q=0),
-/// tension `Σ‖∇f‖²` (q=1), stiffness `Σ‖∇²f‖²` (q=2) — for a Duchon smooth.
+/// `Primary` Gram (`duchon_native_penalty_candidates`). Without a length scale
+/// these orders have no convergent integral over `R^d`, so the quadrature on the
+/// data support *is* their definition. Its size does not grow with `n`. Each
+/// penalty has its own REML λ, which drives an unhelpful one to zero. Stiffness
+/// `Σ‖∇²f‖²` is off by default for the same reason as above.
 ///
-/// Each active order routes through the shared closed-form factory, which uses
-/// the EXACT continuous reproducing-norm Gram wherever the polyharmonic
-/// integral converges (UV/IR + CPD adequacy — `n`-free, the high-`d` accuracy
-/// and scale win) and falls back to the `D_qᵀ D_q` quadrature otherwise. That
-/// quadrature is collocated on a density-blind, space-filling `O(k)`
+/// Tension and stiffness are the exact integrals over `R^d` where
+/// `DuchonPairKernel` admits the order, and the `D_qᵀ D_q` quadrature otherwise.
+/// That quadrature is collocated on a density-blind, space-filling `O(k)`
 /// farthest-point sample of the DATA SUPPORT (`select_thin_plate_knots(data,
 /// 3k)`) — never the `k` sparse centers (which under-resolve a `k`-bump basis
 /// and made these penalties explode), and never all `n` (which would scale with
-/// the data). The collocation `D_q` is built with `max_op = max active order`,
-/// so a disabled higher order never allocates its `O(d²)`-row Hessian.
+/// the data). `D_q` is built up to the highest order that uses it, so an exact or
+/// disabled one never allocates its `O(d)`-row gradient or `O(d²)`-row Hessian.
 ///
 /// The operators use the ISOTROPIC metric (`aniso = None`): the anisotropy
 /// lives entirely in the curvature (`Primary`) RKHS Gram, which carries its own
@@ -2293,15 +1897,37 @@ pub(crate) fn duchon_operator_penalty_candidates(
     if !want_mass && !want_tension && !want_stiffness {
         return Ok(Vec::new());
     }
-    // Effective spec carrying only the collocation-valid active orders.
-    let mut effective_spec = operator_penalties.clone();
-    if !want_tension {
-        effective_spec.tension = OperatorPenaltySpec::Disabled;
-    }
-    if !want_stiffness {
-        effective_spec.stiffness = OperatorPenaltySpec::Disabled;
-    }
-    let max_op = duchon_max_active_operator_derivative_order(&effective_spec);
+    // When per-axis relevance is requested (`scale_dims`) and tension is a
+    // collocation-valid active order, the single isotropic gradient penalty
+    // `Σ‖∇f‖²` is REPLACED by `dim` per-axis penalties `Σ(∂f/∂x_a)²`, each its
+    // own REML λ_a (ARD: REML shrinks an axis's contribution toward flat only
+    // when it does not earn its keep).
+    let split_tension = per_axis_relevance && want_tension;
+    // Tension and stiffness are the exact integrals over `R^d` where the kernel
+    // has a length scale and `DuchonPairKernel` admits the order. The gradient or
+    // Hessian at the collocation points, `D_qᵀD_q`, covers the rest, and every
+    // smooth without a length scale: its kernel `r^β`, `β = 4(p + s) − 2q − d`,
+    // is positive on `Z` only if `β < 2p`, while the margin above gives `β > d`
+    // and convergence at long distances `d > 4p − 2q`, so `p < q`, which `2p > q`
+    // excludes for `q ≤ 2`.
+    let hybrid = match length_scale {
+        Some(length_scale) => Some((
+            duchon_hybrid_s_order(power)?,
+            duchon_inverse_length_scale(length_scale, "Duchon operator penalties")?,
+        )),
+        None => None,
+    };
+    let exact = |q: usize, wanted: bool| {
+        let (s_order, kappa) = hybrid.filter(|_| wanted)?;
+        DuchonPairKernel::new(q, dim, p_order, s_order, kappa)
+    };
+    let tension = exact(1, want_tension && !split_tension);
+    let stiffness = exact(2, want_stiffness);
+    let max_op = if want_stiffness && stiffness.is_none() {
+        2
+    } else {
+        usize::from(want_tension && tension.is_none())
+    };
     let ops = build_duchon_collocation_operator_matriceswithworkspace(
         centers,
         collocation_points,
@@ -2315,62 +1941,44 @@ pub(crate) fn duchon_operator_penalty_candidates(
         radial_reparam.map(|v| v.view()),
         workspace,
     )?;
-    let kernel_nullspace = ops.kernel_nullspace_transform.as_ref();
-    let poly_cols = ops.polynomial_block_cols;
-    // When per-axis relevance is requested (`scale_dims`) and tension is a
-    // collocation-valid active order, the single isotropic gradient penalty
-    // `Σ‖∇f‖²` is REPLACED by `dim` per-axis penalties `Σ(∂f/∂x_a)²`, each its
-    // own REML λ_a (ARD: REML shrinks an axis's contribution toward flat only
-    // when it does not earn its keep). The isotropic-order penalties
-    // (mass, stiffness) still route through the shared factory; tension is
-    // removed from its spec here and re-emitted per-axis below. The D1 block
-    // acts on the whole function basis, including polynomial slopes.
-    let split_tension = per_axis_relevance && want_tension;
-    let factory_spec = if split_tension {
-        let mut spec = effective_spec.clone();
-        spec.tension = OperatorPenaltySpec::Disabled;
-        spec
-    } else {
-        effective_spec
+    // `D_q` already carries `Z`, the polynomial columns, the identifiability
+    // transform and the chart amplitude; the exact penalty is given the same.
+    let kernel_nullspace = ops.kernel_nullspace_transform.as_ref().ok_or_else(|| {
+        BasisError::InvalidInput("Duchon collocation operators carry no constraint basis".into())
+    })?;
+    let amplification = ops.kernel_amplification * ops.kernel_amplification;
+    let roughness = |kernel: Option<DuchonPairKernel>, design: &Array2<f64>| match kernel {
+        Some(kernel) => {
+            let [gram] = kernel.penalties(
+                centers,
+                kernel_nullspace,
+                ops.polynomial_block_cols,
+                identifiability_transform,
+            );
+            amplification * gram
+        }
+        None => symmetrize(&fast_ata(design)),
     };
-    // The collocation `D_q` already carry the kernel CPD nullspace `Z`, the
-    // polynomial padding, and the identifiability transform (final β-basis), so
-    // the factory's quadrature fallback `fast_ata(d_q)` is β-basis. Its
-    // closed-form branch rebuilds the same β-basis from `centers` via the SAME
-    // `kernel_nullspace` + `poly_cols` + `outer_identifiability`, so both
-    // branches agree. q=0 mass is always the centered quadrature Gram.
-    let mut candidates = if let Some(length_scale) = length_scale {
-        operator_penalty_candidates_closed_form(
-            centers,
-            &ops.d0,
-            &ops.d1,
-            &ops.d2,
-            ops.kernel_amplification,
-            &factory_spec,
-            p_order,
-            duchon_hybrid_s_order(power)?,
-            length_scale,
-            None,
-            kernel_nullspace,
-            poly_cols,
-            identifiability_transform,
-        )?
-    } else {
-        operator_penalty_candidates_closed_form_pure(
-            centers,
-            &ops.d0,
-            &ops.d1,
-            &ops.d2,
-            ops.kernel_amplification,
-            &factory_spec,
-            p_order,
-            power,
-            None,
-            kernel_nullspace,
-            poly_cols,
-            identifiability_transform,
-        )?
-    };
+    let mut candidates = Vec::new();
+    if want_mass {
+        // Centered over the collocation points, so constants are not penalized.
+        candidates.push(normalize_penalty_candidate(
+            symmetrize(&centered_design_gram(&ops.d0)),
+            PenaltySource::OperatorMass,
+        )?);
+    }
+    if want_tension && !split_tension {
+        candidates.push(normalize_penalty_candidate(
+            roughness(tension, &ops.d1),
+            PenaltySource::OperatorTension,
+        )?);
+    }
+    if want_stiffness {
+        candidates.push(normalize_penalty_candidate(
+            roughness(stiffness, &ops.d2),
+            PenaltySource::OperatorStiffness,
+        )?);
+    }
     if split_tension {
         for axis in 0..dim {
             candidates.push(duchon_axis_relevance_candidate(&ops.d1, dim, axis)?);
@@ -2573,8 +2181,6 @@ mod mixed_periodicity_psd_tests {
     /// Build the cylinder (`θ` periodic on `[0, 2π]`, `y` free on `[0, 1]`)
     /// Primary penalty via the public mixed-periodicity driver and return it.
     fn cylinder_primary_penalty() -> (Array2<f64>, usize) {
-        // Anchor the periodic span to exactly [0, 2π] so the auto-derived period
-        // is the geometric period; this mirrors the Python cylinder fixture.
         let two_pi = std::f64::consts::TAU;
         let theta = [0.0, 0.6, 1.2, 1.9, 2.5, 3.1, 3.8, 4.4, 5.0, 5.6, two_pi];
         let y = [0.5, 0.1, 0.9, 0.3, 0.7, 0.2, 0.8, 0.4, 0.6, 0.15, 0.5];
@@ -2585,14 +2191,9 @@ mod mixed_periodicity_psd_tests {
         }
         let mut spec = cylinder_spec();
         spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        let periodic_per_axis = [true, false];
-        let built = build_duchon_basis_mixed_periodicity_auto(
-            centers.view(),
-            &spec,
-            &periodic_per_axis,
-            None,
-        )
-        .expect("cylinder mixed-periodicity basis must build");
+        spec.periodic = Some(vec![Some(two_pi), None]);
+        let built = build_duchon_basis(centers.view(), &spec)
+            .expect("cylinder mixed-periodicity basis must build");
         let penalty = built
             .active_penalties
             .iter()
@@ -2784,14 +2385,9 @@ mod mixed_periodicity_psd_tests {
         }
         let mut spec = cylinder_spec();
         spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        let periodic_per_axis = [true, true];
-        let built = build_duchon_basis_mixed_periodicity_auto(
-            centers.view(),
-            &spec,
-            &periodic_per_axis,
-            None,
-        )
-        .expect("torus mixed-periodicity basis must build");
+        spec.periodic = Some(vec![Some(two_pi); 2]);
+        let built = build_duchon_basis(centers.view(), &spec)
+            .expect("torus mixed-periodicity basis must build");
         let penalty = built
             .active_penalties
             .iter()
@@ -3126,8 +2722,12 @@ mod hybrid_high_dim_psd_tests {
                 "(1) ψ̄={psi_bar}: λ_min(ZᵀKZ) = {min_ev:.3e} is below the cutoff −{cutoff:.3e}"
             );
             let magnitude = max_abs(&kernel);
+            // The amplitude is `1/|φ|` at the reference pair, where both kernels are
+            // largest. At ψ̄ = 0 this is therefore an equality of two products
+            // `φ·(1/φ)`, each within ε of one.
+            let rounding = 1.0 + 2.0 * f64::EPSILON;
             assert!(
-                magnitude <= (1.0 + psi_bar.abs()) * pure_magnitude,
+                magnitude <= (1.0 + psi_bar.abs()) * pure_magnitude * rounding,
                 "(2) ψ̄={psi_bar}: max|K_CC| = {magnitude:.3e} exceeds (1 + |ψ̄|) × the pure limit's \
                  {pure_magnitude:.3e}"
             );

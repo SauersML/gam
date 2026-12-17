@@ -24,50 +24,11 @@ use gam_row_macros::row_program;
 /// probit index with, given the block's linear predictor `g` and the frailty
 /// probit scale `s_f`.
 ///
-/// # The block is called "slope" and this map is the IDENTITY (gam#2764)
-///
-/// It is the identity on purpose, and it has to be.
-///
-/// **The slope is signed, and the sign is an estimand.** `b < 0` is a score that
-/// is protective where it is negative; with `K > 1` the per-score slopes carry
-/// independent signs. `survival_multi_z_fit_hard::
-/// survival_multi_z_fit_truth_neglog_minimised_at_true_slopes_30_seeds` plants
-/// `(0.32, −0.21)` and pins that the population negative log-likelihood is
-/// minimised there over 30 seeds. A genuine log link `b = exp(g)` cannot
-/// represent that fit at all, so it is not a naming repair — it is a strictly
-/// smaller model. The zero crossing the name's absence permits is not a
-/// pathology either: it is the covariate value at which the score stops
-/// predicting, and the row program is analytic through it — `c = √(1 + s²g²Σ)`,
-/// `c′ = s²Σg/c` and `c″ = s²Σ/c³` are all smooth at `g = 0`, so nothing in the
-/// derivative tower has anything to notice about a crossing. (A log link, by
-/// contrast, pushes `g → −∞` there.)
-///
-/// **The scale-invariance argument for penalising `log b` does not bite here.**
-/// Rescaling the latent score `z → z/κ` sends `g → κg` and `Σ → Σ/κ²`, and both
-/// `b·z` and `c = √(1 + s²gᵀΣg)` are pointwise invariant under that — the row
-/// index does not move. What moves is the penalty: `λβᵀSβ` needs `λ → λ/κ²` to
-/// stay equal. REML supplies exactly that. Under `β̃ = κβ` the Laplace criterion
-/// satisfies `Ṽ(λ/κ²) = V(λ) − ½·nullity·log κ²`, a shift CONSTANT in `λ`, so
-/// `λ̂ → λ̂/κ²` and the fitted surface is unchanged. A penalty on `log b` would
-/// make the numeric VALUE of `λ̂` invariant too; that is a statement about units,
-/// and it costs the sign.
-///
-/// Two honest caveats on that equivariance, since it is an argument and not a
-/// theorem about this implementation: the `ρ = log λ` search box is absolute, so
-/// a rescaling large enough to push `λ̂` outside it breaks the correspondence
-/// (a property of the box, not of the parameterisation); and any absolute — as
-/// opposed to relative — tolerance inside the solver would too. The row
-/// The row program's own half of the invariance is not argued, it is measured:
-/// `survival_multi_z_slope_scale_equivariance_2764` holds `(z, g, Σ)` against
-/// `(z/κ, κg, Σ/κ²)` at `κ ∈ {2, ¼, 10, 0.3}` and finds the row negative
-/// log-likelihood, the preserving scale `c` and the index `η` all unchanged to
-/// round-off.
-///
-/// The name was fixed here first, at the point where the mathematics is
-/// STATED (`rigid_observed_logslope` → `rigid_observed_slope`, 169627a45). The
-/// block, the `slope_formula=` keyword, the CLI flag and the on-disk fields
-/// followed in the deliberately breaking rename (c88fc0a62, fcd01e90b); no
-/// `logslope` alias or persisted fallback is retained.
+/// The slope block's link is the identity (gam#2764), because the slope is
+/// signed: `b < 0` is a protective score, and with several scores the slopes
+/// carry independent signs, which a log link cannot represent. The row program
+/// is smooth through `g = 0`. Rescaling the score, `(z, g, Σ) → (z/κ, κg,
+/// Σ/κ²)`, leaves the row unchanged and moves the REML-selected `λ` by `κ⁻²`.
 #[inline]
 pub(crate) fn rigid_observed_slope(g: f64, probit_scale: f64) -> f64 {
     probit_scale * g
@@ -84,16 +45,18 @@ pub(crate) fn rigid_observed_eta(q: f64, g: f64, z: f64, probit_scale: f64) -> f
     q * rigid_observed_scale(g, probit_scale) + rigid_observed_slope(g, probit_scale) * z
 }
 
-/// Row curvature of the survival negative log-likelihood in `η₁` at a pilot `η`:
+/// The row metric `W` of the cross-block orthogonalization that builds the
+/// score-warp and link-deviation bases: the curvature of the row negative
+/// log-likelihood in the exit index `η₁` at a β-independent pilot,
 ///
-/// ```text
-/// w · [(1 − d) · d²/dη²(−log Φ(−η)) + d]
-/// ```
+///   W_i = (1 − d_i)·w_i·d²/dη²[−log Φ(−η_i)] + d_i·w_i.
 ///
-/// The score-warp and link-deviation bases are made orthogonal to their anchor
-/// blocks in this metric before the fit. It is exact along `η₁`, the channel both
-/// event and censored rows feed. Blocks that chain through the other channels are
-/// orthogonal only approximately, which costs conditioning and not correctness.
+/// It is this likelihood's own curvature, not the Bernoulli probit weight, so a
+/// basis with `Aᵀ W C̃ = 0` stays orthogonal in the inner product the inner
+/// solve uses at the pilot. The full row Hessian also has entry and rate
+/// channels and block-specific chain factors, which this scalar leaves out: it
+/// removes aliases that are linear dependences of the design columns, which do
+/// not depend on the chain factors.
 pub(crate) fn survival_pilot_irls_row_metric_at_eta(
     eta_pilot: &Array1<f64>,
     sample_weights: &Array1<f64>,
@@ -121,74 +84,21 @@ pub(crate) fn survival_pilot_irls_row_metric_at_eta(
     Ok(w)
 }
 
-/// Build the SMGS rigid pooled-probit pilot η at training rows from the
-/// time-block offsets, marginal/slope offsets, baseline slope and z. This
-/// is the survival analog of BMS `rigid_pooled_probit_pilot_eta`; the basis
-/// is intentionally β-independent so the resulting W metric depends only on
-/// data + spec offsets and the cross-block orthogonalisation remains a one-
-/// shot construction-time step. Used to weight the W-metric inner product
-/// in `install_compiled_flex_block_into_runtime` (both flex paths).
-pub(crate) fn survival_rigid_pilot_eta(
-    n: usize,
-    z_primary: &Array1<f64>,
-    offset_exit: &Array1<f64>,
-    marginal_offset: &Array1<f64>,
-    slope_offset: &Array1<f64>,
-    baseline_slope: f64,
-    probit_scale: f64,
-) -> Array1<f64> {
-    Array1::from_iter((0..n).map(|row| {
-        let q_exit = offset_exit[row] + marginal_offset[row];
-        let slope = baseline_slope + slope_offset[row];
-        rigid_observed_eta(q_exit, slope, z_primary[row], probit_scale)
-    }))
-}
-
-/// One-step IRLS refinement of the rigid pilot η along the dominant η₁ row
-/// channel. Starts from `survival_rigid_pilot_eta` (offset+baseline), runs
-/// a single weighted Newton step over the joint location-anchor + slope
-/// design `X = [T_exit | M | G]`, shortened by an Armijo line search on the
-/// pilot's own row objective, and returns the refined per-row η₁ pilot
-/// that the cross-block W metric uses. Prevents the flex-anchor bases
-/// (`link_dev`, `score_warp`) from collapsing onto the same constant scalar
-/// path that the offset-only seed would produce when training offsets are
-/// uniform — the failure mode the original large-scale audit pinned to a
-/// 13-dimensional unidentified quotient. The η₁ direction matches the doc
-/// scope of `survival_pilot_irls_row_metric_at_eta` (see its long block);
-/// the chain factor `dη₁/dq = c(g)` is absorbed into a per-row scaling of
-/// the location anchor before the solve.
+/// The pilot of the rigid model: one weighted Newton step in the exit index
+/// `η₁` from the offsets alone over the joint design `[T_exit | M | G]`,
+/// shortened by an Armijo search on the pilot's own row objective.
 ///
-/// Returns a [`NonRigidPilot`]: the per-row observed index `eta1` (used by
-/// the cross-block W metric) AND the accepted coefficient step `t·δ` that
-/// produced it, split back into the `[T_exit | M]` location half and the `G`
-/// slope half. `eta1` is `rigid_observed_eta` evaluated at exactly those
-/// coefficients on every row (#3790), so the W metric and the warm start are
-/// one point of the rigid model.
+/// `marginal_index` and `slope` are the rows' values at exactly the returned
+/// coefficients (gam#3790), so the pilot the deviation blocks are judged at and the
+/// warm start are one point of the rigid model. At the offset-only point a uniform
+/// offset would make the deviation bases collapse onto a constant.
 ///
-/// `slope_beta` is the #808 operating-point WARM START for the slope
-/// block's `initial_beta`: on clustered-PC designs the slope block is
-/// EXACTLY W-null at the `g = 0` seed (the slope-channel IRLS weight vanishes
-/// at the null slope), so the inner joint-Newton cannot take its first step
-/// and freezes; seeding the block at the pilot's `g ≈ 0.3` operating point
-/// (where the slope channel carries information and the block is full-rank)
-/// breaks the chicken-and-egg and lets the inner converge to the true data
-/// optimum — preserving the slope estimand rather than dropping/pinning
-/// it. Self-correcting: it is just a warm start, so the converged fit is the
-/// data optimum (zero bias).
-///
-/// `location_beta` is the `[T_exit | M]` half of the SAME joint Newton step
-/// (#2627). It used to be computed, folded into `q_delta` for the η₁ return,
-/// and then dropped on the floor — leaving the time and marginal blocks to
-/// cold-start at β = 0 (the guard-linear baseline `q'(t) ≡ derivative_guard`)
-/// on an objective that is not concave in the joint β, because the effective
-/// row weight `c(g) = √(1 + s(g)²)` couples the slope coefficients
-/// multiplicatively with the location ones. Every ρ-seed's validation fit then
-/// started from the same out-of-basin point and refused, which surfaces as
-/// `solver_started = 0` — the outer ρ-search never begins and the fit measures
-/// none of its own subject. Returning this half costs nothing (it is already
-/// solved for) and is the exact analogue of the #1108 latent-survival repair:
-/// only the STARTING POINT moves. The exact objective, gradient and Hessian
-/// are untouched, so the reported MLE is unchanged.
+/// The coefficients are warm starts, so they move no optimum. The slope half
+/// takes the slope block off `g = 0`, where its curvature vanishes on clustered
+/// designs and the inner solve cannot take a first step (gam#808). The location
+/// half comes from the same step: started at zero instead, the time and
+/// marginal blocks sit outside the basin of an objective that is not jointly
+/// concave (gam#2627).
 pub(crate) fn survival_nonrigid_pilot_eta(
     n: usize,
     location_anchor_design: &DesignMatrix,
@@ -227,43 +137,24 @@ pub(crate) fn survival_nonrigid_pilot_eta(
     let p_loc = location_anchor_design.ncols();
     let p_g = slope_design.ncols();
     let p_joint = p_loc + p_g;
-    if p_joint == 0 {
-        return Ok(NonRigidPilot {
-            eta1: survival_rigid_pilot_eta(
-                n,
-                z_primary,
-                offset_exit,
-                marginal_offset,
-                slope_offset,
-                baseline_slope,
-                probit_scale,
-            ),
-            location_beta: Array1::<f64>::zeros(p_loc),
-            slope_beta: Array1::<f64>::zeros(p_g),
-        });
-    }
     // Starting pilot (offset-only). Decompose into q_exit and slope so the
     // chain rule below can attribute the η₁ Newton step back to each piece.
-    let mut q_exit = Array1::<f64>::zeros(n);
-    let mut slope = Array1::<f64>::zeros(n);
-    let mut eta1 = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        q_exit[i] = offset_exit[i] + marginal_offset[i];
-        slope[i] = baseline_slope + slope_offset[i];
-        eta1[i] = rigid_observed_eta(q_exit[i], slope[i], z_primary[i], probit_scale);
+    let q_exit = offset_exit + marginal_offset;
+    let slope = slope_offset + baseline_slope;
+    let start = |marginal_index, slope| NonRigidPilot {
+        marginal_index,
+        slope,
+        location_beta: Array1::zeros(p_loc),
+        slope_beta: Array1::zeros(p_g),
+    };
+    if p_joint == 0 {
+        return Ok(start(q_exit, slope));
     }
-    // Per-row chain factors and IRLS gradient/Hessian along η₁.
-    //
-    //   η₁ = q·c(g) + s(g)·z   with c(g) = √(1 + s(g)²), s(g) = observed_slope(g)
-    //   ∂η₁/∂q = c(g)
-    //   ∂η₁/∂g = q·c'(g) + s'(g)·z
-    //
-    // The chain factors are the EXACT closed forms from `c_derivatives`
-    // (which returns `(c, c', c'', …)`) and `rigid_observed_slope`
-    // (`s(g) = probit_scale·g`, so `s'(g) = probit_scale`). They weight the
-    // W metric for the pilot IRLS step and are not propagated into a final
-    // coefficient, but the analytic chain is bit-stable and avoids the
-    // step-size/round-off error of a finite difference.
+    let eta1 = Array1::from_shape_fn(n, |i| {
+        rigid_observed_eta(q_exit[i], slope[i], z_primary[i], probit_scale)
+    });
+    // Per-row chain factors and IRLS gradient/Hessian along
+    // `η₁ = q·c(g) + s(g)·z`: `∂η₁/∂q = c(g)`, `∂η₁/∂g = q·c′(g) + s′(g)·z`.
     let mut chain_q = Array1::<f64>::zeros(n);
     let mut chain_g = Array1::<f64>::zeros(n);
     let mut grad_eta1 = Array1::<f64>::zeros(n);
@@ -393,15 +284,10 @@ pub(crate) fn survival_nonrigid_pilot_eta(
     }
     let beta_loc_full = beta_step.slice(s![..p_loc]).to_owned();
     let beta_g_full = beta_step.slice(s![p_loc..]).to_owned();
-    let start = NonRigidPilot {
-        eta1,
-        location_beta: Array1::<f64>::zeros(p_loc),
-        slope_beta: Array1::<f64>::zeros(p_g),
-    };
     if predicted_decrease == 0.0 {
         // The gradient has no component in the Gram's resolved positive
         // eigenspace: δ = 0 and the offset-only start is the pilot.
-        return Ok(start);
+        return Ok(start(q_exit, slope));
     }
     // Step length along δ by Armijo backtracking on the pilot's OWN objective,
     // the η₁-channel row NLL whose η-gradient and η-curvature built the step:
@@ -411,8 +297,8 @@ pub(crate) fn survival_nonrigid_pilot_eta(
     //
     // The pilot is one point of the rigid model, never a per-row edit of η₁:
     // every trial scales the COEFFICIENT step (β = t·δ) and recomputes η₁ from
-    // it, so the returned η₁ (which builds the cross-block W metric) and the
-    // returned warm-start β are the same point. The minimum-norm solve already
+    // it, so the returned index and slope and the returned warm-start β are the
+    // same point. The minimum-norm solve already
     // takes no step along unidentified directions, so the search only shortens
     // a step that is too long along identified ones, as judged by f, not by a
     // cap in η units. δ is a descent direction (f'(0) = −predicted_decrease <
@@ -420,8 +306,7 @@ pub(crate) fn survival_nonrigid_pilot_eta(
     // at the latest when t·δ no longer moves any row's η₁ in binary64, at which
     // point no representable coefficient step improves f and the start is the
     // pilot (stationary to working precision).
-    let objective_at_start =
-        survival_rigid_pilot_row_objective(&start.eta1, sample_weights, event);
+    let objective_at_start = survival_rigid_pilot_row_objective(&eta1, sample_weights, event);
     if !objective_at_start.is_finite() {
         return Err(SurvivalMarginalSlopeError::NumericalFailure {
             reason: format!(
@@ -435,26 +320,15 @@ pub(crate) fn survival_nonrigid_pilot_eta(
     loop {
         let location_beta = &beta_loc_full * step_length;
         let slope_beta = &beta_g_full * step_length;
-        let q_delta = location_anchor_design.apply(&location_beta);
-        let g_delta = slope_design.apply(&slope_beta);
-        let mut trial_eta = Array1::<f64>::zeros(n);
-        let mut moved = false;
-        let mut finite = true;
-        for i in 0..n {
-            let eta = rigid_observed_eta(
-                q_exit[i] + q_delta[i],
-                slope[i] + g_delta[i],
-                z_primary[i],
-                probit_scale,
-            );
-            finite &= eta.is_finite();
-            moved |= eta != start.eta1[i];
-            trial_eta[i] = eta;
+        let marginal_index = &q_exit + &location_anchor_design.apply(&location_beta);
+        let trial_slope = &slope + &slope_design.apply(&slope_beta);
+        let trial_eta = Array1::from_shape_fn(n, |i| {
+            rigid_observed_eta(marginal_index[i], trial_slope[i], z_primary[i], probit_scale)
+        });
+        if trial_eta == eta1 {
+            return Ok(start(q_exit, slope));
         }
-        if !moved {
-            return Ok(start);
-        }
-        if finite {
+        if trial_eta.iter().all(|eta| eta.is_finite()) {
             let objective = survival_rigid_pilot_row_objective(&trial_eta, sample_weights, event);
             if objective
                 <= objective_at_start - opt::constants::ARMIJO_C1 * step_length * predicted_decrease
@@ -462,7 +336,8 @@ pub(crate) fn survival_nonrigid_pilot_eta(
                 // Warm starts (#808 slope, #2627 location): both halves of the
                 // SAME accepted coefficient step that produced `trial_eta`.
                 return Ok(NonRigidPilot {
-                    eta1: trial_eta,
+                    marginal_index,
+                    slope: trial_slope,
                     location_beta,
                     slope_beta,
                 });
@@ -495,16 +370,16 @@ fn survival_rigid_pilot_row_objective(
     total
 }
 
-/// One-step non-rigid pilot output: the per-row η₁ the cross-block W metric
-/// consumes, plus both halves of the accepted joint coefficient step that
-/// produced it (`eta1` is `rigid_observed_eta` at exactly these coefficients).
+/// One-step non-rigid pilot output: each row's exit index `q` and slope `g`, and
+/// both halves of the accepted joint coefficient step they are read at.
 ///
 /// `location_beta` is laid out exactly as the `location_anchor_design` passed
 /// to [`survival_nonrigid_pilot_eta`] — `[time_exit | marginal]` — so the
 /// caller splits it at the time design's column count. Every entry of both
 /// vectors is finite by construction.
 pub(crate) struct NonRigidPilot {
-    pub(crate) eta1: Array1<f64>,
+    pub(crate) marginal_index: Array1<f64>,
+    pub(crate) slope: Array1<f64>,
     pub(crate) location_beta: Array1<f64>,
     pub(crate) slope_beta: Array1<f64>,
 }
@@ -2167,27 +2042,15 @@ mod test_support {
     }
 }
 
-// ── Eval cache ────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-pub(crate) struct RowPrimaryBase {
-    pub(crate) gradient: Array1<f64>,
-    pub(crate) hessian: Array2<f64>,
-}
-
-pub(crate) struct EvalCache {
-    pub(crate) row_bases: Vec<RowPrimaryBase>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
 
     /// Runs the non-rigid pilot on dense designs and checks the #3790
-    /// contract: every returned `eta1[i]` is `rigid_observed_eta` at the
-    /// returned coefficients (no per-row edit of the index), and the returned
-    /// point does not raise the pilot objective above the offset-only start.
+    /// contract: the returned rows are the model at the returned coefficients (no
+    /// per-row edit), and the returned point does not raise the pilot objective
+    /// above the offset-only start.
     /// Returns `(objective at start, objective at the returned pilot)`.
     fn run_pilot_and_check_model_consistency_3790(
         location: Array2<f64>,
@@ -2219,20 +2082,15 @@ mod tests {
         .expect("pilot");
         let q_delta = location_design.apply(&pilot.location_beta);
         let g_delta = slope_dm.apply(&pilot.slope_beta);
-        for i in 0..n {
-            let model_eta =
-                rigid_observed_eta(q0[i] + q_delta[i], g0 + g_delta[i], z[i], probit_scale);
-            assert_eq!(
-                pilot.eta1[i].to_bits(),
-                model_eta.to_bits(),
-                "row {i}: pilot eta1 {} is not the rigid index {} at the returned betas",
-                pilot.eta1[i],
-                model_eta,
-            );
-        }
-        let start_eta = survival_rigid_pilot_eta(n, z, q0, &zeros, &zeros, g0, probit_scale);
-        let f_start = survival_rigid_pilot_row_objective(&start_eta, &weights, event);
-        let f_pilot = survival_rigid_pilot_row_objective(&pilot.eta1, &weights, event);
+        assert_eq!(pilot.marginal_index, q0 + &q_delta);
+        assert_eq!(pilot.slope, &g_delta + g0);
+        let objective = |q: &Array1<f64>, g: &Array1<f64>| {
+            let eta =
+                Array1::from_shape_fn(n, |i| rigid_observed_eta(q[i], g[i], z[i], probit_scale));
+            survival_rigid_pilot_row_objective(&eta, &weights, event)
+        };
+        let f_start = objective(q0, &Array1::from_elem(n, g0));
+        let f_pilot = objective(&pilot.marginal_index, &pilot.slope);
         assert!(
             f_pilot <= f_start,
             "pilot raised its own objective: start {f_start}, pilot {f_pilot}"
@@ -2304,65 +2162,9 @@ mod tests {
         assert!(f_pilot < f_start, "start {f_start}, pilot {f_pilot}");
     }
 
-    /// #1440 cutover oracle: the pilot W-metric chain factors are now the EXACT
-    /// closed forms `∂η₁/∂q = c(g)` and `∂η₁/∂g = q·c'(g) + s'(g)·z`
-    /// (`s'(g) = probit_scale`). They used to be a central finite difference of
-    /// `rigid_observed_eta`; this oracle pins that the analytic substitution agrees
-    /// with that retired FD to ~1e-7 across a grid of (q, g, z, probit_scale), so
-    /// the production FD removal is behaviour-preserving.
-    #[test]
-    fn pilot_chain_factors_match_retired_central_difference() {
-        // The retired finite-difference step (was `h_fd = 1e-7`).
-        let h: f64 = 1.0e-7;
-        let grid_q = [-2.5_f64, -0.4, 0.0, 0.7, 3.1];
-        let grid_g = [-1.8_f64, -0.3, 0.0, 0.9, 2.4];
-        let grid_z = [-1.2_f64, 0.0, 0.5, 2.0];
-        let grid_scale = [0.25_f64, 0.6, 1.0, 1.7];
-
-        let mut max_err_q = 0.0_f64;
-        let mut max_err_g = 0.0_f64;
-        for &probit_scale in &grid_scale {
-            for &q in &grid_q {
-                for &g in &grid_g {
-                    for &z in &grid_z {
-                        // Analytic chain (production path).
-                        let (c, c1, ..) = c_derivatives(g, probit_scale);
-                        let chain_q = c;
-                        let chain_g = q * c1 + probit_scale * z;
-
-                        // Retired central difference of `rigid_observed_eta`.
-                        let fd_q = (rigid_observed_eta(q + h, g, z, probit_scale)
-                            - rigid_observed_eta(q - h, g, z, probit_scale))
-                            / (2.0 * h);
-                        let fd_g = (rigid_observed_eta(q, g + h, z, probit_scale)
-                            - rigid_observed_eta(q, g - h, z, probit_scale))
-                            / (2.0 * h);
-
-                        // Relative comparison (the FD truncation/round-off floor at
-                        // h = 1e-7 is ~1e-7 of the magnitude of the derivative).
-                        let scale_q = chain_q.abs().max(1.0);
-                        let scale_g = chain_g.abs().max(1.0);
-                        max_err_q = max_err_q.max((chain_q - fd_q).abs() / scale_q);
-                        max_err_g = max_err_g.max((chain_g - fd_g).abs() / scale_g);
-                    }
-                }
-            }
-        }
-        assert!(
-            max_err_q < 1.0e-6,
-            "∂η₁/∂q analytic vs retired FD mismatch: max rel err {max_err_q:.3e}"
-        );
-        assert!(
-            max_err_g < 1.0e-6,
-            "∂η₁/∂g analytic vs retired FD mismatch: max rel err {max_err_g:.3e}"
-        );
-    }
-
-    /// Sanity: `c_derivatives` itself is the analytic derivative of
-    /// `rigid_observed_scale` (the `c(g)` the chain reuses), and
-    /// `rigid_observed_slope` is linear in g with slope `probit_scale`. This
-    /// guards the two ingredients the chain depends on, independent of the chain
-    /// assembly above.
+    /// The two ingredients of the pilot's chain factors: `c_derivatives` is the
+    /// derivative of `rigid_observed_scale`, and `rigid_observed_slope` is
+    /// linear with slope `probit_scale`.
     #[test]
     fn c_and_slope_derivatives_match_central_difference() {
         let h: f64 = 1.0e-7;
@@ -2391,20 +2193,11 @@ mod tests {
         }
     }
 
+    /// `quadratic_value` has its own code for a diagonal, a full and a low-rank
+    /// covariance; each must be the sum over that covariance's coefficients.
     #[test]
-    fn covariance_quadratic_primitive_matches_scalar_program_all_forms_932() {
-        use gam_math::jet_scalar::{JetScalar, Order2};
-        use gam_math::nested_dual::JetField;
-
-        const DIM: usize = 5;
-        let values = [0.4, -0.7, 1.1, 0.25, -0.3];
-        let vars: [Order2<DIM>; DIM] =
-            std::array::from_fn(|axis| Order2::variable(values[axis], axis));
-        let inputs = [
-            vars[0].mul(&vars[1]).add(&vars[3]),
-            vars[1].exp().add(&vars[2].scale(0.4)),
-            vars[2].mul(&vars[4]).sub(&vars[0]),
-        ];
+    fn quadratic_value_is_the_coefficient_sum_in_every_form_932() {
+        let inputs = [0.4 * -0.7 + 0.25, (-0.7_f64).exp() + 0.44, 1.1 * -0.3 - 0.4];
         let covariances = [
             MarginalSlopeCovariance::diagonal(Array1::from_vec(vec![1.2, 0.8, 1.5])).unwrap(),
             MarginalSlopeCovariance::full(
@@ -2423,40 +2216,18 @@ mod tests {
         ];
 
         for covariance in &covariances {
-            let direct = Order2::symmetric_quadratic_form(&inputs, covariance);
-            let mut scalar = Order2::constant(0.0);
+            let direct = covariance.quadratic_value(&inputs, |value| *value);
+            let mut sum = 0.0;
             for row in 0..inputs.len() {
-                scalar = scalar.add(
-                    &inputs[row]
-                        .mul(&inputs[row])
-                        .scale(covariance.coefficient(row, row)),
-                );
-                for column in row + 1..inputs.len() {
-                    scalar = scalar.add(
-                        &inputs[row]
-                            .mul(&inputs[column])
-                            .scale(2.0 * covariance.coefficient(row, column)),
-                    );
+                for column in 0..inputs.len() {
+                    sum += covariance.coefficient(row, column) * inputs[row] * inputs[column];
                 }
             }
-            let tolerance = 2.0e-13;
-            let close = |actual: f64, expected: f64| {
-                assert!(
-                    (actual - expected).abs()
-                        <= tolerance * actual.abs().max(expected.abs()).max(1.0),
-                    "quadratic primitive mismatch: direct={actual:+.16e}, scalar={expected:+.16e}"
-                );
-            };
-            close(direct.value(), scalar.value());
-            for primary_a in 0..DIM {
-                close(direct.g()[primary_a], scalar.g()[primary_a]);
-                for primary_b in 0..DIM {
-                    close(
-                        direct.h()[primary_a][primary_b],
-                        scalar.h()[primary_a][primary_b],
-                    );
-                }
-            }
+            assert!(
+                (direct - sum).abs() <= 2.0e-13 * sum.abs().max(1.0),
+                "{:?} form: {direct:+.16e} against {sum:+.16e}",
+                covariance.shape(),
+            );
         }
     }
 

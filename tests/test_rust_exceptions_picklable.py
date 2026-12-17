@@ -1,80 +1,34 @@
+"""An engine exception crosses a process boundary: its class is importable (#773)."""
+
 import pickle
 from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
+pytest.importorskip("gamfit._rust")
 
-def _rust_module():
-    try:
-        from gamfit._binding import rust_module
+from gamfit import errors
 
-        return rust_module()
-    except Exception as exc:
-        if exc.__class__.__name__ == "RustExtensionUnavailableError":
-            pytest.skip(str(exc))
-        raise
-
-
-def _rust_exception_instance(name):
-    rust = _rust_module()
-    cls = getattr(rust, name)
-    return cls(f"{name} payload")
+CLASSES = [
+    getattr(errors, name)
+    for name in errors.__all__
+    if issubclass(getattr(errors, name), errors.GamfitError)
+]
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "GamfitError",
-        "FormulaError",
-        "DataError",
-        "ConvergenceError",
-        "NotFittedError",
-        "InternalError",
-        "InvalidInputError",
-        "IntegrationError",
-        "FitConvergenceError",
-        "InnerModeConvergenceError",
-        "FitSeedError",
-        "FitInvariantError",
-        "FitInputError",
-        "FitNumericalError",
-    ],
-)
-def test_rust_exception_classes_are_importably_picklable(name):
-    rust = _rust_module()
-    cls = getattr(rust, name)
+def _raise(cls):
+    raise cls("payload")
 
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_a_class_and_its_instances_survive_pickling(cls):
     assert cls.__module__ == "gamfit._rust"
     assert pickle.loads(pickle.dumps(cls)) is cls
+    restored = pickle.loads(pickle.dumps(cls("payload")))
+    assert type(restored) is cls and restored.args == ("payload",)
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "InvalidInputError",
-        "IntegrationError",
-        "ConvergenceError",
-        "NotFittedError",
-        "FitSeedError",
-    ],
-)
-def test_rust_exception_instances_are_importably_picklable(name):
-    rust = _rust_module()
-    cls = getattr(rust, name)
-    original = cls(f"{name} payload")
-
-    restored = pickle.loads(pickle.dumps(original))
-
-    assert type(restored) is cls
-    assert restored.args == original.args
-
-
-def test_rust_exception_instance_crosses_process_pool_boundary():
-    rust = _rust_module()
-    cls = getattr(rust, "IntegrationError")
-
+def test_an_exception_raised_in_a_worker_process_reaches_the_caller():
     with ProcessPoolExecutor(max_workers=1) as pool:
-        restored = pool.submit(_rust_exception_instance, "IntegrationError").result(timeout=10)
-
-    assert type(restored) is cls
-    assert restored.args == ("IntegrationError payload",)
+        with pytest.raises(errors.ConvergenceError, match="payload"):
+            pool.submit(_raise, errors.ConvergenceError).result(timeout=60)

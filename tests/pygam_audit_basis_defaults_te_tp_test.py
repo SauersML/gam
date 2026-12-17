@@ -33,7 +33,7 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit.errors import InvalidConfigurationError
+from gamfit.errors import FormulaError
 
 BIKE_CSV = pathlib.Path(__file__).resolve().parents[1] / "bench" / "datasets" / "bike_sharing_torus.csv"
 
@@ -91,7 +91,7 @@ def test_thin_plate_smooth_refuses_a_bulk_flattened_by_an_outlier() -> None:
     x = rng.uniform(0.0, 1.0, n)
     y = np.sin(2 * np.pi * x) + rng.normal(0.0, 0.2, n)
     x[0] = 1.0e6
-    with pytest.raises(InvalidConfigurationError) as caught:
+    with pytest.raises(FormulaError) as caught:
         gamfit.fit({"x": x, "y": y}, "y ~ s(x, bs=tps)")
     message = str(caught.value)
     assert "cannot resolve the bulk of its data" in message

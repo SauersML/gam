@@ -48,6 +48,8 @@
 //! [`BASE_CHUNK`] strictly less than the length. This makes the tree shape a
 //! pure, stable function of length and keeps it balanced.
 
+use std::convert::Infallible;
+
 /// Base-case block size for the pairwise tree.
 ///
 /// Runs of at most this many elements are summed sequentially (left to right);
@@ -310,10 +312,7 @@ where
     B: Fn(core::ops::Range<usize>) -> T + Sync,
     F: Fn(T, T) -> T + Sync,
 {
-    if n == 0 {
-        return None;
-    }
-    Some(par_block_fold_range(0, n, BASE_CHUNK, &base, &combine))
+    par_deterministic_block_fold_by_work(n, 1, base, combine)
 }
 
 /// Fallible variant of [`par_deterministic_block_fold`]: `base` and `combine`
@@ -334,10 +333,7 @@ where
     B: Fn(core::ops::Range<usize>) -> Result<T, E> + Sync,
     F: Fn(T, T) -> Result<T, E> + Sync,
 {
-    if n == 0 {
-        return Ok(None);
-    }
-    par_try_block_fold_range(0, n, BASE_CHUNK, &base, &combine).map(Some)
+    par_deterministic_try_block_fold_by_work(n, 1, base, combine)
 }
 
 /// [`par_deterministic_block_fold`] over indices that each carry `rows_per_index`
@@ -361,11 +357,13 @@ where
     B: Fn(core::ops::Range<usize>) -> T + Sync,
     F: Fn(T, T) -> T + Sync,
 {
-    if n == 0 {
-        return None;
-    }
-    let leaf = leaf_indices_for_work(rows_per_index);
-    Some(par_block_fold_range(0, n, leaf, &base, &combine))
+    let Ok(folded) = par_deterministic_try_block_fold_by_work(
+        n,
+        rows_per_index,
+        |range| Ok::<T, Infallible>(base(range)),
+        |left, right| Ok(combine(left, right)),
+    );
+    folded
 }
 
 /// Fallible variant of [`par_deterministic_block_fold_by_work`], on the same tree as
@@ -382,14 +380,46 @@ where
     B: Fn(core::ops::Range<usize>) -> Result<T, E> + Sync,
     F: Fn(T, T) -> Result<T, E> + Sync,
 {
+    try_block_fold::<true, _, _, _, _>(n, rows_per_index, &base, &combine)
+}
+
+/// [`par_deterministic_try_block_fold_by_work`] on the calling thread alone: the
+/// same words, with one leaf in memory and one partial per level of the tree.
+pub fn deterministic_try_block_fold_by_work<T, E, B, F>(
+    n: usize,
+    rows_per_index: usize,
+    base: B,
+    combine: F,
+) -> Result<Option<T>, E>
+where
+    T: Send,
+    E: Send,
+    B: Fn(core::ops::Range<usize>) -> Result<T, E> + Sync,
+    F: Fn(T, T) -> Result<T, E> + Sync,
+{
+    try_block_fold::<false, _, _, _, _>(n, rows_per_index, &base, &combine)
+}
+
+fn try_block_fold<const PARALLEL: bool, T, E, B, F>(
+    n: usize,
+    rows_per_index: usize,
+    base: &B,
+    combine: &F,
+) -> Result<Option<T>, E>
+where
+    T: Send,
+    E: Send,
+    B: Fn(core::ops::Range<usize>) -> Result<T, E> + Sync,
+    F: Fn(T, T) -> Result<T, E> + Sync,
+{
     if n == 0 {
         return Ok(None);
     }
     let leaf = leaf_indices_for_work(rows_per_index);
-    par_try_block_fold_range(0, n, leaf, &base, &combine).map(Some)
+    try_block_fold_range::<PARALLEL, _, _, _, _>(0, n, leaf, base, combine).map(Some)
 }
 
-fn par_try_block_fold_range<T, E, B, F>(
+fn try_block_fold_range<const PARALLEL: bool, T, E, B, F>(
     lo: usize,
     hi: usize,
     leaf: usize,
@@ -407,33 +437,14 @@ where
         return fold_leaf(base, lo..hi);
     }
     let mid = lo + left_split_over_leaves(len, leaf);
-    let (left, right) = gam_runtime::parallel::fan_out(|| {
-        rayon::join(
-            || par_try_block_fold_range(lo, mid, leaf, base, combine),
-            || par_try_block_fold_range(mid, hi, leaf, base, combine),
-        )
-    });
+    let left = || try_block_fold_range::<PARALLEL, T, E, B, F>(lo, mid, leaf, base, combine);
+    let right = || try_block_fold_range::<PARALLEL, T, E, B, F>(mid, hi, leaf, base, combine);
+    let (left, right) = if PARALLEL {
+        gam_runtime::parallel::fan_out(|| rayon::join(left, right))
+    } else {
+        (left(), right())
+    };
     combine_pair(combine, left?, right?)
-}
-
-fn par_block_fold_range<T, B, F>(lo: usize, hi: usize, leaf: usize, base: &B, combine: &F) -> T
-where
-    T: Send,
-    B: Fn(core::ops::Range<usize>) -> T + Sync,
-    F: Fn(T, T) -> T + Sync,
-{
-    let len = hi - lo;
-    if len <= leaf {
-        return fold_leaf(base, lo..hi);
-    }
-    let mid = lo + left_split_over_leaves(len, leaf);
-    let (left, right) = gam_runtime::parallel::fan_out(|| {
-        rayon::join(
-            || par_block_fold_range(lo, mid, leaf, base, combine),
-            || par_block_fold_range(mid, hi, leaf, base, combine),
-        )
-    });
-    combine_pair(combine, left, right)
 }
 
 #[cfg(test)]
@@ -708,27 +719,25 @@ mod tests {
         assert_eq!(left_split_over_leaves(BASE_CHUNK + 1, BASE_CHUNK), left_split(BASE_CHUNK + 1));
     }
 
-    /// The by-work fold at one row per index builds the unweighted fold's tree, so every
-    /// row-indexed consumer keeps its bits.
+    /// The sequential walk gives the parallel fold's words, and stops at an error.
     #[test]
-    fn the_by_work_fold_at_one_row_per_index_is_the_unweighted_fold_979() {
-        let n = 5 * BASE_CHUNK + 7;
-        let base = |range: core::ops::Range<usize>| -> f64 {
-            range.map(|i| ((i as f64) * 0.317).sin() / (1.0 + i as f64)).sum()
+    fn the_sequential_fold_walks_the_parallel_tree() {
+        let (n, rows_per_index) = (77, 50);
+        let base = |range: core::ops::Range<usize>| -> Result<f64, usize> {
+            Ok(range.map(|i| ((i as f64) * 0.317).sin() / (1.0 + i as f64)).sum())
         };
-        let unweighted = par_deterministic_block_fold(n, base, |a, b| a + b).expect("n > 0");
-        let by_work =
-            par_deterministic_block_fold_by_work(n, 1, base, |a, b| a + b).expect("n > 0");
-        assert_eq!(by_work.to_bits(), unweighted.to_bits());
-        let fallible = par_deterministic_try_block_fold_by_work(
+        let join = |a: f64, b: f64| Ok(a * 1.000_1 + b);
+        let parallel = par_deterministic_try_block_fold_by_work(n, rows_per_index, base, join);
+        let sequential = deterministic_try_block_fold_by_work(n, rows_per_index, base, join);
+        assert!(parallel.expect("parallel fold").is_some());
+        assert_eq!(parallel, sequential);
+        let refused = deterministic_try_block_fold_by_work(
             n,
-            1,
-            |range| Ok::<f64, String>(base(range)),
-            |a, b| Ok(a + b),
-        )
-        .expect("no error")
-        .expect("n > 0");
-        assert_eq!(fallible.to_bits(), unweighted.to_bits());
+            rows_per_index,
+            |range| if range.contains(&40) { Err(range.start) } else { base(range) },
+            join,
+        );
+        assert_eq!(refused, Err(40));
     }
 
     /// A fold over a few heavy indices splits on the work it declares, and its result is

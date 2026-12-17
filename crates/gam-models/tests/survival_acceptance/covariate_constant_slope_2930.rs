@@ -15,6 +15,7 @@ use gam_solve::estimate::outer_eval_capture::{
     OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
 };
 use gam_solve::model_types::{CurvatureAdmissibility, CurvatureEvidence};
+use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use ndarray::Array1;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -43,20 +44,6 @@ fn next_gaussian(state: &mut u64) -> f64 {
     let u1 = next_unit(state).max(f64::MIN_POSITIVE);
     let u2 = next_unit(state);
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// Standard-normal quantile by bisection on `Φ`, independent of the crate.
-fn normal_quantile(p: f64) -> f64 {
-    let (mut low, mut high) = (-12.0_f64, 12.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if normal_cdf(mid) < p {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 /// Event time from `Φ(−η(T)) = u` with the closed-form Gaussian lowering

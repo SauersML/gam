@@ -14,7 +14,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 # An example whose measured cost is legitimate but too large for the default job is
 # marked slow, beside its measurement, and runs where slow tests are scheduled.
 SLOW_EXAMPLES = {
-    # 42.3 s end to end on acn112 at RAYON_NUM_THREADS=4 against the 60 s cap below.
+    # 42.3 s end to end on a cluster node at RAYON_NUM_THREADS=4 against the 60 s cap below.
     # 31.28 s of it is the torus te(k=[20, 20]) candidate: p = 400 dense
     # factorizations at 3.9 s per outer iteration, the p³ cost of Torus()'s default
     # basis (the cylinder at p = 160 runs 0.24 s per iteration, and (400/160)³ = 15.6).

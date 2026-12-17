@@ -14,10 +14,11 @@
 //!   REML/LAML smoothing-parameter posterior covariance `V_ρ` (inverse outer
 //!   Hessian on its identified subspace) through the IFT Jacobian
 //!   `J = dβ̂/dρ`, and `s` is the coefficient-covariance ownership scale
-//!   (`V_β = s·H⁻¹`; `s = φ̂` for a profiled Gaussian, 1 for fixed-scale
-//!   families). The formula is family-generic: `X'WX` is the PIRLS working
-//!   Gram at the mode and `C` is computed from the same outer Hessian for any
-//!   number of smoothing parameters.
+//!   (`V_β = s·H⁻¹`; `s = φ̂` for a profiled Gaussian, 1 for every other
+//!   likelihood, survival included). The formula is family-generic: `X'WX` is
+//!   the curvature of the negative log-likelihood at the mode and `C` is
+//!   computed from the same outer Hessian for any number of smoothing
+//!   parameters.
 //!
 //! `p_scale` counts an estimated dispersion parameter (one for a profiled
 //! Gaussian σ², an estimated Gamma shape, Beta φ, Tweedie φ or negative-binomial
@@ -25,10 +26,9 @@
 //! `2·(edf + 1)` for scale-estimated families.
 
 use crate::estimate::{EstimationError, UnifiedFitResult};
-use crate::model_types::SmoothingCorrectionMethod;
-use gam_problem::types::{
-    GlmLikelihoodSpec, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
-};
+use crate::model_types::reduced_covariance;
+use gam_problem::types::{LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily};
+use gam_problem::{InverseLink, StandardLink};
 use ndarray::ArrayView2;
 
 /// Effective-degrees-of-freedom pair: the conditional `tr(F)` and the
@@ -48,36 +48,26 @@ pub struct CorrectedEdf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorrectedEdfUnavailable {
     MissingWeightedGram,
-    WeightedGramWithoutSavedFrameForm,
     MissingSmoothingCorrection,
-    MissingCovarianceScale,
-    MissingMethodProvenance,
+    LikelihoodNotConcave,
 }
 
 impl CorrectedEdfUnavailable {
-    /// Human-readable statement of which retained fit artifact is missing.
+    /// Human-readable statement of what the correction lacks.
     pub const fn describe(self) -> &'static str {
         match self {
             Self::MissingWeightedGram => {
                 "the fit retained no weighted Gram X'WX, so the smoothing-parameter \
                  uncertainty correction tr(X'WX·C) cannot be formed"
             }
-            Self::WeightedGramWithoutSavedFrameForm => {
-                "the fit's weighted Gram X'WX lives in a rectangular coefficient gauge's \
-                 active frame and has no unique saved-frame form to pair with the \
-                 saved-frame smoothing correction C"
-            }
             Self::MissingSmoothingCorrection => {
                 "the fit retained no first-order smoothing-parameter covariance \
                  correction C = J·V_rho·J'"
             }
-            Self::MissingCovarianceScale => {
-                "the fit has no engine-level likelihood family, so the \
-                 coefficient-covariance scale of the correction is undefined"
-            }
-            Self::MissingMethodProvenance => {
-                "the retained smoothing correction is not the first-order \
-                 identified-subspace correction the corrected AIC is defined from"
+            Self::LikelihoodNotConcave => {
+                "the log-likelihood is not concave in the directions in which the \
+                 smoothing parameters move the coefficients, so tr(X'WX·C) is negative \
+                 and counts no degrees of freedom"
             }
         }
     }
@@ -114,24 +104,33 @@ pub struct InformationCriteria {
 /// The correction term is `tr(X'WX · C) / s`, where `C` is the retained
 /// coefficient-covariance correction and `s` is the coefficient-covariance
 /// ownership scale (`V_beta = s H⁻¹`). The engine stores the genuine
-/// symmetric-PSD weighted Gram `X'WX = H − S(λ)` directly on the fit
-/// ([`UnifiedFitResult::saved_frame_weighted_gram`], issue #1027; read in the
-/// saved frame of `C`, gam#3346) — pairing it with
-/// `C` makes the correction the nonnegative `tr(A½ B A½)` it is defined to
+/// symmetric-PSD weighted Gram `X'WX = H − S(λ)` directly on the fit (issue
+/// #1027) — pairing it with `C` in the coordinates it is stored in makes the
+/// correction the nonnegative `tr(A½ B A½)` it is defined to
 /// be, instead of the indefinite `H·F`
 /// reconstruction (where the stored `H` need not satisfy `H·F = X'WX`) that
 /// drove the corrected EDF below the conditional EDF.
 ///
-/// Missing artifacts or method provenance produce `corrected=None` with a
-/// typed reason (`weighted_gram` carries the caller's reason the Gram is
-/// unavailable); malformed present inputs are errors.
+/// `recorded_trace` is `tr(X'WX · C)` where the fit took it itself
+/// ([`FitArtifacts::criterion_correction_trace`](crate::model_types::FitArtifacts)), with a
+/// curvature that is never negative.
+///
+/// The curvature of a likelihood that is not log-concave, such as a survival
+/// likelihood with late entry, can be indefinite. A negative trace is then no
+/// number of degrees of freedom. Where the likelihood is `always_concave`, or the
+/// fit took the trace itself, only a wrong Gram gives one.
+///
+/// Missing artifacts and a negative trace of a likelihood that need not be
+/// concave produce `corrected=None` with a typed reason; malformed present
+/// inputs are errors.
 pub fn corrected_edf(
     edf_conditional: f64,
-    weighted_gram: Result<ArrayView2<'_, f64>, CorrectedEdfUnavailable>,
+    recorded_trace: Option<f64>,
+    weighted_gram: Option<ArrayView2<'_, f64>>,
     smoothing_correction: Option<ArrayView2<'_, f64>>,
-    covariance_scale: Option<f64>,
+    covariance_scale: f64,
     smoothing_dimension: usize,
-    method_certified_exact: bool,
+    always_concave: bool,
 ) -> Result<CorrectedEdf, EstimationError> {
     if !edf_conditional.is_finite() || edf_conditional < 0.0 {
         return Err(EstimationError::InvalidInput(format!(
@@ -152,20 +151,27 @@ pub fn corrected_edf(
             unavailable_reason: Some(reason),
         })
     };
-    if !method_certified_exact {
-        return unavailable(CorrectedEdfUnavailable::MissingMethodProvenance);
+    let extra = match recorded_trace {
+        Some(trace) => trace / covariance_scale,
+        None => {
+            let Some(xwx) = weighted_gram else {
+                return unavailable(CorrectedEdfUnavailable::MissingWeightedGram);
+            };
+            let Some(correction) = smoothing_correction else {
+                return unavailable(CorrectedEdfUnavailable::MissingSmoothingCorrection);
+            };
+            wps_correction_term(xwx, correction, covariance_scale)?
+        }
+    };
+    if extra < 0.0 {
+        if always_concave || recorded_trace.is_some() {
+            return Err(EstimationError::InvalidInput(format!(
+                "the WPS correction is negative ({extra}) although the curvature it is taken with \
+                 cannot be, so its weighted Gram is not X'WX"
+            )));
+        }
+        return unavailable(CorrectedEdfUnavailable::LikelihoodNotConcave);
     }
-    let xwx = match weighted_gram {
-        Ok(xwx) => xwx,
-        Err(reason) => return unavailable(reason),
-    };
-    let Some(correction) = smoothing_correction else {
-        return unavailable(CorrectedEdfUnavailable::MissingSmoothingCorrection);
-    };
-    let Some(scale) = covariance_scale else {
-        return unavailable(CorrectedEdfUnavailable::MissingCovarianceScale);
-    };
-    let extra = wps_correction_term(xwx, correction, scale)?;
     let corrected = edf_conditional + extra;
     if !corrected.is_finite() {
         return Err(EstimationError::InvalidInput(
@@ -179,9 +185,9 @@ pub fn corrected_edf(
     })
 }
 
-/// `tr(X'WX · C) / s` with `X'WX` and `C` PSD and `s` the explicit
-/// coefficient-covariance scale.
-fn wps_correction_term(
+/// `tr(X'WX · C) / s` with `s` the explicit coefficient-covariance scale. It is negative only
+/// where one of the two is not PSD: a sign that rounding can account for reads as zero.
+pub fn wps_correction_term(
     xwx: ArrayView2<'_, f64>,
     corr: ArrayView2<'_, f64>,
     covariance_scale: f64,
@@ -215,7 +221,7 @@ fn wps_correction_term(
             normalized_terms.push((xwx[[i, j]] / max_x) * (corr[[j, i]] / max_c));
         }
     }
-    let mut normalized =
+    let normalized =
         crate::pirls::stable_finite_signed_sum(&normalized_terms, "WPS normalized trace")?;
     let absolute_sum: f64 = normalized_terms.iter().map(|value| value.abs()).sum();
     // `stable_finite_signed_sum` is Neumaier-compensated, so its forward error
@@ -224,26 +230,17 @@ fn wps_correction_term(
     // chosen to defeat it, and was `k²/5` too wide (4000× at k = 100). Each
     // term above costs three roundings to build — two divisions and a multiply.
     //
-    // Widening does not make a valid input safer: `X'WX` and `C` are PSD, so
+    // Widening does not make a valid input safer: where `X'WX` and `C` are PSD,
     // `tr(X'WX·C) ≥ 0` exactly, and the computed value therefore cannot fall
     // below `-roundoff` for any admissible input. All the extra width did was
-    // suppress the report below when one of the two is genuinely indefinite,
+    // suppress the caller's report when one of the two is genuinely indefinite,
     // silently returning a zero correction in place of an error.
     let roundoff = gam_linalg::roundoff::compensated_band(3, absolute_sum);
-    if normalized < 0.0 {
-        if normalized >= -roundoff {
-            normalized = 0.0;
-        } else {
-            return Err(EstimationError::InvalidInput(format!(
-                "WPS PSD trace is negative beyond roundoff: normalized={normalized}, bound={roundoff}"
-            )));
-        }
-    }
-    if normalized == 0.0 {
+    if normalized == 0.0 || (normalized < 0.0 && normalized >= -roundoff) {
         return Ok(0.0);
     }
-    let log_value = normalized.ln() + max_x.ln() + max_c.ln() - covariance_scale.ln();
-    let value = log_value.exp();
+    let log_value = normalized.abs().ln() + max_x.ln() + max_c.ln() - covariance_scale.ln();
+    let value = log_value.exp().copysign(normalized);
     if value.is_finite() {
         Ok(value)
     } else {
@@ -321,14 +318,9 @@ pub fn information_criteria_from_parts(
 /// Conditional and WPS-corrected AIC of a converged fit at the supplied
 /// normalized log-likelihood.
 ///
-/// The correction is read from the RETAINED first-order pair
-/// ([`UnifiedFitResult::smoothing_correction_first_order`]), not the fit's
-/// primary `smoothing_correction()`: the optimizer's auto-selector escalates the
-/// primary pair to a cubature upgrade exactly when smoothing-parameter
-/// uncertainty is large enough to matter, and a cubature correction is a named
-/// approximation outside the exact channel. The first-order IFT correction on
-/// the identified outer-Hessian subspace is always computed before that decision
-/// and retained alongside any upgrade (#946).
+/// The correction is the first-order one on the identified subspace of the outer Hessian
+/// ([`UnifiedFitResult::smoothing_correction_first_order`]), which the corrected degrees of
+/// freedom are derived for, and not an average over the smoothing parameters (#946).
 pub fn information_criteria(
     fit: &UnifiedFitResult,
     log_likelihood: f64,
@@ -343,41 +335,32 @@ pub fn information_criteria(
             "information criteria require a retained conditional EDF".into(),
         )
     })?;
-    // A scale contract with no scalar dispersion (Royston-Parmar survival) is
-    // still a full likelihood with a conditional EDF, so its conditional AIC is
-    // defined; only the WPS correction, which needs a coefficient-covariance
-    // scale, is unavailable (gam#3297).
-    let covariance_scale = fit
-        .scalar_dispersion_phi()?
-        .map(|phi| {
-            GlmLikelihoodSpec {
-                spec: spec.clone(),
-                scale: fit.likelihood_scale,
-            }
-            .coefficient_covariance_scale(phi)
-            .map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "information-criteria coefficient covariance scale: {error}"
-                ))
-            })
+    // The Gram stays in the active coordinates of the fit's gauge. The correction is a
+    // lift from them, so it has a form there even where the Gram has none in the saved
+    // coefficients.
+    let correction = fit
+        .smoothing_correction_first_order()
+        .map(|correction| match fit.geometry.as_ref() {
+            Some(geometry) => reduced_covariance(&geometry.coefficient_gauge, correction),
+            None => Ok(correction.clone()),
         })
         .transpose()?;
-    let method_certified_exact = matches!(
-        fit.smoothing_correction_method_first_order(),
-        Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. })
-    );
-    let weighted_gram = fit.saved_frame_weighted_gram();
     let edf = corrected_edf(
         edf_conditional,
-        match &weighted_gram {
-            Ok(Some(gram)) => Ok(gram.view()),
-            Ok(None) => Err(CorrectedEdfUnavailable::MissingWeightedGram),
-            Err(_) => Err(CorrectedEdfUnavailable::WeightedGramWithoutSavedFrameForm),
-        },
-        fit.smoothing_correction_first_order().map(|c| c.view()),
-        covariance_scale,
+        fit.artifacts.criterion_correction_trace,
+        fit.inference
+            .as_ref()
+            .and_then(|inference| inference.weighted_gram.as_ref())
+            .map(|gram| gram.view()),
+        correction.as_ref().map(|correction| correction.view()),
+        fit.coefficient_covariance_scale()?,
         fit.log_lambdas.len(),
-        method_certified_exact,
+        matches!(
+            (&spec.response, &spec.link),
+            (ResponseFamily::Gaussian, InverseLink::Standard(StandardLink::Identity))
+                | (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit))
+                | (ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log))
+        ),
     )?;
     let scale_dof = scale_parameter_count(spec, &fit.likelihood_scale);
     information_criteria_from_parts(log_likelihood, edf, scale_dof)
@@ -393,7 +376,7 @@ mod tests {
         // X'WX = I, s = 2 → correction is tr(corr)/s.
         let xwx = Array2::<f64>::eye(3);
         let corr = array![[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 6.0]];
-        let edf = corrected_edf(3.0, Ok(xwx.view()), Some(corr.view()), Some(2.0), 1, true)
+        let edf = corrected_edf(3.0, None, Some(xwx.view()), Some(corr.view()), 2.0, 1, true)
             .expect("corrected EDF");
         // tr(corr)/s = (2+4+6)/2 = 6, so corrected = 3 + 6 = 9, ρ-df = 6.
         assert_eq!(edf.corrected, Some(9.0));
@@ -403,15 +386,7 @@ mod tests {
 
     #[test]
     fn corrected_edf_reports_unavailable_without_inputs() {
-        let edf = corrected_edf(
-            5.5,
-            Err(CorrectedEdfUnavailable::MissingWeightedGram),
-            None,
-            Some(1.0),
-            1,
-            true,
-        )
-        .expect("availability result");
+        let edf = corrected_edf(5.5, None, None, None, 1.0, 1, true).expect("availability result");
         assert_eq!(edf.conditional, 5.5);
         assert_eq!(edf.corrected, None);
         assert_eq!(edf.rho_uncertainty_df(), None);
@@ -419,6 +394,40 @@ mod tests {
             edf.unavailable_reason,
             Some(CorrectedEdfUnavailable::MissingWeightedGram)
         );
+    }
+
+    /// The correction exists where the smoothing parameters move the coefficients along
+    /// positive curvature, and not where they move them along negative curvature. A concave
+    /// likelihood has no negative curvature, so there its Gram is wrong.
+    #[test]
+    fn an_indefinite_curvature_has_a_correction_only_where_the_trace_is_one() {
+        let curvature = array![[3.0, 0.0], [0.0, -1.0]];
+        let moved = |first: f64, second: f64, concave: bool| {
+            let correction = array![[first, 0.0], [0.0, second]];
+            corrected_edf(2.0, None, Some(curvature.view()), Some(correction.view()), 1.0, 1, concave)
+        };
+        let edf = moved(0.5, 0.25, false).expect("a positive trace");
+        assert!((edf.corrected.expect("a correction") - 3.25).abs() < 1e-14);
+        let error = moved(0.0, 0.5, true).expect_err("a wrong Gram");
+        assert!(error.to_string().contains("Gram is not X'WX"), "{error}");
+        let edf = moved(0.0, 0.5, false).expect("no correction, and no error");
+        assert_eq!(edf.corrected, None);
+        assert_eq!(edf.unavailable_reason, Some(CorrectedEdfUnavailable::LikelihoodNotConcave));
+        // A trace that the fit took itself has a curvature that is never negative.
+        assert!(corrected_edf(2.0, Some(-0.1), None, None, 1.0, 1, false).is_err());
+    }
+
+    /// A gauge that lifts two coordinates into three coefficients: the correction it
+    /// lifted comes back, so its trace against the Gram of the two is defined.
+    #[test]
+    fn a_lifted_correction_is_read_in_the_coordinates_of_the_gram() {
+        let lift = array![[1.0, 0.0], [0.6, 0.3], [-0.2, 0.8]];
+        let gauge = gam_problem::gauge::Gauge::from_t(lift, &[3], &[2]);
+        let active = array![[2.0, 0.5], [0.5, 1.0]];
+        let read = reduced_covariance(&gauge, &gauge.lift_covariance(&active)).expect("a lift");
+        for (read, active) in read.iter().zip(&active) {
+            assert!((read - active).abs() < 1e-13, "{read} against {active}");
+        }
     }
 
     #[test]

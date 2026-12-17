@@ -78,7 +78,7 @@ const LOWER: [Reference; 2] = [
 ];
 
 /// Every value is a sum of log terms no larger than `|b·ln(1 − u)| ≈ 836`, each
-/// carrying a few ulps (statrs `ln_beta`, the ascending series, `softplus`, the
+/// carrying a few ulps (the Stirling gaps, the ascending series, `softplus`, the
 /// polygamma stack behind `E Z` and `s`), so the relative error stays below
 /// `836 · 64 · ε ≈ 1.2e-11` of the largest term and far below that of these
 /// results; `1e-12` leaves the measured agreement room while failing any wrong
@@ -232,6 +232,29 @@ fn saturated_eta_score_matches_a_central_difference_of_its_value_2902() {
                 assert_relative_eq!(
                     centre.eta_score,
                     finite_difference,
+                    max_relative = 1.0e-6,
+                    epsilon = 1.0e-9
+                );
+            }
+        }
+    }
+}
+
+/// The observed information of a row is the derivative of its score, also where `μ′` and
+/// `1 − μ` are both zero in `f64`. The ratio of the two gave NaN there and ended the fit.
+#[test]
+fn the_information_is_the_derivative_of_the_score_in_both_tails() {
+    let sas = InverseLink::Sas(SasLinkState { epsilon: 0.3, log_delta: 0.25, delta: 0.25_f64.exp() });
+    for link in [beta_logistic(0.55, 0.6), beta_logistic(-0.55, 0.6), sas] {
+        for y in [0.0, 0.25, 1.0] {
+            for eta in [-764.0_f64, -60.0, -4.0, 0.42, 15.0, 60.0, 764.0] {
+                let h = 1.0e-5 * eta.abs().max(1.0);
+                let score = |at: f64| row(&link, y, at).expect("a representable row").eta_score;
+                let [information, ..] =
+                    bernoulli_observed_information_jet(&link, eta, y, 1.0, 1.0).expect("a jet");
+                assert_relative_eq!(
+                    information,
+                    (score(eta + h) - score(eta - h)) / (2.0 * h),
                     max_relative = 1.0e-6,
                     epsilon = 1.0e-9
                 );

@@ -1,155 +1,88 @@
-# CLI reference
-
-The Rust binary is `gam`. It reads CSV or Parquet inputs and writes saved
-model blobs, prediction CSVs, posterior draws, generated responses, or HTML
-reports.
+# Command line
 
 ```bash
-gam --help
+curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
 ```
+
+`gam` reads CSV and Parquet files with a header row.
+
+```bash
+gam fit train.csv 'y ~ s(x) + group(site)' --out model.gam
+gam summary model.gam
+gam predict model.gam new.csv --out predictions.csv --uncertainty
+gam report model.gam train.csv report.html
+```
+
+Put the formula in single quotes. A saved model also loads in Python with
+`gamfit.load`.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
 | `gam fit DATA FORMULA --out MODEL` | Fit and save a model. |
-| `gam predict MODEL NEW_DATA --out PREDICTIONS.csv` | Predict from a saved model. |
-| `gam diagnose MODEL DATA` | Compute approximate leave-one-out diagnostics. |
-| `gam partial-effect MODEL --term TERM [--out effect.csv]` | One term's partial effect with pointwise and simultaneous bands; see [partial-effects.md](partial-effects.md#cli). |
-| `gam sample MODEL DATA [--out posterior.csv]` | Draw posterior coefficients. |
-| `gam generate MODEL DATA [--out generated.csv]` | Draw synthetic responses from a fitted model. |
-| `gam summary MODEL` | Print the model's text summary (the same text as `print(model.summary())`). |
-| `gam compare MODEL... [--names NAME...]` | Rank saved models on the smoothing-corrected AIC and print the comparison as JSON (the document `gamfit.compare_models` returns). |
-| `gam report MODEL [DATA] [OUT]` | Write a self-contained HTML report. |
-| `gam transformation-score MODEL DATA [--out scores.csv]` | Evaluate a fitted conditional transformation model at observed responses. |
+| `gam summary MODEL` | Print the terms and their p-values. |
+| `gam predict MODEL NEW --out FILE` | Predict for new rows. |
+| `gam report MODEL [DATA] [OUT]` | Write an HTML report. |
+| `gam partial-effect MODEL --term TERM` | One term's curve and bands. |
+| `gam residuals MODEL DATA` | Residuals for each row. |
+| `gam diagnose MODEL DATA` | Approximate leave-one-out diagnostics. |
+| `gam compare MODEL MODEL...` | Rank models by corrected AIC. |
+| `gam sample MODEL DATA` | Draw coefficients from the posterior. |
+| `gam generate MODEL DATA` | Draw simulated responses. |
+| `gam transformation-score MODEL DATA` | Standard-normal scores from a `--family transformation-normal` model. |
+| `gam fit-events` | Fit and forecast [event histories](event-history.md). |
 
-Every subcommand also accepts `-v/--verbose`: `-v` shows the solver's
-diagnostic trace (`[OUTER …]`, `[PIRLS …]`, …) on stderr, `-vv` adds the finer
-trace-level records. Without it a run writes only its results, its fit
-advisories and its errors.
+`gam COMMAND --help` lists every option. `-v` prints what the solver is doing.
 
-## Fit
+## Fit options
 
-```bash
-gam fit train.csv 'y ~ s(x) + group(site)' --out model.gam
-```
-
-Common options:
+Terms and links are in the [formula](formulas.md). For a link, add
+`link(type=probit)` to it; there is no `--link`.
 
 | Option | Meaning |
 | --- | --- |
-| `--family auto|gaussian|binomial-logit|binomial-probit|binomial-cloglog|latent-cloglog-binomial|poisson-log|negative-binomial|gamma-log|inverse-gaussian|tweedie|beta|royston-parmar|expectile|multinomial` | Explicit response family. `auto` infers from the response. |
-| `--negative-binomial-theta VALUE` | Fixed size / overdispersion for negative-binomial fits. |
-| `--weights-column COLUMN` | Non-negative per-row likelihood weights. |
-| `--offset-column COLUMN` | Additive offset for the primary linear predictor. |
-| `--predict-noise RHS` | Secondary right-hand-side formula for scale / dispersion. |
-| `--noise-offset-column COLUMN` | Additive offset for the scale / dispersion predictor; under the marginal-slope families, for the slope predictor (`--offset-column` then offsets the marginal predictor). |
-| `--firth` | Firth bias reduction for supported binomial-logit fits. |
-| `--scale-dimensions` | Enable per-axis anisotropy for eligible spatial smooths. |
-| `--transformation-normal` | Fit a conditional transformation-normal model. |
-
-CLI links are declared in the formula with `link(type=...)`; there is no
-top-level `gam fit --link` flag.
-
-```bash
-gam fit train.csv \
-  'case ~ s(age) + link(type=flexible(logit)) + linkwiggle(internal_knots=8)' \
-  --family binomial-logit \
-  --out case.gam
-```
-
-## Survival Fit Options
-
-Use `Surv(entry, exit, event)` on the formula left-hand side:
+| `--family NAME` | The [family](families-and-links.md). By default it follows from the response. |
+| `--weights-column COLUMN` | Row weights. |
+| `--offset-column COLUMN` | Offset for the main predictor. |
+| `--predict-noise TERMS` | Formula for the noise; see [Location-scale models](location-scale.md). |
+| `--noise-offset-column COLUMN` | Offset for the noise or slope predictor. |
+| `--firth` | Keep a logistic fit finite under separation. |
+| `--scale-dimensions` | One length scale per coordinate in `matern` and `duchon` terms. |
+| `--survival-likelihood NAME` | The [survival model](survival.md#which-model). |
+| `--baseline-target NAME` | Parametric baseline hazard. |
+| `--slope-formula TERMS`, `--z-column COLUMN` | A [marginal-slope model](marginal-slope.md). |
+| `--frailty-kind NAME`, `--frailty-sd VALUE` | Unobserved differences between people. |
+| `--response-geometry NAME`, `--response-columns A,B,C` | A [response on a manifold](response-geometry.md). |
 
 ```bash
-gam fit train.csv 'Surv(entry, exit, event) ~ s(age) + bmi' \
-  --survival-likelihood transformation \
-  --out survival.gam
+gam fit train.csv 'case ~ s(age) + link(type=probit)' --family binomial --out case.gam
+gam fit train.csv 'Surv(entry, exit, event) ~ s(age) + bmi' --out survival.gam
+gam fit train.csv 'y ~ s(x)' --predict-noise 's(x)' --out noise.gam
 ```
+
+Options that take terms, such as `--predict-noise`, do not include `y ~`.
+
+## Predict options
 
 | Option | Meaning |
 | --- | --- |
-| `--survival-likelihood transformation|weibull|location-scale|marginal-slope|latent|latent-binary` | Survival likelihood mode. CLI default is `transformation`. |
-| `--baseline-target linear|weibull|gompertz|gompertz-makeham` | Parametric baseline target. |
-| `--baseline-scale`, `--baseline-shape`, `--baseline-rate`, `--baseline-makeham` | Baseline parameter seeds / fixed values where applicable. |
-| `--time-basis ispline|none` | Structural survival time basis. `linear` and `bspline` are rejected by the CLI. |
-| `--threshold-time-k N`, `--sigma-time-k N` | Enable time-varying threshold or scale tensor blocks. |
-| `--slope-time-k N` | Let the marginal-slope effect vary along follow-up: tensors the slope design against a B-spline margin in `log(time)`. |
-| `--slope-formula RHS`, `--z-column COLUMN` | Marginal-slope score-effect model. |
-| `--frailty-kind gaussian-shift|hazard-multiplier`, `--frailty-sd VALUE`, `--hazard-loading full|loaded-vs-unloaded` | Frailty controls. |
+| `--uncertainty` | Add standard errors and the band for the mean. |
+| `--observation-interval` | With `--uncertainty`, add the band for a new observation. |
+| `--level VALUE` | Coverage; 0.95 by default. |
+| `--conformal --calibration FILE` | Conformal band from held-out labelled rows. |
+| `--conformal --training-data FILE` | Conformal band from the training rows. |
+| `--id-column COLUMN` | Copy an identifier into the output. |
+| `--offset-column COLUMN` | Offset for new rows, if its column has another name than in training. |
 
-## Predict
+[Predictions](predictions.md) explains the columns.
 
-```bash
-gam predict model.gam new.csv --out predictions.csv
-gam predict model.gam new.csv --out predictions.csv --uncertainty --level 0.95
-gam predict model.gam new.csv --out predictions.csv --conformal --calibration held_out.csv --level 0.9
-```
+## Exit codes
 
-| Option | Meaning |
+| Code | Meaning |
 | --- | --- |
-| `--uncertainty` | Include uncertainty columns where the model supports them. |
-| `--level VALUE` | Coverage for uncertainty or conformal intervals; default `0.95`. |
-| `--conformal` | Standard models: replace the posterior band with a distribution-free conformal band. Needs exactly one of `--training-data` or `--calibration`. |
-| `--training-data FILE` | With `--conformal`: the full-conformal set of a Gaussian-identity fit that re-selects its smoothing strength by REML on these labeled rows plus the candidate test row (normally the training table; must include the response column). The saved model keeps only the `p x p` frozen penalty and its smoothing-parameter count, never per-row training data. Adds a per-row `conformal_certificate` column: the finite-sample coverage theorem holds where it is `0` (exact_frozen) or `1` (honest_refit); a negative code is a typed refusal carrying the frozen-smoothing set. |
-| `--calibration FILE` | With `--conformal`: the split-conformal band calibrated on this held-out labeled table, which must include the response column; any standard family. |
-| `--covariance-mode conditional|corrected` | Conditional covariance or smoothing-corrected covariance. Absent, the definition the saved fit publishes (the one `gam summary` prices its standard errors from) is used and labeled; naming one is a requirement that refuses when the fit cannot supply it. |
-| `--id-column COLUMN` | Carry an identifier column into the prediction CSV. |
-| `--offset-column COLUMN`, `--noise-offset-column COLUMN` | Prediction-time offsets matching the fitted model. |
-
-Every prediction surface publishes one point estimand, the posterior mean, and
-carries the plug-in (fitted-coefficient) prediction beside it by name; there is
-no mode that swaps one for the other. Standard and location-scale mean models
-write `linear_predictor_plugin`, `mean_plugin`, and `posterior_mean`;
-location-scale models that expose a fitted response-side scale add
-`noise_scale`. With `--uncertainty`, the posterior columns are
-`linear_predictor_standard_error` (posterior SD of η),
-`posterior_mean_standard_error` (posterior SD of the response),
-`posterior_mean_lower`, and `posterior_mean_upper`. Survival predictions write `eta`,
-`survival_prob_plugin` (the plug-in `S(η̂)`), `survival_prob` (the posterior
-mean `E[S(η)]`), `failure_prob`, and `risk_score`. With `--uncertainty` they
-add `eta_std_error` (posterior SD of η), `std_error` (posterior SD of
-`survival_prob`), `mean_lower`, and `mean_upper`; the latent-window survival
-table integrates over the joint posterior of η and the window's baseline and
-has no single η SD, so it omits `eta_std_error`. Transformation-normal and
-marginal-slope predictions retain their model-specific schemas.
-
-## Sample and Generate
-
-```bash
-gam sample model.gam train.csv --samples 1000 --seed 42
-gam generate model.gam new.csv --n-draws 20 --seed 42 --out generated.csv
-```
-
-`gam sample` defaults its output to `<model_stem>.posterior.csv` when
-`--out` is omitted. `gam generate` defaults to
-`<model_stem>.generated.csv`.
-
-## Transformation Score
-
-For a fitted `--transformation-normal` model, evaluate the latent score
-`h(y|x)` at observed responses (rather than predicting `y` itself):
-
-```bash
-gam fit train.csv 'y ~ s(x)' --transformation-normal --out model.gam
-gam transformation-score model.gam labelled.csv --out scores.csv
-```
-
-`--offset-column` and `--id-column` behave as in `predict`.
-
-## Formula Notes
-
-The CLI and Python API share the same formula DSL:
-
-- `s(...)`, `smooth(...)`, `cyclic(...)`, `te(...)`, `ti(...)`,
-  `matern(...)`, `duchon(...)`, `thinplate(...)`, `sphere(...)`,
-  `group(...)`, `linear(...)`, `bounded(...)`.
-- `link(type=...)`, `linkwiggle(...)`, `timewiggle(...)`, and
-  `survmodel(...)` are formula-level configuration terms.
-- `--predict-noise`, `--slope-formula`, and survival options take
-  RHS-only formulas. Do not include `y ~` in those arguments.
-
-See [Formula DSL reference](formulas.md), [Families and link
-functions](families-and-links.md), and [Survival models](survival.md)
-for the model-level details.
+| 0 | Success. |
+| 2 | The formula or an option is wrong. |
+| 3 | The data cannot support the model. |
+| 4 | The fit did not converge. |
+| 70 | A bug in gam. Please report it. |

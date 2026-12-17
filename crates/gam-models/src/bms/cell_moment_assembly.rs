@@ -1,9 +1,9 @@
 use super::exact_eval_cache::*;
 
 use super::family::*;
-
+use super::flex_index::FlexIndex;
 use super::flex_row_program::{
-    BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexProgramPoint, BmsFlexRowProgram,
+    BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
 
 use super::gradient_paths::*;
@@ -16,22 +16,22 @@ use super::*;
 
 use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
-    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_derivatives_in_slot,
-    anchor_taylor_in_slot, linear_cell_tail_is_representable, smaller_tail_log_target,
-    solve_anchor, solve_log_tail_root, sum_calibration_tail, sum_denested_cells_in_log_space,
+    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_taylor_in_slot,
+    linear_cell_tail_is_representable, smaller_tail_log_target, solve_anchor, solve_anchor_in_slot,
+    solve_log_tail_root, sum_denested_cells_in_log_space,
 };
 
 /// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
 ///
 /// The exact-cache (`BernoulliMarginalSlopeExactEvalCache`) — per-row solved
 /// intercept contexts plus the batched per-row cell-moment partition/moments
-/// — is a *pure* function of the family/data identity, the current coefficient
-/// state (`block_states` betas + etas), and the outer-score subsample mask.
+/// — is a *pure* function of the family/data identity and the current coefficient
+/// state (`block_states` betas + etas).
 /// The outer BFGS issues a `Value` eval immediately followed by a
 /// `ValueAndGradient` eval at the SAME ρ (hence the same converged β̂), and the
 /// line search re-probes ρ values that map back to an already-evaluated β̂; each
 /// such revisit reconstructs a fresh Hessian workspace which rebuilds this
-/// exact-cache from scratch (`build_exact_eval_cache_with_options` →
+/// exact-cache from scratch (`build_exact_eval_cache` →
 /// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
 /// the bulk of biobank-fit wall-clock.
 ///
@@ -122,10 +122,8 @@ pub(super) fn fill_score_basis_cell_coeff_jet(
 /// Fill one deviation-basis column of the *link-wiggle* coefficient jet to
 /// first order only (value plus the `a`/`b`-partials).
 ///
-/// Gradient-path counterpart of [`fill_link_basis_cell_coeff_jet`]: identical
-/// up to the first `a`/`b`-partials, used where the second partials are not
-/// required. Shared, unconditional body across the gradient call sites that
-/// only differ in target arrays and the iterator label string.
+/// The device row kernel's packing reads these; its second partials come from
+/// the moving edges.
 #[inline]
 pub(super) fn fill_link_basis_cell_coeff_gradient(
     idx: usize,
@@ -147,42 +145,6 @@ pub(super) fn fill_link_basis_cell_coeff_gradient(
     cb[idx] = scale_coeff4(dc_bw_raw, scale);
 }
 
-/// Fill one deviation-basis column of the *link-wiggle* coefficient jet.
-///
-/// Shared body of the many `for_each_deviation_basis_cubic_at` visitor
-/// closures over a link (`w_range`) deviation basis: value, the two first
-/// `a`/`b`-partials, and the three second `aa`/`ab`/`bb`-partials, each scaled
-/// by `scale`. Identical across every link-wiggle call site, which only differ
-/// in the target arrays and the iterator label string.
-#[inline]
-pub(super) fn fill_link_basis_cell_coeff_jet(
-    idx: usize,
-    basis_span: super::exact_kernel::LocalSpanCubic,
-    a: f64,
-    b: f64,
-    scale: f64,
-    c0: &mut [[f64; 4]],
-    ca: &mut [[f64; 4]],
-    cb: &mut [[f64; 4]],
-    caa: &mut [[f64; 4]],
-    cab: &mut [[f64; 4]],
-    cbb: &mut [[f64; 4]],
-) {
-    c0[idx] = scale_coeff4(
-        super::exact_kernel::link_basis_cell_coefficients(basis_span, a, b),
-        scale,
-    );
-    let (dc_aw_raw, dc_bw_raw) =
-        super::exact_kernel::link_basis_cell_coefficient_partials(basis_span, a, b);
-    let (dc_aaw_raw, dc_abw_raw, dc_bbw_raw) =
-        super::exact_kernel::link_basis_cell_second_partials(basis_span, a, b);
-    ca[idx] = scale_coeff4(dc_aw_raw, scale);
-    cb[idx] = scale_coeff4(dc_bw_raw, scale);
-    caa[idx] = scale_coeff4(dc_aaw_raw, scale);
-    cab[idx] = scale_coeff4(dc_abw_raw, scale);
-    cbb[idx] = scale_coeff4(dc_bbw_raw, scale);
-}
-
 impl BernoulliMarginalSlopeFamily {
     #[inline]
     pub(super) fn probit_frailty_scale(&self) -> f64 {
@@ -198,24 +160,21 @@ impl BernoulliMarginalSlopeFamily {
         measure_weights: &[f64],
     ) -> Result<f64, String> {
         // The intercept is the anchoring equation's root at the OBSERVED slope
-        // (gam#2926). On the fit's law it is solved in the row's root slot and
-        // differentiated once, so the next iterate of the row starts from this
-        // root carried along its first derivatives instead of from the closed
-        // form (gam#2943 part 3(iii)).
+        // (gam#2926), on the fit's law read from the row's root slot.
         let observed_slope = rigid_observed_slope(slope, self.probit_frailty_scale());
         match self
             .intercept_warm_starts
             .as_ref()
             .and_then(|cache| cache.anchor_law.as_ref())
         {
-            Some(law) => anchor_derivatives_in_slot(
+            Some(law) => solve_anchor_in_slot(
                 marginal.q,
                 observed_slope,
                 law.row_context(row, nodes)?,
                 row,
                 0,
             )
-            .map(|derivatives| derivatives.alpha),
+            .map(|root| root.alpha),
             None => {
                 let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
                 solve_anchor(marginal.q, observed_slope, grid.view())
@@ -281,12 +240,9 @@ impl BernoulliMarginalSlopeFamily {
     /// for the **rigid** empirical-grid Bernoulli kernel, in primary
     /// coordinates `(m = marginal_eta, g = slope)`.
     ///
-    /// Replaces the historical four-channel bitmask jet and its six Newton
-    /// intercept-refinement passes per row with the exact
-    /// implicit-function-theorem solution. The
-    /// intercept `a(m, g)` is the same scalar fixed point the jet converges to
-    /// ([`Self::empirical_rigid_intercept_for_row`]); its derivatives follow in
-    /// closed form from the grid calibration
+    /// The intercept `a(m, g)` is the root
+    /// [`Self::empirical_rigid_intercept_for_row`] returns; its derivatives follow
+    /// in closed form from the grid calibration
     /// `F(a, m, g) = Σ_k π_k Φ(a + s·g·x_k) − μ(m) = 0`:
     ///
     /// ```text
@@ -336,9 +292,7 @@ impl BernoulliMarginalSlopeFamily {
 
     /// Closed-form uncontracted **third**-derivative tensor of the rigid
     /// empirical-grid row negative log-likelihood, in primary coordinates
-    /// `(m = marginal_eta, g = slope)`. Replaces the historical 64-coefficient
-    /// bitmask jet and its six Newton intercept passes used by
-    /// [`Self::rigid_row_third_full`].
+    /// `(m = marginal_eta, g = slope)`.
     ///
     /// Continues the implicit-function-theorem program of
     /// [`Self::empirical_rigid_primary_grad_hess_closed_form`] one order higher.
@@ -376,9 +330,7 @@ impl BernoulliMarginalSlopeFamily {
 
     /// Closed-form uncontracted **fourth**-derivative tensor of the rigid
     /// empirical-grid row negative log-likelihood, in primary coordinates
-    /// `(m = marginal_eta, g = slope)`. Replaces the historical 256-coefficient
-    /// bitmask jet and its six Newton intercept passes used by
-    /// [`Self::rigid_row_fourth_full`].
+    /// `(m = marginal_eta, g = slope)`.
     ///
     /// Same implicit-function-theorem program as
     /// [`Self::empirical_rigid_third_full_closed_form`], one order higher.
@@ -569,8 +521,7 @@ impl BernoulliMarginalSlopeFamily {
             )?,
             None => {
                 let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
-                let alpha = solve_anchor(marginal.q, observed_slope_value, grid.view())?;
-                AnchorTaylor::at(alpha, marginal.q, observed_slope_value, grid.view())?
+                AnchorTaylor::solve(marginal.q, observed_slope_value, grid.view())?
             }
         };
         let q_jet = m_jet.compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
@@ -730,7 +681,7 @@ impl BernoulliMarginalSlopeFamily {
     /// Compile the scalar base-point data for the canonical empirical-latent
     /// row expression. `intercept_seed` is in the raw FLEX coordinate, where
     /// the observed probit index is `scale * (a + b*z + deviations)`. Rigid
-    /// callers convert their historical scaled intercept by dividing by
+    /// callers convert their scaled intercept by dividing by
     /// `scale`, making rigid exactly the zero-deviation specialization.
     pub(super) fn compile_empirical_bms_row_program(
         &self,
@@ -787,44 +738,26 @@ impl BernoulliMarginalSlopeFamily {
         // is frozen there; derivative channels below come only from the
         // canonical jet expression.
         let marginal = self.marginal_link_map(q)?;
+        let flex = self.flex_index(beta_h, beta_w)?;
         let survival_side = marginal.q >= 0.0;
         let log_target = smaller_tail_log_target(marginal.q);
         let (intercept_root, _) = solve_log_tail_root(
             intercept_seed,
             survival_side,
             |a| {
-                self.evaluate_empirical_grid_calibration_tail(
-                    a,
-                    slope,
-                    beta_h,
-                    beta_w,
-                    grid,
-                    survival_side,
-                )?
-                .log_residual(survival_side, log_target)
+                flex.grid_tail(a, slope, grid, survival_side)
+                    .log_residual(survival_side, log_target)
             },
             "empirical BMS intercept",
             || format!("row {row}, q={}, b={slope}", marginal.q),
         )?;
-        // The node programs below read the root's `η` from this evaluation
-        // instead of re-evaluating both spans of every node there.
-        //
         // The constraint is written in the unit `N = Φ(−|q|)` (gam#3639): the
         // same equation divided by a constant, so the root and every implicit
         // derivative are unchanged, while `F_a = P′/N` and each node's stack
         // stay of order `|q|` where `P′` and `φ(η)` themselves underflow.
         let unit = CalibrationUnit::new(marginal.q);
-        let mut root_etas = Vec::with_capacity(grid.nodes.len());
-        let f_a = self
-            .evaluate_empirical_grid_calibration_tail_recording(
-                intercept_root,
-                slope,
-                beta_h,
-                beta_w,
-                grid,
-                survival_side,
-                Some(&mut root_etas),
-            )?
+        let f_a = flex
+            .grid_tail(intercept_root, slope, grid, survival_side)
             .density_in_unit(unit.log_unit());
         if !(f_a.is_finite() && f_a > 0.0) {
             return Err(format!(
@@ -833,10 +766,10 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         let mut calibration = Vec::with_capacity(grid.nodes.len());
-        for ((node, weight), &eta) in grid.pairs().zip(&root_etas) {
+        for (node, weight) in grid.pairs() {
             let index =
                 self.compile_empirical_bms_index_program(primary, intercept_root, slope, node)?;
-            let cdf_stack = unit.cdf_stack(eta);
+            let cdf_stack = unit.cdf_stack(flex.at(intercept_root, slope, node)[0]);
             calibration.push(BmsFlexCalibrationProgramNode {
                 index,
                 weight,
@@ -846,42 +779,29 @@ impl BernoulliMarginalSlopeFamily {
 
         let observed =
             self.compile_empirical_bms_index_program(primary, intercept_root, slope, self.z[row])?;
-        let obs = self.observed_denested_cell_partials_at_z(
-            self.z[row],
-            intercept_root,
-            slope,
-            beta_h,
-            beta_w,
-        )?;
         let observed_sign = 2.0 * self.y[row] - 1.0;
-        let signed = observed_sign * eval_coeff4_at(&obs.coeff, self.z[row]);
+        let signed = observed_sign * flex.at(intercept_root, slope, self.z[row])[0];
         let observed_neglog_stack = unary_derivatives_neglog_phi(signed, self.weights[row]);
         if !observed_neglog_stack[0].is_finite() {
             return Err(format!(
                 "empirical BMS row plan has non-finite log Phi at row {row}"
             ));
         }
-        let point = BmsFlexProgramPoint::new(
-            primary,
-            slope,
-            beta_h,
-            beta_w,
+        Ok(BmsFlexRowProgram {
+            primary: primary.clone(),
             intercept_root,
-            1.0 / f_a,
-            self.probit_frailty_scale(),
-            unit.marginal_stack(),
-        )?;
-        BmsFlexRowProgram::from_parts(
-            point,
+            inv_f_a: 1.0 / f_a,
+            scale: self.probit_frailty_scale(),
+            mu_stack: unit.marginal_stack(),
             calibration,
             observed,
             observed_sign,
             observed_neglog_stack,
-        )
+        })
     }
 
     /// Rigid empirical-latent specialization of the canonical BMS row plan.
-    /// The historical rigid scalar root is stored in the scaled probit-index
+    /// The rigid scalar root is stored in the scaled probit-index
     /// coordinate; dividing by `scale` maps it into the raw intercept coordinate
     /// used by the shared FLEX expression.
     pub(super) fn compile_empirical_rigid_bms_row_program(
@@ -948,42 +868,11 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    pub(super) fn rigid_row_third_contracted(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        dir_q: f64,
-        dir_g: f64,
-    ) -> Result<[[f64; 2]; 2], String> {
-        match self.training_row_grid(row)? {
-            None => rigid_standard_normal_third_contracted_generated(
-                marginal,
-                slope,
-                self.z[row],
-                self.y[row],
-                self.weights[row],
-                self.probit_frailty_scale(),
-                &[dir_q, dir_g],
-            ),
-            Some(grid) => {
-                let full = self.empirical_rigid_third_full_closed_form(
-                    row,
-                    marginal,
-                    slope,
-                    &grid.nodes,
-                    &grid.weights,
-                )?;
-                Ok(contract_third_full(&full, dir_q, dir_g))
-            }
-        }
-    }
-
     /// Content fingerprint of every input that determines the per-row
     /// cell-moment exact-cache, for same-β reuse via [`shared_exact_cache_store`].
     ///
-    /// The exact-cache is `cache(family/data, β-state, subsample-mask,
-    /// want_primary_hessians)`. Reuse is gated on exact equality of this
+    /// The exact-cache is `cache(family/data, β-state, want_primary_hessians)`.
+    /// Reuse is gated on exact equality of this
     /// fingerprint, so a hit means a bit-identical cache. The canonicalization
     /// reuses the shared [`Fnv1a`] hasher (`mix_f64` maps `-0.0 → +0.0` so
     /// numerically equal coefficients hash equal; `mix_opt_beta` is unused here
@@ -995,11 +884,9 @@ impl BernoulliMarginalSlopeFamily {
     /// coefficient vector AND the linear-predictor η (the moments consume η, and
     /// the flex deviation bases consume the score-warp / link-deviation β slices;
     /// hashing all blocks' β and η covers both without per-block special-casing).
-    /// The outer-score subsample is folded by its row mask's indices plus its
-    /// scalar identity fields, so a distinct subsample misses rather than
-    /// aliasing. `want_primary_hessians` is in the key because the build
-    /// optionally materializes `row_primary_hessians`, which a consumer expecting
-    /// it must observe.
+    /// `want_primary_hessians` is in the key because the build optionally
+    /// materializes `row_primary_hessians`, which a consumer expecting it must
+    /// observe.
     /// Mixes the content of everything a row kernel reads besides the β-state:
     /// the `y`/`z`/`weights` values, the probit-frailty SD, the base link, and
     /// the latent law itself — an empirical law's nodes and weights, and a local
@@ -1041,7 +928,7 @@ impl BernoulliMarginalSlopeFamily {
                 grids,
                 top_k,
                 bandwidth,
-                mixture,
+                floor,
                 train_row_mixtures,
             } => {
                 hash.mix_byte(0x12);
@@ -1049,10 +936,7 @@ impl BernoulliMarginalSlopeFamily {
                 for &col in feature_cols {
                     hash.mix_usize(col);
                 }
-                match input_scales {
-                    Some(scales) => hash.mix_f64s(scales.iter()),
-                    None => hash.mix_byte(0xff),
-                }
+                hash.mix_f64s(input_scales.iter());
                 hash.mix_usize(centers.len());
                 for center in centers {
                     hash.mix_f64s(center.iter());
@@ -1063,9 +947,7 @@ impl BernoulliMarginalSlopeFamily {
                 }
                 hash.mix_usize(*top_k);
                 hash.mix_f64(*bandwidth);
-                for b in format!("{mixture:?}").bytes() {
-                    hash.mix_byte(b);
-                }
+                hash.mix_f64(*floor);
                 hash.mix_usize(train_row_mixtures.len());
                 for row in train_row_mixtures.iter() {
                     hash.mix_usize(row.len());
@@ -1081,7 +963,6 @@ impl BernoulliMarginalSlopeFamily {
     fn shared_exact_cache_fingerprint(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
         want_primary_hessians: bool,
     ) -> u64 {
         let mut hash = Fnv1a::new();
@@ -1112,26 +993,6 @@ impl BernoulliMarginalSlopeFamily {
                 hash.mix_f64(v);
             }
         }
-        // Outer-score subsample identity (the cache build restricts to its mask
-        // rows). A distinct subsample → distinct mask address → miss.
-        hash.mix_byte(0xe4);
-        match options.outer_score_subsample.as_ref() {
-            None => hash.mix_byte(0x00),
-            Some(subsample) => {
-                hash.mix_byte(0x01);
-                hash.mix_usize(subsample.mask.len());
-                for &row in subsample.mask.iter() {
-                    hash.mix_usize(row);
-                }
-                for b in (subsample.n_full as u64).to_le_bytes() {
-                    hash.mix_byte(b);
-                }
-                for b in subsample.seed.to_le_bytes() {
-                    hash.mix_byte(b);
-                }
-                hash.mix_f64(subsample.weight_scale);
-            }
-        }
         // Whether the build materializes `row_primary_hessians`.
         hash.mix_byte(0xe5);
         hash.mix_byte(u8::from(want_primary_hessians));
@@ -1150,16 +1011,14 @@ impl BernoulliMarginalSlopeFamily {
     /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
     /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
     /// LAML cost are unchanged. Lazily-built interior fields (`row_cell_moments_d15/d21`,
-    /// `rigid_*_full`, `flex_axis_*`) are `RayonSafeOnce`/atomic, so sharing one
+    /// `surface_*`) are `RayonSafeOnce`/atomic, so sharing one
     /// `Arc` across the paired evals is safe and yields the same values.
     pub(super) fn build_or_reuse_shared_exact_cache(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
         want_primary_hessians: bool,
     ) -> Result<Arc<BernoulliMarginalSlopeExactEvalCache>, String> {
-        let fingerprint =
-            self.shared_exact_cache_fingerprint(block_states, options, want_primary_hessians);
+        let fingerprint = self.shared_exact_cache_fingerprint(block_states, want_primary_hessians);
         if let Some(cache) = exact_cache_store(self)
             .lock()
             .map_err(|e| format!("BMS exact-cache store mutex poisoned on read: {e}"))?
@@ -1167,7 +1026,7 @@ impl BernoulliMarginalSlopeFamily {
         {
             return Ok(cache);
         }
-        let mut cache = self.build_exact_eval_cache_with_options(block_states, Some(options))?;
+        let mut cache = self.build_exact_eval_cache(block_states)?;
         if want_primary_hessians {
             cache.row_primary_hessians =
                 self.build_row_primary_hessian_cache(block_states, &cache)?;
@@ -1180,93 +1039,13 @@ impl BernoulliMarginalSlopeFamily {
         Ok(cache)
     }
 
-    /// Look up the per-row rigid uncontracted third-derivative tensor from
-    /// the cache, building that row's tensor on its first access. Used by
-    /// `row_primary_third_contracted` so the build-psi-hyper-coords sweep over
-    /// 32 ψ-axes pays the heavy empirical jet at most once per row.
-    ///
-    /// Readers are row passes that already run in parallel over rows, so a row
-    /// is built serially by its first reader, and concurrent readers of the
-    /// same row wait for it ([`RigidRowTensors`]): no reader starts a nested
-    /// full-`n` build and no row is built twice. A whole-table lazy build was
-    /// the old contract, and `RayonSafeOnce` lets every concurrent first caller
-    /// run its own initializer, so each worker that entered a row fold before
-    /// the first publish rebuilt the whole table: up to one full-`n` jet pass
-    /// per pool thread, the extra work growing with the thread count. A failed
-    /// row's `Err` is stored in that row's slot and propagates identically to
-    /// every reader of the row.
-    pub(super) fn rigid_third_full_cached<'a>(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<&'a [[[f64; 2]; 2]; 2], String> {
-        self.rigid_full_tensor_for_row(
-            &cache.rigid_third_full,
-            block_states,
-            row,
-            |marginal, slope| self.rigid_row_third_full(row, marginal, slope),
-        )
-    }
-
-    /// One row of a per-row rigid full-derivative tensor table: allocate the
-    /// table on first touch, then build and store this row's tensor on the
-    /// row's first read. The table holder is a `RayonSafeOnce`, so a racing
-    /// allocation only discards an unbuilt table.
-    ///
-    /// The standard-normal arm of `row_fn` is a compile-time row-program
-    /// lowering that emits exactly the requested tensor order; empirical-grid
-    /// measures retain their distinct implicit-function-theorem closed forms.
-    /// Keeping the order choice outside the row loop avoids both the obsolete
-    /// dense `Tower4` channels and materializing a fourth tensor while building
-    /// the third-order cache.
-    fn rigid_full_tensor_for_row<'a, T, R>(
-        &self,
-        table: &'a gam_runtime::resource::RayonSafeOnce<RigidRowTensors<T>>,
-        block_states: &[ParameterBlockState],
-        row: usize,
-        row_fn: R,
-    ) -> Result<&'a T, String>
-    where
-        R: FnOnce(BernoulliMarginalLinkMap, f64) -> Result<T, String>,
-    {
-        table
-            .get_or_compute(|| RigidRowTensors::new(self.y.len()))
-            .row(row, || {
-                let marginal = self.marginal_link_map(block_states[0].eta[row])?;
-                row_fn(marginal, block_states[1].eta[row])
-            })
-    }
-
-    /// Look up the per-row rigid uncontracted fourth-derivative tensor.
-    /// Same per-row lazy build as `rigid_third_full_cached`, but serves the
-    /// outer-Hessian per-pair pullback path: at rank=32 ψ-axes the sweep
-    /// touches `(rank² + rank)/2 = 528` (u, v) pairs, all reading the same
-    /// per-row tensor. With this cache the empirical-grid 8-direction jet
-    /// (or the closed-form 5-component build) runs at most once per row,
-    /// then 528 cheap [`contract_fourth_full`] bilinears finish the work.
-    pub(super) fn rigid_fourth_full_cached<'a>(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<&'a [[[[f64; 2]; 2]; 2]; 2], String> {
-        self.rigid_full_tensor_for_row(
-            &cache.rigid_fourth_full,
-            block_states,
-            row,
-            |marginal, slope| self.rigid_row_fourth_full(row, marginal, slope),
-        )
-    }
-
     /// Return the lazily-built row-cell-moments bundle at `required_degree`
     /// (15 or 21) for outer dH/d²H trace paths.
     ///
     /// This is an explicit prewarm/build helper: callers invoke it from serial
     /// setup code before parallel row folds that would benefit from a full-row
-    /// high-degree bundle. Row-local kernels only read already-built bundles via
-    /// `existing_bundle_for_degree`; they never trigger this full-`n` build from
-    /// inside a Rayon worker.
+    /// high-degree bundle. Row-local kernels only read already-built bundles and
+    /// never trigger this full-`n` build from inside a Rayon worker.
     ///
     /// Returns `Ok(None)` for any `required_degree` outside {15, 21}; callers
     /// handle that the same way as a missing bundle.
@@ -1278,7 +1057,6 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<Option<&'a RowCellMomentsBundle>, String> {
         if let Some(bundle) = cache.row_cell_moments.as_ref()
             && bundle.max_degree >= required_degree
-            && bundle.covers_all_rows()
         {
             return Ok(Some(bundle));
         }
@@ -1291,62 +1069,21 @@ impl BernoulliMarginalSlopeFamily {
         // the closure returns that same type (it IS T).  The outer `?` then
         // unwraps the stored Result on every access.
         let stored = slot.get_or_compute(|| {
-            if required_degree == 21 {
-                if let Some(stored_d15) = cache.row_cell_moments_d15.get() {
-                    match stored_d15 {
-                        Ok(maybe_d15) => {
-                            if let Some(d15) = maybe_d15
-                                && d15.covers_all_rows()
-                            {
-                                return self.extend_row_cell_moments_bundle(d15, required_degree);
-                            }
-                        }
-                        Err(err) => return Err(err.clone()),
-                    }
-                }
-            }
-            if let Some(base) = cache.row_cell_moments.as_ref()
-                && base.covers_all_rows()
-            {
+            let d15 = match cache.row_cell_moments_d15.get() {
+                Some(stored) if required_degree == 21 => stored.as_ref().map_err(String::clone)?.as_ref(),
+                _ => None,
+            };
+            if let Some(base) = d15.or(cache.row_cell_moments.as_ref()) {
                 return self.extend_row_cell_moments_bundle(base, required_degree);
             }
-            // No subsample mask for the outer-derivative trace bundles: they
-            // must cover all rows so that every row lookup succeeds.
-            self.build_row_cell_moments_bundle(
-                block_states,
-                &cache.row_contexts,
-                required_degree,
-                None,
-            )
+            self.build_row_cell_moments_bundle(block_states, &cache.row_contexts, required_degree)
         });
         Ok(stored.as_ref().map_err(|e| e.clone())?.as_ref())
     }
 
-    /// Prewarm the degree-`required_degree` full-row cell-moment bundle once,
-    /// from serial setup code, before a FLEX outer-derivative row par-fold.
-    ///
-    /// The FLEX third/fourth row contraction kernels
-    /// (`row_primary_{third,fourth}_contracted*`) read the per-cell
-    /// moments through `row_cell_moments_for_third_degree15`, which only
-    /// consults an *already-built* bundle. Without a serial prewarm, the first
-    /// row to need degree-15 moments finds no bundle and falls back to
-    /// `evaluate_cell_derivative_moments_uncached` — recomputing the
-    /// transcendental cell moments for *every* row on *every* operator
-    /// application (gam#683). Under `linkwiggle()` the cells are non-affine and
-    /// the cross-row LRU key is row-unique, so that fallback never amortizes:
-    /// the outer-REML continuation and post-fit Hessian builds rebuild the
-    /// whole degree-15 moment table from scratch each step.
-    ///
-    /// Building the bundle once here populates `cache.row_cell_moments_d15`
-    /// (a `RayonSafeOnce` tied to the β-cache), so every subsequent per-row
-    /// kernel — across all CG iterations and HVP applications at this β — reads
-    /// the prebuilt moments and only pays the cheap directional contraction.
-    /// Mirrors the rigid `rigid_{third,fourth}_full_cached` prewarm and the
-    /// degree-21 prewarm in the psi-second-order path. No-op (returns `Ok(())`)
-    /// when the FLEX path is inactive, when the bundle build is skipped by the
-    /// resource-byte budget, or for an empirical-grid latent measure that
-    /// bypasses the cell path; in those cases callers fall back exactly as
-    /// before.
+    /// Builds the degree-`required_degree` cell-moment bundle of every row before a row
+    /// fan-out reads it; without it each row evaluates its own moments. A rigid fit has
+    /// no cells and returns at once.
     pub(super) fn prewarm_flex_cell_bundle(
         &self,
         block_states: &[ParameterBlockState],
@@ -1365,44 +1102,6 @@ impl BernoulliMarginalSlopeFamily {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn existing_bundle_for_degree<'a>(
-        &self,
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        required_degree: usize,
-    ) -> Result<Option<&'a RowCellMomentsBundle>, String> {
-        if let Some(bundle) = cache.row_cell_moments.as_ref()
-            && bundle.max_degree >= required_degree
-            && bundle.covers_all_rows()
-        {
-            return Ok(Some(bundle));
-        }
-        let stored = match required_degree {
-            15 => cache.row_cell_moments_d15.get(),
-            21 => cache.row_cell_moments_d21.get(),
-            _ => None,
-        };
-        match stored {
-            Some(Ok(Some(bundle))) => Ok(Some(bundle)),
-            Some(Ok(None)) | None => Ok(None),
-            Some(Err(err)) => Err(err.clone()),
-        }
-    }
-
-    pub(crate) fn row_cell_moments_for_third_degree15<'a>(
-        &self,
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<Option<&'a [CachedDenestedCellMoments]>, String> {
-        if let Some(bundle) = self.existing_bundle_for_degree(cache, 21)?
-            && let Some(cells) = bundle.row(row, 15)
-        {
-            return Ok(Some(cells));
-        }
-        Ok(self
-            .existing_bundle_for_degree(cache, 15)?
-            .and_then(|bundle| bundle.row(row, 15)))
     }
 
     /// Per-row uncontracted third-derivative tensor in the rigid path.
@@ -1472,158 +1171,46 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// Outer-aware variant of `log_likelihood_only`. When
-    /// `options.outer_score_subsample` is `None` this iterates over all rows
-    /// and returns a value identical (bit-for-bit) to the legacy full-data
-    /// implementation. When it is `Some`, only the sampled rows contribute,
-    /// with their Horvitz-Thompson inverse-inclusion weights taken from
-    /// `OuterScoreSubsample::rows`. This is the row-iter swap that lets outer-only
-    /// score/gradient passes scale to large-scale `n` without distorting the
-    /// full-data inner-PIRLS or covariance code paths.
-    pub(crate) fn log_likelihood_only_with_options(
+    /// The log-likelihood. With `early_exit_threshold` it is an error as soon as the negated
+    /// sum of the first rows exceeds that threshold, see [`sum_row_log_likelihoods`]. No
+    /// branch computes a derivative.
+    pub(crate) fn log_likelihood(
         &self,
         block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
+        early_exit_threshold: Option<f64>,
     ) -> Result<f64, String> {
         self.validate_exact_monotonicity(block_states)?;
-        let flex_active = self.effective_flex_active(block_states)?;
-        let n = self.y.len();
-        // Line-search accept/reject is an exact full-data decision. A
-        // line-search trial probe (`options.early_exit_threshold =
-        // Some(_)`) never installs an auto Horvitz-Thompson subsample:
-        // the threshold is the *full-data* objective at the old iterate
-        // (`old_objective + slack - trial_penalty`), and an HT-weighted
-        // partial sum is only an *unbiased estimator* of the full-data
-        // NLL, not a deterministic lower bound on it — so an HT
-        // early-exit can falsely reject a step whose true full-data NLL
-        // sits below the threshold. The full-data sweep below keeps a
-        // *sound* early-exit reject: every row contributes
-        // `weight_i * log Φ ≤ 0`, so the running `-total_ll` is a genuine
-        // monotone lower bound on the full-data NLL and short-circuits a
-        // genuinely-rejected trial before the sweep finishes. Outer
-        // derivative passes still subsample via the caller-supplied
-        // `options.outer_score_subsample` (set only for `OuterDerivative`
-        // scope), which `outer_weighted_rows` honors here.
-        let weighted_rows = outer_weighted_rows(options, n);
+        let (n, slope) = (self.y.len(), &block_states[1].eta);
         if let Some(runtime) = self.residual.as_ref() {
-            // Residual repair (gam#2924): the value-only row index shares its
-            // statement of the anchor with the jet row program.
-            let row_ll = |i: usize| -> Result<f64, String> {
-                super::residual_repair::residual_row_neglog_only(self, runtime, block_states, i)
+            return sum_row_log_likelihoods(n, early_exit_threshold, |row| {
+                super::residual_repair::residual_row_neglog_only(self, runtime, block_states, row)
                     .map(|neglog| -neglog)
-            };
-            if let Some(threshold) = options.early_exit_threshold {
-                return bernoulli_margslope_line_search_ll_with_early_exit(
-                    &weighted_rows,
-                    threshold,
-                    row_ll,
-                );
-            }
-            return gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |range| -> Result<f64, String> {
-                    let mut ll = 0.0;
-                    for wr in &weighted_rows[range] {
-                        ll += wr.weight * row_ll(wr.index)?;
-                    }
-                    Ok(ll)
-                },
-                |left, right| -> Result<_, String> { Ok(left + right) },
-            )
-            .map(|opt| opt.unwrap_or(0.0));
+            });
         }
-        if !flex_active {
-            // Rigid probit under the active latent measure. Standard-normal
-            // keeps the algebraic Gaussian identity; empirical measure solves
-            // the calibrated intercept against its quadrature grid.
-            //
-            // **Objective-only fast path.** The line-search accept/reject
-            // decision only needs the scalar negative log-likelihood; the
-            // gradient and Hessian returned by `rigid_row_kernel_eval` would
-            // be immediately discarded. `rigid_row_neglog_only` dispatches
-            // to:
-            //   * `rigid_standard_normal_neglog_only` (standard-normal): a single
-            //     `signed_probit_logcdf_and_mills_ratio` call, skipping the
-            //     `u_k`/`c_k`/`eta_*` chain-rule scaffolding.
-            //   * `empirical_rigid_neglog_only` (empirical-grid): the
-            //     converged scalar intercept (from
-            //     `empirical_rigid_intercept_for_row`'s warm-start cache) plus
-            //     a single probit log-CDF eval, skipping derivative-plan
-            //     construction and evaluation (the line search reads no
-            //     derivative coefficients).
-            // The returned value is bit-equivalent to
-            // `rigid_row_kernel_eval(...).0` at the same row state.
-            let b = &block_states[1].eta;
-            let row_ll = |i: usize| -> Result<f64, String> {
-                let marginal_eta = block_states[0].eta[i];
-                let marginal = self.marginal_link_map(marginal_eta)?;
-                let neglog = self.rigid_row_neglog_only(i, marginal, b[i])?;
-                Ok(-neglog)
-            };
-            if let Some(threshold) = options.early_exit_threshold {
-                return bernoulli_margslope_line_search_ll_with_early_exit(
-                    &weighted_rows,
-                    threshold,
-                    row_ll,
-                );
-            }
-            let total: Result<f64, String> =
-                gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                    weighted_rows.len(),
-                    |range| -> Result<f64, String> {
-                        let mut ll = 0.0;
-                        for wr in &weighted_rows[range] {
-                            ll += wr.weight * row_ll(wr.index)?;
-                        }
-                        Ok(ll)
-                    },
-                    |left, right| -> Result<_, String> { Ok(left + right) },
-                )
-                .map(|opt| opt.unwrap_or(0.0));
-            return total;
+        if !self.effective_flex_active(block_states)? {
+            return sum_row_log_likelihoods(n, early_exit_threshold, |row| {
+                let marginal = self.marginal_link_map(block_states[0].eta[row])?;
+                self.rigid_row_neglog_only(row, marginal, slope[row])
+                    .map(|neglog| -neglog)
+            });
         }
-        let beta_h = self.score_beta(block_states)?;
-        let beta_w = self.link_beta(block_states)?;
-        let row_ll = |row: usize| -> Result<f64, String> {
+        let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
+        let index = self.flex_index(beta_h, beta_w)?;
+        sum_row_log_likelihoods(n, early_exit_threshold, |row| {
             let intercept = self
                 .solve_row_intercept_base(
                     row,
                     block_states[0].eta[row],
-                    block_states[1].eta[row],
+                    slope[row],
                     beta_h,
                     beta_w,
-                    None,
                 )?
                 .0;
-            let slope = block_states[1].eta[row];
-            let obs =
-                self.observed_denested_cell_partials(row, intercept, slope, beta_h, beta_w)?;
-            let s_i = eval_coeff4_at(&obs.coeff, self.z[row]);
-            let signed = (2.0 * self.y[row] - 1.0) * s_i;
-            let (log_cdf, _) = signed_probit_logcdf_and_mills_ratio(signed);
+            let [eta, ..] = index.at(intercept, slope[row], self.z[row]);
+            let (log_cdf, _) =
+                signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
             Ok(self.weights[row] * log_cdf)
-        };
-        if let Some(threshold) = options.early_exit_threshold {
-            return bernoulli_margslope_line_search_ll_with_early_exit(
-                &weighted_rows,
-                threshold,
-                row_ll,
-            );
-        }
-        let total: Result<f64, String> =
-            gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                weighted_rows.len(),
-                |range| -> Result<f64, String> {
-                    let mut ll = 0.0;
-                    for wr in &weighted_rows[range] {
-                        ll += wr.weight * row_ll(wr.index)?;
-                    }
-                    Ok(ll)
-                },
-                |left, right| -> Result<_, String> { Ok(left + right) },
-            )
-            .map(|opt| opt.unwrap_or(0.0));
-        total
+        })
     }
 
     fn sigma_scale_derivatives(
@@ -1701,12 +1288,12 @@ impl BernoulliMarginalSlopeFamily {
         Ok((terms.objective, terms.grad, terms.hess))
     }
 
-    pub(super) fn row_sigma_primary_directional_terms(
+    pub(super) fn row_sigma_primary_directional_hessian(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         direction: &[f64; 2],
-    ) -> Result<(Array1<f64>, Array2<f64>), String> {
+    ) -> Result<Array2<f64>, String> {
         let primaries = [block_states[0].eta[row], block_states[1].eta[row]];
         let scale = self.sigma_scale_derivatives()?;
         let terms = first_parameter_directional_order2_terms(
@@ -1718,287 +1305,12 @@ impl BernoulliMarginalSlopeFamily {
                 self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
             },
         )?;
-        Ok((terms.grad, terms.hess))
-    }
-
-    pub(super) fn accumulate_rigid_sigma_pullback(
-        &self,
-        row: usize,
-        slices: &BlockSlices,
-        primary_grad: &Array1<f64>,
-        primary_hessian: &Array2<f64>,
-        score: &mut Array1<f64>,
-        hessian: &mut BernoulliBlockHessianAccumulator,
-    ) -> Result<(), String> {
-        {
-            let mut marginal = score.slice_mut(s![slices.marginal.clone()]);
-            self.marginal_design
-                .axpy_row_into(row, primary_grad[0], &mut marginal)?;
-        }
-        {
-            let mut slope = score.slice_mut(s![slices.slope.clone()]);
-            self.slope_design
-                .axpy_row_into(row, primary_grad[1], &mut slope)?;
-        }
-        hessian.add_pullback(self, row, slices, &primary_slices(slices), primary_hessian);
-        Ok(())
-    }
-
-    pub(super) fn sigma_exact_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.sigma_exact_joint_psi_terms_with_options(
-            block_states,
-            specs,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psi_terms`. When
-    /// `options.outer_score_subsample` is `None`, iterates all rows and is
-    /// bit-for-bit equivalent to the legacy implementation. When `Some`, only
-    /// the sampled rows contribute and every row-summed component (objective
-    /// scalar, score vector, Hessian operator blocks) is accumulated with the
-    /// row's Horvitz-Thompson inverse-inclusion weight.
-    pub(crate) fn sigma_exact_joint_psi_terms_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "bernoulli marginal-slope sigma psi terms: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        if self.effective_flex_active(block_states)? {
-            return Err("bernoulli marginal-slope log-sigma hyperderivatives are implemented for the rigid probit marginal-slope kernel; flexible score/link kernels require the analytic denested cell-tensor sigma path"
-                        .to_string());
-        }
-        if self.gaussian_frailty_sd.is_none() {
-            return Ok(None);
-        }
-        let slices = block_slices(self);
-        let n = self.y.len();
-        let row_iter = outer_row_indices(options, n).to_vec();
-        // Per-row HT weighting: each row's (obj, grad, hess) is multiplied by
-        // its inverse-inclusion weight `w_i` *before* accumulation, so the
-        // final operator is the unbiased Horvitz-Thompson estimator. A single
-        // post-sum scalar is biased under stratified subsampling because
-        // per-stratum sampling fractions differ. In the full-data path every
-        // `w_i == 1.0`, so we skip the dense O(n) weight vector entirely (it
-        // is otherwise re-allocated and zero-filled on every outer eval over
-        // n≈3e5 rows) and the per-row scaling becomes a no-op.
-        let row_weights = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|_| crate::marginal_slope_shared::outer_row_weights_by_index(options, n));
-        let (objective_psi, score_psi, acc) = chunked_row_reduction(
-            row_iter.as_slice(),
-            || {
-                (
-                    0.0,
-                    Array1::<f64>::zeros(slices.total),
-                    BernoulliBlockHessianAccumulator::new(&slices),
-                )
-            },
-            |row, acc| -> Result<(), String> {
-                let (mut obj, mut grad, mut hess) =
-                    self.row_sigma_primary_terms(row, block_states, false)?;
-                if let Some(ref weights) = row_weights {
-                    let w = weights[row];
-                    if w != 1.0 {
-                        obj *= w;
-                        grad.mapv_inplace(|v| v * w);
-                        hess.mapv_inplace(|v| v * w);
-                    }
-                }
-                acc.0 += obj;
-                self.accumulate_rigid_sigma_pullback(
-                    row, &slices, &grad, &hess, &mut acc.1, &mut acc.2,
-                )?;
-                Ok(())
-            },
-            |total, chunk| {
-                total.0 += chunk.0;
-                total.1 += &chunk.1;
-                total.2.add(&chunk.2);
-            },
-        )?;
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi: Array2::zeros((0, 0)),
-            hessian_psi_operator: Some(Arc::new(acc.into_operator(&slices))),
-        }))
-    }
-
-    pub(super) fn sigma_exact_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.sigma_exact_joint_psisecond_order_terms_with_options(
-            block_states,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psisecond_order_terms`. See
-    /// `sigma_exact_joint_psi_terms_with_options` for the row-iter / weighting
-    /// contract.
-    pub(crate) fn sigma_exact_joint_psisecond_order_terms_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if self.effective_flex_active(block_states)? {
-            return Err("bernoulli marginal-slope second log-sigma hyperderivatives are implemented for the rigid probit marginal-slope kernel; flexible score/link kernels require the analytic denested cell-tensor sigma path"
-                        .to_string());
-        }
-        if self.gaussian_frailty_sd.is_none() {
-            return Ok(None);
-        }
-        let slices = block_slices(self);
-        let n = self.y.len();
-        let row_iter = outer_row_indices(options, n).to_vec();
-        // Full-data path carries `w_i == 1.0` for every row, so skip the dense
-        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms_with_options`).
-        let row_weights = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|_| crate::marginal_slope_shared::outer_row_weights_by_index(options, n));
-        let (objective_psi_psi, score_psi_psi, acc) = chunked_row_reduction(
-            row_iter.as_slice(),
-            || {
-                (
-                    0.0,
-                    Array1::<f64>::zeros(slices.total),
-                    BernoulliBlockHessianAccumulator::new(&slices),
-                )
-            },
-            |row, acc| -> Result<(), String> {
-                let (mut obj, mut grad, mut hess) =
-                    self.row_sigma_primary_terms(row, block_states, true)?;
-                if let Some(ref weights) = row_weights {
-                    let w = weights[row];
-                    if w != 1.0 {
-                        obj *= w;
-                        grad.mapv_inplace(|v| v * w);
-                        hess.mapv_inplace(|v| v * w);
-                    }
-                }
-                acc.0 += obj;
-                self.accumulate_rigid_sigma_pullback(
-                    row, &slices, &grad, &hess, &mut acc.1, &mut acc.2,
-                )?;
-                Ok(())
-            },
-            |total, chunk| {
-                total.0 += chunk.0;
-                total.1 += &chunk.1;
-                total.2.add(&chunk.2);
-            },
-        )?;
-        Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi,
-            score_psi_psi,
-            hessian_psi_psi: Array2::zeros((0, 0)),
-            hessian_psi_psi_operator: Some(Arc::new(acc.into_operator(&slices))),
-        }))
-    }
-
-    pub(super) fn sigma_exact_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.sigma_exact_joint_psihessian_directional_derivative_with_options(
-            block_states,
-            d_beta_flat,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    /// Outer-aware variant of `sigma_exact_joint_psihessian_directional_derivative`.
-    /// See `sigma_exact_joint_psi_terms_with_options` for the row-iter /
-    /// weighting contract — the returned dense Hessian-derivative matrix is
-    /// accumulated with per-row inverse-inclusion weights when a subsample is active.
-    pub(crate) fn sigma_exact_joint_psihessian_directional_derivative_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if self.effective_flex_active(block_states)? {
-            return Err("bernoulli marginal-slope log-sigma Hessian directional derivatives are implemented for the rigid probit marginal-slope kernel; flexible score/link kernels require the analytic denested cell-tensor sigma path"
-                        .to_string());
-        }
-        if self.gaussian_frailty_sd.is_none() {
-            return Ok(None);
-        }
-        let slices = block_slices(self);
-        if d_beta_flat.len() != slices.total {
-            return Err(format!(
-                "bernoulli marginal-slope d_beta length mismatch for sigma Hessian derivative: got {}, expected {}",
-                d_beta_flat.len(),
-                slices.total
-            ));
-        }
-        let n = self.y.len();
-        let primary = primary_slices(&slices);
-        let row_iter = outer_row_indices(options, n).to_vec();
-        // Full-data path carries `w_i == 1.0` for every row, so skip the dense
-        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms_with_options`).
-        let row_weights = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|_| crate::marginal_slope_shared::outer_row_weights_by_index(options, n));
-        let acc = chunked_row_reduction(
-            row_iter.as_slice(),
-            || BernoulliBlockHessianAccumulator::new(&slices),
-            |row, acc| -> Result<(), String> {
-                let row_dir =
-                    self.row_primary_direction_from_flat(row, &slices, &primary, d_beta_flat)?;
-                let direction = [row_dir[0], row_dir[1]];
-                let (_, mut hess) =
-                    self.row_sigma_primary_directional_terms(row, block_states, &direction)?;
-                if let Some(ref weights) = row_weights {
-                    let w = weights[row];
-                    if w != 1.0 {
-                        hess.mapv_inplace(|v| v * w);
-                    }
-                }
-                acc.add_pullback(self, row, &slices, &primary, &hess);
-                Ok(())
-            },
-            |total, chunk| {
-                total.add(&chunk);
-            },
-        )?;
-        Ok(Some(acc.into_operator(&slices).to_dense()))
+        Ok(terms.hess)
     }
 
     #[inline]
     pub(super) fn marginal_link_map(&self, eta: f64) -> Result<BernoulliMarginalLinkMap, String> {
         bernoulli_marginal_link_map(&self.base_link, eta)
-    }
-
-    #[inline]
-    pub(super) fn exact_newton_score_component_from_objective_gradient(
-        objective_gradient_component: f64,
-    ) -> f64 {
-        -objective_gradient_component
-    }
-
-    #[inline]
-    pub(super) fn exact_newton_score_from_objective_gradient(
-        objective_gradient: Array1<f64>,
-    ) -> Array1<f64> {
-        -objective_gradient
     }
 
     #[inline]
@@ -2195,55 +1507,6 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     #[inline]
-    pub(super) fn evaluate_cell_moments_lru(
-        &self,
-        cell: exact_kernel::DenestedCubicCell,
-        max_degree: usize,
-    ) -> Result<exact_kernel::CellMomentState, String> {
-        // When a deviation runtime (score-warp / linkwiggle) is active the
-        // denested-partition cells are a function of the *row's* converged
-        // intercept and slope, so their `(c0..c3, left, right)` fingerprints are
-        // effectively row-unique. The fit-lifetime cross-row LRU then runs at
-        // ~0.1% hit rate at large scale while pinning multiple GiB of resident
-        // moment entries and serialising every row behind its mutex (insert +
-        // eviction churn). Intra-β reuse of a single row's moments is already
-        // served by the `RowCellMomentsBundle`; the cross-row layer buys nothing here. Skip it
-        // and evaluate uncached — bit-identical to a cold LRU miss, which still
-        // honours the affine tail-cell memo inside `evaluate_cell_moments`.
-        if self.flex_active() {
-            return exact_kernel::evaluate_cell_moments(cell, max_degree);
-        }
-        exact_kernel::evaluate_cell_moments_cached(
-            cell,
-            max_degree,
-            &self.cell_moment_lru,
-            Some(&self.cell_moment_cache_stats),
-        )
-    }
-
-    #[inline]
-    pub(super) fn evaluate_cell_derivative_moments_lru(
-        &self,
-        cell: exact_kernel::DenestedCubicCell,
-        max_degree: usize,
-    ) -> Result<exact_kernel::CellDerivativeMomentState, String> {
-        // See `evaluate_cell_moments_lru`: under an active deviation runtime the
-        // cross-row LRU never amortises (row-unique cell fingerprints), so it is
-        // pure resident-memory and lock overhead. Evaluate uncached — identical
-        // to a cold LRU miss, which is exactly what the cached path computes via
-        // `evaluate_cell_derivative_moments_uncached` on a miss.
-        if self.flex_active() {
-            return exact_kernel::evaluate_cell_derivative_moments_uncached(cell, max_degree);
-        }
-        exact_kernel::evaluate_cell_derivative_moments_cached(
-            cell,
-            max_degree,
-            &self.cell_moment_lru,
-            Some(&self.cell_moment_cache_stats),
-        )
-    }
-
-    #[inline]
     pub(super) fn for_each_deviation_basis_cubic_at<F>(
         runtime: &DeviationRuntime,
         primary_range: &std::ops::Range<usize>,
@@ -2298,7 +1561,7 @@ impl BernoulliMarginalSlopeFamily {
         let mut tail_rounding = 0.0;
         for partition_cell in cells {
             let cell = partition_cell.cell;
-            let state = self.evaluate_cell_moments_lru(
+            let state = exact_kernel::evaluate_cell_moments(
                 if survival_side {
                     cell.negated()
                 } else {
@@ -2357,81 +1620,6 @@ impl BernoulliMarginalSlopeFamily {
         )
     }
 
-    /// The row calibration `P(a) = Σ_k w_k Φ(η(a, u_k))` under the finite law
-    /// `grid`, read on its smaller tail: `T = Σ_k w_k Φ(∓η_k)` with
-    /// `P′ = Σ w φ(η)·η_a` and `P″ = Σ w φ(η)·(η_aa − η·η_a²)`, summed by
-    /// [`sum_calibration_tail`]: linearly above its floor, by log-sum-exp
-    /// below it, so the tail keeps its log and ratios past `|q| ≈ 37.5`
-    /// (gam#3639).
-    pub(super) fn evaluate_empirical_grid_calibration_tail(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        grid: &EmpiricalZGrid,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, String> {
-        self.evaluate_empirical_grid_calibration_tail_recording(
-            a,
-            slope,
-            beta_h,
-            beta_w,
-            grid,
-            survival_side,
-            None,
-        )
-    }
-
-    /// [`Self::evaluate_empirical_grid_calibration_tail`], also appending every grid
-    /// node's observed index `η` to `node_etas` in node order when one is given.
-    fn evaluate_empirical_grid_calibration_tail_recording(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        grid: &EmpiricalZGrid,
-        survival_side: bool,
-        mut node_etas: Option<&mut Vec<f64>>,
-    ) -> Result<CalibrationTail, String> {
-        let scale = self.probit_frailty_scale();
-        // A log-space pass revisits the nodes; it records over the linear pass.
-        let recorded_from = node_etas.as_deref().map_or(0, Vec::len);
-        sum_calibration_tail(survival_side, grid.nodes.len(), |sum| {
-            if let Some(etas) = node_etas.as_deref_mut() {
-                etas.truncate(recorded_from);
-            }
-            for (node, weight) in grid.pairs() {
-                // A Newton step reads only `coeff`, `dc_da` and `dc_daa`; the helper
-                // builds those bit-identically to the full observed partials and skips
-                // the rest.
-                let (coeff, dc_da, dc_daa) =
-                    shared_observed_denested_calibration_newton_coefficients(
-                        node,
-                        a,
-                        slope,
-                        self.score_warp.as_ref(),
-                        beta_h,
-                        self.link_dev.as_ref(),
-                        beta_w,
-                        scale,
-                    )?;
-                let eta = eval_coeff4_at(&coeff, node);
-                if let Some(etas) = node_etas.as_deref_mut() {
-                    etas.push(eta);
-                }
-                sum.push(
-                    weight,
-                    eta,
-                    eval_coeff4_at(&dc_da, node),
-                    eval_coeff4_at(&dc_daa, node),
-                );
-            }
-            Ok(())
-        })
-    }
-
     /// The moving-law certificate's `(ln P, ln(1 − P))` of the row's anchor at
     /// intercept `a` under one arm's law of the score (gam#2926, gam#4028):
     /// `P = E[Φ(η(U))]` for `η` the de-nested index, `Σ_k w_k Φ(η(u_k))` on a
@@ -2447,13 +1635,11 @@ impl BernoulliMarginalSlopeFamily {
         law: &super::moving_law_rule::MovingLawRowLaw,
     ) -> Result<(f64, f64), super::moving_law_rule::MovingLawError> {
         use super::moving_law_rule::MovingLawError;
+        let index = self
+            .flex_index(beta_h, beta_w)
+            .map_err(|reason| MovingLawError::AnchorProgram { reason })?;
         law.denested_anchor_log_probabilities(
-            |node| {
-                let obs = self
-                    .observed_denested_cell_partials_at_z(node, a, slope, beta_h, beta_w)
-                    .map_err(|reason| MovingLawError::AnchorProgram { reason })?;
-                Ok(eval_coeff4_at(&obs.coeff, node))
-            },
+            |node| Ok(index.at(a, slope, node)[0]),
             || {
                 Ok(self
                     .denested_partition_cells(a, slope, beta_h, beta_w)
@@ -2479,11 +1665,11 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<(f64, f64, f64, Vec<f64>), String> {
         let marginal = self.marginal_link_map(marginal_eta)?;
+        let index = self.flex_index(beta_h, beta_w)?;
         let mut probabilities = Vec::with_capacity(grid.nodes.len());
         let mut mean = 0.0;
         for (node, weight) in grid.pairs() {
-            let obs = self.observed_denested_cell_partials_at_z(node, a, slope, beta_h, beta_w)?;
-            let probability = normal_cdf(eval_coeff4_at(&obs.coeff, node));
+            let probability = normal_cdf(index.at(a, slope, node)[0]);
             mean += weight * probability;
             probabilities.push(probability);
         }
@@ -2541,369 +1727,30 @@ impl BernoulliMarginalSlopeFamily {
         Ok(())
     }
 
-    /// Single-row link-deviation value and first derivative at `eta0`,
-    /// honouring any cross-block anchor residual on `link_dev`.
-    ///
-    /// The closed-form intercept seed `row_intercept_closed_form_seed` is
-    /// called once per training row from `solve_row_intercept_base`; each
-    /// call needs `ℓ(η_a) = η_a + Φ(η_a) · β` evaluated at the row's pre-
-    /// scale rigid intercept `a_rigid_pre_scale`. When the link-deviation
-    /// runtime has been reparameterised against the marginal+slope
-    /// parametric anchor, the per-row reparameterised basis is
-    ///
-    ///   Φ_new[row, :] = Φ_raw(η_a) − parametric_anchor[row, :] · M
-    ///
-    /// so the design value at `(row, η_a)` is the raw basis minus a row-
-    /// specific subtraction. `runtime.design()` returns the raw basis
-    /// only and `assert`s in this configuration so callers don't
-    /// silently miscompute; instead route through `design_with_anchor_rows`
-    /// with the runtime's cached training-row anchor sliced to a single
-    /// row. The derivative path is unaffected — the subtraction is
-    /// constant in `η`, so its derivative is identically zero.
-    pub(super) fn link_terms_value_d1_at_row(
-        &self,
-        row: usize,
-        eta0: f64,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<(f64, f64), String> {
-        let (Some(runtime), Some(beta)) = (&self.link_dev, beta_w) else {
-            return Ok((eta0, 1.0));
-        };
-        let values = Array1::from_vec(vec![eta0]);
-        let basis = if let Some(anchor_rows) = runtime.anchor_rows_at_training() {
-            if row >= anchor_rows.nrows() {
-                return Err(format!(
-                    "link_terms_value_d1_at_row: row {row} out of bounds for {} cached training anchor rows",
-                    anchor_rows.nrows()
-                ));
-            }
-            let anchor_view = anchor_rows.slice(ndarray::s![row..row + 1, ..]);
-            runtime.design_with_anchor_rows(&values, anchor_view)?
-        } else {
-            runtime.design(&values)?
-        };
-        let d1 = runtime.first_derivative_design(&values)?;
-        Ok((eta0 + basis.row(0).dot(beta), d1.row(0).dot(beta) + 1.0))
-    }
-
+    /// Where a cold row's intercept solve starts: the rigid root, corrected along the
+    /// link's tangent there.
     pub(super) fn row_intercept_closed_form_seed(
         &self,
-        row: usize,
         marginal: BernoulliMarginalLinkMap,
         slope: f64,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<f64, String> {
+        index: &FlexIndex<'_>,
+    ) -> f64 {
         let probit_scale = self.probit_frailty_scale();
-        let a_rigid_pre_scale =
-            rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
-        if beta_w.is_some() {
-            let (l_val, l_d1) = self.link_terms_value_d1_at_row(row, a_rigid_pre_scale, beta_w)?;
-            // The affine inversion divides by ℓ₁ = 1 + w′(a), which the deviation's
-            // structural monotonicity constraints keep positive. Where it is not
-            // positive, or the quotient is not representable, the rigid seed stands.
-            if l_d1 > 0.0 {
-                let ell0 = l_val - l_d1 * a_rigid_pre_scale;
-                let observed_slope = probit_scale * l_d1 * slope;
-                let seed = (marginal.q * (1.0 + observed_slope * observed_slope).sqrt()
-                    / probit_scale
-                    - ell0)
-                    / l_d1;
-                if seed.is_finite() {
-                    return Ok(seed);
-                }
+        let rigid = rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
+        let [value, first, _] = index.link(rigid);
+        // The affine inversion divides by `1 + w′`, which the deviation's structural
+        // monotonicity constraints keep positive. Where it is not positive, or the
+        // quotient is not representable, the rigid seed stands.
+        let link_slope = 1.0 + first;
+        if link_slope > 0.0 {
+            let offset = value - first * rigid;
+            let observed_slope = probit_scale * link_slope * slope;
+            let seed = (marginal.q * observed_slope.hypot(1.0) / probit_scale - offset) / link_slope;
+            if seed.is_finite() {
+                return seed;
             }
         }
-        Ok(a_rigid_pre_scale)
-    }
-
-    /// Pre-seed cold (`NaN`) per-row intercept warm-start slots with the
-    /// closed-form rigid/affine seed for the current `(marginal_eta, slope)`
-    /// state, before the parallel root solves run. Slots already populated
-    /// from a prior PIRLS/outer iteration are preserved verbatim — only NaN
-    /// slots are CAS-installed. This avoids recomputing the seed inside every
-    /// `solve_row_intercept_base` call on cold cycle 0.
-    pub(super) fn preseed_intercept_warm_starts(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(), String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(());
-        }
-        let Some(cache) = self.intercept_warm_starts.as_ref() else {
-            return Ok(());
-        };
-        let beta_w = self.link_beta(block_states)?;
-        let n = self.y.len();
-        if cache.len() != n {
-            return Ok(());
-        }
-        let marginal_eta = &block_states[0].eta;
-        let slope_eta = &block_states[1].eta;
-        let probit_scale = self.probit_frailty_scale();
-
-        // Per-row marginal link map and rigid pre-scale intercept.
-        let marginals: Vec<BernoulliMarginalLinkMap> = (0..n)
-            .into_par_iter()
-            .map(|row| self.marginal_link_map(marginal_eta[row]))
-            .collect::<Result<Vec<_>, _>>()?;
-        let a_pre_scale_vec: Array1<f64> = (0..n)
-            .map(|row| {
-                rigid_intercept_from_marginal(marginals[row].q, slope_eta[row], probit_scale)
-                    / probit_scale
-            })
-            .collect();
-
-        // Batched link-deviation evaluation at each row's pre-scale intercept.
-        //
-        // The closed-form intercept seed needs ℓ(a_pre_scale_i) and
-        // ℓ'(a_pre_scale_i) where
-        //
-        //   ℓ(η) = η + Φ_link_dev(η) · β_link
-        //
-        // is the row-i link deviation. After
-        // `install_compiled_flex_block_into_runtime`
-        // reparameterised the link-deviation runtime against the
-        // marginal+slope parametric anchor union, the per-row
-        // reparameterised basis is
-        //
-        //   Φ_new[i, :] = Φ_raw(η_i) − parametric_anchor[i, :] · M
-        //
-        // so ℓ depends on the row through both the raw basis evaluation
-        // and the row-specific subtraction. The basis derivative is
-        // unaffected: the subtraction is independent of η.
-        //
-        // Evaluating `link_dev.design()` on a single-row `eta0` vector
-        // would discard the row-specific subtraction (`design()`
-        // asserts that the runtime has no anchor residual exactly
-        // to prevent this silent miscompute). Instead, feed the
-        // full-length per-row `a_pre_scale_vec` through
-        // `design_at_training_with_residual` so the runtime applies the
-        // cached training-row parametric anchor matrix at the correct
-        // row for every evaluation. For runtimes without an
-        // anchor_residual the same call falls back to raw `design()`.
-        let (l_val_vec, l_d1_vec) = match (&self.link_dev, beta_w) {
-            (Some(runtime), Some(beta)) => {
-                let basis = runtime.design_at_training_with_residual(&a_pre_scale_vec)?;
-                let d1 = runtime.first_derivative_design(&a_pre_scale_vec)?;
-                (&a_pre_scale_vec + &basis.dot(beta), d1.dot(beta) + 1.0)
-            }
-            _ => (a_pre_scale_vec.clone(), Array1::ones(n)),
-        };
-
-        let seeds: Vec<f64> = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let a = a_pre_scale_vec[row];
-                let ell1 = l_d1_vec[row];
-                if ell1 > 0.0 {
-                    let ell0 = l_val_vec[row] - ell1 * a;
-                    let observed_slope = probit_scale * ell1 * slope_eta[row];
-                    (marginals[row].q * (1.0 + observed_slope * observed_slope).sqrt()
-                        / probit_scale
-                        - ell0)
-                        / ell1
-                } else {
-                    a
-                }
-            })
-            .collect();
-        // Resolve β_h once for the preseed sweep so each row's tag includes
-        // the joint β that the FLEX intercept root actually depends on.
-        let beta_h = self.score_beta(block_states)?;
-        let mut preseeded = 0usize;
-        let mut kept_warm = 0usize;
-        for (row, seed) in seeds.iter().enumerate() {
-            if !seed.is_finite() {
-                continue;
-            }
-            let beta_tag = hash_intercept_warm_start_key_flex(
-                marginal_eta[row],
-                slope_eta[row],
-                beta_h,
-                beta_w,
-            );
-            match cache.compare_exchange_unseeded(row, *seed, beta_tag) {
-                Ok(()) => preseeded += 1,
-                Err(prev_tag) => {
-                    if prev_tag == beta_tag {
-                        // A prior write at the same β already published a
-                        // value for this row; the cached intercept is reused
-                        // verbatim by the subsequent root solve.
-                        kept_warm += 1;
-                    }
-                }
-            }
-        }
-        log::debug!(
-            "[bernoulli intercept warm-start] preseeded={} (cold), kept_warm={} (carried over from previous PIRLS)",
-            preseeded,
-            kept_warm,
-        );
-        Ok(())
-    }
-
-    /// Row-subset variant of [`preseed_intercept_warm_starts`]: seeds only the
-    /// entries in `rows`, building intermediate vectors over all `n` training
-    /// rows only where the link-deviation runtime requires full-length input
-    /// (so correctness is identical to the full-`n` path for those rows).
-    ///
-    /// Used when `build_exact_eval_cache_with_options_and_context_rows` is
-    /// called with a non-`None` `context_rows` slice so that the warm-start
-    /// preseed does not pay O(n) work for a subsampled cache build.
-    pub(super) fn preseed_intercept_warm_starts_for_rows(
-        &self,
-        block_states: &[ParameterBlockState],
-        rows: &[usize],
-    ) -> Result<(), String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(());
-        }
-        let Some(cache) = self.intercept_warm_starts.as_ref() else {
-            return Ok(());
-        };
-        let beta_w = self.link_beta(block_states)?;
-        let n = self.y.len();
-        if cache.len() != n {
-            return Ok(());
-        }
-        let marginal_eta = &block_states[0].eta;
-        let slope_eta = &block_states[1].eta;
-        let probit_scale = self.probit_frailty_scale();
-
-        // Per-row marginal link map — computed only for the selected rows.
-        let marginals_for_rows: Vec<(usize, BernoulliMarginalLinkMap)> = rows
-            .iter()
-            .copied()
-            .filter(|&row| row < n)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|row| {
-                let m = self.marginal_link_map(marginal_eta[row])?;
-                Ok((row, m))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-
-        // Pre-scale intercept for selected rows.  We still need a full-length
-        // array for the link-deviation design call (the runtime's anchor
-        // residual is indexed by training-row position).  Fill non-selected
-        // positions with NaN — they are never read by the seed computation.
-        let mut a_pre_scale_vec: Array1<f64> = Array1::from_elem(n, f64::NAN);
-        for &(row, ref m) in &marginals_for_rows {
-            a_pre_scale_vec[row] =
-                rigid_intercept_from_marginal(m.q, slope_eta[row], probit_scale) / probit_scale;
-        }
-
-        // Batched link-deviation evaluation — must pass the full-length vector
-        // so the runtime's per-row anchor residual is applied at the correct
-        // positions.  NaN entries at non-selected rows propagate safely: we
-        // never read those positions below.
-        let (l_val_vec, l_d1_vec) = match (&self.link_dev, beta_w) {
-            (Some(runtime), Some(beta)) => {
-                let basis = runtime.design_at_training_with_residual(&a_pre_scale_vec)?;
-                let d1 = runtime.first_derivative_design(&a_pre_scale_vec)?;
-                (&a_pre_scale_vec + &basis.dot(beta), d1.dot(beta) + 1.0)
-            }
-            _ => (a_pre_scale_vec.clone(), Array1::ones(n)),
-        };
-
-        // Compute seeds and seed the cache only for the selected rows.
-        let seeds: Vec<(usize, f64)> = marginals_for_rows
-            .par_iter()
-            .map(|&(row, ref m)| {
-                let a = a_pre_scale_vec[row];
-                let ell1 = l_d1_vec[row];
-                let seed = if ell1 > 0.0 {
-                    let ell0 = l_val_vec[row] - ell1 * a;
-                    let observed_slope = probit_scale * ell1 * slope_eta[row];
-                    (m.q * (1.0 + observed_slope * observed_slope).sqrt() / probit_scale - ell0)
-                        / ell1
-                } else {
-                    a
-                };
-                (row, seed)
-            })
-            .collect();
-
-        let beta_h = self.score_beta(block_states)?;
-        let mut preseeded = 0usize;
-        let mut kept_warm = 0usize;
-        for (row, seed) in seeds {
-            if !seed.is_finite() {
-                continue;
-            }
-            let beta_tag = hash_intercept_warm_start_key_flex(
-                marginal_eta[row],
-                slope_eta[row],
-                beta_h,
-                beta_w,
-            );
-            match cache.compare_exchange_unseeded(row, seed, beta_tag) {
-                Ok(()) => preseeded += 1,
-                Err(prev_tag) => {
-                    if prev_tag == beta_tag {
-                        kept_warm += 1;
-                    }
-                }
-            }
-        }
-        log::debug!(
-            "[bernoulli intercept warm-start rows={}] preseeded={} (cold), kept_warm={} (carried over from previous PIRLS)",
-            rows.len(),
-            preseeded,
-            kept_warm,
-        );
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(super) struct BernoulliInterceptSolveStats {
-    pub(super) cached_short_circuit: AtomicUsize,
-    pub(super) closed_form_short_circuit: AtomicUsize,
-    pub(super) full_solver: AtomicUsize,
-    pub(super) seed_residual_le_1e12: AtomicUsize,
-    pub(super) seed_residual_le_1e10: AtomicUsize,
-    pub(super) seed_residual_le_1e8: AtomicUsize,
-    pub(super) seed_residual_le_resolution: AtomicUsize,
-    pub(super) seed_residual_gt_resolution: AtomicUsize,
-    pub(super) max_full_solver_iters: AtomicUsize,
-}
-
-impl BernoulliInterceptSolveStats {
-    pub(super) fn record_seed_residual(&self, residual: f64, resolution: f64) {
-        let abs = residual.abs();
-        // Work bound (#2469): these bin edges only choose which diagnostic counter
-        // to bump; the counters reach nothing but the intercept-seed log line.
-        const SEED_RESIDUAL_BIN_EDGES: [f64; 3] = [1e-12, 1e-10, 1e-8];
-        if abs <= SEED_RESIDUAL_BIN_EDGES[0] {
-            self.seed_residual_le_1e12.fetch_add(1, Ordering::Relaxed);
-        } else if abs <= SEED_RESIDUAL_BIN_EDGES[1] {
-            self.seed_residual_le_1e10.fetch_add(1, Ordering::Relaxed);
-        } else if abs <= SEED_RESIDUAL_BIN_EDGES[2] {
-            self.seed_residual_le_1e8.fetch_add(1, Ordering::Relaxed);
-        } else if abs.is_finite() && abs <= resolution {
-            self.seed_residual_le_resolution
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.seed_residual_gt_resolution
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn record_full_solver(&self, refine_iters: usize) {
-        self.full_solver.fetch_add(1, Ordering::Relaxed);
-        let mut current = self.max_full_solver_iters.load(Ordering::Relaxed);
-        while refine_iters > current {
-            match self.max_full_solver_iters.compare_exchange_weak(
-                current,
-                refine_iters,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(next) => current = next,
-            }
-        }
+        rigid
     }
 }
 
@@ -3102,8 +1949,6 @@ mod empirical_rigid_jet_oracle_tests {
             score_warp: None,
             link_dev: None,
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         }
@@ -3566,8 +2411,7 @@ mod empirical_rigid_jet_oracle_tests {
         // of size `q²` cancel to `O(1)`, so every order at or above two carries a
         // relative rounding of `ε·q²` from that one subtraction (four rounded
         // operations: `λ²`, `qλ`, their difference and the solve's quotient by
-        // `Ψ_α`). The old Hermite-moment table missed order five by a factor of a
-        // hundred.
+        // `Ψ_α`).
         let q = 39.0_f64;
         for (k, &exact) in EXACT.iter().enumerate() {
             let table = taylor.partial(k, 0);
@@ -4035,8 +2879,6 @@ mod empirical_flex_jet_oracle_tests {
                 Some(runtime.clone())
             },
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };
@@ -4445,11 +3287,6 @@ mod empirical_flex_jet_oracle_tests {
         }
     }
 
-    // The canonical Order2 witness is `canonical_flex_row_program_order2`, which executes
-    // `BmsFlexRowProgram::evaluate`. The former test-only Jet2 likelihood was
-    // deleted: keeping a second row expression as an oracle defeated the
-    // single-source contract this gate is meant to enforce.
-
     fn runtime_for_primary_dimension(total_dimension: usize) -> DeviationRuntime {
         // A clamped cubic vector with `k` internal knots keeps `k + 1` directions
         // after the smoothness drop, so every width from one up is reachable. A
@@ -4517,7 +3354,6 @@ mod empirical_flex_jet_oracle_tests {
             BernoulliMarginalSlopeRowExactContext {
                 intercept,
                 m_a: f_a,
-                intercept_fast_path: false,
             },
         )
     }
@@ -4569,7 +3405,6 @@ mod empirical_flex_jet_oracle_tests {
                     .build_exact_eval_cache(&states)
                     .expect("empirical FLEX batch oracle cache");
                 assert_eq!(cache.primary.total, r);
-                let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, 0);
                 let mut directions = (0..5)
                     .map(|lane| {
                         Array1::from_shape_fn(r, |axis| {
@@ -4589,19 +3424,14 @@ mod empirical_flex_jet_oracle_tests {
                     .map(|direction| {
                         fixture
                             .family
-                            .row_primary_third_contracted(0, &states, &cache, row_ctx, direction)
+                            .row_thirds(0, &states, &cache, std::slice::from_ref(direction))
                             .expect("single empirical FLEX third contraction")
+                            .remove(0)
                     })
                     .collect::<Vec<_>>();
                 let batched = fixture
                     .family
-                    .row_primary_third_contracted_many_with_moments(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &directions,
-                    )
+                    .row_thirds(0, &states, &cache, &directions)
                     .expect("batched empirical FLEX third contractions");
                 for lane in 0..directions.len() {
                     assert_matrix_close(
@@ -4625,15 +3455,14 @@ mod empirical_flex_jet_oracle_tests {
                     basis[axis] = 1.0;
                     let third = fixture
                         .family
-                        .row_primary_third_contracted(0, &states, &cache, row_ctx, &basis)
-                        .expect("basis empirical FLEX third contraction");
+                        .row_thirds(0, &states, &cache, std::slice::from_ref(&basis))
+                        .expect("basis empirical FLEX third contraction")
+                        .remove(0);
                     expected_trace[axis] = third.iter().zip(&gram).map(|(t, g)| t * g).sum();
                 }
                 let actual_trace = fixture
                     .family
-                    .row_primary_third_trace_gradient_with_moments(
-                        0, &states, &cache, row_ctx, &gram,
-                    )
+                    .row_third_trace_gradient(0, &states, &cache, &gram)
                     .expect("batched empirical FLEX trace gradient");
                 for axis in 0..r {
                     let expected = expected_trace[axis];
@@ -4655,26 +3484,14 @@ mod empirical_flex_jet_oracle_tests {
                     .map(|&(direction_u, direction_v)| {
                         fixture
                             .family
-                            .row_primary_fourth_contracted(
-                                0,
-                                &states,
-                                &cache,
-                                row_ctx,
-                                direction_u,
-                                direction_v,
-                            )
+                            .row_fourths(0, &states, &cache, &[(direction_u, direction_v)])
                             .expect("single empirical FLEX fourth contraction")
+                            .remove(0)
                     })
                     .collect::<Vec<_>>();
                 let fourth_batched = fixture
                     .family
-                    .row_primary_fourth_contracted_many(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &direction_pairs,
-                    )
+                    .row_fourths(0, &states, &cache, &direction_pairs)
                     .expect("batched empirical FLEX fourth contractions");
                 for lane in 0..direction_pairs.len() {
                     assert_matrix_close(
@@ -4707,7 +3524,6 @@ mod empirical_flex_jet_oracle_tests {
                     .build_exact_eval_cache(&states)
                     .expect("empirical FLEX axis-basis oracle cache");
                 assert_eq!(cache.primary.total, r);
-                let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, 0);
                 let directions = (0..=r)
                     .map(|lane| {
                         Array1::from_shape_fn(r, |axis| {
@@ -4730,20 +3546,15 @@ mod empirical_flex_jet_oracle_tests {
 
                 let thirds = fixture
                     .family
-                    .row_primary_third_contracted_many_with_moments(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &directions,
-                    )
+                    .row_thirds(0, &states, &cache, &directions)
                     .expect("axis-basis empirical FLEX third contractions");
                 let mut third_scale = 0.0_f64;
                 for (lane, direction) in directions.iter().enumerate() {
                     let single = fixture
                         .family
-                        .row_primary_third_contracted(0, &states, &cache, row_ctx, direction)
-                        .expect("single empirical FLEX third contraction");
+                        .row_thirds(0, &states, &cache, std::slice::from_ref(direction))
+                        .expect("single empirical FLEX third contraction")
+                        .remove(0);
                     third_scale = single
                         .iter()
                         .fold(third_scale, |m, value| m.max(value.abs()));
@@ -4760,27 +3571,15 @@ mod empirical_flex_jet_oracle_tests {
                     .collect::<Vec<_>>();
                 let fourths = fixture
                     .family
-                    .row_primary_fourth_contracted_many(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &direction_pairs,
-                    )
+                    .row_fourths(0, &states, &cache, &direction_pairs)
                     .expect("axis-basis empirical FLEX fourth contractions");
                 let mut fourth_scale = 0.0_f64;
                 for (lane, &(direction_u, direction_v)) in direction_pairs.iter().enumerate() {
                     let single = fixture
                         .family
-                        .row_primary_fourth_contracted(
-                            0,
-                            &states,
-                            &cache,
-                            row_ctx,
-                            direction_u,
-                            direction_v,
-                        )
-                        .expect("single empirical FLEX fourth contraction");
+                        .row_fourths(0, &states, &cache, &[(direction_u, direction_v)])
+                        .expect("single empirical FLEX fourth contraction")
+                        .remove(0);
                     fourth_scale = single
                         .iter()
                         .fold(fourth_scale, |m, value| m.max(value.abs()));
@@ -4805,200 +3604,45 @@ mod empirical_flex_jet_oracle_tests {
         }
     }
 
-    /// gnomon#2337: the empirical calibration tail evaluator builds only the three
-    /// observed channels it sums, and the row plan reads the root's node index `η`
-    /// recorded by that evaluator instead of re-evaluating both spans of every node there.
-    /// Both must match the full observed-partials route bit for bit: the evaluator at three
-    /// intercepts on both tails, and the plan's root, `1/F_a` and order-two row jet against
-    /// a plan assembled from full partials at the root the same log-tail solve returns
-    /// from the same seed (gam#3333).
+    /// The index and its intercept derivatives, read off the deviations' curves,
+    /// against the cubic-cell partials, inside and outside the support.
     #[test]
-    fn empirical_calibration_newton_reuse_matches_full_partials_bitwise_2337() {
+    fn flex_index_matches_the_cubic_cell_partials_2337() {
+        use crate::marginal_slope_shared::observed_denested_cell_partials;
         for is_score_warp in [true, false] {
             let fx = make_fixture(is_score_warp);
-            let r = fx.primary.total;
-            let dev_range = if is_score_warp {
-                fx.primary.h.clone().unwrap()
-            } else {
-                fx.primary.w.clone().unwrap()
-            };
-            let mut p0 = vec![0.0; r];
-            p0[fx.primary.q] = 0.2;
-            p0[fx.primary.slope] = 0.35;
-            for (k, i) in dev_range.clone().enumerate() {
-                p0[i] = fx.beta_dev[k];
-            }
-            let (q, b) = (p0[fx.primary.q], p0[fx.primary.slope]);
-            let beta: Array1<f64> = Array1::from_iter(dev_range.map(|i| p0[i]));
+            let beta = Array1::from_iter(fx.beta_dev.iter().copied());
             let (beta_h, beta_w) = if is_score_warp {
                 (Some(&beta), None)
             } else {
                 (None, Some(&beta))
             };
-            let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
-            // The tail evaluator through the full observed partials.
-            let full_tail = |a: f64, survival_side: bool| -> CalibrationTail {
-                let mut tail = 0.0;
-                let mut density = 0.0;
-                let mut density_slope = 0.0;
-                for (node, weight) in fx.grid.pairs() {
-                    let obs = fx
-                        .family
-                        .observed_denested_cell_partials_at_z(node, a, b, beta_h, beta_w)
-                        .expect("full observed partials");
-                    let eta = eval_coeff4_at(&obs.coeff, node);
-                    let eta_a = eval_coeff4_at(&obs.dc_da, node);
-                    let eta_aa = eval_coeff4_at(&obs.dc_daa, node);
-                    let pdf = normal_pdf(eta);
-                    tail += weight * normal_cdf(if survival_side { -eta } else { eta });
-                    density += weight * pdf * eta_a;
-                    density_slope += weight * pdf * (eta_aa - eta * eta_a * eta_a);
-                }
-                CalibrationTail::from_linear(
-                    tail,
-                    density,
-                    Some(density_slope),
-                    fx.grid.nodes.len(),
-                    0.0,
-                )
-            };
-            let bits = |t: CalibrationTail| {
-                [
-                    t.log_tail.to_bits(),
-                    t.density_ratio.to_bits(),
-                    t.density_slope_ratio.map(f64::to_bits).unwrap_or(u64::MAX),
-                    t.summands as u64,
-                ]
-            };
-
-            let plan = compiled_flex_fixture_program(&fx, &p0);
-            for a in [
-                plan.intercept_root - 0.3,
-                plan.intercept_root,
-                plan.intercept_root + 0.3,
-            ] {
-                for survival_side in [true, false] {
-                    let trimmed = fx
-                        .family
-                        .evaluate_empirical_grid_calibration_tail(
-                            a,
-                            b,
-                            beta_h,
-                            beta_w,
-                            &fx.grid,
-                            survival_side,
-                        )
-                        .expect("trimmed calibration tail evaluation");
-                    assert_eq!(
-                        bits(trimmed),
-                        bits(full_tail(a, survival_side)),
-                        "kind={is_score_warp} a={a} survival={survival_side}: calibration tail terms"
-                    );
+            let family = &fx.family;
+            let index = family.flex_index(beta_h, beta_w).expect("flex index");
+            let b = 0.35;
+            for a in [-4.0, -0.3, 0.2, 4.0] {
+                for &z in fx.grid.nodes.iter().chain(&[-6.0, 6.0]) {
+                    let partials = observed_denested_cell_partials(
+                        z,
+                        a,
+                        b,
+                        family.score_warp.as_ref(),
+                        beta_h,
+                        family.link_dev.as_ref(),
+                        beta_w,
+                        family.probit_frailty_scale(),
+                    )
+                    .expect("cubic-cell partials");
+                    let expected = [partials.coeff, partials.dc_da, partials.dc_daa]
+                        .map(|coefficients| eval_coeff4_at(&coefficients, z));
+                    for (value, expected) in index.at(a, b, z).into_iter().zip(expected) {
+                        assert!(
+                            (value - expected).abs() <= 1e-11 * (1.0 + expected.abs()),
+                            "kind={is_score_warp} a={a} z={z}: {value:e} vs {expected:e}"
+                        );
+                    }
                 }
             }
-
-            // The root solve and node programs on full partials, from the same seed
-            // `compiled_flex_fixture_program` passes.
-            let scale = fx.family.probit_frailty_scale();
-            let seed_marginal = bernoulli_marginal_link_map(
-                &InverseLink::Standard(gam_problem::StandardLink::Probit),
-                q,
-            )
-            .expect("link map");
-            let survival_side = marginal.q >= 0.0;
-            let log_target = smaller_tail_log_target(marginal.q);
-            let (root, _) = solve_log_tail_root(
-                witness_intercept(&fx, seed_marginal.mu, b, &beta, scale),
-                survival_side,
-                |a| full_tail(a, survival_side).log_residual(survival_side, log_target),
-                "reference empirical BMS intercept",
-                String::new,
-            )
-            .expect("reference log-tail root");
-            // The row program writes its constraint in the unit `N = Φ(−|q|)`
-            // (gam#3639): `F_a = P′/N`, node stacks `(∓Φ(∓η), φ(η)·…)/N`.
-            let unit = CalibrationUnit::new(marginal.q);
-            let f_a = full_tail(root, survival_side).density_in_unit(unit.log_unit());
-            assert_eq!(
-                plan.intercept_root.to_bits(),
-                root.to_bits(),
-                "kind={is_score_warp}: calibration root"
-            );
-            assert_eq!(
-                plan.inv_f_a.to_bits(),
-                (1.0 / f_a).to_bits(),
-                "kind={is_score_warp}: 1/F_a at the root"
-            );
-            let calibration = fx
-                .grid
-                .pairs()
-                .map(|(node, weight)| {
-                    let index = fx
-                        .family
-                        .compile_empirical_bms_index_program(&fx.primary, root, b, node)
-                        .expect("node index program");
-                    let obs = fx
-                        .family
-                        .observed_denested_cell_partials_at_z(node, root, b, beta_h, beta_w)
-                        .expect("full observed partials at the root");
-                    let eta = eval_coeff4_at(&obs.coeff, node);
-                    let cdf_stack = unit.cdf_stack(eta);
-                    BmsFlexCalibrationProgramNode {
-                        index,
-                        weight,
-                        cdf_stack,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let z_obs = fx.family.z[0];
-            let observed = fx
-                .family
-                .compile_empirical_bms_index_program(&fx.primary, root, b, z_obs)
-                .expect("observed index program");
-            let obs = fx
-                .family
-                .observed_denested_cell_partials_at_z(z_obs, root, b, beta_h, beta_w)
-                .expect("observed partials at the root");
-            let observed_sign = 2.0 * fx.family.y[0] - 1.0;
-            let signed = observed_sign * eval_coeff4_at(&obs.coeff, z_obs);
-            let point = BmsFlexProgramPoint::new(
-                &fx.primary,
-                b,
-                beta_h,
-                beta_w,
-                root,
-                1.0 / f_a,
-                scale,
-                unit.marginal_stack(),
-            )
-            .expect("reference program point");
-            let reference = BmsFlexRowProgram::from_parts(
-                point,
-                calibration,
-                observed,
-                observed_sign,
-                unary_derivatives_neglog_phi(signed, fx.family.weights[0]),
-            )
-            .expect("reference row plan");
-            let order_two_bits = |program: &BmsFlexRowProgram| -> Vec<u64> {
-                let arena = DynamicJetArena::new();
-                let vars = arena.alloc_slice_fill_with(r, |axis| {
-                    gam_math::jet_scalar::DynamicOrder2::variable(p0[axis], axis, r, &arena)
-                });
-                let jet = program
-                    .evaluate(vars, 2, &arena)
-                    .expect("order-two row jet");
-                std::iter::once(jet.value())
-                    .chain(jet.g().iter().copied())
-                    .chain(jet.h().iter().copied())
-                    .map(f64::to_bits)
-                    .collect()
-            };
-            assert_eq!(
-                order_two_bits(&plan),
-                order_two_bits(&reference),
-                "kind={is_score_warp}: order-two row jet"
-            );
         }
     }
 
@@ -5061,10 +3705,10 @@ mod empirical_flex_jet_oracle_tests {
                         cells.log_tail,
                         cells.tail_rounding_ratio
                     );
-                    let grid = fx
-                        .family
-                        .evaluate_empirical_grid_calibration_tail(a, 0.35, beta_h, beta_w, &fx.grid, side)
-                        .expect("grid calibration tail");
+                    let grid = fx.family
+                        .flex_index(beta_h, beta_w)
+                        .expect("flex index")
+                        .grid_tail(a, 0.35, &fx.grid, side);
                     assert_eq!(grid.tail_rounding_ratio, 0.0);
                 }
             }
@@ -5261,8 +3905,9 @@ mod empirical_flex_jet_oracle_tests {
             for a in [-1.3, 0.0, 0.8] {
                 let grid_tail = |side| {
                     fx.family
-                        .evaluate_empirical_grid_calibration_tail(a, b, beta_h, beta_w, &fx.grid, side)
-                        .expect("grid calibration tail")
+                        .flex_index(beta_h, beta_w)
+                        .expect("flex index")
+                        .grid_tail(a, b, &fx.grid, side)
                 };
                 let cell_tail = |side| {
                     fx.family
@@ -5297,29 +3942,23 @@ mod empirical_flex_jet_oracle_tests {
                 }
             }
 
+            let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
             let solve = |q: f64, seed: f64| -> (f64, CalibrationTail) {
                 let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
                 let survival_side = marginal.q >= 0.0;
                 let log_target = smaller_tail_log_target(marginal.q);
                 let tail = |a: f64| {
-                    fx.family.evaluate_empirical_grid_calibration_tail(
-                        a,
-                        b,
-                        beta_h,
-                        beta_w,
-                        &fx.grid,
-                        survival_side,
-                    )
+                    index.grid_tail(a, b, &fx.grid, survival_side)
                 };
                 let (root, _) = solve_log_tail_root(
                     seed,
                     survival_side,
-                    |a| tail(a)?.log_residual(survival_side, log_target),
+                    |a| tail(a).log_residual(survival_side, log_target),
                     "deep-tail BMS intercept",
                     || format!("q={q}"),
                 )
                 .expect("deep-tail root");
-                (root, tail(root).expect("tail at the root"))
+                (root, tail(root))
             };
 
             let q = 7.66;
@@ -5408,21 +4047,12 @@ mod empirical_flex_jet_oracle_tests {
                             &fx.grid,
                         )
                         .expect("empirical flex plan where node densities underflow");
+                    let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
                     let linear_jacobian: f64 = fx
                         .grid
                         .pairs()
                         .map(|(node, weight)| {
-                            let obs = fx
-                                .family
-                                .observed_denested_cell_partials_at_z(
-                                    node,
-                                    plan.intercept_root,
-                                    b,
-                                    beta_h,
-                                    beta_w,
-                                )
-                                .expect("observed partials at the root");
-                            weight * normal_pdf(eval_coeff4_at(&obs.coeff, node))
+                            weight * normal_pdf(index.at(plan.intercept_root, b, node)[0])
                         })
                         .sum();
                     (plan, linear_jacobian)

@@ -1,18 +1,18 @@
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_linalg::faer_ndarray::{FaerArrayView, array2_to_matmut, matmul_parallelism};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, CowArray, Ix2};
 
 use crate::manifold::{
     GeometryError, GeometryResult, RiemannianManifold, check_len, flatten, from_flat, identity,
-    inverse, matrix_det, matrix_exp, orthonormal_completion, skew_log_orthogonal, sym,
+    matrix_det, matrix_exp, orthonormal_completion, skew_log_orthogonal, sym,
     tangent_basis_metric_orthonormal,
 };
 use crate::manifolds::sphere::SphereManifold;
 
 /// `alpha · A · B` accumulated into `out` or replacing it: one CPU GEMM on views. Frames can
-/// be thousands wide and these run inside trust regions whose objectives occupy the device;
-/// shipping each product across measured as most of a support fit's wall time.
+/// be thousands wide, and shipping each product to a device and back measured as most of a
+/// fit's wall time.
 fn gemm(out: &mut Array2<f64>, accumulate: bool, alpha: f64, a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) {
     let (m, k) = a.dim();
     let n = b.ncols();
@@ -44,7 +44,7 @@ impl StiefelManifold {
     /// Construct the Stiefel manifold `St(n, k) = {Y ∈ ℝ^{n×k} : YᵀY = I_k}`
     /// of `k`-frames in `ℝⁿ`. This object exists only for `1 ≤ k ≤ n`: with
     /// `k > n` there cannot be `k` orthonormal columns in `ℝⁿ`, the dimension
-    /// `nk − k(k+1)/2` ceases to describe a frame manifold, and no retraction
+    /// `nk − k(k+1)/2` ceases to describe a frame manifold, and no exponential
     /// can produce `k` orthonormal columns. The domain is
     /// rejected here, before any dimension, projection, exponential, or
     /// curvature computation can run on a nonexistent manifold.
@@ -57,11 +57,12 @@ impl StiefelManifold {
         Ok(Self { k, n })
     }
 
-    /// The `n × k` matrix a flat vector stores, as a view (no copy).
-    fn frame<'a>(&self, v: ArrayView1<'a, f64>, what: &'static str) -> GeometryResult<ArrayView2<'a, f64>> {
+    /// The `n × k` matrix a flat vector stores: a view of it, or a copy when its entries are
+    /// not next to each other, as in a column of a matrix.
+    fn frame<'a>(&self, v: &'a ArrayView1<'_, f64>, what: &'static str) -> GeometryResult<CowArray<'a, f64, Ix2>> {
         check_len(what, v.len(), self.n * self.k)?;
-        v.into_shape_with_order((self.n, self.k))
-            .map_err(|_| GeometryError::InvalidPoint("Stiefel: a flat frame is not contiguous"))
+        v.to_shape((self.n, self.k))
+            .map_err(|_| GeometryError::InvalidPoint("Stiefel: a flat frame has another size"))
     }
 
     /// For `k == 1` the Stiefel manifold `St(n, 1)` is exactly the unit sphere
@@ -158,25 +159,6 @@ impl RiemannianManifold for StiefelManifold {
         stiefel_canonical_log(&y, &y_target, self.n, self.k)
     }
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.parallel_transport(point_along, vec);
-        }
-        check_len("Stiefel transported vector", vec.len(), self.ambient_dim())?;
-        // Parallel transport along a Stiefel geodesic under the canonical
-        // connection has no elementary closed form for k > 1, and endpoint
-        // tangent projection is *not* parallel transport (it does not preserve
-        // the canonical inner product and can annihilate nonzero vectors).
-        // Refuse rather than return a mathematically false value.
-        Err(GeometryError::Unsupported(
-            "Stiefel parallel_transport: no closed-form transport for k > 1",
-        ))
-    }
-
     /// Gram matrix of the **canonical metric**
     /// `⟨Δ₁, Δ₂⟩ = tr(Δ₁ᵀ(I − ½YYᵀ)Δ₂)`, expressed in the flattened ambient
     /// basis so that `vec(Δ₁)ᵀ G vec(Δ₂)` reproduces this inner
@@ -236,38 +218,10 @@ impl RiemannianManifold for StiefelManifold {
         if let Some(sphere) = self.as_sphere() {
             return sphere.metric_product(point, tangent);
         }
-        let y = self.frame(point, "Stiefel metric point")?;
-        let delta = self.frame(tangent, "Stiefel metric tangent")?;
+        let y = self.frame(&point, "Stiefel metric point")?;
+        let delta = self.frame(&tangent, "Stiefel metric tangent")?;
+        let (y, delta) = (y.view(), delta.view());
         Ok(flatten(&minus_y_times(delta, y, product(y.t(), delta).view(), 0.5)))
-    }
-
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.sectional_curvature(point, tangent_pair);
-        }
-        check_len("Stiefel curvature point", point.len(), self.ambient_dim())?;
-        check_len(
-            "Stiefel curvature tangent u",
-            tangent_pair.0.len(),
-            self.ambient_dim(),
-        )?;
-        check_len(
-            "Stiefel curvature tangent v",
-            tangent_pair.1.len(),
-            self.ambient_dim(),
-        )?;
-        // The canonical-metric Stiefel sectional curvature for k > 1 is a
-        // nontrivial expression in the horizontal/vertical components of the
-        // tangent pair; returning 0.0 (flat) is simply wrong (St(n, 1) is the
-        // curvature-+1 sphere, handled above). Until the full curvature tensor
-        // is wired up, refuse rather than report a false flat value.
-        Err(GeometryError::Unsupported(
-            "Stiefel sectional_curvature: no closed-form value for k > 1",
-        ))
     }
 
     fn project_tangent(
@@ -275,106 +229,11 @@ impl RiemannianManifold for StiefelManifold {
         point: ArrayView1<'_, f64>,
         vec: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel projection point")?;
-        let z = self.frame(vec, "Stiefel projection vector")?;
+        let y = self.frame(&point, "Stiefel projection point")?;
+        let z = self.frame(&vec, "Stiefel projection vector")?;
+        let (y, z) = (y.view(), z.view());
         // Tangent projection Z − Y·sym(YᵀZ).
         Ok(flatten(&minus_y_times(z, y, sym(&product(y.t(), z)).view(), 1.0)))
-    }
-
-    /// Riemannian gradient under the **canonical metric**
-    /// `⟨Δ₁,Δ₂⟩ = tr(Δ₁ᵀ(I−½YYᵀ)Δ₂)`. For a scalar `f` with ambient
-    /// differential `E` (the `n×k` matrix of partials), the Riesz representative
-    /// is the Edelman–Arias–Smith closed form
-    ///
-    /// ```text
-    ///   grad f(Y) = E − Y Eᵀ Y.
-    /// ```
-    ///
-    /// It is tangent (`Yᵀgrad` is skew: `Yᵀgrad = YᵀE − EᵀY = −(Yᵀgrad)ᵀ`) and
-    /// satisfies `⟨grad, Δ⟩_canonical = tr(Eᵀ Δ) = ⟨E, Δ⟩` for every tangent `Δ`
-    /// (the half-trace corrections contract a *symmetric* matrix against the
-    /// skew `YᵀΔ` and vanish). This is the metric-raising default specialized to
-    /// the canonical metric — computed directly to avoid forming the `nk×nk`
-    /// metric tensor. The *embedded* projection `E − Y·sym(YᵀE)`
-    /// ([`Self::project_tangent`]) is the Euclidean-metric gradient and is wrong off
-    /// the `YᵀΔ = 0` subspace for `k ≥ 2` (issue #955).
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        // For k == 1 the Stiefel manifold is the unit sphere, whose canonical
-        // metric is the embedded one; the gradient is the tangent projection.
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.riemannian_gradient(point, euclidean_grad);
-        }
-        let y = self.frame(point, "Stiefel gradient point")?;
-        let e = self.frame(euclidean_grad, "Stiefel gradient")?;
-        // grad = E − Y (Eᵀ Y).
-        Ok(flatten(&minus_y_times(e, y, product(e.t(), y).view(), 1.0)))
-    }
-
-    /// Cayley retraction `R_Y(Δ) = (I − ½W)⁻¹(I + ½W) Y` with `W` the skew generator of the
-    /// canonical geodesic [`exp_map`](Self::exp_map) uses (`W Y = Δ`). The Cayley transform
-    /// agrees with `exp(W)` through second order, so this is a SECOND-ORDER retraction for
-    /// the canonical metric (Wen and Yin, 2013): a trust region's Riemannian-Hessian model is
-    /// valid along it. `W = P̂ΔYᵀ − YΔᵀP̂` with `P̂ = I − ½YYᵀ` has rank `2k`: `W = U Vᵀ` with
-    /// `U = [P̂Δ, Y]`, `V = [Y, −P̂Δ]`, so by Sherman–Morrison–Woodbury
-    /// `R_Y(Δ) = Y + U (I − ½VᵀU)⁻¹ VᵀY`: one `2k × 2k` solve, never an `n × n` matrix.
-    fn retract(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel point")?;
-        let delta_flat = self.project_tangent(point, tangent_vec)?;
-        let delta = self.frame(delta_flat.view(), "Stiefel tangent")?;
-        let p_hat_delta = minus_y_times(delta, y, product(y.t(), delta).view(), 0.5);
-        let negated = -&p_hat_delta;
-        let u = concatenate(Axis(1), &[p_hat_delta.view(), y]).map_err(|_| GeometryError::InvalidPoint("Stiefel retraction: shapes"))?;
-        let v = concatenate(Axis(1), &[y, negated.view()]).map_err(|_| GeometryError::InvalidPoint("Stiefel retraction: shapes"))?;
-        let mut system = identity(2 * self.k);
-        gemm(&mut system, true, -0.5, v.t(), u.view());
-        let coefficients = inverse(&system)?.dot(&product(v.t(), y));
-        let mut out = y.to_owned();
-        gemm(&mut out, true, 1.0, u.view(), coefficients.view());
-        Ok(flatten(&out))
-    }
-
-    fn retraction_is_second_order(&self) -> bool {
-        true
-    }
-
-    /// The Riemannian Hessian under the canonical metric from the Euclidean derivatives
-    /// `G = ∇f(Y)` and `∇²f(Y)[Δ]`. With `Π = I − YYᵀ` its bilinear form is (Edelman, Arias
-    /// and Smith, 1998, §2.5.4)
-    ///
-    /// ```text
-    ///   Hess f(Δ₁, Δ₂) = ∇²f(Δ₁, Δ₂) + ½ tr((GᵀΔ₁Yᵀ + YᵀΔ₁Gᵀ)Δ₂) − ½ tr((YᵀG + GᵀY)Δ₁ᵀΠΔ₂),
-    /// ```
-    ///
-    /// i.e. `⟨B, Δ₂⟩` for the ambient `B = ∇²f[Δ₁] + ½(YΔ₁ᵀG + GΔ₁ᵀY) − ½ΠΔ₁(YᵀG + GᵀY)`, whose
-    /// Riesz representative under the canonical metric is `B − Y Bᵀ Y`, as for the gradient.
-    fn riemannian_hessian(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        euclidean_hessian_product: ArrayView1<'_, f64>,
-        tangent: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let y = self.frame(point, "Stiefel Hessian point")?;
-        let g = self.frame(euclidean_grad, "Stiefel Hessian gradient")?;
-        let h = self.frame(euclidean_hessian_product, "Stiefel Hessian product")?;
-        let delta = self.frame(tangent, "Stiefel Hessian tangent")?;
-        let ytg = product(y.t(), g);
-        let s = &ytg + &ytg.t();
-        let mut b = h.to_owned();
-        gemm(&mut b, true, 0.5, y, product(delta.t(), g).view());
-        gemm(&mut b, true, 0.5, g, product(delta.t(), y).view());
-        // − ½ ΠΔ S = − ½ (Δ − Y (YᵀΔ)) S
-        let pi_delta = minus_y_times(delta, y, product(y.t(), delta).view(), 1.0);
-        gemm(&mut b, true, -0.5, pi_delta.view(), s.view());
-        Ok(flatten(&minus_y_times(b.view(), y, product(b.t(), y).view(), 1.0)))
     }
 
     /// Reverse-mode (vector–Jacobian product) of [`exp_map`](Self::exp_map).
@@ -692,48 +551,6 @@ mod tangent_basis_tests {
     use crate::manifold::RiemannianManifold;
     use ndarray::Array1;
 
-    /// The canonical Stiefel raise must be the Riesz representative of the
-    /// ambient differential. A vertical tangent distinguishes it from the
-    /// embedded-metric projection, whose vertical component is half as large.
-    #[test]
-    fn stiefel_riemannian_gradient_is_canonical_metric_riesz_representative() {
-        let st = StiefelManifold::new(2, 3).expect("St(3,2) exists");
-        let y = Array1::from(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let differential = Array1::from(vec![0.4, 1.2, -0.3, 0.8, 0.5, -0.7]);
-        let raw_tangent = Array1::from(vec![0.2, -0.6, 0.7, -0.1, 0.3, 0.9]);
-        let tangent = st
-            .project_tangent(y.view(), raw_tangent.view())
-            .expect("Stiefel tangent");
-
-        let gradient = st
-            .riemannian_gradient(y.view(), differential.view())
-            .expect("canonical metric raise");
-        let metric = st.metric_tensor(y.view()).expect("canonical metric");
-        let lhs = gradient.dot(&metric.dot(&tangent));
-        let rhs = differential.dot(&tangent);
-        assert!(
-            (lhs - rhs).abs() <= 1.0e-12,
-            "Riesz identity failed: g_Y(grad, xi)={lhs}, <E, xi>={rhs}"
-        );
-
-        let projected = st
-            .project_tangent(y.view(), differential.view())
-            .expect("embedded tangent projection");
-        assert!(
-            (&gradient - &projected).dot(&(&gradient - &projected)) > 0.1,
-            "canonical metric raise unexpectedly equals embedded projection"
-        );
-        let projected_gradient = st
-            .project_tangent(y.view(), gradient.view())
-            .expect("raised gradient is tangent");
-        assert!(
-            (&gradient - &projected_gradient)
-                .iter()
-                .all(|value| value.abs() <= 1.0e-12),
-            "canonical Riemannian gradient is not tangent"
-        );
-    }
-
     /// The Stiefel `tangent_basis` must be orthonormal under the canonical
     /// metric: `Qᵀ W Q = I` with `W = metric_tensor(Y)`. A Euclidean-orthonormal
     /// basis (the old shared routine) would give `Qᵀ W Q ≠ I` because the
@@ -789,8 +606,8 @@ mod tangent_basis_tests {
 #[cfg(test)]
 mod stiefel_tests {
     use super::StiefelManifold;
-    use crate::manifold::{GeometryError, RiemannianManifold, from_flat};
-    use ndarray::{Array1, Array2};
+    use crate::manifold::{RiemannianManifold, from_flat};
+    use ndarray::Array1;
 
     #[test]
     fn constructor_rejects_invalid_args() {
@@ -966,29 +783,6 @@ mod stiefel_tests {
     }
 
     #[test]
-    fn parallel_transport_k_gt_1_returns_unsupported() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let path = Array2::from_shape_vec((1, 6), vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
-        let v = Array1::from(vec![0.0_f64, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        match st.parallel_transport(path.view(), v.view()) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported for k>1, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_k_gt_1_returns_unsupported() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let u = Array1::from(vec![0.0_f64, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        let v = Array1::from(vec![0.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        match st.sectional_curvature(y.view(), (u.view(), v.view())) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported for k>1, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn project_tangent_makes_ytz_skew_symmetric() {
         // Y = [e0, e1] as 3×2 row-major: rows (1,0), (0,1), (0,0)
         let st = StiefelManifold::new(2, 3).unwrap();
@@ -1009,36 +803,6 @@ mod stiefel_tests {
     }
 
     #[test]
-    fn retract_stays_on_stiefel_manifold() {
-        // St(2, 4): the retraction must return a frame with QᵀQ = I₂.
-        let st = StiefelManifold::new(2, 4).unwrap();
-        // Y = [e0, e1] as 4×2 row-major: [1,0, 0,1, 0,0, 0,0]
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
-        let delta = Array1::from(vec![0.0_f64, -0.2, 0.2, 0.0, 0.1, 0.0, 0.0, 0.05]);
-        let q_flat = st.retract(y.view(), delta.view()).unwrap();
-        let n = 4usize;
-        let k = 2usize;
-        let mut qtq = [[0.0_f64; 2]; 2];
-        for r in 0..n {
-            for a in 0..k {
-                for b in 0..k {
-                    qtq[a][b] += q_flat[r * k + a] * q_flat[r * k + b];
-                }
-            }
-        }
-        for i in 0..k {
-            for j in 0..k {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (qtq[i][j] - want).abs() < 1e-12,
-                    "QᵀQ[{i},{j}] = {}",
-                    qtq[i][j]
-                );
-            }
-        }
-    }
-
-    #[test]
     fn exp_map_k1_sphere_half_pi_rotation() {
         // St(1, 3) = S²: exp at e1 along π/2·e2 reaches e2.
         let st = StiefelManifold::new(1, 3).unwrap();
@@ -1048,115 +812,5 @@ mod stiefel_tests {
         assert!(q[0].abs() < 1e-12, "q[0] = {}", q[0]);
         assert!((q[1] - 1.0).abs() < 1e-12, "q[1] = {}", q[1]);
         assert!(q[2].abs() < 1e-12, "q[2] = {}", q[2]);
-    }
-}
-
-#[cfg(test)]
-mod second_order_tests {
-    use super::{StiefelManifold, product};
-    use crate::manifold::{GeometryResult, RiemannianManifold, flatten, from_flat};
-    use crate::manifolds::product::ProductManifold;
-    use crate::optimizer::{RiemannianObjective, RiemannianTrustRegion};
-    use faer::Side;
-    use gam_linalg::faer_ndarray::FaerEigh;
-    use ndarray::{Array1, Array2, ArrayView1, s};
-
-    /// A deterministic `n × k` frame (orthonormal columns) and a symmetric `n × n` matrix.
-    fn fixture(n: usize, k: usize, seed: u64) -> (Array2<f64>, Array2<f64>) {
-        let mut state = seed;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5
-        };
-        let raw = Array2::from_shape_fn((n, k), |_| next());
-        let (values, vectors) = product(raw.t(), raw.view()).eigh(Side::Lower).unwrap();
-        let inverse_root = product((&vectors * &values.mapv(|v| 1.0 / v.sqrt())).view(), vectors.t());
-        let a = Array2::from_shape_fn((n, n), |_| next());
-        (product(raw.view(), inverse_root.view()), (&a + &a.t()) * 0.5)
-    }
-
-    fn trace(m: &Array2<f64>) -> f64 {
-        (0..m.nrows()).map(|i| m[[i, i]]).sum()
-    }
-
-    /// The Cayley retraction and the canonical exponential share their generator, so they
-    /// agree through second order: their gap shrinks a thousandfold when `t` shrinks tenfold.
-    #[test]
-    fn the_cayley_retraction_matches_the_geodesic_to_second_order() {
-        let (y, a) = fixture(7, 3, 11);
-        let st = StiefelManifold::new(3, 7).unwrap();
-        let yf = flatten(&y);
-        let xi = st.project_tangent(yf.view(), flatten(&a.slice(s![.., ..3]).to_owned()).view()).unwrap();
-        let gap = |t: f64| {
-            let step = xi.mapv(|v| t * v);
-            let d = &st.exp_map(yf.view(), step.view()).unwrap() - &st.retract(yf.view(), step.view()).unwrap();
-            d.dot(&d).sqrt()
-        };
-        let ratio = gap(1e-1) / gap(1e-2);
-        assert!(ratio > 5e2, "{ratio}");
-    }
-
-    /// For `f(Y) = ½ tr(YᵀAY)`, `d²/dt² f(Y(t))` along the canonical geodesic is
-    /// `tr(ΔᵀAΔ) + tr((AY)ᵀŸ)` with `Ÿ = −(ΔΔᵀY + YΔᵀΠΔ)` from the geodesic equation
-    /// (Edelman, Arias and Smith, 1998, eq. 2.41), and it equals `⟨Hess f[Δ], Δ⟩` under the
-    /// canonical metric: an independent check of the Hessian's formula.
-    #[test]
-    fn the_riemannian_hessian_matches_the_second_derivative_along_the_geodesic() {
-        let (y, a) = fixture(9, 4, 12);
-        let st = StiefelManifold::new(4, 9).unwrap();
-        let yf = flatten(&y);
-        let xi = from_flat(st.project_tangent(yf.view(), flatten(&a.slice(s![.., 1..5]).to_owned()).view()).unwrap().view(), 9, 4).unwrap();
-        let xif = flatten(&xi);
-        let g = product(a.view(), y.view());
-        let h = product(a.view(), xi.view());
-        let hess = st.riemannian_hessian(yf.view(), flatten(&g).view(), flatten(&h).view(), xif.view()).unwrap();
-        let along = st.metric_product(yf.view(), xif.view()).unwrap().dot(&hess);
-        let pi_xi = &xi - &product(y.view(), product(y.t(), xi.view()).view());
-        let acceleration = -(&product(xi.view(), product(xi.t(), y.view()).view()) + &product(y.view(), product(xi.t(), pi_xi.view()).view()));
-        let exact = trace(&product(xi.t(), h.view())) + trace(&product(g.t(), acceleration.view()));
-        assert!((along - exact).abs() < 1e-12 * exact.abs().max(1.0), "{along} vs {exact}");
-    }
-
-    /// A trust region on a product of two frames with the exact Riemannian Hessian finds
-    /// `min ½ tr(YᵀAY)` per block: half the sum of each `A`'s smallest `k` eigenvalues.
-    #[test]
-    fn the_trust_region_reaches_the_brockett_minimum_on_a_product_of_frames() {
-        let (y1, a1) = fixture(6, 2, 13);
-        let (y2, a2) = fixture(5, 3, 14);
-        let m = ProductManifold::new(vec![Box::new(StiefelManifold::new(2, 6).unwrap()), Box::new(StiefelManifold::new(3, 5).unwrap())]);
-        struct Brockett<'a> {
-            m: &'a ProductManifold,
-            a: [Array2<f64>; 2],
-        }
-        impl Brockett<'_> {
-            fn apply(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-                let (first, second) = (from_flat(v.slice(s![..12]), 6, 2).unwrap(), from_flat(v.slice(s![12..]), 5, 3).unwrap());
-                let (p, q) = (product(self.a[0].view(), first.view()), product(self.a[1].view(), second.view()));
-                Array1::from_iter(flatten(&p).iter().chain(flatten(&q).iter()).copied())
-            }
-        }
-        impl RiemannianObjective for Brockett<'_> {
-            fn value_gradient(&mut self, point: ArrayView1<'_, f64>) -> GeometryResult<(f64, Array1<f64>)> {
-                let g = self.apply(point);
-                Ok((0.5 * point.dot(&g), g))
-            }
-            fn hessian_vector_product(&mut self, point: ArrayView1<'_, f64>, tangent: ArrayView1<'_, f64>) -> GeometryResult<Option<Array1<f64>>> {
-                let (g, h) = (self.apply(point), self.apply(tangent));
-                Ok(Some(self.m.riemannian_hessian(point, g.view(), h.view(), tangent)?))
-            }
-        }
-        let mut objective = Brockett { m: &m, a: [a1.clone(), a2.clone()] };
-        let start = Array1::from_iter(flatten(&y1).iter().chain(flatten(&y2).iter()).copied());
-        let solver = RiemannianTrustRegion { radius: 0.5, max_iter: 200, grad_tol: 1e-6, ..RiemannianTrustRegion::default() };
-        let result = solver.minimize_reporting_termination(&m, &mut objective, start.view()).unwrap();
-        assert!(result.residual <= result.tolerance, "{} > {}", result.residual, result.tolerance);
-        let smallest = |a: &Array2<f64>, k: usize| {
-            let (mut values, _) = a.eigh(Side::Lower).unwrap();
-            values.as_slice_mut().unwrap().sort_by(f64::total_cmp);
-            0.5 * values.iter().take(k).sum::<f64>()
-        };
-        let (value, _) = objective.value_gradient(result.point.view()).unwrap();
-        let expected = smallest(&a1, 2) + smallest(&a2, 3);
-        assert!((value - expected).abs() < 1e-9, "{value} vs {expected}");
     }
 }

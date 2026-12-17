@@ -1,102 +1,46 @@
 """Exceptions and warnings raised by gamfit.
 
-Every exception is a Rust-defined type re-exported here under one public
-name. The engine classifies every failure into one ``ErrorCategory``, and the
-class raised sits under that category's base: :class:`FormulaError`,
-:class:`DataError`, :class:`ConvergenceError`, :class:`NotFittedError` or
-:class:`InternalError`. :class:`GamfitError` is the umbrella (it is not a
-``ValueError``): ``except gamfit.errors.GamfitError`` catches every error the
-engine raises. See ``docs/exceptions.md`` for the hierarchy.
+The engine classifies every failure into one ``ErrorCategory``
+(``crates/gam-problem/src/error_category.rs``). Its Python class follows from the category,
+and so does the exit code of the CLI::
+
+    GamfitError(Exception)
+    ├── FormulaError(GamfitError, ValueError)       the request: formula, option, column name
+    │   └── ColumnNotFoundError                     `column`, `role`, `available`, `similar`, `tsv_hint`
+    ├── DataError(GamfitError, ValueError)          the data cannot support the request
+    │   └── SchemaMismatchError                     not the columns the model was trained on
+    ├── ConvergenceError(GamfitError, RuntimeError) a valid problem whose solve did not finish
+    ├── NotFittedError(GamfitError, ValueError, AttributeError)
+    └── InternalError(GamfitError, RuntimeError)    an engine defect; please report it
+
+``error.variant`` names the engine error that was raised. See ``docs/exceptions.md``.
 """
 
 from __future__ import annotations
 
-from ._binding import (
-    RustExtensionUnavailableError,
-)
-from ._warnings import (
-    GamInferenceWarning,
-)
-from ._exceptions import (
-    BasisError,
-    CalibratorError,
-    ColumnNotFoundError,
-    ConvergenceError,
-    DataError,
-    DictionaryConvergenceError,
-    EigendecompositionError,
-    FitConvergenceError,
-    FitInputError,
-    FitInvariantError,
-    FitNumericalError,
-    FitSeedError,
-    FormulaError,
-    GamfitError,
-    GeometryError,
-    GradientUnavailableError,
-    HessianNotPositiveDefiniteError,
-    IllConditionedError,
-    InnerModeConvergenceError,
-    IntegrationError,
-    InternalError,
-    InvalidConfigurationError,
-    InvalidInputError,
-    InvalidSpecificationError,
-    LayoutError,
-    LinearSystemSolveError,
-    MissingDependencyError,
-    ModelOverparameterizedError,
-    MonotoneRootError,
-    NotFittedError,
-    ParameterConstraintError,
-    PenaltySpectrumError,
-    PerfectSeparationError,
-    PirlsConvergenceError,
-    PredictInputError,
-    PredictionError,
-    RemlConvergenceError,
-    SchemaMismatchError,
-)
+from ._binding import RustExtensionUnavailableError, rust_module
+from ._warnings import GamInferenceWarning
+
+_rust = rust_module()
+
+GamfitError = _rust.GamfitError
+FormulaError = _rust.FormulaError
+ColumnNotFoundError = _rust.ColumnNotFoundError
+DataError = _rust.DataError
+SchemaMismatchError = _rust.SchemaMismatchError
+ConvergenceError = _rust.ConvergenceError
+NotFittedError = _rust.NotFittedError
+InternalError = _rust.InternalError
 
 __all__ = [
-    "BasisError",
-    "CalibratorError",
     "ColumnNotFoundError",
     "ConvergenceError",
     "DataError",
-    "DictionaryConvergenceError",
-    "EigendecompositionError",
-    "FitConvergenceError",
-    "FitInputError",
-    "FitInvariantError",
-    "FitNumericalError",
-    "FitSeedError",
     "FormulaError",
     "GamInferenceWarning",
     "GamfitError",
-    "GeometryError",
-    "GradientUnavailableError",
-    "HessianNotPositiveDefiniteError",
-    "IllConditionedError",
-    "InnerModeConvergenceError",
-    "IntegrationError",
     "InternalError",
-    "InvalidConfigurationError",
-    "InvalidInputError",
-    "InvalidSpecificationError",
-    "LayoutError",
-    "LinearSystemSolveError",
-    "MissingDependencyError",
-    "ModelOverparameterizedError",
-    "MonotoneRootError",
     "NotFittedError",
-    "ParameterConstraintError",
-    "PenaltySpectrumError",
-    "PerfectSeparationError",
-    "PirlsConvergenceError",
-    "PredictInputError",
-    "PredictionError",
-    "RemlConvergenceError",
     "RustExtensionUnavailableError",
     "SchemaMismatchError",
 ]

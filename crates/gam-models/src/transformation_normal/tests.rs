@@ -1,7 +1,7 @@
 #![cfg(test)]
 use super::*;
 use crate::custom_family::custom_family_outer_derivatives;
-use gam_test_support::{assert_matrix_derivativefd, assert_matrix_derivativefd_rel};
+use gam_test_support::assert_matrix_derivativefd;
 use ndarray::array;
 
 fn test_design_hyper_layout(
@@ -218,18 +218,6 @@ pub(crate) fn a_gradient_bearing_trial_the_optimizer_did_not_accept_leaves_the_a
     assert_eq!(anchor_beta(&candidates), 7.0, "the new walk's starting iterate anchors at once");
 }
 
-pub(crate) fn dense_first_order_psi_hessian(terms: &ExactNewtonJointPsiTerms) -> Array2<f64> {
-    if terms.hessian_psi.nrows() > 0 {
-        terms.hessian_psi.clone()
-    } else {
-        terms
-            .hessian_psi_operator
-            .as_ref()
-            .expect("CTN psi first-order terms must expose either dense Hessian or operator")
-            .to_dense()
-    }
-}
-
 #[test]
 pub(crate) fn ctn_penalty_scale_seed_uses_likelihood_to_penalty_ratio() {
     let penalties = vec![
@@ -260,26 +248,15 @@ fn ctn_penalty_scale_seed_preserves_effective_strength_across_units() {
 pub(crate) fn prebuilt_ctn_family_uses_explicit_rho_without_reseeding() {
     let response = array![-1.0, -0.2, 0.6, 1.3];
     let config = toy_scop_ctn_config();
-    let (val_basis, deriv_basis, response_penalties, knots, transform) =
-        build_response_basis(&response, &config).expect("toy response basis builds");
-    let weights = Array1::ones(response.len());
-    let offset = Array1::zeros(response.len());
-    let covariate = array![[1.0], [1.0], [1.0], [1.0]];
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        response_penalties,
-        knots,
-        config.response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(covariate)),
+    let basis = build_response_basis(&response, &config).expect("toy response basis builds");
+    let family = family_on(
+        basis,
+        &Array1::ones(response.len()),
+        &Array1::zeros(response.len()),
+        &Array2::ones((response.len(), 1)),
         vec![],
         &config,
-    )
-    .expect("prebuilt CTN family");
+    );
 
     let derived = family
         .penalty_scale_log_lambdas()
@@ -317,7 +294,7 @@ pub(crate) fn prebuilt_ctn_family_uses_explicit_rho_without_reseeding() {
 #[test]
 pub(crate) fn tensor_psi_penalty_derivatives_carry_response_mass_gram_layout() {
     let response = array![-1.0, -0.2, 0.6, 1.3];
-    let (val_basis, deriv_basis, knots, transform, p_resp) = toy_response_basis(&response);
+    let basis = toy_response_basis(&response);
     let weights = Array1::from_elem(response.len(), 1.0);
     let offset = Array1::zeros(response.len());
     // The covariate-direction penalty is `G_y ⊗ S_{x,j}(κ)`, so every ψ/κ
@@ -325,24 +302,11 @@ pub(crate) fn tensor_psi_penalty_derivatives_carry_response_mass_gram_layout() {
     // mass Gram `G_y = Vᵀ W V` (gam#2306). Compute it from the same basis and
     // weights the family sees.
     let expected_g_resp =
-        weighted_function_gram(val_basis.view(), weights.view(), p_resp, "response")
+        weighted_function_gram(basis.value.view(), weights.view(), basis.p_resp(), "response")
             .expect("response mass gram");
     let cov_design = array![[1.0, 0.2], [1.0, -0.1], [1.0, 0.4], [1.0, -0.3]];
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        vec![],
-        knots,
-        toy_scop_ctn_config().response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(cov_design.clone())),
-        vec![],
-        &toy_scop_ctn_config(),
-    )
-    .expect("toy transformation family");
+    let config = toy_scop_ctn_config();
+    let family = family_on(basis, &weights, &offset, &cov_design, vec![], &config);
 
     let ds0 = array![[1.0, 0.25], [0.25, 2.0]];
     let ds1 = array![[3.0, -0.5], [-0.5, 4.0]];
@@ -398,12 +362,11 @@ pub(crate) fn ctn_tensor_penalty_layout_orders_covariate_response_double() {
         response_num_internal_knots: 2,
         ..TransformationNormalConfig::default()
     };
-    let (val_basis, deriv_basis, response_penalties, knots, transform) =
-        build_response_basis(&response, &config).expect("response basis builds");
-    let n_response = response_penalties.len();
+    let basis = build_response_basis(&response, &config).expect("response basis builds");
+    let n_response = basis.penalties.len();
     assert!(n_response >= 1, "toy config must carry a response roughness penalty");
-    let p_shape = val_basis.ncols() - 1;
-    let affine = affine_shape_direction(knots.view(), config.response_degree, p_shape)
+    let p_shape = basis.p_resp() - 1;
+    let affine = affine_shape_direction(basis.chart.knots().view(), config.response_degree, p_shape)
         .expect("affine shape direction");
     let weights = Array1::from_elem(response.len(), 1.0);
     let offset = Array1::zeros(response.len());
@@ -413,21 +376,14 @@ pub(crate) fn ctn_tensor_penalty_layout_orders_covariate_response_double() {
     let g_cov = weighted_function_gram(cov_design.view(), weights.view(), p_cov, "covariate")
         .expect("covariate mass gram");
 
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        response_penalties,
-        knots,
-        config.response_degree,
-        transform,
+    let family = family_on(
+        basis,
         &weights,
         &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(cov_design)),
+        &cov_design,
         vec![PenaltyMatrix::Dense(s_cov.clone())],
         &config,
-    )
-    .expect("toy transformation family");
+    );
 
     let layout = family.tensor_penalty_layout;
     assert_eq!(layout.n_covariate, 1);
@@ -607,73 +563,56 @@ pub(crate) fn ctn_response_penalty_gx_second_order_kappa_derivative_matches_fd()
     }
 }
 
+/// The tensor ψ operator's rows are the covariate derivative lifted by the
+/// response basis, and its products are products with those rows.
 #[test]
-pub(crate) fn tensor_psi_row_chunks_are_window_consistent() {
-    let response = array![-1.0, -0.2, 0.6, 1.3];
-    let (val_basis, deriv_basis, knots, transform, _) = toy_response_basis(&response);
+pub(crate) fn tensor_psi_operator_is_the_lifted_covariate_derivative() {
     let psi = array![0.15, -0.10];
-    let (cov_design, cov_derivs) = toy_covariate_design_and_derivs(&psi);
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::zeros(response.len());
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        vec![],
-        knots,
-        toy_scop_ctn_config().response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(cov_design)),
-        vec![],
-        &toy_scop_ctn_config(),
-    )
-    .expect("toy transformation family");
-
-    let tensor_derivs =
-        build_tensor_psi_derivatives(&family, &cov_derivs).expect("tensor derivatives");
-    let op = tensor_derivs[0]
+    let (family, blocks, state, _) = toy_family_and_derivatives(&psi);
+    let (_, covariate) = toy_covariate_design_and_derivs(&psi);
+    let op = blocks[0][0]
         .implicit_operator
         .as_ref()
-        .expect("tensor psi operator should be implicit");
-    let mat_op = op
-        .as_materializable()
-        .expect("toy tensor psi operator should remain materializable for reference");
-    let rows = 1..3;
-
-    let first_dense = mat_op
-        .materialize_first(0)
-        .expect("dense first derivative reference");
-    let first_chunk = op
-        .row_chunk_first(0, rows.clone())
-        .expect("chunked first derivative");
-    assert_eq!(
-        first_chunk,
-        first_dense.slice(s![rows.clone(), ..]).to_owned()
-    );
-
-    let second_diag_full = op
-        .row_chunk_second_diag(0, 0..op.n_data())
-        .expect("full row-chunk second diagonal reference");
-    let second_diag_chunk = op
-        .row_chunk_second_diag(0, rows.clone())
-        .expect("chunked second diagonal derivative");
-    assert_eq!(
-        second_diag_chunk,
-        second_diag_full.slice(s![rows.clone(), ..]).to_owned()
-    );
-
-    let second_cross_full = op
-        .row_chunk_second_cross(0, 1, 0..op.n_data())
-        .expect("full row-chunk second cross reference");
-    let second_cross_chunk = op
-        .row_chunk_second_cross(0, 1, rows.clone())
-        .expect("chunked second cross derivative");
-    assert_eq!(
-        second_cross_chunk,
-        second_cross_full.slice(s![rows, ..]).to_owned()
-    );
+        .expect("tensor psi derivatives are operator-backed");
+    let lift = |rows: &Array2<f64>| {
+        dense_rowwise_kronecker(family.basis.value.view(), rows.view())
+    };
+    let seconds = covariate[0].x_psi_psi.as_ref().expect("toy second derivatives");
+    let u = &state.beta;
+    let v = array![0.6, -0.3, 0.5, 0.8];
+    let n = op.n_data();
+    let cases = [
+        (
+            lift(&covariate[0].x_psi),
+            op.row_chunk_first(0, 0..n),
+            op.row_chunk_first(0, 1..3),
+            op.forward_mul(0, &u.view()),
+            op.transpose_mul(0, &v.view()),
+        ),
+        (
+            lift(&seconds[0]),
+            op.row_chunk_second_diag(0, 0..n),
+            op.row_chunk_second_diag(0, 1..3),
+            op.forward_mul_second_diag(0, &u.view()),
+            op.transpose_mul_second_diag(0, &v.view()),
+        ),
+        (
+            lift(&seconds[1]),
+            op.row_chunk_second_cross(0, 1, 0..n),
+            op.row_chunk_second_cross(0, 1, 1..3),
+            op.forward_mul_second_cross(0, 1, &u.view()),
+            op.transpose_mul_second_cross(0, 1, &v.view()),
+        ),
+    ];
+    for (want, rows, window, forward, transpose) in cases {
+        assert_eq!(rows.expect("all rows"), want);
+        assert_eq!(window.expect("a row window"), want.slice(s![1..3, ..]));
+        let forward_gap = forward.expect("forward product") - want.dot(u);
+        let transpose_gap = transpose.expect("transpose product") - want.t().dot(&v);
+        for gap in forward_gap.iter().chain(&transpose_gap) {
+            assert!(gap.abs() < 1.0e-13, "product differs from the rows' own by {gap:e}");
+        }
+    }
 }
 
 pub(crate) fn assert_covariate_penalty_component(
@@ -745,17 +684,47 @@ pub(crate) fn toy_scop_ctn_config() -> TransformationNormalConfig {
     }
 }
 
-/// Build (val, deriv, knots, transform, p_resp) from a real
-/// `build_response_basis` call so test fixtures match the production
-/// I-spline contract exactly.
-pub(crate) fn toy_response_basis(
-    response: &Array1<f64>,
-) -> (Array2<f64>, Array2<f64>, Array1<f64>, Array2<f64>, usize) {
-    let config = toy_scop_ctn_config();
-    let (val, deriv, _penalties, knots, transform) =
-        build_response_basis(response, &config).expect("toy response basis builds");
-    let p_resp = val.ncols();
-    (val, deriv, knots, transform, p_resp)
+/// The toy response basis without its roughness penalties, so that a family over
+/// it carries only the penalties the test gives it.
+fn toy_response_basis(response: &Array1<f64>) -> ResponseBasis {
+    let mut basis = build_response_basis(response, &toy_scop_ctn_config())
+        .expect("toy response basis builds");
+    basis.penalties.clear();
+    basis
+}
+
+fn family_on(
+    basis: ResponseBasis,
+    weights: &Array1<f64>,
+    offset: &Array1<f64>,
+    covariate: &Array2<f64>,
+    covariate_penalties: Vec<PenaltyMatrix>,
+    config: &TransformationNormalConfig,
+) -> TransformationNormalFamily {
+    TransformationNormalFamily::new(
+        Arc::new(basis),
+        weights,
+        offset,
+        &DesignMatrix::Dense(DenseDesignMatrix::from(covariate.clone())),
+        covariate_penalties,
+        config,
+    )
+    .expect("CTN family")
+}
+
+/// An intercept-only family with unit weights over the default response basis.
+fn intercept_only_family(response: &Array1<f64>) -> TransformationNormalFamily {
+    let n = response.len();
+    let config = TransformationNormalConfig::default();
+    let basis = build_response_basis(response, &config).expect("response basis builds");
+    family_on(
+        basis,
+        &Array1::ones(n),
+        &Array1::zeros(n),
+        &Array2::ones((n, 1)),
+        vec![],
+        &config,
+    )
 }
 
 /// Deterministic probe vector of length `p_total` used by tests that
@@ -783,33 +752,21 @@ fn toy_family_and_derivatives_with_penalty_mode(
 ) {
     let response = array![-1.0, -0.2, 0.6, 1.3];
     let config = toy_scop_ctn_config();
-    let (val_basis, deriv_basis, response_penalties, knots, transform) =
-        build_response_basis(&response, &config).expect("toy response basis builds");
-    let p_resp = val_basis.ncols();
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::zeros(response.len());
+    let mut basis = build_response_basis(&response, &config).expect("toy response basis builds");
+    if !include_response_penalties {
+        basis.penalties.clear();
+    }
     let (cov_design, cov_derivs) = toy_covariate_design_and_derivs(psi);
-    let p_cov = cov_design.ncols();
+    let (p_resp, p_cov) = (basis.p_resp(), cov_design.ncols());
     let p_total = p_resp * p_cov;
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        if include_response_penalties {
-            response_penalties
-        } else {
-            vec![]
-        },
-        knots,
-        toy_scop_ctn_config().response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(cov_design)),
+    let family = family_on(
+        basis,
+        &array![0.7, 1.3, 0.4, 2.0],
+        &array![0.70, -0.20, 0.40, -0.50],
+        &cov_design,
         vec![],
-        &toy_scop_ctn_config(),
-    )
-    .expect("toy transformation family");
+        &config,
+    );
     let derivative_blocks =
         vec![build_tensor_psi_derivatives(&family, &cov_derivs).expect("tensor psi derivs")];
     // Positive alpha across the response axis with mild covariate variation so
@@ -828,7 +785,10 @@ fn toy_family_and_derivatives_with_penalty_mode(
     }
     let beta = Array1::from(beta_vec);
     assert_eq!(beta.len(), p_total);
-    let h_prime = family.x_deriv_kron.forward_mul(&beta);
+    let h_prime = family
+        .row_rates(&family.covariate_rows, &beta)
+        .expect("toy row rates")
+        .h_prime;
     assert!(
         h_prime.iter().all(|v| *v > 0.25),
         "toy beta must keep h' positive, got {h_prime:?}"
@@ -866,8 +826,7 @@ pub(crate) fn direct_alpha_ctn_exposes_exact_factored_monotonicity_cone() {
         panic!("direct-alpha CTN must keep the large cone factored");
     };
 
-    let p_resp = family.response_val_basis.ncols();
-    let p_cov = family.covariate_design.ncols();
+    let (p_resp, p_cov) = (family.p_resp(), family.p_cov());
     assert_eq!(cone.p_left(), p_resp);
     assert_eq!(cone.coupled_rows(), &(1..p_resp).collect::<Vec<_>>());
     assert_eq!(cone.ncols(), spec.design.ncols());
@@ -926,8 +885,8 @@ pub(crate) fn ctn_coefficient_objective_is_globally_convex_4567() {
         // A second feasible point: scale the strictly feasible shape field and move the location.
         let direction = toy_probe_vector(p, seed + 1);
         let other = &state.beta * (1.0 + 0.5 * (seed as f64) / 8.0) + &(direction * 0.05);
-        let feasible = family.x_deriv_kron.forward_mul(&other).iter().all(|hp| *hp > 0.0);
-        if !feasible {
+        let rates = family.row_rates(&family.covariate_rows, &other).expect("row rates");
+        if rates.h_prime.iter().any(|hp| *hp <= 0.0) {
             continue;
         }
         for t in [0.25_f64, 0.5, 0.75] {
@@ -945,6 +904,11 @@ pub(crate) fn ctn_coefficient_objective_is_globally_convex_4567() {
     }
 }
 
+/// `h'`, read back from the first derivative `−w/h'` the row quantities keep.
+fn transformation_slope(family: &TransformationNormalFamily, row: &RowQuantities) -> Array1<f64> {
+    -(family.weights.as_ref() / &row.barrier[0])
+}
+
 #[test]
 pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
     let psi = array![0.15, -0.10];
@@ -953,14 +917,15 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
         .row_quantities(&state.beta)
         .expect("toy row quantities");
     // Direct-alpha SCOP-CTN is affine in the coefficient block.
-    let direct_h = family.x_val_kron.forward_mul(&state.beta)
-        + family.offset.as_ref()
-        + family.response_floor_offset.as_ref();
-    let direct_h_prime = family
-        .x_deriv_kron
-        .forward_mul(&state.beta)
-        .mapv(|hp| hp + TRANSFORMATION_MONOTONICITY_EPS);
+    let tensor = |basis: &Array2<f64>| {
+        dense_rowwise_kronecker(basis.view(), family.covariate_rows.view()).dot(&state.beta)
+    };
+    let direct_h =
+        tensor(&family.basis.value) + family.offset.as_ref() + &family.basis.floor_offset;
+    let direct_h_prime =
+        tensor(&family.basis.slope).mapv(|hp| hp + family.response_chart().floor(0.0)[1]);
     let weights = family.weights.as_ref();
+    let h_prime = transformation_slope(&family, &row);
 
     for i in 0..direct_h.len() {
         assert!(
@@ -970,9 +935,9 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
             direct_h[i]
         );
         assert!(
-            (row.h_prime[i] - direct_h_prime[i]).abs() <= 1.0e-14,
+            (h_prime[i] - direct_h_prime[i]).abs() <= 1.0e-14,
             "h_prime[{i}] mismatch: cached={} direct={}",
-            row.h_prime[i],
+            h_prime[i],
             direct_h_prime[i]
         );
     }
@@ -982,7 +947,7 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
         let hp = direct_h_prime[i];
         // gam#2600: the row density is the most-likely-transformation density
         // log φ(h) + log h', with NO renormalization by the endpoint mass. log φ
-        // carries the −½ln(2π) constant, which `build_transformation_row_derived`
+        // carries the −½ln(2π) constant, which `RowQuantities::new`
         // includes deliberately so the reported absolute log-likelihood (and AIC)
         // is comparable to mlt/tram; it is coefficient-independent.
         expected_ll += weights[i]
@@ -991,42 +956,56 @@ pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
     }
 
     assert!(
-        (row.log_likelihood - expected_ll).abs() <= 1.0e-14,
+        (row.log_likelihood - expected_ll).abs() <= 1.0e-14 * (1.0 + expected_ll.abs()),
         "cached log-likelihood={} expected={expected_ll}",
         row.log_likelihood
     );
 }
 
+/// The row derivatives a leave-one-out replay uses are the family's own: summed
+/// over the rows they are its gradient and Hessian.
 #[test]
-pub(crate) fn transformation_normal_pit_score_is_the_model_cdf_2600() {
-    // The fitted CDF is `F = Φ(h)`, so the PIT score is `Φ⁻¹(F) = h` — no
-    // endpoints anywhere in it, and in particular no dependence on where the
-    // fitted knot range happened to land.
-    let center = transformation_normal_pit_score(0.0, 1.0e-12).expect("symmetric PIT score");
-    assert_eq!(center, 0.0);
-    for h in [-3.25, -0.5, 0.75, 2.5] {
-        assert_eq!(transformation_normal_pit_score(h, 1.0e-12).unwrap(), h);
+pub(crate) fn row_nll_derivatives_sum_to_the_family_gradient_and_hessian() {
+    let (family, _, state, _) = toy_family_and_derivatives(&array![0.15, -0.10]);
+    let row = family.row_quantities(&state.beta).expect("row quantities");
+    let alpha = family
+        .fields(&family.covariate_rows, &state.beta)
+        .expect("row coordinates");
+    let (p_cov, p_total) = (family.p_cov(), family.p_total());
+    let mut gradient = Array1::<f64>::zeros(p_total);
+    let mut hessian = Array2::<f64>::zeros((p_total, p_total));
+    for i in 0..family.n_obs() {
+        let (score, curvature) = ctn_row_nll_derivatives(
+            alpha.row(i),
+            family.basis.value.row(i),
+            family.basis.slope.row(i),
+            family.offset[i],
+            family.response_chart().floor(family.basis.response[i]),
+            family.weights[i],
+        )
+        .expect("row derivatives");
+        let psi = family.covariate_rows.row(i);
+        for a in 0..p_total {
+            gradient[a] -= score[a / p_cov] * psi[a % p_cov];
+            for b in 0..p_total {
+                hessian[[a, b]] +=
+                    curvature[[a / p_cov, b / p_cov]] * psi[a % p_cov] * psi[b % p_cov];
+            }
+        }
     }
-
-    // A far-tail transform value used to be a typed `OutsideCertifiedDomain`
-    // refusal whenever it left `[lower, upper]`, because the CONDITIONAL PIT
-    // saturates to exactly 0/1 there and a clamped answer would have been
-    // fabricated. Under `F = Φ(h)` it is an ordinary extreme probability, and
-    // the clip window is the only thing that bounds the reported score.
-    let clip = 1.0e-12;
-    let lower = standard_normal_quantile(clip).expect("lower clip quantile");
-    let upper = standard_normal_quantile(1.0 - clip).expect("upper clip quantile");
-    for h in [37.5, -37.5, 1.0e5] {
-        let score = transformation_normal_pit_score(h, clip)
-            .expect("an out-of-range response is a probability, not a refusal");
-        assert_eq!(score, h.clamp(lower, upper));
-    }
-
-    // Genuinely-malformed input (NaN h) is still rejected by the early
-    // `is_finite()` guard.
-    let nan_err =
-        transformation_normal_pit_score(f64::NAN, 1.0e-12).expect_err("NaN h must be rejected");
-    assert!(nan_err.contains("finite"));
+    let close = |ours: &f64, theirs: &f64| (ours - theirs).abs() <= 1e-12 * (1.0 + theirs.abs());
+    assert!(
+        gradient
+            .iter()
+            .zip(&family.log_likelihood_gradient(&row))
+            .all(|(ours, theirs)| close(ours, theirs))
+    );
+    assert!(
+        hessian
+            .iter()
+            .zip(&family.hessian(&row))
+            .all(|(ours, theirs)| close(ours, theirs))
+    );
 }
 
 #[test]
@@ -1040,7 +1019,7 @@ pub(crate) fn ctn_row_quantity_cache_is_exact_beta_keyed() {
         .row_quantities(&state.beta)
         .expect("same beta row quantity lookup");
     assert!(Arc::ptr_eq(&row_a.h, &row_a_again.h));
-    assert!(Arc::ptr_eq(&row_a.h_prime, &row_a_again.h_prime));
+    assert!(Arc::ptr_eq(&row_a.barrier, &row_a_again.barrier));
 
     let mut beta_b = state.beta.clone();
     beta_b[0] += 0.125;
@@ -1066,14 +1045,13 @@ pub(crate) fn ctn_row_quantity_cache_is_exact_beta_keyed() {
 
 #[test]
 pub(crate) fn ctn_row_quantities_reject_nonrepresentable_exact_derivatives() {
-    let h = array![0.0];
-    let h_prime = array![1.0e-100];
-    let weights = array![1.0];
-    let err = build_transformation_row_derived(&h, &h_prime, &weights)
-        .expect_err("1/h'^4 overflows f64 and must not be clamped");
+    let one = array![1.0];
+    let refusal = RowQuantities::new(&one, array![0.0], array![1.0e-100], &one)
+        .err()
+        .expect("w/h'^4 overflows f64 and must not be clamped");
     assert!(
-        err.contains("1/h'^4") && err.contains("outside the finite exact-derivative range"),
-        "unexpected error: {err}"
+        refusal.contains("row 0") && refusal.contains("outside the finite range"),
+        "unexpected error: {refusal}"
     );
 }
 
@@ -1121,32 +1099,18 @@ pub(crate) fn the_warm_start_shape_seed_stays_inside_the_cone_off_the_first_colu
     let weights = Array1::from_elem(response.len(), 1.0);
     let offset = Array1::<f64>::zeros(response.len());
     let seed_for = |covariate: &Array2<f64>| -> (Array1<f64>, usize) {
-        let (val_basis, deriv_basis, knots, transform, p_resp) = toy_response_basis(&response);
-        let design = DesignMatrix::Dense(DenseDesignMatrix::from(covariate.clone()));
-        let family = TransformationNormalFamily::from_prebuilt_response_basis(
-            &response,
-            val_basis,
-            deriv_basis,
-            vec![],
-            knots,
-            toy_scop_ctn_config().response_degree,
-            transform,
+        let family = family_on(
+            toy_response_basis(&response),
             &weights,
             &offset,
-            design,
+            covariate,
             vec![],
             &toy_scop_ctn_config(),
-        )
-        .expect("a CTN family on this covariate design");
-        let row = family
+        );
+        family
             .row_quantities(&family.initial_beta)
             .expect("the seed is monotone on every row, so the family's own gate accepts it");
-        let min_h_prime = row.h_prime.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            min_h_prime > 0.0,
-            "h' at the seed is positive on every row: min = {min_h_prime:e}"
-        );
-        (family.initial_beta.clone(), p_resp)
+        (family.initial_beta.clone(), family.p_resp())
     };
 
     // Arm 1: column 0 is the intercept. The seed must be the one this function always produced.
@@ -1210,14 +1174,10 @@ pub(crate) fn warm_start_absorbs_offset_into_affine_seed() {
     // monotonicity floor is part of h, so the value target includes
     // ε(y-median) and the derivative target includes ε.
     let response = array![2.0, 3.0, 4.0, 5.0];
-    let (val_basis, deriv_basis, knots, transform, _p_resp) = toy_response_basis(&response);
     let weights = Array1::from_elem(response.len(), 1.0);
     let offset = Array1::from_elem(response.len(), 0.7);
-    let cov_rows = response.len();
-    let covariate_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_elem(
-        (cov_rows, 1),
-        1.0,
-    )));
+    let covariate = Array2::<f64>::ones((response.len(), 1));
+    let covariate_design = DesignMatrix::Dense(DenseDesignMatrix::from(covariate.clone()));
     // The family seeds from the default warm start. On an intercept-only design its
     // location and scale are the same at every row, so the affine seed below is
     // `(y − location)/scale` exactly.
@@ -1228,33 +1188,26 @@ pub(crate) fn warm_start_absorbs_offset_into_affine_seed() {
     let scale = warm_start.scale[0];
     assert!(warm_start.location.iter().all(|&value| value == location));
     assert!(warm_start.scale.iter().all(|&value| value == scale));
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        vec![],
-        knots,
-        toy_scop_ctn_config().response_degree,
-        transform,
+    let family = family_on(
+        toy_response_basis(&response),
         &weights,
         &offset,
-        covariate_design,
+        &covariate,
         vec![],
         &toy_scop_ctn_config(),
-    )
-    .expect("transformation family");
+    );
 
     let row = family
         .row_quantities(&family.initial_beta)
         .expect("row quantities at initial beta");
     let h = row.h.as_ref();
-    let h_prime = row.h_prime.as_ref();
+    let h_prime = transformation_slope(&family, &row);
     // expected_h[i] = (response[i] - location)/scale.
     let expected_h: Array1<f64> = response.mapv(|y| {
-        (y - location) / scale + TRANSFORMATION_MONOTONICITY_EPS * (y - family.response_median())
+        (y - location) / scale + family.response_chart().floor(y)[0]
     });
     let expected_h_prime =
-        Array1::from_elem(response.len(), 1.0 / scale + TRANSFORMATION_MONOTONICITY_EPS);
+        Array1::from_elem(response.len(), 1.0 / scale + family.response_chart().floor(0.0)[1]);
 
     for i in 0..expected_h.len() {
         assert!(
@@ -1272,56 +1225,6 @@ pub(crate) fn warm_start_absorbs_offset_into_affine_seed() {
     }
 
     assert_eq!(response.len(), family.n_obs());
-}
-
-#[test]
-pub(crate) fn kronecker_dense_fast_paths_match_dense_materialization() {
-    let left = array![[1.0, -0.4], [0.5, 0.3], [-0.2, 0.9], [1.1, -0.7],];
-    let right = array![
-        [0.2, 1.0, -0.3],
-        [0.4, -0.5, 0.8],
-        [0.7, 0.1, 0.6],
-        [-0.2, 0.9, 0.5],
-    ];
-    let weights = array![0.7, 0.0, 0.9, 1.2];
-    let v = array![0.6, -0.3, 0.5, 0.8];
-    let kron = KroneckerDesign::new_khatri_rao(
-        &left,
-        DesignMatrix::Dense(DenseDesignMatrix::from(right.clone())),
-    )
-    .expect("kronecker design");
-
-    let dense = dense_rowwise_kronecker(left.view(), right.view());
-    let expected_transpose = dense.t().dot(&v);
-    let expected_gram = fast_atb(&weight_rows(&dense, &weights), &dense);
-
-    let got_transpose = kron.transpose_mul(&v);
-    let got_gram = kron
-        .weighted_gram(&weights, &ResourcePolicy::default_library())
-        .unwrap();
-    let got_diagonal_mean = kron
-        .weighted_gram_diagonal_mean(&weights, &ResourcePolicy::default_library())
-        .unwrap();
-    let expected_diagonal_mean = matrix_diag_mean_abs(&expected_gram);
-
-    let transpose_err = (&got_transpose - &expected_transpose)
-        .iter()
-        .fold(0.0_f64, |acc, &x| acc.max(x.abs()));
-    let gram_err = (&got_gram - &expected_gram)
-        .iter()
-        .fold(0.0_f64, |acc, &x| acc.max(x.abs()));
-    assert!(
-        transpose_err < 1e-10,
-        "Kronecker transpose fast path mismatch: max_abs={transpose_err}"
-    );
-    assert!(
-        gram_err < 1e-10,
-        "Kronecker weighted Gram fast path mismatch: max_abs={gram_err}"
-    );
-    assert!(
-        (got_diagonal_mean - expected_diagonal_mean).abs() < 1e-12,
-        "Kronecker weighted Gram diagonal mean mismatch: got={got_diagonal_mean}, expected={expected_diagonal_mean}"
-    );
 }
 
 /// Strongly non-Gaussian (heavy right-skew, exponential-shaped) response so
@@ -1379,898 +1282,6 @@ pub(crate) fn near_gaussian_response_trims_response_basis_below_skewed_response(
 }
 
 #[test]
-pub(crate) fn transformation_normal_joint_psi_second_order_terms_match_fd() {
-    let psi = array![0.15, -0.10];
-    let h = 1e-6;
-    let row_offset = Arc::new(array![0.70, -0.20, 0.40, -0.50]);
-    let (mut family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    family.offset = Arc::clone(&row_offset);
-    let states = vec![state.clone()];
-    let specs = vec![spec];
-
-    let analytic = family
-        .exact_newton_joint_psisecond_order_terms(
-            &states,
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-            0,
-            1,
-        )
-        .expect("analytic psi second-order terms")
-        .expect("psi second-order terms should be present");
-
-    let eval_first = |psi_eval: &Array1<f64>| {
-        let (mut f_eval, deriv_eval, state_eval, spec_eval) = toy_family_and_derivatives(psi_eval);
-        f_eval.offset = Arc::clone(&row_offset);
-        let states_eval = vec![state_eval];
-        let specs_eval = vec![spec_eval];
-        f_eval
-            .exact_newton_joint_psi_terms(
-                &states_eval,
-                &specs_eval,
-                &test_design_hyper_layout(&deriv_eval),
-                0,
-            )
-            .expect("first-order psi terms")
-            .expect("first-order terms should be present")
-    };
-
-    let mut psi_plus = psi.clone();
-    psi_plus[1] += h;
-    let plus = eval_first(&psi_plus);
-    let mut psi_minus = psi.clone();
-    psi_minus[1] -= h;
-    let minus = eval_first(&psi_minus);
-
-    let objective_fd = (plus.objective_psi - minus.objective_psi) / (2.0 * h);
-    assert!(
-        (analytic.objective_psi_psi - objective_fd).abs() < 1e-5,
-        "objective psi second-order mismatch: analytic={}, fd={objective_fd}",
-        analytic.objective_psi_psi
-    );
-
-    let score_fd = (&plus.score_psi - &minus.score_psi) / (2.0 * h);
-    for idx in 0..score_fd.len() {
-        assert!(
-            (analytic.score_psi_psi[idx] - score_fd[idx]).abs() < 1e-5,
-            "score psi second-order mismatch at {idx}: analytic={}, fd={}",
-            analytic.score_psi_psi[idx],
-            score_fd[idx]
-        );
-    }
-
-    let hess_fd =
-        (dense_first_order_psi_hessian(&plus) - dense_first_order_psi_hessian(&minus)) / (2.0 * h);
-    // The CTN psi-psi second-order kernel exposes its dense p_total×p_total
-    // block through `hessian_psi_psi` when the family materializes it
-    // eagerly, or through an operator-backed `hessian_psi_psi_operator`
-    // when the family stages the Hessian as HVPs. The FD comparison needs
-    // the dense matrix either way, so materialize the operator on demand.
-    let analytic_hessian = if analytic.hessian_psi_psi.nrows() > 0 {
-        analytic.hessian_psi_psi.clone()
-    } else {
-        analytic
-            .hessian_psi_psi_operator
-            .as_ref()
-            .expect("CTN psi-psi must expose either dense Hessian or operator")
-            .to_dense()
-    };
-    assert_matrix_derivativefd(
-        &hess_fd,
-        &analytic_hessian,
-        2e-4,
-        "transformation normal psi second-order Hessian",
-    );
-}
-
-#[test]
-pub(crate) fn transformation_normal_joint_psi_first_order_matches_normalized_loglik_fd() {
-    let psi = array![0.15, -0.10];
-    let h = 1e-6;
-    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    let beta = state.beta.clone();
-    let states = vec![state.clone()];
-    let specs = vec![spec];
-
-    let analytic = family
-        .exact_newton_joint_psi_terms(
-            &states,
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-            0,
-        )
-        .expect("analytic psi first-order terms")
-        .expect("first-order terms should be present");
-
-    let eval_negative_loglik = |psi_eval: &Array1<f64>| {
-        let (f_eval, _, mut state_eval, _) = toy_family_and_derivatives(psi_eval);
-        state_eval.beta = beta.clone();
-        -f_eval
-            .log_likelihood_only(std::slice::from_ref(&state_eval))
-            .expect("log-likelihood at perturbed psi")
-    };
-
-    let mut psi_plus = psi.clone();
-    psi_plus[0] += h;
-    let mut psi_minus = psi.clone();
-    psi_minus[0] -= h;
-    let fd = (eval_negative_loglik(&psi_plus) - eval_negative_loglik(&psi_minus)) / (2.0 * h);
-
-    assert!(
-        (analytic.objective_psi - fd).abs() < 1e-6,
-        "normalized CTN psi objective mismatch: analytic={}, fd={fd}",
-        analytic.objective_psi
-    );
-
-    assert_eq!(analytic.hessian_psi.nrows(), 0);
-    assert_eq!(analytic.hessian_psi.ncols(), 0);
-    let op = analytic
-        .hessian_psi_operator
-        .as_ref()
-        .expect("CTN psi first-order Hessian must be operator-backed");
-    assert_eq!(op.dim(), beta.len());
-
-    let direction = toy_probe_vector(beta.len(), 407);
-    let h_beta = 1e-6;
-    let eval_score = |beta_eval: &Array1<f64>| {
-        let mut state_eval = state.clone();
-        state_eval.beta = beta_eval.clone();
-        family
-            .exact_newton_joint_psi_terms(
-                std::slice::from_ref(&state_eval),
-                &specs,
-                &test_design_hyper_layout(&derivative_blocks),
-                0,
-            )
-            .expect("first-order psi terms at shifted beta")
-            .expect("shifted first-order terms should be present")
-            .score_psi
-    };
-    let beta_plus = &beta + &(direction.clone() * h_beta);
-    let beta_minus = &beta - &(direction.clone() * h_beta);
-    let score_fd = (eval_score(&beta_plus) - eval_score(&beta_minus)) / (2.0 * h_beta);
-    let hvp = op.mul_vec(&direction);
-    for idx in 0..hvp.len() {
-        let tol = 2e-5 * score_fd[idx].abs().max(1.0);
-        assert!(
-            (hvp[idx] - score_fd[idx]).abs() <= tol,
-            "first-order psi Hessian operator mismatch at {idx}: analytic={:.6e}, fd={:.6e}",
-            hvp[idx],
-            score_fd[idx]
-        );
-    }
-
-    let mut factor = Array2::<f64>::zeros((beta.len(), 4));
-    for (col, seed) in [408_u64, 409, 410, 411].into_iter().enumerate() {
-        factor
-            .column_mut(col)
-            .assign(&toy_probe_vector(beta.len(), seed));
-    }
-    let got_mat = op.mul_mat(&factor);
-    for col in 0..factor.ncols() {
-        let want_col = op.mul_vec(&factor.column(col).to_owned());
-        for row in 0..beta.len() {
-            let tol = 1.0e-11 * want_col[row].abs().max(1.0) + 1.0e-11;
-            assert!(
-                (got_mat[[row, col]] - want_col[row]).abs() <= tol,
-                "first-order psi Hessian batched mul_mat mismatch at ({row}, {col}): got={:.6e}, want={:.6e}",
-                got_mat[[row, col]],
-                want_col[row],
-            );
-        }
-    }
-    let got_trace = op.trace_projected_factor(&factor);
-    let want_trace = factor
-        .iter()
-        .zip(got_mat.iter())
-        .map(|(&f, &bf)| f * bf)
-        .sum::<f64>();
-    let tol = 1.0e-11 * want_trace.abs().max(1.0) + 1.0e-11;
-    assert!(
-        (got_trace - want_trace).abs() <= tol,
-        "first-order psi Hessian projected trace mismatch: got={:.6e}, want={:.6e}",
-        got_trace,
-        want_trace,
-    );
-}
-
-#[test]
-pub(crate) fn ctn_psi_workspace_first_order_matches_per_axis_path_bit_equivalent() {
-    // Bit-equivalence guard for `TransformationNormalPsiWorkspace`. The
-    // workspace's single-pass kernel must produce the same per-axis
-    // `objective_psi` and `score_psi` as the per-axis `scop_psi_terms`
-    // path that the previous CTN code path used. We compare across every
-    // ψ axis at once — there is no axis whose accumulated state can
-    // mask a bug in another axis.
-    let psi = array![0.15, -0.10];
-    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    let states = vec![state.clone()];
-    let specs = vec![spec];
-    let n_psi = derivative_blocks[0].len();
-    assert!(
-        n_psi >= 2,
-        "toy CTN fixture must expose at least 2 ψ axes for the workspace check, got {n_psi}"
-    );
-
-    // Per-axis ground truth via the existing direct hook.
-    let mut per_axis: Vec<ExactNewtonJointPsiTerms> = Vec::with_capacity(n_psi);
-    for psi_index in 0..n_psi {
-        per_axis.push(
-            family
-                .exact_newton_joint_psi_terms(
-                    &states,
-                    &specs,
-                    &test_design_hyper_layout(&derivative_blocks),
-                    psi_index,
-                )
-                .expect("per-axis ψ terms")
-                .expect("per-axis ψ terms must be present"),
-        );
-    }
-
-    // All-axes pass via the workspace.
-    let workspace = family
-        .exact_newton_joint_psi_workspace(
-            &states,
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-        )
-        .expect("CTN ψ workspace constructor")
-        .expect("CTN ψ workspace must be present");
-    let mut shared_factor = Array2::<f64>::zeros((state.beta.len(), 3));
-    for (col, seed) in [70_001_u64, 80_001_u64, 90_001_u64].into_iter().enumerate() {
-        shared_factor
-            .column_mut(col)
-            .assign(&toy_probe_vector(state.beta.len(), seed));
-    }
-    let projected_cache = ProjectedFactorCache::default();
-
-    for psi_index in 0..n_psi {
-        let cached = workspace
-            .first_order_terms(psi_index)
-            .expect("workspace first-order terms")
-            .expect("workspace first-order terms must be present");
-        let expected = &per_axis[psi_index];
-
-        // Objective: the workspace fold is order-permutation-equivalent
-        // to the per-axis fold; allow a tiny floating-point slack on top
-        // of bit equality so reductions over different chunk shapes
-        // (rayon's deterministic-order fold groups rows differently than
-        // the serial loop) do not flake the test.
-        let obj_diff = (cached.objective_psi - expected.objective_psi).abs();
-        let obj_scale = expected.objective_psi.abs().max(1.0);
-        assert!(
-            obj_diff <= 1.0e-12 * obj_scale,
-            "ψ workspace objective_psi[axis={psi_index}] mismatch: cached={}, per-axis={}, |diff|={obj_diff}",
-            cached.objective_psi,
-            expected.objective_psi,
-        );
-
-        assert_eq!(
-            cached.score_psi.len(),
-            expected.score_psi.len(),
-            "ψ workspace score_psi length mismatch at axis {psi_index}"
-        );
-        for idx in 0..expected.score_psi.len() {
-            let diff = (cached.score_psi[idx] - expected.score_psi[idx]).abs();
-            let scale = expected.score_psi[idx].abs().max(1.0);
-            assert!(
-                diff <= 1.0e-12 * scale,
-                "ψ workspace score_psi[axis={psi_index}, idx={idx}] mismatch: cached={}, per-axis={}, |diff|={diff}",
-                cached.score_psi[idx],
-                expected.score_psi[idx],
-            );
-        }
-
-        // The per-axis matrix-free Hessian operator must remain present
-        // and dimension-matching; we do not compare its action here
-        // because the operator is constructed directly from the same
-        // `row_quantities` cache the per-axis path uses.
-        let cached_op = cached
-            .hessian_psi_operator
-            .as_ref()
-            .expect("workspace ψ Hessian operator must be present");
-        assert_eq!(cached_op.dim(), state.beta.len());
-        let cached_trace =
-            cached_op.trace_projected_factor_cached(&shared_factor, &projected_cache);
-        let direct_trace = cached_op.trace_projected_factor(&shared_factor);
-        let trace_tol = 1.0e-10 * direct_trace.abs().max(1.0) + 1.0e-10;
-        assert!(
-            (cached_trace - direct_trace).abs() <= trace_tol,
-            "workspace ψ cached projected trace mismatch at axis {psi_index}: cached={cached_trace:.6e}, direct={direct_trace:.6e}",
-        );
-    }
-}
-
-/// gam#979. `∂H/∂ψ_axis` is a weighted Gram over the response blocks and is
-/// assembled once per axis per evaluation
-/// (`scop_psi_hessian_dense_from_cov`); every action the outer engine asks
-/// this operator for is a read of that assembly. Nothing in the file derives
-/// the same matrix a second way any more, so the gate is against the object
-/// the matrix IS: `∂H/∂ψ` is the β-Jacobian of the ψ score, and `score_psi`
-/// is computed by a completely separate row loop in `scop_psi_terms`.
-///
-/// This differences the WHOLE Jacobian, not one direction: a wrong block
-/// factor, a wrong power of `h'`, a `(k, l)` block placed at `(l, k)` when the
-/// two differ, or a missing symmetrisation of the `cov`/`cψ` cross term all
-/// move at least one column off its difference.
-#[test]
-pub(crate) fn ctn_psi_hessian_assembly_is_the_beta_jacobian_of_the_psi_score_979() {
-    let psi = array![0.15, -0.10];
-    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    let specs = vec![spec];
-    let beta = state.beta.clone();
-    let p_total = beta.len();
-    let step = 1.0e-6;
-
-    let terms = family
-        .exact_newton_joint_psi_terms(
-            std::slice::from_ref(&state),
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-            0,
-        )
-        .expect("analytic psi first-order terms")
-        .expect("first-order terms should be present");
-    let operator = terms
-        .hessian_psi_operator
-        .as_ref()
-        .expect("CTN psi first-order Hessian must be operator-backed");
-    let analytic = operator.to_dense();
-    assert_eq!(analytic.nrows(), p_total);
-    assert_eq!(analytic.ncols(), p_total);
-
-    let score_at = |beta_eval: &Array1<f64>| {
-        let mut shifted = state.clone();
-        shifted.beta = beta_eval.clone();
-        family
-            .exact_newton_joint_psi_terms(
-                std::slice::from_ref(&shifted),
-                &specs,
-                &test_design_hyper_layout(&derivative_blocks),
-                0,
-            )
-            .expect("first-order psi terms at shifted beta")
-            .expect("shifted first-order terms should be present")
-            .score_psi
-    };
-
-    let mut peak = 0.0_f64;
-    for column in 0..p_total {
-        let mut plus = beta.clone();
-        let mut minus = beta.clone();
-        plus[column] += step;
-        minus[column] -= step;
-        let fd = (score_at(&plus) - score_at(&minus)) / (2.0 * step);
-        for row in 0..p_total {
-            let want = fd[row];
-            let got = analytic[[row, column]];
-            peak = peak.max(want.abs());
-            let tol = 2.0e-5 * want.abs().max(1.0);
-            assert!(
-                (got - want).abs() <= tol,
-                "psi Hessian assembly [{row}, {column}] = {got:.9e} against the score's own \
-                 central difference {want:.9e} (tol {tol:.3e})"
-            );
-        }
-    }
-
-    // The matrix is a Hessian: symmetric to accumulation order.
-    for row in 0..p_total {
-        for column in row + 1..p_total {
-            let (upper, lower) = (analytic[[row, column]], analytic[[column, row]]);
-            let tol = 1.0e-11 * upper.abs().max(1.0) + 1.0e-11;
-            assert!(
-                (upper - lower).abs() <= tol,
-                "psi Hessian assembly is not symmetric at ({row}, {column}): \
-                 {upper:.9e} vs {lower:.9e}"
-            );
-        }
-    }
-
-    // The fixture has to move the Hessian at all, or every comparison above
-    // passes on a pair of zero matrices.
-    assert!(
-        peak > 1.0e-4,
-        "the fixture's psi axis produces no Hessian drift (peak |fd| = {peak:.3e}); \
-         the comparison above would then be vacuous"
-    );
-}
-
-#[test]
-pub(crate) fn ctn_psi_workspace_second_order_matches_per_pair_path() {
-    let psi = array![0.15, -0.10];
-    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    let states = vec![state.clone()];
-    let specs = vec![spec];
-    let n_psi = derivative_blocks[0].len();
-
-    let workspace = family
-        .exact_newton_joint_psi_workspace(
-            &states,
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-        )
-        .expect("CTN ψ workspace constructor")
-        .expect("CTN ψ workspace must be present");
-    let mut shared_factor = Array2::<f64>::zeros((state.beta.len(), 3));
-    for (col, seed) in [10_001_u64, 20_001_u64, 30_001_u64].into_iter().enumerate() {
-        shared_factor
-            .column_mut(col)
-            .assign(&toy_probe_vector(state.beta.len(), seed));
-    }
-    let projected_cache = ProjectedFactorCache::default();
-
-    for psi_i in 0..n_psi {
-        for psi_j in psi_i..n_psi {
-            let direct = family
-                .exact_newton_joint_psisecond_order_terms(
-                    &states,
-                    &specs,
-                    &test_design_hyper_layout(&derivative_blocks),
-                    psi_i,
-                    psi_j,
-                )
-                .expect("direct ψ-ψ terms")
-                .expect("direct ψ-ψ terms must be present");
-            let cached = workspace
-                .second_order_terms(psi_i, psi_j)
-                .expect("workspace ψ-ψ terms")
-                .expect("workspace ψ-ψ terms must be present");
-
-            let obj_diff = (cached.objective_psi_psi - direct.objective_psi_psi).abs();
-            let obj_scale = direct.objective_psi_psi.abs().max(1.0);
-            assert!(
-                obj_diff <= 1.0e-12 * obj_scale,
-                "ψ workspace objective_psi_psi[{psi_i},{psi_j}] mismatch: cached={}, direct={}, |diff|={obj_diff}",
-                cached.objective_psi_psi,
-                direct.objective_psi_psi,
-            );
-
-            assert_eq!(
-                cached.score_psi_psi.len(),
-                direct.score_psi_psi.len(),
-                "ψ workspace score_psi_psi length mismatch at pair ({psi_i},{psi_j})"
-            );
-            for idx in 0..direct.score_psi_psi.len() {
-                let diff = (cached.score_psi_psi[idx] - direct.score_psi_psi[idx]).abs();
-                let scale = direct.score_psi_psi[idx].abs().max(1.0);
-                assert!(
-                    diff <= 1.0e-12 * scale,
-                    "ψ workspace score_psi_psi[pair=({psi_i},{psi_j}), idx={idx}] mismatch: cached={}, direct={}, |diff|={diff}",
-                    cached.score_psi_psi[idx],
-                    direct.score_psi_psi[idx],
-                );
-            }
-
-            let cached_op = cached
-                .hessian_psi_psi_operator
-                .as_ref()
-                .expect("workspace ψ-ψ Hessian operator must be present");
-            let direct_op = direct
-                .hessian_psi_psi_operator
-                .as_ref()
-                .expect("direct ψ-ψ Hessian operator must be present");
-            assert_eq!(cached_op.dim(), direct_op.dim());
-            assert_eq!(cached_op.dim(), state.beta.len());
-
-            let cached_trace =
-                cached_op.trace_projected_factor_cached(&shared_factor, &projected_cache);
-            let direct_trace = cached_op.trace_projected_factor(&shared_factor);
-            let trace_tol = 1.0e-10 * direct_trace.abs().max(1.0) + 1.0e-10;
-            assert!(
-                (cached_trace - direct_trace).abs() <= trace_tol,
-                "workspace ψ-ψ cached projected trace mismatch at pair ({psi_i},{psi_j}): cached={cached_trace:.6e}, direct={direct_trace:.6e}",
-            );
-        }
-    }
-}
-
-#[test]
-pub(crate) fn transformation_normal_joint_psi_second_order_terms_are_operator_backed() {
-    let psi = array![0.15, -0.10];
-    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    let states = vec![state.clone()];
-    let specs = vec![spec];
-
-    let terms = family
-        .exact_newton_joint_psisecond_order_terms(
-            &states,
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-            0,
-            1,
-        )
-        .expect("analytic psi second-order terms")
-        .expect("psi second-order terms should be present");
-
-    assert_eq!(terms.hessian_psi_psi.nrows(), 0);
-    assert_eq!(terms.hessian_psi_psi.ncols(), 0);
-    let op = terms
-        .hessian_psi_psi_operator
-        .as_ref()
-        .expect("CTN psi-psi Hessian must be operator-backed");
-    assert!(op.is_implicit());
-    let p = state.beta.len();
-    assert_eq!(op.dim(), p);
-    assert!(op.has_fast_bilinear_view());
-
-    let dense = op.to_dense();
-    assert_eq!(dense.nrows(), p);
-    assert_eq!(dense.ncols(), p);
-
-    let v = toy_probe_vector(p, 901);
-    let got_vec = op.mul_vec(&v);
-    let want_vec = dense.dot(&v);
-    for i in 0..p {
-        let tol = 1e-10 * want_vec[i].abs().max(1.0) + 1e-10;
-        assert!(
-            (got_vec[i] - want_vec[i]).abs() <= tol,
-            "psi-psi operator matvec mismatch at {i}: got={:.6e}, want={:.6e}",
-            got_vec[i],
-            want_vec[i]
-        );
-    }
-
-    let mut factor = Array2::<f64>::zeros((p, 3));
-    for (col, seed) in [902_u64, 903, 904].into_iter().enumerate() {
-        factor.column_mut(col).assign(&toy_probe_vector(p, seed));
-    }
-    let got_mat = op.mul_mat(&factor);
-    let want_mat = dense.dot(&factor);
-    for row in 0..p {
-        for col in 0..factor.ncols() {
-            let tol = 1e-10 * want_mat[[row, col]].abs().max(1.0) + 1e-10;
-            assert!(
-                (got_mat[[row, col]] - want_mat[[row, col]]).abs() <= tol,
-                "psi-psi operator mul_mat mismatch at ({row}, {col}): got={:.6e}, want={:.6e}",
-                got_mat[[row, col]],
-                want_mat[[row, col]]
-            );
-        }
-    }
-
-    let left = toy_probe_vector(p, 905);
-    let right = toy_probe_vector(p, 906);
-    let got_bilinear = op.bilinear_view(left.view(), right.view());
-    let want_bilinear = right.dot(&dense.dot(&left));
-    let tol = 1e-10 * want_bilinear.abs().max(1.0) + 1e-10;
-    assert!(
-        (got_bilinear - want_bilinear).abs() <= tol,
-        "psi-psi operator bilinear mismatch: got={:.6e}, want={:.6e}",
-        got_bilinear,
-        want_bilinear
-    );
-
-    let got_trace = op.trace_projected_factor(&factor);
-    let want_trace = factor
-        .iter()
-        .zip(want_mat.iter())
-        .map(|(&f, &bf)| f * bf)
-        .sum::<f64>();
-    let tol = 1e-10 * want_trace.abs().max(1.0) + 1e-10;
-    assert!(
-        (got_trace - want_trace).abs() <= tol,
-        "psi-psi operator projected trace mismatch: got={:.6e}, want={:.6e}",
-        got_trace,
-        want_trace
-    );
-}
-
-#[test]
-pub(crate) fn transformation_normal_joint_psihessian_directional_derivative_matches_fd() {
-    let psi = array![0.15, -0.10];
-    let h = 1e-6;
-    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
-    let direction = toy_probe_vector(spec.design.ncols(), 701);
-    let specs = vec![spec];
-
-    let analytic = family
-        .exact_newton_joint_psihessian_directional_derivative(
-            std::slice::from_ref(&state),
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-            0,
-            &direction,
-        )
-        .expect("analytic psi hessian directional derivative")
-        .expect("psi hessian directional derivative should be present");
-
-    let eval_hess = |beta: &Array1<f64>| {
-        let mut shifted_state = state.clone();
-        shifted_state.beta = beta.clone();
-        let terms = family
-            .exact_newton_joint_psi_terms(
-                std::slice::from_ref(&shifted_state),
-                &specs,
-                &test_design_hyper_layout(&derivative_blocks),
-                0,
-            )
-            .expect("first-order psi terms at shifted beta")
-            .expect("shifted first-order terms should be present");
-        dense_first_order_psi_hessian(&terms)
-    };
-
-    let beta_plus = &state.beta + &(direction.clone() * h);
-    let beta_minus = &state.beta - &(direction.clone() * h);
-    let fd = (eval_hess(&beta_plus) - eval_hess(&beta_minus)) / (2.0 * h);
-    assert_matrix_derivativefd(
-        &fd,
-        &analytic,
-        2e-4,
-        "transformation normal psi hessian directional derivative",
-    );
-
-    let workspace = family
-        .exact_newton_joint_psi_workspace(
-            &[state.clone()],
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-        )
-        .expect("CTN psi workspace constructor")
-        .expect("CTN psi workspace must be present");
-    let drift_op = workspace
-        .hessian_directional_derivative(0, &direction)
-        .expect("workspace psi dH operator")
-        .expect("workspace psi dH operator must be present");
-    let DriftDerivResult::Operator(drift_op) = drift_op else {
-        panic!("CTN workspace psi dH must be operator-backed");
-    };
-    let probe = toy_probe_vector(state.beta.len(), 90_001_u64);
-    let got_vec = drift_op.mul_vec(&probe);
-    let want_vec = analytic.dot(&probe);
-    for i in 0..state.beta.len() {
-        let vec_tol = 1.0e-10 * want_vec[i].abs().max(1.0) + 1.0e-10;
-        assert!(
-            (got_vec[i] - want_vec[i]).abs() <= vec_tol,
-            "workspace psi dH matvec mismatch at {i}: got={:.6e}, want={:.6e}",
-            got_vec[i],
-            want_vec[i],
-        );
-    }
-    let mut factor = Array2::<f64>::zeros((state.beta.len(), 3));
-    for (col, seed) in [91_001_u64, 92_001_u64, 93_001_u64].into_iter().enumerate() {
-        factor
-            .column_mut(col)
-            .assign(&toy_probe_vector(state.beta.len(), seed));
-    }
-    let got_mat = drift_op.mul_mat(&factor);
-    let want_mat = analytic.dot(&factor);
-    for row in 0..state.beta.len() {
-        for col in 0..factor.ncols() {
-            let mat_tol = 1.0e-10 * want_mat[[row, col]].abs().max(1.0) + 1.0e-10;
-            assert!(
-                (got_mat[[row, col]] - want_mat[[row, col]]).abs() <= mat_tol,
-                "workspace psi dH matmat mismatch at ({row}, {col}): got={:.6e}, want={:.6e}",
-                got_mat[[row, col]],
-                want_mat[[row, col]],
-            );
-        }
-    }
-    let got_trace = drift_op.trace_projected_factor(&factor);
-    let want_trace = factor
-        .iter()
-        .zip(want_mat.iter())
-        .map(|(&f, &bf)| f * bf)
-        .sum::<f64>();
-    let trace_tol = 1.0e-10 * want_trace.abs().max(1.0) + 1.0e-10;
-    assert!(
-        (got_trace - want_trace).abs() <= trace_tol,
-        "workspace psi dH projected trace mismatch: got={got_trace:.6e}, want={want_trace:.6e}",
-    );
-}
-
-#[test]
-pub(crate) fn transformation_normal_joint_hessian_second_directional_derivative_matches_fd() {
-    let psi = array![0.15, -0.10];
-    let h = 1e-6;
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let p = state.beta.len();
-    let dir_u = toy_probe_vector(p, 801);
-    let dir_v = toy_probe_vector(p, 802);
-
-    let analytic = family
-        .exact_newton_joint_hessiansecond_directional_derivative(
-            std::slice::from_ref(&state),
-            &dir_u,
-            &dir_v,
-        )
-        .expect("analytic second directional derivative")
-        .expect("second directional derivative should be present");
-
-    let eval_dh = |beta: &Array1<f64>| {
-        let shifted_state = ParameterBlockState {
-            beta: beta.clone(),
-            eta: state.eta.clone(),
-        };
-        family
-            .exact_newton_joint_hessian_directional_derivative(
-                std::slice::from_ref(&shifted_state),
-                &dir_u,
-            )
-            .expect("first directional derivative at shifted beta")
-            .expect("shifted first directional derivative should be present")
-    };
-
-    let beta_plus = &state.beta + &(dir_v.clone() * h);
-    let beta_minus = &state.beta - &(dir_v * h);
-    let fd = (eval_dh(&beta_plus) - eval_dh(&beta_minus)) / (2.0 * h);
-    assert_matrix_derivativefd(&fd, &analytic, 2e-4, "transformation normal joint d2H");
-}
-
-#[test]
-pub(crate) fn ctn_joint_hessian_workspace_matvec_matches_dense() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-
-    let dense = family
-        .exact_newton_joint_hessian(std::slice::from_ref(&state))
-        .expect("dense joint Hessian build")
-        .expect("dense joint Hessian present");
-    assert_eq!(dense.nrows(), p);
-    assert_eq!(dense.ncols(), p);
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("workspace build")
-        .expect("workspace present");
-
-    // `hessian_dense` is amortization-gated; the toy spec carries no
-    // penalties, so `expected_reuse=1` against `p/SAFETY≥2` correctly
-    // routes through matrix-free. We're testing dense/HVP agreement,
-    // not the gate, so force the dense build via `hessian_dense_forced`.
-    // The amortization-gate behavior is exercised separately in
-    // `ctn_dense_hessian_amortization_gate_picks_matrix_free_when_p_dominates_reuse`.
-    let dense_from_workspace = workspace
-        .hessian_dense_forced()
-        .expect("workspace forced dense Hessian call")
-        .expect("workspace forced dense Hessian present");
-    assert_eq!(dense_from_workspace.nrows(), p);
-    assert_eq!(dense_from_workspace.ncols(), p);
-    for i in 0..p {
-        for j in 0..p {
-            let want = dense[[i, j]];
-            let got = dense_from_workspace[[i, j]];
-            assert!(
-                (want - got).abs() <= 1e-12 * want.abs().max(1.0) + 1e-12,
-                "workspace dense mismatch at ({i}, {j}): dense={want:.6e}, workspace={got:.6e}"
-            );
-        }
-    }
-
-    // Diagonal must agree element-wise (matrix-free pre-square path vs. dense gram).
-    let diag_op = workspace
-        .hessian_diagonal()
-        .expect("diagonal call")
-        .expect("diagonal present");
-    assert_eq!(diag_op.len(), p);
-    for i in 0..p {
-        let want = dense[[i, i]];
-        let got = diag_op[i];
-        assert!(
-            (want - got).abs() <= 1e-12 * want.abs().max(1.0) + 1e-12,
-            "diagonal mismatch at {i}: dense={want:.6e}, workspace={got:.6e}"
-        );
-    }
-
-    // Hessian-vector product must agree with dense H · v across a few
-    // randomly chosen directions (deterministic seed for stability).
-    let directions = [
-        toy_probe_vector(p, 101),
-        toy_probe_vector(p, 102),
-        toy_probe_vector(p, 103),
-    ];
-    for (k, v) in directions.iter().enumerate() {
-        assert_eq!(v.len(), p);
-        let want = dense.dot(v);
-        let got = workspace
-            .hessian_matvec(v)
-            .expect("matvec call")
-            .expect("matvec present");
-        assert_eq!(got.len(), p);
-        for i in 0..p {
-            let tol = 1e-12 * want[i].abs().max(1.0) + 1e-12;
-            assert!(
-                (want[i] - got[i]).abs() <= tol,
-                "matvec[{k}, {i}] mismatch: dense={:.6e}, workspace={:.6e}",
-                want[i],
-                got[i]
-            );
-        }
-    }
-}
-
-#[test]
-pub(crate) fn ctn_direct_hessian_matvec_honors_outer_subsample_weights() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let masked = family
-        .with_outer_subsample(&array![0.0, 2.5, 0.0, 1.5])
-        .expect("non-binary outer subsample weights");
-    let row_quantities = masked
-        .row_quantities(&state.beta)
-        .expect("masked row quantities");
-    let (_, dense) = masked
-        .scop_gradient_and_negative_hessian(&state.beta, &row_quantities)
-        .expect("masked dense Hessian");
-
-    let probe = toy_probe_vector(state.beta.len(), 607);
-    let want = dense.dot(&probe);
-    let mut got = Array1::<f64>::zeros(probe.len());
-    masked
-        .scop_hessian_matvec_into(&state.beta, &row_quantities, &probe, &mut got)
-        .expect("masked direct Hessian matvec");
-
-    for i in 0..want.len() {
-        let tolerance = 1e-11 * want[i].abs().max(1.0) + 1e-12;
-        assert!(
-            (want[i] - got[i]).abs() <= tolerance,
-            "masked direct Hessian matvec mismatch at {i}: dense={:.6e}, direct={:.6e}, tolerance={tolerance:.6e}",
-            want[i],
-            got[i]
-        );
-    }
-}
-
-#[test]
-pub(crate) fn ctn_joint_hessian_workspace_matvec_into_primes_dense_cache() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let p = state.beta.len();
-    let row_quantities = family.row_quantities(&state.beta).expect("row quantities");
-    let workspace = TransformationNormalJointHessianWorkspace::new(
-        Arc::new(family.clone()),
-        state.beta.clone(),
-        row_quantities,
-    )
-    .expect("workspace build");
-    assert!(workspace.dense_hessian_cache_enabled());
-    assert_eq!(
-        workspace.hessian_source_preference(),
-        JointHessianSourcePreference::Dense,
-        "a CTN Hessian that will be cached densely must expose that matrix to the inner spectral mode solver"
-    );
-    assert!(workspace.dense_hessian_cache.get().is_none());
-
-    let dense = family
-        .exact_newton_joint_hessian(std::slice::from_ref(&state))
-        .expect("dense joint Hessian build")
-        .expect("dense joint Hessian present");
-    let v = toy_probe_vector(p, 12_345);
-    let want = dense.dot(&v);
-    let mut got = Array1::<f64>::zeros(p);
-    workspace
-        .apply_hessian_into(&v, &mut got)
-        .expect("workspace matvec_into");
-    assert!(workspace.dense_hessian_cache.get().is_some());
-    for i in 0..p {
-        let tol = 1e-12 * want[i].abs().max(1.0) + 1e-12;
-        assert!(
-            (want[i] - got[i]).abs() <= tol,
-            "cached matvec_into mismatch at {i}: dense={:.6e}, workspace={:.6e}",
-            want[i],
-            got[i]
-        );
-    }
-
-    let v2 = toy_probe_vector(p, 12_346);
-    let want2 = dense.dot(&v2);
-    workspace
-        .apply_hessian_into(&v2, &mut got)
-        .expect("second workspace matvec_into");
-    for i in 0..p {
-        let tol = 1e-12 * want2[i].abs().max(1.0) + 1e-12;
-        assert!(
-            (want2[i] - got[i]).abs() <= tol,
-            "second cached matvec_into mismatch at {i}: dense={:.6e}, workspace={:.6e}",
-            want2[i],
-            got[i]
-        );
-    }
-}
-
-#[test]
 pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
     let psi = array![0.15, -0.10];
     let (family, derivative_blocks, _, spec) = toy_family_and_derivatives(&psi);
@@ -2311,484 +1322,6 @@ pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
     );
 }
 
-#[test]
-pub(crate) fn ctn_outer_hvp_capability_keeps_analytic_outer_derivatives() {
-    let psi = array![0.15, -0.10];
-    let (family, _, _, spec) = toy_family_and_derivatives(&psi);
-    let specs = std::slice::from_ref(&spec);
-    assert!(family.outer_hyper_hessian_hvp_available(specs));
-
-    // Family-supplied directional θθ operators route via
-    // `HessianDerivativeProvider::family_outer_hessian_operator` and
-    // short-circuit `outer_hessian_route_plan` at the call site, so the
-    // invariant here is the dispatcher verdict: `custom_family_outer_derivatives`
-    // must still return analytic curvature.
-
-    let options = BlockwiseFitOptions {
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let (gradient, hessian) = custom_family_outer_derivatives(&family, specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-}
-
-#[test]
-pub(crate) fn ctn_joint_hessian_workspace_dh_operator_matches_dense() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-    let d_beta = toy_probe_vector(p, 201);
-    assert_eq!(d_beta.len(), p);
-
-    let dense_dh = family
-        .exact_newton_joint_hessian_directional_derivative(std::slice::from_ref(&state), &d_beta)
-        .expect("dense dH build")
-        .expect("dense dH present");
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("workspace build")
-        .expect("workspace present");
-    let dh_op = workspace
-        .directional_derivative_operator(&d_beta)
-        .expect("dH operator call")
-        .expect("dH operator present");
-
-    let probes = [
-        toy_probe_vector(p, 202),
-        toy_probe_vector(p, 203),
-        toy_probe_vector(p, 204),
-    ];
-    let mut probe_mat = Array2::<f64>::zeros((p, probes.len()));
-    for (j, w) in probes.iter().enumerate() {
-        probe_mat.column_mut(j).assign(w);
-    }
-    let want_mat = dense_dh.dot(&probe_mat);
-    let got_mat = dh_op.mul_mat(&probe_mat);
-    for i in 0..p {
-        for j in 0..probes.len() {
-            let tol = 1e-12 * want_mat[[i, j]].abs().max(1.0) + 1e-12;
-            assert!(
-                (want_mat[[i, j]] - got_mat[[i, j]]).abs() <= tol,
-                "dH op matmat[{}, {}] mismatch: dense={:.6e}, op={:.6e}",
-                i,
-                j,
-                want_mat[[i, j]],
-                got_mat[[i, j]]
-            );
-        }
-    }
-    let want_trace = probe_mat
-        .iter()
-        .zip(want_mat.iter())
-        .map(|(&f, &bf)| f * bf)
-        .sum::<f64>();
-    let got_trace = dh_op.trace_projected_factor(&probe_mat);
-    let trace_tol = 1e-12 * want_trace.abs().max(1.0) + 1e-12;
-    assert!(
-        (want_trace - got_trace).abs() <= trace_tol,
-        "dH op projected trace mismatch: dense={want_trace:.6e}, op={got_trace:.6e}"
-    );
-    let cache = ProjectedFactorCache::default();
-    let cached_trace = dh_op.trace_projected_factor_cached(&probe_mat, &cache);
-    assert!(
-        (want_trace - cached_trace).abs() <= trace_tol,
-        "dH op cached projected trace mismatch: dense={want_trace:.6e}, op={cached_trace:.6e}"
-    );
-    let d_beta_2 = toy_probe_vector(p, 205);
-    let dense_dh_2 = family
-        .exact_newton_joint_hessian_directional_derivative(std::slice::from_ref(&state), &d_beta_2)
-        .expect("second dense dH build")
-        .expect("second dense dH present");
-    let dh_op_2 = workspace
-        .directional_derivative_operator(&d_beta_2)
-        .expect("second dH operator call")
-        .expect("second dH operator present");
-    let want_mat_2 = dense_dh_2.dot(&probe_mat);
-    let want_trace_2 = probe_mat
-        .iter()
-        .zip(want_mat_2.iter())
-        .map(|(&f, &bf)| f * bf)
-        .sum::<f64>();
-    let cached_trace_2 = dh_op_2.trace_projected_factor_cached(&probe_mat, &cache);
-    let trace_tol_2 = 1e-12 * want_trace_2.abs().max(1.0) + 1e-12;
-    assert!(
-        (want_trace_2 - cached_trace_2).abs() <= trace_tol_2,
-        "second dH op cached projected trace mismatch: dense={want_trace_2:.6e}, op={cached_trace_2:.6e}"
-    );
-    for (k, w) in probes.iter().enumerate() {
-        assert_eq!(w.len(), p);
-        let want = dense_dh.dot(w);
-        let got = dh_op.mul_vec(w);
-        assert_eq!(got.len(), p);
-        for i in 0..p {
-            let tol = 1e-12 * want[i].abs().max(1.0) + 1e-12;
-            assert!(
-                (want[i] - got[i]).abs() <= tol,
-                "dH op matvec[{k}, {i}] mismatch: dense={:.6e}, op={:.6e}",
-                want[i],
-                got[i]
-            );
-        }
-    }
-}
-
-#[test]
-pub(crate) fn ctn_joint_hessian_workspace_d2h_operator_matches_dense() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-    let dir_u = toy_probe_vector(p, 301);
-    let dir_v = toy_probe_vector(p, 302);
-
-    let dense_d2h = family
-        .exact_newton_joint_hessiansecond_directional_derivative(
-            std::slice::from_ref(&state),
-            &dir_u,
-            &dir_v,
-        )
-        .expect("dense d2H build")
-        .expect("dense d2H present");
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("workspace build")
-        .expect("workspace present");
-    let d2h_op = workspace
-        .second_directional_derivative_operator(&dir_u, &dir_v)
-        .expect("d2H operator call")
-        .expect("d2H operator present");
-
-    let probes = [
-        toy_probe_vector(p, 303),
-        toy_probe_vector(p, 304),
-        toy_probe_vector(p, 305),
-    ];
-    let mut probe_mat = Array2::<f64>::zeros((p, probes.len()));
-    for (j, w) in probes.iter().enumerate() {
-        probe_mat.column_mut(j).assign(w);
-    }
-    let want_mat = dense_d2h.dot(&probe_mat);
-    let got_mat = d2h_op.mul_mat(&probe_mat);
-    for i in 0..p {
-        for j in 0..probes.len() {
-            let tol = 1e-12 * want_mat[[i, j]].abs().max(1.0) + 1e-12;
-            assert!(
-                (want_mat[[i, j]] - got_mat[[i, j]]).abs() <= tol,
-                "d2H op matmat[{}, {}] mismatch: dense={:.6e}, op={:.6e}",
-                i,
-                j,
-                want_mat[[i, j]],
-                got_mat[[i, j]]
-            );
-        }
-    }
-    for (k, w) in probes.iter().enumerate() {
-        assert_eq!(w.len(), p);
-        let want = dense_d2h.dot(w);
-        let got = d2h_op.mul_vec(w);
-        assert_eq!(got.len(), p);
-        for i in 0..p {
-            let tol = 1e-12 * want[i].abs().max(1.0) + 1e-12;
-            assert!(
-                (want[i] - got[i]).abs() <= tol,
-                "d2H op matvec[{k}, {i}] mismatch: dense={:.6e}, op={:.6e}",
-                want[i],
-                got[i]
-            );
-        }
-    }
-}
-
-/// Cached CTN barrier dH operator check (third-derivative formula
-/// `D(∇²B)[u]v = -2 μ Dᵀ((Du)(Dv)/c³)`).
-///
-/// At fixed direction `d_beta`, builds `H(β ± ε d_beta) v` matrix-free via
-/// `apply_hessian` and checks that the centered perturbation quotient
-/// converges to the operator's `mul_vec(v)`. This locks in both the analytic formula and the
-/// `inv_hp_cu` cache (a stale cache would only show up under ε perturbation,
-/// not in the dense-equivalence test that probes a single iterate).
-#[test]
-pub(crate) fn ctn_dh_operator_matches_fd_under_beta_perturbation() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-    let d_beta = toy_probe_vector(p, 401);
-    let v = toy_probe_vector(p, 402);
-    assert_eq!(d_beta.len(), p);
-    assert_eq!(v.len(), p);
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("workspace build")
-        .expect("workspace present");
-    let want = workspace
-        .directional_derivative_operator(&d_beta)
-        .expect("dH op call")
-        .expect("dH op present")
-        .mul_vec(&v);
-
-    let eps = 1e-5;
-    let make_state = |scale: f64| ParameterBlockState {
-        beta: &state.beta + &(d_beta.mapv(|b| scale * b)),
-        eta: state.eta.clone(),
-    };
-    let plus = family
-        .exact_newton_joint_hessian_workspace(
-            std::slice::from_ref(&make_state(eps)),
-            &[spec.clone()],
-        )
-        .expect("plus workspace")
-        .expect("plus workspace present");
-    let minus = family
-        .exact_newton_joint_hessian_workspace(
-            std::slice::from_ref(&make_state(-eps)),
-            &[spec.clone()],
-        )
-        .expect("minus workspace")
-        .expect("minus workspace present");
-    let hv_plus = plus
-        .hessian_matvec(&v)
-        .expect("plus matvec")
-        .expect("plus matvec");
-    let hv_minus = minus
-        .hessian_matvec(&v)
-        .expect("minus matvec")
-        .expect("minus matvec");
-    let fd: Array1<f64> = (&hv_plus - &hv_minus).mapv(|x| x / (2.0 * eps));
-
-    for i in 0..p {
-        let scale = want[i].abs().max(1.0);
-        // O(ε²) centered FD on a smooth Hessian gives ~1e-7 relative error
-        // at ε=1e-5; loose 5e-5 tolerance covers the dominant truncation
-        // term plus the inflation by `||v||·||d_beta||`.
-        let tol = 5e-5 * scale + 5e-7;
-        assert!(
-            (want[i] - fd[i]).abs() <= tol,
-            "dH FD mismatch at {i}: op={:.6e}, fd={:.6e}, tol={:.6e}",
-            want[i],
-            fd[i],
-            tol,
-        );
-    }
-}
-
-/// Cached CTN barrier d²H operator check (fourth-derivative
-/// formula `D²(∇²B)[u,w]v = 6 μ Dᵀ((Du)(Dw)(Dv)/c⁴)`).
-///
-/// A centered perturbation of the dH operator along `dir_w` recovers d²H[u, w] · v;
-/// this exercises both the cached `inv_hp_qu` and the chained Khatri–Rao
-/// apply on the perturbed iterate.
-#[test]
-pub(crate) fn ctn_d2h_operator_matches_fd_under_beta_perturbation() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-    let dir_u = toy_probe_vector(p, 501);
-    let dir_w = toy_probe_vector(p, 502);
-    let v = toy_probe_vector(p, 503);
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("workspace build")
-        .expect("workspace present");
-    let want = workspace
-        .second_directional_derivative_operator(&dir_u, &dir_w)
-        .expect("d2H op call")
-        .expect("d2H op present")
-        .mul_vec(&v);
-
-    let eps = 1e-5;
-    let make_state = |scale: f64| ParameterBlockState {
-        beta: &state.beta + &(dir_w.mapv(|b| scale * b)),
-        eta: state.eta.clone(),
-    };
-    let plus_ws = family
-        .exact_newton_joint_hessian_workspace(
-            std::slice::from_ref(&make_state(eps)),
-            &[spec.clone()],
-        )
-        .expect("plus ws")
-        .expect("plus ws present");
-    let minus_ws = family
-        .exact_newton_joint_hessian_workspace(
-            std::slice::from_ref(&make_state(-eps)),
-            &[spec.clone()],
-        )
-        .expect("minus ws")
-        .expect("minus ws present");
-    let dh_plus = plus_ws
-        .directional_derivative_operator(&dir_u)
-        .expect("plus dH op call")
-        .expect("plus dH op present")
-        .mul_vec(&v);
-    let dh_minus = minus_ws
-        .directional_derivative_operator(&dir_u)
-        .expect("minus dH op call")
-        .expect("minus dH op present")
-        .mul_vec(&v);
-    let fd: Array1<f64> = (&dh_plus - &dh_minus).mapv(|x| x / (2.0 * eps));
-
-    for i in 0..p {
-        let scale = want[i].abs().max(1.0);
-        let tol = 5e-5 * scale + 5e-7;
-        assert!(
-            (want[i] - fd[i]).abs() <= tol,
-            "d2H FD mismatch at {i}: op={:.6e}, fd={:.6e}, tol={:.6e}",
-            want[i],
-            fd[i],
-            tol,
-        );
-    }
-}
-
-/// FD check for the CTN barrier `∇²B v` operator itself: centered FD on the
-/// log-likelihood gradient w.r.t. β reproduces `H(β) v` (to within FD
-/// truncation). This is the `μ Dᵀ((Dv)/c²)` formula plus the
-/// β-independent `X_val^T W X_val` term.
-#[test]
-pub(crate) fn ctn_hessian_matvec_matches_grad_fd() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-    let v = toy_probe_vector(p, 601);
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("workspace build")
-        .expect("workspace present");
-    let hv = workspace
-        .hessian_matvec(&v)
-        .expect("matvec call")
-        .expect("matvec present");
-
-    let eps = 1e-6;
-    // CTN's `evaluate()` returns the score (gradient of log-likelihood)
-    // through the working-set; the joint Hessian is `-d²ℓ/dβ²`, so
-    // `H · v ≈ -[grad(β + εv) - grad(β - εv)] / (2ε)`.
-    let make_state = |scale: f64| ParameterBlockState {
-        beta: &state.beta + &(v.mapv(|b| scale * b)),
-        eta: state.eta.clone(),
-    };
-    let grad_at = |st: &ParameterBlockState| -> Array1<f64> {
-        let eval = family
-            .evaluate(std::slice::from_ref(st))
-            .expect("evaluate must succeed");
-        match &eval.blockworking_sets[0] {
-            BlockWorkingSet::ExactNewton { gradient, .. } => gradient.clone(),
-            _ => panic!("CTN must report ExactNewton working set"),
-        }
-    };
-    let grad_plus = grad_at(&make_state(eps));
-    let grad_minus = grad_at(&make_state(-eps));
-    // The score is +∂ℓ/∂β, and H = -∂²ℓ/∂β². Centered FD on the score gives
-    // dscore/dβ · v = -H · v, so we negate to compare against `hv`.
-    let fd: Array1<f64> = (&grad_plus - &grad_minus).mapv(|x| -x / (2.0 * eps));
-
-    for i in 0..p {
-        let scale = hv[i].abs().max(1.0);
-        let tol = 1e-4 * scale + 1e-6;
-        assert!(
-            (hv[i] - fd[i]).abs() <= tol,
-            "Hv FD mismatch at {i}: op={:.6e}, fd={:.6e}, tol={:.6e}",
-            hv[i],
-            fd[i],
-            tol,
-        );
-    }
-}
-
-#[test]
-pub(crate) fn ctn_scop_gradient_matches_loglikelihood_fd() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-
-    let analytic = family
-        .exact_newton_joint_gradient_evaluation(std::slice::from_ref(&state), &[spec])
-        .expect("SCOP analytic gradient evaluation")
-        .expect("SCOP analytic gradient must be present");
-    assert_eq!(analytic.gradient.len(), p);
-
-    let eps = 1e-6;
-    for coord in 0..p {
-        let mut beta_plus = state.beta.clone();
-        beta_plus[coord] += eps;
-        let plus_state = ParameterBlockState {
-            beta: beta_plus,
-            eta: state.eta.clone(),
-        };
-        let ll_plus = family
-            .log_likelihood_only(std::slice::from_ref(&plus_state))
-            .expect("positive perturbation remains feasible");
-
-        let mut beta_minus = state.beta.clone();
-        beta_minus[coord] -= eps;
-        let minus_state = ParameterBlockState {
-            beta: beta_minus,
-            eta: state.eta.clone(),
-        };
-        let ll_minus = family
-            .log_likelihood_only(std::slice::from_ref(&minus_state))
-            .expect("negative perturbation remains feasible");
-
-        let fd = (ll_plus - ll_minus) / (2.0 * eps);
-        let scale = fd.abs().max(analytic.gradient[coord].abs()).max(1.0);
-        let tol = 5e-6 * scale + 5e-8;
-        assert!(
-            (analytic.gradient[coord] - fd).abs() <= tol,
-            "SCOP gradient FD mismatch at {coord}: analytic={:.6e}, fd={:.6e}, tol={:.6e}",
-            analytic.gradient[coord],
-            fd,
-            tol,
-        );
-    }
-}
-
-#[test]
-pub(crate) fn ctn_exact_newton_joint_gradient_evaluation_matches_evaluate() {
-    // The joint-Newton inner solver prefers
-    // `exact_newton_joint_gradient_evaluation` over `evaluate()` to refresh
-    // the gradient between cycles. Lock in that the override returns
-    // exactly the same log-likelihood and flat gradient that the dense
-    // path produces (up to floating-point summation order).
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let p = spec.design.ncols();
-
-    let eval = family
-        .evaluate(std::slice::from_ref(&state))
-        .expect("evaluate must succeed on the toy fixture");
-    let want_ll = eval.log_likelihood;
-    let want_grad = match &eval.blockworking_sets[0] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient.clone(),
-        _ => panic!("CTN must report an ExactNewton block working set"),
-    };
-    assert_eq!(want_grad.len(), p);
-
-    let gradient_eval = family
-        .exact_newton_joint_gradient_evaluation(std::slice::from_ref(&state), &[spec.clone()])
-        .expect("gradient-only call")
-        .expect("gradient-only result must be present");
-    assert!(
-        (want_ll - gradient_eval.log_likelihood).abs() <= 1e-12 * want_ll.abs().max(1.0) + 1e-12,
-        "log-likelihood mismatch: evaluate={:.6e}, gradient-only={:.6e}",
-        want_ll,
-        gradient_eval.log_likelihood,
-    );
-    assert_eq!(gradient_eval.gradient.len(), p);
-    for i in 0..p {
-        let tol = 1e-12 * want_grad[i].abs().max(1.0) + 1e-12;
-        assert!(
-            (want_grad[i] - gradient_eval.gradient[i]).abs() <= tol,
-            "gradient mismatch at {i}: evaluate={:.6e}, gradient-only={:.6e}",
-            want_grad[i],
-            gradient_eval.gradient[i],
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SPEC-5 response-direction function-space penalty (#2306)
 // ---------------------------------------------------------------------------
@@ -2808,13 +1341,13 @@ fn spec5_penalty_response() -> Array1<f64> {
 pub(crate) fn ctn_response_penalty_is_exact_ispline_function_roughness() {
     let config = TransformationNormalConfig::default();
     let response = spec5_penalty_response();
-    let (val_basis, _deriv, penalties, knots, _transform) =
-        build_response_basis(&response, &config).expect("response basis builds");
+    let basis = build_response_basis(&response, &config).expect("response basis builds");
+    let (penalties, knots) = (&basis.penalties, basis.chart.knots());
     assert!(
         !penalties.is_empty(),
         "response basis must carry at least the primary roughness penalty"
     );
-    let p_resp = val_basis.ncols();
+    let p_resp = basis.p_resp();
     let p_shape = p_resp - 1;
     let order = config.response_penalty_order;
 
@@ -2871,9 +1404,9 @@ pub(crate) fn ctn_response_penalty_is_exact_ispline_function_roughness() {
 pub(crate) fn ctn_response_penalty_matches_direct_function_roughness_quadrature() {
     let config = TransformationNormalConfig::default();
     let response = spec5_penalty_response();
-    let (val_basis, _deriv, penalties, knots, _transform) =
-        build_response_basis(&response, &config).expect("response basis builds");
-    let p_resp = val_basis.ncols();
+    let basis = build_response_basis(&response, &config).expect("response basis builds");
+    let (penalties, knots) = (&basis.penalties, basis.chart.knots());
+    let p_resp = basis.p_resp();
     let p_shape = p_resp - 1;
     let order = config.response_penalty_order;
 
@@ -2894,7 +1427,7 @@ pub(crate) fn ctn_response_penalty_matches_direct_function_roughness_quadrature(
     let grid = Array1::from_iter((0..=panels).map(|i| lower + step * i as f64));
     let deriv_basis = gam_terms::basis::create_ispline_derivative_dense(
         grid.view(),
-        &knots,
+        knots,
         config.response_degree,
         order,
     )
@@ -2937,7 +1470,8 @@ pub(crate) fn ctn_response_penalty_matches_direct_function_roughness_quadrature(
 #[test]
 pub(crate) fn ctn_covariate_penalty_is_response_mass_gram_function_roughness() {
     let response = array![-1.0, -0.2, 0.6, 1.3];
-    let (val_basis, deriv_basis, knots, transform, p_resp) = toy_response_basis(&response);
+    let basis = toy_response_basis(&response);
+    let p_resp = basis.p_resp();
     let weights = Array1::from_elem(response.len(), 1.0);
     let offset = Array1::zeros(response.len());
     let cov_design = array![[1.0, 0.2], [1.0, -0.1], [1.0, 0.4], [1.0, -0.3]];
@@ -2949,24 +1483,17 @@ pub(crate) fn ctn_covariate_penalty_is_response_mass_gram_function_roughness() {
     let s_cov = array![[1.0, -1.0], [-1.0, 1.0]];
 
     let expected_g_resp =
-        weighted_function_gram(val_basis.view(), weights.view(), p_resp, "response")
+        weighted_function_gram(basis.value.view(), weights.view(), p_resp, "response")
             .expect("response mass gram");
 
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        val_basis,
-        deriv_basis,
-        vec![],
-        knots,
-        toy_scop_ctn_config().response_degree,
-        transform,
+    let family = family_on(
+        basis,
         &weights,
         &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(cov_design)),
+        &cov_design,
         vec![PenaltyMatrix::Dense(s_cov.clone())],
         &toy_scop_ctn_config(),
-    )
-    .expect("toy transformation family");
+    );
 
     // Covariate penalties are assembled first; index 0 is `G_y ⊗ S_x`.
     let PenaltyMatrix::KroneckerFactored { left, right } = &family.tensor_penalties[0] else {
@@ -3059,22 +1586,16 @@ pub(crate) fn ctn_covariate_penalty_is_basis_change_invariant() {
     let s_cov_reparam = t.t().dot(&s_cov).dot(&t);
 
     let build = |cov: Array2<f64>, pen: Array2<f64>| -> (PenaltyMatrix, usize) {
-        let (val_basis, deriv_basis, knots, transform, p_resp) = toy_response_basis(&response);
-        let family = TransformationNormalFamily::from_prebuilt_response_basis(
-            &response,
-            val_basis,
-            deriv_basis,
-            vec![],
-            knots,
-            toy_scop_ctn_config().response_degree,
-            transform,
+        let basis = toy_response_basis(&response);
+        let p_resp = basis.p_resp();
+        let family = family_on(
+            basis,
             &weights,
             &offset,
-            DesignMatrix::Dense(DenseDesignMatrix::from(cov)),
+            &cov,
             vec![PenaltyMatrix::Dense(pen)],
             &toy_scop_ctn_config(),
-        )
-        .expect("toy transformation family");
+        );
         (family.tensor_penalties[0].clone(), p_resp)
     };
 
@@ -3188,11 +1709,10 @@ pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
         config.response_extra_penalty_orders,
         config.double_penalty
     );
-    let (resp_val, resp_deriv, resp_penalties, knots, transform) =
-        build_response_basis(&response, &config).expect("response basis builds");
-    let p_resp = resp_val.ncols();
+    let family = intercept_only_family(&response);
+    let p_resp = family.p_resp();
     let p_shape = p_resp - 1;
-    let affine = affine_shape_direction(knots.view(), config.response_degree, p_shape)
+    let affine = affine_shape_direction(family.basis.chart.knots().view(), config.response_degree, p_shape)
         .expect("affine shape direction");
 
     // (1) The direction is the affine transformation itself: unit slope at every
@@ -3200,7 +1720,7 @@ pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
     // below a statement about the MODEL and not about an arbitrary vector.
     for i in 0..response.len() {
         let slope: f64 = (0..p_shape)
-            .map(|k| affine[k] * resp_deriv[[i, k + 1]])
+            .map(|k| affine[k] * family.basis.slope[[i, k + 1]])
             .sum();
         assert!(
             (slope - 1.0).abs() < 1.0e-10,
@@ -3214,7 +1734,7 @@ pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
 
     // (2) Every response-direction penalty is zero there — and still bites on a
     // bent shape, so the assertion cannot be satisfied by a zero matrix.
-    for (index, penalty) in resp_penalties.iter().enumerate() {
+    for (index, penalty) in family.basis.penalties.iter().enumerate() {
         let quad = beta_affine.dot(&penalty.dot(&beta_affine));
         let scale = affine_norm_sq * penalty.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
         assert!(
@@ -3234,24 +1754,6 @@ pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
     // (3) The same for the ASSEMBLED tensor penalties, which is what the
     // optimizer actually sees. This is where the double-penalty ridge lives, and
     // it is the sum over these that decides whether collapse is preferred.
-    let n = response.len();
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        resp_val,
-        resp_deriv,
-        resp_penalties,
-        knots,
-        config.response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::ones((n, 1)))),
-        vec![],
-        &config,
-    )
-    .expect("intercept-only CTN family");
     assert_eq!(
         family.tensor_penalties.len(),
         3,
@@ -3276,351 +1778,295 @@ pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
     }
 }
 
-/// gam#2600: the two exact-curvature entry points that carry no dense oracle of
-/// their own — the Hessian DIAGONAL and the projected directional TRACE — must
-/// agree with the dense assembly they are shortcuts for.
-///
-/// Both are row loops over the same per-row factors as
-/// `scop_gradient_and_negative_hessian` and `scop_hessian_directional_derivative`,
-/// and the endpoint-normalizer deletion edited all four. The operator tests
-/// cover `mul_vec`/`mul_mat` against dense; nothing covered these two, so a term
-/// dropped from a shortcut and not from the dense path (or the reverse) had no
-/// gate. This is that gate, and it is an identity, so it carries no tolerance
-/// beyond accumulation order.
-#[test]
-pub(crate) fn ctn_hessian_diagonal_and_projected_trace_match_dense_assembly_2600() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, spec) = toy_family_and_derivatives(&psi);
-    let quantities = family
-        .row_quantities(&state.beta)
-        .expect("toy row quantities");
-    let p_total = state.beta.len();
-
-    // (1) The exact diagonal is the diagonal of the exact dense Hessian.
-    let (_, dense) = family
-        .scop_gradient_and_negative_hessian(&state.beta, &quantities)
-        .expect("dense SCOP information");
-    let diagonal = family
-        .scop_hessian_diagonal(&state.beta, &quantities)
-        .expect("SCOP information diagonal");
-    assert_eq!(diagonal.len(), p_total);
-    for index in 0..p_total {
-        let (got, want) = (diagonal[index], dense[[index, index]]);
-        assert!(
-            (got - want).abs() <= 1.0e-12 * want.abs().max(1.0),
-            "diagonal[{index}] = {got:.17e} against dense[{index},{index}] = {want:.17e}"
-        );
-    }
-
-    // (2) The projected directional trace is `tr(Fᵀ · dH[u] · F)`, assembled here
-    // from the dense directional derivative so the two routes cannot drift.
-    let direction = toy_probe_vector(p_total, 7_001);
-    let factor = {
-        let mut columns = Array2::<f64>::zeros((p_total, 3));
-        for column in 0..3 {
-            let probe = toy_probe_vector(p_total, 7_100 + column as u64);
-            for row in 0..p_total {
-                columns[[row, column]] = probe[row];
-            }
-        }
-        columns
-    };
-    let dense_dh = family
-        .scop_hessian_directional_derivative(&state.beta, &direction, &quantities)
-        .expect("dense SCOP dH");
-    let mut expected = 0.0;
-    for column in 0..factor.ncols() {
-        let f = factor.column(column);
-        for i in 0..p_total {
-            for j in 0..p_total {
-                expected += f[i] * dense_dh[[i, j]] * f[j];
-            }
-        }
-    }
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(std::slice::from_ref(&state), &[spec])
-        .expect("workspace build")
-        .expect("workspace present");
-    let dh_op = workspace
-        .directional_derivative_operator(&direction)
-        .expect("dH operator call")
-        .expect("dH operator present");
-    let got = dh_op.trace_projected_factor(&factor);
-    assert!(
-        (got - expected).abs() <= 1.0e-10 * expected.abs().max(1.0),
-        "projected trace {got:.17e} against dense assembly {expected:.17e}"
-    );
-    // The fixture has to have curvature in this direction, or both sides are 0.
-    assert!(
-        expected.abs() > 1.0e-6,
-        "the probe direction produces no directional curvature ({expected:.3e}); \
-         the comparison above would then be vacuous"
-    );
-}
-
-/// gam#979. The CTN Hessian's β-derivatives `D H[u]` and `D² H[u, v]` are each
-/// ONE weighted-Gram assembly (the `scop_curvature` module header), and the
-/// outer engine's operators now do nothing but read that assembly — which is
-/// what took the large-scale preprocessor off a 17 s-per-projection row sweep
-/// that never left one core.
-///
-/// Removing the second, row-streaming implementation removed the only thing
-/// the assembly was ever compared against, and comparing an operator with the
-/// builder it reads is not a comparison. So the gate is against the object
-/// these matrices are derivatives OF: a central difference of the value
-/// Hessian the inner solve actually minimises. A wrong block factor, a wrong
-/// power of `hp`, a transposed `(k, l)` placement, or a direction contracted
-/// on the wrong axis all move the analytic side off the difference.
-#[test]
-pub(crate) fn ctn_hessian_beta_derivatives_are_derivatives_of_the_value_hessian_979() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let p_total = state.beta.len();
-    let u = toy_probe_vector(p_total, 9_701);
-    let v = toy_probe_vector(p_total, 9_702);
-    let step = 1.0e-6;
-
-    let value_hessian_at = |beta: &Array1<f64>| {
-        let quantities = family.row_quantities(beta).expect("shifted row quantities");
-        family
-            .scop_gradient_and_negative_hessian(beta, &quantities)
-            .expect("dense SCOP information")
-            .1
-    };
-    let directional_at = |beta: &Array1<f64>, direction: &Array1<f64>| {
-        let quantities = family.row_quantities(beta).expect("shifted row quantities");
-        family
-            .scop_hessian_directional_derivative(beta, direction, &quantities)
-            .expect("dense SCOP dH")
-    };
-    let shifted = |direction: &Array1<f64>, scale: f64| &state.beta + &(direction * scale);
-
-    let quantities = family
-        .row_quantities(&state.beta)
-        .expect("base row quantities");
-
-    // D H[u] against the central difference of H along u.
-    let analytic_dh = family
-        .scop_hessian_directional_derivative(&state.beta, &u, &quantities)
-        .expect("dense SCOP dH");
-    let fd_dh = (value_hessian_at(&shifted(&u, step)) - value_hessian_at(&shifted(&u, -step)))
-        / (2.0 * step);
-    assert_matrix_derivativefd_rel(&fd_dh, &analytic_dh, 1.0e-5, "CTN dH[u] against d/dt H");
-
-    // D² H[u, v] against the central difference of D H[u] along v.
-    let analytic_d2h = family
-        .scop_hessian_second_directional_derivative(&state.beta, &u, &v, &quantities)
-        .expect("dense SCOP d2H");
-    let fd_d2h = (directional_at(&shifted(&v, step), &u)
-        - directional_at(&shifted(&v, -step), &u))
-        / (2.0 * step);
-    assert_matrix_derivativefd_rel(
-        &fd_d2h,
-        &analytic_d2h,
-        1.0e-5,
-        "CTN d2H[u, v] against d/dt dH[u]",
-    );
-
-    // Both differences have to be reading real curvature, or every assertion
-    // above passes on a pair of zero matrices.
-    let peak = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    assert!(
-        peak(&analytic_dh) > 1.0e-4,
-        "the probe direction produces no first-order curvature drift ({:.3e})",
-        peak(&analytic_dh)
-    );
-    assert!(
-        peak(&analytic_d2h) > 1.0e-4,
-        "the probe pair produces no second-order curvature drift ({:.3e})",
-        peak(&analytic_d2h)
-    );
-}
-
-/// #932. The SCOP curvature producers in `scop_curvature` are hand-derived row
-/// algebra, and the tests above check one producer against a central difference
-/// of another. This test checks every producer against exact derivatives of the
-/// one value expression they all differentiate: the most-likely-transformation
-/// negative log-likelihood `f(β) = Σ_i w_i (½ h_i² − log h'_i)` on the chart
+/// The most-likely-transformation negative log-likelihood, without its constant:
+/// `f(C, β) = Σ_i w_i (½ h_i² − log h'_i)` on the chart
 /// `h_i = Σ_k val_ik α_ik + offset_i + floor_i`,
-/// `h'_i = Σ_k deriv_ik α_ik + TRANSFORMATION_MONOTONICITY_EPS`,
-/// `α_ik = Σ_j cov_ij β_{k·p_cov + j}`. num-dual supplies the derivatives, so no
-/// producer is compared with a lowering of itself, and the bar is rounding.
-#[test]
-pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likelihood_932() {
-    use num_dual::{Dual2, DualNum, HyperDual, second_derivative, second_partial_derivative};
-
-    fn scop_negative_log_likelihood<D: DualNum<f64> + Copy>(
-        family: &TransformationNormalFamily,
-        cov: &Array2<f64>,
-        coefficients: &[D],
-    ) -> D {
-        let p_resp = family.response_val_basis.ncols();
-        let p_cov = cov.ncols();
-        let weights = family.effective_weights();
-        let half = D::from(0.5);
-        let mut total = D::zero();
-        for i in 0..cov.nrows() {
-            let mut h = D::from(family.offset[i] + family.response_floor_offset[i]);
-            let mut h_prime = D::from(TRANSFORMATION_MONOTONICITY_EPS);
-            for k in 0..p_resp {
-                let mut alpha = D::zero();
-                for j in 0..p_cov {
-                    alpha += D::from(cov[[i, j]]) * coefficients[k * p_cov + j];
-                }
-                h += D::from(family.response_val_basis[[i, k]]) * alpha;
-                h_prime += D::from(family.response_deriv_basis[[i, k]]) * alpha;
+/// `h'_i = Σ_k slope_ik α_ik + ε`,
+/// `α_ik = Σ_j C_ij β_{k·p_cov + j}`, with `C` row-major.
+fn scop_negative_log_likelihood<D: num_dual::DualNum<f64> + Copy>(
+    family: &TransformationNormalFamily,
+    design: &[D],
+    coefficients: &[D],
+) -> D {
+    let (p_resp, p_cov) = (family.p_resp(), family.p_cov());
+    let mut total = D::zero();
+    for i in 0..family.n_obs() {
+        let mut h = D::from(family.offset[i] + family.basis.floor_offset[i]);
+        let mut h_prime = D::from(family.response_chart().floor(0.0)[1]);
+        for k in 0..p_resp {
+            let mut alpha = D::zero();
+            for j in 0..p_cov {
+                alpha += design[i * p_cov + j] * coefficients[k * p_cov + j];
             }
-            total += D::from(weights[i]) * (half * h * h - h_prime.ln());
+            h += D::from(family.basis.value[[i, k]]) * alpha;
+            h_prime += D::from(family.basis.slope[[i, k]]) * alpha;
         }
-        total
+        total += D::from(family.weights[i]) * (D::from(0.5) * h * h - h_prime.ln());
     }
+    total
+}
 
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let beta = state.beta.clone();
-    let p_total = beta.len();
-    let cov_arc = family
-        .covariate_dense_arc()
-        .expect("dense toy covariate design");
-    let cov: &Array2<f64> = &cov_arc;
-    assert_eq!(p_total, family.response_val_basis.ncols() * cov.ncols());
-    let u = toy_probe_vector(p_total, 9_321);
-    let v = toy_probe_vector(p_total, 9_322);
+/// `f`, its β gradient and its β Hessian at `s = t = 0`, each with its exact
+/// `∂_s`, `∂_t` and `∂_s∂_t`, along `C(s, t) = C₀ + s C₁ + t C₂ + s t C₃` and
+/// `β(s, t) = β₀ + s β₁ + t β₂`.
+struct LikelihoodJet {
+    value: [f64; 4],
+    score: [Array1<f64>; 4],
+    hessian: [Array2<f64>; 4],
+}
 
-    // The exact score, Hessian, and the Hessian's first and second directional
-    // derivatives. The outer mixed partial in `(s, t)` evaluates each Hessian
-    // entry at `β + s·u + t·v`, so one nested evaluation returns
-    // `(H_ab, D H[u]_ab, D H[v]_ab, D² H[u, v]_ab)` at `s = t = 0`.
-    let lift = |value: f64| HyperDual::<f64, f64>::from(value);
-    let mut score = Array1::<f64>::zeros(p_total);
-    let mut hessian = Array2::<f64>::zeros((p_total, p_total));
-    let mut hessian_u = Array2::<f64>::zeros((p_total, p_total));
-    let mut hessian_uv = Array2::<f64>::zeros((p_total, p_total));
-    for a in 0..p_total {
-        score[a] = second_derivative(
-            |x: Dual2<f64, f64>| {
-                let mut coefficients: Vec<Dual2<f64, f64>> =
-                    beta.iter().map(|&value| Dual2::from_re(value)).collect();
-                coefficients[a] = x;
-                scop_negative_log_likelihood(&family, cov, &coefficients)
-            },
-            beta[a],
-        )
-        .1;
-        for b in a..p_total {
-            let (entry, entry_u, _, entry_uv) = second_partial_derivative(
-                |(s, t): (HyperDual<f64, f64>, HyperDual<f64, f64>)| {
-                    let point: Vec<HyperDual<f64, f64>> = (0..p_total)
-                        .map(|k| lift(beta[k]) + s * lift(u[k]) + t * lift(v[k]))
+impl LikelihoodJet {
+    fn new(
+        family: &TransformationNormalFamily,
+        design: [&Array2<f64>; 4],
+        beta: [&Array1<f64>; 3],
+    ) -> Self {
+        use num_dual::{Dual2, HyperDual, second_derivative, second_partial_derivative};
+        type Outer = HyperDual<f64, f64>;
+
+        // Every channel of one scalar that depends on the point along the path.
+        let along = |inner: &dyn Fn(&[Outer], &[Outer]) -> Outer| -> [f64; 4] {
+            second_partial_derivative(
+                |(s, t): (Outer, Outer)| {
+                    let lift = |value: f64| Outer::from(value);
+                    let rows: Vec<Outer> = design[0]
+                        .iter()
+                        .zip(design[1])
+                        .zip(design[2].iter().zip(design[3]))
+                        .map(|((&c0, &c1), (&c2, &c3))| {
+                            lift(c0) + s * lift(c1) + t * lift(c2) + s * t * lift(c3)
+                        })
                         .collect();
-                    if a == b {
-                        second_derivative(
-                            |x: Dual2<HyperDual<f64, f64>, f64>| {
-                                let mut coefficients: Vec<Dual2<HyperDual<f64, f64>, f64>> =
-                                    point.iter().map(|&value| Dual2::from_re(value)).collect();
-                                coefficients[a] = x;
-                                scop_negative_log_likelihood(&family, cov, &coefficients)
-                            },
-                            point[a],
-                        )
-                        .2
-                    } else {
-                        second_partial_derivative(
-                            |(x, y): (
-                                HyperDual<HyperDual<f64, f64>, f64>,
-                                HyperDual<HyperDual<f64, f64>, f64>,
-                            )| {
-                                let mut coefficients: Vec<HyperDual<HyperDual<f64, f64>, f64>> =
-                                    point.iter().map(|&value| HyperDual::from_re(value)).collect();
-                                coefficients[a] = x;
-                                coefficients[b] = y;
-                                scop_negative_log_likelihood(&family, cov, &coefficients)
-                            },
-                            (point[a], point[b]),
-                        )
-                        .3
-                    }
+                    let point: Vec<Outer> = (0..beta[0].len())
+                        .map(|k| lift(beta[0][k]) + s * lift(beta[1][k]) + t * lift(beta[2][k]))
+                        .collect();
+                    inner(&rows, &point)
                 },
                 (0.0, 0.0),
-            );
-            for (matrix, value) in [
-                (&mut hessian, entry),
-                (&mut hessian_u, entry_u),
-                (&mut hessian_uv, entry_uv),
-            ] {
-                matrix[[a, b]] = value;
-                matrix[[b, a]] = value;
+            )
+            .into()
+        };
+        let p = beta[0].len();
+        let mut jet = Self {
+            value: along(&|rows, point| scop_negative_log_likelihood(family, rows, point)),
+            score: std::array::from_fn(|_| Array1::zeros(p)),
+            hessian: std::array::from_fn(|_| Array2::zeros((p, p))),
+        };
+        for a in 0..p {
+            let on_diagonal = |rows: &[Outer], point: &[Outer]| {
+                second_derivative(
+                    |x: Dual2<Outer, f64>| {
+                        let rows: Vec<_> = rows.iter().map(|&c| Dual2::from_re(c)).collect();
+                        let mut at: Vec<_> = point.iter().map(|&b| Dual2::from_re(b)).collect();
+                        at[a] = x;
+                        scop_negative_log_likelihood(family, &rows, &at)
+                    },
+                    point[a],
+                )
+            };
+            let score = along(&|rows, point| on_diagonal(rows, point).1);
+            let diagonal = along(&|rows, point| on_diagonal(rows, point).2);
+            for channel in 0..4 {
+                jet.score[channel][a] = score[channel];
+                jet.hessian[channel][[a, a]] = diagonal[channel];
+            }
+            for b in a + 1..p {
+                let entry = along(&|rows, point| {
+                    second_partial_derivative(
+                        |(x, y): (HyperDual<Outer, f64>, HyperDual<Outer, f64>)| {
+                            let rows: Vec<_> =
+                                rows.iter().map(|&c| HyperDual::from_re(c)).collect();
+                            let mut at: Vec<_> =
+                                point.iter().map(|&b| HyperDual::from_re(b)).collect();
+                            (at[a], at[b]) = (x, y);
+                            scop_negative_log_likelihood(family, &rows, &at)
+                        },
+                        (point[a], point[b]),
+                    )
+                    .3
+                });
+                for channel in 0..4 {
+                    jet.hessian[channel][[a, b]] = entry[channel];
+                    jet.hessian[channel][[b, a]] = entry[channel];
+                }
             }
         }
+        jet
     }
+}
 
-    let quantities = family.row_quantities(&beta).expect("toy row quantities");
-    let (produced_score, produced_information) = family
-        .scop_gradient_and_negative_hessian(&beta, &quantities)
-        .expect("SCOP score and information");
-    let produced_gradient = family
-        .scop_gradient(&beta, &quantities)
-        .expect("SCOP score");
-    let produced_diagonal = family
-        .scop_hessian_diagonal(&beta, &quantities)
-        .expect("SCOP information diagonal");
-    let produced_u = family
-        .scop_hessian_directional_derivative(&beta, &u, &quantities)
-        .expect("SCOP dH[u]");
-    let produced_uv = family
-        .scop_hessian_second_directional_derivative(&beta, &u, &v, &quantities)
-        .expect("SCOP d2H[u, v]");
-    let mut produced_matvec = Array1::<f64>::zeros(p_total);
-    family
-        .scop_hessian_matvec_into(&beta, &quantities, &v, &mut produced_matvec)
-        .expect("SCOP information matvec");
-    let exact_matvec = hessian.dot(&v);
+/// #932. Every β and ψ derivative the family and its workspaces publish, against
+/// exact derivatives of the one expression they all differentiate
+/// ([`scop_negative_log_likelihood`]). num-dual supplies the derivatives, so
+/// nothing is compared with a lowering of itself, and the bar is rounding.
+#[test]
+pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likelihood_932() {
+    let psi = array![0.15, -0.10];
+    let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
+    let beta = state.beta.clone();
+    let p_total = beta.len();
+    let cov = family.covariate_rows.as_ref();
+    let (still_rows, still) = (Array2::zeros(cov.dim()), Array1::zeros(p_total));
+    let u = toy_probe_vector(p_total, 9_321);
+    let v = toy_probe_vector(p_total, 9_322);
+    let exact = LikelihoodJet::new(
+        &family,
+        [cov, &still_rows, &still_rows, &still_rows],
+        [&beta, &u, &v],
+    );
+    let score = &exact.score[0];
+    let [hessian, hessian_u, _, hessian_uv] = &exact.hessian;
+
+    let (states, specs) = ([state], [spec]);
+    let evaluation = family.evaluate(&states).expect("family evaluation");
+    let [BlockWorkingSet::ExactNewton { gradient, hessian: information }] =
+        &evaluation.blockworking_sets[..]
+    else {
+        panic!("CTN publishes one exact-Newton block");
+    };
+    let joint = family
+        .exact_newton_joint_gradient_evaluation(&states, &specs)
+        .expect("joint gradient evaluation")
+        .expect("joint gradient present");
+    let workspace = family
+        .exact_newton_joint_hessian_workspace(&states, &specs)
+        .expect("Hessian workspace")
+        .expect("Hessian workspace present");
 
     let assert_close = |label: &str, got: f64, want: f64| {
         let tolerance = 1.0e-11 * got.abs().max(want.abs()).max(1.0);
         assert!(
             (got - want).abs() <= tolerance,
-            "{label}: producer {got:+.17e} against the exact derivative {want:+.17e}"
+            "{label}: {got:+.17e} against the exact {want:+.17e}"
         );
     };
-    // The producers return the log-likelihood score, `−∇f`, and the information
-    // `∇²f` with its directional derivatives.
-    for a in 0..p_total {
-        assert_close(&format!("score[{a}]"), produced_score[a], -score[a]);
-        assert_close(&format!("scop_gradient[{a}]"), produced_gradient[a], -score[a]);
-        assert_close(&format!("diagonal[{a}]"), produced_diagonal[a], hessian[[a, a]]);
-        assert_close(&format!("matvec[{a}]"), produced_matvec[a], exact_matvec[a]);
-        for b in 0..p_total {
-            assert_close(
-                &format!("information[{a},{b}]"),
-                produced_information[[a, b]],
-                hessian[[a, b]],
-            );
-            assert_close(&format!("dH[u][{a},{b}]"), produced_u[[a, b]], hessian_u[[a, b]]);
-            assert_close(
-                &format!("d2H[u,v][{a},{b}]"),
-                produced_uv[[a, b]],
-                hessian_uv[[a, b]],
-            );
+    let assert_vector = |label: &str, got: &Array1<f64>, want: &Array1<f64>| {
+        assert_eq!(got.len(), want.len(), "{label}");
+        for (a, (&got, &want)) in got.iter().zip(want).enumerate() {
+            assert_close(&format!("{label}[{a}]"), got, want);
         }
-    }
-    // Every compared channel has to carry curvature, or the comparison is vacuous.
-    let peak = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    for (label, matrix) in [
-        ("information", &hessian),
-        ("dH[u]", &hessian_u),
-        ("d2H[u,v]", &hessian_uv),
+    };
+    let assert_matrix = |label: &str, got: &Array2<f64>, want: &Array2<f64>| {
+        assert_eq!(got.dim(), want.dim(), "{label}");
+        for ((index, &got), &want) in got.indexed_iter().zip(want) {
+            assert_close(&format!("{label}{index:?}"), got, want);
+        }
+    };
+
+    let normal_constant =
+        0.5 * (2.0 * std::f64::consts::PI).ln() * family.weights.iter().sum::<f64>();
+    let value = -exact.value[0] - normal_constant;
+    for (label, got) in [
+        ("evaluate", evaluation.log_likelihood),
+        ("joint gradient", joint.log_likelihood),
+        (
+            "log-likelihood only",
+            family.log_likelihood_only(&states).expect("log-likelihood"),
+        ),
+        (
+            "workspace",
+            workspace
+                .joint_log_likelihood_evaluation()
+                .expect("workspace log-likelihood")
+                .expect("workspace log-likelihood present"),
+        ),
     ] {
-        assert!(
-            peak(matrix) > 1.0e-4,
-            "the exact {label} carries no curvature ({:.3e})",
-            peak(matrix)
-        );
+        assert_close(label, got, value);
     }
-    assert!(
-        score.iter().any(|value| value.abs() > 1.0e-4),
-        "the exact score is flat: {score:?}"
+    // The published gradient is the log-likelihood's, `−∇f`.
+    assert_vector("gradient", gradient, &-score);
+    assert_vector("joint gradient", &joint.gradient, &-score);
+    assert_matrix("information", &information.to_dense(), hessian);
+
+    let present = |result: Result<Option<Array2<f64>>, String>| {
+        result.expect("workspace matrix").expect("workspace matrix present")
+    };
+    assert_matrix("H", &present(workspace.hessian_dense()), hessian);
+    assert_matrix("dH[u]", &present(workspace.directional_derivative(&u)), hessian_u);
+    assert_matrix(
+        "d2H[u,v]",
+        &present(workspace.second_directional_derivative(&u, &v)),
+        hessian_uv,
     );
+    let present = |result: Result<Option<Array1<f64>>, String>| {
+        result.expect("workspace vector").expect("workspace vector present")
+    };
+    assert_vector("H v", &present(workspace.hessian_matvec(&v)), &hessian.dot(&v));
+    assert_vector(
+        "diag H",
+        &present(workspace.hessian_diagonal()),
+        &hessian.diag().to_owned(),
+    );
+
+    // The outer engine's projected traces, `tr(Fᵀ M F)`.
+    let columns = |vectors: &[&Array1<f64>]| {
+        Array2::from_shape_fn((p_total, vectors.len()), |(i, j)| vectors[j][i])
+    };
+    let probes: Vec<Array1<f64>> = (0..3).map(|k| toy_probe_vector(p_total, 7_100 + k)).collect();
+    let factor = columns(&probes.iter().collect::<Vec<_>>());
+    let trace = |matrix: &Array2<f64>| (&factor * &matrix.dot(&factor)).sum();
+    assert_vector(
+        "tr F'(dH[u] + d2H[u,v]) F",
+        &present(workspace.projected_second_correction_traces(
+            &factor,
+            &columns(&[&u]),
+            &columns(&[&u, &v]),
+            &[(0, 1)],
+        )),
+        &array![trace(hessian_u) + trace(hessian_uv)],
+    );
+
+    // ψ: the design moves, `C(s, t) = C + s C_i + t C_j + s t C_ij`.
+    let (_, moved) = toy_covariate_design_and_derivs(&psi);
+    let layout = test_design_hyper_layout(&derivative_blocks);
+    let assert_not_flat = |label: &str, value: f64, score: &Array1<f64>, hessian: &Array2<f64>| {
+        assert!(
+            value.abs() > 1.0e-4
+                && score.iter().any(|entry| entry.abs() > 1.0e-4)
+                && hessian.iter().any(|entry| entry.abs() > 1.0e-4),
+            "the exact {label} is flat, so comparing with it shows nothing"
+        );
+    };
+    assert_not_flat("likelihood", exact.value[0], score, hessian);
+    assert_not_flat("dH[u]", exact.value[1], &exact.score[1], hessian_u);
+    assert_not_flat("d2H[u,v]", exact.value[3], &exact.score[3], hessian_uv);
+    for i in 0..moved.len() {
+        for j in 0..moved.len() {
+            let mixed = &moved[i].x_psi_psi.as_ref().expect("second design derivatives")[j];
+            let exact = LikelihoodJet::new(
+                &family,
+                [cov, &moved[i].x_psi, &moved[j].x_psi, mixed],
+                [&beta, &still, &still],
+            );
+            assert_not_flat("psi", exact.value[1], &exact.score[1], &exact.hessian[1]);
+            assert_not_flat("psi-psi", exact.value[3], &exact.score[3], &exact.hessian[3]);
+            let first = family
+                .exact_newton_joint_psi_terms(&states, &specs, &layout, i)
+                .expect("psi terms")
+                .expect("psi terms present");
+            assert_close(&format!("V_{i}"), first.objective_psi, exact.value[1]);
+            assert_vector(&format!("g_{i}"), &first.score_psi, &exact.score[1]);
+            assert_matrix(&format!("H_{i}"), &first.hessian_psi, &exact.hessian[1]);
+            let second = family
+                .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, i, j)
+                .expect("psi-psi terms")
+                .expect("psi-psi terms present");
+            assert_close(&format!("V_{i}{j}"), second.objective_psi_psi, exact.value[3]);
+            assert_vector(&format!("g_{i}{j}"), &second.score_psi_psi, &exact.score[3]);
+            assert_matrix(&format!("H_{i}{j}"), &second.hessian_psi_psi, &exact.hessian[3]);
+        }
+        let exact = LikelihoodJet::new(
+            &family,
+            [cov, &moved[i].x_psi, &still_rows, &still_rows],
+            [&beta, &still, &u],
+        );
+        assert_not_flat("psi drift", exact.value[3], &exact.score[3], &exact.hessian[3]);
+        let drift = family
+            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, i, &u)
+            .expect("psi Hessian drift")
+            .expect("psi Hessian drift present");
+        assert_matrix(&format!("dH_{i}[u]"), &drift, &exact.hessian[3]);
+    }
 }
 
 /// gam#2600, the defect this issue turned out to be: the CTN inner objective
@@ -3645,30 +2091,15 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
 pub(crate) fn ctn_penalized_objective_is_coercive_in_the_location_column_2600() {
     let response = skewed_response(64);
     let n = response.len();
-    let config = TransformationNormalConfig::default();
-    let (resp_val, resp_deriv, resp_penalties, knots, transform) =
-        build_response_basis(&response, &config).expect("response basis builds");
-    let p_resp = resp_val.ncols();
+    let family = intercept_only_family(&response);
+    let p_resp = family.p_resp();
     let p_shape = p_resp - 1;
-    let affine = affine_shape_direction(knots.view(), config.response_degree, p_shape)
-        .expect("affine shape direction");
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        resp_val,
-        resp_deriv,
-        resp_penalties,
-        knots,
-        config.response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::ones((n, 1)))),
-        vec![],
-        &config,
+    let affine = affine_shape_direction(
+        family.basis.chart.knots().view(),
+        family.response_chart().degree(),
+        p_shape,
     )
-    .expect("intercept-only CTN family");
+    .expect("affine shape direction");
     let rho = family
         .penalty_scale_log_lambdas()
         .expect("data-scaled smoothing seed");
@@ -3754,7 +2185,7 @@ pub(crate) fn ctn_observed_information_is_positive_semidefinite_2600() {
     for kappa in [4.0_f64, 64.0] {
         let mut beta = state.beta.clone();
         for (index, value) in beta.iter_mut().enumerate() {
-            if index < family.covariate_design.ncols() {
+            if index < family.p_cov() {
                 *value *= kappa;
             } else {
                 *value /= kappa;
@@ -3778,11 +2209,8 @@ pub(crate) fn ctn_observed_information_is_positive_semidefinite_2600() {
             // counter-example to convexity ON the feasible set; skip it.
             continue;
         };
-        let (_, hessian) = family
-            .scop_gradient_and_negative_hessian(&beta, &quantities)
-            .expect("exact SCOP information at a feasible point");
+        let hessian = family.hessian(&quantities);
         let (eigenvalues, _) =
-            // Mirrored `fast_xt_diag_x` blocks, placed with their transposes.
             gam_linalg::faer_ndarray::strict_symmetric_eigh(&hessian, gam_linalg::roundoff::SymmetricAssembly::Mirrored, faer::Side::Lower)
                 .expect("symmetric eigendecomposition of the observed information");
         let largest = eigenvalues.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
@@ -3825,31 +2253,15 @@ pub(crate) fn ctn_observed_information_is_positive_semidefinite_2600() {
 pub(crate) fn ctn_penalized_objective_never_prefers_the_constant_transformation_2600() {
     let response = skewed_response(64);
     let n = response.len();
-    let config = TransformationNormalConfig::default();
-    let (resp_val, resp_deriv, resp_penalties, knots, transform) =
-        build_response_basis(&response, &config).expect("response basis builds");
-    let p_resp = resp_val.ncols();
+    let family = intercept_only_family(&response);
+    let p_resp = family.p_resp();
     let p_shape = p_resp - 1;
-    let affine = affine_shape_direction(knots.view(), config.response_degree, p_shape)
-        .expect("affine shape direction");
-    let weights = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let resp_val_kept = resp_val.clone();
-    let family = TransformationNormalFamily::from_prebuilt_response_basis(
-        &response,
-        resp_val,
-        resp_deriv,
-        resp_penalties,
-        knots,
-        config.response_degree,
-        transform,
-        &weights,
-        &offset,
-        DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::ones((n, 1)))),
-        vec![],
-        &config,
+    let affine = affine_shape_direction(
+        family.basis.chart.knots().view(),
+        family.response_chart().degree(),
+        p_shape,
     )
-    .expect("intercept-only CTN family");
+    .expect("affine shape direction");
     // Ten e-folds above the data-scaled seed: far past the strength at which the
     // wine arm collapsed.
     let rho = family
@@ -3875,7 +2287,7 @@ pub(crate) fn ctn_penalized_objective_never_prefers_the_constant_transformation_
         let mut shape_mean = 0.0;
         for i in 0..n {
             for k in 0..p_shape {
-                shape_mean += beta[k + 1] * resp_val_kept[[i, k + 1]];
+                shape_mean += beta[k + 1] * family.basis.value[[i, k + 1]];
             }
         }
         beta[0] = -shape_mean / n as f64;

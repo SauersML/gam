@@ -1,84 +1,6 @@
 use ndarray::{Array1, ArrayView1};
 use serde::{Deserialize, Serialize};
 
-/// Hyperprior placed on a coefficient group's precision / log-precision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum CoefficientGroupPrior {
-    Flat,
-    NormalLogPrecision {
-        mean: f64,
-        sd: f64,
-    },
-    GammaPrecision {
-        shape: f64,
-        rate: f64,
-    },
-    /// Penalized-complexity prior calibrated by `P(exp(-rho/2) > upper) =
-    /// tail_prob`; see [`RhoPrior::PenalizedComplexity`].
-    PenalizedComplexity {
-        upper: f64,
-        tail_prob: f64,
-    },
-}
-
-impl CoefficientGroupPrior {
-    pub fn to_rho_prior(&self) -> RhoPrior {
-        match *self {
-            Self::Flat => RhoPrior::Flat,
-            Self::NormalLogPrecision { mean, sd } => RhoPrior::Normal { mean, sd },
-            Self::GammaPrecision { shape, rate } => RhoPrior::GammaPrecision { shape, rate },
-            Self::PenalizedComplexity { upper, tail_prob } => {
-                RhoPrior::PenalizedComplexity { upper, tail_prob }
-            }
-        }
-    }
-
-    pub fn validate(&self, context: &str) -> Result<(), String> {
-        match *self {
-            Self::Flat => Ok(()),
-            Self::NormalLogPrecision { mean, sd } => {
-                if !mean.is_finite() {
-                    return Err(format!(
-                        "{context} Normal log-precision prior requires finite mean, got {mean}"
-                    ));
-                }
-                if !sd.is_finite() || sd <= 0.0 {
-                    return Err(format!(
-                        "{context} Normal log-precision prior requires sd > 0, got {sd}"
-                    ));
-                }
-                Ok(())
-            }
-            Self::GammaPrecision { shape, rate } => {
-                if !shape.is_finite() || shape <= 0.0 {
-                    return Err(format!(
-                        "{context} Gamma precision prior requires shape > 0, got {shape}"
-                    ));
-                }
-                if !rate.is_finite() || rate < 0.0 {
-                    return Err(format!(
-                        "{context} Gamma precision prior requires rate >= 0, got {rate}"
-                    ));
-                }
-                Ok(())
-            }
-            Self::PenalizedComplexity { upper, tail_prob } => {
-                if !upper.is_finite() || upper <= 0.0 {
-                    return Err(format!(
-                        "{context} penalized-complexity prior requires upper > 0, got {upper}"
-                    ));
-                }
-                if !tail_prob.is_finite() || tail_prob <= 0.0 || tail_prob >= 1.0 {
-                    return Err(format!(
-                        "{context} penalized-complexity prior requires tail probability in (0, 1), got {tail_prob}"
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 /// Shared default for monotone wiggle/deviation blocks. Formula DSL defaults,
 /// workflow configs, and runtime deviation blocks should all derive from this
 /// type so reproducible presets do not drift across layers.
@@ -174,43 +96,24 @@ impl LinkFunction {
     /// [`Self::name`] that means the same link (SPEC R25: one spelling per
     /// behavior). [`UnknownLinkName`] names the canonical spelling when a
     /// caller writes one of these.
-    const REMOVED_SPELLINGS: [(&'static str, Self); 5] = [
+    const REMOVED_SPELLINGS: [(&'static str, Self); 8] = [
         ("1/mu", Self::Inverse),
         ("1/mu^2", Self::InverseSquared),
         ("inv-squared", Self::InverseSquared),
         ("inv_squared", Self::InverseSquared),
         ("betalogistic", Self::BetaLogistic),
+        ("binomial-logit", Self::Logit),
+        ("binomial-probit", Self::Probit),
+        ("binomial-cloglog", Self::CLogLog),
     ];
 
-    /// The binomial links' family-qualified names (`binomial-probit`), so a
-    /// `--family` value is also a valid `--link` / `link(type=...)` / `link=`.
-    const fn family_qualified_name(self) -> Option<&'static str> {
-        match self {
-            Self::Logit => Some("binomial-logit"),
-            Self::Probit => Some("binomial-probit"),
-            Self::CLogLog => Some("binomial-cloglog"),
-            Self::LogLog
-            | Self::Cauchit
-            | Self::Sas
-            | Self::BetaLogistic
-            | Self::Identity
-            | Self::Log
-            | Self::Sqrt
-            | Self::Inverse
-            | Self::InverseSquared => None,
-        }
-    }
-
-    /// Parse a link name: one of the canonical [`Self::name`]s (or a binomial
-    /// link's family-qualified name), compared case-insensitively. Returns
-    /// `None` for any other spelling; callers report it through
-    /// [`UnknownLinkName`], whose message lists [`Self::ALL`] and names the
-    /// canonical spelling of a removed one.
+    /// Parse a link name: one of the canonical [`Self::name`]s, compared
+    /// case-insensitively. Returns `None` for any other spelling; callers report
+    /// it through [`UnknownLinkName`], whose message lists [`Self::ALL`] and names
+    /// the canonical spelling of a removed one.
     pub fn from_name(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|link| {
-            link.name() == normalized || link.family_qualified_name() == Some(normalized.as_str())
-        })
+        Self::ALL.into_iter().find(|link| link.name() == normalized)
     }
 
     /// The canonical link a refused spelling stands for: a removed alias, or
@@ -575,7 +478,7 @@ fn legality_probe(link: LinkFunction) -> InverseLink {
     }
 }
 
-/// Fixed prior family for smoothing parameters in joint HMC refinement.
+/// Prior family for the smoothing parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RhoPrior {
     Flat,
@@ -632,7 +535,7 @@ pub enum RhoPrior {
         tail_prob: f64,
     },
     /// Coordinate-specific priors for models whose smoothing parameters do
-    /// not share one prior family, such as nested coefficient groups.
+    /// not share one prior family.
     Independent(Vec<RhoPrior>),
 }
 
@@ -777,22 +680,12 @@ impl RhoPrior {
 /// proper prior on `ρ` makes the shipped deterministic criterion
 /// `REML + Σ_k ρ_k²/(2 sd²)` — MAP in `ρ` — which is a different estimator,
 /// not a stabilised version of the same one. `gam-custom-family` has always
-/// passed `Flat` explicitly at its entry point for exactly this reason; the
-/// `gam-models` / CLI / Python path reached the same solver through
-/// `FitOptions::default()` and inherited a prior the enum's own doc comment
-/// scopes to *joint HMC refinement* (#2450).
+/// passed `Flat` explicitly at its entry point for exactly this reason (#2450).
 ///
-/// **The sampler does not lose its prior by this.** A flat prior on `ρ` gives
-/// an IMPROPER joint posterior — as `ρ → ∞` the REML criterion tends to the
-/// finite λ=∞ face value, so `exp(−V)` does not decay and `∫dρ` diverges — and
-/// that is precisely why joint HMC needs a proper one. The runtime already
-/// separates the two: `rho_prior_distribution_correction` adds the
-/// weakly-informative penalized-complexity default at the boundary for consumers
-/// that need a *distribution* (such as joint-HMC refinement), while
-/// the REML/LAML objective evaluates those same configured coordinates directly
-/// as exact zero. One default cannot serve both questions; `Flat` is the answer
-/// to "what criterion am I minimizing", and the sampler's answer is derived at
-/// the sampling boundary rather than shared with fitting.
+/// A flat prior on `ρ` gives an IMPROPER joint posterior: as `ρ → ∞` the REML
+/// criterion tends to the finite λ=∞ face value, so `exp(−V)` does not decay and
+/// `∫dρ` diverges. A caller that needs a *distribution* over `ρ` must configure a
+/// proper prior.
 impl Default for RhoPrior {
     fn default() -> Self {
         Self::Flat
@@ -1806,6 +1699,14 @@ impl FamilySpecKind {
 }
 
 impl LikelihoodSpec {
+    /// Whether `E[g⁻¹(η)]` over the coefficients' posterior differs from `g⁻¹(E[η])`, so that a
+    /// posterior-mean prediction reads their covariance. An identity link is linear, except in a
+    /// Royston-Parmar model, whose response is a survival probability.
+    pub fn has_curved_mean(&self) -> bool {
+        self.link_function() != LinkFunction::Identity
+            || self.response == ResponseFamily::RoystonParmar
+    }
+
     /// Unchecked constructor: assembles a `(response, link)` cell *without*
     /// validating the legal matrix. Reserved for the in-crate named const
     /// constructors below (`gaussian_identity`, `poisson_log`, `gamma_log`,
@@ -2000,7 +1901,6 @@ impl LikelihoodSpec {
             InverseLink::Standard(StandardLink::Probit),
         )
     }
-
 
     #[inline]
     pub fn binomial_mixture(state: MixtureLinkState) -> Self {
@@ -2376,9 +2276,7 @@ pub const COUNT_RESPONSE_SUPPORT_REQUIREMENT: &str =
 /// non-integer response reaches this contract only when the caller names the
 /// family.
 pub const POISSON_RESPONSE_SUPPORT_REQUIREMENT: &str =
-    "finite non-negative response values (y ≥ 0); a non-integer y is evaluated through the \
-     ln Γ(y+1) continuation of the log-mass, which under a log link leaves the fit a function of \
-     Xᵀy (the Poisson quasi-likelihood at dispersion one)";
+    "finite non-negative response values (y ≥ 0), whole numbers or not";
 
 /// The row-level Poisson response contract: finite and non-negative. See
 /// [`POISSON_RESPONSE_SUPPORT_REQUIREMENT`] for why integrality is not required.
@@ -2558,7 +2456,7 @@ pub enum LikelihoodScaleMetadata {
     /// for NB, the overdispersion lives in the variance function. The `theta`
     /// carried here mirrors `ResponseFamily::NegativeBinomial { theta }` (the
     /// canonical store every weight/deviance expression reads), kept in sync by
-    /// `with_negbin_theta`, exactly as `EstimatedBetaPhi` mirrors `Beta { phi }`
+    /// `with_estimated_scale`, exactly as `EstimatedBetaPhi` mirrors `Beta { phi }`
     /// (issue #802).
     EstimatedNegBinTheta { theta: f64 },
     /// Negative-Binomial overdispersion `theta` held fixed at a user-supplied
@@ -2955,7 +2853,7 @@ pub enum LogLikelihoodNormalization {
 /// `spec` is the canonical `(ResponseFamily, InverseLink)` selector. `scale`
 /// records how the scale parameter is handled (profiled Gaussian sigma, fixed
 /// dispersion, fixed/estimated Gamma shape). The Gamma shape is mutated in
-/// place during PIRLS via `with_gamma_shape`; preserving that field on this
+/// place during PIRLS via `with_estimated_scale`; preserving that field on this
 /// struct is what lets the inner solver thread the estimated shape into
 /// deviance / log-likelihood / weight evaluation without a separate side
 /// channel.
@@ -3185,16 +3083,6 @@ impl GlmLikelihoodSpec {
     }
 
     #[inline]
-    pub fn resolved_tweedie_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
-        self.resolved_scale()?.tweedie_phi()
-    }
-
-    #[inline]
-    pub fn resolved_dispersion_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
-        self.resolved_scale()?.dispersion_phi()
-    }
-
-    #[inline]
     pub fn resolved_negbin_theta(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.negative_binomial_theta()
     }
@@ -3203,13 +3091,6 @@ impl GlmLikelihoodSpec {
     pub fn resolved_beta_precision(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.beta_precision()
     }
-
-
-    #[inline]
-    pub fn resolved_gaussian_log_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
-        self.resolved_scale()?.gaussian_log_phi()
-    }
-
 
     #[inline]
     pub fn link_function(&self) -> LinkFunction {
@@ -3306,41 +3187,58 @@ impl GlmLikelihoodSpec {
         self.scale.gamma_shape()
     }
 
-    /// Mutate the Gamma shape parameter in place while preserving the rest of
-    /// the spec. The shape only takes effect for Gamma families; for other
-    /// families the scale metadata is left untouched.
-    #[inline]
-    #[must_use]
-    pub fn with_gamma_shape(mut self, shape: f64) -> Self {
-        self.scale = match self.scale {
-            LikelihoodScaleMetadata::FixedGammaShape { .. } => {
-                LikelihoodScaleMetadata::FixedGammaShape { shape }
+    /// The value of the scale that the data estimate: a Gamma shape, a Beta precision, a
+    /// negative-binomial `theta` or a dispersion `phi`. `None` when the scale is fixed, profiled or
+    /// absent.
+    pub fn estimated_scale(&self) -> Result<Option<f64>, InvalidLikelihoodScale> {
+        use ResolvedLikelihoodScale as Resolved;
+        Ok(match self.resolved_scale()? {
+            Resolved::Gamma {
+                scale: ResolvedGammaScale::Shape(value),
+                estimated: true,
             }
-            LikelihoodScaleMetadata::EstimatedGammaShape { .. } => {
-                LikelihoodScaleMetadata::EstimatedGammaShape { shape }
+            | Resolved::Tweedie {
+                phi: value,
+                estimated: true,
             }
-            other => match &self.spec.response {
-                ResponseFamily::Gamma => LikelihoodScaleMetadata::EstimatedGammaShape { shape },
-                _ => other,
-            },
-        };
-        self
+            | Resolved::Dispersion {
+                phi: value,
+                estimated: true,
+            }
+            | Resolved::BetaPrecision {
+                precision: value,
+                estimated: true,
+            }
+            | Resolved::NegativeBinomial {
+                theta: value,
+                estimated: true,
+            } => Some(value.value()),
+            _ => None,
+        })
     }
 
-    /// Mutate the Beta precision `phi` in place, on BOTH the family variant
-    /// (where every PIRLS weight / deviance / log-likelihood expression reads it
-    /// via `ResponseFamily::Beta { phi }`) and the scale metadata (the
-    /// estimated-vs-fixed contract). No-op for non-Beta families. The inner
-    /// solver calls this once per inner solve after a moment estimate of `phi`
-    /// from the working residuals, so the IRLS weights `Var(y)=mu(1-mu)/(1+phi)`
-    /// reflect the true precision rather than the `phi=1` seed (issue #567).
-    #[inline]
+    /// Install a new value of the scale that the data estimate. Beta and negative-binomial families
+    /// carry their scale themselves, so it is set there too. A fixed, profiled or absent scale stays.
     #[must_use]
-    pub fn with_beta_phi(mut self, phi: f64) -> Self {
-        if let ResponseFamily::Beta { phi: family_phi } = &mut self.spec.response {
-            *family_phi = phi;
-            self.scale = LikelihoodScaleMetadata::EstimatedBetaPhi { phi };
-        }
+    pub fn with_estimated_scale(mut self, value: f64) -> Self {
+        use LikelihoodScaleMetadata as Scale;
+        self.scale = match (self.scale, &mut self.spec.response) {
+            (Scale::EstimatedGammaShape { .. }, _) => Scale::EstimatedGammaShape { shape: value },
+            (Scale::EstimatedTweediePhi { .. }, _) => Scale::EstimatedTweediePhi { phi: value },
+            (Scale::EstimatedDispersion { .. }, _) => Scale::EstimatedDispersion { phi: value },
+            (Scale::EstimatedBetaPhi { .. }, ResponseFamily::Beta { phi }) => {
+                *phi = value;
+                Scale::EstimatedBetaPhi { phi: value }
+            }
+            (
+                Scale::EstimatedNegBinTheta { .. },
+                ResponseFamily::NegativeBinomial { theta, .. },
+            ) => {
+                *theta = value;
+                Scale::EstimatedNegBinTheta { theta: value }
+            }
+            (other, _) => other,
+        };
         self
     }
 
@@ -3379,34 +3277,6 @@ impl GlmLikelihoodSpec {
         }
     }
 
-    /// Mutate the Tweedie dispersion `phi` in place. Unlike Beta, the Tweedie
-    /// power `p` (not `phi`) is what is carried on the `ResponseFamily::Tweedie`
-    /// variant; the dispersion lives purely in the scale metadata and is read by
-    /// the IRLS weight (`prior·μ^{2−p}/phi`) through `fixed_phi()`. So updating
-    /// the metadata here is sufficient to thread the estimated `phi` into every
-    /// weight / covariance expression. No-op for non-Tweedie families (issue
-    /// #771).
-    #[inline]
-    #[must_use]
-    pub fn with_tweedie_phi(mut self, phi: f64) -> Self {
-        if matches!(self.spec.response, ResponseFamily::Tweedie { .. }) {
-            self.scale = LikelihoodScaleMetadata::EstimatedTweediePhi { phi };
-        }
-        self
-    }
-
-    /// Mutate the jointly estimated exponential-dispersion `phi`
-    /// ([`LikelihoodScaleMetadata::EstimatedDispersion`]) in place. No-op for
-    /// any other scale, including a user-fixed `phi`.
-    #[inline]
-    #[must_use]
-    pub fn with_dispersion_phi(mut self, phi: f64) -> Self {
-        if self.scale.dispersion_phi_is_estimated() {
-            self.scale = LikelihoodScaleMetadata::EstimatedDispersion { phi };
-        }
-        self
-    }
-
     /// Pin the estimated exponential-dispersion `phi` for the λ search: the
     /// `EstimatedDispersion` scale becomes the statistically identical
     /// `FixedDispersion`, closing the per-inner-solve refresh so
@@ -3418,36 +3288,6 @@ impl GlmLikelihoodSpec {
     pub fn with_dispersion_phi_frozen_for_search(mut self, phi: f64) -> Self {
         if self.scale.dispersion_phi_is_estimated() {
             self.scale = LikelihoodScaleMetadata::FixedDispersion { phi };
-        }
-        self
-    }
-
-    /// Mutate the Negative-Binomial overdispersion `theta` in place, on BOTH the
-    /// family variant (where every PIRLS weight / deviance / log-likelihood
-    /// expression reads it via `ResponseFamily::NegativeBinomial { theta }`) and
-    /// the scale metadata (the estimated-vs-fixed contract). No-op for non-NB
-    /// families. The inner solver calls this once per inner solve after a
-    /// maximum-likelihood estimate of `theta` from the working residuals, so the
-    /// IRLS weight `W = μθ/(θ+μ)` and the variance `Var(y)=mu+mu^2/theta` reflect
-    /// the data's overdispersion rather than the seed `theta` (issue #802). This
-    /// mirrors `with_beta_phi` exactly — both keep the family variant and the
-    /// scale metadata as two synchronized views of one estimated parameter.
-    /// No-op for a user-fixed `theta` (`theta_fixed = true` /
-    /// `FixedNegBinTheta`, issue #983): the held value is the contract, and
-    /// this mutator must never let an estimation path overwrite it — the
-    /// PIRLS refresh gate (open only for `EstimatedNegBinTheta`) already skips the
-    /// call, this enforces the same invariant at the data itself.
-    #[inline]
-    #[must_use]
-    pub fn with_negbin_theta(mut self, theta: f64) -> Self {
-        if let ResponseFamily::NegativeBinomial {
-            theta: family_theta,
-            theta_fixed,
-        } = &mut self.spec.response
-            && !*theta_fixed
-        {
-            *family_theta = theta;
-            self.scale = LikelihoodScaleMetadata::EstimatedNegBinTheta { theta };
         }
         self
     }
@@ -3507,10 +3347,7 @@ impl GlmLikelihoodSpec {
     /// `max_iter` (the #1082 negative-binomial tensor timeout). Holding θ fixed
     /// across the λ-search makes the REML objective `F(ρ) = REML(ρ, θ_frozen)` a
     /// genuine stationary function of ρ, so the loop converges in a handful of
-    /// iterations — and θ is still ML-refreshed at the single final, reported fit
-    /// (the `refine_dispersion_at_converged_eta = true` accept-fit), exactly as
-    /// the function-level docs require ("estimate the scale at the converged fit,
-    /// not inside the λ search; mgcv likewise"). No-op for non-NB families and
+    /// iterations. The reported fit keeps that θ. No-op for non-NB families and
     /// for an already user-fixed θ.
     #[inline]
     #[must_use]
@@ -3680,141 +3517,6 @@ mod tests {
             assert_eq!(scale.fixed_phi(), Some(1.0));
             assert!(!scale.wald_scale_is_estimated(), "{scale:?}");
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // CoefficientGroupPrior::validate
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn prior_flat_always_ok() {
-        assert!(CoefficientGroupPrior::Flat.validate("ctx").is_ok());
-    }
-
-    #[test]
-    fn prior_normal_log_precision_valid() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision { mean: 0.0, sd: 1.0 }
-                .validate("ctx")
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn prior_normal_log_precision_infinite_mean_errors() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision {
-                mean: f64::INFINITY,
-                sd: 1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_normal_log_precision_zero_sd_errors() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision { mean: 0.0, sd: 0.0 }
-                .validate("ctx")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_normal_log_precision_negative_sd_errors() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision {
-                mean: 0.0,
-                sd: -1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_gamma_precision_valid() {
-        assert!(
-            CoefficientGroupPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 0.0
-            }
-            .validate("ctx")
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn prior_gamma_precision_zero_shape_errors() {
-        assert!(
-            CoefficientGroupPrior::GammaPrecision {
-                shape: 0.0,
-                rate: 1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_gamma_precision_negative_rate_errors() {
-        assert!(
-            CoefficientGroupPrior::GammaPrecision {
-                shape: 1.0,
-                rate: -0.1
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_valid() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 0.05
-            }
-            .validate("ctx")
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_zero_upper_errors() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 0.0,
-                tail_prob: 0.05
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_tail_prob_zero_errors() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 0.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_tail_prob_one_errors() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -4790,10 +4492,6 @@ mod tests {
                 link.name()
             );
         }
-        // The binomial family names name their link too.
-        assert_eq!(LinkFunction::from_name("binomial-logit"), Some(LinkFunction::Logit));
-        assert_eq!(LinkFunction::from_name("Binomial-CLogLog"), Some(LinkFunction::CLogLog));
-        assert_eq!(LinkFunction::from_name("binomial_probit"), None);
         assert_eq!(LinkFunction::from_name("sqrt"), Some(LinkFunction::Sqrt));
         assert_eq!(LinkFunction::from_name("cube-root"), None);
     }
@@ -4810,6 +4508,9 @@ mod tests {
             ("betalogistic", "beta-logistic"),
             ("inverse_squared", "inverse-squared"),
             ("Beta_Logistic", "beta-logistic"),
+            ("binomial-logit", "logit"),
+            ("binomial-probit", "probit"),
+            ("Binomial-CLogLog", "cloglog"),
         ] {
             assert_eq!(LinkFunction::from_name(raw), None, "{raw} must be refused");
             let message = UnknownLinkName(raw.to_string()).to_string();
