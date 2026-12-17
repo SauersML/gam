@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, TYPE_CHECKING, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -91,6 +91,12 @@ class MultinomialModel:
 
     def _table(self, data: Any) -> Any:
         return model_table(self._model, data)[0]
+
+    @overload
+    def predict(self, data: Any, *, interval: None = ...) -> NDArray[np.float64]: ...
+
+    @overload
+    def predict(self, data: Any, *, interval: float) -> MultinomialPrediction: ...
 
     def predict(
         self, data: Any, *, interval: float | None = None
