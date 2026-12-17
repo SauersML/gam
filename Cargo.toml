@@ -75,7 +75,7 @@ unwrap_used = "deny"
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
 opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "18291d208d4b3c98d17b79a366561988db1f300c" }
-cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cusolver", "fallback-dynamic-loading", "cuda-12000"] }
+cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 //! Typed error for the `src/gpu/*` modules.
 //!
 //! Every fallible path inside the GPU layer (driver dlopen, CUDA driver
-//! API calls, cuBLAS / cuSPARSE / cuSOLVER handle lifecycle, on-device
+//! API calls, cuBLAS handle lifecycle, on-device
 //! allocations and memcpys, throughput calibration) constructs one of the
 //! variants below.  Module-internal `Result<_, String>` surfaces convert
 //! via `From<GpuError> for String`, which preserves the exact bytes of
@@ -32,8 +32,7 @@ pub fn checked_shape_len(context: &str, dimensions: &[usize]) -> Result<usize, G
 #[derive(Debug, Clone)]
 pub enum GpuError {
     /// The CUDA driver shared library (`libcuda.so` / `nvcuda.dll` /
-    /// `libcuda.dylib`) or one of its sibling stubs (cuSOLVER, cuSPARSE)
-    /// could not be loaded from any of the searched candidates.
+    /// `libcuda.dylib`) or cuBLAS could not be loaded from any of the searched candidates.
     DriverLibraryUnavailable { reason: String },
     /// A CUDA driver candidate exists or resolves through the platform loader,
     /// but `dlopen`/`LoadLibrary` rejected it (invalid ABI, corrupt object,
@@ -41,13 +40,11 @@ pub enum GpuError {
     /// a broken installation, never ordinary hardware absence.
     DriverLibraryLoadFailed { reason: String },
     /// The CUDA driver is present, and a mandatory runtime dependency such as
-    /// cuBLAS, cuSOLVER, or cuSPARSE has a candidate on this host that does
-    /// not load, or a stack the host carries does not preload. This is a
+    /// cuBLAS has a candidate on this host that does not load, or a stack the host carries does not preload. This is a
     /// fault of a present installation. A dependency with no candidate at all
     /// is the absence `GpuAbsence::RuntimeLibraryUnavailable` instead.
     RuntimeDependencyUnavailable { reason: String },
-    /// A CUDA driver / cuSOLVER / cuSPARSE C API call returned a non-zero
-    /// status code, or a `cudarc` safe wrapper (context bind, stream
+    /// A CUDA driver C API call returned a non-zero status code, or a `cudarc` safe wrapper (context bind, stream
     /// create, cuBLAS init, alloc, memcpy, gemm, synchronize) failed.
     DriverCallFailed { reason: String },
     /// No device kernel exists for the requested GPU code path on this build.
@@ -129,8 +126,8 @@ macro_rules! gpu_bail {
 /// **Cfg note**: The trait and its blanket impl are gated to
 /// `target_os = "linux"` so the symbol literally does not exist on
 /// non-Linux targets. Every callsite is inside a
-/// `#[cfg(target_os = "linux")]` block that wraps CUDA driver / cuBLAS /
-/// cuSOLVER calls; on non-Linux those blocks are erased and the trait
+/// `#[cfg(target_os = "linux")]` block that wraps CUDA driver / cuBLAS
+/// calls; on non-Linux those blocks are erased and the trait
 /// would have no users. Cfg-gating the definition means a warning-fix
 /// sweep running on non-Linux cannot see "unused" callsites because the
 /// trait itself is absent — the consuming `use super::gpu_error::GpuResultExt;`

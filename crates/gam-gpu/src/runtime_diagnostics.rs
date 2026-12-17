@@ -2,7 +2,7 @@ use super::super::device::GpuDeviceInfo;
 
 pub(super) fn log_cuda_enabled(device: &GpuDeviceInfo) {
     log::debug!(
-        "[GPU] CUDA acceleration enabled\n  device: {} '{}' | memory={}\n  libraries: CUDA driver ready; cuBLAS/cuSOLVER/cuSPARSE load on first use",
+        "[GPU] CUDA acceleration enabled\n  device: {} '{}' | memory={}\n  libraries: CUDA driver ready; cuBLAS loads on first use",
         device.ordinal,
         device.name,
         format_bytes(device.total_mem_bytes),

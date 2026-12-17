@@ -190,7 +190,6 @@ pub use solver_contract::{
     ObjectiveEvalError,
     OuterEval,
     OuterEvalOrder,
-    OuterStrategyError,
 };
 pub use types::*;
 

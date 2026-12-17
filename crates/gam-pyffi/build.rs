@@ -30,10 +30,7 @@ fn main() {
     for path in [
         "$ORIGIN/../nvidia/cuda_runtime/lib",
         "$ORIGIN/../nvidia/cuda_nvrtc/lib",
-        "$ORIGIN/../nvidia/nvjitlink/lib",
         "$ORIGIN/../nvidia/cublas/lib",
-        "$ORIGIN/../nvidia/cusparse/lib",
-        "$ORIGIN/../nvidia/cusolver/lib",
         "/usr/local/nvidia/lib64",
         "/usr/local/nvidia/lib",
         "/usr/local/cuda/compat",

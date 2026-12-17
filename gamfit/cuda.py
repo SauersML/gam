@@ -22,11 +22,8 @@ __all__ = ["cuda_diagnostics", "cuda_subprocess_env"]
 # is the loading order.
 _USER_LIBRARIES = (
     ("cuda_runtime", "libcudart", (13, 12)),
-    ("nvjitlink", "libnvJitLink", (13, 12)),
     ("cublas", "libcublasLt", (13, 12)),
     ("cublas", "libcublas", (13, 12)),
-    ("cusparse", "libcusparse", (13, 12)),
-    ("cusolver", "libcusolver", (13, 12, 11)),
 )
 _COMPILER = ("cuda_nvrtc", "libnvrtc", (13, 12))
 _NAMES = {"libcuda", *(library for _, library, _ in (*_USER_LIBRARIES, _COMPILER))}
