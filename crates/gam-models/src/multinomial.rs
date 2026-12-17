@@ -1498,6 +1498,7 @@ impl MultinomialSavedModel {
                 // The saved model does not record which spans are random effects,
                 // so a term one of them spans is refused, not misjudged.
                 random_effects: &[],
+                kept_prior: None,
                 prior_uncertainty: None,
                 scale: ScoreTestScale::Known { covariance_scale: 1.0 },
             })

@@ -22,10 +22,12 @@ use crate::model_types::result_types::UnifiedFitResult;
 use gam_linalg::faer_ndarray::{
     FaerArrayView, col_piv_qr_solve_lstsq, rrqr_nullspace_basis, rrqr_with_permutation,
 };
-use gam_terms::basis::{BasisMetadata, PenaltySource};
+use gam_terms::basis::{
+    ActivePenalty, BasisMetadata, PenaltySource, minimal_embedding_order, penalized_resolution_rank,
+};
 use gam_terms::inference::smooth_score_test::{
-    EffectPrior, PriorUncertainty, ScoreTestScale, SmoothScoreTestInput, SmoothTestResult,
-    smooth_score_test,
+    EffectPrior, KeptPrior, NeighbourSmooth, PriorUncertainty, ScoreTestScale,
+    SmoothScoreTestInput, SmoothTestResult, WorkingModel, smooth_score_test,
 };
 use gam_terms::smooth::{
     BOUNDED_SHRINKAGE_PENALTY_SOURCE, PenaltyStructureHint, ShapeSpec, SmoothTerm,
@@ -60,6 +62,39 @@ impl SummaryBlockOffset {
     /// The random effects of this block, in the fit's layout.
     pub(super) fn random_effects(self, design: &TermCollectionDesign) -> Vec<Range<usize>> {
         design.exchangeable_ranges.iter().map(|range| self.global(range)).collect()
+    }
+
+    /// The first smooth column of this block, in the fit's layout.
+    fn first_smooth(self, design: &TermCollectionDesign) -> usize {
+        let columns = design.design.ncols();
+        self.coefficients + columns.saturating_sub(design.smooth.total_smooth_cols())
+    }
+
+    /// The smooths of this block that keep a prior beside a tested term, for a fit to `rows` rows:
+    /// those with one penalty on shape and more bends than a basis of the starting size. A curve
+    /// held to a shape is projected out whole.
+    fn neighbours(self, design: &TermCollectionDesign, rows: usize) -> Vec<NeighbourSmooth> {
+        let first = self.first_smooth(design);
+        let neighbour = |term: &SmoothTerm| {
+            let covariates = match &term.metadata {
+                BasisMetadata::BSpline1D { .. } | BasisMetadata::CubicRegression1D { .. } => 1,
+                BasisMetadata::ThinPlate { centers, .. }
+                | BasisMetadata::Duchon { centers, .. } => centers.ncols(),
+                _ => return None,
+            };
+            let order = minimal_embedding_order(covariates);
+            let projected = penalized_resolution_rank(rows, covariates, order);
+            let bends = |penalty: &&ActivePenalty| penalty.info.effective_rank > projected;
+            let mut shapes = term.active_penalties.iter().filter(bends);
+            let (Some(shape), None) = (shapes.next(), shapes.next()) else {
+                return None;
+            };
+            let columns = first + term.coeff_range.start..first + term.coeff_range.end;
+            let shape = shape.matrix.clone();
+            (term.shape.is_none() && shape.dim() == (columns.len(), columns.len()))
+                .then_some(NeighbourSmooth { columns, shape, projected })
+        };
+        design.smooth.terms.iter().filter_map(neighbour).collect()
     }
 }
 
@@ -119,11 +154,7 @@ pub fn smooth_term_summary_rows(
         rows.push(term_row(name.clone(), edf, edf_rank_bound, lambdas, test));
     }
 
-    let smooth_start = offset.coefficients
-        + design
-            .design
-            .ncols()
-            .saturating_sub(design.smooth.total_smooth_cols());
+    let smooth_start = offset.first_smooth(design);
 
     for term in &design.smooth.terms {
         let k = term.active_penalties.len();
@@ -248,7 +279,13 @@ pub(crate) struct ScoreTestFit<'a> {
     origin: Option<Array1<f64>>,
     random_effects: Vec<Range<usize>>,
     prior_uncertainty: Option<Cow<'a, PriorUncertainty>>,
-    scale: ScoreTestScale,
+    neighbours: Vec<NeighbourSmooth>,
+    /// The saved coefficients at the mode, without `β₀`.
+    mode: Array1<f64>,
+    /// What an estimated scale is read from, with `Xᵀu` at the mode.
+    residual: Option<(&'a WorkingModel, Array1<f64>)>,
+    /// The scale where no neighbour keeps a prior.
+    scale: Result<ScoreTestScale, PValueUnavailable>,
 }
 
 impl<'a> ScoreTestFit<'a> {
@@ -265,19 +302,25 @@ impl<'a> ScoreTestFit<'a> {
             .as_ref()
             .and_then(|working| Some((working, working.expected.as_ref()?)))
         else {
-            return Self::of(fit, random_effects);
+            let mut inputs = Self::of(fit, random_effects)?;
+            if let Some(working) = &fit.artifacts.working_model {
+                inputs.neighbours = offset.neighbours(design, working.rows);
+            }
+            return Ok(inputs);
         };
         if working.moment.len() != fit.beta.len() {
             return Err(UNAVAILABLE);
         }
-        let scale = if offset.coefficients < expected.mean {
-            let mean = ..expected.mean;
-            working.unpenalized_residual(
-                &working.gradient.slice(s![mean]).to_owned(),
-                &expected.gram.slice(s![mean, mean]).to_owned(),
-            )?
-        } else {
-            ScoreTestScale::Known { covariance_scale: 1.0 }
+        let residual = (offset.coefficients < expected.mean)
+            .then(|| (working, working.gradient.slice(s![..expected.mean]).to_owned()));
+        let scale = match &residual {
+            Some((working, gradient)) => {
+                let mean = s![..expected.mean, ..expected.mean];
+                working
+                    .unpenalized_residual(gradient, &expected.gram.slice(mean).to_owned())
+                    .map_err(PValueUnavailable::from)
+            }
+            None => Ok(ScoreTestScale::Known { covariance_scale: 1.0 }),
         };
         Ok(Self {
             working_moment: working.moment.clone(),
@@ -288,6 +331,9 @@ impl<'a> ScoreTestFit<'a> {
             origin: None,
             random_effects,
             prior_uncertainty: working.prior_uncertainty.as_ref().map(Cow::Borrowed),
+            neighbours: offset.neighbours(design, working.rows),
+            mode: fit.beta.clone(),
+            residual,
             scale,
         })
     }
@@ -370,35 +416,52 @@ impl<'a> ScoreTestFit<'a> {
         let penalized_hessian = restrict(penalized_hessian, directions.as_ref());
         let weighted_gram = restrict(weighted_gram, directions.as_ref());
         // Both scales are fit-owned, so no presentation surface chooses one.
-        let scale = if score_gram.is_none() && fit.likelihood_scale.wald_scale_is_estimated() {
+        let residual = if score_gram.is_none() && fit.likelihood_scale.wald_scale_is_estimated() {
             let working = working.ok_or(PValueUnavailable::ResidualDfUnavailable)?;
-            match &lift {
-                Some(lift) => {
-                    working.unpenalized_residual(&lift.t().dot(&working.gradient), &weighted_gram)?
-                }
-                None => working.unpenalized_residual(&working.gradient, &weighted_gram)?,
-            }
+            let gradient = match &lift {
+                Some(lift) => lift.t().dot(&working.gradient),
+                None => working.gradient.clone(),
+            };
+            Some((working, gradient))
         } else {
-            ScoreTestScale::Known {
+            None
+        };
+        let scale = match &residual {
+            Some((working, gradient)) => working
+                .unpenalized_residual(gradient, &weighted_gram)
+                .map_err(PValueUnavailable::from),
+            None => Ok(ScoreTestScale::Known {
                 covariance_scale: fit
                     .coefficient_covariance_scale()
                     .map_err(|_| PValueUnavailable::DispersionUnavailable)?,
-            }
+            }),
         };
+        let origin = face_origin.map(|origin| match gauge {
+            Some(gauge) => gauge.t_full.dot(&origin),
+            None => origin,
+        });
+        let mut mode = match (posterior, gauge) {
+            (Some(posterior), Some(gauge)) => gauge.t_full.dot(&posterior.mode),
+            (Some(posterior), None) => posterior.mode.clone(),
+            (None, _) => fit.beta_from_gauge_shift().map_err(|_| UNAVAILABLE)?.into_owned(),
+        };
+        if let Some(origin) = &origin {
+            mode -= origin;
+        }
         Ok(Self {
             working_moment,
             penalized_hessian,
             weighted_gram,
             score_gram,
             lift,
-            origin: face_origin.map(|origin| match gauge {
-                Some(gauge) => gauge.t_full.dot(&origin),
-                None => origin,
-            }),
+            origin,
             random_effects,
             prior_uncertainty: working
                 .and_then(|working| working.prior_uncertainty.as_ref())
                 .map(Cow::Borrowed),
+            neighbours: Vec::new(),
+            mode,
+            residual,
             scale,
         })
     }
@@ -413,6 +476,17 @@ impl<'a> ScoreTestFit<'a> {
             let term = 0..coeff_range.len();
             return self.in_saved_coefficients(lift, coeff_range)?.test(term, prior);
         }
+        let gram: &Array2<f64> = &self.weighted_gram;
+        let kept =
+            KeptPrior::beside(&coeff_range, &self.neighbours, &self.penalized_hessian, gram)?;
+        let scale = match (&self.residual, &kept) {
+            (Some((working, gradient)), Some(kept)) => {
+                let block = s![..gradient.len(), ..gradient.len()];
+                let gram = gram.slice(block).to_owned();
+                working.residual_beside(gradient, &gram, Some((kept, &self.mode)))?
+            }
+            _ => self.scale?,
+        };
         Ok(smooth_score_test(SmoothScoreTestInput {
             working_moment: self.working_moment.view(),
             penalized_hessian: &self.penalized_hessian,
@@ -421,8 +495,9 @@ impl<'a> ScoreTestFit<'a> {
             coeff_range,
             prior,
             random_effects: &self.random_effects,
+            kept_prior: kept.as_ref(),
             prior_uncertainty: self.prior_uncertainty.as_deref(),
-            scale: self.scale,
+            scale,
         })?)
     }
 
@@ -435,7 +510,7 @@ impl<'a> ScoreTestFit<'a> {
         &self,
         lift: &Array2<f64>,
         term: Range<usize>,
-    ) -> Result<ScoreTestFit<'static>, PValueUnavailable> {
+    ) -> Result<ScoreTestFit<'a>, PValueUnavailable> {
         // The penalties of the term and of a random effect are centred at zero, so the face has to
         // hold a point where they are zero.
         let centred = |range: &Range<usize>| {
@@ -478,7 +553,24 @@ impl<'a> ScoreTestFit<'a> {
             }
             Some(Cow::Owned(known))
         });
+        // A neighbour is the curve that its coefficients in the frame give. Its prior is centred at
+        // zero too, and one that a bound moves from there is projected out whole.
+        let neighbours = self.neighbours.iter().filter(|smooth| centred(&smooth.columns));
+        let neighbours = neighbours.filter_map(|smooth| {
+            let columns = place(smooth.columns.start)..place(smooth.columns.end);
+            let curve = lift.slice(s![smooth.columns.clone(), ..]).dot(&frame);
+            let curve = curve.slice(s![.., columns.clone()]);
+            let shape = curve.t().dot(&smooth.shape.dot(&curve));
+            let projected = smooth.projected;
+            (!columns.is_empty()).then_some(NeighbourSmooth { columns, shape, projected })
+        });
         Ok(ScoreTestFit {
+            neighbours: neighbours.collect(),
+            mode: self.mode.select(Axis(0), &saved),
+            residual: self
+                .residual
+                .as_ref()
+                .map(|(working, gradient)| (*working, frame.t().dot(gradient))),
             working_moment: frame.t().dot(&self.working_moment),
             penalized_hessian: restrict(&self.penalized_hessian),
             weighted_gram: restrict(&self.weighted_gram),

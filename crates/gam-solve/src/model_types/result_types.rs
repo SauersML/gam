@@ -4209,6 +4209,7 @@ mod assembly_inner_status_gate_tests {
             coeff_range: 0..1,
             prior: EffectPrior::Independent,
             random_effects: &[],
+            kept_prior: None,
             prior_uncertainty: None,
             scale: ScoreTestScale::Known { covariance_scale: 1.0 },
         })
