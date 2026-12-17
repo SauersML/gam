@@ -7480,12 +7480,17 @@ pub(crate) fn owned_mode_outer_finalizer_rejects_certified_objective_mismatch() 
     );
 }
 
-/// A certified owned-mode fit carries the first-order hyperparameter
-/// correction `Vp = V + (V U) V_θ (V U)ᵀ` (#2677). One Gaussian row `y = 1`
-/// under one penalty `S = [1]` at `ρ = 0` (`λ = 1`), so the mode is
-/// `β̂ = y / (1 + λ) = 1/2` and `U = λ S β̂ = β̂`; the certificate fixture's
-/// outer Hessian is `2`, so `V_θ = 1/2` and the correction is `(V β̂)² / 2`.
-/// Before #2677 this entry published no correction at all.
+/// A certified owned-mode fit carries a smoothing correction (#2677). One Gaussian row `y = 1` with
+/// noise 1 under one penalty `S = [1]` at `ρ = 0` (`λ = 1`), so the mode is `β̂ = y / (1 + λ) = 1/2`.
+///
+/// The first-order part is `(V U) V_θ (V U)ᵀ` with `U = λ S β̂ = β̂`. The certificate fixture makes up
+/// an outer Hessian of `2`, so `V_θ = 1/2` and the part is `(V β̂)² / 2`.
+///
+/// The published variance is the average over `λ`, which does not read that Hessian. Every
+/// `u = 1/(1 + λ)`, the degrees of freedom, is equally likely. Given `u` the coefficient is
+/// `N(u, u)` and the row has variance `1/(1 − u)`, so `w = 1 − u` has the density
+/// `√w·exp(−w/2)` on `(0, 1)`, up to a constant. The mean square distance from the mode,
+/// `E[u + (u − ½)²]`, is `41/4 − 8·exp(−½)/I` by parts, with `I = ∫₀¹ √w·exp(−w/2) dw`.
 #[test]
 pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
     let specs = vec![ParameterBlockSpec {
@@ -7549,13 +7554,29 @@ pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
         (beta - 0.5).abs() <= 0.5 * options.inner_tol,
         "the fixture's mode is y / (1 + lambda) = 1/2, got {beta:.17e}"
     );
-    let expected = conditional + 0.5 * (conditional * beta).powi(2);
+    let expected = 0.5 * (conditional * beta).powi(2);
+    let first_order = fit
+        .smoothing_correction_first_order()
+        .expect("a certified owned mode keeps the first-order part")[[0, 0]];
+    assert!(
+        (first_order - expected).abs() <= 1.0e-12 * expected,
+        "first_order={first_order:.17e}, expected={expected:.17e}"
+    );
+
+    // `I` as the series of its exponential, integrated term by term.
+    let mut coefficient = 1.0;
+    let mut integral = 0.0;
+    for k in 0..20 {
+        integral += coefficient / (f64::from(k) + 1.5);
+        coefficient *= -0.5 / f64::from(k + 1);
+    }
+    let averaged = 10.25 - 8.0 * (-0.5_f64).exp() / integral;
     let corrected = fit
         .beta_covariance_corrected()
         .expect("a certified owned mode publishes the corrected covariance")[[0, 0]];
     assert!(
-        (corrected - expected).abs() <= 1.0e-12 * expected,
-        "corrected={corrected:.17e}, expected={expected:.17e}"
+        (corrected - averaged).abs() <= 1.0e-4 * averaged,
+        "corrected={corrected:.17e}, the integral gives {averaged:.17e}"
     );
 }
 
