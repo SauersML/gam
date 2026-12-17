@@ -2,22 +2,13 @@ name: Warm test target
 
 # Keeps the target directory that gha-run.yml, focused-rust-proof.yml and
 # validate-one.yml start from: every library crate, the Python extension and
-# their dependencies in the test profile, at the newest main. The root crate
-# reaches every library and has no tests of its own, so this compiles no large
-# test program. cross-check.yml saves the `cargo check` counterpart. A running
-# build is never cancelled, and only the newest waiting push follows it.
+# their dependencies in the test profile, renewed four times a day when the code
+# changed. The root crate reaches every library and has no tests of its own, so
+# this compiles no large test program. cross-check.yml saves the `cargo check`
+# counterpart every night.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/**'
-      - 'src/**'
-      - 'build.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - '.github/actions/*warm-target/**'
-      - '.github/workflows/warm-target.yml'
+  schedule:
+    - cron: "49 3,9,15,21 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -29,8 +20,15 @@ permissions:
   contents: read
 
 jobs:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
   test:
-    if: github.ref == 'refs/heads/main'
+    needs: changed
+    if: github.ref == 'refs/heads/main' && needs.changed.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:

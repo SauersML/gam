@@ -230,6 +230,7 @@ mod spatial_realizer_chart_2760_tests {
                     &replay.design,
                     &replay.penalties,
                     &replay.nullspace_dims,
+                    replay.linear_constraints.as_ref(),
                     &theta,
                     rho_dim,
                     None,

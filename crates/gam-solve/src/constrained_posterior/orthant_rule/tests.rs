@@ -628,6 +628,53 @@ fn the_truncated_standard_normal_matches_its_closed_forms() {
     assert!(truncated_standard_normal(1.0, 0.5).is_none());
 }
 
+#[derive(serde::Deserialize)]
+struct WalledFace {
+    mean: Vec<f64>,
+    covariance: Vec<Vec<f64>>,
+    walls: Vec<Vec<f64>>,
+    bounds: Vec<f64>,
+    reference_mean: Vec<f64>,
+    reference_variance: Vec<f64>,
+}
+
+/// A face with 25 walls over 11 coordinates, from an interval-censored fit with 300 simulated rows.
+/// Some walls have next to nothing left once the first directions are placed. The references are the
+/// mean and the variance of 4.2 million draws inside, in the coordinates' own deviations.
+#[test]
+fn a_face_with_more_walls_than_coordinates_keeps_its_covariance() {
+    let fixture: WalledFace =
+        serde_json::from_str(include_str!("../../constrained_posterior_face_walls.json"))
+            .expect("the face parses");
+    let matrix = |rows: &[Vec<f64>]| {
+        Array2::from_shape_fn((rows.len(), fixture.mean.len()), |(i, j)| rows[i][j])
+    };
+    let (mean, w) = (Array1::from_vec(fixture.mean.clone()), matrix(&fixture.covariance));
+    let bounds = Array1::from_vec(fixture.bounds.clone());
+    let walls = LinearInequalityConstraints { a: matrix(&fixture.walls), b: bounds };
+    let deviation = w.diag().mapv(f64::sqrt);
+
+    let face = ordered_face(&mean, &walls, &w).expect("ordered");
+    let own = face.rows.select(Axis(0), &face.coordinate);
+    // A settled row gives up what is left of it below its resolution. That is up to 1.6e-6 of its
+    // deviation with 11 coordinates, and the moments are right to 1e-3.
+    for ((i, j), product) in own.dot(&own.t()).indexed_iter() {
+        let gap = (product - w[[i, j]]) / (deviation[i] * deviation[j]);
+        assert!(gap.abs() < 2e-6, "the rows of coordinates {i} and {j} are off by {gap:.2e}");
+    }
+
+    let (found, covariance) = truncated_moments(&mean, &walls, &w).expect("moments");
+    for i in 0..mean.len() {
+        let center = found[i] / deviation[i];
+        let variance = covariance[[i, i]] / w[[i, i]];
+        let references = (fixture.reference_mean[i], fixture.reference_variance[i]);
+        assert!(
+            (center - references.0).abs() < 5e-3 && (variance - references.1).abs() < 5e-3,
+            "coordinate {i}: mean {center}, variance {variance}, not {references:?}"
+        );
+    }
+}
+
 /// The ordering places the least probable coordinate first, and its rows carry the covariance.
 #[test]
 fn the_ordering_integrates_the_most_constraining_coordinate_first() {

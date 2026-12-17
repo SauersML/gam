@@ -128,7 +128,7 @@ fn impossible_end_conditions_are_refused() {
         for side in ["bc", "bc_left", "bc_right"] {
             let formula = format!("y ~ s(x, periodic=true, period=1, {side}={condition})");
             let error = refusal(&formula, &data);
-            assert!(error.contains("endpoint boundary conditions"), "{formula}: {error}");
+            assert!(error.contains("an axis that wraps"), "{formula}: {error}");
         }
     }
     // Two anchors take all four coefficients.

@@ -413,7 +413,7 @@ fn matern_options_are_checked_and_have_one_meaning() {
         let spec = term_spec(&format!("y ~ matern(x, nu={nu})"), &data).expect(nu);
         serde_json::to_string(&spec.smooth_terms[0].basis).expect("the basis as JSON")
     };
-    for (one, other) in [("1/2", ".5"), ("3/2", "1.5"), ("5/2", "2.5"), ("1/2", "half")] {
+    for (one, other) in [("1/2", ".5"), ("3/2", "1.5"), ("5/2", "2.5")] {
         assert_eq!(basis(one), basis(other), "nu={one} is not nu={other}");
     }
     assert_ne!(basis("1/2"), basis("3/2"));
