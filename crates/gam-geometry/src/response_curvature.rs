@@ -790,8 +790,10 @@ mod tests {
         for (values, level, reason) in [
             (chart, 0.95, "reach around the sphere"),
             (array![[0.0, 0.0, 1.0], [1.0, 0.5, 0.0]], 0.95, "do not determine a curvature"),
-            // At one distance from a point the responses say nothing about the distances.
+            // At one distance from a point the responses say nothing about the distances,
+            // wherever that point is (#2351).
             (directions(200, 4, 3), 0.95, "do not determine a curvature"),
+            (directions(200, 4, 3) + 10.0, 0.95, "do not determine a curvature"),
             (array![[1.0, 2.0], [1.0, 2.0]], 0.95, "more than one point"),
             (Array2::zeros((0, 2)), 0.95, "more than one point"),
             (array![[1.0, 2.0], [f64::NAN, 2.0]], 0.95, "finite"),
