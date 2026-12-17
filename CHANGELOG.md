@@ -519,7 +519,8 @@
   surface whose first basis was already large enough used to be fitted up to four more times, each
   time with more columns, and then kept its first fit. A margin is now split only when the residuals
   follow the columns this would add. Whether a larger basis is kept is decided by the refit's
-  criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and its
+  criterion, as before. Where a split of either margin is better, the one with the better criterion
+  is taken, not the first. A `te(x, z)` can therefore end with a smaller basis than before, and its
   fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
   3,000 rows, with no larger error against the truth.
 
