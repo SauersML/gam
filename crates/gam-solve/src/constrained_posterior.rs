@@ -127,6 +127,8 @@ mod projection_mixture;
 pub use projection_mixture::NormalMixture;
 mod cone_laplace;
 mod normal_lift;
+#[cfg(test)]
+mod nearest_curve;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
     ConeRowMotion,
