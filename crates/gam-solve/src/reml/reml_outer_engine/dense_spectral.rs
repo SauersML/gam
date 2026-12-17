@@ -1474,9 +1474,7 @@ impl HessianFactorization for DenseSpectralOperator {
     /// most `p·ε·‖H‖₂·Σ_active 1/σ_i` to first order. The error is normwise, so
     /// no diagonal equilibration tightens it; where an LLT's componentwise bound
     /// is tighter, [`DenseSpectralOperator::with_cholesky_logdet`] prices the
-    /// value and this reports that bound. An operator priced from a root carries
-    /// that root's error instead: each `√σ_i` moves by at most its band, so
-    /// `log|H|` moves by at most `2·band·Σ 1/√σ_i`.
+    /// value and this reports that bound.
     fn logdet_forward_error(&self) -> Option<f64> {
         if let Some((_, bound)) = self.factored_logdet {
             return Some(bound);
@@ -1486,13 +1484,8 @@ impl HessianFactorization for DenseSpectralOperator {
             .iter()
             .zip(self.active_mask.iter())
             .filter(|(_, active)| **active);
-        let bound = match &self.root {
-            Some(root) => 2.0 * root.band * active.map(|(value, _)| value.sqrt().recip()).sum::<f64>(),
-            None => {
-                gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
-                    * active.map(|(value, _)| value.abs().recip()).sum::<f64>()
-            }
-        };
+        let bound = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
+            * active.map(|(value, _)| value.abs().recip()).sum::<f64>();
         bound.is_finite().then_some(bound)
     }
 
