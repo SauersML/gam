@@ -149,9 +149,7 @@ fn fit_term_collection_on_realized_design(
                 .zip(&design.penaltyinfo)
                 .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
                 .collect::<Vec<_>>()
-        })
-        // A scale too small for `f64` is recorded as zero, and no strength is known through it.
-        .filter(|start| start.iter().all(|value| value.is_finite()));
+        });
     let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
@@ -4834,8 +4832,8 @@ mod refit_seed_2902_tests {
     }
 
     /// Far below the distance of its centers a Matérn smooth records the scales of its tension
-    /// and its third-order penalty as zero. A refit then starts where a first fit does, and not
-    /// at a start with `NaN` in it.
+    /// and its third-order penalty as zero, and no strength is known through them. A refit then
+    /// starts these where a first fit does, and not at `NaN`.
     #[test]
     fn a_refit_carries_no_start_through_a_scale_recorded_as_zero() {
         let sites = ndarray::array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [1.4, 1.5], [2.2, 0.4]];
@@ -4903,7 +4901,12 @@ mod refit_seed_2902_tests {
                 .expect("the outer search entered a seed");
             (layout.seed.to_vec(), fitted.is_ok())
         };
-        assert_eq!(start_of(Some(strengths)), start_of(None));
+        let ((cold, cold_ends), (carried, ends)) = (start_of(None), start_of(Some(strengths.clone())));
+        assert_eq!(ends, cold_ends);
+        for ((carried, cold), strength) in carried.iter().zip(&cold).zip(&strengths) {
+            let expected = if strength.is_finite() { 1.0 } else { *cold };
+            assert!((carried - expected).abs() < 1e-9, "{carried} instead of {expected}");
+        }
     }
 
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at

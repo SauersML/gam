@@ -42,6 +42,14 @@ impl WorkingData<'_> {
     }
 }
 
+/// The size a smooth needs, and the strength its evidence is best at.
+#[derive(Clone, Copy, Debug)]
+pub struct NeededSize {
+    pub internal_knots: usize,
+    /// `ln λ` of the penalty `λ∫(f″)²`, not finite where no size has an evidence.
+    pub log_strength: f64,
+}
+
 /// The internal knots `basis` needs for `data`, at least those it has: the
 /// smallest size of its nested chain, up to `limit`, that meets the data
 /// ([`WorkingData::is_met_by`]) or whose evidence no other size betters by more
@@ -57,7 +65,7 @@ pub fn needed_internal_knots(
     values: ArrayView2<'_, f64>,
     limit: usize,
     data: &WorkingData<'_>,
-) -> Result<Option<usize>, BasisError> {
+) -> Result<Option<NeededSize>, BasisError> {
     if let SmoothBasisSpec::ByVariable { inner, by_col, by } = basis {
         // `w(z − bf)² = wb²(z/b − f)²`. The rows with `b = 0` keep their place in
         // the covariate, where they help to lay the knots.
@@ -98,16 +106,17 @@ pub fn needed_internal_knots(
             let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
             let model = SizeModel::new(&x, &data, &knots, spec.degree, &ends)?;
             let best = model.best_evidence();
-            Ok(best.map(|best| (best.value, model.resolution(), data.is_met_by(best.misfit))))
+            Ok(best.map(|best| (best, model.resolution(), data.is_met_by(best.misfit))))
         })
         .collect::<Result<Vec<_>, BasisError>>()?;
     // The first size without a finite evidence ends the chain.
     let scored = || optima.iter().map_while(|&optimum| optimum);
-    let bars = scored().map(|(value, resolution, _)| value + resolution);
+    let bars = scored().map(|(best, resolution, _)| best.value + resolution);
     let bar = bars.fold(f64::INFINITY, f64::min);
-    let enough = |(value, _, met): (f64, f64, bool)| met || value <= bar;
-    let needed = scored().position(enough).map_or(sizes[0], |at| sizes[at]);
-    Ok(Some(needed))
+    let enough = scored().zip(&sizes).find(|((best, _, met), _)| *met || best.value <= bar);
+    let (internal_knots, log_strength) =
+        enough.map_or((sizes[0], f64::NAN), |((best, ..), &size)| (size, best.rho));
+    Ok(Some(NeededSize { internal_knots, log_strength }))
 }
 
 /// What the conditions at the ends leave of the coefficients. On knots repeated
@@ -645,7 +654,7 @@ mod tests {
         let values = x.view().insert_axis(Axis(1));
         let needed = needed_internal_knots(&uniform_basis(), values, 350, &data);
         let needed = needed.expect("a valid basis");
-        assert!(needed.is_some_and(|needed| [39, 79].contains(&needed)), "{needed:?}");
+        assert!(needed.is_some_and(|needed| [39, 79].contains(&needed.internal_knots)), "{needed:?}");
     }
 
     /// 200 cycles over the range in noise of a third of their power: no size below
@@ -665,7 +674,8 @@ mod tests {
             let values = x.view().insert_axis(Axis(1));
             let needed = needed_internal_knots(&uniform_basis(), values, 700, &data);
             let needed = needed.expect("a valid basis");
-            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
+            let enough = needed.is_some_and(|needed| needed.internal_knots >= 400);
+            assert!(enough, "range {range}: {needed:?}");
         }
     }
 
@@ -693,7 +703,8 @@ mod tests {
             let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
-            needed_internal_knots(&basis, values.view(), 700, &data).expect("a valid basis")
+            let needed = needed_internal_knots(&basis, values.view(), 700, &data);
+            needed.expect("a valid basis").map(|needed| needed.internal_knots)
         };
         let level = |value: f64| ByVariableSpec::Level {
             value_bits: value.to_bits(),
