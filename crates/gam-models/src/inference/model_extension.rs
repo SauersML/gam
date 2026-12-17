@@ -7,7 +7,7 @@ use crate::inference::model::{
 use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
 use gam_solve::model_types::PosteriorCenter;
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -541,6 +541,16 @@ fn insert_coefficient_into_saved_fit(
     if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
         *shift = insert_array1(shift, index, 0.0);
     }
+    // The new coefficient is independent of the others, with a column of its own.
+    fit.artifacts.covariance_roots.carry(|root| {
+        let mut grown = Array2::zeros((root.nrows() + 1, root.ncols() + 1));
+        for (row, values) in root.rows().into_iter().enumerate() {
+            let row = if row < index { row } else { row + 1 };
+            grown.slice_mut(s![row, ..root.ncols()]).assign(&values);
+        }
+        grown[[index, root.ncols()]] = variance.sqrt();
+        grown
+    });
     let block_idx = fit
         .blocks
         .iter()
@@ -799,6 +809,7 @@ mod unseen_level_prior_scale_tests {
             artifacts: FitArtifacts {
                 pirls: None,
                 posterior_center: Default::default(),
+                covariance_roots: Default::default(),
                 null_space_logdet: None,
                 null_space_dim: None,
                 survival_link_wiggle_knots: None,
