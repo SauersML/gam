@@ -829,6 +829,7 @@ pub fn survival_fit_from_parts(
             outer_warm_start: None,
             coefficient_mode_selection,
             posterior_center: Default::default(),
+            covariance_roots: Default::default(),
             working_model: None,
         },
         inner_cycles: 0,
