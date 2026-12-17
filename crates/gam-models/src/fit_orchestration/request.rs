@@ -161,6 +161,10 @@ pub struct StandardFitResult {
     /// Exact canonical function-penalty semantics and smoothing-parameter
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
+    /// The most trials behind one row of the response: one for a yes/no row, and no limit for a
+    /// Poisson count, the limit of ever more trials. A row varies at most so many times as much
+    /// as its law says, and does where all its trials agree.
+    pub most_trials: f64,
 }
 
 impl StandardFitResult {

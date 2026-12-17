@@ -22,7 +22,7 @@ use rayon::prelude::*;
 
 /// The bounds of the scale that the weights of working data leave out. Between them it is
 /// profiled from the squares that a curve leaves.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
     least: f64,
     most: f64,
@@ -32,11 +32,15 @@ impl Scale {
     pub const PROFILED: Self = Self::at_least(0.0);
 
     pub const fn known(scale: f64) -> Self {
-        Self { least: scale, most: scale }
+        Self::between(scale, scale)
     }
 
     pub const fn at_least(least: f64) -> Self {
-        Self { least, most: f64::INFINITY }
+        Self::between(least, f64::INFINITY)
+    }
+
+    pub const fn between(least: f64, most: f64) -> Self {
+        Self { least, most }
     }
 
     pub(super) fn hold(&self, profiled: f64) -> f64 {

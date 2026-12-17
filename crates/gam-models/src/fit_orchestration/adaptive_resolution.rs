@@ -346,16 +346,14 @@ fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f
 ///
 /// An estimated one still holds the signal that this basis is too small for, so every size
 /// profiles its own. The weights' own estimate is a constant factor. Counts often vary more than
-/// a Poisson law says. Held at one, larger sizes would follow that excess as if it were the curve.
+/// their law says, up to once for each trial. Held at one, larger sizes would follow that excess
+/// as if it were the curve.
 fn working_scale(result: &StandardFitResult) -> gam_terms::smooth::Scale {
     use gam_terms::smooth::Scale;
-    let family = result.fit.likelihood_family.as_ref().map(|family| &family.response);
     if result.fit.likelihood_scale.wald_scale_is_estimated() {
         Scale::PROFILED
-    } else if matches!(family, Some(ResponseFamily::Poisson)) {
-        Scale::at_least(1.0)
     } else {
-        Scale::known(1.0)
+        Scale::between(1.0, result.most_trials)
     }
 }
 
@@ -999,7 +997,7 @@ mod adaptive_spatial_resolution_tests {
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, chain_proposal, complete_fit, criterion_bounds, fit_once,
         growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
-        smooth_alone, standard_result, working_data,
+        smooth_alone, standard_result, working_data, working_scale,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -1230,37 +1228,76 @@ mod adaptive_spatial_resolution_tests {
         assert!(start[1..].iter().all(|&spread| spread != strength), "{start:?}");
     }
 
-    /// Counts that vary more than a Poisson law says ask for no larger basis, and a wave that the
-    /// first one misses still gets the size that carries it.
+    /// A family, and a response from its predictor and a number between zero and one.
+    type Drawn = (&'static str, fn(f64, f64) -> f64);
+
+    /// Counts with about four times the variance of a Poisson law.
+    const SCATTERED_COUNTS: Drawn =
+        ("poisson", |eta, turn| ((1.5 + eta).exp() * 3.0 * turn * turn).round());
+
+    /// Shares out of ten trials, with about eight times the variance of a binomial law.
+    const SCATTERED_SHARES: Drawn = ("binomial", |eta, turn| {
+        let mean = (1.0 + (-eta).exp()).recip();
+        if turn < 0.8 * mean {
+            1.0
+        } else if turn < 1.2 * mean {
+            0.5
+        } else {
+            0.0
+        }
+    });
+
+    /// 1,500 rows of `drawn` around `waves` periods, those of a binomial law with weight ten,
+    /// and their fit with `knots`.
+    fn scattered(drawn: Drawn, waves: f64, knots: Option<usize>) -> (Dataset, FormulaFitResult) {
+        let (family, response) = drawn;
+        let weight = if family == "binomial" { 10.0 } else { 1.0 };
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            let y = response((std::f64::consts::TAU * waves * x).sin(), turn);
+            StringRecord::from([y, x, weight].map(|value| value.to_string()).to_vec())
+        });
+        let headers = ["y", "x", "trials"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the rows");
+        let config = FitConfig {
+            family: Some(family.to_string()),
+            weight_column: Some("trials".to_string()),
+            adaptive_resolution: Some(vec![knots.map(AdaptiveResolution::InternalKnots)]),
+            evidence_only: true,
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ s(x)", &data, &config).expect("the rows fit");
+        (data, outcome)
+    }
+
+    /// Rows that vary more than their law says ask for no larger basis, and a wave that the first
+    /// one misses still gets the size that carries it.
     #[test]
     fn extra_variance_of_counts_asks_for_no_refit() {
-        let asked = |waves: f64| {
-            let rows = (0..1500).map(|i| {
-                let x = (f64::from(i) + 0.5) / 1500.0;
-                let mean = (1.5 + (std::f64::consts::TAU * waves * x).sin()).exp();
-                let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
-                // The factor has mean one, and the counts about four times the Poisson variance.
-                let y = (mean * 3.0 * turn * turn).round();
-                StringRecord::from(vec![y.to_string(), x.to_string()])
-            });
-            let headers = ["y", "x"].map(String::from).to_vec();
-            let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
-                .expect("encode the counts");
-            let config = FitConfig {
-                family: Some("poisson".to_string()),
-                adaptive_resolution: Some(Vec::new()),
-                evidence_only: true,
-                ..FitConfig::default()
-            };
-            let outcome = fit_once("y ~ s(x)", &data, &config).expect("the counts fit");
+        let asked = |drawn: Drawn, waves: f64| {
+            let (data, outcome) = scattered(drawn, waves, None);
             let fit = standard_result(&outcome).expect("a standard fit");
             let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
             let found = found.expect("a matching term list");
             found.first().and_then(|refinement| refinement.proposed.scalar())
         };
-        assert_eq!(asked(1.0), None);
-        let size = asked(12.0);
-        assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
+        for drawn in [SCATTERED_COUNTS, SCATTERED_SHARES] {
+            assert_eq!(asked(drawn, 1.0), None, "{}", drawn.0);
+            let size = asked(drawn, 12.0);
+            assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{}: {size:?}", drawn.0);
+        }
+    }
+
+    /// Yes/no rows say nothing of their variance, whatever their weights are.
+    #[test]
+    fn yes_no_rows_have_the_scale_of_their_law() {
+        let answers: Drawn =
+            ("binomial", |eta, turn| f64::from(u8::from(turn * (1.0 + (-eta).exp()) < 1.0)));
+        let (_, outcome) = scattered(answers, 1.0, None);
+        let fit = standard_result(&outcome).expect("a standard fit");
+        assert_eq!(working_scale(fit), gam_terms::smooth::Scale::known(1.0));
     }
 
     /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score
