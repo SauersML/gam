@@ -2109,6 +2109,7 @@ impl<'a> RemlState<'a> {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
             reference,
+            row_root: std::sync::OnceLock::new(),
             xtwx_sparse_orig,
         });
         log::debug!(
