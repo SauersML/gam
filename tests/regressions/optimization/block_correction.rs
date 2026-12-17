@@ -164,14 +164,13 @@ fn four_groups() -> EncodedDataset {
 
 /// Whether to correct was once decided where the search first met a skewed posterior, so
 /// two starts could optimize two criteria. It is decided at the optimum without it. All
-/// three models are skewed at the start -6. At the optimum the first one is not; in the
-/// second one the correction moves the curve too little to search again; in the third one
-/// it moves `ρ` by 2.6. The published criterion has the correction in every case.
+/// three models are skewed at the start -6. At the optimum the first one is not; the other
+/// two are searched again from there with the correction, which moves `ρ` by 2.6 in the third.
 #[test]
 fn its_admission_does_not_depend_on_the_start_1082() {
     for (data, family, formula, corrected) in [
         (waving_counts(7, 160, 0.7, 1.0), "poisson", "y ~ s(x, k=8) + s(z, k=8)", false),
-        (waving_counts(1, 120, 0.6, 1.2), "poisson", "y ~ s(x, k=10)", false),
+        (waving_counts(1, 120, 0.6, 1.2), "poisson", "y ~ s(x, k=10)", true),
         (four_groups(), "binomial", "y ~ x + group(g)", true),
     ] {
         let resolution = 0.5 / data.values.nrows() as f64;

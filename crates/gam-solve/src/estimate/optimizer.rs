@@ -217,7 +217,14 @@ pub(crate) fn optimize_external_design_with_specs(
             && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
-            && state.decide_block_correction_admission(&rho, &outer)?
+            && state.decide_block_correction_admission(
+                &rho,
+                outer
+                    .criterion_certificate
+                    .as_ref()
+                    .and_then(|certificate| certificate.criterion_error)
+                    .map(|error| error.value_band),
+            )?
         {
             restart = Some(Restart {
                 rho,
@@ -259,19 +266,6 @@ pub(crate) fn optimize_external_design_with_specs(
         );
         outer.final_value = value;
         outer.final_grad_norm = Some(finalgrad_norm);
-    }
-    // A correction too small to search under is added to the published criterion.
-    if let Some(correction) = state.negligible_block_correction() {
-        outer.final_value += correction.cost;
-        if let Some(certificate) = outer.criterion_certificate.as_mut() {
-            if let Some(band) = certificate.value_band.as_mut() {
-                *band += correction.error;
-            }
-            if let Some(error) = certificate.criterion_error.as_mut() {
-                error.value_band += correction.error;
-                error.decrease_left += correction.decrease_left;
-            }
-        }
     }
 
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
