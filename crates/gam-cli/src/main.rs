@@ -27,7 +27,7 @@ pub(crate) use gam::data::{
 pub(crate) use gam::inference::formula_dsl::{
     LinkChoice, LinkMode, ParsedFormula, ParsedTerm,
     parse_formula,
-    parse_surv_response,
+    response_gives_event_times,
 };
 
 pub(crate) use gam::inference::model::{
