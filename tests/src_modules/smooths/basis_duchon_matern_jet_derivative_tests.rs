@@ -73,15 +73,21 @@ impl Hybrid {
 #[test]
 fn duchon_radial_jets_are_derivatives() {
     let kernel = Hybrid { p: 2, s: 3, d: 4, length_scale: 0.85 };
-    for r in [0.1, 0.5, 1.0, 2.0] {
+    for r in [0.5, 1.0, 2.0] {
         let jets = kernel.jets(r);
-        let t = slope(|h| kernel.jets(r + h).q, 1e-3 * r) / r;
-        assert_near(jets.t, t, 1e-3, format_args!("t at {r}"));
+        let t = slope(|h| kernel.jets(r + h).q, 1e-2 * r) / r;
+        assert_near(jets.t, t, 1e-7, format_args!("t at {r}"));
         let t_r = slope(|h| kernel.jets(r + h).t, 1e-2 * r);
-        assert_near(jets.t_r, t_r, 1e-2, format_args!("t' at {r}"));
+        assert_near(jets.t_r, t_r, 1e-7, format_args!("t' at {r}"));
         let t_rr = slope(|h| kernel.jets(r + h).t_r, 1e-2 * r);
-        assert_near(jets.t_rr, t_rr, 1e-2, format_args!("t'' at {r}"));
+        assert_near(jets.t_rr, t_rr, 1e-6, format_args!("t'' at {r}"));
     }
+    // At 0.1 parts near 1e9 cancel to 1e-4, and a difference quotient of t' is 2 % off. These
+    // are the sums of the same parts with 60 digits.
+    let jets = kernel.jets(0.1);
+    assert_near(jets.t, 9.431196787092521e-5, 1e-5, "t at 0.1");
+    assert_near(jets.t_r, -1.6853196075952552e-5, 1e-2, "t' at 0.1");
+    assert_near(jets.t_rr, -0.00010338531058149263, 1e-2, "t'' at 0.1");
 }
 
 #[test]
