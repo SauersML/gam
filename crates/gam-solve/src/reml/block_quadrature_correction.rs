@@ -438,7 +438,7 @@ impl<'a> RemlState<'a> {
                         .qs
                         .t()
                         .dot(&decision.operator.eigenvectors),
-                    pirls::PirlsCoordinateFrame::OriginalSparseNative => {
+                    pirls::PirlsCoordinateFrame::Original => {
                         decision.operator.eigenvectors.clone()
                     }
                 };

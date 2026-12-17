@@ -56,7 +56,7 @@ fn sparse_gaussian_bundle_matches_diagonal_and_dense_references() {
         ));
         assert!(matches!(
             sparse.pirls_result.coordinate_frame,
-            crate::pirls::PirlsCoordinateFrame::OriginalSparseNative
+            crate::pirls::PirlsCoordinateFrame::Original
         ));
         let exact = sparse.sparse_exact.as_ref().expect("sparse factor");
         assert!((exact.logdet_h - 32.0 * 3.0_f64.ln()).abs() < 1e-10);

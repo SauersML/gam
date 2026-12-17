@@ -101,7 +101,7 @@ impl Problem {
 /// The basis the solver worked in, as columns in the coordinates of `x`.
 fn basis(fit: &PirlsResult) -> Array2<f64> {
     match fit.coordinate_frame {
-        PirlsCoordinateFrame::OriginalSparseNative => Array2::eye(fit.beta_transformed.len()),
+        PirlsCoordinateFrame::Original => Array2::eye(fit.beta_transformed.len()),
         PirlsCoordinateFrame::TransformedQs => fit.reparam_result.qs.clone(),
     }
 }

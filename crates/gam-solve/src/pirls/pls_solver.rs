@@ -9,8 +9,7 @@
 
 use super::loop_driver::max_symmetric_asymmetry;
 use super::{
-    PirlsPenalty, StablePLSResult, WorkingReparamTransform,
-    calculate_edf_from_sparse_factor,
+    PirlsPenalty, StablePLSResult, calculate_edf_from_sparse_factor,
     certify_sparse_penalized_hessian, solve_sparse_spd, sparse_penalized_hessian,
 };
 use super::{
@@ -128,9 +127,7 @@ impl GaussianFrozenRows {
 /// candidates we only need to assemble them **once** before the loop and
 /// reuse them inside every inner PIRLS call.
 ///
-/// Stored in *original* coordinates (no Qs rotation applied). When the
-/// inner solver uses a `WorkingReparamTransform`, it conjugates / projects
-/// these matrices on the fly — that step is O(p³) / O(p²), independent of N.
+/// In the design's own basis, which is the one a Gaussian fit without constraints is solved in.
 #[derive(Debug)]
 pub struct GaussianFixedCache {
     /// `XᵀWX` in the original coefficient basis. Symmetric, p × p.
@@ -182,20 +179,17 @@ impl GaussianFixedCache {
     }
 }
 
-/// Identity-link solver that operates in original or QS-transformed coordinates
-/// without materializing X·Qs.  When the design is sparse and `qs` is `None`
-/// (sparse-native path), uses sparse Cholesky for O(nnz^{1.5}) cost instead
-/// of the O(p³) dense factorization.
+/// The penalized least-squares fit in the design's own basis: through the root of the rows and of
+/// `components`, the summands of `penalty`, or without them by a sparse Cholesky factorization, whose
+/// cost follows the nonzeros and not `p³`.
 ///
-/// `response` is `z − offset`, formed only where the cache doesn't hold what is needed of it, and
-/// `components` are the summands of `penalty` for the dense path.
+/// `response` is `z − offset`, formed only where the cache doesn't hold what is needed of it.
 pub(super) fn solve_penalized_least_squares_implicit(
     x_original: &DesignMatrix,
-    transform: Option<&WorkingReparamTransform>,
     response: impl Fn() -> Array1<f64>,
     weights: ArrayView1<f64>,
     penalty: &PirlsPenalty,
-    components: &PenaltyComponents<'_>,
+    components: Option<&PenaltyComponents<'_>>,
     gaussian_fixed_cache: Option<&GaussianFixedCache>,
 ) -> Result<StablePLSResult, EstimationError> {
     let p_dim = penalty.dim();
@@ -214,13 +208,10 @@ pub(super) fn solve_penalized_least_squares_implicit(
         }
     };
 
-    // ── Sparse-native fast path ──────────────────────────────────────────
-    // When design is sparse and we are in original coordinates (qs = None),
-    // assemble the penalized Hessian in sparse format and solve with sparse
-    // Cholesky.  This avoids O(p²) dense X'WX and O(p³) dense factorization.
-    if transform.is_none()
-        && let Some(x_sparse) = x_original.as_sparse()
-    {
+    let Some(components) = components else {
+        let x_sparse = x_original.as_sparse().ok_or_else(|| {
+            EstimationError::InvalidInput("a sparse solve needs a sparse design".to_string())
+        })?;
         // 1. H = X'diag(w)X + S_λ, with no stabilization ridge (#2901 V22). The
         //    product is the cached one for a Gaussian-identity fit, whose weights
         //    never move, and the factor of the SPD check serves the solve.
@@ -246,18 +237,15 @@ pub(super) fn solve_penalized_least_squares_implicit(
             edf,
             root: None,
         });
-    }
+    };
 
-    // ── Dense / QS-rotated path ──────────────────────────────────────────
-
-    // 1. H = X'WX + S_λ, the matrix the outer criterion reads: compute X'WX in original
-    //    coordinates, then rotate by Qs. No stabilization ridge (#2901 V22, SPEC rules 5 and 23).
+    // 1. H = X'WX + S_λ, with no stabilization ridge (#2901 V22, SPEC rules 5 and 23).
     //
     // Gaussian + Identity REML reuses a precomputed `XᵀWX` (the weights and
     // design never change across the outer loop in that family), so when the
     // caller supplied a `GaussianFixedCache` we skip the O(N·p²) dense
     // assembly here and adopt the cached matrix as-is.
-    let xtwx_orig = if let Some(cache) = gaussian_fixed_cache {
+    let mut penalized_hessian = if let Some(cache) = gaussian_fixed_cache {
         // Cache hit: weights and design are invariant for Gaussian-Identity
         // across the outer REML loop, so adopt the precomputed XᵀWX directly
         // and avoid the O(N·p²) dense assembly entirely.
@@ -274,19 +262,14 @@ pub(super) fn solve_penalized_least_squares_implicit(
     } else {
         super::gam_working_model::GamWorkingModel::compute_xtwx_blas(x_original, &weights.to_owned())?
     };
-    let mut penalized_hessian = match transform {
-        Some(transform) => transform.conjugate_matrix(&xtwx_orig),
-        None => xtwx_orig,
-    };
     penalty.add_to_hessian(&mut penalized_hessian);
 
     {
         // The penalized Hessian is assembled from symmetric pieces (XᵀWX and
         // the penalty), so any asymmetry is pure floating-point accumulation
         // error; anything above that accumulation's band signals a genuine
-        // assembly bug. The band is `n` row products and `p²` penalty and
-        // conjugation products at the matrix's own scale, the objective band's
-        // accounting, not an absolute `1e-8` that a large-scale Hessian exceeds
+        // assembly bug. The band is `n` row products and `p²` penalty products
+        // at the matrix's own scale, the objective band's accounting, not an absolute `1e-8` that a large-scale Hessian exceeds
         // on arithmetic alone (#2469).
         let asymmetry_band = gam_linalg::roundoff::accumulation_growth(
             x_original.nrows() + p_dim * p_dim,
@@ -320,9 +303,8 @@ pub(super) fn solve_penalized_least_squares_implicit(
         }
     };
     let (root, fit) = PenalizedRoot::new(rows, components)?;
-    let beta = transform.map_or_else(|| fit.beta.clone(), |turn| turn.apply_transpose(&fit.beta));
     Ok(StablePLSResult {
-        beta: Coefficients::new(beta),
+        beta: Coefficients::new(fit.beta.clone()),
         penalized_hessian: SymmetricMatrix::Dense(penalized_hessian),
         edf: fit.edf,
         root: Some((Arc::new(root), fit)),
@@ -371,7 +353,7 @@ mod tests {
     use gam_terms::construction::CanonicalPenalty;
     use ndarray::{Axis, array, s};
 
-    /// The solve for a single penalty with this root.
+    /// The solve for a single penalty with this root, sparse for a sparse design.
     fn solve(
         design: &DesignMatrix,
         y: &Array1<f64>,
@@ -384,11 +366,10 @@ mod tests {
         let weights = Array1::ones(y.len());
         let fit = solve_penalized_least_squares_implicit(
             design,
-            None,
             || y.clone(),
             weights.view(),
             &penalty,
-            &components,
+            design.as_sparse().is_none().then_some(&components),
             None,
         )
         .expect("the penalized solve");

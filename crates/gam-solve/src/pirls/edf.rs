@@ -19,7 +19,7 @@ pub(crate) struct StablePLSResult {
     pub penalized_hessian: SymmetricMatrix,
     /// Effective degrees of freedom
     pub edf: f64,
-    /// The factorization of a dense solve and what the fit reads off it.
+    /// The factorization of a solve through the rows' root and what the fit reads off it.
     pub root: Option<(Arc<PenalizedRoot>, PenalizedFit)>,
 }
 
