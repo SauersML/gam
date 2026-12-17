@@ -2065,23 +2065,20 @@ pub enum PosteriorCenter {
 
 impl PosteriorCenter {
     /// The largest posterior standard deviation of a linear predictor that is given a posterior mean,
-    /// infinite where a score grows no faster than the predictor. Beside a wall at zero the predictor
-    /// is measured in the response's units and its law ends at the wall.
+    /// infinite but for a log link. A probability lies between 0 and 1 and has a mean at any width.
+    /// Beside a wall at zero the predictor is measured in the response's units and its law ends at the
+    /// wall.
     ///
-    /// Compared with exact posteriors of groups of 5 to 1000 rows, a logistic or probit mean misses by
-    /// less than half the standard error printed beside it at any width. Under a link whose score
-    /// grows as fast as `e^η` that holds up to 2, a factor of seven either way. At 3 a complementary
-    /// log-log mean of a group without events misses by a whole standard error, and a rate beyond the
+    /// Compared with exact posteriors of groups of 5 to 1000 rows, a rate misses by less than half the
+    /// standard error printed beside it up to 2, a factor of seven either way. At 3 a rate beyond the
     /// data is three times too large.
     pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
         use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
-        let exponential = matches!(
-            family.link,
-            InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
-                | InverseLink::LatentCLogLog(_)
-        );
         let walled = family.eta_feasibility() != EtaFeasibility::Unrestricted;
-        if exponential && !walled { 2.0 } else { f64::INFINITY }
+        match family.link {
+            InverseLink::Standard(StandardLink::Log) if !walled => 2.0,
+            _ => f64::INFINITY,
+        }
     }
 }
 

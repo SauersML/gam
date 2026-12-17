@@ -69,7 +69,10 @@ missed the exact posterior mean by less than half its standard error, but a prob
 near zero could still be many times too large or too small. Read it together with its
 standard error.
 
-Under a log or cloglog link that holds only while the linear predictor of a row has a
+Every other link of a binomial model predicts every row too, but under a cloglog link such a
+row can miss by its whole standard error.
+
+Under a log link a row has a prediction only while its linear predictor has a
 posterior standard deviation of at most 2. A row above that has no posterior mean: its
 prediction and its interval are NaN, `mean_plugin` is still given, and gamfit warns with
 the number of such rows. The other rows are not affected.
