@@ -861,9 +861,8 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
-        OuterStationarityCertificate, StandardFitResult, adaptive_refinements, chain_proposal,
-        complete_fit, criterion_bounds, fit_once, growth_directions, joint_refinement_prefix,
-        standard_result,
+        OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
+        fit_once, growth_directions, joint_refinement_prefix, standard_result,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -928,47 +927,6 @@ mod adaptive_spatial_resolution_tests {
             below.is_none_or(|below| current < below && below < declined),
             "{current} -> {declined} declined, then {below:?}"
         );
-    }
-
-    /// A trial size under constraints is judged by its evidence and forms no moments, whatever
-    /// the units of the response. The complete fit at that size has the same evidence and forms
-    /// them.
-    #[test]
-    fn a_constrained_trial_forms_no_moments() {
-        let headers = vec!["y".to_string(), "x".to_string()];
-        let formula = "y ~ s(x, shape=monotone_increasing)";
-        for unit in [1.0, 1.0e6] {
-            let rows = (0..300).map(|i| {
-                let x = (f64::from(i) + 0.5) / 300.0;
-                let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
-                let noise = 0.1 * (std::f64::consts::TAU * turn).sin();
-                let y = unit * ((20.0 * (x - 0.3)).tanh() + noise);
-                StringRecord::from(vec![y.to_string(), x.to_string()])
-            });
-            let data = gam_data::encode_recordswith_inferred_schema(headers.clone(), rows.collect())
-                .expect("encode the step");
-            let config = FitConfig {
-                family: Some("gaussian".to_string()),
-                adaptive_resolution: Some(Vec::new()),
-                evidence_only: true,
-                ..FitConfig::default()
-            };
-            let trial = fit_once(formula, &data, &config).expect("the trial size fits");
-            let standard = standard_result(&trial).expect("a standard fit");
-            assert!(standard.evidence_only);
-            let posterior = |fit: &StandardFitResult| {
-                let geometry = fit.fit.geometry.as_ref().expect("a constrained fit keeps it");
-                geometry.constrained_posterior.is_some()
-            };
-            assert!(!posterior(standard));
-            assert!(standard.fit.beta_covariance().is_none());
-            let evidence = standard.fit.reml_score().expect("the trial states its evidence");
-            let complete = complete_fit(formula, &data, &config, trial).expect("the size completes");
-            let complete = standard_result(&complete).expect("a standard fit");
-            assert!(posterior(complete) && complete.fit.beta_covariance().is_some());
-            let again = complete.fit.reml_score().expect("the complete fit states its evidence");
-            assert!((again - evidence).abs() < 1e-3, "{evidence} and then {again}");
-        }
     }
 
     /// The sizes that a fit of 1,500 rows of `surface` with `noise` at the size `start` gives a

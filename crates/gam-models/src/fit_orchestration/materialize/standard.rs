@@ -157,10 +157,9 @@ pub(crate) fn materialize_standard<'a>(
     );
     options.resource_policy = policy.clone();
     // A Gaussian identity fit is exact in its coefficients, so its evidence is
-    // the fit it returns. Under constraints it is not: the moments of the
-    // truncated posterior can cost more than the search.
+    // the fit it returns.
     options.evidence_only = config.evidence_only
-        && (!family.is_gaussian_identity() || spec.has_constrained_terms())
+        && !family.is_gaussian_identity()
         && spec
             .smooth_terms
             .iter()

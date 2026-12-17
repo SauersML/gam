@@ -1410,10 +1410,8 @@ pub struct FitOptions {
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Fit for the evidence alone: the search ends at its certified Laplace
-    /// optimum and admits no block correction there. A fit under inequality
-    /// constraints stays at its mode and forms no moments of its posterior. The
-    /// basis-growth loop compares sizes by that evidence and returns none of
-    /// these fits.
+    /// optimum and admits no block correction there. The basis-growth loop
+    /// compares sizes by that evidence and returns none of these fits.
     pub evidence_only: bool,
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was

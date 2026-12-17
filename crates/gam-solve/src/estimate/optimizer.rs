@@ -345,7 +345,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let dispersion =
         FittedDispersion::of(&accepted.likelihood, mode_deviance, rows as f64 - edf)?;
     let constrained_posterior = match (&constraints, &nearest) {
-        (Some(constraints), Some(nearest)) if !opts.fit.evidence_only => {
+        (Some(constraints), Some(nearest)) => {
             Some(inference::constrained_posterior(
                 accepted,
                 nearest,
@@ -357,16 +357,13 @@ pub(crate) fn optimize_external_design_with_specs(
         _ => None,
     };
     let qs = &accepted.reparam_result.qs;
-    let feasible = match (&constrained_posterior, &nearest) {
-        (Some(posterior), _) => Some(posterior.posterior_mean().map_err(|reason| {
-            EstimationError::RemlOptimizationFailed(format!(
-                "constrained posterior mean is unavailable: {reason}"
-            ))
-        })?),
-        (None, nearest) => nearest.as_ref().map(|nearest| nearest.mode.clone()),
-    };
-    let (beta, eta, deviance, penalty) = match feasible {
-        Some(beta) => {
+    let (beta, eta, deviance, penalty) = match &constrained_posterior {
+        Some(posterior) => {
+            let beta = posterior.posterior_mean().map_err(|reason| {
+                EstimationError::RemlOptimizationFailed(format!(
+                    "constrained posterior mean is unavailable: {reason}"
+                ))
+            })?;
             let eta = state.x().dot(&beta) + &offset;
             let deviance = if gaussian {
                 residual_sum_of_squares(eta.view())
@@ -397,16 +394,9 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut posterior_center = PosteriorCenter::default();
     let mut inference = None;
     if opts.fit.compute_inference {
-        // Without its moments a constrained fit has no covariance to state.
-        if nearest.is_none() || constrained_posterior.is_some() {
-            covariance = CoefficientCovariance::of(
-                &fit,
-                &factors,
-                &dispersion,
-                constrained_posterior.as_ref(),
-            )?;
-        }
-        if nearest.is_none()
+        covariance =
+            CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
+        if constrained_posterior.is_none()
             && cfg.likelihood.spec.has_curved_mean()
             && !cfg.firth_bias_reduction
             && !dispersion.is_zero

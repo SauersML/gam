@@ -1097,11 +1097,6 @@ impl TermCollectionSpec {
             .chain(smooth.map(|term| term.name.as_str()))
     }
 
-    /// Whether a box, an interval or a shape restricts any coefficient.
-    pub fn has_constrained_terms(&self) -> bool {
-        self.constrained_terms().next().is_some()
-    }
-
     /// Refuses constrained terms in a model whose solver does not read their
     /// constraints and would fit the coefficients as if they were free.
     pub fn refuse_constrained_terms<'a>(
