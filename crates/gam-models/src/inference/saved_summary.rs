@@ -840,6 +840,14 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
         notes.push(HELD_BY_A_CONSTRAINT.to_string());
     }
+    let first_order = matches!(
+        fit.smoothing_correction_method(),
+        Some(gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. })
+    );
+    // Without noise the intervals have no width.
+    if first_order && !fit.lambdas.is_empty() && scale != Some(0.0) {
+        notes.push(gam_solve::strength_average::FIRST_ORDER_ONLY.to_string());
+    }
     Ok(SummaryPayload {
         formula: model.payload().formula.clone(),
         family_name: model.display_family_name(),
