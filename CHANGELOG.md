@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
+  every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
+  family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
+  covariance as it stands. With late entry the likelihood need not be concave; where the
+  smoothing parameters move the coefficients along negative curvature the score is absent, with that
+  reason, and the rest of the summary stays.
+
 - **A survival fit with a strongly smoothed curve no longer stops short of its optimum.** The penalty
   of such a curve is a small sum of much larger terms, and adding them in plain precision gave the
   objective an error larger than the solver expects from rounding: 1e-5 in a fit to the `lung` data.
