@@ -49,9 +49,15 @@ judged() { # does the commit have its verdict already?
   [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq .total_count)" -gt 0 ] 2>/dev/null
 }
 
-younger() { # the followers with a runner that were started after this one
-  gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cross-check.yml/runs?status=in_progress&per_page=100" --jq \
-    ".workflow_runs[] | select(.id > $GITHUB_RUN_ID and (.event == \"push\" or .display_title == \"Follow main\")) | .id"
+younger() { # the jobs of followers that were started after this one and have a runner
+  local run
+  for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cross-check.yml/runs?status=in_progress&per_page=100" --jq \
+    ".workflow_runs[] | select(.id > $GITHUB_RUN_ID and (.event == \"push\" or .display_title == \"Follow main\")) | .id"); do
+    # A run that still waits counts as in progress once a verdict was written on its
+    # commit, because GitHub files check runs under it. Only a job with a runner has steps.
+    gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" --jq \
+      '.jobs[] | select(.status == "in_progress" and (.steps | length) > 0) | .id'
+  done
 }
 
 bad=0
