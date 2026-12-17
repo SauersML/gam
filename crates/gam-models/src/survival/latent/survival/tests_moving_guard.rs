@@ -158,16 +158,12 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     }
 }
 
-/// The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
-fn targets() -> Array1<u8> {
-    Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1))
-}
-
 #[test]
 fn latent_binary_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     let family = LatentBinaryFamily {
-        event_target: targets(),
+        // Events grow more frequent with the exit age, which keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(![0, 1, 3, 6].contains(&((7 * i) % ROWS)))),
         weights: Array1::ones(ROWS),
         latent_sd: 0.5,
         hazard_loading: HazardLoading::Full,
@@ -189,7 +185,8 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     let zeros = Array1::<f64>::zeros(ROWS);
     let family = LatentSurvivalFamily {
-        event_target: targets(),
+        // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1)),
         weights: Array1::ones(ROWS),
         latent_sd_fixed: Some(0.5),
         hazard_loading: HazardLoading::Full,
