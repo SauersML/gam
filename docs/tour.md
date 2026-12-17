@@ -9,8 +9,8 @@ No block sets a smoothing parameter, a number of splines or a search
 grid. REML/LAML chooses every smoothing parameter in one optimization,
 and the printed effective degrees of freedom (edf) show what it chose.
 
-A default `s(x)` sizes its own basis, growing it until the fit's adequacy
-test passes; see
+A default `s(x)` chooses its own size: larger ones are compared on the fit in
+hand, and the model is fitted again at the one that wins; see
 [Choosing `k`](formulas.md#choosing-k).
 
 ## Wages: smooths, a factor and model comparison
@@ -106,18 +106,19 @@ negbin = gamfit.fit(firms, formula, family="negative-binomial")
 for model in (poisson, negbin):
     check = model.summary().basis_checks[0]
     print(f"{model.summary().family_name:22s} edf of s(log_assets)={check['edf']:.2f}  "
-          f"basis check p={check['p_value']:.2g}")
+          f"basis check p={check['p_value']} ({check['provenance']})")
 ```
 
-The Poisson fit spends about seven degrees of freedom on
-`s(log_assets)`, and `basis_checks` reports structure left in its
-residuals (a tiny p-value). The counts vary far more than a Poisson
-allows, and the smooth is soaking up that extra variance as wiggles. The
-negative binomial fit estimates the overdispersion. Its smooth relaxes to
-nearly a straight line in log assets (edf about 1), and its basis check
-finds nothing left over. `compare_models` refuses to rank these two fits
-against each other, because Poisson and negative binomial likelihoods are
-on different base measures; the residual check is the evidence here.
+The Poisson fit spends about six degrees of freedom on `s(log_assets)`, and a
+warning says that its residuals still have a pattern: its basis check has a
+tiny p-value. The basis is not the cause. The counts vary far more than a
+Poisson law allows. The smooth follows some of that extra variance as
+wiggles, and the check takes the rest for a pattern. The negative binomial
+fit estimates the extra variance. Its smooth is nearly a straight line in log
+assets (edf about 1), and its basis check finds nothing left over.
+`compare_models` refuses to rank these two fits against each other, because
+Poisson and negative binomial likelihoods are on different base measures; the
+basis check is the evidence here.
 
 ## Binary outcomes with string labels (Mroz)
 
