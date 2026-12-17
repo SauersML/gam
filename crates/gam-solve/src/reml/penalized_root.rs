@@ -171,9 +171,16 @@ impl PenalizedRoot {
         };
         let row_lengths = (&stacked / &size).map_axis(Axis(1), length);
         let growth = gam_math::roundoff::accumulation_growth(end.max(1) * p);
+        // Row `s` of `B` is rounded by `γ‖b_s‖`. The directions left out are off by `B⁺` times that,
+        // so a row `r` that acts on none of them still reaches `γ·Σ_s |Q_r·Q_s|·‖b_s‖` along them.
         let lost_penalty = penalties.iter().flatten().position(|(own, _)| {
-            let of = |lengths: &Array1<f64>| length(lengths.slice(s![own.clone()]));
-            of(&fit.reach) > growth * of(&row_lengths)
+            own.clone().any(|row| {
+                let reach = fit.reach[row] - growth * row_lengths[row];
+                reach > 0.0 && {
+                    let shared = fit.range.dot(&fit.range.row(row)).mapv(f64::abs);
+                    reach > growth * shared.dot(&row_lengths)
+                }
+            })
         });
         let mut root = Self {
             range: fit.range,
@@ -479,16 +486,21 @@ mod tests {
     }
 
     /// At a strength far below the rounding of the rows, a third penalty is lost where nothing else
-    /// sees its direction, and only there.
+    /// sees its direction, and only there. In the last case it shares a direction the rows hardly
+    /// see, along which the one left out is known to `1e-10` only.
     #[test]
     fn a_penalty_too_weak_to_be_kept_is_named() {
         let turn = turn(DATA.len());
-        let design = DesignMatrix::from(waves(&turn, &DATA[..5]));
         let ones = Array1::ones(5);
-        let rows = RowTriangle::new(&design, ones.view(), ones.view()).expect("the rows");
-        for (direction, strength, rank, lost) in
-            [(5, 1e-6, 6, None), (5, 1e-34, 5, Some(2)), (4, 1e-34, 5, None)]
-        {
+        for (weakest, direction, strength, rank, lost) in [
+            (DATA[4], 5, 1e-6, 6, None),
+            (DATA[4], 5, 1e-34, 5, Some(2)),
+            (DATA[4], 4, 1e-34, 5, None),
+            (1e-10, 4, 1e-10, 5, None),
+        ] {
+            let design = [&DATA[..4], &[weakest]].concat();
+            let design = DesignMatrix::from(waves(&turn, &design));
+            let rows = RowTriangle::new(&design, ones.view(), ones.view()).expect("the rows");
             let alone = turn.column(direction).to_owned().insert_axis(Axis(0));
             let canonical: Vec<CanonicalPenalty> = PENALTIES
                 .iter()
@@ -503,7 +515,7 @@ mod tests {
             assert_eq!(
                 (root.rank(), root.lost_penalty()),
                 (rank, lost),
-                "direction {direction} at {strength:e}"
+                "direction {direction} at {strength:e}, the rows' weakest {weakest:e}"
             );
         }
     }

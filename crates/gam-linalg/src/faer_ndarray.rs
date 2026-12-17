@@ -1208,8 +1208,8 @@ pub struct ShortestLeastSquares {
     /// Orthonormal columns that span the `x` with `A x = 0`.
     pub unseen: Array2<f64>,
     /// How far each row of `A`, in units of the columns' sizes, reaches along those directions. It
-    /// is rounding of the row's own length, except for a row that acts on one of them and is too
-    /// weak beside the others to count towards the rank.
+    /// is rounding, except for a row that acts on one of them and is too weak beside the others to
+    /// count towards the rank.
     pub reach: Array1<f64>,
 }
 
