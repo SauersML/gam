@@ -1307,9 +1307,10 @@ pub(crate) struct MaternCrossPenaltyContext {
     pub(crate) length_scale: f64,
     pub(crate) nu: MaternNu,
     pub(crate) coefficient_gauge: Option<gam_problem::Gauge>,
-    pub(crate) active_penalties: Vec<ActivePenalty>,
-    /// Mass, tension, stiffness and, when the kernel carries it, the third order.
-    pub(crate) operators: Vec<MaternCrossOperator>,
+    pub(crate) include_intercept: bool,
+    /// Mass, tension, stiffness and, when the kernel carries it, the third order, each with its
+    /// derivatives along the axes. `None` for an operator that is zero throughout.
+    pub(crate) operators: Vec<Option<(NormalizedOperator, Vec<OperatorSlope>)>>,
     /// The third-order operator's symmetric rows ([`third_order_symmetric_rows`]); empty for
     /// a kernel without it.
     pub(crate) third_rows: Vec<([usize; 3], f64)>,
@@ -1317,31 +1318,74 @@ pub(crate) struct MaternCrossPenaltyContext {
     pub(crate) decay: f64,
 }
 
-/// One penalty operator `D` with its η-rows, and its raw Gram `S = DᵀD` with the Gram's
-/// first derivatives. All carry the same power of two ([`operator_chart_scale`]), which the
-/// derivatives of `S/‖S‖_F` do not depend on.
-pub(crate) struct MaternCrossOperator {
+/// The penalty `S = AᵀA` of an operator `D`, for `A = D/√c` with `c = ‖DᵀD‖_F`.
+///
+/// Its derivatives are taken on `A`, whose own keep `‖S‖_F = 1`: each is the operator's less a
+/// part along `A`. So only `D/√c` enters. `c` itself falls like `exp(−2κr)` for a decaying kernel
+/// and leaves the range of `f64` long before `D` does ([`operator_chart_scale`]).
+pub(crate) struct NormalizedOperator {
+    factor: Array2<f64>,
+    penalty: Array2<f64>,
     chart: f64,
-    d: Array2<f64>,
-    d_eta: Vec<Array2<f64>>,
-    s: Array2<f64>,
-    s_eta: Vec<Array2<f64>>,
+    root: f64,
 }
 
-impl MaternCrossOperator {
-    /// `∂²(S/‖S‖_F)/∂η_a∂η_b` from the operator's own cross derivative.
-    fn cross_derivative(&self, a: usize, b: usize, d_cross: Array2<f64>) -> Array2<f64> {
-        normalize_penalty_cross_psi_derivative(
-            &self.s,
-            &self.s_eta[a],
-            &self.s_eta[b],
-            &gram_cross_psi_derivative_from_operator(
-                &self.d,
-                &self.d_eta[a],
-                &self.d_eta[b],
-                &(d_cross * self.chart),
-            ),
-        )
+/// The first derivative of a [`NormalizedOperator`] along one axis.
+pub(crate) struct OperatorSlope {
+    factor: Array2<f64>,
+    pub(crate) penalty: Array2<f64>,
+    /// Twice the part along `A` that was taken off: `∂ log c`.
+    along: f64,
+}
+
+impl NormalizedOperator {
+    /// `None` for an operator that is zero throughout.
+    pub(crate) fn new(operator: &Array2<f64>) -> Option<Self> {
+        let chart = operator_chart_scale(operator.iter().copied());
+        let charted = operator * chart;
+        let (penalty, norm) = normalize_penalty(&fast_ata(&charted));
+        if penalty.iter().all(|&entry| entry == 0.0) {
+            return None;
+        }
+        let root = norm.sqrt();
+        Some(Self { factor: charted.mapv_into(|entry| entry / root), penalty, chart, root })
+    }
+
+    fn scaled(&self, operator: Array2<f64>) -> Array2<f64> {
+        operator.mapv_into(|entry| entry * self.chart / self.root)
+    }
+
+    /// The derivative along an axis, from the operator's.
+    ///
+    /// With `B = D'/√c`, `A' = B − ½g·A` and `S' = A'ᵀA + AᵀA'`, where `g` makes `⟨S, S'⟩` zero.
+    pub(crate) fn slope(&self, operator: Array2<f64>) -> OperatorSlope {
+        let mut factor = self.scaled(operator);
+        let half = fast_atb(&self.factor, &factor);
+        let mut penalty = &half + &half.t();
+        let along = (&self.penalty * &penalty).sum();
+        penalty.scaled_add(-along, &self.penalty);
+        factor.scaled_add(-0.5 * along, &self.factor);
+        OperatorSlope { factor, penalty, along }
+    }
+
+    /// `∂²S` along two axes, which may be the same, from the operator's second derivative.
+    ///
+    /// The derivative of `A_a = B_a − ½g_a·A` along `b` is `B_ab − ½(g_a·A_b + g_b·A_a) − ½g·A`,
+    /// where `g` makes `⟨S, S_ab⟩ + ⟨S_a, S_b⟩` zero.
+    pub(crate) fn second(
+        &self,
+        a: &OperatorSlope,
+        b: &OperatorSlope,
+        operator: Array2<f64>,
+    ) -> Array2<f64> {
+        let mut factor = self.scaled(operator);
+        factor.scaled_add(-0.5 * a.along, &b.factor);
+        factor.scaled_add(-0.5 * b.along, &a.factor);
+        let half = fast_atb(&self.factor, &factor) + fast_atb(&a.factor, &b.factor);
+        let mut penalty = &half + &half.t();
+        let along = (&self.penalty * &penalty).sum() + (&a.penalty * &b.penalty).sum();
+        penalty.scaled_add(-along, &self.penalty);
+        penalty
     }
 }
 
@@ -1352,7 +1396,8 @@ impl MaternCrossPenaltyContext {
         } else {
             mat.clone()
         };
-        let mut padded = Array2::<f64>::zeros((row_dim, self.operators[0].d.ncols()));
+        let mut padded =
+            Array2::<f64>::zeros((row_dim, kernel.ncols() + usize::from(self.include_intercept)));
         padded.slice_mut(s![.., 0..kernel.ncols()]).assign(&kernel);
         padded
     }
@@ -1448,16 +1493,20 @@ impl MaternCrossPenaltyContext {
             (d2_cross_raw, p * d * d),
             (d3_cross_raw, p * n3),
         ];
-        let crosses: Vec<Array2<f64>> = self
+        Ok(self
             .operators
             .iter()
             .zip(&raw)
-            .map(|(operator, (d_cross, rows))| {
-                operator.cross_derivative(axis_a, axis_b, self.project_operator(d_cross, *rows))
+            .map(|(operator, (cross, rows))| {
+                let cross = self.project_operator(cross, *rows);
+                match operator {
+                    Some((operator, slopes)) => {
+                        operator.second(&slopes[axis_a], &slopes[axis_b], cross)
+                    }
+                    None => Array2::zeros((cross.ncols(), cross.ncols())),
+                }
             })
-            .collect();
-
-        active_operator_penalty_derivatives(&self.active_penalties, &crosses, "Matérn-aniso-cross")
+            .collect())
     }
 }
 
@@ -1739,61 +1788,38 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
     };
 
     let mut raw = vec![
-        (PenaltySource::OperatorMass, 1.0, 0.0, d0_raw, d0_raw_eta, d0_raw_eta2),
-        (PenaltySource::OperatorTension, 0.0, decay, d1_raw, d1_raw_eta, d1_raw_eta2),
-        (PenaltySource::OperatorStiffness, 0.0, 0.0, d2_raw, d2_raw_eta, d2_raw_eta2),
+        (1.0, d0_raw, d0_raw_eta, d0_raw_eta2),
+        (0.0, d1_raw, d1_raw_eta, d1_raw_eta2),
+        (0.0, d2_raw, d2_raw_eta, d2_raw_eta2),
     ];
     if n3 > 0 {
-        raw.push((PenaltySource::OperatorThirdOrder, 0.0, decay, d3_raw, d3_raw_eta, d3_raw_eta2));
+        raw.push((0.0, d3_raw, d3_raw_eta, d3_raw_eta2));
     }
-    // Per operator, and in each per axis: the first and second derivatives of `S/‖S‖_F`.
-    let mut derivatives: Vec<Vec<(Array2<f64>, Array2<f64>)>> = Vec::with_capacity(raw.len());
+    // One block an operator, also for one that is zero throughout: the caller picks the blocks of
+    // the penalties it kept by their place in the forward builder's list.
     let mut operators = Vec::with_capacity(raw.len());
-    let mut candidates = Vec::with_capacity(raw.len());
-    for (source, intercept, left_out, d_raw, d_raw_eta, d_raw_eta2) in raw {
-        let d = pad(d_raw, intercept);
-        candidates.push(collocation_operator_penalty_candidate(
-            &d,
-            source,
-            left_out,
-            "Matérn anisotropic operator penalty",
-        )?);
-        let chart = operator_chart_scale(d.iter().copied());
-        let d = d * chart;
-        // The raw Gram is the same for all axes.
-        let s = symmetrize(&fast_ata(&d));
-        let (mut d_eta, mut s_eta) = (Vec::with_capacity(dim), Vec::with_capacity(dim));
-        let mut per_axis = Vec::with_capacity(dim);
-        for (first_raw, second_raw) in d_raw_eta.into_iter().zip(d_raw_eta2) {
-            let first = pad(first_raw, 0.0) * chart;
-            let second = pad(second_raw, 0.0) * chart;
-            let (_, s_first, s_second) = gram_and_psi_derivatives_from_operator(&d, &first, &second);
-            let (_, normalized_first, normalized_second, _) =
-                normalize_penaltywith_psi_derivatives(&s, &s_first, &s_second);
-            per_axis.push((normalized_first, normalized_second));
-            d_eta.push(first);
-            s_eta.push(s_first);
+    let mut per_axis_results = vec![(Vec::new(), Vec::new()); dim];
+    for (intercept, d_raw, d_raw_eta, d_raw_eta2) in raw {
+        let operator = pad(d_raw, intercept);
+        let columns = operator.ncols();
+        let Some(operator) = NormalizedOperator::new(&operator) else {
+            for (first, second) in &mut per_axis_results {
+                first.push(Array2::zeros((columns, columns)));
+                second.push(Array2::zeros((columns, columns)));
+            }
+            operators.push(None);
+            continue;
+        };
+        let mut slopes = Vec::with_capacity(dim);
+        for ((slope, bend), (first, second)) in
+            d_raw_eta.into_iter().zip(d_raw_eta2).zip(&mut per_axis_results)
+        {
+            let slope = operator.slope(pad(slope, 0.0));
+            second.push(operator.second(&slope, &slope, pad(bend, 0.0)));
+            first.push(slope.penalty.clone());
+            slopes.push(slope);
         }
-        derivatives.push(per_axis);
-        operators.push(MaternCrossOperator {
-            chart,
-            d,
-            d_eta,
-            s,
-            s_eta,
-        });
-    }
-    let filtered = filter_penalty_candidates(candidates)?;
-
-    let mut per_axis_results = Vec::with_capacity(dim);
-    for a in 0..dim {
-        let (first_blocks, second_blocks): (Vec<_>, Vec<_>) =
-            derivatives.iter().map(|per_axis| per_axis[a].clone()).unzip();
-        let pen_first =
-            active_operator_penalty_derivatives(&filtered.active, &first_blocks, "Matérn-aniso")?;
-        let pen_second =
-            active_operator_penalty_derivatives(&filtered.active, &second_blocks, "Matérn-aniso")?;
-        per_axis_results.push((pen_first, pen_second));
+        operators.push(Some((operator, slopes)));
     }
 
     let cross_ctx = std::sync::Arc::new(MaternCrossPenaltyContext {
@@ -1802,14 +1828,14 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         length_scale,
         nu,
         coefficient_gauge,
-        active_penalties: filtered.active,
+        include_intercept,
         operators,
         third_rows,
         decay,
     });
     let cross_provider = AnisoPenaltyCrossProvider::new(move |a: usize, b: usize| {
         let (axis_a, axis_b) = if a < b { (a, b) } else { (b, a) };
-        if axis_a == axis_b || axis_b >= cross_ctx.operators[0].d_eta.len() {
+        if axis_a == axis_b || axis_b >= cross_ctx.aniso_log_scales.len() {
             return Ok(Vec::new());
         }
         cross_ctx.compute_pair(axis_a, axis_b)
@@ -2019,42 +2045,6 @@ pub(crate) fn collocation_operator_penalty_candidate(
         source,
         normalization_scale: norm / chart / chart * (-2.0 * decay).exp(),
     })
-}
-
-/// Select, for each surviving operator penalty, its derivative block out of the
-/// canonical `[mass, tension, stiffness]` blocks plus the third-order block when
-/// the kernel carries one.
-pub(crate) fn active_operator_penalty_derivatives(
-    penalties: &[ActivePenalty],
-    operator_derivatives: &[Array2<f64>],
-    label: &str,
-) -> Result<Vec<Array2<f64>>, BasisError> {
-    if !(3..=4).contains(&operator_derivatives.len()) {
-        crate::bail_invalid_basis!(
-            "{label} operator derivative path requires the 3 canonical penalties and at most \
-             a third-order one; found {}",
-            operator_derivatives.len()
-        );
-    }
-
-    penalties
-        .iter()
-        .map(|penalty| match &penalty.info.source {
-            PenaltySource::OperatorMass => Ok(operator_derivatives[0].clone()),
-            PenaltySource::OperatorTension => Ok(operator_derivatives[1].clone()),
-            PenaltySource::OperatorStiffness => Ok(operator_derivatives[2].clone()),
-            PenaltySource::OperatorThirdOrder => {
-                operator_derivatives.get(3).cloned().ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "{label} third-order operator penalty has no derivative block"
-                    ))
-                })
-            }
-            other => Err(BasisError::InvalidInput(format!(
-                "unexpected {label} penalty source in canonical operator path: {other:?}"
-            ))),
-        })
-        .collect()
 }
 
 pub(crate) fn frozen_spatial_identifiability_transform(
