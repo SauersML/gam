@@ -64,8 +64,8 @@ impl SurvivalMarginalSlopeFamily {
         beta_h: Option<&Array1<f64>>,
         beta_w: Option<&Array1<f64>>,
     ) -> Result<f64, String> {
-        let law = self.flex_law_grid(Some(row))?;
-        let (_, tail_a, _) = self.calibration_smaller_tail(law, a, b, beta_h, beta_w, true)?;
+        let law = CalibrationLaw::declared(self.flex_law_grid(Some(row))?);
+        let (_, tail_a, _) = self.flex_index(b, beta_h, beta_w)?.tail(law, a, -1.0)?;
         Ok(tail_a.abs())
     }
 
