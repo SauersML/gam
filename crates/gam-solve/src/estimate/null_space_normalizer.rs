@@ -117,7 +117,12 @@ pub fn null_space_normalizer_metadata(
     }
 }
 
-/// A basis for the raw null space of the summed realized penalty blocks.
+/// A basis for the raw directions that no realized penalty block touches.
+///
+/// The ridge of a linear term is its covariate's mean square, so blocks differ by the square of
+/// a unit. Each is divided by its largest entry before they are added, which leaves the common
+/// null space: in a plain sum, a covariate of size 1e8 puts every other penalty below the rank
+/// tolerance.
 fn penalty_null_basis(penalties: &[BlockwisePenalty], p: usize) -> Result<Array2<f64>, String> {
     let mut penalty = Array2::<f64>::zeros((p, p));
     for (idx, block) in penalties.iter().enumerate() {
@@ -135,9 +140,12 @@ fn penalty_null_basis(penalties: &[BlockwisePenalty], p: usize) -> Result<Array2
                 block.local.ncols()
             ));
         }
-        penalty
-            .slice_mut(s![range.clone(), range])
-            .scaled_add(1.0, &block.local);
+        let largest = block.local.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        if largest > 0.0 {
+            penalty
+                .slice_mut(s![range.clone(), range])
+                .scaled_add(largest.recip(), &block.local);
+        }
     }
     let (null_basis, _) = gam_linalg::faer_ndarray::rrqr_nullspace_basis(&penalty)
         .map_err(|err| format!("failed to compute penalty null-space basis: {err}"))?;
