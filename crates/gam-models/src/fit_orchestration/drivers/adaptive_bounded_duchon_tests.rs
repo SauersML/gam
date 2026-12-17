@@ -1099,9 +1099,7 @@ mod adaptive_bounded_duchon_tests {
                 let spec = TermCollectionSpec {
                     linear_terms: vec![LinearTermSpec {
                         name: "x".to_string(),
-                        feature_col: 0,
                         feature_cols: vec![0],
-                        categorical_levels: vec![],
                         double_penalty: false,
                         coefficient_geometry: LinearCoefficientGeometry::Bounded {
                             min: 0.0,
@@ -1125,14 +1123,12 @@ mod adaptive_bounded_duchon_tests {
                                     gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                                 nu: gam_terms::basis::MaternNu::FiveHalves,
                                 include_intercept: false,
-                                double_penalty: false,
                                 identifiability: MaternIdentifiability::CenterSumToZero,
                                 aniso_log_scales: None,
                             },
                             input_scale: None,
                         },
                         shape: ShapeConstraint::None.into(),
-                        joint_null_rotation: None,
                     }],
                     level: Default::default(),
                 };
@@ -1398,6 +1394,7 @@ mod adaptive_bounded_duchon_tests {
             jacobian_callback: None,
             stacked_design: None,
             stacked_offset: None,
+            linear_constraints: None,
         }];
         let states = vec![ParameterBlockState {
             beta: array![0.4, -0.2],

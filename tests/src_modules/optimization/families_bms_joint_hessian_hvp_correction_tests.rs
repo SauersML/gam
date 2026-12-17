@@ -846,7 +846,7 @@ fn bernoulli_flex_row_primary_hessian_cache_turns_at_its_memory_budget() {
         .build_row_primary_hessian_cache(&states, &cache)
         .expect("row Hessian cache");
     assert!(
-        built.is_some(),
+        !matches!(built, RowPrimaryEvalCache::Empty),
         "the production builder streamed at n={n} r={r} ({} B), so the Hv path re-lowers every row \
          on every pass; the plan for this shape says materialize",
         plan.bytes

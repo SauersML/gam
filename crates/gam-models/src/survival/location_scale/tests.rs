@@ -6310,17 +6310,25 @@ fn link_warp_knot_crossing_gap_2695(
             let states = states_at(beta_thr);
             let p = h_joint.nrows();
             let z = Array2::<f64>::eye(p);
-            gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_term(
+            let weight = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
                 h_joint.view(),
                 z.view(),
-                |direction: &Array1<f64>| {
-                    family.exact_newton_joint_hessian_directional_derivative_rescaled(
-                        &states, direction, 0.0,
-                    )
-                },
             )
-            .expect("joint Jeffreys gradient across the knot")
-            .1
+            .expect("joint Jeffreys plan across the knot")
+            .contracted_trace_weight();
+            (0..p)
+                .map(|k| {
+                    let moved = family
+                        .exact_newton_joint_hessian_directional_derivative_rescaled(
+                            &states,
+                            &z.column(k).to_owned(),
+                            0.0,
+                        )
+                        .expect("joint hessian derivative across the knot")
+                        .expect("the family exposes the derivative of its joint hessian");
+                    0.5 * (&weight * &moved).sum()
+                })
+                .collect()
         };
 
     let straddles = |h: f64| {
@@ -6381,13 +6389,12 @@ enum LinkWarpKnotReading {
 fn jeffreys_value_2695(h_joint: &Array2<f64>) -> f64 {
     let p = h_joint.nrows();
     let z = Array2::<f64>::eye(p);
-    gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_term(
+    gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
         h_joint.view(),
         z.view(),
-        |_: &Array1<f64>| Ok(None),
     )
     .expect("joint Jeffreys term at the crossing fixture")
-    .0
+    .value()
 }
 
 // The INDEPENDENT dense oracle `SurvivalLsJointNllProgram` is restored here
