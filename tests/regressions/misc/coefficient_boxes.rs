@@ -37,8 +37,9 @@ fn truncated(low: f64, high: f64) -> (f64, f64) {
 }
 
 /// The coefficient has the law of the fit without limits, restricted to them, and the fit
-/// reports its mean (#2705). Draws follow the same law and stay inside (#1507). What the limits
-/// take out of the fit is not counted as noise.
+/// reports its mean (#2705). Draws follow the same law and stay inside (#1507). What a limit
+/// keeps the slope from stays in the residuals, so it counts as noise, and the slope it holds is
+/// no degree of freedom.
 #[test]
 fn limits_truncate_the_law_of_the_free_fit_2705() {
     // An even grid, so the intercept does not move with the slope.
@@ -59,13 +60,17 @@ fn limits_truncate_the_law_of_the_free_fit_2705() {
         let model = fit_formula_to_payload(formula, &data, &config("gaussian")).expect("a fit");
         let model = FittedModel::from_payload(model);
         let fit = model.unified().expect("a standard fit");
-        let (mean, variance) = truncated(low, high);
+        let held = 0.0_f64.clamp(low, high);
+        let slopes = if held == 0.0 { 1.0 } else { 0.0 };
+        let wider = ((39.0 + held * held) / (40.0 - slopes)).sqrt();
+        let (mean, variance) = truncated(low / wider, high / wider);
+        let (mean, variance) = (mean * wider, variance * wider * wider);
         let reported = (fit.beta[1] - center) / error;
         assert!((reported - mean).abs() < 5e-3, "[{low}, {high}]: mean {reported}, not {mean}");
         let spread = fit.beta_covariance().expect("a covariance")[[1, 1]] / (error * error);
         assert!((spread - variance).abs() < 1e-2, "[{low}, {high}]: {spread}, not {variance}");
         let noise = fit.standard_deviation / free.standard_deviation;
-        assert!((noise - 1.0).abs() < 1e-9, "[{low}, {high}]: {noise} times the noise");
+        assert!((noise / wider - 1.0).abs() < 1e-9, "[{low}, {high}]: {noise} times, not {wider}");
         let deviance = free.deviance + (fit.beta[1] - center).powi(2) * square;
         let ratio = fit.deviance / deviance;
         assert!((ratio - 1.0).abs() < 1e-9, "[{low}, {high}]: {ratio} times the deviance");
@@ -81,6 +86,30 @@ fn limits_truncate_the_law_of_the_free_fit_2705() {
         let drawn = draws.sum() / draws.len() as f64;
         let off = (drawn - mean).abs() / (variance / sample.ess).sqrt();
         assert!(off < 5.0, "[{low}, {high}]: the draws have the mean {drawn}, not {mean}");
+    }
+}
+
+/// A covariate in base pairs has coefficients of about 1e-9. Five standard errors above its limit
+/// such a coefficient is free, and one that the data put three below it is on it, as in any other
+/// unit. The error of the slope is 0.05, and what is left of it on the limit has no more digits than
+/// a penalty without a limit gives it.
+#[test]
+fn the_units_of_a_covariate_do_not_decide_whether_its_limit_holds() {
+    let along: Vec<f64> = (0..40).map(|i| (3.0 * i as f64).sin()).collect();
+    for (slope, free) in [(0.25, true), (-0.15, false)] {
+        let noise = |i: usize| 0.3 * (1.7 * (i * i) as f64).sin();
+        let y: Vec<f64> = along.iter().enumerate().map(|(i, x)| 1.0 + slope * x + noise(i)).collect();
+        let [plain, large] = [1.0, 1e8].map(|unit| {
+            let x: Vec<f64> = along.iter().map(|x| unit * x).collect();
+            let fit = fit("linear(x, min=0)", &dataset(&[("x", &x), ("y", &y)])).fit;
+            let error = fit.beta_standard_errors_corrected().expect("corrected standard errors")[1];
+            let freedom = fit.edf_total().expect("the degrees of freedom");
+            [freedom, unit * fit.beta[1], unit * error]
+        });
+        assert_eq!(plain[0] > 1.5, free, "slope {slope}: {} degrees of freedom", plain[0]);
+        for (plain, large) in plain.into_iter().zip(large) {
+            assert!((large - plain).abs() < 1e-4, "slope {slope}: {large} in base pairs, not {plain}");
+        }
     }
 }
 
