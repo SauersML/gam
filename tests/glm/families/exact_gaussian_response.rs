@@ -56,6 +56,31 @@ fn a_constant_response_gives_a_complete_fit_2254() {
     }
 }
 
+/// The ridge of `x` is the mean square of `x`. Beside 1e16 the penalties of `s(z)` were rounding,
+/// so its directions counted as free.
+#[test]
+fn the_unit_of_a_covariate_does_not_change_the_fit_to_a_constant() {
+    let x = grid(120);
+    let z: Vec<f64> = (0..120).map(|i| (7 * i % 120) as f64 / 119.0).collect();
+    let fit = |unit: f64| {
+        let x: Vec<f64> = x.iter().map(|value| unit * value).collect();
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &[3.7; 120])]);
+        fit_standard("y ~ x + s(z, k=10)", &data, &config("gaussian")).fit
+    };
+    let traces = |fit: &UnifiedFitResult| {
+        fit.inference.as_ref().expect("an inference").penalty_block_trace.clone()
+    };
+    let plain = traces(&fit(1.0));
+    for unit in [1.0, 1e-8, 1e8] {
+        let fit = fit(unit);
+        let edf = fit.edf_total().expect("the degrees of freedom");
+        assert!((edf - 1.0).abs() <= 1e-9, "x in units of {unit:e}: {edf}");
+        for (trace, plain) in traces(&fit).iter().zip(&plain) {
+            assert!((trace - plain).abs() <= 1e-9, "x in units of {unit:e}: {trace}, not {plain}");
+        }
+    }
+}
+
 /// The dispersion is zero because the line holds each value, not because all are equal.
 #[test]
 fn a_response_on_a_line_has_no_dispersion_2254() {

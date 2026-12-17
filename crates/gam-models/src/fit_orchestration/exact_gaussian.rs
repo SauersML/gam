@@ -140,15 +140,8 @@ fn deterministic_gaussian_standard_fit(
         .map_err(|reason| raised_fit_failure(FailureCategory::Input, reason))?;
     let weights = request.weights.as_ref().clone();
     let xtwx = gam_linalg::faer_ndarray::fast_xt_diag_x(&x_dense, &weights);
-    let mut infinite_face_penalty = Array2::<f64>::zeros((p, p));
-    for (penalty_index, block) in design.penalties.iter().enumerate() {
-        let r = block.col_range.clone();
-        if penalty_faces[penalty_index] == DeterministicPenaltyFace::Infinite {
-            infinite_face_penalty
-                .slice_mut(ndarray::s![r.clone(), r])
-                .scaled_add(1.0, &block.local);
-        }
-    }
+    let (infinite_face_penalty, face_weights) =
+        joint_infinite_penalty(p, &design.penalties, &penalty_faces);
 
     // Infinite-face penalties are hard constraints and zero-face ones vanish; the
     // quotient geometry below approximates neither. The saved fit still needs finite
@@ -258,49 +251,30 @@ fn deterministic_gaussian_standard_fit(
                 .collect();
             (lambda, range_basis, null_basis, range_eigenvalues)
         };
-    // A saved λ must equal `checked_exp_log_strength(log λ)` bit for bit, and
-    // `exp(ln(x))` is not `x`, so λ is derived from its own logarithm (#2254).
-    let log_lambda_infinite = if has_infinite_face {
-        lambda_infinite.ln()
-    } else {
-        0.0
-    };
-    let lambda_infinite = if has_infinite_face {
-        gam_problem::checked_exp_log_strength(log_lambda_infinite).map_err(|error| {
+    // `lambda_infinite` belongs to `S_∞`, so penalty `k` has `lambda_infinite · w_k`. A saved λ must
+    // equal `checked_exp_log_strength(log λ)` bit for bit, and `exp(ln(x))` is not `x`, so λ is
+    // derived from its own logarithm (#2254).
+    let log_lambdas: Array1<f64> = penalty_faces
+        .iter()
+        .zip(&face_weights)
+        .map(|(face, weight)| match face {
+            DeterministicPenaltyFace::Infinite => lambda_infinite.ln() + weight.ln(),
+            DeterministicPenaltyFace::Zero => gam_problem::LOG_STRENGTH_MIN,
+        })
+        .collect();
+    let lambdas = gam_problem::checked_exp_log_strengths(log_lambdas.iter().copied())
+        .map(Array1::from_vec)
+        .map_err(|error| {
             raised_fit_failure(
                 FailureCategory::Numerical,
-                format!(
-                    "deterministic Gaussian shortcut produced a boundary precision outside the \
-                     log-strength domain: {error}"
-                ),
+                format!("deterministic Gaussian shortcut, strengths at the boundary: {error}"),
             )
-        })?
-    } else {
-        0.0
-    };
-    let log_lambda_zero = gam_problem::LOG_STRENGTH_MIN;
-    let lambda_zero = gam_problem::checked_exp_log_strength(log_lambda_zero).map_err(|error| {
-        raised_fit_failure(
-            FailureCategory::Invariant,
-            format!(
-                "deterministic Gaussian shortcut could not represent the zero-strength \
-                 boundary: {error}"
-            ),
-        )
-    })?;
-    let log_lambdas = Array1::from_iter(penalty_faces.iter().map(|face| match face {
-        DeterministicPenaltyFace::Infinite => log_lambda_infinite,
-        DeterministicPenaltyFace::Zero => log_lambda_zero,
-    }));
-    let lambdas = Array1::from_iter(penalty_faces.iter().map(|face| match face {
-        DeterministicPenaltyFace::Infinite => lambda_infinite,
-        DeterministicPenaltyFace::Zero => lambda_zero,
-    }));
+        })?;
 
     // Effective degrees of freedom come from the exact constrained influence
     // matrix `F = Z (Z'X'WX Z)⁻¹ Z'X'WX`, whose trace is `dim(Z)`. The joint
     // pseudoinverse of the infinite-face penalty allocates its removed rank
-    // across overlapping penalty blocks: `tr_k = tr(S_infinite⁺ S_k)`. Producing
+    // across overlapping penalty blocks: `tr_k = tr(S_∞⁺ w_k S_k)`. Producing
     // the WHOLE bundle here — not just the scalar total — keeps `edf_by_block`,
     // `penalty_block_trace`, and `coefficient_influence` descriptions of the same
     // mathematical boundary.
@@ -406,7 +380,7 @@ fn deterministic_gaussian_standard_fit(
                 })?;
                 block_ranks[kk] = root.nrows();
                 if penalty_faces[kk] == DeterministicPenaltyFace::Infinite {
-                    // tr(S_∞⁺S_k) = Σ_c r_cᵀ S_∞⁺ r_c over the root's modes. The
+                    // tr(S_∞⁺w_kS_k) = w_k Σ_c r_cᵀ S_∞⁺ r_c over the root's modes. The
                     // pseudoinverse reproduces the root's projection onto the
                     // joint range, so that projection is the right-hand side its
                     // residual is priced against.
@@ -415,7 +389,7 @@ fn deterministic_gaussian_standard_fit(
                     let projected = u.dot(&u.t().dot(&root_columns));
                     let solution = joint_penalty_pseudoinverse.dot(&root_columns);
                     let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
-                        1.0,
+                        face_weights[kk],
                         projected.view(),
                         solution.view(),
                         infinite_face_penalty.view(),
@@ -441,7 +415,7 @@ fn deterministic_gaussian_standard_fit(
             // publish a zero trace.
             //
             // The infinite-face traces add to the joint boundary rank exactly,
-            // `Σ_k tr(S_∞⁺S_k) = tr(S_∞⁺S_∞) = rank(S_∞)`. A computed sum away from
+            // `Σ_k tr(S_∞⁺w_kS_k) = tr(S_∞⁺S_∞) = rank(S_∞)`. A computed sum away from
             // that rank by more than the traces' bands means the pseudoinverse and
             // the penalties are not one operator. Normalizing the shares to the
             // rank used to hide that, so it refuses instead (#2901).
@@ -471,7 +445,7 @@ fn deterministic_gaussian_standard_fit(
                     ),
                 ));
             }
-            // #2901: `tr(S_∞⁺S_k) ≤ rank_k` holds because `S_k ⪯ S_∞`, whatever the
+            // #2901: `tr(S_∞⁺w_kS_k) ≤ rank_k` holds because `w_kS_k ⪯ S_∞`, whatever the
             // data, so every block is certified structurally.
             let rank_bounds = vec![
                 gam_solve::estimate::EdfRankBound::Certified(
@@ -1180,7 +1154,6 @@ fn exact_gaussian_boundary(
 
     let p = x.ncols();
     let mut penalty_faces = vec![DeterministicPenaltyFace::Zero; design.penalties.len()];
-    let mut infinite_face_penalty = Array2::<f64>::zeros((p, p));
     let mut restricted_certification = false;
     for (penalty_index, block) in design.penalties.iter().enumerate() {
         let r = block.col_range.clone();
@@ -1240,9 +1213,6 @@ fn exact_gaussian_boundary(
         restricted_certification |= reproduced_on_null_space;
         if annihilates || reproduced_on_null_space {
             penalty_faces[penalty_index] = DeterministicPenaltyFace::Infinite;
-            infinite_face_penalty
-                .slice_mut(ndarray::s![r.clone(), r])
-                .scaled_add(1.0, &block.local);
         }
     }
     // A face certified only by its restricted solve leaves β carrying the
@@ -1252,6 +1222,8 @@ fn exact_gaussian_boundary(
     // `null(S_infinite)`: uniqueness makes it the same coefficient in exact
     // arithmetic, and a joint solve that does not certify declines the route.
     let beta = if restricted_certification {
+        let (infinite_face_penalty, _) =
+            joint_infinite_penalty(p, &design.penalties, &penalty_faces);
         let (joint_null_basis, joint_rotation_radius) =
             embedded_penalty_null_basis(p, 0..p, &infinite_face_penalty).map_err(|reason| {
                 raised_fit_failure(
@@ -1280,6 +1252,29 @@ fn exact_gaussian_boundary(
         beta,
         penalty_faces,
     }))
+}
+
+/// `S_∞ = Σ_k w_k S_k` over the penalties on their infinite face, and every `w_k`.
+///
+/// Any positive weights forbid the same directions. One over the largest entry of `S_k` keeps the
+/// unit of a covariate out of the rank: the ridge of `x` is the mean square of `x`, and beside
+/// 1e16 the penalty of a smooth would be rounding.
+fn joint_infinite_penalty(
+    p: usize,
+    penalties: &[gam_terms::smooth::BlockwisePenalty],
+    faces: &[DeterministicPenaltyFace],
+) -> (Array2<f64>, Vec<f64>) {
+    let mut joint = Array2::<f64>::zeros((p, p));
+    let mut weights = vec![1.0; penalties.len()];
+    for ((block, face), weight) in penalties.iter().zip(faces).zip(&mut weights) {
+        let largest = block.local.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+        if *face == DeterministicPenaltyFace::Infinite && largest > 0.0 {
+            *weight = largest.recip();
+            let r = block.col_range.clone();
+            joint.slice_mut(ndarray::s![r.clone(), r]).scaled_add(*weight, &block.local);
+        }
+    }
+    (joint, weights)
 }
 
 /// Columns spanning `null(S)` for one block-local PSD penalty embedded in the
