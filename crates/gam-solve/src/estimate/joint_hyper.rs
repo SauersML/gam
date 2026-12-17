@@ -115,8 +115,12 @@ pub fn gaussian_identity_outer_response_conditioning(
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
         crate::bail_invalid_estim!("{}", message);
     }
-    let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
+    let mut specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
+    let conditioning = ParametricColumnConditioning::for_fit(
+        x,
+        &mut specs,
+        opts.fit.linear_constraints.as_ref(),
+    );
     let (cfg, _) = resolved_external_config(opts)?;
     let constraints =
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
@@ -176,7 +180,8 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         }
 
         let p = x.ncols();
-        let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
+        let mut specs: Vec<PenaltySpec> =
+            s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
         let mut frozen_penalty_ranks =
             gam_terms::construction::penalty_structural_ranks_at_rounding_band(&specs, p, context)?;
@@ -206,6 +211,11 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 }
             }
         }
+        let conditioning = ParametricColumnConditioning::for_fit(
+            x,
+            &mut specs,
+            opts.fit.linear_constraints.as_ref(),
+        );
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
@@ -214,7 +224,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 p,
                 context,
             )?;
-        let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
         let x_fit = conditioning.apply_to_design(x);
         let (mut config, _) = resolved_external_config(opts)?;
         // Every entry that builds a REML state certifies binomial separation up
@@ -347,8 +356,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             return Ok(hyper_dirs);
         }
 
-        let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
+        let mut specs: Vec<PenaltySpec> =
+            s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
+        self.conditioning.scale_penalties(&mut specs);
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
@@ -399,6 +410,44 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         Ok(self.conditioning.transform_linear_constraints_to_internal(Some(rows)))
     }
 
+    /// Put the derivatives of the penalties the conditioning scaled in the same scale.
+    fn condition_penalty_derivatives(&self, dir: &mut DirectionalHyperParam) {
+        let scales: Vec<(usize, f64)> = self
+            .conditioning
+            .penalized
+            .iter()
+            .map(|&column| (column, self.conditioning.scale_of(column)))
+            .collect();
+        if scales.is_empty() {
+            return;
+        }
+        let condition = move |components: &mut [crate::estimate::reml::PenaltyDerivativeComponent]| {
+            for component in components {
+                let mut matrix = component.matrix.scaled_materialize(1.0);
+                if scales.iter().all(|&(column, _)| matrix[[column, column]] == 0.0) {
+                    continue;
+                }
+                for &(column, scale) in &scales {
+                    matrix[[column, column]] /= scale * scale;
+                }
+                component.matrix = matrix.into();
+            }
+        };
+        condition(&mut dir.penalty_first_components);
+        for row in dir.penaltysecond_components.iter_mut().flatten().flatten() {
+            condition(row);
+        }
+        if let Some(given) = dir.penaltysecond_component_provider.take() {
+            dir.penaltysecond_component_provider = Some(Arc::new(move |other| {
+                let mut components = given(other)?;
+                if let Some(components) = components.as_mut() {
+                    condition(components);
+                }
+                Ok(components)
+            }));
+        }
+    }
+
     /// Carry each direction's design derivatives into the conditioned frame the
     /// inner solve works in.
     ///
@@ -422,6 +471,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             })
         }) == Some(true);
         for dir in hyper_dirs.iter_mut() {
+            self.condition_penalty_derivatives(dir);
             let first_in_frame = keep_implicit_first
                 && dir.x_tau_original.column_support().is_some_and(|support| {
                     self.conditioning.leaves_matrix_supported_on(&support)
@@ -542,8 +592,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         }
 
         let p = x.ncols();
-        let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
+        let mut specs: Vec<PenaltySpec> =
+            s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
+        self.conditioning.scale_penalties(&mut specs);
         let (canonical, active_nullspace_dims) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,

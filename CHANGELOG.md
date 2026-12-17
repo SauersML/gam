@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A bound on a slope holds in any unit of its covariate.** A fit with `linear(x, min=...)` or with
+  linear constraints of its own took a penalized column as it was given. On a covariate of size 1e8,
+  such as a position in base pairs, its criterion could not be computed to the end and the fit was
+  refused. The column and its penalty are now scaled for the solve. Fits without constraints do not
+  change.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule

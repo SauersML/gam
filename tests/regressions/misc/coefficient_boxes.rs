@@ -113,6 +113,25 @@ fn the_units_of_a_covariate_do_not_decide_whether_its_limit_holds() {
     }
 }
 
+/// The same beside a surface, whose length scale is searched on other designs than the first.
+#[test]
+fn the_units_of_a_bounded_covariate_leave_the_surface_beside_it_alone() {
+    let mut rng = TestRng::new(0x5EED_4567);
+    let [x, z, w] = [(); 3].map(|()| (0..90).map(|_| rng.normal()).collect::<Vec<f64>>());
+    let y: Vec<f64> = (0..90)
+        .map(|i| 1.0 + 0.3 * x[i] + (1.5 * z[i]).sin() * w[i] + 0.2 * rng.normal())
+        .collect();
+    let [plain, large] = [1.0, 1e8].map(|unit| {
+        let x: Vec<f64> = x.iter().map(|x| unit * x).collect();
+        let data = dataset(&[("x", &x), ("z", &z), ("w", &w), ("y", &y)]);
+        let fit = fit("linear(x, min=0) + matern(z, w)", &data).fit;
+        let freedom = fit.edf_total().expect("the degrees of freedom");
+        [unit * fit.beta[1], freedom, fit.reml_score.expect("the criterion")]
+    });
+    let gaps = plain.into_iter().zip(large).map(|(plain, large)| (large - plain).abs());
+    assert!(gaps.into_iter().all(|gap| gap < 1e-3), "{large:?} in large units, not {plain:?}");
+}
+
 /// With a penalty and an active limit the fit panicked (#360).
 #[test]
 fn a_penalized_coefficient_can_be_at_its_limit_360() {
