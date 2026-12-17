@@ -158,7 +158,8 @@ fn a_fit_of_one_or_two_events_adds_up() {
 /// mean and a band; its rate has neither, and every other row keeps its own.
 #[test]
 fn a_row_that_is_hardly_known_does_not_touch_the_others() {
-    for (family, width) in [("binomial", 3.0), ("binomial", 40.0), ("poisson", 3.0), ("poisson", 40.0)] {
+    let families = ["binomial", "binomial(cloglog)", "binomial(loglog)", "poisson"];
+    for (family, width) in families.into_iter().flat_map(|family| [(family, 3.0), (family, 40.0)]) {
         let model = fitted(family, 300, &[40, 130, 170, 220, 285]).expect("a fit");
         let known = predicted(&model).expect("every row has a mean");
         assert!(known.mean.iter().all(|mean| mean.is_finite()), "{family}");
@@ -173,7 +174,7 @@ fn a_row_that_is_hardly_known_does_not_touch_the_others() {
         for values in [&found.mean, &band.standard_error, &band.lower, &band.upper] {
             let value = values[far];
             let known = (0.0..=1.0).contains(&value);
-            assert!(if family == "binomial" { known } else { value.is_nan() }, "{family}: {value}");
+            assert!(if family == "poisson" { value.is_nan() } else { known }, "{family}: {value}");
         }
         for (values, wanted) in [
             (&found.mean, &known.mean),

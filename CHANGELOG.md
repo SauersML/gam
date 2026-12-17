@@ -32,7 +32,7 @@
 - **One row the data say little about no longer stops a prediction.** A model with a link such as
   logit or log refused every prediction as soon as the linear predictor of one training row had a
   posterior standard deviation above 8, as in a group without events. Every row is now predicted,
-  except under log, log-log and complementary log-log links. There a row above 2 has no posterior mean
+  except under a log link. There a row above 2 has no posterior mean
   and no band: they are NaN, `mean_plugin` and the linear predictor stay, and every other row is
   predicted. Python warns with `GamInferenceWarning` and keeps the reason in the table's
   `missing_mean_note`; `gam predict` prints it as a note. Against exact posteriors of simulated groups,
