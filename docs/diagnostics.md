@@ -89,6 +89,9 @@ finite score exists then. It is also `None` for a fit with a `shape=`, a range o
 slope or an increasing link: the score leaves out what the constraint rules out, so
 it can't be compared with another model's. `compare_models` works for those fits.
 
+Survival fits have no `reml_score` either. `summary.reml_score_unavailable` gives the
+reason, and `summary.raw_reml_score` holds the criterion that chose the smoothing.
+
 `summary().convergence` describes the optimizer. It says nothing about whether
 the family or the formula is right.
 
