@@ -531,6 +531,12 @@ pub(crate) fn fit_standard_model(
     // The search over the sizes of a basis reads the evidence only.
     if !request.options.evidence_only {
         record_working_model(&mut fitted.fit, &fitted.design, request.offset.view());
+        // A weight that counts rows gives the tests of those rows.
+        if request.family.prior_weights_are_frequencies()
+            && let Some(working) = fitted.fit.artifacts.working_model.as_mut()
+        {
+            working.rows = request.weights.sum().round() as usize;
+        }
     }
     let mut result = StandardFitResult {
         saved_link_state: fitted.fit.fitted_link.clone(),

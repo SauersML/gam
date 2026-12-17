@@ -407,7 +407,8 @@ pub struct WorkingModel {
     /// `Σ_i u_i²/W_F,i`, each term of null mean `φ` in the units of `G`. See the
     /// module docs for why the weight is the expected one.
     pub weighted_norm: f64,
-    /// `n⁺`, the rows with `W_F,i > 0`.
+    /// `n⁺`, the rows with `W_F,i > 0`. Where the family reads prior weights as counts of rows, it is
+    /// their sum.
     pub rows: usize,
     /// `Xᵀdiag(u²)X/φ` for a fit whose weights are not inverse variances; `None`
     /// under a likelihood, where it is `G`.
