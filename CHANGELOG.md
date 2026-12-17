@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A survival prediction long before the first event no longer fails on its accuracy.** There the
+  baseline is a straight line in log time, and nearly all of the uncertainty comes from the rare
+  baselines that are almost flat. The average met too few of them, however many points it took, and
+  was refused with "did not certify". Such a cell is now integrated exactly along its own log
+  cumulative hazard at every point. The accuracy asked for is the same.
+
 - **A survival prediction long before the first event is no longer refused as a rising curve.** The
   fit keeps the baseline from falling. Where no such bound was near, the prediction ignored them and
   averaged over a plain normal law. Far outside the data the average can hang on just the curves that

@@ -19,6 +19,7 @@
 //! and certifies it on the spread of its replicate lattices.
 
 use super::*;
+use crate::coefficient_law::CutGaussian;
 use gam_solve::constrained_posterior::{
     CoefficientBounds, ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry,
     ConstrainedPosteriorJointRule,
@@ -40,6 +41,8 @@ const ORTHANT_REMOVED_VARIANCE_SLACK: f64 = 1e-2;
 pub(crate) struct TruncatedCoefficientDraws {
     /// `β_unc`, the centre of the ambient Gaussian. The reported coefficient vector is `E_π[β]`.
     center: Array1<f64>,
+    /// `Σ`, the covariance of the ambient Gaussian.
+    ambient: Array2<f64>,
     /// `T G`, the raw displacement per unit of `u − E_untrunc[u]`.
     lift: Array2<f64>,
     /// `E_untrunc[u] = Aβ_unc − b` on the retained rows.
@@ -93,6 +96,15 @@ impl FitCone {
 }
 
 impl TruncatedCoefficientDraws {
+    /// The ambient Gaussian and the cone that cuts it, in raw coordinates.
+    pub(crate) fn cut_gaussian(&self) -> CutGaussian<'_> {
+        CutGaussian {
+            center: &self.center,
+            covariance: &self.ambient,
+            constraints: self.cone.rows(),
+        }
+    }
+
     /// The joint rule the draws are served on.
     pub(crate) fn rule(&self) -> &ConstrainedPosteriorJointRule {
         &self.rule
@@ -203,6 +215,7 @@ fn raw_cone(fit: &UnifiedFitResult) -> Result<LinearInequalityConstraints, Strin
 /// The truncated law before its residual covariance is factored.
 struct TruncatedLawPieces {
     center: Array1<f64>,
+    ambient: Array2<f64>,
     lift: Array2<f64>,
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
@@ -225,6 +238,7 @@ impl TruncatedLawPieces {
         )?;
         Ok(TruncatedCoefficientDraws {
             center: self.center,
+            ambient: self.ambient,
             lift: self.lift,
             normal_center: self.normal_center,
             rule,
@@ -387,6 +401,7 @@ impl<'a> ConeFrame<'a> {
 
         Ok(TruncatedLawPieces {
             center: self.center.clone(),
+            ambient,
             lift,
             normal_center,
             normal_covariance,

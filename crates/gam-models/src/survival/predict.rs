@@ -324,7 +324,7 @@ impl PosteriorMoment {
 
     /// A unit-weight law with the given mean and (centred, non-negative)
     /// variance, as a closed-form producer reports it.
-    fn from_mean_variance(mean: f64, variance: f64) -> Self {
+    pub(crate) fn from_mean_variance(mean: f64, variance: f64) -> Self {
         Self {
             weight: 1.0,
             mean,

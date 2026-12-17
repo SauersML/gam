@@ -33,6 +33,9 @@ use crate::survival::location_scale::{
 };
 use crate::survival::predict::PosteriorMoment;
 
+mod index_line;
+pub(crate) use index_line::{CutGaussian, HazardLine};
+
 /// The accuracy every integrated functional is certified to, as a fraction of its own posterior
 /// standard deviation: the replicate standard error of its mean and of its standard deviation. For
 /// the standard deviation of a probability in its tail see [`FunctionalScale::Bounded`].
@@ -249,6 +252,20 @@ impl CoefficientLaw {
         })
     }
 
+    /// The Gaussian that this law is inside the fit's constraints. `None` for a law without
+    /// constraints or of another shape.
+    pub(crate) fn cut_gaussian(&self) -> Option<CutGaussian<'_>> {
+        match &self.shape {
+            Shape::Normal { center, cone: Some(cone), .. } => Some(CutGaussian {
+                center,
+                covariance: &self.covariance,
+                constraints: cone.rows(),
+            }),
+            Shape::Truncated(draws) => Some(draws.cut_gaussian()),
+            _ => None,
+        }
+    }
+
     fn replicates(&self) -> usize {
         self.shape.rule().replicates()
     }
@@ -303,6 +320,21 @@ impl CoefficientLaw {
         tables: &(dyn Fn(ArrayView2<'_, f64>) -> Result<T, String> + Sync),
         evaluate: &(dyn Fn(&T, usize, usize, &mut [f64]) + Sync),
     ) -> Result<Vec<IntegratedRow>, String> {
+        self.integrate_along(rows, functionals, tables, &|tables: &T, node, row, values, _| {
+            evaluate(tables, node, row, values);
+        })
+    }
+
+    /// [`Self::integrate`] with an `evaluate` that may also give the exact moments of a functional
+    /// over a set of coefficients that the node stands for ([`NodeLaws`]). They take the place of its
+    /// value in the posterior moments; a band is of the values.
+    pub(crate) fn integrate_along<T: Send + Sync>(
+        &self,
+        rows: usize,
+        functionals: &Functionals,
+        tables: &(dyn Fn(ArrayView2<'_, f64>) -> Result<T, String> + Sync),
+        evaluate: &(dyn Fn(&T, usize, usize, &mut [f64], &mut NodeLaws) + Sync),
+    ) -> Result<Vec<IntegratedRow>, String> {
         let mut groups = functionals.banded.chunks(NODE_CHUNK_FUNCTIONALS.div_ceil(rows.max(1)));
         let mut out = self.integrate_group(
             rows,
@@ -321,7 +353,8 @@ impl CoefficientLaw {
         Ok(out)
     }
 
-    /// [`Self::integrate`] with the bands of `banded` alone, and the moments only `with_moments`.
+    /// [`Self::integrate_along`] with the bands of `banded` alone, and the moments only
+    /// `with_moments`.
     fn integrate_group<T: Send + Sync>(
         &self,
         rows: usize,
@@ -329,7 +362,7 @@ impl CoefficientLaw {
         with_moments: bool,
         banded: &[usize],
         tables: &(dyn Fn(ArrayView2<'_, f64>) -> Result<T, String> + Sync),
-        evaluate: &(dyn Fn(&T, usize, usize, &mut [f64]) + Sync),
+        evaluate: &(dyn Fn(&T, usize, usize, &mut [f64], &mut NodeLaws) + Sync),
     ) -> Result<Vec<IntegratedRow>, String> {
         let width = functionals.scales.len();
         let replicates = self.replicates();
@@ -409,8 +442,8 @@ impl CoefficientLaw {
                             .par_iter()
                             .zip(weighted.par_iter())
                             .map(|(table, (_, _, weight))| {
-                                BlockSums::of(pending, width, banded, weight, |node, values| {
-                                    evaluate(table, node, row, values)
+                                BlockSums::of(pending, width, banded, weight, |node, values, laws| {
+                                    evaluate(table, node, row, values, laws);
                                 })
                             })
                             .collect();
@@ -497,7 +530,8 @@ pub(crate) enum FunctionalScale {
     /// largest spread a probability with its mean `m` can have, `sqrt(m(1 − m))`. That makes it
     /// right as a probability and not relative to itself: where no node reaches the coefficients
     /// that carry the tail, its mean and deviation come out too small. A surface of a normal law
-    /// that reads a few projections is integrated over those instead, tail included.
+    /// that reads a few projections is integrated over those instead, tail included, and one of a
+    /// constrained law that reads a single one along it ([`HazardLine`]).
     Bounded,
     /// Only its mean is certified, against its standard deviation: an unbounded functional, such
     /// as a hazard, can have a tail so heavy that the replicate spread of its standard deviation
@@ -526,6 +560,37 @@ pub(crate) struct IntegratedRow {
     pub(crate) bands: Vec<(f64, f64)>,
 }
 
+/// The exact moments of functionals over a set of coefficients that one node stands for, such as the
+/// line of a [`HazardLine`].
+///
+/// They leave every posterior moment what it is as long as the set and its moments are the same from
+/// whichever of its nodes they are taken.
+pub(crate) struct NodeLaws {
+    /// Per functional, whether its moments are still wanted.
+    wanted: Vec<bool>,
+    laws: Vec<Option<PosteriorMoment>>,
+}
+
+impl NodeLaws {
+    fn new(functionals: &[usize], width: usize) -> Self {
+        let mut wanted = vec![false; width];
+        for &functional in functionals {
+            wanted[functional] = true;
+        }
+        Self { wanted, laws: vec![None; width] }
+    }
+
+    pub(crate) fn wants(&self, functional: usize) -> bool {
+        self.wanted[functional]
+    }
+
+    pub(crate) fn give(&mut self, functional: usize, law: PosteriorMoment) {
+        if self.wanted[functional] {
+            self.laws[functional] = Some(law);
+        }
+    }
+}
+
 /// What a row still needs, over one block of nodes.
 struct BlockSums {
     /// One per entry of [`RowState::pending_moments`].
@@ -540,17 +605,20 @@ impl BlockSums {
         width: usize,
         banded: &[usize],
         weights: &[f64],
-        evaluate: impl Fn(usize, &mut [f64]),
+        evaluate: impl Fn(usize, &mut [f64], &mut NodeLaws),
     ) -> Self {
         let mut sums = Self {
             moments: vec![PosteriorMoment::EMPTY; row.pending_moments.len()],
             values: vec![Vec::with_capacity(weights.len()); row.pending_bands.len()],
         };
         let mut values = vec![0.0_f64; width];
+        let mut laws = NodeLaws::new(&row.pending_moments, width);
         for (node, &weight) in weights.iter().enumerate() {
-            evaluate(node, &mut values);
+            evaluate(node, &mut values, &mut laws);
             for (moment, &functional) in sums.moments.iter_mut().zip(&row.pending_moments) {
-                moment.merge(weight, PosteriorMoment::point(values[functional]));
+                let law = laws.laws[functional].take();
+                let at_node = || PosteriorMoment::point(values[functional]);
+                moment.merge(weight, law.unwrap_or_else(at_node));
             }
             for (kept, &band) in sums.values.iter_mut().zip(&row.pending_bands) {
                 kept.push(values[banded[band]]);
@@ -915,6 +983,83 @@ mod tests {
             if stays {
                 assert!((closed - exact).abs() <= 1e-3 * exact, "{closed:e} against {exact:e}");
             }
+        }
+    }
+
+    /// Far before the first event a baseline that is linear in `log t` owes nearly all of the spread
+    /// of `1 − S` to the rare coefficients whose slope is almost zero. With `w = c − x·b`, `b ≥ 0`, the
+    /// nodes integrate it along their lines, and the survival and the event density `b·e^w·S` have
+    /// the mean and the deviation of the direct double sum over `c` and `log b`.
+    #[test]
+    fn a_survival_far_before_the_data_has_the_spread_of_its_rare_flat_baselines() {
+        let (center, sds) = (array![-0.5, 1.2], [0.3_f64, 0.6]);
+        let cone = LinearInequalityConstraints { a: array![[0.0, 1.0]], b: array![0.0] };
+        let law = constrained_normal_law(
+            center.clone(),
+            array![[sds[0].powi(2), 0.0], [0.0, sds[1].powi(2)]],
+            Some(FitCone::new(cone)),
+        );
+        for x in [14.0_f64, 300.0] {
+            let (index, rate) = (array![1.0, -x], array![0.0, 1.0]);
+            let gaussian = law.cut_gaussian().expect("a constrained law");
+            let line = HazardLine::new(gaussian, index.view(), 0.0, rate.view(), true)
+                .expect("an index with a spread");
+            let row = law
+                .integrate_along(
+                    1,
+                    &Functionals {
+                        scales: vec![FunctionalScale::Bounded, FunctionalScale::Unbounded],
+                        banded: Vec::new(),
+                        level: 0.9,
+                        sums: Vec::new(),
+                    },
+                    &|nodes| Ok(nodes.to_owned()),
+                    &|nodes: &Array2<f64>, node, _, values, laws| {
+                        let slope = nodes[[node, 1]];
+                        let w = nodes[[node, 0]] - x * slope;
+                        values[0] = (-w.exp()).exp();
+                        values[1] = slope * w.exp() * values[0];
+                        let moments = line.moments(w, slope, array![slope].view());
+                        for (functional, moment) in moments.into_iter().flatten().enumerate() {
+                            laws.give(functional, moment);
+                        }
+                    },
+                )
+                .expect("certified")
+                .remove(0);
+            let mut sums = [0.0_f64; 4];
+            for i in 0..3_000 {
+                let b = (-25.0 + 27.0 * (f64::from(i) + 0.5) / 3_000.0).exp();
+                let slope_mass = b * (-0.5 * ((b - center[1]) / sds[1]).powi(2)).exp();
+                for j in 0..200 {
+                    let z = -8.0 + 16.0 * (f64::from(j) + 0.5) / 200.0;
+                    let hazard = (center[0] + sds[0] * z - x * b).exp();
+                    let (gone, density) = (-(-hazard).exp_m1(), b * hazard * (-hazard).exp());
+                    let mass = slope_mass * (-0.5 * z * z).exp();
+                    for (sum, value) in sums.iter_mut().zip([1.0, gone, gone * gone, density]) {
+                        *sum += mass * value;
+                    }
+                }
+            }
+            let [gone, gone_squared, density] = [1_usize, 2, 3].map(|at| sums[at] / sums[0]);
+            let deviation = (gone_squared - gone * gone).sqrt();
+            let [survival, event] = [row.moments[0], row.moments[1]];
+            let slack = 4.0 * RELATIVE_ACCURACY;
+            assert!(
+                (1.0 - survival.mean() - gone).abs() <= slack * deviation,
+                "x = {x}: 1 − S {:e} against {gone:e}",
+                1.0 - survival.mean()
+            );
+            assert!(
+                (survival.variance().sqrt() - deviation).abs() <= slack * deviation,
+                "x = {x}: deviation {:e} against {deviation:e}",
+                survival.variance().sqrt()
+            );
+            assert!(
+                (event.mean() - density).abs() <= slack * event.variance().sqrt(),
+                "x = {x}: density {:e} against {density:e}",
+                event.mean()
+            );
         }
     }
 
