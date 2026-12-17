@@ -4865,12 +4865,16 @@ mod refit_seed_2902_tests {
             level: Default::default(),
         };
         let design = build_term_collection_design(data.view(), &spec).expect("a Matérn design");
+        // Every penalty has a start of its own, so none can take another's unnoticed.
+        let own = |place: usize| 1.0 / (place + 1) as f64;
         let strengths: Vec<f64> = design
             .penaltyinfo
             .iter()
-            .map(|block| 1.0 - block.penalty.normalization_scale.ln())
+            .enumerate()
+            .map(|(place, block)| own(place) - block.penalty.normalization_scale.ln())
             .collect();
         assert!(strengths.contains(&f64::INFINITY), "a scale must be zero here: {strengths:?}");
+        assert!(strengths.iter().any(|value| value.is_finite()), "none is known: {strengths:?}");
         let start_of = |start_log_strengths: Option<Vec<f64>>| {
             let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
             let sink = Arc::clone(&seen);
@@ -4899,13 +4903,14 @@ mod refit_seed_2902_tests {
                 .lock().expect("the observer sink lock is not poisoned")
                 .take()
                 .expect("the outer search entered a seed");
-            (layout.seed.to_vec(), fitted.is_ok())
+            (layout.native_seed.to_vec(), fitted.is_ok())
         };
         let ((cold, cold_ends), (carried, ends)) = (start_of(None), start_of(Some(strengths.clone())));
-        assert_eq!(ends, cold_ends);
-        for ((carried, cold), strength) in carried.iter().zip(&cold).zip(&strengths) {
-            let expected = if strength.is_finite() { 1.0 } else { *cold };
-            assert!((carried - expected).abs() < 1e-9, "{carried} instead of {expected}");
+        assert_eq!((ends, carried.len()), (cold_ends, strengths.len()));
+        for (place, strength) in strengths.iter().enumerate() {
+            let expected = if strength.is_finite() { own(place) } else { cold[place] };
+            let start = carried[place];
+            assert!((start - expected).abs() < 1e-9, "{place}: {start} instead of {expected}");
         }
     }
 
