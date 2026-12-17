@@ -410,6 +410,19 @@
   rare among those, and a better band for it needs another prior. Where there is nothing to find, the
   band is wider than it need be: with no effect at all it covers about 99 % instead of 96 %.
 
+  Bands are wider than before in general. In 200 simulated tables each of a Gaussian, a binary and a
+  count response with three smooths (200, 400 and 200 rows), the 95 % band covered, and was wider by:
+
+  | Truth | Gaussian | binary | counts | wider by |
+  |---|---|---|---|---|
+  | the mean | 96.0 → 97.6 % | 95.2 → 96.7 % | 95.5 → 97.4 % | 9 to 10 % |
+  | a clear wave | 96.6 → 97.3 % | 97.6 → 98.1 % | 96.8 → 97.2 % | 2 to 3 % |
+  | a weak wave | 92.8 → 94.2 % | 90.4 → 92.6 % | 91.7 → 94.4 % | 8 to 10 % |
+  | no effect | 98.5 → 99.7 % | 99.4 → 99.8 % | 99.0 → 99.7 % | 87 to 101 % |
+
+  So the band of the mean and of a clear wave is a little too wide, that of a term without an effect
+  about twice as wide as before, and that of a weak wave still a little short.
+
 - **One smoothing-corrected covariance for constrained and free fits, truncated once to the
   constraints** (gam#3229). A constrained fit published the average of its truncated laws at two
   smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
