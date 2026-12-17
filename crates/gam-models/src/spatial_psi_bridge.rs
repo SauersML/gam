@@ -462,7 +462,7 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 .zip(
                     info.s_psi_components_local
                         .into_iter()
-                        .map(|local| embed_penalty(&local)),
+                        .map(|local| embed_penalty(&local.matrix)),
                 )
                 .collect();
             s_components.extend(std::mem::take(&mut owned.first[psi_idx]));

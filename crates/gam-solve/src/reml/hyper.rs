@@ -489,6 +489,18 @@ impl<'a> RemlState<'a> {
                 a -= op.value_slope(along);
                 g -= &op.score_slope(along);
             }
+            // `tr(S⁺S_τ)`, penalty by penalty: `W` with `WWᵀ = S⁺` is large where `S` is small.
+            let ld_s: f64 = if geometry.pld.rank() == 0 {
+                0.0
+            } else {
+                dir.penalty_first_components()
+                    .iter()
+                    .map(|component| {
+                        lambdas[component.penalty_index]
+                            * component.matrix.trace_within(&geometry.pld.w_factor)
+                    })
+                    .sum()
+            };
             coords.push(HyperCoord {
                 a,
                 g,
@@ -499,7 +511,7 @@ impl<'a> RemlState<'a> {
                     curvature: direction.c_eta_tau.clone(),
                     dense: Some(Arc::clone(&direction.s_tau)),
                 })),
-                ld_s: geometry.pld.tau_gradient_component(&direction.s_tau),
+                ld_s,
                 b_depends_on_beta: !is_gaussian_identity,
                 is_penalty_like: dir.is_penalty_like,
             });
