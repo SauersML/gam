@@ -51,7 +51,19 @@ pub enum AdaptiveResolution {
 }
 
 impl AdaptiveResolution {
-    fn scalar(&self) -> Option<usize> {
+    /// `self` with its one number at most `most`. A tensor's intervals stay as they are.
+    pub fn at_most(self, most: usize) -> Self {
+        match self {
+            Self::Centers(v) => Self::Centers(v.min(most)),
+            Self::InternalKnots(v) => Self::InternalKnots(v.min(most)),
+            Self::PeriodicBasis(v) => Self::PeriodicBasis(v.min(most)),
+            Self::HarmonicDegree(v) => Self::HarmonicDegree(v.min(most)),
+            Self::TensorIntervals(_) => self,
+        }
+    }
+
+    /// The one number of a resolution that is no tensor's.
+    pub fn scalar(&self) -> Option<usize> {
         match self {
             Self::Centers(v)
             | Self::InternalKnots(v)
