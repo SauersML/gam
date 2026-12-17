@@ -126,7 +126,25 @@ impl QuadraticFit<'_> {
     /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`. The
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
-    pub fn smoothing_correction(
+    ///
+    /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
+    /// first-order correction and names that method, and the log has the reason.
+    pub fn averaged_correction(
+        &self,
+        inverse: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+    ) -> Option<Array2<f64>> {
+        self.smoothing_correction(inverse, rho_covariance)
+            .map_err(|reason| {
+                log::warn!(
+                    "The covariance has the first-order correction for the smoothing parameters, \
+                     because the average over them failed: {reason}"
+                );
+            })
+            .ok()
+    }
+
+    fn smoothing_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,
@@ -266,6 +284,9 @@ impl QuadraticFit<'_> {
             let squared = d * d;
             let denominators = own.denominators(squared);
             let excess = squared / (&own.held * &denominators);
+            // The distance from the fit. In a fit without noise the coefficients are so many
+            // standard deviations from zero that the difference of two of them is all rounding.
+            let moved = (squared - fit_squared) / (&denominators * &fit_denominators);
             let penalized = penalized(&denominators);
             let (misfit, noise) = match self.noise {
                 NoiseVariance::Known(noise) => (penalized / (2.0 * noise), noise),
@@ -285,7 +306,7 @@ impl QuadraticFit<'_> {
                 - shared.denominators(squared).mapv(f64::ln).sum();
             LinePoint {
                 cost: misfit + 0.5 * volume - density.ln(),
-                mean: &excess * &pull,
+                mean: moved * &pull,
                 variance: excess * noise,
                 carried: noise,
             }
@@ -300,7 +321,7 @@ impl QuadraticFit<'_> {
             within.scaled_add(node.weight, &node.point.variance);
         }
         Ok(Some(StrengthAverage {
-            shift: directions.dot(&(&average.mean - &(&fitted * &pull))),
+            shift: directions.dot(&average.mean),
             noise,
             directions,
             images: forces / (&own.held * &fitted),

@@ -2361,7 +2361,7 @@ pub(crate) fn smoothing_corrected(
 
     // `V_θ = Var(ρ | ψ) + Var(ψ, with ρ following)`. The average takes the place of the first.
     let mut rho_covariance = theta_covariance.slice(s![..count, ..count]).to_owned();
-    let mut correction = Array2::<f64>::zeros((p, p));
+    let mut own = Array2::<f64>::zeros((p, p));
     if dimension > count {
         let columns = theta_covariance.slice(s![.., count..]);
         let (variances, axes) = columns
@@ -2378,17 +2378,30 @@ pub(crate) fn smoothing_corrected(
         let following = deviations.slice(s![..count, ..]);
         rho_covariance -= &following.dot(&following.t());
         let shifts = slopes.dot(&deviations);
-        correction = shifts.dot(&shifts.t());
+        own = shifts.dot(&shifts.t());
     }
-    correction += &QuadraticFit {
+    let averaged = QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,
         strengths: &strengths,
         noise: NoiseVariance::Known(1.0),
     }
-    .smoothing_correction(&ambient, &rho_covariance)
-    .map_err(CustomFamilyError::trial_point)?;
+    .averaged_correction(&ambient, &rho_covariance);
+    let (mut correction, method, first_order) = match averaged {
+        Some(averaged) if count > 0 => (
+            own + &averaged,
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count },
+            Some(first_order),
+        ),
+        _ => {
+            let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                active_rank: inverted.root.ncols(),
+                rho_dimension: dimension,
+            };
+            (first_order, method, None)
+        }
+    };
     symmetrize_dense_in_place(&mut correction);
 
     let truncated = match posterior {
@@ -2397,16 +2410,6 @@ pub(crate) fn smoothing_corrected(
             .and_then(|slope| posterior.smoothing_corrected(&ambient, &correction, &slope))
             .and_then(|(ambient, law)| law.covariance(&ambient)),
         None => Ok(ambient + &correction),
-    };
-    let (method, first_order) = if count == 0 {
-        let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-            active_rank: inverted.root.ncols(),
-            rho_dimension: dimension,
-        };
-        (method, None)
-    } else {
-        let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count };
-        (method, Some(first_order))
     };
     Ok(truncated
         .map(|covariance| SmoothingCorrected {
