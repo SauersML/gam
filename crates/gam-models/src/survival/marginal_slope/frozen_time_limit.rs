@@ -58,7 +58,9 @@
 //! Each limit value is the limit of the fit's own objective `−ℓ + penalty`
 //! along an explicit coefficient path, so a fit whose objective is not below it
 //! is not a mode below the frozen boundary:
-//! [`FrozenTimeIdentification::NotIdentified`]. The converse is not certified.
+//! [`FrozenTimeIdentification::NotIdentified`]. That is a statement about the fitted
+//! point, not about the data: another point may lie below every limit, and then the
+//! data do identify the time trend (gam#3209). The converse is not certified.
 //! A fit below every limit derived here may still be beaten by a limit this
 //! module does not construct, so it is [`FrozenTimeUndetermined::NoLimitBelowFit`],
 //! never "identified".
@@ -163,9 +165,9 @@ impl FrozenTimeIdentification {
                 limit,
             } => Some(format!(
                 "the fitted objective {fit_objective:.9e} is not below the frozen-time limit \
-                 {:.9e} reached along {}: the likelihood prefers the boundary on which the \
-                 baseline time trend vanishes (qdot -> 0, where the time penalty is zero), so \
-                 these data do not identify the time trend (gam#3003)",
+                 {:.9e} reached along {}, where the baseline time trend vanishes (qdot -> 0 \
+                 and the time penalty is zero): the search found no optimum below that limit, \
+                 which does not show that none exists (gam#3003, gam#3209)",
                 limit.objective, limit.path,
             )),
             Self::Undetermined(_) => None,
@@ -1207,6 +1209,9 @@ mod tests {
             .refusal_reason()
             .expect("a refusal");
         assert!(reason.contains("frozen-time limit"), "{reason}");
+        // The certificate judges this point, not the data (gam#3209).
+        assert!(reason.contains("the search found no optimum"), "{reason}");
+        assert!(!reason.contains("identify"), "{reason}");
     }
 
     #[test]

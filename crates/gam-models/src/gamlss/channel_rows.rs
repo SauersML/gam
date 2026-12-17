@@ -57,6 +57,22 @@ pub(crate) trait ChannelRow<const K: usize> {
     fn third(&self, z: &[f64; K]) -> [[f64; K]; K];
     fn fourth(&self, z: &[f64; K], w: &[f64; K]) -> [[f64; K]; K];
 
+    /// What the matrices take from the row in place of `H`, `T[z]` or `F[z, w]`, by the number of
+    /// directions in `along`; the score keeps those. `None` unless the matrices are of
+    /// [`CustomFamily::criterion_curvature_family`].
+    fn straight(&self, along: &[&[f64; K]]) -> Option<[[f64; K]; K]> {
+        assert!(along.len() <= 2, "a row's curvature has two derivatives");
+        None
+    }
+
+    fn curvature_along(&self, z: &[f64; K]) -> [[f64; K]; K] {
+        self.straight(&[z]).unwrap_or_else(|| self.third(z))
+    }
+
+    fn curvature_along_both(&self, z: &[f64; K], w: &[f64; K]) -> [[f64; K]; K] {
+        self.straight(&[z, w]).unwrap_or_else(|| self.fourth(z, w))
+    }
+
     /// The fifth derivative along three directions, which only the rows of a
     /// family with that many [`ChannelRowFamily::DIRECTIONS`] have.
     fn fifth(&self, along: [&[f64; K]; 3]) -> Result<[[f64; K]; K], String> {
@@ -203,7 +219,7 @@ fn times<const K: usize>(matrix: &[[f64; K]; K], vector: &[f64; K]) -> [f64; K] 
     std::array::from_fn(|c| dot(&matrix[c], vector))
 }
 
-fn dot<const K: usize>(left: &[f64; K], right: &[f64; K]) -> f64 {
+pub(crate) fn dot<const K: usize>(left: &[f64; K], right: &[f64; K]) -> f64 {
     left.iter().zip(right).map(|(l, r)| l * r).sum()
 }
 
@@ -389,11 +405,12 @@ pub(crate) fn gradient_hessian<const K: usize, R: ChannelRow<K>>(
     row: impl Fn(usize) -> Result<R, String> + Sync,
 ) -> Result<(Array1<f64>, Array2<f64>), String> {
     let (_, gradient, hessian) = assemble(channels, STILL, [FIXED_PAIR], None, |i| {
-        let (gradient, hessian) = row(i)?.gradient_hessian();
+        let row = row(i)?;
+        let (gradient, hessian) = row.gradient_hessian();
         Ok(RowTerms::<K, 1, 1> {
             value: 0.0,
             score: [gradient],
-            curvature: [hessian],
+            curvature: [row.straight(&[]).unwrap_or(hessian)],
         })
     })?;
     Ok((gradient, hessian))
@@ -420,7 +437,7 @@ pub(crate) fn hessian_along<const K: usize, R: ChannelRow<K>>(
     row: impl Fn(usize) -> Result<R, String> + Sync,
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
-    congruence(channels, |i| Ok(row(i)?.third(&at(&w, i))))
+    congruence(channels, |i| Ok(row(i)?.curvature_along(&at(&w, i))))
 }
 
 /// `D_v D_u H`.
@@ -432,7 +449,7 @@ pub(crate) fn hessian_along_both<const K: usize, R: ChannelRow<K>>(
 ) -> Result<Array2<f64>, String> {
     let (along_u, along_v) = (channels.along(u)?, channels.along(v)?);
     congruence(channels, |i| {
-        Ok(row(i)?.fourth(&at(&along_u, i), &at(&along_v, i)))
+        Ok(row(i)?.curvature_along_both(&at(&along_u, i), &at(&along_v, i)))
     })
 }
 
@@ -452,7 +469,7 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
         Ok(RowTerms::<K, 2, 2> {
             value: dot(&gradient, &z),
             score: [times(&hessian, &z), gradient],
-            curvature: [row.third(&z), hessian],
+            curvature: [row.curvature_along(&z), row.straight(&[]).unwrap_or(hessian)],
         })
     };
     let implicit = a
@@ -573,7 +590,7 @@ pub(crate) fn second_order<const K: usize, R: ChannelRow<K>>(
             let (gradient, hessian) = row.gradient_hessian();
             let [z_a, z_b, z_ab] = [a, b, ab].map(|motion| at(&motion.values, i));
             let third_a = row.third(&z_a);
-            let third_b = row.third(&z_b);
+            let fixed = row.straight(&[]).unwrap_or(hessian);
             let hessian_b = times(&hessian, &z_b);
             let along_both = times(&third_a, &z_b);
             let hessian_ab = times(&hessian, &z_ab);
@@ -586,11 +603,11 @@ pub(crate) fn second_order<const K: usize, R: ChannelRow<K>>(
                     gradient,
                 ],
                 curvature: [
-                    sum([row.fourth(&z_a, &z_b), row.third(&z_ab)]),
-                    third_b,
-                    third_a,
-                    hessian,
-                    hessian,
+                    sum([row.curvature_along_both(&z_a, &z_b), row.curvature_along(&z_ab)]),
+                    row.curvature_along(&z_b),
+                    row.straight(&[&z_a]).unwrap_or(third_a),
+                    fixed,
+                    fixed,
                 ],
             })
         })?;
@@ -619,8 +636,11 @@ pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K>>(
             value: 0.0,
             score: [[0.0; K]; 2],
             curvature: [
-                sum([row.fourth(&at(&a.values, i), &w_i), row.third(&at(&moved, i))]),
-                row.third(&w_i),
+                sum([
+                    row.curvature_along_both(&at(&a.values, i), &w_i),
+                    row.curvature_along(&at(&moved, i)),
+                ]),
+                row.curvature_along(&w_i),
             ],
         })
     })?;
@@ -771,7 +791,10 @@ impl SharedChannels {
         row_factor: Option<&Array1<f64>>,
         row: impl Fn(usize) -> Result<R, String> + Sync,
     ) -> Result<RowCoeffOperator, String> {
-        self.congruence::<K, R>(0, row_factor, |i| Ok(row(i)?.gradient_hessian().1))
+        self.congruence::<K, R>(0, row_factor, |i| {
+            let row = row(i)?;
+            Ok(row.straight(&[]).unwrap_or_else(|| row.gradient_hessian().1))
+        })
     }
 
     /// `D_u H`.
@@ -782,7 +805,7 @@ impl SharedChannels {
         row: impl Fn(usize) -> Result<R, String> + Sync,
     ) -> Result<RowCoeffOperator, String> {
         let w = self.channels().along(u)?;
-        self.congruence::<K, R>(1, row_factor, |i| Ok(row(i)?.third(&at(&w, i))))
+        self.congruence::<K, R>(1, row_factor, |i| Ok(row(i)?.curvature_along(&at(&w, i))))
     }
 
     /// `D_v D_u H`.
@@ -795,7 +818,7 @@ impl SharedChannels {
     ) -> Result<RowCoeffOperator, String> {
         let (along_u, along_v) = (self.channels().along(u)?, self.channels().along(v)?);
         self.congruence::<K, R>(2, row_factor, |i| {
-            Ok(row(i)?.fourth(&at(&along_u, i), &at(&along_v, i)))
+            Ok(row(i)?.curvature_along_both(&at(&along_u, i), &at(&along_v, i)))
         })
     }
 }
