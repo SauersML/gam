@@ -3,7 +3,6 @@ use gam_models::survival::location_scale::factorize_psd_covariance;
 use gam_problem::EstimationError;
 use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
-use gam_solve::model_types::UnifiedFitResult;
 use ndarray::{Array1, Array2, Axis, Zip, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
@@ -13,8 +12,6 @@ use std::ops::Range;
 /// The posterior covariance `V` of a fit's coefficients.
 pub struct PredictionCovarianceBackend<'a> {
     operator: Operator<'a>,
-    /// What the posterior's nearest normal adds to the covariance of `operator`.
-    change: Option<&'a Array2<f64>>,
     /// `R` with `R·Rᵀ = V`, built at the first row that needs it and kept, because it costs `p³`.
     /// The eigendecomposition behind it runs on the threads that predict the rows.
     root: RayonSafeOnce<Result<Array2<f64>, String>>,
@@ -59,17 +56,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
     fn of(operator: Operator<'a>) -> Self {
         Self {
             operator,
-            change: None,
             root: RayonSafeOnce::new(),
-        }
-    }
-
-    /// The covariance of the normal nearest to the posterior of `fit`, `self` being one that the fit
-    /// published.
-    pub(crate) fn nearest_normal(self, fit: &'a UnifiedFitResult) -> Self {
-        Self {
-            change: fit.covariance_change(),
-            ..self
         }
     }
 
@@ -77,9 +64,14 @@ impl<'a> PredictionCovarianceBackend<'a> {
         Self::of(Operator::Dense(covariance))
     }
 
+    /// Of the covariance `root·rootᵀ`.
+    pub(crate) fn from_root(root: &'a Array2<f64>) -> Self {
+        Self::of(Operator::Root(root))
+    }
+
     /// Of a covariance that a fit published, by its `root` where the fit has one.
     pub(crate) fn published(covariance: &'a Array2<f64>, root: Option<&'a Array2<f64>>) -> Self {
-        Self::of(root.map_or(Operator::Dense(covariance), Operator::Root))
+        root.map_or_else(|| Self::from_dense(covariance), Self::from_root)
     }
 
     /// Factorize the penalized Hessian and multiply the resulting `H^{-1} rhs`
@@ -257,14 +249,6 @@ impl<'a> PredictionCovarianceBackend<'a> {
                 self.nrows()
             ));
         }
-        let applied = self.apply_published(rhs)?;
-        Ok(match self.change {
-            Some(change) => applied + change.dot(rhs),
-            None => applied,
-        })
-    }
-
-    fn apply_published(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
         match &self.operator {
             Operator::Dense(covariance) => Ok(covariance.dot(rhs)),
             Operator::Root(root) => Ok(root.dot(&root.t().dot(rhs))),
@@ -370,7 +354,7 @@ pub fn rowwise_covariances<const D: usize>(
             covariances
                 .iter()
                 .map(|covariance| {
-                    if let (Operator::Root(root), None) = (&covariance.operator, covariance.change) {
+                    if let Operator::Root(root) = &covariance.operator {
                         let seen = blocks.each_ref().map(|block| block.dot(*root));
                         return Ok(from_fn(|a| {
                             from_fn(|b| (&seen[a] * &seen[b]).sum_axis(Axis(1)))

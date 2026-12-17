@@ -538,14 +538,8 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
-    if let PosteriorCenter::Shifted { shift, change } = &mut fit.artifacts.posterior_center {
-        *shift = insert_array1(shift, index, 0.0);
-        if let Some(change) = change {
-            *change = insert_symmetric_array2(change, index, 0.0)?;
-        }
-    }
     // The new coefficient is independent of the others, with a column of its own.
-    fit.artifacts.covariance_roots.carry(|root| {
+    let grow = |root: &Array2<f64>| {
         let mut grown = Array2::zeros((root.nrows() + 1, root.ncols() + 1));
         for (row, values) in root.rows().into_iter().enumerate() {
             let row = if row < index { row } else { row + 1 };
@@ -553,7 +547,14 @@ fn insert_coefficient_into_saved_fit(
         }
         grown[[index, root.ncols()]] = variance.sqrt();
         grown
-    });
+    };
+    if let PosteriorCenter::Shifted { shift, roots } = &mut fit.artifacts.posterior_center {
+        *shift = insert_array1(shift, index, 0.0);
+        if let Some(roots) = roots {
+            roots.carry(grow);
+        }
+    }
+    fit.artifacts.covariance_roots.carry(grow);
     let block_idx = fit
         .blocks
         .iter()

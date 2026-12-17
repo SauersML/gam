@@ -87,7 +87,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// 49 stores for how many smoothing parameters the correction is only of first order.
 ///
 /// 50 stores what the posterior's nearest normal adds to the covariances beside its centre.
-pub const MODEL_PAYLOAD_VERSION: u32 = 50;
+///
+/// 51 keeps roots of the covariances of the posterior's nearest normal instead.
+pub const MODEL_PAYLOAD_VERSION: u32 = 51;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

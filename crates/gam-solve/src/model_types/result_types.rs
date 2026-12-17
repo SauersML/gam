@@ -2052,11 +2052,12 @@ pub enum PosteriorCenter {
     /// At the published coefficients.
     #[default]
     AtCoefficients,
-    /// This far from the published coefficients, with `change` added to every published covariance.
+    /// This far from the published coefficients.
     Shifted {
         shift: Array1<f64>,
-        /// `None` where it is too small to matter.
-        change: Option<Array2<f64>>,
+        /// Of its covariances, `None` where the published ones are near enough. The corrected one is
+        /// the published one, moved by what moves the conditional one.
+        roots: Option<CovarianceRoots>,
     },
     /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
     NotFound(String),
@@ -5169,11 +5170,11 @@ impl UnifiedFitResult {
         }
     }
 
-    /// What the posterior's nearest normal adds to every published covariance of the coefficients,
-    /// `None` where it adds nothing.
-    pub fn covariance_change(&self) -> Option<&Array2<f64>> {
+    /// Roots of the covariances of the posterior's nearest normal, `None` where the published ones
+    /// are its own.
+    pub fn nearest_normal(&self) -> Option<&CovarianceRoots> {
         match &self.artifacts.posterior_center {
-            PosteriorCenter::Shifted { change, .. } => change.as_ref(),
+            PosteriorCenter::Shifted { roots, .. } => roots.as_ref(),
             PosteriorCenter::AtCoefficients | PosteriorCenter::NotFound(_) => None,
         }
     }
@@ -5255,20 +5256,27 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
-        if let PosteriorCenter::Shifted { shift, change } = &artifacts.posterior_center {
-            let changes = change.iter().flatten();
-            validate_all_finite_estimation(
-                "fit_result.posterior_center",
-                shift.iter().chain(changes).copied(),
-            )?;
-            if let Some(change) = change
-                && change.dim() != (beta.len(), beta.len())
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult posterior covariance changes by a {:?} matrix for {} coefficients",
-                    change.dim(),
-                    beta.len()
-                );
+        if let PosteriorCenter::Shifted { shift, roots } = &artifacts.posterior_center {
+            validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
+            if let Some(CovarianceRoots { conditional, corrected }) = roots {
+                for root in [conditional, corrected].into_iter().flatten() {
+                    validate_all_finite_estimation(
+                        "fit_result.posterior_center",
+                        root.iter().copied(),
+                    )?;
+                    if root.nrows() != beta.len() {
+                        bail_fit_result_invariant!(
+                            "UnifiedFitResult has a nearest normal of {} coefficients for {}",
+                            root.nrows(),
+                            beta.len()
+                        );
+                    }
+                }
+                if conditional.is_none() || (covariance_corrected.is_some() && corrected.is_none()) {
+                    bail_fit_result_invariant!(
+                        "UnifiedFitResult has a nearest normal without one of its covariances"
+                    );
+                }
             }
             if shift.len() != beta.len() {
                 bail_fit_result_invariant!(
@@ -6050,6 +6058,11 @@ impl UnifiedFitResult {
                 "a covariance correction cannot reach standard errors published without their covariance"
             );
         }
+        if self.nearest_normal().is_some() {
+            crate::bail_invalid_estim!(
+                "a covariance correction cannot reach the posterior's nearest normal"
+            );
+        }
         // Both corrected matrices are formed and judged before either is assigned,
         // so a refused correction leaves the fit as it was (gam-2929).
         let conditional = self
@@ -6163,14 +6176,14 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
-        if let PosteriorCenter::Shifted { shift, change } = &mut lifted.artifacts.posterior_center {
+        let lift = |root: &Array2<f64>| frame.t_full.dot(root);
+        if let PosteriorCenter::Shifted { shift, roots } = &mut lifted.artifacts.posterior_center {
             *shift = frame.t_full.dot(shift);
-            *change = change
-                .as_ref()
-                .map(|change| push_forward(change, "change of the covariance"))
-                .transpose()?;
+            if let Some(roots) = roots {
+                roots.carry(lift);
+            }
         }
-        lifted.artifacts.covariance_roots.carry(|root| frame.t_full.dot(root));
+        lifted.artifacts.covariance_roots.carry(lift);
         lifted.covariance_conditional = self
             .covariance_conditional
             .as_ref()

@@ -13,13 +13,15 @@
 //! `u` the score of a row and `w` its curvature. Under a canonical link and an unpenalized intercept
 //! the averaged means then add up to the response exactly.
 
-use super::inference::{AcceptedFit, ModeFactors};
+use super::inference::{AcceptedFit, CoefficientCovariance, ModeFactors};
 use super::*;
-use crate::model_types::PosteriorCenter;
+use crate::model_types::{CovarianceRoots, PosteriorCenter};
 use crate::reml::reml_outer_engine::positive_eigenvalue_threshold;
-use gam_linalg::faer_ndarray::FaerEigh;
+use crate::strength_average::root_of_the_sum;
+use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, xt_diag_x_signed};
 use gam_linalg::products::{fast_ab, fast_abt, fast_atb};
+use gam_linalg::roundoff::accumulation_growth;
 use gam_math::probability::normal_pdf;
 use gam_problem::EtaFeasibility;
 use gam_runtime::resource::MemoryGovernor;
@@ -43,20 +45,20 @@ const EVEN_UP_TO: f64 = 8.0;
 /// Dense matrices of the coefficients' size that are alive at once in the search for a covariance.
 const NORMAL_WORKSPACES: usize = 9;
 
-/// The normal nearest to the posterior of an unconstrained fit with a curved mean, `conditional` the
-/// covariance at the mode where the fit formed one.
+/// The normal nearest to the posterior of an unconstrained fit with a curved mean, `covariance` what
+/// the fit formed at the mode.
 pub(super) fn posterior_center(
     fit: &AcceptedFit<'_, '_>,
     factors: &ModeFactors<'_>,
-    conditional: Option<&Array2<f64>>,
+    covariance: &CoefficientCovariance,
     covariance_scale: f64,
 ) -> PosteriorCenter {
     let state = fit.state;
-    let found = row_spreads(fit, factors, conditional, covariance_scale)
+    let found = row_spreads(fit, factors, covariance.conditional.as_ref(), covariance_scale)
         .map_err(|error| error.to_string())
-        .and_then(|spread| move_from_mode(fit, factors, conditional, spread, covariance_scale));
+        .and_then(|spread| move_from_mode(fit, factors, covariance, spread, covariance_scale));
     match found {
-        Ok((shift, change)) => PosteriorCenter::Shifted { shift, change },
+        Ok((shift, roots)) => PosteriorCenter::Shifted { shift, roots },
         Err(reason) => PosteriorCenter::NotFound(format!(
             "no posterior mean can be computed from {}: {reason}",
             evidence(&fit.pirls.likelihood.spec.response, state.y, state.weights)
@@ -117,15 +119,15 @@ fn row_spreads(
     Ok(variance)
 }
 
-/// The centre less the mode and the covariance less the one at the mode, in the basis of the fit's
-/// design. No change of the covariance means none worth a step, or no memory for the search.
+/// The centre less the mode and roots of the covariances, in the basis of the fit's design. Without
+/// roots the covariances at the mode are near enough, or there is no memory for the search.
 fn move_from_mode(
     fit: &AcceptedFit<'_, '_>,
     factors: &ModeFactors<'_>,
-    conditional: Option<&Array2<f64>>,
+    published: &CoefficientCovariance,
     at_the_mode: Array1<f64>,
     covariance_scale: f64,
-) -> Result<(Array1<f64>, Option<Array2<f64>>), String> {
+) -> Result<(Array1<f64>, Option<CovarianceRoots>), String> {
     let (state, pirls) = (fit.state, fit.pirls);
     let (x, qs) = (state.x(), &pirls.reparam_result.qs);
     let penalty = &pirls.reparam_result.e_transformed;
@@ -222,11 +224,15 @@ fn move_from_mode(
         let ratio = information(&weights, &seen)? + fast_atb(&bent, &bent);
         Normal::new(root, shift, ratio / covariance_scale)
     };
-    let mut start = root_at_mode(
-        &pirls.dense_stabilizedhessian_transformed("the posterior's nearest normal").map_err(said)?,
-        matches!(factors.transformed, InferenceHessianFactor::Identified(_)),
-        covariance_scale,
-    )?;
+    let at_mode = match &published.roots.conditional {
+        Some(root) => fast_atb(qs, root),
+        None => root_at_mode(
+            &pirls.dense_stabilizedhessian_transformed("the posterior's nearest normal").map_err(said)?,
+            matches!(factors.transformed, InferenceHessianFactor::Identified(_)),
+            covariance_scale,
+        )?,
+    };
+    let mut start = at_mode.clone();
     if narrowed {
         // As if each row that is too wide had been observed once, with the width it may start at.
         let told = |spread| if too_wide(spread) { WIDEST_AT_START.powi(-2) } else { 0.0 };
@@ -235,21 +241,45 @@ fn move_from_mode(
         start = Normal::new(start, Array1::zeros(size), ratio)?.stepped(1.0);
     }
     let (normal, moved) = nearest_normal(start, look)?;
-    let change = if moved || narrowed {
+    let roots = if moved || narrowed {
         let root = fast_ab(qs, &normal.root);
-        let covariance = fast_abt(&root, &root);
-        Some(match conditional {
-            Some(conditional) => covariance - conditional,
-            None => {
-                let at_mode = solved(&Array2::eye(size)).map_err(said)?;
-                covariance - fast_abt(&fast_ab(qs, &at_mode), qs)
+        let moved = |part: &Array2<f64>| {
+            carried(&at_mode, &normal.root, &fast_atb(qs, part)).map(|part| fast_ab(qs, &part))
+        };
+        let corrected = match (&published.roots.corrected, &published.factorized_correction) {
+            (Some(corrected), _) => Some(moved(corrected)?),
+            (None, Some(correction)) => {
+                Some(root_of_the_sum(root.clone(), &moved(&correction.factor)?))
             }
-        })
+            // Nothing was smoothed.
+            (None, None) if fit.rho.is_empty() => Some(root.clone()),
+            (None, None) => None,
+        };
+        Some(CovarianceRoots { conditional: Some(root), corrected })
     } else {
         None
     };
     drop(held);
-    Ok((qs.dot(&normal.shift), change))
+    Ok((qs.dot(&normal.shift), roots))
+}
+
+/// `J·B` with `J` the map that takes the law of the root `from` to that of `to`, `J·from = to`.
+///
+/// What the average over the strengths makes of the law at the mode moves with that law. As a
+/// difference it would keep the width of the mode. A level without events can have a deviation of 9
+/// there and of 2 here, and an average that leaves a third of the first variance would then leave
+/// less than nothing of the second.
+fn carried(from: &Array2<f64>, to: &Array2<f64>, part: &Array2<f64>) -> Result<Array2<f64>, String> {
+    let (Some(left), widths, Some(right)) =
+        from.svd(true, true).map_err(|error| format!("{error:?}"))?
+    else {
+        return Err("a decomposition of the covariance at the mode has no directions".to_string());
+    };
+    let widest = widths.fold(0.0_f64, |widest, &width| widest.max(width));
+    let floor = accumulation_growth(from.nrows()) * widest;
+    let flat = widths.mapv(|width| if width > floor { width.recip() } else { 0.0 });
+    let along = fast_atb(&left, part) * &flat.insert_axis(Axis(1));
+    Ok(fast_ab(to, &fast_atb(&right, &along)))
 }
 
 /// `R` with `R·Rᵀ = scale·H⁻¹`, on the directions that `H` identifies.
@@ -987,6 +1017,22 @@ mod tests {
         assert!((settled - 1.0).abs() < 2e-2, "{settled}");
         assert!((1e-5..2e-3).contains(&(chances / mass)), "{}", chances / mass);
         assert!(looks < 40.0, "{looks} covariances");
+    }
+
+    /// A level without events has a deviation of 9 at the mode and of 2 under the nearest normal. An
+    /// average over the strengths that leaves about a third of the first variance leaves as much of
+    /// the second.
+    #[test]
+    fn a_correction_moves_with_the_law_it_corrects() {
+        let at_mode = array![[9.0, 0.0], [0.3, 0.1]];
+        let nearest = at_mode.dot(&Array2::from_diag(&array![2.0 / 9.0, 1.0]));
+        let average = Array2::from_diag(&array![0.6, 1.1]);
+        let corrected = at_mode.dot(&average);
+        let found = carried(&at_mode, &nearest, &corrected).expect("a root");
+        let gap = (&found - &nearest.dot(&average)).fold(0.0_f64, |most, gap| most.max(gap.abs()));
+        assert!(gap < 1e-12, "{found}");
+        let variance = |root: &Array2<f64>| root.row(0).dot(&root.row(0));
+        assert!(variance(&nearest) + variance(&corrected) - variance(&at_mode) < 0.0);
     }
 
     /// A curvature that is negative on the average leaves the search with the law it had.

@@ -6,7 +6,7 @@ use crate::linalg::PredictionCovarianceBackend;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::EstimationError;
 use gam_solve::model_types::{CovarianceDeclined, UnifiedFitResult, reduced_factor};
-use ndarray::ArrayView2;
+use ndarray::{Array2, ArrayView2};
 
 /// What the posterior-mean point is conditional on when the fit withheld its coefficient covariance
 /// (gam#2718, gam#2985): it then integrates the penalized Hessian, without the generated-regressor
@@ -70,21 +70,39 @@ fn validate_dense_prediction_covariance(
     Ok(())
 }
 
-/// `Cov(β | λ̂)`: the covariance the fit published, else `scale·H⁻¹` from the penalized Hessian it
-/// saved, each with what the posterior's nearest normal adds to it. A fit with neither has no
-/// posterior to integrate, and the plug-in is not a substitute.
+/// The covariance of the posterior's nearest normal, by its root.
+fn of_nearest_normal<'a>(
+    root: &'a Array2<f64>,
+    expected_dim: usize,
+    label: &str,
+) -> Result<PredictionCovarianceBackend<'a>, EstimationError> {
+    if root.nrows() != expected_dim {
+        return Err(EstimationError::InvalidInput(format!(
+            "{label}: the posterior's nearest normal has {} coefficients; expected {expected_dim}",
+            root.nrows()
+        )));
+    }
+    Ok(PredictionCovarianceBackend::from_root(root))
+}
+
+/// `Cov(β | λ̂)`: the one of the posterior's nearest normal where that has its own, else the
+/// covariance the fit published, else `scale·H⁻¹` from the penalized Hessian it saved. A fit with
+/// none has no posterior to integrate, and the plug-in is not a substitute.
 pub(crate) fn conditional_covariance<'a>(
     fit: &'a UnifiedFitResult,
     expected_dim: usize,
     label: &str,
 ) -> Result<PredictionCovarianceBackend<'a>, EstimationError> {
     fit.require_posterior_mean(label)?;
+    if let Some(root) = fit.nearest_normal().and_then(|nearest| nearest.conditional.as_ref()) {
+        return of_nearest_normal(root, expected_dim, label);
+    }
     let mut rejected = String::new();
     if let Some(covariance) = fit.beta_covariance() {
         match validate_dense_prediction_covariance(covariance.view(), expected_dim, label) {
             Ok(()) => {
                 let root = fit.beta_covariance_root();
-                return Ok(PredictionCovarianceBackend::published(covariance, root).nearest_normal(fit));
+                return Ok(PredictionCovarianceBackend::published(covariance, root));
             }
             Err(reason) => rejected = format!(" (rejected: {reason})"),
         }
@@ -117,7 +135,6 @@ pub(crate) fn conditional_covariance<'a>(
         Some(lift) => backend.with_gauge_lift(lift),
         None => Ok(backend),
     })
-    .map(|backend| backend.nearest_normal(fit))
     .map_err(|err| {
         EstimationError::InvalidInput(format!(
             "{label}: failed to build the saved penalized-Hessian precision: {err}"
@@ -144,14 +161,22 @@ pub fn reported_covariance<'a>(
         return conditional_covariance(fit, expected_dim, label);
     }
     fit.require_posterior_mean(label)?;
-    if let Some(covariance) = fit.beta_covariance_corrected() {
-        validate_dense_prediction_covariance(covariance.view(), expected_dim, label)
-            .map_err(EstimationError::InvalidInput)?;
-        let root = fit.beta_covariance_corrected_root();
-        return Ok(PredictionCovarianceBackend::published(covariance, root).nearest_normal(fit));
-    }
-    if let Some(backend) = smoothing_corrected_factorized_backend(fit, expected_dim, label)? {
-        return Ok(backend.nearest_normal(fit));
+    let corrected = match (fit.nearest_normal(), fit.beta_covariance_corrected()) {
+        (Some(nearest), _) => nearest
+            .corrected
+            .as_ref()
+            .map(|root| of_nearest_normal(root, expected_dim, label))
+            .transpose()?,
+        (None, Some(covariance)) => {
+            validate_dense_prediction_covariance(covariance.view(), expected_dim, label)
+                .map_err(EstimationError::InvalidInput)?;
+            let root = fit.beta_covariance_corrected_root();
+            Some(PredictionCovarianceBackend::published(covariance, root))
+        }
+        (None, None) => smoothing_corrected_factorized_backend(fit, expected_dim, label)?,
+    };
+    if let Some(backend) = corrected {
+        return Ok(backend);
     }
     // Without a smoothing coordinate the correction is the zero matrix, so `Vp` is `Vb`.
     if !fit.has_smoothing_coordinate() {
@@ -237,7 +262,7 @@ mod tests {
         ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
     };
     use gam_solve::model_types::FactorizedSmoothingCorrection;
-    use ndarray::{Array2, array};
+    use ndarray::array;
 
     fn refusal<T>(result: Result<T, EstimationError>) -> String {
         match result {

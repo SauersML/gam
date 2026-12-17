@@ -454,11 +454,14 @@ impl ParametricColumnConditioning {
             return Ok(result);
         }
         result.beta = self.backtransform_beta(&result.beta);
-        if let PosteriorCenter::Shifted { shift, change } = &mut result.artifacts.posterior_center {
+        let step = |root: &Array2<f64>| self.left_multiply_by_m(root);
+        if let PosteriorCenter::Shifted { shift, roots } = &mut result.artifacts.posterior_center {
             *shift = self.backtransform_beta(shift);
-            *change = change.as_ref().map(|change| self.backtransform_covariance(change));
+            if let Some(roots) = roots {
+                roots.carry(step);
+            }
         }
-        result.artifacts.covariance_roots.carry(|root| self.left_multiply_by_m(root));
+        result.artifacts.covariance_roots.carry(step);
         result.covariance_conditional = result
             .covariance_conditional
             .take()

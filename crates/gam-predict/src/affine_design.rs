@@ -89,19 +89,18 @@ impl AffineDesign {
 }
 
 fn fitted_covariances(fit: &gam_solve::estimate::UnifiedFitResult) -> AffineCovariances {
-    let nearest = |published: Option<&Array2<f64>>| {
-        published.map(|covariance| match fit.covariance_change() {
-            Some(change) => covariance + change,
-            None => covariance.clone(),
-        })
+    let [conditional, smoothing_corrected] = match fit.nearest_normal() {
+        Some(nearest) => [&nearest.conditional, &nearest.corrected]
+            .map(|root| root.as_ref().map(|root| root.dot(&root.t()))),
+        None => [fit.beta_covariance(), fit.beta_covariance_corrected()].map(|matrix| matrix.cloned()),
     };
     AffineCovariances {
         center: fit.posterior_shift().ok().map(|shift| match shift {
             Some(shift) => &fit.beta + shift,
             None => fit.beta.clone(),
         }),
-        conditional: nearest(fit.beta_covariance()),
-        smoothing_corrected: nearest(fit.beta_covariance_corrected()),
+        conditional,
+        smoothing_corrected,
         frequentist: fit.beta_covariance_ve().cloned(),
     }
 }
