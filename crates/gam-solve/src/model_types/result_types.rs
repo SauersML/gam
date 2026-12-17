@@ -2043,25 +2043,6 @@ pub enum PosteriorCenter {
     NotFound(String),
 }
 
-impl PosteriorCenter {
-    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean,
-    /// infinite but for a log link. A probability lies between 0 and 1 and has a mean at any width.
-    /// Beside a wall at zero the predictor is measured in the response's units and its law ends at the
-    /// wall.
-    ///
-    /// Compared with exact posteriors of groups of 5 to 1000 rows, a rate misses by less than half the
-    /// standard error printed beside it up to 2, a factor of seven either way. At 3 a rate beyond the
-    /// data is three times too large.
-    pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
-        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
-        let walled = family.eta_feasibility() != EtaFeasibility::Unrestricted;
-        match family.link {
-            InverseLink::Standard(StandardLink::Log) if !walled => 2.0,
-            _ => f64::INFINITY,
-        }
-    }
-}
-
 /// `R` with `R·Rᵀ = V` for the covariances of the posterior's nearest normal. The variance `|Rᵀx|²`
 /// of a row is a sum of squares, so it is never negative.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

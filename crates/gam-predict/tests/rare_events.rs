@@ -54,7 +54,7 @@ fn predicted_at(
     let request = BandRequest {
         level: 0.95,
         covariance: InferenceCovarianceMode::Conditional,
-        observation: false,
+        observation: true,
     };
     let terms = RowTerms::default();
     predict_gam_posterior(design, offset.view(), &family, &model.fit, Some(&request), terms)
@@ -137,25 +137,17 @@ fn a_fit_of_one_or_two_events_adds_up() {
                 }
                 Err(reason) => panic!("{reason}"),
             };
-            let count = events.len();
             let found = predicted(&model).expect("a posterior mean");
-            // A rate that is given no mean of its own has one under the law of the others.
-            let shift = model.fit.posterior_shift().expect("a centre").expect("a mode");
-            let center = &found.eta + &model.design.design.dot(shift);
-            let spread = &found.credible.as_ref().expect("its band").eta_standard_error;
-            let entered = |row: usize| {
-                let mean = found.mean[row];
-                if mean.is_finite() { mean } else { (center[row] + 0.5 * spread[row].powi(2)).exp() }
-            };
-            let share = (0..rows).map(entered).sum::<f64>() / count as f64;
-            assert!((share - 1.0).abs() < 1e-2, "{family}, {rows} rows, {count}: {share}");
+            let share = found.mean.sum() / events.len() as f64;
+            assert!((share - 1.0).abs() < 1e-2, "{family}, {rows} rows, {events:?}: {share}");
         }
     }
     assert!(unfitted < 4, "no Poisson fit is left");
 }
 
-/// One row far outside the data has a predictor of standard deviation 3 or 40. Its probability has a
-/// mean and a band; its rate has neither, and every other row keeps its own.
+/// One row far outside the data has a predictor of standard deviation 3 or 40. It has a mean and its
+/// bands, but for a rate at 40: the variance of that is past the range of `f64`. Every other row keeps
+/// its own.
 #[test]
 fn a_row_that_is_hardly_known_does_not_touch_the_others() {
     let families = ["binomial", "binomial(cloglog)", "binomial(loglog)", "poisson"];
@@ -169,12 +161,15 @@ fn a_row_that_is_hardly_known_does_not_touch_the_others() {
         design.row_mut(far).mapv_inplace(|value| value * width / spread);
         let found = predicted_at(&model, design.into()).expect("the other rows have a mean");
         let band = found.credible.expect("its band");
+        let fresh = found.observation.expect("the band of a new response");
         assert!((band.eta_standard_error[far] / width - 1.0).abs() < 1e-8, "{family}");
         assert!(found.mean_plugin[far].is_finite(), "{family}");
-        for values in [&found.mean, &band.standard_error, &band.lower, &band.upper] {
+        let (rate, bands) = (family == "poisson", [&band.standard_error, &band.lower, &band.upper]);
+        for values in [&found.mean, &fresh.lower, &fresh.upper].into_iter().chain(bands) {
             let value = values[far];
-            let known = (0.0..=1.0).contains(&value);
-            assert!(if family == "poisson" { value.is_nan() } else { known }, "{family}: {value}");
+            let known = (0.0..=if rate { f64::MAX } else { 1.0 }).contains(&value);
+            let wanted = if rate && width == 40.0 { value.is_nan() } else { known };
+            assert!(wanted, "{family} at {width}: {value}");
         }
         for (values, wanted) in [
             (&found.mean, &known.mean),

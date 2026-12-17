@@ -37,12 +37,12 @@
   and its penalty are now scaled for the solve, by a power of two.
 - **One row the data say little about no longer stops a prediction.** A model with a link such as
   logit or log refused every prediction as soon as the linear predictor of one training row had a
-  posterior standard deviation above 8, as in a group without events. Every row is now predicted,
-  except under a log link. There a row above 2 has no posterior mean
-  and no band: they are NaN, `mean_plugin` and the linear predictor stay, and every other row is
-  predicted. Python warns with `GamInferenceWarning` and keeps the reason in the table's
-  `missing_mean_note`; `gam predict` prints it as a note. Against exact posteriors of simulated groups,
-  predictions within that limit missed by less than half their standard error.
+  posterior standard deviation above 8, as in a group without events. Every row is now predicted.
+  Only a rate whose variance is too large for a number is NaN, with its band: `mean_plugin` and the
+  linear predictor stay, and every other row is predicted. Python warns with `GamInferenceWarning`
+  and keeps the reason in the table's `missing_mean_note`; `gam predict` prints it as a note. Against
+  exact posteriors of simulated groups, rates missed by less than half their standard error where
+  that standard deviation was at most 2; at 3 a rate beyond the data was three times too large.
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.

@@ -15,7 +15,7 @@ use gam_problem::gauge::Gauge;
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::ConstrainedProjectionLaw;
-use gam_solve::model_types::{PosteriorCenter, UnifiedFitResult};
+use gam_solve::model_types::UnifiedFitResult;
 use gam_solve::quadrature::{GhqValue, QuadratureContext, normal_expectation_2d_projected_result};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -314,7 +314,7 @@ pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
     /// `E[μ]` under the conditional posterior, whatever bands are asked for. Not a number, like
-    /// every band of the row, where the row is wider than [`PosteriorCenter::widest_predicted`].
+    /// every band of the row, where the variance of the mean is past the range of `f64`.
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// `None` for a point that integrates no covariance.
@@ -331,8 +331,6 @@ pub struct Posterior<'a> {
     law: ResolvedFamilyStrategy,
     /// The centre of the coefficient posterior less the published coefficients.
     shift: Option<&'a Array1<f64>>,
-    /// The largest standard deviation of a linear predictor that is given a mean.
-    widest: f64,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
     /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
     covariances: Vec<(PredictionCovarianceBackend<'a>, Option<ConstrainedProjectionLaw<'a>>)>,
@@ -358,11 +356,6 @@ pub fn with_posterior<T>(
     let label = format!("{} prediction", spec.name());
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
-    let widest = if shift.is_some() {
-        PosteriorCenter::widest_predicted(spec)
-    } else {
-        f64::INFINITY
-    };
     let conditional = InferenceCovarianceMode::Conditional;
     let constrained = fit
         .geometry
@@ -412,7 +405,6 @@ pub fn with_posterior<T>(
         fit,
         law,
         shift,
-        widest,
         covariances,
         integrates,
         bands,
@@ -467,11 +459,13 @@ impl Posterior<'_> {
             }),
         })
         .collect();
-        // A row that is too wide has no mean. It passes the averages as if it were certain, and is
-        // blanked behind them.
+        // A row whose variance is past the range of `f64` has no mean. It passes the averages as if
+        // it were certain, and is blanked behind them.
         let unknown: Vec<usize> = posteriors.first().map_or_else(Vec::new, |posterior| {
-            let spread = posterior.standard_error.iter().enumerate();
-            spread.filter(|&(_, &spread)| spread > self.widest).map(|(row, _)| row).collect()
+            let (eta, spread) = (posterior.eta, &posterior.standard_error);
+            (0..eta.len())
+                .filter(|&row| self.law.variance_overflows(eta[row], spread[row]))
+                .collect()
         });
         let mut set_aside = Vec::new();
         for posterior in &mut posteriors {

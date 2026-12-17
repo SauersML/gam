@@ -71,10 +71,12 @@ standard error.
 Every other link of a binomial model predicts every row too, but under a cloglog link such a
 row can miss by its whole standard error.
 
-Under a log link a row has a prediction only while its linear predictor has a
-posterior standard deviation of at most 2. A row above that has no posterior mean: its
-prediction and its interval are NaN, `mean_plugin` is still given, and gamfit warns with
-the number of such rows. The other rows are not affected.
+Under a log link the prediction of a row far from the data can be much too large. In
+simulated groups it was three times the exact one where the linear predictor had a
+posterior standard deviation of 3. Read it together with its standard error. Where the
+variance is too large for a number, the prediction and its interval are NaN, `mean_plugin`
+is still given, and gamfit warns with the number of such rows. The other rows are not
+affected.
 
 `return_type="dict"` (or `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`) sets the
 type of the table. `id_column="patient"` copies an identifier into it.
