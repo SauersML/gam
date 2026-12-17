@@ -3107,7 +3107,7 @@ pub(crate) fn build_thin_plate_basis_log_kappa_derivativeswithworkspace(
     )?;
     Ok(BasisPsiDerivativeBundle::operator_backed(
         design_operator,
-        penalties_derivative,
+        penalties_derivative.into_iter().map(PenaltyPsiDerivative::from).collect(),
         penaltiessecond_derivative,
     ))
 }
