@@ -4,12 +4,14 @@
   `linkwiggle(...)` started from one fixed value and could settle in a less likely optimum. It now
   starts where the warp's penalties weigh as much as the data (gam#2695).
 
-- **A fit with a learned link is searched from two starts.** On some data the search ran to a place
+- **A binomial fit with a learned link is searched from two starts.** On some data the search ran to a place
   where one mode of the coefficients vanishes and the criterion falls without limit, and the fit was
   refused although it has a good optimum. A second search now starts from the fit with the plain
   link, and the lower certified optimum is published. If the other search came lower without a
   certificate, the fit is still refused, so a fit that misses the link's shape is not published
-  silently (gam#2748).
+  silently. The lower of the two ends need not be the lowest there is. Fits that also search a
+  length scale, such as `matern(...)`, and fits resumed from a saved search still have one start
+  (gam#2748).
 
 - **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
   gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
