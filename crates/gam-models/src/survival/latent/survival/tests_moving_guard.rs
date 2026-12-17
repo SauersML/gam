@@ -1,7 +1,8 @@
 #![cfg(test)]
 //! The outer criterion of a latent fit with a baseline chart prices the mass its
 //! Laplace law puts inside the derivative guard, so it moves with the guard's
-//! bounds even where no guard row is active. A chart axis moves those bounds.
+//! bounds even where no guard row is active. A chart axis moves those bounds. On
+//! an active row the coefficient mode moves with them too.
 
 use super::*;
 use crate::custom_family::{
@@ -24,29 +25,46 @@ struct Problem {
     chart: LatentSurvivalFrozenOffsetChart,
 }
 
-fn problem() -> Problem {
-    let entry = Array1::from_shape_fn(ROWS, |i| 0.10 + 0.05 * (i % 5) as f64);
-    let exit = Array1::from_shape_fn(ROWS, |i| 0.6 + 0.45 * ((7 * i) % ROWS) as f64);
-    // Two functions of `x = ln t`, and their derivatives in `t`. The second one
-    // bends only past the first exit, so a rate that is positive at every exit is
-    // positive at every age: the guard then keeps each row's `q_exit ≥ q_entry`,
-    // without which its likelihood does not exist.
-    let bend = |age: f64| (age.ln() - exit[0].ln()).max(0.0);
-    let basis = |ages: &Array1<f64>| {
-        Array2::from_shape_fn((ROWS, 2), |(i, j)| {
-            if j == 0 { ages[i].ln() } else { 0.25 * bend(ages[i]).powi(2) }
-        })
-    };
-    let rate = Array2::from_shape_fn((ROWS, 2), |(i, j)| {
-        if j == 0 { 1.0 / exit[i] } else { 0.5 * bend(exit[i]) / exit[i] }
-    });
-    let seed = SurvivalBaselineConfig {
+const FIRST_EXIT: f64 = 0.6;
+
+fn exits() -> Array1<f64> {
+    Array1::from_shape_fn(ROWS, |i| FIRST_EXIT + 0.45 * ((7 * i) % ROWS) as f64)
+}
+
+/// Two functions of `x = ln t`. The second one bends only past the first exit, so a
+/// rate that is positive at every exit is positive up to the last one: the guard then
+/// keeps each row's `q_exit ≥ q_entry`, without which its likelihood does not exist.
+fn basis(ages: &Array1<f64>) -> Array2<f64> {
+    Array2::from_shape_fn((ROWS, 2), |(i, j)| {
+        if j == 0 { ages[i].ln() } else { 0.25 * bend(ages[i]).powi(2) }
+    })
+}
+
+fn bend(age: f64) -> f64 {
+    (age.ln() - FIRST_EXIT.ln()).max(0.0)
+}
+
+fn dense(matrix: Array2<f64>) -> DesignMatrix {
+    DesignMatrix::Dense(DenseDesignMatrix::from(matrix))
+}
+
+fn weibull() -> SurvivalBaselineConfig {
+    SurvivalBaselineConfig {
         target: SurvivalBaselineTarget::Weibull,
         scale: Some(2.0),
         shape: Some(1.0),
         rate: None,
         makeham: None,
-    };
+    }
+}
+
+fn problem() -> Problem {
+    let entry = Array1::from_shape_fn(ROWS, |i| 0.10 + 0.05 * (i % 5) as f64);
+    let exit = exits();
+    let rate = Array2::from_shape_fn((ROWS, 2), |(i, j)| {
+        if j == 0 { 1.0 / exit[i] } else { 0.5 * bend(exit[i]) / exit[i] }
+    });
+    let seed = weibull();
     let (offset_entry, offset_exit, derivative_offset_exit) =
         build_survival_baseline_offsets(&entry, &exit, &seed).expect("seed offsets");
     let chart = LatentSurvivalFrozenOffsetChart::new(
@@ -62,7 +80,6 @@ fn problem() -> Problem {
     )
     .expect("chart construction")
     .expect("a Weibull baseline has chart coordinates");
-    let dense = |matrix: Array2<f64>| DesignMatrix::Dense(DenseDesignMatrix::from(matrix));
     let time = TimeBlockInput {
         design_entry: dense(basis(&entry)),
         design_exit: dense(basis(&exit)),
@@ -75,7 +92,9 @@ fn problem() -> Problem {
         initial_log_lambdas: None,
         initial_beta: None,
     };
-    let prepared = prepare_latent_time_block(&time, None, GUARD).expect("time block");
+    let prepared =
+        prepare_latent_time_block(&time, None, &Array1::zeros(ROWS), &Array1::zeros(ROWS), GUARD)
+            .expect("time block");
     let mean = ParameterBlockSpec {
         name: "mean".to_string(),
         design: dense(mean_design()),
@@ -100,14 +119,17 @@ fn mean_design() -> Array2<f64> {
 }
 
 /// The criterion's slope and curvature at [`POINT`] against central differences
-/// of its value and slope, along every outer axis.
-fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &Problem) {
+/// of its value and slope, along every outer axis. `on_guard` says whether the
+/// mode sits on a guard row.
+fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &Problem, on_guard: bool) {
     let theta = Array1::from_iter(POINT);
     let options = BlockwiseFitOptions { inner_tol: 1e-11, ..BlockwiseFitOptions::default() };
     let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
         let (family, blocks) =
-            realize_latent_chart_point(family, &problem.blocks, &problem.time, GUARD, &problem.chart, theta)
-                .expect("chart point");
+            realize_latent_chart_point(
+                family, &problem.blocks, &problem.prepared.guard_design, GUARD, &problem.chart, theta,
+            )
+            .expect("chart point");
         let layout = CustomFamilyHyperLayout::new(
             vec![Vec::new(); blocks.len()],
             vec![0, 1],
@@ -124,7 +146,7 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
         let guard = &blocks[F::TIME_BLOCK];
         let rate = problem.prepared.design_derivative_exit.dot(&beta)
             + guard.stacked_offset.as_ref().expect("stacked offsets").slice(s![2 * ROWS..]);
-        assert!(rate.iter().all(|&rate| rate > 10.0 * GUARD), "no guard row is active: {rate}");
+        assert_eq!(rate.iter().any(|&rate| rate < 10.0 * GUARD), on_guard, "rates at the mode: {rate}");
         found.result
     };
     let base = evaluate(&theta, EvalMode::ValueGradientHessian);
@@ -158,14 +180,11 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     }
 }
 
-#[test]
-fn latent_binary_criterion_differentiates_the_moving_guard() {
-    let problem = problem();
-    let family = LatentBinaryFamily {
+fn binary_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentBinaryFamily {
+    LatentBinaryFamily {
         entry_at_origin: Array1::from_elem(ROWS, false),
-        // Events spread over all exit ages, which keeps the rate off its guard.
-        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0)),
-        weights: Array1::ones(ROWS),
+        event_target,
+        weights: Array1::from_elem(ROWS, weight),
         latent_sd: 0.5,
         hazard_loading: HazardLoading::Full,
         unloaded_mass_entry: Array1::zeros(ROWS),
@@ -177,19 +196,15 @@ fn latent_binary_criterion_differentiates_the_moving_guard() {
         kernels: Arc::new(KernelStore::new(ROWS)),
         baseline_theta_rows: None,
         jeffreys_armed: false,
-    };
-    assert_derivatives_match(&family, &problem);
+    }
 }
 
-#[test]
-fn latent_survival_criterion_differentiates_the_moving_guard() {
-    let problem = problem();
+fn survival_family(problem: &Problem, event_target: Array1<u8>, weight: f64) -> LatentSurvivalFamily {
     let zeros = Array1::<f64>::zeros(ROWS);
-    let family = LatentSurvivalFamily {
+    LatentSurvivalFamily {
         entry_at_origin: Array1::from_elem(ROWS, false),
-        // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
-        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1)),
-        weights: Array1::ones(ROWS),
+        event_target,
+        weights: Array1::from_elem(ROWS, weight),
         latent_sd_fixed: Some(0.5),
         hazard_loading: HazardLoading::Full,
         unloaded_mass_entry: zeros.clone(),
@@ -206,6 +221,68 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
         kernels: Arc::new(KernelStore::new(ROWS)),
         baseline_theta_rows: None,
         jeffreys_armed: false,
+    }
+}
+
+/// The rows' weight where the mode sits on its guard. At weights from 5 to 40 the constrained
+/// inner solve of these rows stops before its certificate, so there is no mode to differentiate.
+const ON_GUARD_WEIGHT: f64 = 60.0;
+
+/// The four earliest exits are events and everything later is censored, so the
+/// rate at the last exit falls onto its guard.
+fn early_events() -> Array1<u8> {
+    Array1::from_shape_fn(ROWS, |i| u8::from((7 * i) % ROWS < 4))
+}
+
+#[test]
+fn latent_binary_criterion_differentiates_the_moving_guard() {
+    let problem = problem();
+    // Events spread over all exit ages, which keeps the rate off its guard.
+    let events = Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0));
+    assert_derivatives_match(&binary_family(&problem, events, 1.0), &problem, false);
+}
+
+#[test]
+fn latent_survival_criterion_differentiates_the_moving_guard() {
+    let problem = problem();
+    // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
+    let events = Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1));
+    assert_derivatives_match(&survival_family(&problem, events, 1.0), &problem, false);
+}
+
+#[test]
+fn latent_binary_criterion_differentiates_a_mode_on_the_moving_guard() {
+    let problem = problem();
+    assert_derivatives_match(&binary_family(&problem, early_events(), ON_GUARD_WEIGHT), &problem, true);
+}
+
+#[test]
+fn latent_survival_criterion_differentiates_a_mode_on_the_moving_guard() {
+    let problem = problem();
+    assert_derivatives_match(&survival_family(&problem, early_events(), ON_GUARD_WEIGHT), &problem, true);
+}
+
+/// A start whose rate is positive at every exit falls between the last exits and
+/// their right bounds. An interval row's guard moves it to where every row rises.
+#[test]
+fn an_interval_row_keeps_the_rise_its_likelihood_needs() {
+    let time = TimeBlockInput {
+        initial_beta: Some(ndarray::array![0.5, -1.3]),
+        ..problem().time
     };
-    assert_derivatives_match(&family, &problem);
+    let exit = exits();
+    let right = &exit + 6.0;
+    let design_right = dense(basis(&right));
+    let (_, offset_right, _) =
+        build_survival_baseline_offsets(&exit, &right, &weibull()).expect("right offsets");
+    let least_rise = |code: u8| {
+        let codes = Array1::from_elem(ROWS, code);
+        let prepared = prepare_latent_time_block(&time, Some(&design_right), &offset_right, &codes, GUARD)
+            .expect("time block");
+        let start = prepared.initial_beta.expect("a guarded block has a start");
+        let rise = (&prepared.design_right - &prepared.design_exit).dot(&start) + &offset_right - &time.offset_exit;
+        rise.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    assert!(least_rise(0) < -0.1, "the start falls: {}", least_rise(0));
+    assert!(least_rise(LATENT_SURVIVAL_EVENT_INTERVAL) > 0.0, "{}", least_rise(LATENT_SURVIVAL_EVENT_INTERVAL));
 }
