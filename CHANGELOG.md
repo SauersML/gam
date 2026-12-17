@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Latent survival models no longer condition on surviving the first instant.** A row without
+  delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
+  and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
+  likelihood where the fitted Weibull shape is small: at shape 0.012 four fifths of the hazard up to
+  time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
+  in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
+  every row do not change.
+
 - **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
   gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
   and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of

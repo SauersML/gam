@@ -525,7 +525,7 @@ pub fn predict_latent_window_survival(
         for row in 0..entry.len() {
             let value = crate::survival::latent::latent_window_log_survival(
                 &quadrature,
-                (q_entry[row], q_exit[row]),
+                (prepared.latent_entry_log_mass(row, q_entry[row]), q_exit[row]),
                 (
                     prepared.unloaded_mass_entry[row],
                     prepared.unloaded_mass_exit[row],
