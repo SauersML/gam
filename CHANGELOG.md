@@ -119,6 +119,14 @@
   time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
   in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
   every row do not change.
+
+- **A gamma fit that explains more scores better.** Gamma, inverse Gaussian and Tweedie fits, and
+  Gaussian ones with another link than the identity, estimate their own noise, and the REML score left
+  out how the noise changes the density. So the noisier of two fits had the better score. A default
+  smooth stayed too small: ten waves in 400 gamma rows with 10 % noise came out as a straight line.
+  The choice between topologies ranked its candidates by the same score. `compare_models` did not: it
+  ranks by AIC. The score now holds the whole density. Scores of these families differ from those of
+  earlier versions; the smoothing parameters of a model of given size do not.
 - **A Gaussian fit takes its coefficients from the rows and no longer from `X'WX + S`.** That matrix
   is rounded at its largest entry. Where a smooth's length scale grows beyond the range of the data,
   its functions become nearly equal, and what the data say about their differences fell below the

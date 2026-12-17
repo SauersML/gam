@@ -5484,6 +5484,8 @@ pub(crate) struct RemlState<'a> {
     /// rayon inside `get_or_init` (no deadlock trap).
     pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
     pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
+    /// The log scale `RemlState::scale_log_normalizer` was last asked at, as bits, and its value.
+    pub(crate) scale_log_normalizer_cache: std::sync::Mutex<Option<(u64, f64)>>,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
     /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian

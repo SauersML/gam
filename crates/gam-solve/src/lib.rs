@@ -34,10 +34,5 @@ pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub(crate) mod startup_stats;
 
-pub use evidence::{
-    StackingCertificate, StackingCheckpoint, StackingConfig, StackingError, StackingWeights,
-    solve_stacking_weights,
-};
-
 /// The simple coordinate bounds `rho_optimizer::OuterCapability` declares.
 pub use estimate::reml::reml_outer_engine::BarrierConfig;
