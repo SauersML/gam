@@ -35,17 +35,17 @@ fn stored_products_and_rows_give_the_penalized_solution() {
     let centered = &y - &offset;
     let weighted = &x * &weights.view().insert_axis(Axis(1));
     let moment = weighted.t().dot(&centered);
-    let products = GaussianFixedCache {
-        xtwx_orig: x.t().dot(&weighted),
-        xtwy_orig: moment.clone(),
+    let products = GaussianFixedCache::new(
+        x.t().dot(&weighted),
+        moment.clone(),
         // The fit with every coefficient zero.
-        reference: GaussianReferenceFit {
+        GaussianReferenceFit {
             beta: Array1::zeros(COLUMNS),
             score: moment,
             weighted_rss: (&weights * &centered).dot(&centered),
         },
-        xtwx_sparse_orig: None,
-    };
+        None,
+    );
     // A ridge on every coefficient but the intercept.
     let mut ridge = Array2::<f64>::eye(COLUMNS);
     ridge[[0, 0]] = 0.0;
