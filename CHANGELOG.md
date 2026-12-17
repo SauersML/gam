@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A smooth with a large basis no longer loses its p-value to rounding (`not_identified`).** The test
+  of a smooth inverted the sum of its penalties, each on the scale of the data it charges. In a Poisson
+  fit on 150 rows whose basis had grown to 98 coefficients these scales lay eight decades apart, and
+  the smaller penalty's lightest directions vanished in the rounding of the larger. The test now reads
+  the penalties' roots side by side and never forms the sum.
 - **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
