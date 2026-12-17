@@ -567,7 +567,7 @@ impl<'a> RemlState<'a> {
                 &pirls_result.likelihood,
                 &self.runtime_inverse_link(),
                 self.weights,
-            )?
+            )? + self.scale_log_normalizer(&pirls_result.likelihood)?
         };
 
         Ok(DerivativeContext {
