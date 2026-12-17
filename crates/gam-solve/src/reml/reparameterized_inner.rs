@@ -233,7 +233,7 @@ pub fn assemble_reparameterized_inner<'dp>(
     // Sₖ blocks (R5 forbids a hidden shrinkage ridge on this seam).
     let pld = PenaltyPseudologdet::from_components(ctx.penalties_embedded, ctx.lambdas, 0.0)
         .map_err(|e| format!("reparameterized inner: joint penalty logdet failed: {e}"))?;
-    let (det1, det2) = pld.rho_derivatives(ctx.penalties_embedded, ctx.lambdas);
+    let (det1, det2) = pld.rho_derivatives(ctx.penalties_embedded, ctx.lambdas)?;
     let penalty_logdet = PenaltyLogdetDerivs {
         value: pld.value(),
         value_error: pld.value_error(),
@@ -456,7 +456,7 @@ mod tests {
         for (k, s_k) in penalties.iter().enumerate() {
             let pld_k =
                 PenaltyPseudologdet::from_components(&[s_k.clone()], &[lambdas[k]], 0.0).unwrap();
-            let (d1_k, _) = pld_k.rho_derivatives(&[s_k.clone()], &[lambdas[k]]);
+            let (d1_k, _) = pld_k.rho_derivatives(&[s_k.clone()], &[lambdas[k]]).unwrap();
             per_block_value += pld_k.value();
             per_block_det1[k] = d1_k[0];
         }

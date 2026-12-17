@@ -808,7 +808,7 @@ fn assert_weighted_fused_kernel_gate(
         super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(s_lambda.clone(), None)
             .expect("joint penalty pseudologdet");
     let ws = &pld.w_factor;
-    let (det1, _det2) = pld.rho_derivatives(s_k_full, lambdas);
+    let (det1, _det2) = pld.rho_derivatives(s_k_full, lambdas).unwrap();
     let det1_k = det1[target];
     // This gate is only meaningful when det1[k] is genuinely fractional.
     assert!(
@@ -1306,7 +1306,7 @@ pub(crate) fn fused_logdet_gradient_reductions_exact_under_masked_null_space() {
     let pld = super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(s_lambda, None)
         .expect("joint penalty pseudologdet");
     let ws = &pld.w_factor;
-    let (det1, _det2) = pld.rho_derivatives(&[s0.clone(), s1], &lambdas);
+    let (det1, _det2) = pld.rho_derivatives(&[s0.clone(), s1], &lambdas).unwrap();
     let det1_0 = det1[0];
     assert!(
         (det1_0 - det1_0.round()).abs() > 1e-6,

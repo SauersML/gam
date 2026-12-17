@@ -706,7 +706,9 @@ impl GaussianRemlMultiPenaltyProblem {
                 ),
             });
         }
-        let (pseudo_gradient, pseudo_hessian) = pseudo.rho_derivatives(&self.penalties, &lambdas);
+        let (pseudo_gradient, pseudo_hessian) = pseudo
+            .rho_derivatives(&self.penalties, &lambdas)
+            .map_err(EstimationError::InvalidInput)?;
         let log_pseudo_det = pseudo.value();
         // `inv_evals_sq[i] = σ_i⁻²` over `S_λ`'s positive spectrum: `‖A_S⁺‖²_F = tr(S_λ⁺) = Σ 1/σ_i` and
         // `‖A_S‖₂ = √σ_max` for the stacked root `A_S` the owner factors.

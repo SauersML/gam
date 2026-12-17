@@ -1713,10 +1713,10 @@ impl PenaltyPseudologdet {
         &self,
         s_k_matrices: &[Array2<f64>],
         lambdas: &[f64],
-    ) -> (Array1<f64>, Array2<f64>) {
+    ) -> Result<(Array1<f64>, Array2<f64>), String> {
         let k = s_k_matrices.len();
         if k == 0 || self.rank == 0 {
-            return (Array1::zeros(k), Array2::zeros((k, k)));
+            return Ok((Array1::zeros(k), Array2::zeros((k, k))));
         }
 
         // Reduced representations: Y_k = W^T S_k W (unscaled), formed as the
@@ -1735,25 +1735,7 @@ impl PenaltyPseudologdet {
         } else {
             gam_runtime::parallel::fan_out(|| s_k_matrices.par_iter().map(project).collect())
         };
-        // A unit penalty component whose own eigendecomposition fails is a
-        // malformed input, not a numerical regime: fall back to the direct
-        // contraction so this routine keeps its infallible signature and the
-        // failure surfaces where the component is built.
-        let y_k: Vec<ReducedPenalty> = match y_k {
-            Ok(y) => y,
-            Err(reason) => {
-                log::debug!(
-                    "penalty ρ-derivative root factorization failed ({reason}); falling back to \
-                     the direct WᵀS_kW contraction, whose error grows like ε·κ(S_λ)"
-                );
-                s_k_matrices
-                    .iter()
-                    .map(|s| ReducedPenalty::over_all_columns(self.reduced(s)))
-                    .collect()
-            }
-        };
-
-        Self::rho_derivatives_from_reduced(&y_k, lambdas)
+        Ok(Self::rho_derivatives_from_reduced(&y_k?, lambdas))
     }
 
     /// `log|S|₊` with its derivatives in the log strengths of the penalties it was built from.
@@ -1787,13 +1769,9 @@ impl PenaltyPseudologdet {
         // `S_k = rootᵀroot`, so the numerically stable Gram form of the reduced
         // projection (`reduced_from_root`, #2644) costs nothing extra here — it
         // replaces one `block × block` multiply with one `rank_k × block` one.
-        // A penalty whose cached root does not match its cached `local` shape is
-        // a malformed component; fall back to the direct contraction rather than
-        // panicking inside an infallible derivative routine.
         let project = |penalty: &gam_terms::construction::CanonicalPenalty| {
             let start = penalty.col_range.start;
             let end = penalty.col_range.end;
-            let root_matches = penalty.root.ncols() == end - start;
             if let Some((span_idx, span)) = self
                 .block_spans
                 .iter()
@@ -1825,24 +1803,15 @@ impl PenaltyPseudologdet {
                 let w_block = self
                     .w_factor
                     .slice(s![start..end, span.rank_start..span.rank_end]);
-                let y = if root_matches {
-                    Self::reduced_from_root(&penalty.root.dot(&w_block))
-                } else {
-                    w_block.t().dot(&penalty.local.dot(&w_block))
-                };
+                let y = Self::reduced_from_root(&penalty.root.dot(&w_block));
                 ReducedPenalty {
                     span: Some(span_idx),
                     rank_offset: span.rank_start,
                     y: ReducedY::Dense(y),
                 }
             } else {
-                // Overlapping/global fallback: still avoid cloning the block view.
                 let w_block = self.w_factor.slice(s![start..end, ..]);
-                let y = if root_matches {
-                    Self::reduced_from_root(&penalty.root.dot(&w_block))
-                } else {
-                    w_block.t().dot(&penalty.local.dot(&w_block))
-                };
+                let y = Self::reduced_from_root(&penalty.root.dot(&w_block));
                 ReducedPenalty::over_all_columns(y)
             }
         };
@@ -2110,7 +2079,7 @@ mod tests {
         // Value: log(e^ρ) = ρ
         assert!((pld.value() - rho).abs() < 1e-12, "value should be ρ");
 
-        let (det1, det2) = pld.rho_derivatives(&[s_k], &[lambda]);
+        let (det1, det2) = pld.rho_derivatives(&[s_k], &[lambda]).unwrap();
 
         // First derivative: should be 1.0 (= λ · tr(S⁺ S_k) = λ · (1/λ) = 1)
         assert!(
@@ -2145,7 +2114,7 @@ mod tests {
             pld.value()
         );
 
-        let (det1, det2) = pld.rho_derivatives(&[s1, s2], &lambdas);
+        let (det1, det2) = pld.rho_derivatives(&[s1, s2], &lambdas).unwrap();
 
         // Each ∂_ρk L = 1 (diagonal, independent).
         assert!((det1[0] - 1.0).abs() < 1e-12);
@@ -2291,7 +2260,7 @@ mod tests {
         assert_eq!(pld.rank(), 1);
         assert!((pld.value() - (8.0 + ridge).ln()).abs() < 1e-12);
 
-        let (det1, det2) = pld.rho_derivatives(&[s1, s2], &lambdas);
+        let (det1, det2) = pld.rho_derivatives(&[s1, s2], &lambdas).unwrap();
         assert!((det1[0] - 8.0 / (8.0 + ridge)).abs() < 1e-12);
         assert!(det1[1].abs() < 1e-12);
         assert!(det2[[0, 1]].abs() < 1e-12);
@@ -2337,7 +2306,7 @@ mod tests {
             let pld =
                 PenaltyPseudologdet::from_components(&[s0.clone(), s1.clone()], &lambdas, ridge)
                     .unwrap();
-            let (det1, _) = pld.rho_derivatives(&[s0.clone(), s1.clone()], &lambdas);
+            let (det1, _) = pld.rho_derivatives(&[s0.clone(), s1.clone()], &lambdas).unwrap();
 
             let h = 1e-5_f64;
             let fd1 = (value_at([rho[0], rho1 + h]) - value_at([rho[0], rho1 - h])) / (2.0 * h);
@@ -2732,7 +2701,8 @@ mod tests {
 
         let (block_first, block_second) =
             block_factored.rho_derivatives_from_penalties(&penalties, &lambdas);
-        let (dense_first, dense_second) = dense.rho_derivatives(&dense_components, &lambdas);
+        let (dense_first, dense_second) =
+            dense.rho_derivatives(&dense_components, &lambdas).unwrap();
 
         for k in 0..lambdas.len() {
             assert!((block_first[k] - dense_first[k]).abs() < 1e-11);
@@ -2797,7 +2767,7 @@ mod tests {
             "dense component double penalty must keep positive-lambda structural rank"
         );
 
-        let (det1, _) = pld.rho_derivatives(&penalties, &lambdas);
+        let (det1, _) = pld.rho_derivatives(&penalties, &lambdas).unwrap();
         assert!((det1[0] - 2.0).abs() < 1e-9);
         assert!((det1[1] - 1.0).abs() < 1e-9);
     }
@@ -3046,7 +3016,7 @@ mod tests {
         let lambdas: Vec<f64> = rho.iter().map(|r| r.exp()).collect();
         let pld = PenaltyPseudologdet::from_components(&components, &lambdas, 0.0)
             .expect("dense rotated double penalty stays evaluable");
-        let (det1, _) = pld.rho_derivatives(&components, &lambdas);
+        let (det1, _) = pld.rho_derivatives(&components, &lambdas).unwrap();
 
         let value_at = |rho: &[f64]| -> f64 {
             let lambdas: Vec<f64> = rho.iter().map(|r| r.exp()).collect();

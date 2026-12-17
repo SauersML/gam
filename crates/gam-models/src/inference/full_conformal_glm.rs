@@ -1501,7 +1501,7 @@ impl GlmFullConformalSubstrate {
                 )
             })?;
         let (logdet_gradient, logdet_hessian) =
-            pseudo_logdet.rho_derivatives(&reselection.units, &lambdas);
+            pseudo_logdet.rho_derivatives(&reselection.units, &lambdas)?;
         let mut value = 0.5 * beta.dot(&s_rho.dot(&beta))
             + chol.diag().iter().map(|d| d.ln()).sum::<f64>()
             - 0.5 * pseudo_logdet.value();
