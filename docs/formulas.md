@@ -170,8 +170,9 @@ p-value is small.
 
 `shape=` takes `monotone_increasing`, `monotone_decreasing`, `convex`, `concave`,
 or a list such as `[monotone_increasing, concave]`. The constraint holds
-everywhere on the range of the data, not only at the data points. Where the true
-curve is flat, the intervals of a constrained smooth cover less than they state.
+everywhere on the range of the data, not only at the data points. At a step or a
+corner of the true curve, the intervals of a constrained smooth cover less than they
+state.
 
 ```python
 dose = rng.uniform(0, 1, 300)
@@ -183,15 +184,25 @@ model = gamfit.fit(trial, "y ~ s(dose, shape=[monotone_increasing, concave])")
 surface. Shapes need a B-spline basis, so `cyclic`, `bs=cr`, `ti` and the radial
 smooths refuse them. A constrained term has no p-value.
 
-**Its intervals are too narrow where the curve is flat or has a corner.** The fitted
-curve is the mean of the curves that have the shape, weighted as the fit without the
-shape weighs them. Where the true curve is flat, that mean lies too far from flat. For
-simulated increasing curves with a step or a bend after a flat stretch (200 and 1,000
-rows, 12 and 25 coefficients, 200 data sets each), the 95% intervals held 53% to 73%
-of the curve; without the shape it was 92% to 95%. For a straight rising line both were
-at 94% to 95%. If your curve may be flat somewhere, take the interval from the same
-model without `shape=`. A better method is being tested
-([#4633](https://github.com/SauersML/gam/issues/4633)).
+**Its intervals are too narrow at a step or a corner.** The fitted curve is the mean of
+the curves that have the shape, weighted as a fit without the shape weighs them at the
+same smoothing. That mean rounds off what is sharp. In simulations with 200 rows and
+normal noise (120 data sets for each curve), the 95% intervals held this share of the
+true curve:
+
+| True curve | `shape=` | held |
+|---|---|---|
+| rises | increasing | 95% |
+| a bowl | convex | 97% |
+| flat | increasing | 92% |
+| a straight line | convex | 91% |
+| a steep step, flat on both sides | increasing | 69% |
+| a sharp corner | convex | 70% |
+
+If your curve may have a step or a corner, take the interval from the same model without
+`shape=`. Where the data contradict the shape, compare the intervals with the closest
+curve that has it: they held 88% to 97% of that one, and 63% with a Gamma response. A
+better method is being tested ([#4633](https://github.com/SauersML/gam/issues/4633)).
 
 Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
 `noise_formula`, a survival response, a marginal slope, a transformation or a link
