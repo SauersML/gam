@@ -6,7 +6,6 @@ use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use faer::Side;
 use gam::FitConfig;
 use gam::faer_ndarray::FaerCholesky;
-use gam::families::inverse_link::apply_inverse_link_vec;
 use gam::families::survival::lognormal_kernel::latent_cloglog_jet5;
 use gam::inference::quadrature::{
     QuadratureContext, integrated_family_moments_jet, integrated_inverse_link_mean_and_derivative,
@@ -25,14 +24,20 @@ use gam::types::{
 use gam_math::special::logistic;
 use ndarray::{Array1, array};
 use statrs::distribution::{ContinuousCDF, Normal};
-use std::f64::consts::{E, FRAC_2_PI, TAU};
+use std::f64::consts::{E, FRAC_2_PI, PI, TAU};
+
+/// The means of a link without parameters, as fits and predictions read them.
+fn means(link: StandardLink, eta: &[f64]) -> Vec<f64> {
+    let link = InverseLink::Standard(link);
+    let mean = |&eta: &f64| inverse_link_mu_d1_for_inverse_link(&link, eta).expect("a mean").0;
+    eta.iter().map(mean).collect()
+}
 
 /// All probabilities below exp(-50) were once the same, and those below exp(-36) had no
 /// digits left (#344, #746, #756).
 #[test]
 fn small_complementary_log_log_probabilities_keep_their_digits() {
-    let probabilities =
-        |eta: &[f64]| apply_inverse_link_vec(eta, "cloglog").expect("probabilities");
+    let probabilities = |eta: &[f64]| means(StandardLink::CLogLog, eta);
     let eta: Vec<f64> = (-1400..=6).map(|i| 0.5 * f64::from(i)).collect();
     let p = probabilities(&eta);
     for (eta, p) in eta.iter().zip(&p) {
@@ -51,13 +56,22 @@ fn small_complementary_log_log_probabilities_keep_their_digits() {
 fn small_probit_probabilities_keep_their_digits() {
     let normal = Normal::new(0.0, 1.0).expect("a normal law");
     let eta: Vec<f64> = (-48..=48).map(|i| 0.25 * f64::from(i)).collect();
-    let p = apply_inverse_link_vec(&eta, "probit").expect("probabilities");
+    let p = means(StandardLink::Probit, &eta);
     for ((eta, p), other) in eta.iter().zip(&p).zip(p.iter().rev()) {
         let expected = normal.cdf(*eta);
         assert!((p - expected).abs() <= 1e-9 * expected, "{p:e} at {eta}, not {expected:e}");
         assert!((p + other - 1.0).abs() < 1e-12, "{p} at {eta} and {other} on the other side");
     }
     assert!(p[..=48].windows(2).all(|pair| pair[0] < pair[1]), "not increasing: {p:?}");
+}
+
+/// The lower tail of a Cauchy law is `1/(πx)`, which `1/2 - atan(x)/π` rounds to 0.
+#[test]
+fn small_cauchit_probabilities_keep_their_digits() {
+    for x in [1e8, 1e20, 1e300] {
+        let p = means(StandardLink::Cauchit, &[-x])[0];
+        assert!((p * x * PI - 1.0).abs() < 2e-14, "{p:e} at -{x:e}");
+    }
 }
 
 #[test]
