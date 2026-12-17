@@ -1,5 +1,29 @@
 ## Unreleased
 
+- **Event histories with very few events are fitted.** The search for hidden traits tries loadings far
+  beyond the data. Out there a rate can be too small for full precision, or the integral over the
+  trait can need a finer rule, and gam refused the whole fit for it: with 40 people, for instance,
+  where one kind of event happened once and another once or never. It now uses the finer rule, or
+  keeps the model without the trait and records that step as unresolved. Where nobody had any event,
+  it no longer searches for traits.
+- **A model of one kind of event is fitted where nobody had it at one level of a covariate.** It was
+  refused; only models of several kinds were not. gam used to fit such data once without Jeffreys'
+  prior, and again with it once that had failed. The design now decides: the prior acts on what
+  neither a penalty nor an event of that kind reaches, in one fit. A kind with fewer events than
+  coefficients without a penalty can get slightly different estimates from that.
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
+- **Latent survival models no longer condition on surviving the first instant.** A row without
+  delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
+  and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
+  likelihood where the fitted Weibull shape is small: at shape 0.012 four fifths of the hazard up to
+  time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
+  in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
+  every row do not change.
 <!--
 One line per change that a user can notice: what is different, not how it was done.
 Put it under Changed, Added or Fixed. Commit messages hold the rest.

@@ -6,16 +6,15 @@
 //! prior bounds it: it counts half an event for the coefficient, so a mark with
 //! no event is fitted at `1/(2E)` for an exposure `E`.
 //!
-//! The prior is armed only where the fit without it proves that it has no
-//! finite mode ([`JeffreysArming`]); every other fit is the penalised
-//! likelihood's own. It acts on the directions of a mark's block that no penalty
-//! reaches and along which the log-intensity of none of the mark's own events
-//! moves ([`EventHistoryFamily::with_penalties`]). What a mark's own events reach is
-//! therefore fitted as it would be alone, whatever the other marks lack. A mark with
-//! fewer events than unpenalised coefficients leaves directions open that its exposure
-//! alone may bound; the prior acts on those too, once another direction needs it. A
-//! penalised direction has its smoothing prior, the loadings have the prior that
-//! decides the number of factors, and neither may be counted again here.
+//! It acts on the directions of a mark's block that no penalty reaches and along
+//! which the log-intensity of none of the mark's own events moves
+//! ([`EventHistoryFamily::with_penalties`]). Where there is none, the fit is the
+//! penalised likelihood's own. What a mark's own events reach is therefore fitted as
+//! it would be alone, whatever the other marks lack. A mark with fewer events than
+//! unpenalised coefficients leaves directions open that its exposure alone may bound;
+//! the prior acts on those too. A penalised direction has its smoothing prior, the
+//! loadings have the prior that decides the number of factors, and neither may be
+//! counted again here.
 //!
 //! The information it is read from is the marks' at the population intensity,
 //! `Σ_n Δ_dn e^{η_dn} x_dn x_dnᵀ` in the block of mark `d`. It does not depend
@@ -24,20 +23,19 @@
 
 use super::EventHistoryFamily;
 use crate::cohort::SubjectNodes;
-use gam_custom_family::JeffreysArming;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
 use gam_problem::custom_family::{JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative};
-use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
+use gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty;
 use ndarray::{Array1, Array2, Axis, Zip, s};
 use std::sync::Arc;
 
 impl EventHistoryFamily {
     /// Record what bounds the coefficients without Jeffreys' prior: a matrix whose
     /// kernel is what neither a penalty of a mark's block nor an event of the mark
-    /// reaches. Every other block, and that of a measured mark, is held out of the
-    /// kernel whole.
-    pub(super) fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
+    /// reaches, or `None` where that is nothing. Every other block, and that of a
+    /// measured mark, is held out of the kernel whole.
+    pub(super) fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Result<Self, String> {
         let offsets = self.block_offsets();
         let mut bounded = Array2::eye(self.total_width());
         let measured: Vec<usize> = self.measured_marks().collect();
@@ -56,8 +54,9 @@ impl EventHistoryFamily {
             }
             bounded.slice_mut(s![block.clone(), block]).assign(&sum);
         }
-        self.bounded = Some(Arc::new(bounded));
-        self
+        let open = jeffreys_subspace_from_penalty(bounded.view())?.columns.ncols();
+        self.bounded = (open > 0).then(|| Arc::new(bounded));
+        Ok(self)
     }
 
     /// Refuse states that are not this family's, or not those of `blocks` specs.
@@ -119,12 +118,6 @@ impl EventHistoryFamily {
             along[block[0] + j] = 1.0;
         }
         Ok(-self.mark_information(states, states.len(), None, &[&along])?)
-    }
-}
-
-impl JeffreysArming for EventHistoryFamily {
-    fn with_jeffreys_armed(&self, evidence: Option<&JeffreysArmingEvidence>) -> Self {
-        Self { jeffreys_armed: evidence.is_some(), ..self.clone() }
     }
 }
 
