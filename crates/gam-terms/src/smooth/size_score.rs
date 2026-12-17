@@ -27,38 +27,70 @@ pub(super) const LANES: usize = 4;
 /// One number for each of those strengths.
 pub(super) type Lanes = [f64; LANES];
 
-/// The evidence of one size at one `ρ = ln λ`, with the quantities whose
-/// monotonicity in `ρ` bounds its slope between two points.
+/// The scale of the working data: known, or profiled from the squares that a curve leaves.
+#[derive(Clone, Copy)]
+pub(super) struct Noise {
+    pub(super) known: Option<f64>,
+    /// The rows that carry weight, less the unpenalized functions.
+    pub(super) freedom: f64,
+}
+
+impl Noise {
+    pub(super) fn scale(&self, misfit: f64) -> f64 {
+        self.known.unwrap_or(misfit / self.freedom)
+    }
+
+    /// Twice the negative log likelihood that `misfit` leaves, increasing in it.
+    pub(super) fn cost(&self, misfit: f64) -> f64 {
+        match self.known {
+            Some(scale) => misfit / scale,
+            None => self.freedom * ((misfit / self.freedom).ln() + 1.0),
+        }
+    }
+}
+
+/// The evidence of one size at one `ρ = ln λ`, with what bounds it between two of them.
 #[derive(Clone, Copy)]
 pub(super) struct Evidence {
     pub(super) rho: f64,
     /// The negative log restricted likelihood, up to a constant all sizes
-    /// share.
+    /// share: half of [`Noise::cost`] and of `log_det`.
     pub(super) value: f64,
-    /// `tr((G + λS)⁻¹λS)`, increasing in `ρ`.
+    /// `ln|G + λS| − ln|λS|₊`, with the prior of the unpenalized functions.
+    pub(super) log_det: f64,
+    /// `tr((G + λS)⁻¹λS)`, the derivative of `log_det` but for the rank of `S`.
     pub(super) penalized: f64,
+    /// The most by which rounding moves `penalized`.
+    pub(super) rounding: f64,
     /// The degrees of freedom of the curve, `tr((G + λS)⁻¹G)`.
     pub(super) free: f64,
-    /// `β̂ᵀSβ̂`, decreasing in `ρ`.
-    pub(super) roughness: f64,
-    /// `φ`: fixed, or profiled and then increasing in `ρ`.
+    /// `λβ̂ᵀSβ̂`, the derivative of `misfit`.
+    pub(super) bent: f64,
+    /// `φ`: known, or profiled and then increasing in `ρ`.
     pub(super) scale: f64,
     /// The weighted squares the curve leaves, with those of its penalty.
     pub(super) misfit: f64,
 }
 
 /// One size of a chain against the working data, as a function of `ρ = ln λ`.
+///
+/// In the directions that make `G` and `S` diagonal the penalty holds the share
+/// `μ = 1/(1 + e^{τ−ρ})` of each, and with constants `m ≥ 0`
+///
+/// `misfit = m₀ + Σ mμ`, `log_det = Σ ln(1 + e^{τ−ρ})`, `penalized = Σ μ`.
+///
+/// Nothing here needs those directions. That they exist is what the bounds of
+/// [`Self::floor`] rest on.
 pub(super) trait SizeScore: Sync {
     /// The range of `ρ` outside which the penalty is nothing or everything.
     fn range(&self) -> (f64, f64);
     fn penalty_rank(&self) -> f64;
     /// The rows that carry weight.
     fn observations(&self) -> f64;
+    fn noise(&self) -> Noise;
     /// The evidence at each `ρ` of `rhos`. `None` where the working response leaves no scale to
     /// profile, or the rows do not determine the unpenalized functions.
     fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]>;
-    /// The most by which rounding moves [`Evidence::penalized`] at `rho`.
-    fn rounding(&self, rho: f64) -> f64;
 
     /// What a criterion of `n` rows resolves, `1/2n`.
     fn resolution(&self) -> f64 {
@@ -70,18 +102,10 @@ pub(super) trait SizeScore: Sync {
         self.search().map(|(points, best)| points[best])
     }
 
-    /// The places [`Self::best_evidence`] looks at, and which of them is the best. The
-    /// monotone parts of the slope `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound
-    /// it on a cell from the cell's two ends, so a cell is dropped once it provably
-    /// holds nothing better and cut into equal parts otherwise, as many as leave no lane
-    /// idle. The slope is at least `−½ rank S`, so a cell narrower than twice the
-    /// resolution over that rank is always dropped.
+    /// The places [`Self::best_evidence`] looks at, and which of them is the best. A cell is
+    /// dropped once it provably holds nothing better ([`Self::floor`]) and cut otherwise, at
+    /// two places or more, as many as leave no lane idle.
     fn search(&self) -> Option<(Vec<Evidence>, usize)> {
-        let penalty_rank = self.penalty_rank();
-        let slope = |lambda_at: &Evidence, curve_at: &Evidence, penalized: f64| {
-            0.5 * (lambda_at.rho.exp() * curve_at.roughness / curve_at.scale + penalized
-                - penalty_rank)
-        };
         let (low, high) = self.range();
         let step = (high - low) / (LANES - 1) as f64;
         let mut points = self.evidences(std::array::from_fn(|i| low + step * i as f64))?.to_vec();
@@ -92,28 +116,19 @@ pub(super) trait SizeScore: Sync {
             };
             let best = (0..points.len()).fold(0, least);
             let bar = points[best].value - self.resolution();
-            cells.retain(|&(left, right)| {
-                let (a, b) = (&points[left], &points[right]);
-                let width = b.rho - a.rho;
-                let least = (a.penalized - self.rounding(a.rho)).max(0.0);
-                let most = (b.penalized + self.rounding(b.rho)).min(penalty_rank);
-                let floor = (a.value + width * slope(a, b, least).min(0.0))
-                    .max(b.value - width * slope(b, a, most).max(0.0));
-                floor < bar
-            });
+            cells.retain(|&(left, right)| self.floor(&points[left], &points[right]) < bar);
             if cells.is_empty() {
                 return Some((points, best));
             }
-            let cuts = cells.len().next_multiple_of(LANES);
+            let cuts = (2 * cells.len()).next_multiple_of(LANES);
             let mut rhos = Vec::with_capacity(cuts);
             let mut parts = Vec::with_capacity(cells.len() + cuts);
             for (cell, &(left, right)) in cells.iter().enumerate() {
                 let inside = cuts / cells.len() + usize::from(cell < cuts % cells.len());
-                let step = (points[right].rho - points[left].rho) / (inside + 1) as f64;
                 let mut from = left;
-                for cut in 1..=inside {
+                for rho in self.places(&points[left], &points[right], inside) {
                     let at = points.len() + rhos.len();
-                    rhos.push(points[left].rho + step * cut as f64);
+                    rhos.push(rho);
                     parts.push((from, at));
                     from = at;
                 }
@@ -126,6 +141,87 @@ pub(super) trait SizeScore: Sync {
             points.extend(found.into_iter().flatten());
             cells = parts;
         }
+    }
+
+    /// The degrees of freedom that a strength leaves the curve beside its unpenalized
+    /// functions: `log_det` falls by them per unit of `ρ`.
+    fn unheld(&self, at: &Evidence) -> f64 {
+        self.penalty_rank() - at.penalized
+    }
+
+    /// `count` places between `a` and `b`, in ascending order. The first is where the cubic
+    /// through both values and slopes is least, or the middle if the evidence does not turn
+    /// from falling to rising. Each further one halves the widest gap, so two halve the cell.
+    fn places(&self, a: &Evidence, b: &Evidence, count: usize) -> Vec<f64> {
+        let [fall, rise] = [a, b].map(|at| 0.5 * (at.bent / at.scale - self.unheld(at)));
+        let width = b.rho - a.rho;
+        let turn = 3.0 * (a.value - b.value) / width + fall + rise;
+        let root = (turn * turn - fall * rise).sqrt();
+        let least = b.rho - width * (rise + root - turn) / (rise - fall + 2.0 * root);
+        let turns = fall < 0.0 && rise > 0.0 && a.rho < least && least < b.rho;
+        let mut places = vec![a.rho, if turns { least } else { 0.5 * (a.rho + b.rho) }, b.rho];
+        while places.len() < count + 2 {
+            let gap = |right: usize| places[right] - places[right - 1];
+            let widest = (2..places.len())
+                .fold(1, |widest, right| if gap(right) > gap(widest) { right } else { widest });
+            places.insert(widest, 0.5 * (places[widest - 1] + places[widest]));
+        }
+        places[1..=count].to_vec()
+    }
+
+    /// A value the evidence does not fall below between `a` and `b`, the larger of two.
+    ///
+    /// The first follows `cost` and `log_det` apart. The misfit is a minimum of functions
+    /// linear in `λ`, so it lies above its chord in `λ`. `log_det` is convex in `ρ`, so it lies
+    /// above its two tangents. Beside each tangent the cost of the chord is convex and has its
+    /// least value in closed form.
+    ///
+    /// The second follows the slopes at the ends with the least curvature `q` between them,
+    /// and is what ends the search: it misses the least value by the square of a slope. With
+    /// `μ′ = μ(1 − μ)`, `|μ″| ≤ μ′` and `−½μ′ ≤ μ‴ ≤ μ′`, the derivative `P′` of the misfit
+    /// changes by no more than a factor `e` per unit of `ρ`, `P″` lies no more than
+    /// `½w max P′` below its mean over the width `w`, and that of `penalized` is at least its
+    /// rise over `e^w − 1`.
+    fn floor(&self, a: &Evidence, b: &Evidence) -> f64 {
+        let (width, noise) = (b.rho - a.rho, self.noise());
+        let growth = width.exp_m1();
+        let steep = self.unheld(a) + a.rounding;
+        let flat = (self.unheld(b) - b.rounding).max(0.0);
+
+        // From `a` on, the chord is `a.misfit + pitch (e^t − 1)`.
+        let pitch = (b.misfit - a.misfit).max(0.0) / growth;
+        let base = a.misfit.min(b.misfit);
+        let beside = |tangent: f64, fall: f64, from: f64, to: f64| {
+            let turn = match noise.known {
+                Some(scale) => fall * scale / pitch,
+                None => fall * (base - pitch) / (pitch * (noise.freedom - fall)),
+            };
+            let at = |t: f64| 0.5 * (noise.cost(base + pitch * t.exp_m1()) + tangent - fall * t);
+            // Where the cost grows more slowly than `fall` throughout there is no turn.
+            [from, turn.ln().clamp(from, to), to].map(at).into_iter().fold(f64::INFINITY, f64::min)
+        };
+        let far = b.log_det + flat * width;
+        let meet = if steep > flat {
+            ((a.log_det - far) / (steep - flat)).clamp(0.0, width)
+        } else {
+            width
+        };
+        let apart = beside(a.log_det, steep, 0.0, meet).min(beside(far, flat, meet, width));
+
+        let most = ((a.bent * b.bent).sqrt() * (0.5 * width).exp()).max(a.bent).max(b.bent);
+        let bend = ((b.bent - a.bent) / width - 0.5 * width * most).max(-most);
+        let bend = bend / if bend < 0.0 { a.scale } else { b.scale };
+        // `φ` grows with the misfit at most in proportion, and `P′` is never above that.
+        let share = most / a.misfit.max(most).max(f64::MIN_POSITIVE);
+        let spread = (steep - flat - 2.0 * (a.rounding + b.rounding)).max(0.0) / growth;
+        let curvature = 0.5 * (bend - most / a.scale * share + spread);
+        let follow = |value: f64, slope: f64| {
+            let turn = if curvature > 0.0 { (-slope / curvature).clamp(0.0, width) } else { width };
+            value.min(value + turn * (slope + 0.5 * curvature * turn))
+        };
+        let forward = follow(a.value, 0.5 * (a.bent / a.scale - steep));
+        let back = follow(b.value, 0.5 * (flat - b.bent / b.scale));
+        apart.max(forward).max(back)
     }
 }
 
@@ -184,7 +280,7 @@ struct SpectralModel {
     /// The weighted squares of the response that those functions leave.
     spread: f64,
     observations: f64,
-    fixed_scale: Option<f64>,
+    noise: Noise,
     range: (f64, f64),
     /// The rounding of every `g` and of every `s`.
     errors: [f64; 2],
@@ -251,12 +347,13 @@ impl SpectralModel {
         if least > most {
             return Ok(None);
         }
+        let observations = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
         let model = Self {
             penalized,
             lines,
             spread,
-            observations: weights.iter().filter(|weight| **weight > 0.0).count() as f64,
-            fixed_scale: data.scale,
+            observations,
+            noise: Noise { known: data.scale, freedom: observations - lines as f64 },
             range: (least + log_gradient_resolution(), most - log_gradient_resolution()),
             errors: [error / see, error / bend],
         };
@@ -268,33 +365,32 @@ impl SpectralModel {
     fn evidence(&self, rho: f64) -> Option<Evidence> {
         let strength = rho.exp();
         let (mut misfit, mut log_det) = (self.spread, 0.0);
-        let (mut penalized, mut roughness) = (0.0, 0.0);
+        let (mut penalized, mut slope) = (0.0, 0.0);
         for &Direction { seen, bent, moment } in &self.penalized {
             let (held, whole) = (strength * bent, seen + strength * bent);
             misfit -= moment / whole;
             log_det += (seen / held).ln_1p();
             penalized += held / whole;
-            roughness += bent * moment / (whole * whole);
+            slope += held * moment / (whole * whole);
         }
-        let freedom = self.observations - self.lines as f64;
-        let scale = self.fixed_scale.unwrap_or(misfit / freedom);
-        if !(scale > 0.0) {
-            return None;
-        }
-        let misfit_term = match self.fixed_scale {
-            Some(scale) => misfit / scale,
-            None => freedom * (scale.ln() + 1.0),
-        };
-        let value = 0.5 * (misfit_term + log_det);
-        value.is_finite().then(|| Evidence {
+        let scale = self.noise.scale(misfit);
+        let value = 0.5 * (self.noise.cost(misfit) + log_det);
+        (scale > 0.0 && value.is_finite()).then(|| Evidence {
             rho,
             value,
+            log_det,
             penalized,
+            rounding: self.rounding(strength),
             free: (self.lines + self.penalized.len()) as f64 - penalized,
-            roughness,
+            bent: slope,
             scale,
             misfit,
         })
+    }
+
+    fn rounding(&self, strength: f64) -> f64 {
+        let error = self.errors[0] + strength * self.errors[1];
+        self.penalized.iter().map(|at| error / (at.seen + strength * at.bent)).sum()
     }
 }
 
@@ -311,14 +407,12 @@ impl SizeScore for SpectralModel {
         self.observations
     }
 
+    fn noise(&self) -> Noise {
+        self.noise
+    }
+
     fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]> {
         let [a, b, c, d] = rhos.map(|rho| self.evidence(rho));
         Some([a?, b?, c?, d?])
-    }
-
-    fn rounding(&self, rho: f64) -> f64 {
-        let strength = rho.exp();
-        let error = self.errors[0] + strength * self.errors[1];
-        self.penalized.iter().map(|at| error / (at.seen + strength * at.bent)).sum()
     }
 }
