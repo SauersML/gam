@@ -32,7 +32,7 @@
 //! with `H`, `C` the flex bases. Under the standard normal law the tilt is
 //! Gaussian, `ν_i = N(−A_i·B_i/P_i, 1/P_i)` with `P_i = 1 + B_i²`, and
 //! `g_i = √P_i`; each basis expectation is then exact in closed form, because
-//! the runtime basis is a piecewise cubic with constant extensions past its
+//! the runtime basis is a piecewise polynomial with constant extensions past its
 //! support. Under an empirical law the tilt is the reweighted grid.
 //!
 //! The Fisher information of the likelihood is `JᵀWJ` with `J` this total
@@ -470,8 +470,8 @@ fn scaled_design_rows(design: &DesignMatrix, scale: &Array1<f64>) -> Result<Arra
     Ok(out)
 }
 
-/// `E[C(X)]` for `X ~ N(mean, sd²)` and the runtime basis `C`: a piecewise
-/// cubic on its spans, `C(l) + ...` in the span-local coordinate `x − l`, and
+/// `E[C(X)]` for `X ~ N(mean, sd²)` and the runtime basis `C`: a polynomial
+/// on each of its spans, in the span-local coordinate `x − l`, and
 /// constant past each support end. Each span contributes
 /// `Σ_k c_k·E[(X − l)^k; l ≤ X ≤ r]`, from the truncated standard-normal
 /// moments `I_k = ∫_α^β v^k φ(v) dv` through `X − l = d + sd·v`, `d = mean − l`.
@@ -488,11 +488,10 @@ fn gaussian_runtime_expectation(
     if sd == 0.0 {
         return Ok(runtime.design(&Array1::from_elem(1, mean))?.row(0).to_owned());
     }
-    let p = runtime.basis_dim();
     let (support_left, support_right) = runtime.support_interval()?;
-    let [c0, c1, c2, c3] = runtime.cubic_tables()?;
-    let mut out = Array1::<f64>::zeros(p);
-    out.scaled_add(normal_cdf((support_left - mean) / sd), &c0.row(0));
+    let tables = runtime.power_tables();
+    let mut out = Array1::<f64>::zeros(runtime.basis_dim());
+    out.scaled_add(normal_cdf((support_left - mean) / sd), &tables[0].row(0));
     out.scaled_add(
         normal_cdf((mean - support_right) / sd),
         &runtime.right_boundary_value_row,
@@ -500,28 +499,31 @@ fn gaussian_runtime_expectation(
     // `v^k·φ(v)` is 0 wherever the density has underflowed, including a
     // standardised endpoint that overflowed.
     let tail_moment = |v: f64, density: f64| if density == 0.0 { 0.0 } else { v * density };
+    let mut moments = vec![0.0; tables.len()];
     for span in 0..runtime.span_count() {
         let (left, right) = runtime.span_interval(span)?;
         let alpha = (left - mean) / sd;
         let beta = (right - mean) / sd;
-        let i0 = if alpha >= 0.0 {
+        moments[0] = if alpha >= 0.0 {
             normal_cdf(-alpha) - normal_cdf(-beta)
         } else {
             normal_cdf(beta) - normal_cdf(alpha)
         };
-        let (phi_alpha, phi_beta) = (normal_pdf(alpha), normal_pdf(beta));
-        let i1 = phi_alpha - phi_beta;
-        let a1 = tail_moment(alpha, phi_alpha);
-        let b1 = tail_moment(beta, phi_beta);
-        let i2 = i0 + a1 - b1;
-        let i3 = 2.0 * i1 + tail_moment(alpha, a1) - tail_moment(beta, b1);
+        // `I_k = (k − 1)·I_{k−2} + α^{k−1}·φ(α) − β^{k−1}·φ(β)`.
+        let (mut at_alpha, mut at_beta) = (normal_pdf(alpha), normal_pdf(beta));
+        for k in 1..moments.len() {
+            let carried = if k > 1 { (k - 1) as f64 * moments[k - 2] } else { 0.0 };
+            moments[k] = carried + at_alpha - at_beta;
+            at_alpha = tail_moment(alpha, at_alpha);
+            at_beta = tail_moment(beta, at_beta);
+        }
+        // Multiplying the functional by `d + sd·v` leaves `E[(X − l)^k; l ≤ X ≤ r]` in front.
         let d = mean - left;
-        let j0 = i0;
-        let j1 = d * i0 + sd * i1;
-        let j2 = d * d * i0 + 2.0 * d * sd * i1 + sd * sd * i2;
-        let j3 = d * d * d * i0 + 3.0 * d * d * sd * i1 + 3.0 * d * sd * sd * i2 + sd * sd * sd * i3;
-        for k in 0..p {
-            out[k] += c0[[span, k]] * j0 + c1[[span, k]] * j1 + c2[[span, k]] * j2 + c3[[span, k]] * j3;
+        for (k, table) in tables.iter().enumerate() {
+            out.scaled_add(moments[0], &table.row(span));
+            for i in 0..moments.len() - 1 - k {
+                moments[i] = d * moments[i] + sd * moments[i + 1];
+            }
         }
     }
     if let Some(k) = out.iter().position(|v| !v.is_finite()) {

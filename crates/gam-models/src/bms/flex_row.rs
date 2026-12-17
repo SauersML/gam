@@ -14,10 +14,10 @@
 //!
 //! # Where the width goes
 //!
-//! On one span every column of a deviation is one cubic in the span's local
-//! coordinate, so the law reaches the score columns only through
-//! `(1, t, t², t³)`, `t = z − left`, and the link columns only through
-//! `(1, σ, σ², σ³)`, `σ = u − left`. On a cell, which is one score span and one
+//! On one span every column of a deviation is one polynomial of [`TERMS`] terms in the
+//! span's local coordinate, so the law reaches the score columns only through the
+//! powers of `t = z − left`, and the link columns only through those of
+//! `σ = u − left`. On a cell, which is one score span and one
 //! link span, the calibration's derivatives read the law only through
 //! `E[φ(η)·σ^n·t^m]` and `E[η·φ(η)·σ^n·t^m]`: tables whose size does not depend on
 //! the deviations' widths. Each span's column table carries them to the columns
@@ -57,13 +57,20 @@ use std::ops::{Add, AddAssign, Mul, Neg, Range, Sub};
 /// Directions a seeded scalar carries at once.
 const LANES: usize = 4;
 
+/// The coefficients of a deviation on a span: its degree, a cubic's, and one.
+pub(super) const TERMS: usize = 4;
+/// The powers of `σ` and `t` together that a second derivative of the calibration reads.
+const CURVED: usize = 2 * TERMS - 1;
+/// The degree of `η²` on a cell.
+const SQUARE_DEGREE: usize = 2 * (TERMS - 1);
+
 /// The cell-moment degree a standard-normal row needs for its gradient, its
 /// Hessian, and its Hessian along one and two directions: every seed order
-/// multiplies the integrand by `η` times the index's move, a sextic.
-pub(super) const GRADIENT_DEGREE: usize = 3;
-pub(super) const HESSIAN_DEGREE: usize = 9;
-pub(super) const THIRD_DEGREE: usize = 15;
-pub(super) const FOURTH_DEGREE: usize = 21;
+/// multiplies the integrand by `η` times the index's move, which has the degree of `η²`.
+pub(super) const GRADIENT_DEGREE: usize = TERMS - 1;
+pub(super) const HESSIAN_DEGREE: usize = GRADIENT_DEGREE + SQUARE_DEGREE;
+pub(super) const THIRD_DEGREE: usize = HESSIAN_DEGREE + SQUARE_DEGREE;
+pub(super) const FOURTH_DEGREE: usize = THIRD_DEGREE + SQUARE_DEGREE;
 
 /// A scalar of the row lowering: `f64`, or `f64` with nilpotent seed parts.
 trait RowScalar:
@@ -311,57 +318,47 @@ impl<const L: usize> RowScalar for TwoSeed<L> {
     }
 }
 
-/// One span of a deviation basis: column `k` is `Σ_m columns[m][k]·x^m` in the
-/// local coordinate `x = value − left`. Past the support every column is the
-/// constant it saturated at, so only `columns[0]` is read there. An absent
-/// deviation is one flat span with no columns.
+/// One span of a deviation basis: column `k` is `Σ_m columns[m][k]·x^m` over
+/// `m < terms` in the local coordinate `x = value − left`. Past the support every
+/// column is the constant it saturated at, one term. An absent deviation is one
+/// constant span with no columns.
 #[derive(Clone, Copy)]
 struct Span<'a> {
     left: f64,
     /// The values strictly inside belong to this span.
     inside: [f64; 2],
-    columns: [&'a [f64]; 4],
-    flat: bool,
+    columns: [&'a [f64]; TERMS],
+    terms: usize,
 }
 
 impl<'a> Span<'a> {
     fn at(runtime: Option<&'a DeviationRuntime>, value: f64) -> Result<Self, String> {
-        const EMPTY: &[f64] = &[];
+        let mut columns: [&[f64]; TERMS] = [&[]; TERMS];
         let Some(runtime) = runtime else {
             return Ok(Self {
                 left: 0.0,
                 inside: [f64::NEG_INFINITY, f64::INFINITY],
-                columns: [EMPTY; 4],
-                flat: true,
+                columns,
+                terms: 1,
             });
         };
-        let contiguous = || "deviation span tables are not contiguous".to_string();
-        let [c0, c1, c2, c3] = runtime.cubic_tables()?;
-        let (left_end, right_end) = runtime.support_interval()?;
-        if value < left_end || value > right_end {
-            let (left, inside, saturated) = if value < left_end {
-                let row = c0.row(0).to_slice();
-                (left_end, [f64::NEG_INFINITY, left_end], row)
-            } else {
-                let row = runtime.right_boundary_value_row.as_slice();
-                (right_end, [right_end, f64::INFINITY], row)
-            };
-            return Ok(Self {
-                left,
-                inside,
-                columns: [saturated.ok_or_else(contiguous)?, EMPTY, EMPTY, EMPTY],
-                flat: true,
-            });
+        let rows = runtime.rows_at::<TERMS>(value)?;
+        let mut terms = 0;
+        for (column, row) in columns.iter_mut().zip(rows.powers.into_iter().flatten()) {
+            *column = row
+                .to_slice()
+                .ok_or_else(|| "deviation span tables are not contiguous".to_string())?;
+            terms += 1;
         }
-        let index = runtime.left_biased_span_index_for(value)?;
-        let (left, right) = runtime.span_interval(index)?;
-        let row = |table: &'a Array2<f64>| table.row(index).to_slice().ok_or_else(contiguous);
-        Ok(Self {
-            left,
-            inside: [left, right],
-            columns: [row(c0)?, row(c1)?, row(c2)?, row(c3)?],
-            flat: false,
-        })
+        let (first, last) = runtime.support_interval()?;
+        let inside = if value < first {
+            [f64::NEG_INFINITY, first]
+        } else if value > last {
+            [last, f64::INFINITY]
+        } else {
+            [rows.left, rows.right]
+        };
+        Ok(Self { left: rows.left, inside, columns, terms })
     }
 
     /// Room for every span a monotone walk over `runtime` can enter.
@@ -387,12 +384,12 @@ impl<'a> Span<'a> {
     }
 
     fn powers(&self) -> Range<usize> {
-        0..if self.flat { 1 } else { 4 }
+        0..self.terms
     }
 
     /// The coefficients of `Σ_k β_k·column_k`.
-    fn combine<S: RowScalar>(&self, beta: &[S]) -> [S; 4] {
-        let mut out = [S::constant(0.0); 4];
+    fn combine<S: RowScalar>(&self, beta: &[S]) -> [S; TERMS] {
+        let mut out = [S::constant(0.0); TERMS];
         for m in self.powers() {
             for (&beta, &column) in beta.iter().zip(self.columns[m]) {
                 out[m] += beta * column;
@@ -403,7 +400,7 @@ impl<'a> Span<'a> {
 
     /// `out_k += Σ_m column_k,m·sums_m`.
     #[inline]
-    fn lift<S: RowScalar>(&self, sums: &[S; 4], out: &mut [S]) {
+    fn lift<S: RowScalar>(&self, sums: &[S; TERMS], out: &mut [S]) {
         for m in self.powers() {
             for (out, &column) in out.iter_mut().zip(self.columns[m]) {
                 *out += sums[m] * column;
@@ -413,8 +410,8 @@ impl<'a> Span<'a> {
 
     /// The columns' weights against a local power vector: `out_m = Σ_k
     /// column_k,m·row_k`, the transpose of [`Self::lift`].
-    fn restrict(&self, row: &[f64]) -> [f64; 4] {
-        let mut out = [0.0; 4];
+    fn restrict(&self, row: &[f64]) -> [f64; TERMS] {
+        let mut out = [0.0; TERMS];
         for m in self.powers() {
             out[m] = self.columns[m].iter().zip(row).map(|(c, r)| c * r).sum();
         }
@@ -426,8 +423,8 @@ impl<'a> Span<'a> {
 #[derive(Clone, Copy)]
 struct Node {
     z: f64,
-    /// `t^m` on the node's score span, `m = 0..=6`.
-    t: [f64; 7],
+    /// `t^m` on the node's score span.
+    t: [f64; CURVED],
     eta: f64,
     /// `ω·φ(η)/N`.
     density: f64,
@@ -454,9 +451,9 @@ type Powers<S, const D: usize> = [[S; D]; D];
 /// What the calibration's derivatives read of the law on one cell.
 struct CellLaw<S> {
     /// `s·E[φ(η)·σ^n·t^m]`.
-    first: Powers<S, 4>,
+    first: Powers<S, TERMS>,
     /// `s²·E[η·φ(η)·σ^n·t^m]`.
-    second: Powers<S, 7>,
+    second: Powers<S, CURVED>,
     /// What the cell's moving edges add to the second derivatives in `(a, a)`,
     /// `(a, b)` and `(b, b)`.
     edges: [S; 3],
@@ -466,8 +463,8 @@ struct CellLaw<S> {
 /// `t = z − score_left`, and `w(u) = Σ_n w_n·σ^n` with
 /// `σ = u − link_left = offset + b·t`.
 struct CellPoint<S> {
-    h: [S; 4],
-    w: [S; 4],
+    h: [S; TERMS],
+    w: [S; TERMS],
     score_left: f64,
     link_left: f64,
     offset: S,
@@ -523,21 +520,21 @@ pub(super) struct RowDerivatives<S> {
 /// The law on one span, in its local powers. `first` weighs by the
 /// density; the others are the second-order rows against `a`, against `b` and
 /// against the span itself, whose entries depend on the powers' sum alone.
-/// `cubic` is the deviation itself there.
+/// `deviation` is the deviation itself there.
 struct SpanSums<S> {
-    cubic: [S; 4],
-    first: [S; 4],
-    with_a: [S; 4],
-    with_b: [S; 4],
-    own: [S; 7],
+    deviation: [S; TERMS],
+    first: [S; TERMS],
+    with_a: [S; TERMS],
+    with_b: [S; TERMS],
+    own: [S; CURVED],
 }
 
 impl<S: RowScalar> CellLaw<S> {
     fn zero() -> Self {
         let zero = S::constant(0.0);
         Self {
-            first: [[zero; 4]; 4],
-            second: [[zero; 7]; 7],
+            first: [[zero; TERMS]; TERMS],
+            second: [[zero; CURVED]; CURVED],
             edges: [zero; 3],
         }
     }
@@ -549,52 +546,76 @@ impl<S: RowScalar> SpanSums<S> {
         spans
             .iter()
             .map(|span| Self {
-                cubic: span.combine(beta),
-                first: [zero; 4],
-                with_a: [zero; 4],
-                with_b: [zero; 4],
-                own: [zero; 7],
+                deviation: span.combine(beta),
+                first: [zero; TERMS],
+                with_a: [zero; TERMS],
+                with_b: [zero; TERMS],
+                own: [zero; CURVED],
             })
             .collect()
     }
 }
 
-/// `x^m`'s first, second and third derivatives for `m = 0..=3`.
+/// `x^m` and its first three derivatives, `[order][m]`.
 #[inline(always)]
-fn power_derivatives(x: f64) -> [[f64; 4]; 4] {
-    let x2 = x * x;
-    [
-        [1.0, x, x2, x2 * x],
-        [0.0, 1.0, 2.0 * x, 3.0 * x2],
-        [0.0, 0.0, 2.0, 6.0 * x],
-        [0.0, 0.0, 0.0, 6.0],
-    ]
+fn power_derivatives(x: f64) -> [[f64; TERMS]; 4] {
+    let mut out = [[0.0; TERMS]; 4];
+    let mut power = 1.0;
+    for entry in &mut out[0] {
+        *entry = power;
+        power *= x;
+    }
+    for order in 1..4 {
+        for m in order..TERMS {
+            out[order][m] = m as f64 * out[order - 1][m - 1];
+        }
+    }
+    out
 }
 
+/// `Σ_m left_m·right_m`.
 #[inline(always)]
-fn dot4(left: &[f64; 4], right: &[f64; 4]) -> f64 {
-    left[0] * right[0] + left[1] * right[1] + left[2] * right[2] + left[3] * right[3]
+fn dot_terms<S: RowScalar>(left: &[S; TERMS], right: &[S; TERMS]) -> S {
+    let mut sum = left[0] * right[0];
+    for m in 1..TERMS {
+        sum += left[m] * right[m];
+    }
+    sum
 }
 
 /// `Σ_k c_k·x^k`.
 #[inline(always)]
-fn horner<S: RowScalar>(c: &[S; 4], x: S) -> S {
-    ((c[3] * x + c[2]) * x + c[1]) * x + c[0]
+fn horner<S: RowScalar>(c: &[S; TERMS], x: S) -> S {
+    let mut sum = c[TERMS - 1];
+    for &next in c[..TERMS - 1].iter().rev() {
+        sum = sum * x + next;
+    }
+    sum
 }
 
-/// `Σ_{k<3} c_k·row(k)`.
+/// The coefficients of `d/dx Σ_k c_k·x^k`.
 #[inline(always)]
-fn quadratic<S: RowScalar>(c: &[S; 3], row: impl Fn(usize) -> S) -> S {
-    c[0] * row(0) + c[1] * row(1) + c[2] * row(2)
+fn slope_terms<S: RowScalar>(c: &[S; TERMS]) -> [S; TERMS - 1] {
+    std::array::from_fn(|k| c[k + 1] * (k + 1) as f64)
+}
+
+/// `Σ_k c_k·row(k)` over the terms of a slope.
+#[inline(always)]
+fn along_slope<S: RowScalar>(c: &[S; TERMS - 1], row: impl Fn(usize) -> S) -> S {
+    let mut sum = c[0] * row(0);
+    for (k, &c) in c.iter().enumerate().skip(1) {
+        sum += c * row(k);
+    }
+    sum
 }
 
 /// The coefficients in `z` of `Σ_k c_k·(offset + slope·z)^k`.
 #[inline]
-fn through_affine<S: RowScalar>(c: &[S; 4], offset: S, slope: S) -> [S; 4] {
-    let zero = S::constant(0.0);
-    let mut out = [c[3], zero, zero, zero];
-    for &next in c[..3].iter().rev() {
-        for k in (1..4).rev() {
+fn through_affine<S: RowScalar>(c: &[S; TERMS], offset: S, slope: S) -> [S; TERMS] {
+    let mut out = [S::constant(0.0); TERMS];
+    out[0] = c[TERMS - 1];
+    for &next in c[..TERMS - 1].iter().rev() {
+        for k in (1..TERMS).rev() {
             out[k] = out[k] * offset + out[k - 1] * slope;
         }
         out[0] = out[0] * offset + next;
@@ -616,7 +637,7 @@ fn add_powers<S: RowScalar, const D: usize>(
     sums: &mut Powers<S, D>,
     weight: S,
     sigma: S,
-    t: &[f64; 7],
+    t: &[f64; CURVED],
 ) {
     let mut power = weight;
     for (n, row) in sums.iter_mut().enumerate() {
@@ -751,8 +772,8 @@ impl<'a> FlexRow<'a> {
                 let unit = CalibrationUnit::new(marginal.q);
                 row.marginal = unit.marginal_stack();
                 let mut nodes = Vec::with_capacity(grid.nodes.len());
-                let mut h = [0.0; 4];
-                let mut w = [0.0; 4];
+                let mut h = [0.0; TERMS];
+                let mut w = [0.0; TERMS];
                 for (index, (node, node_weight)) in grid.pairs().enumerate() {
                     let u = a + b * node;
                     let score = Span::enter(&mut row.score_spans, score_warp, node)?;
@@ -772,12 +793,15 @@ impl<'a> FlexRow<'a> {
                         }
                     }
                     let x = node - row.score_spans[score].left;
-                    let (x2, x3) = (x * x, x * x * x);
                     let warp = horner(&h, x);
+                    let mut t = [1.0; CURVED];
+                    for m in 1..CURVED {
+                        t[m] = t[m - 1] * x;
+                    }
                     let eta = scale * (u + b * warp + horner(&w, u - row.link_spans[link].left));
                     nodes.push(Node {
                         z: node,
-                        t: [1.0, x, x2, x3, x2 * x2, x2 * x3, x3 * x3],
+                        t,
                         eta,
                         density: node_weight * unit.density(eta),
                     });
@@ -889,7 +913,10 @@ impl<'a> FlexRow<'a> {
         let link_left = S::constant(cell.link_left);
         for node in nodes {
             let Node { eta, density, t, .. } = node;
-            let warp = cell.h[0] + cell.h[1] * t[1] + cell.h[2] * t[2] + cell.h[3] * t[3];
+            let mut warp = cell.h[0];
+            for m in 1..TERMS {
+                warp += cell.h[m] * t[m];
+            }
             let sigma = cell.offset + b * t[1];
             let index = (sigma + link_left + b * warp + horner(&cell.w, sigma)) * self.scale;
             let weight = index.compose([*density, -eta * density, (eta * eta - 1.0) * density])
@@ -924,15 +951,15 @@ impl<'a> FlexRow<'a> {
         let zero = S::constant(0.0);
         let one = S::constant(1.0);
         let (s, b) = (self.scale, point.b);
-        // The index as a cubic in `z`.
+        // The index as a polynomial in `z`.
         let warp = through_affine(&cell.h, S::constant(-cell.score_left), one);
         let link = through_affine(&cell.w, point.a - S::constant(cell.link_left), b);
-        let mut index: [S; 4] = std::array::from_fn(|k| warp[k] * b + link[k]);
+        let mut index: [S; TERMS] = std::array::from_fn(|k| warp[k] * b + link[k]);
         index[0] += point.a;
         index[1] += b;
         let index = index.map(|coefficient| coefficient * s);
 
-        let mut factor = [zero; 13];
+        let mut factor = [zero; 2 * SQUARE_DEGREE + 1];
         factor[0] = one;
         if S::ORDER > 0 {
             let delta = index.map(S::seeds);
@@ -943,11 +970,11 @@ impl<'a> FlexRow<'a> {
                 }
             }
             if S::ORDER > 1 {
-                let mut bend = [0.0; 7];
-                let mut square = [zero; 7];
+                let mut bend = [0.0; SQUARE_DEGREE + 1];
+                let mut square = [zero; SQUARE_DEGREE + 1];
                 bend[0] = -0.5;
-                for i in 0..4 {
-                    for j in 0..4 {
+                for i in 0..TERMS {
+                    for j in 0..TERMS {
                         bend[i + j] += 0.5 * eta[i] * eta[j];
                         square[i + j] += delta[i] * delta[j];
                     }
@@ -960,10 +987,10 @@ impl<'a> FlexRow<'a> {
             }
         }
         let held: &[f64] = &entry.state.moments;
-        let count = if second { 10 } else { 4 };
-        let mut moments = [zero; 10];
+        let count = 1 + if second { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
+        let mut moments = [zero; HESSIAN_DEGREE + 1];
         for (k, moment) in moments[..count].iter_mut().enumerate() {
-            let reach = 6 * S::ORDER;
+            let reach = SQUARE_DEGREE * S::ORDER;
             for (&factor, &held) in factor[..=reach].iter().zip(&held[k..=k + reach]) {
                 *moment += factor * held;
             }
@@ -993,7 +1020,10 @@ impl<'a> FlexRow<'a> {
             }
             if second && self.link_support.contains(&tau) {
                 let x = tau - cell.link_left;
-                let slope = cell.w[1] + cell.w[2] * (2.0 * x) + cell.w[3] * (3.0 * x * x);
+                let mut slope = zero;
+                for &next in slope_terms(&cell.w).iter().rev() {
+                    slope = slope * x + next;
+                }
                 let term = slope * pair_density(z, horner(&index, z)) * inverse_b * (-sign * s);
                 law.edges[0] += term;
                 law.edges[1] += term * z;
@@ -1005,11 +1035,11 @@ impl<'a> FlexRow<'a> {
         law.first = local_powers(first, cell.score_left, cell.offset, b);
         if second {
             let by_index = std::array::from_fn(|k| {
-                (index[0] * moments[k]
-                    + index[1] * moments[k + 1]
-                    + index[2] * moments[k + 2]
-                    + index[3] * moments[k + 3])
-                    * (s * s)
+                let mut sum = index[0] * moments[k];
+                for (m, &index) in index.iter().enumerate().skip(1) {
+                    sum += index * moments[k + m];
+                }
+                sum * (s * s)
             });
             law.second = local_powers(by_index, cell.score_left, cell.offset, b);
         }
@@ -1032,7 +1062,7 @@ impl<'a> FlexRow<'a> {
         let mut link = SpanSums::over(&self.link_spans, &point.beta_w);
         // `s²·E[η·φ(η)·σ^n·t^m]` per cell, `[m][n]`.
         let crossed = second && p_h > 0 && p_w > 0;
-        let mut cross = vec![[[zero; 4]; 4]; if crossed { self.cells.len() } else { 0 }];
+        let mut cross = vec![[[zero; TERMS]; TERMS]; if crossed { self.cells.len() } else { 0 }];
         let mut first_b = zero;
         let mut slope_slope = zero;
         let mut slope_a = zero;
@@ -1040,7 +1070,7 @@ impl<'a> FlexRow<'a> {
             let left = self.score_spans[cell.score].left;
             let link_left = self.link_spans[cell.link].left;
             let (score, link) = (&mut score[cell.score], &mut link[cell.link]);
-            let (h, w) = (score.cubic, link.cubic);
+            let (h, w) = (score.deviation, link.deviation);
             let local = CellPoint {
                 h,
                 w,
@@ -1057,13 +1087,20 @@ impl<'a> FlexRow<'a> {
                 }
             };
             // `∂η/∂a = s·e_a` and `∂η/∂b = s·e_b`, with `e_a = 1 + w′(u)` a
-            // quadratic in `σ` and `e_b = z·e_a + h(z)`.
-            let e_a = [S::constant(1.0) + w[1], w[2] * 2.0_f64, w[3] * 3.0_f64];
-            let over_h = |row: &[S]| h[0] * row[0] + h[1] * row[1] + h[2] * row[2] + h[3] * row[3];
-            let by_a = quadratic(&e_a, |n| first[n][0]);
+            // polynomial in `σ` and `e_b = z·e_a + h(z)`.
+            let mut e_a = slope_terms(&w);
+            e_a[0] += S::constant(1.0);
+            let over_h = |row: &[S]| {
+                let mut sum = h[0] * row[0];
+                for m in 1..TERMS {
+                    sum += h[m] * row[m];
+                }
+                sum
+            };
+            let by_a = along_slope(&e_a, |n| first[n][0]);
             out.a += by_a;
-            first_b += by_a * left + quadratic(&e_a, |n| first[n][1]) + over_h(&first[0]);
-            for m in 0..4 {
+            first_b += by_a * left + along_slope(&e_a, |n| first[n][1]) + over_h(&first[0]);
+            for m in 0..TERMS {
                 score.first[m] += first[0][m];
                 link.first[m] += first[m][0];
             }
@@ -1072,39 +1109,45 @@ impl<'a> FlexRow<'a> {
             }
             // A term's second derivative is `φ(η)·(η″ − η·η′η′ᵀ)`. These are the
             // tables of `η·φ(η)·e_a` and `η·φ(η)·e_b`.
-            let mut with_a = [[zero; 5]; 5];
-            for n in 0..5 {
-                for m in 0..5 - n {
-                    with_a[n][m] = quadratic(&e_a, |k| curved[n + k][m]);
+            let mut with_a = [[zero; TERMS + 1]; TERMS + 1];
+            for n in 0..=TERMS {
+                for m in 0..=TERMS - n {
+                    with_a[n][m] = along_slope(&e_a, |k| curved[n + k][m]);
                 }
             }
-            let mut with_b = [[zero; 4]; 4];
-            for n in 0..4 {
-                for m in 0..4 - n {
+            let mut with_b = [[zero; TERMS]; TERMS];
+            for n in 0..TERMS {
+                for m in 0..TERMS - n {
                     with_b[n][m] = with_a[n][m] * left + with_a[n][m + 1] + over_h(&curved[n][m..]);
                 }
             }
             // `w″(u)` against `1`, `t` and `t²`.
-            let bend = [0, 1, 2].map(|m| w[2] * first[0][m] * 2.0_f64 + w[3] * first[1][m] * 6.0_f64);
-            let a_b = quadratic(&e_a, |n| with_b[n][0]);
-            out.aa += bend[0] - quadratic(&e_a, |n| with_a[n][0]) + edges[0];
+            let bend = [0, 1, 2].map(|m| {
+                let mut sum = zero;
+                for n in 2..TERMS {
+                    sum += w[n] * first[n - 2][m] * (n * (n - 1)) as f64;
+                }
+                sum
+            });
+            let a_b = along_slope(&e_a, |n| with_b[n][0]);
+            out.aa += bend[0] - along_slope(&e_a, |n| with_a[n][0]) + edges[0];
             slope_a += bend[0] * left + bend[1] - a_b + edges[1];
             slope_slope += bend[0] * (left * left) + bend[1] * (2.0 * left) + bend[2]
-                - (a_b * left + quadratic(&e_a, |n| with_b[n][1]) + over_h(&with_b[0]))
+                - (a_b * left + along_slope(&e_a, |n| with_b[n][1]) + over_h(&with_b[0]))
                 + edges[2];
-            for m in 0..4 {
+            for m in 0..TERMS {
                 score.with_a[m] += -with_a[0][m];
                 score.with_b[m] += -with_b[0][m];
                 link.with_a[m] += -with_a[m][0];
                 link.with_b[m] += -with_b[m][0];
             }
             // `∂σ^n/∂u = n·σ^{n−1}`.
-            for n in 1..4 {
+            for n in 1..TERMS {
                 let lower = &first[n - 1];
                 link.with_a[n] += lower[0] * n as f64;
                 link.with_b[n] += (lower[0] * left + lower[1]) * n as f64;
             }
-            for k in 0..7 {
+            for k in 0..CURVED {
                 score.own[k] += curved[0][k];
                 link.own[k] += curved[k][0];
             }
@@ -1138,7 +1181,7 @@ impl<'a> FlexRow<'a> {
             }
             // The cross block's score side is lifted once per score span.
             if crossed {
-                let mut rows = vec![zero; 4 * p_w];
+                let mut rows = vec![zero; TERMS * p_w];
                 for (index, cell) in self.cells.iter().enumerate() {
                     for (row, sums) in rows.chunks_exact_mut(p_w).zip(&cross[index]) {
                         self.link_spans[cell.link].lift(sums, row);
@@ -1189,21 +1232,27 @@ impl<'a> FlexRow<'a> {
         let u = point.a + point.b * point.z;
         let t = point.z - S::constant(score.left);
         let sigma = u - S::constant(link.left);
-        let (t2, sigma2) = (t * t, sigma * sigma);
-        let t = [one, t, t2, t2 * t];
-        let sigma = [one, sigma, sigma2, sigma2 * sigma];
-        let steepen = [zero, one, sigma[1] * 2.0_f64, sigma2 * 3.0_f64];
-        let (warp, bent) = (score.combine(&point.beta_h), link.combine(&point.beta_w));
-        let sum = |left: &[S; 4], right: &[S; 4]| {
-            left[0] * right[0] + left[1] * right[1] + left[2] * right[2] + left[3] * right[3]
+        let powers = |x: S| {
+            let mut out = [one; TERMS];
+            for m in 1..TERMS {
+                out[m] = out[m - 1] * x;
+            }
+            out
         };
-        let warp = sum(&warp, &t);
-        let slope = one + sum(&bent, &steepen);
-        let curvature = bent[2] * 2.0_f64 + bent[3] * sigma[1] * 6.0_f64;
+        // `∂x^m/∂x` from `x^(m − 1)`.
+        let lowered = |powers: &[S; TERMS]| -> [S; TERMS] {
+            std::array::from_fn(|m| if m == 0 { zero } else { powers[m - 1] * m as f64 })
+        };
+        let (t, sigma) = (powers(t), powers(sigma));
+        let steepen = lowered(&sigma);
+        let (warp, bent) = (score.combine(&point.beta_h), link.combine(&point.beta_w));
+        let warp = dot_terms(&warp, &t);
+        let slope = one + dot_terms(&bent, &steepen);
+        let curvature = dot_terms(&bent, &lowered(&steepen));
         let s = self.scale;
-        let scaled = |powers: &[S; 4], factor: S| powers.map(|power| power * factor * s);
+        let scaled = |powers: &[S; TERMS], factor: S| powers.map(|power| power * factor * s);
         let mut out = ObservedJet {
-            eta: (u + point.b * warp + sum(&bent, &sigma)) * s,
+            eta: (u + point.b * warp + dot_terms(&bent, &sigma)) * s,
             a: slope * s,
             x: vec![zero; self.r],
             aa: curvature * s,
@@ -1486,8 +1535,8 @@ impl<'a> FlexRow<'a> {
     /// `F‴[LGLᵀ]` over the calibration's nodes, without the marginal's own term.
     fn calibration_third_trace(&self, nodes: &[Node], gram: &LiftedGram<'_>) -> ThirdTrace {
         let s = self.scale;
-        let mut score = vec![[0.0; 4]; self.score_spans.len()];
-        let mut link = vec![[0.0; 4]; self.link_spans.len()];
+        let mut score = vec![[0.0; TERMS]; self.score_spans.len()];
+        let mut link = vec![[0.0; TERMS]; self.link_spans.len()];
         let mut out = ThirdTrace {
             a: 0.0,
             x: vec![0.0; self.r],
@@ -1502,9 +1551,9 @@ impl<'a> FlexRow<'a> {
             let h = spans[0].combine(self.beta_h);
             let w = spans[1].combine(self.beta_w);
             for node in &nodes[cell.terms.clone()] {
-                let t = [node.t[0], node.t[1], node.t[2], node.t[3]];
+                let t: [f64; TERMS] = std::array::from_fn(|m| node.t[m]);
                 let sigma = power_derivatives(self.a + self.b * node.z - spans[1].left);
-                let jet = IndexJet::new(node.z, self.b, dot4(&h, &t), &w, t, sigma);
+                let jet = IndexJet::new(node.z, self.b, dot_terms(&h, &t), &w, t, sigma);
                 let (square, turned) = local.apply(&jet);
                 let traced = local.second_trace(&jet);
                 let Node { eta, density, .. } = *node;
@@ -1543,10 +1592,10 @@ impl<'a> FlexRow<'a> {
         local.restrict(gram, [score, link], [true; 2], self.h(), self.w());
         let t = power_derivatives(self.z - score.left)[0];
         let sigma = power_derivatives(self.a + self.b * self.z - link.left);
-        let warp = dot4(&score.combine(self.beta_h), &t);
+        let warp = dot_terms(&score.combine(self.beta_h), &t);
         let jet = IndexJet::new(self.z, self.b, warp, &link.combine(self.beta_w), t, sigma);
         let (_, turned) = local.apply(&jet);
-        let (mut score_sums, mut link_sums) = ([0.0; 4], [0.0; 4]);
+        let (mut score_sums, mut link_sums) = ([0.0; TERMS], [0.0; TERMS]);
         jet.accumulate_third(
             &local,
             &turned,
@@ -1563,11 +1612,11 @@ impl<'a> FlexRow<'a> {
 
 /// `out[start + k, start + l] −= Σ_mn column_k,m·sums[m + n]·column_l,n` over
 /// `k ≤ l`.
-fn lift_gram<S: RowScalar>(span: &Span<'_>, sums: &[S; 7], start: usize, r: usize, out: &mut [S]) {
+fn lift_gram<S: RowScalar>(span: &Span<'_>, sums: &[S; CURVED], start: usize, r: usize, out: &mut [S]) {
     let width = span.columns[0].len();
     for k in 0..width {
         // `Σ_m column_k,m·sums[m + n]` for each `n`.
-        let mut row = [S::constant(0.0); 4];
+        let mut row = [S::constant(0.0); TERMS];
         for m in span.powers() {
             let column = -span.columns[m][k];
             for (n, row) in row.iter_mut().enumerate() {
@@ -1619,14 +1668,14 @@ struct LocalGram {
     aa: f64,
     ab: f64,
     bb: f64,
-    a_score: [f64; 4],
-    b_score: [f64; 4],
-    a_link: [f64; 4],
-    b_link: [f64; 4],
-    score: [[f64; 4]; 4],
-    link: [[f64; 4]; 4],
+    a_score: [f64; TERMS],
+    b_score: [f64; TERMS],
+    a_link: [f64; TERMS],
+    b_link: [f64; TERMS],
+    score: [[f64; TERMS]; TERMS],
+    link: [[f64; TERMS]; TERMS],
     /// `score_link[m][n]` pairs `t^m` with `σ^n`.
-    score_link: [[f64; 4]; 4],
+    score_link: [[f64; TERMS]; TERMS],
     /// The score side of `score_link`, still over the link columns.
     half: Vec<f64>,
     scratch: Vec<f64>,
@@ -1649,9 +1698,9 @@ impl LocalGram {
         if changed[0] {
             self.a_score = score.restrict(&gram.ax[h.clone()]);
             self.b_score = score.restrict(&row(1)[h.clone()]);
-            self.score = [[0.0; 4]; 4];
+            self.score = [[0.0; TERMS]; TERMS];
             self.half.clear();
-            self.half.resize(4 * w.len(), 0.0);
+            self.half.resize(TERMS * w.len(), 0.0);
             for m in score.powers() {
                 self.scratch.clear();
                 self.scratch.resize(r, 0.0);
@@ -1670,7 +1719,7 @@ impl LocalGram {
         if changed[1] {
             self.a_link = link.restrict(&gram.ax[w.clone()]);
             self.b_link = link.restrict(&row(1)[w.clone()]);
-            self.link = [[0.0; 4]; 4];
+            self.link = [[0.0; TERMS]; TERMS];
             for m in link.powers() {
                 self.scratch.clear();
                 self.scratch.resize(w.len(), 0.0);
@@ -1685,7 +1734,7 @@ impl LocalGram {
             }
         }
         if changed[0] || changed[1] {
-            for m in 0..4 {
+            for m in 0..TERMS {
                 self.score_link[m] = link.restrict(&self.half[m * w.len()..(m + 1) * w.len()]);
             }
         }
@@ -1697,29 +1746,29 @@ impl LocalGram {
         let turned = LocalVector {
             a: self.aa * jet.a
                 + self.ab * jet.b
-                + dot4(&self.a_score, &jet.score)
-                + dot4(&self.a_link, &jet.sigma[0]),
+                + dot_terms(&self.a_score, &jet.score)
+                + dot_terms(&self.a_link, &jet.sigma[0]),
             b: self.ab * jet.a
                 + self.bb * jet.b
-                + dot4(&self.b_score, &jet.score)
-                + dot4(&self.b_link, &jet.sigma[0]),
+                + dot_terms(&self.b_score, &jet.score)
+                + dot_terms(&self.b_link, &jet.sigma[0]),
             score: lanes(|m| {
                 self.a_score[m] * jet.a
                     + self.b_score[m] * jet.b
-                    + dot4(&self.score[m], &jet.score)
-                    + dot4(&self.score_link[m], &jet.sigma[0])
+                    + dot_terms(&self.score[m], &jet.score)
+                    + dot_terms(&self.score_link[m], &jet.sigma[0])
             }),
             link: lanes(|n| {
                 self.a_link[n] * jet.a
                     + self.b_link[n] * jet.b
-                    + (0..4).map(|m| self.score_link[m][n] * jet.score[m]).sum::<f64>()
-                    + dot4(&self.link[n], &jet.sigma[0])
+                    + (0..TERMS).map(|m| self.score_link[m][n] * jet.score[m]).sum::<f64>()
+                    + dot_terms(&self.link[n], &jet.sigma[0])
             }),
         };
         let square = turned.a * jet.a
             + turned.b * jet.b
-            + dot4(&turned.score, &jet.score)
-            + dot4(&turned.link, &jet.sigma[0]);
+            + dot_terms(&turned.score, &jet.score)
+            + dot_terms(&turned.link, &jet.sigma[0]);
         (square, turned)
     }
 
@@ -1731,15 +1780,15 @@ impl LocalGram {
 
     /// `G` against `u` in one slot and `Σ_m c_m·σ^m` in the other.
     #[inline]
-    fn index_link(&self, z: f64, powers: &[f64; 4]) -> f64 {
-        dot4(&self.a_link, powers) + z * dot4(&self.b_link, powers)
+    fn index_link(&self, z: f64, powers: &[f64; TERMS]) -> f64 {
+        dot_terms(&self.a_link, powers) + z * dot_terms(&self.b_link, powers)
     }
 
     /// `⟨G, ζ′⟩` for the index's second derivative `ζ′`.
     #[inline]
     fn second_trace(&self, jet: &IndexJet) -> f64 {
         jet.bend * self.index_index(jet.z)
-            + 2.0 * dot4(&self.b_score, &jet.t)
+            + 2.0 * dot_terms(&self.b_score, &jet.t)
             + 2.0 * self.index_link(jet.z, &jet.sigma[1])
     }
 }
@@ -1747,8 +1796,8 @@ impl LocalGram {
 struct LocalVector {
     a: f64,
     b: f64,
-    score: [f64; 4],
-    link: [f64; 4],
+    score: [f64; TERMS],
+    link: [f64; TERMS],
 }
 
 /// The unscaled index `u + b·h(z) + w(u)` at one score, in the coordinates
@@ -1757,11 +1806,11 @@ struct IndexJet {
     z: f64,
     a: f64,
     b: f64,
-    t: [f64; 4],
+    t: [f64; TERMS],
     /// `b·t^m`.
-    score: [f64; 4],
+    score: [f64; TERMS],
     /// `σ^m` and its first three derivatives.
-    sigma: [[f64; 4]; 4],
+    sigma: [[f64; TERMS]; 4],
     /// `w″(u)` and `w‴(u)`.
     bend: f64,
     twist: f64,
@@ -1769,8 +1818,15 @@ struct IndexJet {
 
 impl IndexJet {
     #[inline]
-    fn new(z: f64, b: f64, warp: f64, w: &[f64; 4], t: [f64; 4], sigma: [[f64; 4]; 4]) -> Self {
-        let a = 1.0 + dot4(w, &sigma[1]);
+    fn new(
+        z: f64,
+        b: f64,
+        warp: f64,
+        w: &[f64; TERMS],
+        t: [f64; TERMS],
+        sigma: [[f64; TERMS]; 4],
+    ) -> Self {
+        let a = 1.0 + dot_terms(w, &sigma[1]);
         Self {
             z,
             a,
@@ -1778,8 +1834,8 @@ impl IndexJet {
             t,
             score: t.map(|power| b * power),
             sigma,
-            bend: dot4(w, &sigma[2]),
-            twist: dot4(w, &sigma[3]),
+            bend: dot_terms(w, &sigma[2]),
+            twist: dot_terms(w, &sigma[3]),
         }
     }
 
@@ -1792,17 +1848,17 @@ impl IndexJet {
         turned: &LocalVector,
         [c0, c1, c2]: [f64; 3],
         [out_a, out_b]: [&mut f64; 2],
-        out_score: &mut [f64; 4],
-        out_link: &mut [f64; 4],
+        out_score: &mut [f64; TERMS],
+        out_link: &mut [f64; TERMS],
     ) {
         let z = self.z;
         let along_u = turned.a + z * turned.b;
         let index_index = gram.index_index(z);
-        let through_u = c1 * (self.bend * along_u + dot4(&self.sigma[1], &turned.link))
+        let through_u = c1 * (self.bend * along_u + dot_terms(&self.sigma[1], &turned.link))
             + c2 * (self.twist * index_index + 2.0 * gram.index_link(z, &self.sigma[2]));
         *out_a += c0 * self.a + through_u;
-        *out_b += c0 * self.b + z * through_u + c1 * dot4(&self.t, &turned.score);
-        for m in 0..4 {
+        *out_b += c0 * self.b + z * through_u + c1 * dot_terms(&self.t, &turned.score);
+        for m in 0..TERMS {
             out_score[m] += c0 * self.score[m] + c1 * turned.b * self.t[m];
             out_link[m] += c0 * self.sigma[0][m]
                 + c1 * along_u * self.sigma[1][m]

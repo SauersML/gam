@@ -9,6 +9,7 @@
 //! deviation's columns.
 
 use super::family::BernoulliMarginalSlopeFamily;
+use super::flex_row::TERMS;
 use super::{DeviationRuntime, EmpiricalZGrid};
 use crate::latent_anchor::{CalibrationTail, sum_calibration_tail};
 use ndarray::Array1;
@@ -16,8 +17,8 @@ use ndarray::Array1;
 /// A deviation at fixed coefficients.
 struct Curve<'a> {
     breakpoints: &'a [f64],
-    /// Its cubic on each span, in `value − left`.
-    spans: Vec<[f64; 4]>,
+    /// Its polynomial on each span, in `value − left`.
+    spans: Vec<[f64; TERMS]>,
     /// The constants it saturates at on the left and right of its support.
     tails: [f64; 2],
 }
@@ -29,12 +30,12 @@ impl<'a> Curve<'a> {
             .breakpoints()
             .as_slice()
             .ok_or("deviation breakpoints are not contiguous")?;
-        let mut spans = vec![[0.0; 4]; runtime.span_count()];
-        for (power, table) in runtime.cubic_tables()?.into_iter().enumerate() {
-            for (span, columns) in spans.iter_mut().zip(table.rows()) {
-                span[power] = columns.iter().zip(beta).map(|(column, beta)| column * beta).sum();
-            }
-        }
+        let spans = (0..runtime.span_count())
+            .map(|span| {
+                let rows = runtime.rows_on_span::<TERMS>(span)?;
+                Ok(rows.read(|row| row.dot(beta)).coefficients)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
             breakpoints,
             spans,
@@ -57,13 +58,19 @@ impl<'a> Curve<'a> {
             return [self.tails[1], 0.0, 0.0];
         }
         let span = self.breakpoints[1..last].partition_point(|&edge| edge < value);
-        let [c0, c1, c2, c3] = self.spans[span];
+        let coefficients = &self.spans[span];
         let x = value - self.breakpoints[span];
-        [
-            ((c3 * x + c2) * x + c1) * x + c0,
-            (3.0 * c3 * x + 2.0 * c2) * x + c1,
-            6.0 * c3 * x + 2.0 * c2,
-        ]
+        let [mut curve, mut slope, mut bend] = [0.0; 3];
+        for (power, &c) in coefficients.iter().enumerate().rev() {
+            curve = curve * x + c;
+            if power > 0 {
+                slope = slope * x + power as f64 * c;
+            }
+            if power > 1 {
+                bend = bend * x + (power * (power - 1)) as f64 * c;
+            }
+        }
+        [curve, slope, bend]
     }
 }
 

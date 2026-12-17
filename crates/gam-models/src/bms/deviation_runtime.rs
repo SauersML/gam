@@ -168,14 +168,14 @@ impl From<LocalPolynomial<4>> for exact_kernel::LocalSpanCubic {
 
 /// The rows of the span tables that hold at a value, by power. A power without a row is zero for
 /// every basis function.
-struct SpanRows<'a, const N: usize> {
-    left: f64,
-    right: f64,
-    powers: [Option<ArrayView1<'a, f64>>; N],
+pub(super) struct SpanRows<'a, const N: usize> {
+    pub(super) left: f64,
+    pub(super) right: f64,
+    pub(super) powers: [Option<ArrayView1<'a, f64>>; N],
 }
 
 impl<const N: usize> SpanRows<'_, N> {
-    fn read(&self, entry: impl Fn(&ArrayView1<'_, f64>) -> f64) -> LocalPolynomial<N> {
+    pub(super) fn read(&self, entry: impl Fn(&ArrayView1<'_, f64>) -> f64) -> LocalPolynomial<N> {
         LocalPolynomial {
             left: self.left,
             right: self.right,
@@ -552,15 +552,10 @@ impl DeviationRuntime {
         self.span_coefficients.len() - 1
     }
 
-    /// The tables of the four powers of a cubic deviation, refused at another degree.
-    pub(crate) fn cubic_tables(&self) -> Result<[&Array2<f64>; 4], String> {
-        let [c0, c1, c2, c3] = self.span_coefficients.as_slice() else {
-            return Err(DeviationRuntimeError::DimensionMismatch {
-                reason: format!("a cubic is read from a deviation of degree {}", self.degree()),
-            }
-            .into());
-        };
-        Ok([c0, c1, c2, c3])
+    /// The coefficients by power, `[m][[s, k]]` that of `(x − left_s)^m` of basis function `k` on
+    /// span `s`.
+    pub(super) fn power_tables(&self) -> &[Array2<f64>] {
+        &self.span_coefficients
     }
 
     // ── design evaluation ──
@@ -741,7 +736,10 @@ impl DeviationRuntime {
     }
 
     /// The tables' rows on span `span_idx`, refused where `N` coefficients don't hold the degree.
-    fn rows_on_span<const N: usize>(&self, span_idx: usize) -> Result<SpanRows<'_, N>, String> {
+    pub(super) fn rows_on_span<const N: usize>(
+        &self,
+        span_idx: usize,
+    ) -> Result<SpanRows<'_, N>, String> {
         if self.degree() >= N {
             return Err(DeviationRuntimeError::DimensionMismatch {
                 reason: format!(
@@ -761,7 +759,7 @@ impl DeviationRuntime {
     /// The tables' rows that hold at `value`. Strictly outside the knot support that is the row of
     /// the saturated tail values alone. An interior breakpoint uses the left span, so span-local
     /// highest derivatives match derivative designs.
-    fn rows_at<const N: usize>(&self, value: f64) -> Result<SpanRows<'_, N>, String> {
+    pub(super) fn rows_at<const N: usize>(&self, value: f64) -> Result<SpanRows<'_, N>, String> {
         let (left_ep, right_ep) = self.support_interval()?;
         let (left, saturated) = if value < left_ep {
             (left_ep, self.span_coefficients[0].row(0))
@@ -1018,7 +1016,6 @@ mod degree_tests {
                 assert!((sum - expected).abs() <= 1e-12, "degree {degree} at {value}");
             }
             assert_eq!(runtime.local_cubic_at(beta.view(), 0.0).is_ok(), degree == 3);
-            assert_eq!(runtime.cubic_tables().is_ok(), degree == 3);
         }
     }
 
