@@ -5,6 +5,7 @@
 //! labeled-rho aggregation/pullback helpers that drive the outer eval.
 
 use super::*;
+use gam_terms::construction::CanonicalPenalty;
 
 /// `exp` of each log-strength. One that does not give a finite strength is an error.
 pub(crate) fn exact_lambdas_from_log_strengths(
@@ -556,19 +557,6 @@ pub(crate) struct PenaltyRootTerm {
     pub(crate) root: Arc<Array2<f64>>,
 }
 
-impl PenaltyRootTerm {
-    /// `RᵀR` embedded at [`Self::columns`] of a `width × width` matrix: the penalty
-    /// matrix this term's root defines, in its block's (or the joint vector's)
-    /// coordinates.
-    pub(crate) fn embedded_penalty(&self, width: usize) -> Array2<f64> {
-        let mut matrix = Array2::<f64>::zeros((width, width));
-        matrix
-            .slice_mut(ndarray::s![self.columns.clone(), self.columns.clone()])
-            .assign(&self.root.t().dot(self.root.as_ref()));
-        matrix
-    }
-}
-
 /// The penalty `½Σ_k λ_k‖R_kβ‖²` at one coefficient vector, beside the bound on
 /// its rounding.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -665,24 +653,74 @@ impl BlockPenaltyRoots {
         self.terms.iter().filter(move |term| term.block == Some(b))
     }
 
-    /// `log|S_λ|₊` of each block, which the ψ derivatives of the criterion read.
+    /// `log|S_λ|₊` of the penalties on one block, or of the joint ones (`None`), on `width` columns,
+    /// with the penalties and strengths it is made of.
     ///
-    /// The rank is the penalties' own, as in the criterion's value. The assembled `S_λ` loses its
-    /// weak modes in its rounding when the strengths lie far apart.
+    /// The rank is the roots' own. The assembled `S_λ` loses its weak modes in its rounding when
+    /// the strengths lie far apart.
+    fn pseudologdet(
+        &self,
+        block: Option<usize>,
+        width: usize,
+    ) -> Result<(PenaltyPseudologdet, Vec<CanonicalPenalty>, Vec<f64>), CustomFamilyError> {
+        let (penalties, lambdas): (Vec<_>, Vec<_>) = self
+            .terms
+            .iter()
+            .filter(|term| term.block == block)
+            .map(|term| {
+                let root = term.root.as_ref().clone();
+                (CanonicalPenalty::from_root_on(root, term.columns.clone(), width), term.lambda)
+            })
+            .unzip();
+        let logdet = PenaltyPseudologdet::from_penalty_roots(&penalties, &lambdas, width)
+            .map_err(CustomFamilyError::trial_point)?;
+        Ok((logdet, penalties, lambdas))
+    }
+
+    /// `log|S_λ|₊` of each block, which the ψ derivatives of the criterion read.
     pub(crate) fn pseudologdets(&self) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
         use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
         self.s_lambdas
             .par_iter()
             .enumerate()
-            .map(|(b, s_lambda)| {
-                let (penalties, lambdas): (Vec<_>, Vec<_>) = self
-                    .block_terms(b)
-                    .map(|term| (term.embedded_penalty(s_lambda.nrows()), term.lambda))
-                    .unzip();
-                PenaltyPseudologdet::from_components(&penalties, &lambdas, 0.0)
+            .map(|(b, s_lambda)| Ok(self.pseudologdet(Some(b), s_lambda.nrows())?.0))
+            .collect()
+    }
+
+    /// `log|S_λ|₊` over all blocks and the joint penalties, with its derivatives in the log
+    /// strengths, in the order of [`Self::terms`].
+    pub(crate) fn log_strength_derivatives(
+        &self,
+    ) -> Result<PenaltyLogdetDerivs, CustomFamilyError> {
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+        let widths = self.s_lambdas.iter().map(Array2::nrows);
+        let joint = (None, widths.clone().sum());
+        let scopes: Vec<_> = widths
+            .enumerate()
+            .map(|(b, width)| (Some(b), width))
+            .chain(std::iter::once(joint))
+            .collect();
+        let parts = scopes
+            .into_par_iter()
+            .map(|(block, width)| {
+                let (logdet, penalties, lambdas) = self.pseudologdet(block, width)?;
+                Ok(logdet.log_strength_derivatives(&penalties, &lambdas))
             })
-            .collect::<Result<_, String>>()
-            .map_err(CustomFamilyError::trial_point)
+            .collect::<Result<Vec<_>, CustomFamilyError>>()?;
+        let count = self.terms.len();
+        let (mut first, mut second) = (Array1::zeros(count), Array2::zeros((count, count)));
+        let (mut value, mut value_error, mut start) = (0.0, 0.0, 0);
+        for part in parts {
+            let range = start..start + part.first.len();
+            start = range.end;
+            value += part.value;
+            value_error += part.value_error;
+            first.slice_mut(ndarray::s![range.clone()]).assign(&part.first);
+            if let Some(block) = &part.second {
+                second.slice_mut(ndarray::s![range.clone(), range]).assign(block);
+            }
+        }
+        Ok(PenaltyLogdetDerivs { value, value_error, first, second: Some(second) })
     }
 
     /// The depth of the accumulation [`Self::value`] charges, which the roots'
@@ -1054,6 +1092,29 @@ mod block_penalty_roots_tests {
                 );
             }
         }
+    }
+
+    /// A mode of 1e-14 of the largest is above the rounding of a small penalty, so its root keeps
+    /// it and the objective charges it. The log-determinant counts it too, in its value and in its
+    /// slope, and the ψ derivatives read the same one.
+    #[test]
+    fn the_log_determinant_counts_every_mode_the_roots_keep() {
+        let modes = [1.0_f64, 0.5, 1e-14];
+        let root = Array2::from_shape_fn((3, 3), |(i, j)| {
+            modes[i].sqrt() * (f64::from(u8::from(i == j)) - 2.0 / 3.0)
+        });
+        let specs = [ParameterBlockSpec {
+            penalties: vec![PenaltyMatrix::Dense(root.t().dot(&root))],
+            nullspace_dims: vec![0],
+            initial_log_lambdas: array![2.0],
+            ..gam_problem::test_support::spec_from_dense("a weak mode", Array2::eye(3))
+        }];
+        let roots = BlockPenaltyRoots::new(&specs, &[array![2.0]], None).expect("roots");
+        assert_eq!(roots.terms()[0].root.nrows(), 3);
+        let whole = roots.log_strength_derivatives().expect("log-determinant");
+        // The weak mode is 1e-7 in the root, so its share of the slope rounds by about ε/1e-7.
+        assert!((whole.first[0] - 3.0).abs() < 1e-7, "{} of 3 modes", whole.first[0]);
+        assert_eq!(whole.value, roots.pseudologdets().expect("blocks")[0].value());
     }
 
     /// One block at `beta`; the penalty reads nothing else of a state.

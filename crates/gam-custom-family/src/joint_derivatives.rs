@@ -599,6 +599,28 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
             .collect())
     }
 
+    /// The inner provider's traces from its rows, plus the traces of the formed `H_Φ` drifts.
+    fn hessian_second_derivative_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+    ) -> Result<Option<Vec<f64>>, String> {
+        let Some(mut traces) =
+            self.inner.hessian_second_derivative_correction_traces(factor, triples)?
+        else {
+            return Ok(None);
+        };
+        let drifts = self.jeffreys.second_order(triples)?;
+        for (trace, drift) in traces.iter_mut().zip(&drifts) {
+            *trace += (factor * &gam_linalg::faer_ndarray::fast_ab(drift, factor)).sum();
+        }
+        Ok(Some(traces))
+    }
+
+    fn has_hessian_second_derivative_correction_traces(&self) -> bool {
+        self.inner.has_hessian_second_derivative_correction_traces()
+    }
+
     fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
         true
     }

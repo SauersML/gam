@@ -20,6 +20,13 @@ use gam_problem::log_gradient_resolution;
 use ndarray::{Array2, s};
 use rayon::prelude::*;
 
+/// The strengths that are scored together: a banded model finds them in one sweep over its
+/// coefficients, in the lanes of a vector register.
+pub(super) const LANES: usize = 4;
+
+/// One number for each of those strengths.
+pub(super) type Lanes = [f64; LANES];
+
 /// The evidence of one size at one `ρ = ln λ`, with the quantities whose
 /// monotonicity in `ρ` bounds its slope between two points.
 #[derive(Clone, Copy)]
@@ -47,9 +54,9 @@ pub(super) trait SizeScore: Sync {
     fn penalty_rank(&self) -> f64;
     /// The rows that carry weight.
     fn observations(&self) -> f64;
-    /// `None` where the working response leaves no scale to profile, or the rows do not determine
-    /// the unpenalized functions.
-    fn evidence(&self, rho: f64) -> Option<Evidence>;
+    /// The evidence at each `ρ` of `rhos`. `None` where the working response leaves no scale to
+    /// profile, or the rows do not determine the unpenalized functions.
+    fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]>;
     /// The most by which rounding moves [`Evidence::penalized`] at `rho`.
     fn rounding(&self, rho: f64) -> f64;
 
@@ -66,8 +73,9 @@ pub(super) trait SizeScore: Sync {
     /// The places [`Self::best_evidence`] looks at, and which of them is the best. The
     /// monotone parts of the slope `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound
     /// it on a cell from the cell's two ends, so a cell is dropped once it provably
-    /// holds nothing better and halved otherwise. The slope is at least `−½ rank S`,
-    /// so a cell narrower than twice the resolution over that rank is always dropped.
+    /// holds nothing better and cut into equal parts otherwise, as many as leave no lane
+    /// idle. The slope is at least `−½ rank S`, so a cell narrower than twice the
+    /// resolution over that rank is always dropped.
     fn search(&self) -> Option<(Vec<Evidence>, usize)> {
         let penalty_rank = self.penalty_rank();
         let slope = |lambda_at: &Evidence, curve_at: &Evidence, penalized: f64| {
@@ -75,10 +83,14 @@ pub(super) trait SizeScore: Sync {
                 - penalty_rank)
         };
         let (low, high) = self.range();
-        let mut points = vec![self.evidence(low)?, self.evidence(high)?];
-        let mut best = if points[1].value < points[0].value { 1 } else { 0 };
-        let mut cells = vec![(0, 1)];
-        while !cells.is_empty() {
+        let step = (high - low) / (LANES - 1) as f64;
+        let mut points = self.evidences(std::array::from_fn(|i| low + step * i as f64))?.to_vec();
+        let mut cells: Vec<(usize, usize)> = (1..LANES).map(|right| (right - 1, right)).collect();
+        loop {
+            let least = |best: usize, at: usize| {
+                if points[at].value < points[best].value { at } else { best }
+            };
+            let best = (0..points.len()).fold(0, least);
             let bar = points[best].value - self.resolution();
             cells.retain(|&(left, right)| {
                 let (a, b) = (&points[left], &points[right]);
@@ -89,22 +101,31 @@ pub(super) trait SizeScore: Sync {
                     .max(b.value - width * slope(b, a, most).max(0.0));
                 floor < bar
             });
-            let middle = |&(left, right): &(usize, usize)| {
-                self.evidence(0.5 * (points[left].rho + points[right].rho))
-            };
-            let middles = cells.par_iter().map(middle).collect::<Option<Vec<Evidence>>>()?;
-            let mut halves = Vec::with_capacity(2 * cells.len());
-            for ((left, right), middle) in cells.into_iter().zip(middles) {
-                let at = points.len();
-                if middle.value < points[best].value {
-                    best = at;
-                }
-                points.push(middle);
-                halves.extend([(left, at), (at, right)]);
+            if cells.is_empty() {
+                return Some((points, best));
             }
-            cells = halves;
+            let cuts = cells.len().next_multiple_of(LANES);
+            let mut rhos = Vec::with_capacity(cuts);
+            let mut parts = Vec::with_capacity(cells.len() + cuts);
+            for (cell, &(left, right)) in cells.iter().enumerate() {
+                let inside = cuts / cells.len() + usize::from(cell < cuts % cells.len());
+                let step = (points[right].rho - points[left].rho) / (inside + 1) as f64;
+                let mut from = left;
+                for cut in 1..=inside {
+                    let at = points.len() + rhos.len();
+                    rhos.push(points[left].rho + step * cut as f64);
+                    parts.push((from, at));
+                    from = at;
+                }
+                parts.push((from, right));
+            }
+            let found = rhos
+                .par_chunks_exact(LANES)
+                .map(|lanes| self.evidences(std::array::from_fn(|lane| lanes[lane])))
+                .collect::<Option<Vec<_>>>()?;
+            points.extend(found.into_iter().flatten());
+            cells = parts;
         }
-        Some((points, best))
     }
 }
 
@@ -243,19 +264,7 @@ impl SpectralModel {
     }
 }
 
-impl SizeScore for SpectralModel {
-    fn range(&self) -> (f64, f64) {
-        self.range
-    }
-
-    fn penalty_rank(&self) -> f64 {
-        self.penalized.len() as f64
-    }
-
-    fn observations(&self) -> f64 {
-        self.observations
-    }
-
+impl SpectralModel {
     fn evidence(&self, rho: f64) -> Option<Evidence> {
         let strength = rho.exp();
         let (mut misfit, mut log_det) = (self.spread, 0.0);
@@ -286,6 +295,25 @@ impl SizeScore for SpectralModel {
             scale,
             misfit,
         })
+    }
+}
+
+impl SizeScore for SpectralModel {
+    fn range(&self) -> (f64, f64) {
+        self.range
+    }
+
+    fn penalty_rank(&self) -> f64 {
+        self.penalized.len() as f64
+    }
+
+    fn observations(&self) -> f64 {
+        self.observations
+    }
+
+    fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]> {
+        let [a, b, c, d] = rhos.map(|rho| self.evidence(rho));
+        Some([a?, b?, c?, d?])
     }
 
     fn rounding(&self, rho: f64) -> f64 {

@@ -14,12 +14,17 @@
 //! factor wider than the row's `r` primaries is replaced by the `r` columns
 //! `√λ_k·v_k` of `G_i`'s eigenpairs. Forming the drifts instead takes two fourth
 //! contractions and one third per row and pair.
+//!
+//! A block of rows projects `F` and the directions with one matrix product per
+//! surface. The third-order part needs no projection of the `u`: with
+//! `s = Σ_i J_iᵀ·t_i` it is `s·u`, for every pair.
 
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::flex_row::FOURTH_DEGREE;
 use gam_problem::ParameterBlockState;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView2, s};
+use std::ops::Range;
 
 impl BernoulliMarginalSlopeFamily {
     /// `tr(Fᵀ·(D_β H[u_i] + D²_β H[d_a, d_b])·F)` for each `i`, with `u_i` the
@@ -73,16 +78,6 @@ impl BernoulliMarginalSlopeFamily {
         }
         let flex = self.effective_flex_active(block_states)?;
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
-        let mode_columns: Vec<Array1<f64>> = second_modes
-            .columns()
-            .into_iter()
-            .map(|column| column.to_owned())
-            .collect();
-        let direction_columns: Vec<Array1<f64>> = directions
-            .columns()
-            .into_iter()
-            .map(|column| column.to_owned())
-            .collect();
         let m = directions.ncols();
         // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
         // columns of any root of `G_i`. Past `r` factor columns they are the
@@ -94,38 +89,33 @@ impl BernoulliMarginalSlopeFamily {
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
             n,
             seed_rank,
-            |rows| -> Result<Vec<f64>, String> {
+            |rows| -> Result<(Array1<f64>, Array2<f64>), String> {
                 // Each block runs on a Rayon worker: keep the row kernels' own
                 // parallelism sequential so they do not re-fan the pool.
-                gam_problem::with_nested_parallel(|| -> Result<Vec<f64>, String> {
+                gam_problem::with_nested_parallel(|| -> Result<_, String> {
                     let r = primary.total;
-                    let mut acc = vec![0.0; pairs.len()];
-                    let mut projection = vec![0.0; r * rank];
+                    let mut slope = Array1::<f64>::zeros(slices.total);
+                    let mut curvature = Array2::<f64>::zeros((m, m));
                     let mut gram_root = vec![0.0; r * r];
-                    for row in rows {
-                        self.row_factor_primary_projection(
-                            row,
-                            slices,
-                            primary,
-                            factor,
-                            &mut projection,
-                        )?;
-                        let gram = Self::row_primary_gram_from_projection(r, rank, &projection);
+                    let projections = self.primary_image_rows(rows.clone(), slices, factor.view())?;
+                    let steps = self.primary_image_rows(rows.clone(), slices, directions.view())?;
+                    for (local, row) in rows.enumerate() {
+                        let projection = projections.row(local);
+                        let projection = projection.to_slice().expect("an image block is row-major");
+                        let gram = Self::row_primary_gram_from_projection(r, rank, projection);
                         let seeds: &[f64] = if rank > r {
                             Self::row_primary_gram_root(r, &gram, &mut gram_root)?;
                             &gram_root
                         } else {
-                            &projection
+                            projection
                         };
                         let trace_gradient = self.row_third_trace_gradient(row, block_states, cache, &gram)?;
-                        let row_directions = direction_columns
-                            .iter()
-                            .map(|direction| {
-                                self.row_primary_direction_from_flat(
-                                    row, slices, primary, direction,
-                                )
-                            })
-                            .collect::<Result<Vec<_>, String>>()?;
+                        self.pullback_primary_vector_add_into(
+                            row,
+                            slices,
+                            trace_gradient.view(),
+                            &mut slope.view_mut(),
+                        )?;
                         let contracted = if flex {
                             self.with_flex_row(row, block_states, cache, FOURTH_DEGREE, |lowered| {
                                 lowered.fourth_trace(seeds, seed_rank)
@@ -141,32 +131,58 @@ impl BernoulliMarginalSlopeFamily {
                                 .iter()
                                 .fold(Array2::zeros((r, r)), |sum, fourth| sum + fourth)
                         };
-                        let applied: Vec<Array1<f64>> = row_directions
-                            .iter()
-                            .map(|direction| contracted.dot(direction))
-                            .collect();
-                        let fourth = Array2::from_shape_fn((m, m), |(a, b)| {
-                            row_directions[a].dot(&applied[b])
-                        });
-                        for ((value, &(a, b)), mode) in acc.iter_mut().zip(pairs).zip(&mode_columns)
-                        {
-                            let row_mode =
-                                self.row_primary_direction_from_flat(row, slices, primary, mode)?;
-                            *value += trace_gradient.dot(&row_mode) + fourth[[a, b]];
-                        }
+                        let step = steps.row(local);
+                        let step = step.to_slice().expect("an image block is row-major");
+                        let step = ArrayView2::from_shape((r, m), step).map_err(|error| error.to_string())?;
+                        curvature += &step.t().dot(&contracted.dot(&step));
                     }
-                    Ok(acc)
+                    Ok((slope, curvature))
                 })
             },
-            |mut left, right| -> Result<Vec<f64>, String> {
-                for (left, right) in left.iter_mut().zip(right.iter()) {
-                    *left += *right;
-                }
+            |mut left, right| -> Result<_, String> {
+                left.0 += &right.0;
+                left.1 += &right.1;
                 Ok(left)
             },
-        )?
-        .unwrap_or_else(|| vec![0.0; pairs.len()]);
-        Ok(Array1::from_vec(traces))
+        )?;
+        let Some((slope, curvature)) = traces else {
+            return Ok(Array1::zeros(pairs.len()));
+        };
+        Ok(pairs
+            .iter()
+            .zip(second_modes.columns())
+            .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a, b]])
+            .collect())
+    }
+
+    /// `J_i·C` for the rows `rows` and a coefficient-space matrix `C`: a line for
+    /// each row, holding the `r × C.ncols()` image row by row.
+    fn primary_image_rows(
+        &self,
+        rows: Range<usize>,
+        slices: &BlockSlices,
+        columns: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        let width = columns.ncols();
+        let deviations = columns.slice(s![slices.deviations(), ..]);
+        let mut images = Array2::<f64>::zeros((rows.len(), 2 * width + deviations.len()));
+        for (surface, design, block) in [
+            (0, &self.marginal_design, slices.marginal.clone()),
+            (1, &self.slope_design, slices.slope.clone()),
+        ] {
+            let mut image = Array2::<f64>::zeros((rows.len(), width));
+            design
+                .row_chunk_matmul_into(rows.clone(), columns.slice(s![block, ..]), image.view_mut())
+                .map_err(|error| error.to_string())?;
+            images.slice_mut(s![.., surface * width..(surface + 1) * width]).assign(&image);
+        }
+        for mut line in images.rows_mut() {
+            // A deviation's primary is its coefficient, the same in every row.
+            for (value, &coefficient) in line.slice_mut(s![2 * width..]).iter_mut().zip(&deviations) {
+                *value = coefficient;
+            }
+        }
+        Ok(images)
     }
 
     /// A root `R` of the row gram, `R·Rᵀ = G`, written row-major `r × r` into

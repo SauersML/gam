@@ -82,7 +82,10 @@ fn the_covariance_is_the_inverse_of_its_own_averaged_curvature() {
     let model = fitted("binomial", 300, &[40, 130, 170, 220, 285]).expect("a fit");
     let fit = &model.fit;
     let at_mode = fit.beta_covariance().expect("a covariance");
-    let covariance = at_mode + fit.covariance_change().expect("another covariance");
+    let nearest = fit.nearest_normal().expect("another covariance");
+    let root = nearest.conditional.as_ref().expect("the conditional one");
+    assert!(nearest.corrected.is_some());
+    let covariance = root.dot(&root.t());
     let shift = fit.posterior_shift().expect("a centre").expect("beside the mode");
     let x = model.design.design.to_dense();
     let spreads = |covariance: &Array2<f64>| (&x.dot(covariance) * &x).sum_axis(Axis(1)).mapv(f64::sqrt);

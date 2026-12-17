@@ -50,9 +50,9 @@ reason:
 | Reason | Meaning |
 | --- | --- |
 | `shape_constrained` | The smooth has a `shape=`, so its estimate cannot fall on both sides of zero. |
-| `not_identified` | The other terms already explain everything this one could, or the fit holds one of its coefficients at a bound. |
+| `not_identified` | The other terms already explain everything this one could, or the fit holds one of its coefficients at a bound. Some smooths of Poisson fits get this reason although neither is true ([#4645](https://github.com/SauersML/gam/issues/4645)). |
 | `residual_df_unavailable` | The model has as many coefficients as there are rows. |
-| `indefinite_curvature` | The likelihood curves the wrong way in this term, which happens in custom families. |
+| `indefinite_curvature` | The likelihood curves the wrong way in this term. It happens in custom families, and rarely in Poisson fits. |
 | `fit_curvature_unavailable`, `dispersion_unavailable` | The saved model does not hold what the test needs. |
 
 A coefficient that a fit holds at a bound counts as fixed while the other terms are tested.

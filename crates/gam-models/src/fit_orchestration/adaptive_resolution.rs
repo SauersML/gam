@@ -7,6 +7,7 @@ use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
 use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
 use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
+use rayon::prelude::*;
 
 /// Grow every formula-default smooth basis while the converged fits' own
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
@@ -72,15 +73,25 @@ pub(super) fn fit_at_certified_resolution(
     });
     let mut notes = FitNotes::default();
     let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
-    while let Some(larger) =
-        certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?
-    {
+    loop {
+        if standard_result(&current).is_some_and(grows_by_degree) {
+            current.check_bases(data);
+        }
+        let larger = certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?;
+        let Some(larger) = larger else {
+            break;
+        };
         smaller.push((config, current));
         (config, current) = larger;
     }
     loop {
         match complete_fit(formula, data, &config, current) {
             Ok(mut fitted) => {
+                fitted.check_bases(data);
+                let coarse = standard_result(&fitted).map_or_else(Vec::new, |standard| {
+                    crate::fit_orchestration::drivers::basis_adequacy_notes(&standard.basis_adequacy)
+                });
+                fitted.inference_notes.advisories.extend(coarse);
                 // Advisories, because the basis returned is smaller than the
                 // one the loop proposed.
                 fitted.inference_notes.advisories.append(&mut notes.advisories);
@@ -99,6 +110,14 @@ pub(super) fn fit_at_certified_resolution(
             }
         }
     }
+}
+
+/// Whether a smooth of `fit` is sized by its harmonic degree. It grows by as many directions as
+/// the basis check finds in its residuals.
+fn grows_by_degree(fit: &StandardFitResult) -> bool {
+    let sizes = fit.adaptive_bases.iter().flatten();
+    let mut sizes = sizes.filter_map(gam_terms::smooth::adaptive_resolution_of);
+    sizes.any(|size| matches!(size, AdaptiveResolution::HarmonicDegree(_)))
 }
 
 /// The complete fit at the size and strengths `evidence` settled on, which is
@@ -813,6 +832,76 @@ fn widest_dense_hessian() -> usize {
     (bytes / size_of::<f64>()).isqrt()
 }
 
+/// A smooth that may grow, with what decides about it.
+struct OpenTerm {
+    current: AdaptiveResolution,
+    /// The largest size that the data and the sizes declined before leave it.
+    support: AdaptiveResolution,
+    /// The rank of the basis check's alternative, where the size is a harmonic degree.
+    directions: usize,
+    compared: Result<Option<NeededSizes>, gam_terms::basis::BasisError>,
+}
+
+/// Compare the sizes of smooth `term_index`, which has this `basis` and the `partial` response
+/// ([`partial_response`]), up to `most`. `None` where the fit meets the data already.
+fn open_term(
+    result: &StandardFitResult,
+    data: &Dataset,
+    (term_index, basis): (usize, &gam_terms::smooth::SmoothBasisSpec),
+    partial: Option<&(Array1<f64>, f64)>,
+    most: usize,
+    spare_rank: usize,
+) -> Result<Option<OpenTerm>, WorkflowError> {
+    let values = data.values.view();
+    let invariant = |what: &str| {
+        let term_name = &result.resolvedspec.smooth_terms[term_index].name;
+        raised_fit_failure(
+            FailureCategory::Invariant,
+            format!("adaptive smooth term '{term_name}' {what}"),
+        )
+    };
+    let working = partial.and_then(|(response, _)| working_data(result, response));
+    // Without noise a larger basis is better for ever, and nobody sees the difference.
+    if let (Some(working), Some((_, misfit))) = (&working, partial)
+        && working.is_met_by(*misfit)
+    {
+        return Ok(None);
+    }
+    let current = gam_terms::smooth::adaptive_resolution_of(basis)
+        .ok_or_else(|| invariant("lost its adaptive provenance"))?;
+    let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
+        .ok_or_else(|| invariant("references covariates the data does not carry"))?
+        .at_most(most);
+    let directions = match current {
+        AdaptiveResolution::HarmonicDegree(_) => result
+            .basis_adequacy
+            .iter()
+            .filter(|row| row.term_idx == term_index)
+            .filter_map(|row| row.enrichment_rank)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let limit = match (&current, &support) {
+        (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
+            AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank)))
+        }
+        _ => support.clone(),
+    };
+    let width = |resolution: &AdaptiveResolution| {
+        gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
+    };
+    let alone = |size: &AdaptiveResolution| smooth_alone(result, basis, term_index, data, size);
+    let larger = |size: &AdaptiveResolution| {
+        let spare = (spare_rank + width(&current)).saturating_sub(width(size));
+        chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
+    };
+    let compared = working.as_ref().map_or(Ok(None), |working| {
+        needed_sizes(basis, data, &limit, working, alone, larger)
+    });
+    Ok(Some(OpenTerm { current, support, directions, compared }))
+}
+
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
 /// gives a reason for. A term with no identifiable next level is closed; one that
@@ -848,58 +937,36 @@ fn adaptive_refinements(
     let (mut places, mut choices) = (Vec::new(), Vec::new());
     // Every smooth has the constant among its own degrees of freedom.
     let mut degrees_of_freedom = 1.0;
-    for (term_index, basis) in result.adaptive_bases.iter().enumerate() {
-        let Some(basis) = basis.as_ref().filter(|_| open[term_index] > 0) else {
+    let partials: Vec<_> = (0..term_count)
+        .map(|term| {
+            let grows = open[term] > 0 && result.adaptive_bases[term].is_some();
+            grows.then(|| partial_response(result, term)).flatten()
+        })
+        .collect();
+    // The sizes of a smooth double along its chain, so its largest one is half of its work. The
+    // threads therefore take the smooths side by side, and not only the sizes of one.
+    let terms = result
+        .adaptive_bases
+        .par_iter()
+        .zip(&partials)
+        .enumerate()
+        .map(|(term_index, (basis, partial))| match (basis, open[term_index].checked_sub(1)) {
+            (Some(basis), Some(most)) => {
+                open_term(result, data, (term_index, basis), partial.as_ref(), most, spare_rank)
+            }
+            _ => Ok(None),
+        })
+        .collect::<Result<Vec<_>, WorkflowError>>()?;
+    for (term_index, (basis, term)) in result.adaptive_bases.iter().zip(terms).enumerate() {
+        let (Some(basis), Some(term)) = (basis, term) else {
             continue;
         };
+        let OpenTerm { current, support, directions, compared } = term;
         let term_name = &result.resolvedspec.smooth_terms[term_index].name;
-        let invariant = |what: &str| {
-            raised_fit_failure(
-                FailureCategory::Invariant,
-                format!("adaptive smooth term '{term_name}' {what}"),
-            )
-        };
-        let partial = partial_response(result, term_index);
-        let working = partial.as_ref().and_then(|(response, _)| working_data(result, response));
-        // Without noise a larger basis is better for ever, and nobody sees the difference.
-        if let (Some(working), Some((_, misfit))) = (&working, &partial)
-            && working.is_met_by(*misfit)
-        {
-            continue;
-        }
-        let current = gam_terms::smooth::adaptive_resolution_of(basis)
-            .ok_or_else(|| invariant("lost its adaptive provenance"))?;
-        let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
-            .ok_or_else(|| invariant("references covariates the data does not carry"))?;
-        let support = support.at_most(open[term_index] - 1);
-        let directions = match current {
-            AdaptiveResolution::HarmonicDegree(_) => result
-                .basis_adequacy
-                .iter()
-                .filter(|row| row.term_idx == term_index)
-                .filter_map(|row| row.enrichment_rank)
-                .max()
-                .unwrap_or(0),
-            _ => 0,
-        };
         let width = |resolution: &AdaptiveResolution| {
             gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
         };
-        let limit = match (&current, &support) {
-            (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
-                AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank)))
-            }
-            _ => support.clone(),
-        };
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
-        let alone = |size: &AdaptiveResolution| smooth_alone(result, basis, term_index, data, size);
-        let larger = |size: &AdaptiveResolution| {
-            let spare = (spare_rank + width(&current)).saturating_sub(width(size));
-            chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
-        };
-        let compared = working.as_ref().map_or(Ok(None), |working| {
-            needed_sizes(basis, data, &limit, working, alone, larger)
-        });
         let (needed, doubt) = match compared {
             Ok(Some(NeededSizes { mut sizes, certified: false, .. })) => {
                 let reason = "too few rows carry weight, and rounding hides how well it fits";
