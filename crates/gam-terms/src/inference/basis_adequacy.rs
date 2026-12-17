@@ -333,22 +333,18 @@ impl NullModel {
         let leverage = squared_lengths(&self.design);
         let skewed = third * &leverage;
         let smoothed = fast_av(&self.design, &fast_atv(&self.design, &skewed));
-        // `D₁ − D₂`, from which each column of `X̄` takes its share of `D₃`.
-        let mut excess = fast_xt_diag_x(rows, &(fourth * &leverage - third * &smoothed));
-        let mut kurtosis = 0.0_f64;
-        for (j, column) in self.design.columns().into_iter().enumerate() {
-            let weight = third * &column;
-            let skew = fast_xt_diag_x(rows, &weight);
-            kurtosis -= 2.0 * skew.iter().map(|value| value * value).sum::<f64>();
-            // The later columns stand for both orders of a pair, the column itself for one.
-            let pair = fast_xt_diag_y(&self.design.slice(s![.., j..]), &weight, rows);
-            excess.scaled_add(-2.0, &fast_ata(&pair));
-            let own = pair.slice(s![..1, ..]);
-            excess += &own.t().dot(&own);
-        }
+        let (n, p, r) = (rows.nrows(), self.design.ncols(), rows.ncols());
+        let (coupling, squares) = if n * (p + 2 * r) < p * r * (p / 2 + r) {
+            couple_rows(&self.design, rows, third)
+        } else {
+            couple_columns(&self.design, rows, third)
+        };
+        let excess =
+            fast_xt_diag_x(rows, &(fourth * &leverage - third * &smoothed)) - coupling;
         let lengths = squared_lengths(rows);
         let shared = fast_atv(&self.design, &(third * &lengths));
-        kurtosis += (fourth * &lengths).dot(&lengths) - shared.dot(&shared);
+        let kurtosis =
+            (fourth * &lengths).dot(&lengths) - shared.dot(&shared) - 2.0 * squares;
 
         let rank = score.len() as f64;
         let covariance = Array2::<f64>::eye(score.len()) - 0.5 * excess;
@@ -358,6 +354,54 @@ impl NullModel {
         let scale = 1.0 + kurtosis / (2.0 * rank);
         (scale > 0.0).then(|| (statistic, chi_square_sf(statistic / scale, rank / scale)))
     }
+}
+
+/// `D₃ = (W₁∘L)ᵀ(H∘H)(W₁∘L)` and `Σ W₁ₙW₁ₘA_nm²H_nm` of the module's header, with `H = X̄X̄ᵀ`,
+/// `L = rows` and `A = LLᵀ`, summed over the columns of `X̄`.
+fn couple_columns(
+    design: &Array2<f64>,
+    rows: &Array2<f64>,
+    third: &Array1<f64>,
+) -> (Array2<f64>, f64) {
+    let mut coupling = Array2::<f64>::zeros((rows.ncols(), rows.ncols()));
+    let mut squares = 0.0_f64;
+    for (j, column) in design.columns().into_iter().enumerate() {
+        let weight = third * &column;
+        let skew = fast_xt_diag_x(rows, &weight);
+        squares += skew.iter().map(|value| value * value).sum::<f64>();
+        // The later columns stand for both orders of a pair, the column itself for one.
+        let pair = fast_xt_diag_y(&design.slice(s![.., j..]), &weight, rows);
+        coupling.scaled_add(2.0, &fast_ata(&pair));
+        let own = pair.slice(s![..1, ..]);
+        coupling -= &own.t().dot(&own);
+    }
+    (coupling, squares)
+}
+
+/// The sums of [`couple_columns`] over the pairs of rows, a block of rows at a time: the
+/// cheaper way for a wide design on few rows.
+fn couple_rows(
+    design: &Array2<f64>,
+    rows: &Array2<f64>,
+    third: &Array1<f64>,
+) -> (Array2<f64>, f64) {
+    const ROW_BLOCK: usize = 512;
+    let skewed = rows * &third.view().insert_axis(Axis(1));
+    let mut coupling = Array2::<f64>::zeros((rows.ncols(), rows.ncols()));
+    let mut squares = 0.0_f64;
+    for start in (0..rows.nrows()).step_by(ROW_BLOCK) {
+        let block = s![start..(start + ROW_BLOCK).min(rows.nrows()), ..];
+        let mut leverage = fast_ab(&design.slice(block), &design.t());
+        let products = fast_ab(&skewed.slice(block), &rows.t());
+        let own = fast_ab(&rows.slice(block), &skewed.t());
+        ndarray::Zip::from(&leverage)
+            .and(&products)
+            .and(&own)
+            .for_each(|leverage, left, right| squares += leverage * left * right);
+        leverage.mapv_inplace(|value| value * value);
+        coupling += &fast_ab(&skewed.slice(block).t(), &fast_ab(&leverage, &skewed));
+    }
+    (coupling, squares)
 }
 
 /// `D′` and `ν`: the residual of `e = W_F^(−½)s` on `W_F^(−½)W_H X`. A row without score
@@ -507,6 +551,22 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
     use std::f64::consts::PI;
+
+    /// The two orders of summation behind the conditional law are one sum.
+    #[test]
+    fn the_leverage_sums_agree_over_columns_and_over_rows() {
+        let (n, p, r) = (700, 9, 6);
+        let mut rng = StdRng::seed_from_u64(4595);
+        let mut draw = |columns| Array2::from_shape_fn((n, columns), |_| standard_normal(&mut rng));
+        let (design, rows) = (draw(p), draw(r));
+        let third = draw(1).column(0).to_owned();
+        let (by_columns, squares) = couple_columns(&design, &rows, &third);
+        let (by_rows, same_squares) = couple_rows(&design, &rows, &third);
+        let size = by_columns.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+        let apart = (&by_columns - &by_rows).iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+        assert!(apart < 1e-10 * size, "{apart:e} apart at a size of {size:e}");
+        assert!((squares - same_squares).abs() < 1e-10 * squares.abs().max(size), "{squares} and {same_squares}");
+    }
 
     /// The middle of cell `row` of `n` on the unit interval.
     fn grid(row: usize, n: usize) -> f64 {

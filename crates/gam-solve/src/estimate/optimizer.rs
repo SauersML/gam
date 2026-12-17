@@ -185,7 +185,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut restart: Option<Restart> = None;
     let mut lower_face_probe = None;
     let mut outer = loop {
-        let outer = match &shape {
+        let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
                 let (mut outer, probe) = search.over_rho_and_shape(&mut state, shape)?;
                 lower_face_probe = probe;
@@ -211,14 +211,15 @@ pub(crate) fn optimize_external_design_with_specs(
             }
         };
         // An admitted correction changes the criterion, so the search goes on
-        // under it from this optimum (#1082). The band the certificate judged
-        // the criterion in is what the correction is resolved to (#3004).
+        // under it from this optimum (#1082), unless the optimum is that of the
+        // corrected criterion too (#4595). The band the certificate judged the
+        // criterion in is what the correction is resolved to (#3004).
         let rho = outer.rho.slice(s![..k]).to_owned();
         if !opts.fit.evidence_only
             && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
-            && state.decide_block_correction_admission(
+            && let Some((_, gradient)) = state.decide_block_correction_admission(
                 &rho,
                 outer
                     .criterion_certificate
@@ -226,6 +227,7 @@ pub(crate) fn optimize_external_design_with_specs(
                     .and_then(|certificate| certificate.criterion_error)
                     .map(|error| error.value_band),
             )?
+            && !search.stays_optimal(&mut outer, &gradient)
         {
             restart = Some(Restart {
                 rho,
