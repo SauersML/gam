@@ -131,7 +131,8 @@ impl AnchorRowContext<'_> {
     /// The anchor's table at `(q, slope)` from the law's charts.
     #[inline]
     fn charted<const SLOTS: usize>(&self, q: f64, slope: f64) -> Option<AnchorTable<SLOTS>> {
-        self.roots?.charts.as_ref()?.table(q, slope, self.grid)
+        let (chart, delta_q, delta_b) = self.roots?.chart(q, slope, self.grid)?;
+        chart.answers.then(|| chart.table(delta_q, delta_b))
     }
 }
 
@@ -282,9 +283,9 @@ impl RootSlot {
 
 /// What a law's root slots answered with (gam#2943 part 3(iii)). A hit answers
 /// from a stored root of bitwise the same equation; every other equation is
-/// solved from the closed form. Evaluations are residual evaluations, one per
-/// Halley or bisection step. An equation a chart answers reaches no slot and is
-/// not counted.
+/// solved from its own seed ([`AnchorRootCache::seed`]). Evaluations are residual
+/// evaluations, one per Halley or bisection step. An equation a chart answers
+/// reaches no slot and is not counted.
 #[derive(Debug, Default)]
 struct AnchorSolveCounters {
     hits: AtomicU64,
@@ -336,9 +337,11 @@ fn empty_slots(count: usize) -> Vec<RootSlot> {
 /// `α(q, b)` is analytic, and within a chart's half-spacing `r = 1/32` of its centre
 /// along both axes the series gives the anchor and its derivatives through order
 /// [`ANCHOR_TAYLOR_ORDER`] without reading the law. The bound of [`Self::about`]
-/// decides whether it does.
+/// decides whether it does. Where it doesn't, the series' value is still where the
+/// solve of the equation starts.
 #[derive(Debug)]
 struct AnchorChart {
+    answers: bool,
     /// `∂_q^i ∂_b^j α / (i!·j!)` at the centre, `j` split into lanes; zero for
     /// `i + j ≥ CHART_SLOTS`.
     coefficients: [[[f64; CHART_LANES]; CHART_SLOTS / CHART_LANES]; CHART_SLOTS],
@@ -347,8 +350,10 @@ struct AnchorChart {
 const CHART_LANES: usize = 4;
 
 impl AnchorChart {
-    /// The chart about `(q, slope)`, or `None` where its series does not give a
-    /// table of order five to [`ANCHOR_TABLE_BITS`] everywhere in the chart.
+    /// The chart about `(q, slope)`, which answers where its series gives a table of
+    /// order five to [`ANCHOR_TABLE_BITS`] everywhere in the chart. `None` where the
+    /// centre has no table, and where the series outruns itself: its last two parts
+    /// exceed its first at the chart's edge.
     ///
     /// The degree-`n` part of the series enters a fifth-order coefficient at a
     /// distance of at most `r` along each axis with at most
@@ -361,16 +366,20 @@ impl AnchorChart {
         let root = solve_anchor_root(q, slope, grid).ok()?;
         let expansion = DensityExpansion::<CHART_SLOTS>::at(root, q, slope, grid).ok()?;
         let series = expansion.coefficients();
+        let part = |degree: usize| (0..=degree).map(|i| series[i][degree - i].abs()).sum::<f64>();
+        let last = CHART_SLOTS - 1;
+        let edge = 0.5 / CHARTS_PER_UNIT;
+        let outrun = (part(last) * edge + part(last - 1)) * edge.powi(last as i32 - 2);
         let mut error = 0.0;
         let mut reach = 1.0;
         for degree in ANCHOR_TAYLOR_ORDER..CHART_SLOTS {
-            let part: f64 = (0..=degree).map(|i| series[i][degree - i].abs()).sum();
-            let dropped = if degree + 2 >= CHART_SLOTS { part } else { 0.0 };
+            let dropped = if degree + 1 >= last { part(degree) } else { 0.0 };
             error += reach * (expansion.rounding(degree) + dropped);
             let next = (degree + 1) as f64;
-            reach *= next / (next - ANCHOR_TAYLOR_ORDER as f64) / (2.0 * CHARTS_PER_UNIT);
+            reach *= edge * next / (next - ANCHOR_TAYLOR_ORDER as f64);
         }
-        keeps_table_bits(&series, ANCHOR_TAYLOR_ORDER, error).then(|| Self {
+        (outrun <= part(1)).then(|| Self {
+            answers: keeps_table_bits(&series, ANCHOR_TAYLOR_ORDER, error),
             coefficients: std::array::from_fn(|i| {
                 std::array::from_fn(|group| {
                     std::array::from_fn(|lane| series[i][group * CHART_LANES + lane])
@@ -434,14 +443,9 @@ impl AnchorCharts {
         Self { charts: (0..INDEX_CHARTS * SLOPE_CHARTS).map(|_| OnceLock::new()).collect() }
     }
 
-    /// The anchor's table at `(q, slope)`; `None` outside the lattice and where the
-    /// chart does not resolve it.
-    fn table<const SLOTS: usize>(
-        &self,
-        q: f64,
-        slope: f64,
-        grid: AnchorGrid<'_>,
-    ) -> Option<AnchorTable<SLOTS>> {
+    /// The chart nearest `(q, slope)`, and the point's distance from its centre along
+    /// `q` and along `b`; `None` outside the lattice.
+    fn nearest(&self, q: f64, slope: f64, grid: AnchorGrid<'_>) -> Option<(&AnchorChart, f64, f64)> {
         // The nearest lattice point's index along one axis, and the point.
         let nearest = |x: f64, count: usize| {
             let origin = (count / 2) as f64;
@@ -456,7 +460,7 @@ impl AnchorCharts {
         self.charts[i * SLOPE_CHARTS + j]
             .get_or_init(|| AnchorChart::about(q0, slope0, grid).map(Box::new))
             .as_ref()
-            .map(|chart| chart.table(q - q0, slope - slope0))
+            .map(|chart| (&**chart, q - q0, slope - slope0))
     }
 }
 
@@ -470,12 +474,12 @@ impl AnchorCharts {
 /// law that owns this cache — a re-estimated law is a new law with a new
 /// cache. A hash selects a cross-row entry; equality of the stored inputs
 /// decides a hit, and a root stored under any other inputs answers nothing,
-/// not even as a seed (gam#2983). Every stored root was solved from the closed
-/// form, so a hit from any slot, whichever row or thread published it, is bitwise
-/// what a solve would return. The cross-row table keeps its own entries per slot
-/// kind: every row entering at the time origin asks one entry equation, and the
-/// row-specific exit equation every row publishes at each iterate would otherwise
-/// evict it (gam#2928).
+/// not even as a seed (gam#2983). Every stored root was solved from a seed that
+/// reads the law and the equation alone ([`Self::seed`]), so a hit from any slot,
+/// whichever row or thread published it, is bitwise what a solve would return. The
+/// cross-row table keeps its own entries per slot kind: every row entering at the
+/// time origin asks one entry equation, and the row-specific exit equation every
+/// row publishes at each iterate would otherwise evict it (gam#2928).
 ///
 /// A global law answers most equations from its charts ([`AnchorCharts`]) and
 /// keeps slots only for the others.
@@ -539,6 +543,19 @@ impl AnchorRootCache {
         self.counters.snapshot()
     }
 
+    fn chart(&self, q: f64, slope: f64, grid: AnchorGrid<'_>) -> Option<(&AnchorChart, f64, f64)> {
+        self.charts.as_ref()?.nearest(q, slope, grid)
+    }
+
+    /// Where the solve of `(q, slope)` starts (gam#2928): the series of the nearest
+    /// chart on a global law, and the Gaussian closed form elsewhere.
+    fn seed(&self, q: f64, slope: f64, grid: AnchorGrid<'_>) -> f64 {
+        self.chart(q, slope, grid).map_or_else(
+            || gaussian_anchor(q, slope),
+            |(chart, delta_q, delta_b)| chart.table::<1>(delta_q, delta_b).coefficients[0][0],
+        )
+    }
+
     /// Row `row`'s slot `slot`; `None` for a slot the cache does not keep.
     fn slot(&self, row: usize, slot: usize) -> Option<&RootSlot> {
         if slot >= self.slots_per_row {
@@ -563,12 +580,13 @@ impl AnchorRootCache {
 
 /// [`solve_anchor_root`] through the law's charts and root slots (gam#2928).
 ///
-/// On a global law a chart answers without reading the law. Elsewhere every consumer of a row at one coefficient iterate — the value, the direct
-/// order-two lowering, and each derivative of a higher order — asks for the root
-/// of bitwise the same equation, so the row's slot answers without evaluating
-/// the residual. On a global law, rows asking the same equation — every row
-/// entering at the time origin shares its entry index — find one row's root in
-/// the cross-row table. An equation no slot holds is solved from the closed form
+/// On a global law a chart answers without reading the law. Elsewhere every
+/// consumer of a row at one coefficient iterate — the value, the direct order-two
+/// lowering, and each derivative of a higher order — asks for the root of bitwise
+/// the same equation, so the row's slot answers without evaluating the residual. On
+/// a global law, rows asking the same equation — every row entering at the time
+/// origin shares its entry index — find one row's root in the cross-row table. An equation no slot holds is solved from
+/// [`AnchorRootCache::seed`], which depends only on the law and `(q, b)`
 /// (gam#2983): seeded from a slot that other rows and threads publish into, the
 /// root would depend on the order they ran in.
 pub(crate) fn solve_anchor_in_slot(
@@ -670,7 +688,7 @@ fn anchor_in_slot<const SLOTS: usize>(
         }
         root
     } else {
-        let seed = gaussian_anchor(q, observed_slope);
+        let seed = cache.seed(q, observed_slope, context.grid);
         let (root, evaluations) =
             solve_anchor_with(q, observed_slope, context.grid, seed, anchor_log_residual)?;
         counters.cold_solves.fetch_add(1, Ordering::Relaxed);
