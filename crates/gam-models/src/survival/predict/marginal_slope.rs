@@ -67,14 +67,14 @@ impl OneScore {
         self.flexible.iter().any(Option::is_some)
     }
 
-    /// The predictor's input at `rows` of the table, whose marginal designs are `design`.
-    fn input(&self, rows: &[usize], design: Array2<f64>, slope: Array2<f64>) -> PredictInput {
-        let zeros = || Array1::zeros(rows.len());
+    /// What the predictor reads of `rows` of the table to place their scores, `design` being
+    /// their marginal designs.
+    fn input(&self, rows: &[usize], design: Array2<f64>) -> PredictInput {
         PredictInput {
             design: design.into(),
-            offset: zeros(),
-            design_noise: Some(slope.into()),
-            offset_noise: Some(zeros()),
+            offset: Array1::zeros(rows.len()),
+            design_noise: None,
+            offset_noise: None,
             auxiliary_scalar: Some(self.score.select(Axis(0), rows)),
             auxiliary_matrix: self
                 .conditioning
@@ -108,7 +108,7 @@ struct Chunk {
 enum IndexRule {
     /// Each row's own function of `(q, b)`.
     Kernels(Vec<AnchoredRowKernel>),
-    /// A score warp or a link deviation, which reads the designs of the reported cells, unless they
+    /// A score warp or a link deviation, which reads the scores of the reported cells, unless they
     /// are the rows' own exits, and of those exits.
     Flexible(Option<FlexibleRows>, FlexibleRows),
     Joint,
@@ -277,8 +277,7 @@ impl MarginalSlopeModel {
                         runtime.score_warp,
                         runtime.link_deviation,
                         model.latent_z_conditional_calibration.clone(),
-                        // The fit conditioned the score on the marginal covariates, which end the
-                        // design a flexible block is anchored on (gam#2768).
+                        // The fit conditioned the score on the marginal covariates (gam#2768).
                         LatentConditioningSpan::PrimaryDesignTail {
                             ncols: covariates.design.ncols(),
                         },
@@ -370,38 +369,22 @@ impl MarginalSlopeModel {
         let rule = match &self.anchor {
             Anchor::Joint { .. } => IndexRule::Joint,
             Anchor::OneScore(one) if one.is_flexible() => {
-                // The blocks are anchored on `[time | marginal | slope]`, in which a time wiggle has
-                // zero columns.
-                let anchored = |times: &Times, layout: CellLayout| {
-                    let (level, covariates) = (&times.transform.level, &marginal.design);
-                    let wiggle = self.time_wiggle.as_ref().map_or(0, |wiggle| wiggle.block.len());
-                    let mut design = Array2::zeros((
-                        layout.cells(),
-                        level.ncols() + wiggle + covariates.ncols(),
-                    ));
-                    for (cell, row, time) in layout.iter() {
-                        let mut to = design.row_mut(cell);
-                        to.slice_mut(s![..level.ncols()]).assign(&level.row(time));
-                        to.slice_mut(s![level.ncols() + wiggle..]).assign(&covariates.row(row));
-                    }
+                let scored = |layout: CellLayout| {
                     let within: Vec<usize> = layout.iter().map(|(_, row, _)| row).collect();
-                    let slope = slopes[0].design.select(Axis(0), &within);
+                    let design = marginal.design.select(Axis(0), &within);
                     let table: Vec<usize> = within.iter().map(|row| rows.start + row).collect();
                     one.predictor
-                        .flexible_rows(&one.input(&table, design, slope))
+                        .flexible_rows(&one.input(&table, design))
                         .map_err(|error| error.to_string())
                 };
                 IndexRule::Flexible(
-                    self.grid(rows.len())
-                        .map(|(times, layout)| anchored(times, layout))
-                        .transpose()?,
-                    anchored(&exit, CellLayout::OwnRow { rows: rows.len() })?,
+                    self.grid(rows.len()).map(|(_, layout)| scored(layout)).transpose()?,
+                    scored(CellLayout::OwnRow { rows: rows.len() })?,
                 )
             }
             Anchor::OneScore(one) => {
                 let table: Vec<usize> = rows.clone().collect();
-                let input =
-                    one.input(&table, marginal.design.clone(), slopes[0].design.clone());
+                let input = one.input(&table, marginal.design.clone());
                 IndexRule::Kernels(
                     one.predictor
                         .anchored_row_kernels(&input)

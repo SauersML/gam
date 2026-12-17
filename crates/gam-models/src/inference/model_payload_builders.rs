@@ -4,7 +4,6 @@
 //! inputs of its `assemble_*` function, which decides what that model kind
 //! stores. [`fit_formula_to_payload`] calls them for every front end.
 
-use crate::bms::deviation_runtime::AnchorComponentTag;
 use crate::bms::{
     BernoulliMarginalSlopeFitResult, DeviationRuntime, LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
 };
@@ -18,7 +17,7 @@ use crate::fit_orchestration::{
 use crate::gamlss::{BinomialLocationScaleFitResult, GaussianLocationScaleFitResult};
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
+    SavedCompiledFlexBlock, SavedLatentZNormalization,
     SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
@@ -67,33 +66,6 @@ pub(crate) fn serialize_anchored_deviation_runtime(
     let [span_c0, span_c1, span_c2, span_c3] = runtime
         .cubic_tables()?
         .map(|table| table.outer_iter().map(|row| row.to_vec()).collect::<Vec<_>>());
-    let mut anchor_correction: Option<Vec<Vec<f64>>> = None;
-    let mut anchor_components: Vec<SavedAnchorComponent> = Vec::new();
-    if let Some(installed) = runtime.installed_flex_block() {
-        anchor_correction = Some(
-            installed
-                .anchor_correction
-                .rows()
-                .into_iter()
-                .map(|row| row.to_vec())
-                .collect::<Vec<Vec<f64>>>(),
-        );
-        for component in &installed.anchor_components {
-            anchor_components.push(SavedAnchorComponent {
-                kind: match component {
-                    AnchorComponentTag::Parametric { block, ncols } => {
-                        SavedAnchorKind::Parametric {
-                            block: *block,
-                            ncols: *ncols,
-                        }
-                    }
-                    AnchorComponentTag::FlexEvaluation { ncols } => {
-                        SavedAnchorKind::FlexEvaluation { ncols: *ncols }
-                    }
-                },
-            });
-        }
-    }
     Ok(SavedCompiledFlexBlock {
         kernel: ANCHORED_DEVIATION_KERNEL.to_string(),
         breakpoints: runtime.breakpoints().to_vec(),
@@ -102,8 +74,6 @@ pub(crate) fn serialize_anchored_deviation_runtime(
         span_c1,
         span_c2,
         span_c3,
-        anchor_correction,
-        anchor_components,
     })
 }
 

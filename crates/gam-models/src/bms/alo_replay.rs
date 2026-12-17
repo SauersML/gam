@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use super::deviation_runtime::{AnchorComponentTag, InstalledFlexBlock};
 use super::family::BernoulliMarginalSlopeFamily;
 use super::hessian_paths::{block_slices, primary_slices};
 use super::{DeviationRuntime, LatentMeasureKind};
-use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
+use crate::inference::model::SavedCompiledFlexBlock;
 use gam_linalg::matrix::DesignMatrix;
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 use gam_problem::InverseLink;
@@ -40,8 +39,6 @@ pub(crate) struct BernoulliMarginalSlopeSavedAloReplayInput<'a> {
     pub gaussian_frailty_sd: Option<f64>,
     pub score_warp_runtime: Option<&'a SavedCompiledFlexBlock>,
     pub link_deviation_runtime: Option<&'a SavedCompiledFlexBlock>,
-    pub score_warp_anchor_rows: Option<&'a Array2<f64>>,
-    pub link_deviation_anchor_rows: Option<&'a Array2<f64>>,
     /// The residual repair block (gam#2924): saved geometry, fitted
     /// coefficients, and the rows' residual features. All three present or
     /// all three absent.
@@ -70,23 +67,8 @@ fn dense_saved_table(
         .map_err(|error| format!("saved {label} table shape: {error}"))
 }
 
-fn dense_anchor_correction(rows: &[Vec<f64>], basis_dim: usize) -> Result<Array2<f64>, String> {
-    let nrows = rows.len();
-    if rows.iter().any(|row| row.len() != basis_dim) {
-        return Err(format!(
-            "saved anchor correction is ragged or has a row outside basis dimension {basis_dim}"
-        ));
-    }
-    Array2::from_shape_vec(
-        (nrows, basis_dim),
-        rows.iter().flat_map(|row| row.iter().copied()).collect(),
-    )
-    .map_err(|error| format!("saved anchor correction shape: {error}"))
-}
-
 pub(crate) fn exact_runtime_from_saved(
     saved: &SavedCompiledFlexBlock,
-    anchor_rows: Option<&Array2<f64>>,
     label: &str,
 ) -> Result<DeviationRuntime, String> {
     saved
@@ -100,64 +82,7 @@ pub(crate) fn exact_runtime_from_saved(
             dense_saved_table(table, n_spans, saved.basis_dim, &format!("{label} c{power}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let installed = match saved.anchor_correction.as_ref() {
-        Some(correction) => {
-            let anchor_rows = anchor_rows.ok_or_else(|| {
-                format!(
-                    "saved {label} has a cross-block anchor map but no row-aligned anchor design"
-                )
-            })?;
-            let anchor_components = saved
-                .anchor_components
-                .iter()
-                .map(|component| match &component.kind {
-                    SavedAnchorKind::Parametric { block, ncols } => {
-                        AnchorComponentTag::Parametric {
-                            block: *block,
-                            ncols: *ncols,
-                        }
-                    }
-                    SavedAnchorKind::FlexEvaluation { ncols } => {
-                        AnchorComponentTag::FlexEvaluation { ncols: *ncols }
-                    }
-                })
-                .collect::<Vec<_>>();
-            let expected_anchor_columns = anchor_components
-                .iter()
-                .map(|component| match component {
-                    AnchorComponentTag::Parametric { ncols, .. }
-                    | AnchorComponentTag::FlexEvaluation { ncols } => *ncols,
-                })
-                .sum::<usize>();
-            if expected_anchor_columns == 0 {
-                return Err(format!("saved {label} anchor map has no anchor components"));
-            }
-            if anchor_rows.ncols() != expected_anchor_columns {
-                return Err(format!(
-                    "saved {label} anchor design has {} columns; component layout requires {expected_anchor_columns}",
-                    anchor_rows.ncols(),
-                ));
-            }
-            Some(InstalledFlexBlock {
-                anchor_correction: dense_anchor_correction(correction, saved.basis_dim)?,
-                anchor_components,
-            })
-        }
-        None => {
-            if anchor_rows.is_some_and(|rows| rows.ncols() != 0) {
-                return Err(format!(
-                    "saved {label} received anchor rows without a persisted anchor map"
-                ));
-            }
-            None
-        }
-    };
-    DeviationRuntime::from_saved_tables(
-        Array1::from_vec(saved.breakpoints.clone()),
-        tables,
-        installed,
-        anchor_rows.cloned(),
-    )
+    DeviationRuntime::from_saved_tables(Array1::from_vec(saved.breakpoints.clone()), tables)
 }
 
 fn validate_optional_flex_block(
@@ -274,19 +199,6 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
             ));
         }
     }
-    for (label, rows) in [
-        ("score-warp", input.score_warp_anchor_rows),
-        ("link-deviation", input.link_deviation_anchor_rows),
-    ] {
-        if let Some(rows) = rows
-            && rows.nrows() != n
-        {
-            return Err(format!(
-                "saved BMS ALO {label} anchor design has {} rows; expected {n}",
-                rows.nrows(),
-            ));
-        }
-    }
     input
         .latent_measure
         .validate("saved BMS ALO latent measure")?;
@@ -302,15 +214,11 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
     )?;
     let score_warp = input
         .score_warp_runtime
-        .map(|runtime| {
-            exact_runtime_from_saved(runtime, input.score_warp_anchor_rows, "score-warp")
-        })
+        .map(|runtime| exact_runtime_from_saved(runtime, "score-warp"))
         .transpose()?;
     let link_dev = input
         .link_deviation_runtime
-        .map(|runtime| {
-            exact_runtime_from_saved(runtime, input.link_deviation_anchor_rows, "link-deviation")
-        })
+        .map(|runtime| exact_runtime_from_saved(runtime, "link-deviation"))
         .transpose()?;
 
     let residual = match (
@@ -520,8 +428,6 @@ mod tests {
             span_c1: vec![vec![1.0]],
             span_c2: vec![vec![0.0]],
             span_c3: vec![vec![0.0]],
-            anchor_correction: None,
-            anchor_components: Vec::new(),
         };
         let marginal_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((1, 1))));
         let slope_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((1, 1))));
@@ -558,8 +464,6 @@ mod tests {
                 gaussian_frailty_sd: None,
                 score_warp_runtime: Some(&score_runtime),
                 link_deviation_runtime: None,
-                score_warp_anchor_rows: None,
-                link_deviation_anchor_rows: None,
                 residual_geometry: None,
                 residual_beta: None,
                 residual_features: None,

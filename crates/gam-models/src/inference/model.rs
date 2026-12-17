@@ -94,7 +94,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// (`added_curvature`), and no boundary-mode approximation.
 ///
 /// 53 stores which bounds hold the mode of a constrained fit.
-pub const MODEL_PAYLOAD_VERSION: u32 = 53;
+///
+/// 54 has no anchor correction beside a score warp or a link deviation, which no fit made.
+pub const MODEL_PAYLOAD_VERSION: u32 = 54;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -1000,10 +1002,6 @@ pub struct SavedBaselineTimeWiggleRuntime {
     pub beta: Vec<f64>,
 }
 
-// Re-export so saved-model consumers can refer to the anchor-block tag
-// without reaching across module boundaries.
-pub use crate::bms::deviation_runtime::ParametricAnchorBlock;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedCompiledFlexBlock {
     pub kernel: String,
@@ -1013,34 +1011,6 @@ pub struct SavedCompiledFlexBlock {
     pub span_c1: Vec<Vec<f64>>,
     pub span_c2: Vec<Vec<f64>>,
     pub span_c3: Vec<Vec<f64>>,
-    /// Cross-block anchor-residual coefficient matrix `M` of shape
-    /// `d × basis_dim`. When present, predict-time evaluation subtracts
-    /// `n_row · M` from each cubic-span row (where `n_row` stacks the
-    /// per-row parametric anchor values in the order given by
-    /// `anchor_components`).
-    pub anchor_correction: Option<Vec<Vec<f64>>>,
-    /// Ordered list of parametric anchor components whose stacked row
-    /// values combine into `n_row`. Empty unless
-    /// `anchor_correction` is `Some`.
-    pub anchor_components: Vec<SavedAnchorComponent>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SavedAnchorComponent {
-    pub kind: SavedAnchorKind,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum SavedAnchorKind {
-    Parametric {
-        block: ParametricAnchorBlock,
-        ncols: usize,
-    },
-    /// Flex-evaluation anchor (sibling flex block's reparameterised basis,
-    /// evaluated at training rows at fit time and at predict rows at
-    /// predict time). The predictor stacks `ncols` columns from the
-    /// sibling runtime's `design(arg)` into `n_row`.
-    FlexEvaluation { ncols: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -1806,62 +1776,6 @@ impl SavedCompiledFlexBlock {
         self.validate_coefficient_matrix(&self.span_c2, "c2", span_count)?;
         self.validate_coefficient_matrix(&self.span_c3, "c3", span_count)?;
         self.validate_c2_span_continuity()?;
-        self.validate_anchor_residual_shape()?;
-        Ok(())
-    }
-
-    fn validate_anchor_residual_shape(&self) -> Result<(), FittedModelError> {
-        let coeffs = match self.anchor_correction.as_ref() {
-            Some(c) => c,
-            None => {
-                if !self.anchor_components.is_empty() {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason:
-                            "saved anchored deviation runtime has anchor_components but no anchor_correction"
-                                .to_string(),
-                    });
-                }
-                return Ok(());
-            }
-        };
-        let d: usize = self
-            .anchor_components
-            .iter()
-            .map(|c| match &c.kind {
-                SavedAnchorKind::Parametric { ncols, .. } => *ncols,
-                SavedAnchorKind::FlexEvaluation { ncols } => *ncols,
-            })
-            .sum();
-        if coeffs.len() != d {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "saved anchored deviation runtime anchor_correction has {} rows; expected {} (sum of component ncols)",
-                    coeffs.len(),
-                    d,
-                ),
-            });
-        }
-        for (i, row) in coeffs.iter().enumerate() {
-            if row.len() != self.basis_dim {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "saved anchored deviation runtime anchor_correction row {} has width {}, expected basis_dim {}",
-                        i,
-                        row.len(),
-                        self.basis_dim,
-                    ),
-                });
-            }
-            for (j, &v) in row.iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(FittedModelError::PayloadCorrupt {
-                        reason: format!(
-                            "saved anchored deviation runtime anchor_correction ({i},{j}) is non-finite"
-                        ),
-                    });
-                }
-            }
-        }
         Ok(())
     }
 
@@ -2180,141 +2094,7 @@ impl SavedCompiledFlexBlock {
     }
 
     pub fn design(&self, values: &Array1<f64>) -> Result<Array2<f64>, FittedModelError> {
-        // Note: when the saved runtime carries an anchor residual
-        // (cross-block orthogonalisation), the value `design()` returns
-        // is the raw cubic span output *without* the per-row `n_row · M`
-        // subtraction. Callers used inside BMS prediction must either
-        // switch to `design_with_anchor_rows` (when the per-row anchor
-        // rows are available) or call `design_uncorrected` explicitly and
-        // apply the subtraction at the call site. For runtimes without a
-        // residual the two paths coincide.
         self.evaluate_span_polynomial_design(values, BasisOptions::value().derivative_order)
-    }
-
-    /// Raw cubic-span design without any anchor-residual subtraction.
-    ///
-    /// Exposed for callers that intend to apply the `n_row · M` correction
-    /// post-hoc (e.g., BMS `link_terms_value_d1` subtracts a precomputed
-    /// `correction.dot(beta)` scalar from the linear-predictor contribution
-    /// rather than building a full anchor-row matrix). Equivalent to
-    /// `design()` when no residual is present.
-    pub(crate) fn design_uncorrected(
-        &self,
-        values: &Array1<f64>,
-    ) -> Result<Array2<f64>, FittedModelError> {
-        self.evaluate_span_polynomial_design(values, BasisOptions::value().derivative_order)
-    }
-
-    /// Evaluate the residual-corrected design at the supplied values.
-    ///
-    /// `anchor_rows` must be an `n × d` matrix where `n == values.len()`
-    /// and `d == sum of anchor_components ncols`. Each row holds
-    /// the concatenated parametric anchor design at the same prediction
-    /// row as the corresponding `values[i]`. When the runtime has no
-    /// anchor residual, `anchor_rows` must have zero columns (or be
-    /// `Array2::zeros((n, 0))`).
-    pub(crate) fn design_with_anchor_rows(
-        &self,
-        values: &Array1<f64>,
-        anchor_rows: ndarray::ArrayView2<f64>,
-    ) -> Result<Array2<f64>, FittedModelError> {
-        let mut out =
-            self.evaluate_span_polynomial_design(values, BasisOptions::value().derivative_order)?;
-        if let Some(m_rows) = self.anchor_correction.as_ref() {
-            let d = m_rows.len();
-            if anchor_rows.nrows() != values.len() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "design_with_anchor_rows: anchor_rows has {} rows, expected {} (matching values)",
-                        anchor_rows.nrows(),
-                        values.len(),
-                    ),
-                });
-            }
-            if anchor_rows.ncols() != d {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "design_with_anchor_rows: anchor_rows has {} cols, expected {} (sum of component ncols)",
-                        anchor_rows.ncols(),
-                        d,
-                    ),
-                });
-            }
-            // Materialise M (d × basis_dim) once.
-            let mut m_dense = Array2::<f64>::zeros((d, self.basis_dim));
-            for (i, row) in m_rows.iter().enumerate() {
-                if row.len() != self.basis_dim {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "design_with_anchor_rows: anchor_correction row {} has length {}, expected basis_dim {}",
-                            i,
-                            row.len(),
-                            self.basis_dim,
-                        ),
-                    });
-                }
-                for (j, &v) in row.iter().enumerate() {
-                    m_dense[[i, j]] = v;
-                }
-            }
-            // The compiler bakes the orthonormalising rotation into M, so
-            // the predict-time subtraction is simply `n_anchor_rows · M`.
-            let subtract = anchor_rows.dot(&m_dense);
-            out = out - subtract;
-        } else if anchor_rows.ncols() != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "design_with_anchor_rows: runtime has no anchor residual but anchor_rows has {} cols",
-                    anchor_rows.ncols(),
-                ),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Build the n × basis_dim per-row, per-basis correction matrix
-    /// `N · M` for a batch of predict rows.
-    ///
-    /// `n_anchor_rows` is the n × d matrix of stacked parametric anchor
-    /// rows at the prediction rows (concatenation of the marginal and
-    /// slope design rows in component order). Returns `None` when the
-    /// runtime has no anchor residual (zero-cost path).
-    pub(crate) fn anchor_correction_matrix(
-        &self,
-        n_anchor_rows: ndarray::ArrayView2<f64>,
-    ) -> Result<Option<Array2<f64>>, FittedModelError> {
-        let Some(m_rows) = self.anchor_correction.as_ref() else {
-            return Ok(None);
-        };
-        let d = m_rows.len();
-        if n_anchor_rows.ncols() != d {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "anchor_correction_matrix: anchor_rows has {} cols, expected {} (sum of component ncols)",
-                    n_anchor_rows.ncols(),
-                    d,
-                ),
-            });
-        }
-        let mut m_dense = Array2::<f64>::zeros((d, self.basis_dim));
-        for (i, row) in m_rows.iter().enumerate() {
-            if row.len() != self.basis_dim {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "anchor_correction_matrix: M row {} has length {}, expected basis_dim {}",
-                        i,
-                        row.len(),
-                        self.basis_dim,
-                    ),
-                });
-            }
-            for (j, &v) in row.iter().enumerate() {
-                m_dense[[i, j]] = v;
-            }
-        }
-        // The compiler bakes the orthonormalising rotation into M, so
-        // the predict-time correction is simply `n_anchor_rows · M`.
-        Ok(Some(n_anchor_rows.dot(&m_dense)))
     }
 
     pub fn first_derivative_design(
@@ -5219,8 +4999,6 @@ mod tests {
             span_c1: vec![vec![0.0; basis_dim]],
             span_c2: vec![vec![0.0; basis_dim]],
             span_c3: vec![vec![0.0; basis_dim]],
-            anchor_correction: None,
-            anchor_components: Vec::new(),
         }
     }
 

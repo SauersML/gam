@@ -63,7 +63,6 @@ pub(crate) use alo_replay::{
     BernoulliMarginalSlopeSavedAloReplayInput, replay_saved_bernoulli_marginal_slope_alo,
 };
 pub use deviation_runtime::DeviationRuntime;
-pub use deviation_runtime::ParametricAnchorBlock;
 pub use moving_law_rule::{MovingLawArm, MovingLawArmScore, MovingLawCertificate};
 
 #[derive(Clone, Debug)]

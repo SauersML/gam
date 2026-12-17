@@ -305,7 +305,6 @@ impl<'a> BmsCalibratedPilot<'a> {
         &self,
         runtime: &DeviationRuntime,
     ) -> Result<Array2<f64>, String> {
-        require_plain_runtime(runtime, "score-warp")?;
         let at_rows = runtime.design(self.z)?;
         let global_node_design = match self.latent_measure {
             LatentMeasureKind::GlobalEmpirical { grid } => {
@@ -338,7 +337,6 @@ impl<'a> BmsCalibratedPilot<'a> {
         &self,
         runtime: &DeviationRuntime,
     ) -> Result<Array2<f64>, String> {
-        require_plain_runtime(runtime, "link-deviation")?;
         let s = self.probit_scale;
         let at_rows = runtime.design(&self.link_argument)?;
         let expected = self.row_expectations(runtime.basis_dim(), |row, tilt| {
@@ -452,16 +450,6 @@ fn discrete_tilt(grid: &EmpiricalZGrid, intercept: f64, observed_slope: f64) -> 
         .map(|term| (term - log_normaliser).exp())
         .collect();
     (tilt, log_normaliser)
-}
-
-fn require_plain_runtime(runtime: &DeviationRuntime, label: &str) -> Result<(), String> {
-    if runtime.installed_flex_block().is_some() {
-        return Err(format!(
-            "BMS calibrated pilot: the {label} runtime already carries an installed flex block; \
-             its total Jacobian is taken on the plain basis"
-        ));
-    }
-    Ok(())
 }
 
 fn scaled_design_rows(design: &DesignMatrix, scale: &Array1<f64>) -> Result<Array2<f64>, String> {

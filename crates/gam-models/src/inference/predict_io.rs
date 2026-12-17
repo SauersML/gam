@@ -366,269 +366,16 @@ struct BernoulliMarginalSlopeSavedAloAffineState {
     latent_z: Array1<f64>,
 }
 
-/// Per-runtime predict-time anchor correction matrices.
-///
-/// Built once per top-level predict call from the marginal + slope
-/// designs at the prediction rows. Each `Array2<f64>` is shaped
-/// `n_predict × runtime.basis_dim` and holds `n_row(i) · M` for every
-/// prediction row, where `n_row(i)` is the concatenation of the marginal
-/// and slope design rows in the runtime's anchor component order.
-///
-/// At any `local_cubic_at` / `basis_cubic_at` / `design` call site we
-/// subtract the appropriate slice of these matrices from the raw cubic
-/// output to apply the cross-block residual `n_row · M` correction.
-///
-/// `n_anchor_rows` is the underlying `n × d` parametric anchor stack
-/// (per-runtime layouts: score_warp gets `[marginal | slope]`;
-/// link_dev gets `[marginal | slope | score_warp_design(z)]` when the
-/// fit-time identifiability stage threaded the score-warp basis in as a
-/// flex-evaluation anchor). These layouts must match the column order
-/// the fit-time install used at fit time.
-#[derive(Default)]
-struct BmsAnchorCorrections {
-    /// `[marginal | slope]` at predict rows. `Some` whenever any
-    /// runtime carries an anchor residual.
-    score_warp_anchor_rows: Option<Array2<f64>>,
-    /// `[marginal | slope | score_warp_design(z)]` at predict rows.
-    /// `Some` whenever the link-deviation runtime carries an anchor
-    /// residual; the score-warp tail is included iff the saved
-    /// link-deviation runtime's residual components include a
-    /// `FlexEvaluation` entry.
-    link_dev_anchor_rows: Option<Array2<f64>>,
-    score_warp: Option<Array2<f64>>,
-    link_dev: Option<Array2<f64>>,
-}
-
-impl BmsAnchorCorrections {
-    fn score_warp_row(&self, row: usize) -> Option<ndarray::ArrayView1<'_, f64>> {
-        self.score_warp.as_ref().map(|m| m.row(row))
-    }
-
-    fn link_dev_row(&self, row: usize) -> Option<ndarray::ArrayView1<'_, f64>> {
-        self.link_dev.as_ref().map(|m| m.row(row))
-    }
-
-    fn score_warp_anchor_rows_view(&self) -> Option<ndarray::ArrayView2<'_, f64>> {
-        self.score_warp_anchor_rows.as_ref().map(|m| m.view())
-    }
-
-    fn link_dev_anchor_rows_view(&self) -> Option<ndarray::ArrayView2<'_, f64>> {
-        self.link_dev_anchor_rows.as_ref().map(|m| m.view())
-    }
-}
-
 /// What a flexible index reads of its rows, whatever the primaries and the blocks' coefficients
 /// ([`BernoulliMarginalSlopePredictor::flexible_rows`]).
 pub(crate) struct FlexibleRows {
     score: Array1<f64>,
-    corrections: BmsAnchorCorrections,
     /// The score warp's basis at the scores.
     score_basis: Option<Array2<f64>>,
     grids: Vec<Option<EmpiricalZGrid>>,
 }
 
 impl BernoulliMarginalSlopePredictor {
-    /// Build the anchor correction matrices for a given predict-input batch.
-    ///
-    /// Returns an empty bundle (all `None`) when neither runtime carries
-    /// an anchor residual — this is the fast path for fits without
-    /// cross-block residualisation. When at least one runtime has a
-    /// residual, materialises the marginal + slope designs at the
-    /// predict rows once and computes the per-runtime correction matrices
-    /// against each runtime's stored `M`.
-    fn build_anchor_correction_matrices(
-        &self,
-        input: &PredictInput,
-        design_slope: &DesignMatrix,
-        z: &Array1<f64>,
-    ) -> Result<BmsAnchorCorrections, EstimationError> {
-        use crate::inference::model::SavedAnchorKind;
-        let needs_score = self
-            .score_warp_runtime
-            .as_ref()
-            .is_some_and(|r| r.anchor_correction.is_some());
-        let needs_link = self
-            .link_deviation_runtime
-            .as_ref()
-            .is_some_and(|r| r.anchor_correction.is_some());
-        if !needs_score && !needs_link {
-            return Ok(BmsAnchorCorrections::default());
-        }
-        // Materialise the marginal + slope designs at predict rows.
-        // For large-scale predict batches the caller already chunks via
-        // `prediction_chunk_rows`, so this densification is bounded per
-        // chunk by `chunk_size × (p_marginal + p_slope)`.
-        let marginal_dense = input
-            .design
-            .try_to_dense_arc(
-                "bernoulli marginal-slope predict-time marginal anchor materialisation",
-            )
-            .map_err(EstimationError::InvalidInput)?;
-        let slope_dense = design_slope
-            .try_to_dense_arc(
-                "bernoulli marginal-slope predict-time slope anchor materialisation",
-            )
-            .map_err(EstimationError::InvalidInput)?;
-        let n_rows = marginal_dense.nrows();
-        if slope_dense.nrows() != n_rows {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope predict anchor materialisation row mismatch: marginal {} vs slope {}",
-                n_rows,
-                slope_dense.nrows()
-            )));
-        }
-        if z.len() != n_rows {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope predict anchor materialisation: z has {} entries, expected {}",
-                z.len(),
-                n_rows
-            )));
-        }
-        let p_marginal = marginal_dense.ncols();
-        let p_slope = slope_dense.ncols();
-        let d_parametric = p_marginal + p_slope;
-        let mut parametric_rows = Array2::<f64>::zeros((n_rows, d_parametric));
-        parametric_rows
-            .slice_mut(ndarray::s![.., 0..p_marginal])
-            .assign(&marginal_dense.view());
-        parametric_rows
-            .slice_mut(ndarray::s![.., p_marginal..d_parametric])
-            .assign(&slope_dense.view());
-
-        // Score-warp anchor layout is `[marginal | slope]` (parametric
-        // only; flex-flex anchoring goes the other direction).
-        let score_warp = if needs_score {
-            let runtime = self
-                .score_warp_runtime
-                .as_ref()
-                .expect("needs_score is derived from this runtime being present");
-            self.validate_runtime_anchor_layout_parametric_only(runtime, "score_warp")?;
-            runtime
-                .anchor_correction_matrix(parametric_rows.view())
-                .map_err(EstimationError::from)?
-        } else {
-            None
-        };
-
-        // Link-deviation anchor layout matches the fit-time stacking in
-        // the fit-time install: parametric
-        // columns first, then (if a FlexEvaluation component is present)
-        // the score-warp runtime's reparameterised basis at predict rows.
-        let (link_dev_anchor_rows, link_dev) = if needs_link {
-            let runtime = self
-                .link_deviation_runtime
-                .as_ref()
-                .expect("needs_link is derived from this runtime being present");
-            // Determine whether the saved link-dev residual carries a
-            // FlexEvaluation tail and validate ordering matches the
-            // fit-time invariant (all parametric components first, then
-            // at most one FlexEvaluation tail).
-            let mut saw_flex_tail = false;
-            let mut flex_tail_ncols: usize = 0;
-            for (idx, component) in runtime.anchor_components.iter().enumerate() {
-                match &component.kind {
-                    SavedAnchorKind::Parametric { .. } => {
-                        if saw_flex_tail {
-                            return Err(EstimationError::InvalidInput(format!(
-                                "bernoulli marginal-slope link-deviation saved anchor components \
-                                 are out of order: parametric component at index {idx} follows \
-                                 a FlexEvaluation tail",
-                            )));
-                        }
-                    }
-                    SavedAnchorKind::FlexEvaluation { ncols } => {
-                        if saw_flex_tail {
-                            return Err(EstimationError::InvalidInput(
-                                "bernoulli marginal-slope link-deviation saved anchor components \
-                                 carry more than one FlexEvaluation tail; fit-time stacking emits \
-                                 at most one (score-warp)"
-                                    .to_string(),
-                            ));
-                        }
-                        saw_flex_tail = true;
-                        flex_tail_ncols = *ncols;
-                    }
-                }
-            }
-            let rows = if saw_flex_tail {
-                let score_runtime = self.score_warp_runtime.as_ref().ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "bernoulli marginal-slope link-deviation saved anchor includes a \
-                         FlexEvaluation tail but the saved score-warp runtime is missing"
-                            .to_string(),
-                    )
-                })?;
-                // Evaluate the score-warp runtime at predict-row z. When
-                // the score-warp itself carries an anchor residual, route
-                // through `design_with_anchor_rows` so the per-row
-                // subtraction is applied; otherwise the raw `design(z)`
-                // is the reparameterised basis.
-                let score_basis = if score_runtime.anchor_correction.is_some() {
-                    score_runtime
-                        .design_with_anchor_rows(z, parametric_rows.view())
-                        .map_err(EstimationError::from)?
-                } else {
-                    score_runtime.design(z).map_err(EstimationError::from)?
-                };
-                if score_basis.ncols() != flex_tail_ncols {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "bernoulli marginal-slope link-deviation FlexEvaluation tail expects \
-                         {} score-warp basis columns at predict rows, got {}",
-                        flex_tail_ncols,
-                        score_basis.ncols()
-                    )));
-                }
-                let mut combined = Array2::<f64>::zeros((n_rows, d_parametric + flex_tail_ncols));
-                combined
-                    .slice_mut(ndarray::s![.., 0..d_parametric])
-                    .assign(&parametric_rows.view());
-                combined
-                    .slice_mut(ndarray::s![.., d_parametric..])
-                    .assign(&score_basis.view());
-                combined
-            } else {
-                parametric_rows.clone()
-            };
-            let corr = runtime
-                .anchor_correction_matrix(rows.view())
-                .map_err(EstimationError::from)?;
-            (Some(rows), corr)
-        } else {
-            (None, None)
-        };
-
-        Ok(BmsAnchorCorrections {
-            score_warp_anchor_rows: Some(parametric_rows),
-            link_dev_anchor_rows,
-            score_warp,
-            link_dev,
-        })
-    }
-
-    /// Validate that a saved deviation runtime's anchor residual contains
-    /// only `Parametric` components (no `FlexEvaluation` tail). Used for
-    /// the score-warp runtime, whose fit-time stacking is parametric-only.
-    fn validate_runtime_anchor_layout_parametric_only(
-        &self,
-        runtime: &SavedCompiledFlexBlock,
-        runtime_label: &str,
-    ) -> Result<(), EstimationError> {
-        use crate::inference::model::SavedAnchorKind;
-        for (idx, component) in runtime.anchor_components.iter().enumerate() {
-            match &component.kind {
-                SavedAnchorKind::Parametric { .. } => {}
-                SavedAnchorKind::FlexEvaluation { .. } => {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "bernoulli marginal-slope {runtime_label} saved anchor component at \
-                         index {idx} is FlexEvaluation; only Parametric components are \
-                         expected for this runtime",
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn likelihood_family(&self) -> LikelihoodSpec {
         LikelihoodSpec::binomial_probit()
     }
@@ -759,8 +506,6 @@ impl BernoulliMarginalSlopePredictor {
                 "saved BMS ALO requires the persisted slope design".to_string(),
             )
         })?;
-        let anchor_corrections =
-            self.build_anchor_correction_matrices(input, slope_design, &affine.latent_z)?;
         let latent_measure = self.saved_alo_latent_measure(input, response.len())?;
         let residual_features = match self.residual_repair.as_ref() {
             Some(geometry) => Some(self.residual_feature_view(input, geometry)?.to_owned()),
@@ -783,8 +528,6 @@ impl BernoulliMarginalSlopePredictor {
             gaussian_frailty_sd: self.gaussian_frailty_sd,
             score_warp_runtime: self.score_warp_runtime.as_ref(),
             link_deviation_runtime: self.link_deviation_runtime.as_ref(),
-            score_warp_anchor_rows: anchor_corrections.score_warp_anchor_rows.as_ref(),
-            link_deviation_anchor_rows: anchor_corrections.link_dev_anchor_rows.as_ref(),
             residual_geometry: self.residual_repair.as_ref(),
             residual_beta: self.beta_residual.as_ref(),
             residual_features: residual_features.as_ref(),
@@ -1064,32 +807,9 @@ impl BernoulliMarginalSlopePredictor {
         &self,
         eta0: &Array1<f64>,
         beta_link_dev: Option<&Array1<f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
         if let (Some(runtime), Some(beta)) = (&self.link_deviation_runtime, beta_link_dev) {
-            // When the runtime carries a cross-block anchor residual, every
-            // raw-design row needs `n_row · M` subtracted. `correction_for_row`
-            // already holds the precomputed `n_row · M` for this predict row
-            // (length basis_dim), so the corrected basis contribution to η
-            // is `basis · beta - correction.dot(beta)` for every eta0 entry.
-            // Derivative paths are unaffected (the anchor argument is a
-            // different scalar than eta0).
-            let basis = runtime
-                .design_uncorrected(eta0)
-                .map_err(EstimationError::from)?;
-            let mut value = &basis.dot(beta) + eta0;
-            if let Some(corr) = link_dev_correction_for_row {
-                let offset = corr.dot(beta);
-                for v in value.iter_mut() {
-                    *v -= offset;
-                }
-            } else if runtime.anchor_correction.is_some() {
-                return Err(EstimationError::InvalidInput(
-                    "bernoulli marginal-slope link-deviation runtime has an anchor residual but \
-                     no per-row correction was supplied to link_terms_value_d1"
-                        .to_string(),
-                ));
-            }
+            let value = runtime.design(eta0).map_err(EstimationError::from)?.dot(beta) + eta0;
             let d1 = runtime
                 .first_derivative_design(eta0)
                 .map_err(EstimationError::from)?;
@@ -1105,8 +825,6 @@ impl BernoulliMarginalSlopePredictor {
         b: f64,
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<Vec<crate::cubic_cell_kernel::DenestedPartitionCell>, EstimationError> {
         let score_breaks = self
             .score_warp_runtime
@@ -1125,17 +843,7 @@ impl BernoulliMarginalSlopePredictor {
                 if let (Some(runtime), Some(beta)) =
                     (self.score_warp_runtime.as_ref(), beta_score_warp)
                 {
-                    let mut span = runtime.local_cubic_at(beta.view(), z)?;
-                    // `local_cubic_at`'s c0 is `Σ_j basis_c0[span][j] · beta[j]`.
-                    // The cross-block residual replaces basis_c0 by
-                    // basis_c0 − n_row · M, contributing a row-constant
-                    // `correction.dot(beta)` to c0. Higher coefficients
-                    // (c1..c3) depend on derivatives of the basis w.r.t.
-                    // its own argument and are untouched.
-                    if let Some(corr) = score_warp_correction_for_row {
-                        span.c0 -= corr.dot(beta);
-                    }
-                    Ok(span)
+                    Ok(runtime.local_cubic_at(beta.view(), z)?)
                 } else {
                     Ok(crate::cubic_cell_kernel::LocalSpanCubic {
                         left: 0.0,
@@ -1151,11 +859,7 @@ impl BernoulliMarginalSlopePredictor {
                 if let (Some(runtime), Some(beta)) =
                     (self.link_deviation_runtime.as_ref(), beta_link_dev)
                 {
-                    let mut span = runtime.local_cubic_at(beta.view(), u)?;
-                    if let Some(corr) = link_dev_correction_for_row {
-                        span.c0 -= corr.dot(beta);
-                    }
-                    Ok(span)
+                    Ok(runtime.local_cubic_at(beta.view(), u)?)
                 } else {
                     Ok(crate::cubic_cell_kernel::LocalSpanCubic {
                         left: 0.0,
@@ -1194,8 +898,6 @@ impl BernoulliMarginalSlopePredictor {
         slope: f64,
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
         survival_side: bool,
     ) -> Result<CalibrationTail, EstimationError> {
         let cells = self.denested_partition_cells(
@@ -1203,8 +905,6 @@ impl BernoulliMarginalSlopePredictor {
             slope,
             beta_score_warp,
             beta_link_dev,
-            score_warp_correction_for_row,
-            link_dev_correction_for_row,
         )?;
         let scale = self.probit_frailty_scale();
         let summands = cells.len() * crate::cubic_cell_kernel::TERMINAL_GL_ORDER;
@@ -1283,8 +983,6 @@ impl BernoulliMarginalSlopePredictor {
         b: f64,
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<ObservedDenestedCellPartials, EstimationError> {
         use crate::cubic_cell_kernel as exact;
 
@@ -1300,26 +998,18 @@ impl BernoulliMarginalSlopePredictor {
         let score_span = if let (Some(runtime), Some(beta)) =
             (self.score_warp_runtime.as_ref(), beta_score_warp)
         {
-            let mut span = runtime
+            runtime
                 .local_cubic_at(beta.view(), z_value)
-                .map_err(EstimationError::from)?;
-            if let Some(corr) = score_warp_correction_for_row {
-                span.c0 -= corr.dot(beta);
-            }
-            span
+                .map_err(EstimationError::from)?
         } else {
             zero_span
         };
         let link_span = if let (Some(runtime), Some(beta)) =
             (self.link_deviation_runtime.as_ref(), beta_link_dev)
         {
-            let mut span = runtime
+            runtime
                 .local_cubic_at(beta.view(), u_value)
-                .map_err(EstimationError::from)?;
-            if let Some(corr) = link_dev_correction_for_row {
-                span.c0 -= corr.dot(beta);
-            }
-            span
+                .map_err(EstimationError::from)?
         } else {
             zero_span
         };
@@ -1358,8 +1048,6 @@ impl BernoulliMarginalSlopePredictor {
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
         grid: &EmpiricalZGrid,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
         survival_side: bool,
     ) -> Result<CalibrationTail, EstimationError> {
         sum_calibration_tail(survival_side, grid.nodes.len(), |sum| {
@@ -1370,8 +1058,6 @@ impl BernoulliMarginalSlopePredictor {
                     slope,
                     beta_score_warp,
                     beta_link_dev,
-                    score_warp_correction_for_row,
-                    link_dev_correction_for_row,
                 )?;
                 sum.push(
                     weight,
@@ -1391,8 +1077,6 @@ impl BernoulliMarginalSlopePredictor {
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
         empirical_grid: Option<&EmpiricalZGrid>,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
         survival_side: bool,
     ) -> Result<CalibrationTail, EstimationError> {
         if let Some(grid) = empirical_grid {
@@ -1402,8 +1086,6 @@ impl BernoulliMarginalSlopePredictor {
                 beta_score_warp,
                 beta_link_dev,
                 grid,
-                score_warp_correction_for_row,
-                link_dev_correction_for_row,
                 survival_side,
             )
         } else {
@@ -1412,8 +1094,6 @@ impl BernoulliMarginalSlopePredictor {
                 slope,
                 beta_score_warp,
                 beta_link_dev,
-                score_warp_correction_for_row,
-                link_dev_correction_for_row,
                 survival_side,
             )
         }
@@ -1440,8 +1120,6 @@ impl BernoulliMarginalSlopePredictor {
         beta_score_warp: Option<&Array1<f64>>,
         beta_link_dev: Option<&Array1<f64>>,
         empirical_grid: Option<&EmpiricalZGrid>,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<(Option<CalibrationUnit>, f64, f64), EstimationError> {
         let unit = empirical_grid.map(|_| CalibrationUnit::new(q));
         let tail = self.evaluate_prediction_calibration_tail(
@@ -1450,8 +1128,6 @@ impl BernoulliMarginalSlopePredictor {
             beta_score_warp,
             beta_link_dev,
             empirical_grid,
-            score_warp_correction_for_row,
-            link_dev_correction_for_row,
             unit.is_some() && q >= 0.0,
         )?;
         let (m_a, m_q) = match unit {
@@ -1505,9 +1181,6 @@ impl BernoulliMarginalSlopePredictor {
                 format!("bernoulli marginal-slope link-deviation runtime is invalid: {e}")
             })?;
         }
-        // Cross-block anchor residuals on either runtime are now applied
-        // per-row by every predict-time `local_cubic_at` / `basis_cubic_at`
-        // / `design` call site via `build_anchor_correction_matrices`.
         latent_z_normalization
             .validate("bernoulli marginal-slope predictor")
             .map_err(|e| {
@@ -1684,8 +1357,6 @@ impl BernoulliMarginalSlopePredictor {
         link_dev_beta: Option<&Array1<f64>>,
         score_warp_beta: Option<&Array1<f64>>,
         empirical_grid: Option<&EmpiricalZGrid>,
-        score_warp_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
-        link_dev_correction_for_row: Option<ndarray::ArrayView1<'_, f64>>,
     ) -> Result<f64, EstimationError> {
         let marginal = bernoulli_marginal_link_map(&self.base_link, marginal_eta)
             .map_err(EstimationError::InvalidInput)?;
@@ -1695,7 +1366,7 @@ impl BernoulliMarginalSlopePredictor {
         if let (Some(_), Some(beta)) = (self.link_deviation_runtime.as_ref(), link_dev_beta) {
             let one_pt = Array1::from_elem(1, a_rigid);
             let (l_val, l_d1) =
-                self.link_terms_value_d1(&one_pt, Some(beta), link_dev_correction_for_row)?;
+                self.link_terms_value_d1(&one_pt, Some(beta))?;
             let ell1 = l_d1[0];
             // The affine inversion divides by ℓ₁ = 1 + w′(a), which the deviation's
             // structural monotonicity keeps positive. Where it is not positive, or
@@ -1729,8 +1400,6 @@ impl BernoulliMarginalSlopePredictor {
                     score_warp_beta,
                     link_dev_beta,
                     empirical_grid,
-                    score_warp_correction_for_row,
-                    link_dev_correction_for_row,
                     survival_side,
                 )
                 .map_err(|err| err.to_string())?
@@ -1818,14 +1487,6 @@ impl BernoulliMarginalSlopePredictor {
         let link_dev_offset = score_warp_offset + score_warp_dim;
         let chunk_size = prediction_chunk_rows(theta.len(), 1, n);
         let scale = self.probit_frailty_scale();
-        // Cross-block anchor corrections: when either runtime carries an
-        // anchor residual, precompute the per-row correction matrices
-        // (n × runtime_basis_dim) once. Each subsequent per-row evaluation
-        // subtracts the corresponding row of these matrices from the raw
-        // cubic-span basis output. When neither runtime has a residual,
-        // the returned bundle is empty and threading is a no-op.
-        let anchor_corrections =
-            self.build_anchor_correction_matrices(input, design_slope, &z)?;
         let marginal_map = marginal_eta
             .iter()
             .map(|&eta| {
@@ -1933,25 +1594,9 @@ impl BernoulliMarginalSlopePredictor {
         let score_warp_obs_design = self
             .score_warp_runtime
             .as_ref()
-            .map(|runtime| {
-                if runtime.anchor_correction.is_some() {
-                    let anchor_rows = anchor_corrections
-                        .score_warp_anchor_rows_view()
-                        .ok_or_else(|| {
-                            EstimationError::InvalidInput(
-                                "bernoulli marginal-slope score-warp anchor residual present but \
-                                 anchor_corrections bundle is missing the parametric anchor rows"
-                                    .to_string(),
-                            )
-                        })?;
-                    runtime
-                        .design_with_anchor_rows(&z, anchor_rows)
-                        .map_err(EstimationError::from)
-                } else {
-                    runtime.design(&z).map_err(EstimationError::from)
-                }
-            })
-            .transpose()?;
+            .map(|runtime| runtime.design(&z))
+            .transpose()
+            .map_err(EstimationError::from)?;
         let score_dev_obs =
             if let (Some(design), Some(beta)) = (score_warp_obs_design.as_ref(), beta_score_warp) {
                 design.dot(&beta.to_owned())
@@ -2036,9 +1681,7 @@ impl BernoulliMarginalSlopePredictor {
             // calls `basis_cubic_at(j, node)` with `node` taken from the grid,
             // which is identical for every row in this code path, so the
             // n_rows × n_nodes × score_warp_dim table can be hoisted out of
-            // the parallel chunk dispatch. Per-row work only touches the
-            // basis-function-specific `c0` shift via `score_corr_row`, which
-            // stays inside the row loop. Computed at the top level so no
+            // the parallel chunk dispatch. Computed at the top level so no
             // OnceLock / lazy init lives inside the par closure (per the
             // OnceLock + nested rayon deadlock rule).
             let global_score_basis_table: Option<
@@ -2087,16 +1730,12 @@ impl BernoulliMarginalSlopePredictor {
                     let slope = slope_eta[i];
                     let q = marginal_eta[i];
                     let empirical_grid = self.empirical_grid_for_prediction_row(input, i)?;
-                    let score_corr_row = anchor_corrections.score_warp_row(i);
-                    let link_corr_row = anchor_corrections.link_dev_row(i);
                     intercepts_view[local_row] = self.solve_intercept_scalar(
                         q,
                         slope,
                         link_dev_beta_owned.as_ref(),
                         score_warp_beta_owned.as_ref(),
                         empirical_grid.as_ref(),
-                        score_corr_row,
-                        link_corr_row,
                     )?;
 
                     if !need_gradient {
@@ -2113,8 +1752,6 @@ impl BernoulliMarginalSlopePredictor {
                         score_warp_beta_owned.as_ref(),
                         link_dev_beta_owned.as_ref(),
                         empirical_grid.as_ref(),
-                        score_corr_row,
-                        link_corr_row,
                     )?;
                     a_q.as_mut().expect("a_q allocated when need_gradient")[local_row] =
                         m_q / m_a;
@@ -2129,8 +1766,6 @@ impl BernoulliMarginalSlopePredictor {
                                 slope,
                                 score_warp_beta_owned.as_ref(),
                                 link_dev_beta_owned.as_ref(),
-                                score_corr_row,
-                                link_corr_row,
                             )?;
                             let eta = eval_coeff4_at(&obs.coeff, node);
                             let pdf = unit.density(eta);
@@ -2145,7 +1780,7 @@ impl BernoulliMarginalSlopePredictor {
                                     // Otherwise (`LocalEmpirical`) the grid
                                     // varies per row and we fall back to a
                                     // direct `basis_cubic_at` call.
-                                    let mut basis_span = if let Some(table) =
+                                    let basis_span = if let Some(table) =
                                         global_score_basis_table
                                     {
                                         table[j][node_idx]
@@ -2154,15 +1789,6 @@ impl BernoulliMarginalSlopePredictor {
                                             .basis_cubic_at(j, node)
                                             .map_err(EstimationError::from)?
                                     };
-                                    // `basis_cubic_at` returns the j-th basis
-                                    // function's local cubic; the residual
-                                    // subtracts `correction[j]` from the
-                                    // constant term (row-constant, basis-
-                                    // function-specific). Higher span
-                                    // coefficients are unaffected.
-                                    if let Some(corr) = score_corr_row {
-                                        basis_span.c0 -= corr[j];
-                                    }
                                     let coeffs = crate::cubic_cell_kernel::score_basis_cell_coefficients(
                                         basis_span,
                                         slope,
@@ -2174,12 +1800,9 @@ impl BernoulliMarginalSlopePredictor {
 
                             if let Some(runtime) = self.link_deviation_runtime.as_ref() {
                                 for j in 0..link_dev_dim {
-                                    let mut basis_span = runtime
+                                    let basis_span = runtime
                                         .basis_cubic_at(j, intercept + slope * node)
                                         .map_err(EstimationError::from)?;
-                                    if let Some(corr) = link_corr_row {
-                                        basis_span.c0 -= corr[j];
-                                    }
                                     let coeffs = crate::cubic_cell_kernel::link_basis_cell_coefficients(
                                         basis_span,
                                         intercept,
@@ -2196,8 +1819,6 @@ impl BernoulliMarginalSlopePredictor {
                             slope,
                             score_warp_beta_owned.as_ref(),
                             link_dev_beta_owned.as_ref(),
-                            score_corr_row,
-                            link_corr_row,
                         )?;
                         for partition_cell in cells {
                             let cell = partition_cell.cell;
@@ -2225,12 +1846,9 @@ impl BernoulliMarginalSlopePredictor {
                             let mid = 0.5 * (cell.left + cell.right);
                             if let Some(runtime) = self.score_warp_runtime.as_ref() {
                                 for j in 0..score_warp_dim {
-                                    let mut basis_span = runtime
+                                    let basis_span = runtime
                                         .basis_cubic_at(j, mid)
                                         .map_err(EstimationError::from)?;
-                                    if let Some(corr) = score_corr_row {
-                                        basis_span.c0 -= corr[j];
-                                    }
                                     let coeffs = crate::cubic_cell_kernel::score_basis_cell_coefficients(
                                         basis_span, slope,
                                     );
@@ -2245,12 +1863,9 @@ impl BernoulliMarginalSlopePredictor {
 
                             if let Some(runtime) = self.link_deviation_runtime.as_ref() {
                                 for j in 0..link_dev_dim {
-                                    let mut basis_span = runtime
+                                    let basis_span = runtime
                                         .basis_cubic_at(j, intercept + slope * mid)
                                         .map_err(EstimationError::from)?;
-                                    if let Some(corr) = link_corr_row {
-                                        basis_span.c0 -= corr[j];
-                                    }
                                     let coeffs = crate::cubic_cell_kernel::link_basis_cell_coefficients(
                                         basis_span,
                                         intercept,
@@ -2294,23 +1909,7 @@ impl BernoulliMarginalSlopePredictor {
             self.link_deviation_runtime.as_ref(),
             link_dev_beta_owned.as_ref(),
         ) {
-            let basis = if runtime.anchor_correction.is_some() {
-                let anchor_rows =
-                    anchor_corrections
-                        .link_dev_anchor_rows_view()
-                        .ok_or_else(|| {
-                            EstimationError::InvalidInput(
-                            "bernoulli marginal-slope link-deviation anchor residual present but \
-                             anchor_corrections bundle is missing the parametric anchor rows"
-                                .to_string(),
-                        )
-                        })?;
-                runtime
-                    .design_with_anchor_rows(&eta_base, anchor_rows)
-                    .map_err(EstimationError::from)?
-            } else {
-                runtime.design(&eta_base).map_err(EstimationError::from)?
-            };
+            let basis = runtime.design(&eta_base).map_err(EstimationError::from)?;
             let dev = basis.dot(beta_owned);
             if need_gradient {
                 let d1 = runtime
@@ -2567,30 +2166,20 @@ impl BernoulliMarginalSlopePredictor {
             .collect()
     }
 
-    /// What a score warp or a link deviation reads of the rows of `input`. Its offsets are not read.
+    /// What a score warp or a link deviation reads of the rows of `input`: their scores and, under
+    /// a local latent law, their conditioning.
     pub(crate) fn flexible_rows(&self, input: &PredictInput) -> Result<FlexibleRows, EstimationError> {
         let score = self.prediction_latent_z(input)?;
-        let slope = input.design_noise.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "a flexible marginal-slope index is anchored on the slope design".to_string(),
-            )
-        })?;
-        let corrections = self.build_anchor_correction_matrices(input, slope, &score)?;
         let score_basis = self
             .score_warp_runtime
             .as_ref()
-            .map(|runtime| match corrections.score_warp_anchor_rows_view() {
-                Some(anchors) if runtime.anchor_correction.is_some() => {
-                    runtime.design_with_anchor_rows(&score, anchors)
-                }
-                _ => runtime.design(&score),
-            })
+            .map(|runtime| runtime.design(&score))
             .transpose()
             .map_err(EstimationError::from)?;
         let grids = (0..score.len())
             .map(|row| self.empirical_grid_for_prediction_row(input, row))
             .collect::<Result<_, _>>()?;
-        Ok(FlexibleRows { score, corrections, score_basis, grids })
+        Ok(FlexibleRows { score, score_basis, grids })
     }
 
     /// `(η, η')` of every row under a score warp or a link deviation, at the primaries `[q, b]`,
@@ -2615,16 +2204,12 @@ impl BernoulliMarginalSlopePredictor {
             .into_par_iter()
             .map(|row| {
                 let (q, b, grid) = (q[row], b[row], rows.grids[row].as_ref());
-                let score_correction = rows.corrections.score_warp_row(row);
-                let link_correction = rows.corrections.link_dev_row(row);
                 let intercept = self.solve_intercept_scalar(
                     q,
                     b,
                     link_deviation,
                     score_warp,
                     grid,
-                    score_correction,
-                    link_correction,
                 )?;
                 let marginal = bernoulli_marginal_link_map(&self.base_link, q)
                     .map_err(EstimationError::InvalidInput)?;
@@ -2637,8 +2222,6 @@ impl BernoulliMarginalSlopePredictor {
                     score_warp,
                     link_deviation,
                     grid,
-                    score_correction,
-                    link_correction,
                 )?;
                 let mut by_b = 0.0;
                 if let (Some(grid), Some(unit)) = (grid, unit) {
@@ -2649,8 +2232,6 @@ impl BernoulliMarginalSlopePredictor {
                             b,
                             score_warp,
                             link_deviation,
-                            score_correction,
-                            link_correction,
                         )?;
                         by_b += weight
                             * unit.density(eval_coeff4_at(&cell.coeff, node))
@@ -2662,8 +2243,6 @@ impl BernoulliMarginalSlopePredictor {
                         b,
                         score_warp,
                         link_deviation,
-                        score_correction,
-                        link_correction,
                     )? {
                         let moments =
                             crate::cubic_cell_kernel::evaluate_cell_moments(part.cell, 9)
@@ -2694,13 +2273,7 @@ impl BernoulliMarginalSlopePredictor {
         let base = Array1::from_shape_fn(z.len(), |row| anchors[row][0] + b[row] * z[row]);
         let (deviation, stretch) = match (&self.link_deviation_runtime, link_deviation) {
             (Some(runtime), Some(coefficients)) => {
-                let basis = match rows.corrections.link_dev_anchor_rows_view() {
-                    Some(anchors) if runtime.anchor_correction.is_some() => {
-                        runtime.design_with_anchor_rows(&base, anchors)
-                    }
-                    _ => runtime.design(&base),
-                }
-                .map_err(EstimationError::from)?;
+                let basis = runtime.design(&base).map_err(EstimationError::from)?;
                 let slope = runtime.first_derivative_design(&base).map_err(EstimationError::from)?;
                 (basis.dot(coefficients), slope.dot(coefficients) + 1.0)
             }
