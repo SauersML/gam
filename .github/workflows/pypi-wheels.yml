@@ -82,6 +82,9 @@ jobs:
       - name: Verify release-cache policy
         run: python3 -m unittest discover -s scripts/tests -p test_release_cache.py -v
 
+      - name: Verify the version rules
+        run: python3 -m unittest discover -s scripts/tests -p test_gamfit_version.py -v
+
       # The families this scope builds, each on the Python versions the trove
       # classifiers advertise (see scripts/wheel_smoke.py).
       - name: Plan the installed-wheel smoke matrix
