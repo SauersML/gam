@@ -81,7 +81,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// all effects of factor levels and their combinations, and the coefficients of a smooth in
 /// the coordinates its own chart gives them. The working model of a Gaussian location-scale fit
 /// has the expected information.
-pub const MODEL_PAYLOAD_VERSION: u32 = 47;
+///
+/// 48 stores roots of the covariances of the posterior's nearest normal beside its centre.
+pub const MODEL_PAYLOAD_VERSION: u32 = 48;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

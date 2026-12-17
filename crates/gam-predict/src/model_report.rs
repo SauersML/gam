@@ -130,6 +130,7 @@ fn add_residuals(
         report.notes.push(note.to_string());
         return Ok(None);
     };
+    report.notes.extend(prediction.missing_mean_note.clone());
     let leverage: Option<Vec<f64>> =
         report.alo.as_ref().map(|alo| alo.rows.iter().map(|row| row.leverage).collect());
     let rows = observed_rows(
@@ -207,16 +208,17 @@ fn observed_rows(
                 "report diagnostics: observation {i} has invalid prior weight {weight}"
             ));
         }
-        if weight > 0.0 && !(y[i].is_finite() && mu[i].is_finite()) {
+        if weight > 0.0 && !(y[i].is_finite() && (mu[i].is_finite() || mu[i].is_nan())) {
             return Err(format!(
                 "report diagnostics: observed row {i} has a nonfinite response or mean"
             ));
         }
     }
-    let index: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.0).collect();
+    // A row without a posterior mean has no residual.
+    let index: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.0 && !mu[i].is_nan()).collect();
     if index.is_empty() {
         return Err(format!(
-            "report diagnostics: all {n} rows have prior weight zero, so none was observed"
+            "report diagnostics: none of the {n} rows has both a prior weight and a posterior mean"
         ));
     }
     let of_rows = |values: &[f64]| -> Vec<f64> { index.iter().map(|&i| values[i]).collect() };

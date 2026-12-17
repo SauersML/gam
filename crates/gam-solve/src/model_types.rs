@@ -151,7 +151,7 @@ pub(crate) use constrained_law::reduced_covariance;
 pub use constrained_law::reduced_factor;
 pub use result_types::{
     BlockRole, CertifiedRung, CoefficientCovarianceDefinition, CoefficientModeSelection,
-    CovarianceDeclined, CurvatureAdmissibility, CurvatureEvidence, CurvatureFloorClearance,
+    CovarianceDeclined, CovarianceRoots, CurvatureAdmissibility, CurvatureEvidence, CurvatureFloorClearance,
     DisplayCoefficientUncertainty,
     FactorizedSmoothingCorrection, FitArtifacts, FitGeometry, FitInference,
     FitOptions, FittedBlock,

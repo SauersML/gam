@@ -316,6 +316,7 @@ fn prediction_into_py(
             prediction.point_covariance.map(|mode| mode.as_str()),
         ),
         ("point_covariance_note", prediction.point_note.as_deref()),
+        ("missing_mean_note", prediction.missing_mean_note.as_deref()),
     ] {
         if let Some(value) = value {
             out.set_item(key, value)?;

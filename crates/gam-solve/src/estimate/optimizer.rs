@@ -414,7 +414,7 @@ pub(crate) fn optimize_external_design_with_specs(
             posterior_center = posterior_center::posterior_center(
                 &fit,
                 &factors,
-                covariance.conditional.as_ref(),
+                &covariance,
                 dispersion.covariance_scale,
             );
         }

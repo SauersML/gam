@@ -2023,18 +2023,65 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
-/// Where the posterior of the coefficients is centred. The published coefficients are the mode of a
-/// fit without inequality constraints, and under a curved link the mode of a skewed posterior is
-/// not its mean.
+/// The normal law that stands for the posterior of the coefficients. The published coefficients are
+/// the mode of a fit without inequality constraints and the published covariances have its curvature.
+/// Under a curved link the mode of a skewed posterior is not its mean, and the nearest normal
+/// has another width.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum PosteriorCenter {
     /// At the published coefficients.
     #[default]
     AtCoefficients,
     /// This far from the published coefficients.
-    Shifted(Array1<f64>),
+    Shifted {
+        shift: Array1<f64>,
+        /// Of its covariances, `None` where the published ones are near enough. The corrected one is
+        /// the published one, moved by what moves the conditional one.
+        roots: Option<CovarianceRoots>,
+    },
     /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
     NotFound(String),
+}
+
+impl PosteriorCenter {
+    /// The largest posterior standard deviation of a linear predictor that is given a posterior mean,
+    /// infinite where a score grows no faster than the predictor. Beside a wall at zero the predictor
+    /// is measured in the response's units and its law ends at the wall.
+    ///
+    /// Compared with exact posteriors of groups of 5 to 1000 rows, a logistic or probit mean misses by
+    /// less than half the standard error printed beside it at any width. Under a link whose score
+    /// grows as fast as `e^η` that holds up to 2, a factor of seven either way. At 3 a complementary
+    /// log-log mean of a group without events misses by a whole standard error, and a rate beyond the
+    /// data is three times too large.
+    pub fn widest_predicted(family: &gam_problem::LikelihoodSpec) -> f64 {
+        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
+        let exponential = matches!(
+            family.link,
+            InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
+                | InverseLink::LatentCLogLog(_)
+        );
+        let walled = family.eta_feasibility() != EtaFeasibility::Unrestricted;
+        if exponential && !walled { 2.0 } else { f64::INFINITY }
+    }
+}
+
+/// `R` with `R·Rᵀ = V` for the covariances of the posterior's nearest normal. The variance `|Rᵀx|²`
+/// of a row is a sum of squares, so it is never negative.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CovarianceRoots {
+    /// Given the smoothing parameters.
+    pub conditional: Option<Array2<f64>>,
+    /// With the correction for the smoothing parameters. `None` where the fit has none.
+    pub corrected: Option<Array2<f64>>,
+}
+
+impl CovarianceRoots {
+    /// Moves both to other coordinates of the coefficients, `R → J·R`.
+    pub fn carry(&mut self, step: impl Fn(&Array2<f64>) -> Array2<f64>) {
+        for root in [&mut self.conditional, &mut self.corrected].into_iter().flatten() {
+            *root = step(root);
+        }
+    }
 }
 
 /// Post-fit artifacts needed by downstream diagnostics/inference without
@@ -5086,10 +5133,19 @@ impl UnifiedFitResult {
     pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
         match &self.artifacts.posterior_center {
             PosteriorCenter::AtCoefficients => Ok(None),
-            PosteriorCenter::Shifted(shift) => Ok(Some(shift)),
+            PosteriorCenter::Shifted { shift, .. } => Ok(Some(shift)),
             PosteriorCenter::NotFound(reason) => {
                 Err(EstimationError::InvalidInput(reason.clone()))
             }
+        }
+    }
+
+    /// Roots of the covariances of the posterior's nearest normal, `None` where the published ones
+    /// are its own.
+    pub fn nearest_normal(&self) -> Option<&CovarianceRoots> {
+        match &self.artifacts.posterior_center {
+            PosteriorCenter::Shifted { roots, .. } => roots.as_ref(),
+            PosteriorCenter::AtCoefficients | PosteriorCenter::NotFound(_) => None,
         }
     }
 
@@ -5170,8 +5226,28 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
-        if let PosteriorCenter::Shifted(shift) = &artifacts.posterior_center {
+        if let PosteriorCenter::Shifted { shift, roots } = &artifacts.posterior_center {
             validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
+            if let Some(CovarianceRoots { conditional, corrected }) = roots {
+                for root in [conditional, corrected].into_iter().flatten() {
+                    validate_all_finite_estimation(
+                        "fit_result.posterior_center",
+                        root.iter().copied(),
+                    )?;
+                    if root.nrows() != beta.len() {
+                        bail_fit_result_invariant!(
+                            "UnifiedFitResult has a nearest normal of {} coefficients for {}",
+                            root.nrows(),
+                            beta.len()
+                        );
+                    }
+                }
+                if conditional.is_none() || (covariance_corrected.is_some() && corrected.is_none()) {
+                    bail_fit_result_invariant!(
+                        "UnifiedFitResult has a nearest normal without one of its covariances"
+                    );
+                }
+            }
             if shift.len() != beta.len() {
                 bail_fit_result_invariant!(
                     "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
@@ -5919,6 +5995,11 @@ impl UnifiedFitResult {
                 "a covariance correction cannot reach standard errors published without their covariance"
             );
         }
+        if self.nearest_normal().is_some() {
+            crate::bail_invalid_estim!(
+                "a covariance correction cannot reach the posterior's nearest normal"
+            );
+        }
         // Both corrected matrices are formed and judged before either is assigned,
         // so a refused correction leaves the fit as it was (gam-2929).
         let conditional = self
@@ -6031,8 +6112,11 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
-        if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
+        if let PosteriorCenter::Shifted { shift, roots } = &mut lifted.artifacts.posterior_center {
             *shift = frame.t_full.dot(shift);
+            if let Some(roots) = roots {
+                roots.carry(|root| frame.t_full.dot(root));
+            }
         }
         lifted.covariance_conditional = self
             .covariance_conditional

@@ -92,7 +92,8 @@ fn assert_shortcut(
     let (mut moved, mut missed, mut seen) = (0.0, 0.0, Vec::new());
     for &row in &rows[..folds] {
         let refit = index(&saved(formula, &without(Some(row)), config), &data)[row];
-        let guess = shares.row(row).dot(&found.diagnostics.eta_tilde[row]);
+        let predictors = found.diagnostics.eta_tilde[row].slice(s![..shares.ncols()]);
+        let guess = shares.row(row).dot(&predictors);
         moved += (refit - fitted[row]).powi(2);
         missed += (refit - guess).powi(2);
         seen.push((row, fitted[row], guess, refit));
