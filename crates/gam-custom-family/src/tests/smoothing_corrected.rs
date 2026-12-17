@@ -171,6 +171,32 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     close(&corrected.covariance, &array![[expected]], 1e-3);
 }
 
+/// An average that fails doesn't cost the fit: the correction is the first-order one, and the fit
+/// says so. Here the square of the response is too large for a number. The strength is at its limit,
+/// so its first-order correction is zero.
+#[test]
+fn a_failed_average_leaves_the_first_order_correction() {
+    let rho = 25.0_f64;
+    let fixture = Fixture {
+        specs: vec![block(vec![array![[1.0]]])],
+        per_block: vec![array![rho]],
+        outer_of: vec![Some(0)],
+        rho: array![rho],
+        gram: array![[4.0]],
+        response: array![1e200],
+        excluded: vec![0],
+    };
+    let precision = array![[4.0 + rho.exp()]];
+    let corrected = fixture.averaged(&precision, &array![[1.0]]);
+    assert!(matches!(
+        corrected.method,
+        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }
+    ));
+    assert_eq!(corrected.correction, array![[0.0]]);
+    assert_eq!(corrected.first_order, None);
+    close(&corrected.covariance, &array![[precision[[0, 0]].recip()]], 1e-14);
+}
+
 /// Two blocks tied to one strength are one penalty: the correction is that of a single block
 /// with both coefficients. The strengths move together, so it isn't that of two strengths.
 #[test]
