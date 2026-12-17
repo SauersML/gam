@@ -88,7 +88,9 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::triangular::forward_substitution_lower_matrix;
 use gam_math::probability::{chi_square_sf, fisher_snedecor_sf};
+use gam_runtime::parallel::fan_out;
 use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 /// The outcome of [`NullModel::test`].
 #[derive(Debug, Clone, PartialEq)]
@@ -285,7 +287,7 @@ impl NullModel {
     pub fn test(&self, mut enrichment: Array2<f64>) -> Result<BasisAdequacyResult, Refusal> {
         let whole = fast_xt_diag_x(&enrichment, &self.variance);
         let represented = fast_xt_diag_y(&self.design, &self.curvature, &enrichment);
-        enrichment -= &fast_ab(&self.design, &represented);
+        add_product(&mut enrichment, -1.0, &self.design, &represented);
         let rest = fast_xt_diag_x(&enrichment, &self.variance);
         let directions =
             new_directions(&whole, &rest, self.design.ncols()).ok_or(Refusal::NoTest)?;
@@ -307,7 +309,8 @@ impl NullModel {
                 (statistic, fisher_snedecor_sf(statistic / rank, rank, df))
             }
             Reference::Conditional { third, fourth } => {
-                let rows = fast_ab(&enrichment, &directions);
+                let mut rows = Array2::zeros((enrichment.nrows(), directions.ncols()));
+                add_product(&mut rows, 1.0, &enrichment, &directions);
                 self.conditional_law(&rows, &score, third, fourth)
                     .ok_or(Refusal::OutsideExpansion)?
             }
@@ -356,6 +359,20 @@ impl NullModel {
     }
 }
 
+/// `target += factor·left·right`, a block of rows on each thread. The smooths of a model are
+/// tested side by side, where one product over all threads would wait for the other tests, and
+/// `target` is in memory once.
+fn add_product(target: &mut Array2<f64>, factor: f64, left: &Array2<f64>, right: &Array2<f64>) {
+    const ROW_BLOCK: usize = 512;
+    fan_out(|| {
+        target
+            .axis_chunks_iter_mut(Axis(0), ROW_BLOCK)
+            .into_par_iter()
+            .zip(left.axis_chunks_iter(Axis(0), ROW_BLOCK).into_par_iter())
+            .for_each(|(mut target, left)| target.scaled_add(factor, &fast_ab(&left, right)));
+    });
+}
+
 /// `D₃ = (W₁∘L)ᵀ(H∘H)(W₁∘L)` and `Σ W₁ₙW₁ₘA_nm²H_nm` of the module's header, with `H = X̄X̄ᵀ`,
 /// `L = rows` and `A = LLᵀ`, summed over the columns of `X̄`.
 fn couple_columns(
@@ -378,28 +395,39 @@ fn couple_columns(
     (coupling, squares)
 }
 
-/// The sums of [`couple_columns`] over the pairs of rows, a block of rows at a time: the
+/// The sums of [`couple_columns`] over the pairs of rows, a block of rows on each thread: the
 /// cheaper way for a wide design on few rows.
 fn couple_rows(
     design: &Array2<f64>,
     rows: &Array2<f64>,
     third: &Array1<f64>,
 ) -> (Array2<f64>, f64) {
-    const ROW_BLOCK: usize = 512;
+    const ROW_BLOCK: usize = 64;
     let skewed = rows * &third.view().insert_axis(Axis(1));
+    let parts: Vec<(Array2<f64>, f64)> = fan_out(|| {
+        (0..rows.nrows())
+            .into_par_iter()
+            .step_by(ROW_BLOCK)
+            .map(|start| {
+                let block = s![start..(start + ROW_BLOCK).min(rows.nrows()), ..];
+                let mut leverage = fast_ab(&design.slice(block), &design.t());
+                let products = fast_ab(&skewed.slice(block), &rows.t());
+                let own = fast_ab(&rows.slice(block), &skewed.t());
+                let mut squares = 0.0_f64;
+                ndarray::Zip::from(&leverage)
+                    .and(&products)
+                    .and(&own)
+                    .for_each(|leverage, left, right| squares += leverage * left * right);
+                leverage.mapv_inplace(|value| value * value);
+                (fast_ab(&skewed.slice(block).t(), &fast_ab(&leverage, &skewed)), squares)
+            })
+            .collect()
+    });
     let mut coupling = Array2::<f64>::zeros((rows.ncols(), rows.ncols()));
     let mut squares = 0.0_f64;
-    for start in (0..rows.nrows()).step_by(ROW_BLOCK) {
-        let block = s![start..(start + ROW_BLOCK).min(rows.nrows()), ..];
-        let mut leverage = fast_ab(&design.slice(block), &design.t());
-        let products = fast_ab(&skewed.slice(block), &rows.t());
-        let own = fast_ab(&rows.slice(block), &skewed.t());
-        ndarray::Zip::from(&leverage)
-            .and(&products)
-            .and(&own)
-            .for_each(|leverage, left, right| squares += leverage * left * right);
-        leverage.mapv_inplace(|value| value * value);
-        coupling += &fast_ab(&skewed.slice(block).t(), &fast_ab(&leverage, &skewed));
+    for (part, part_squares) in &parts {
+        coupling += part;
+        squares += part_squares;
     }
     (coupling, squares)
 }

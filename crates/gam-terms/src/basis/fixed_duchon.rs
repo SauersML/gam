@@ -30,7 +30,11 @@ enum Kernel {
         bounds: Vec<(f64, f64)>,
     },
     /// `α·r^(2(m + power) − d)`, with a logarithm where that exponent is an even whole number.
-    Power { power: f64, amplification: f64 },
+    Power {
+        power: f64,
+        kernel: PolyharmonicBlockCoeff,
+        amplification: f64,
+    },
     /// The kernel with the spectrum `|w|^(2m)·(1/length_scale² + |w|²)^power`.
     Blended {
         length_scale: f64,
@@ -126,22 +130,24 @@ impl FixedDuchonBasis {
                     coefficients,
                 }
             }
-            None => Kernel::Power {
-                power,
-                amplification: duchon_kernel_amplification(
-                    centers,
-                    None,
-                    order,
-                    duchon_power_to_usize(power),
-                    dim,
-                    None,
-                    None,
-                    Some(&PolyharmonicBlockCoeff::new(
-                        pure_duchon_block_order(order, power),
+            None => {
+                let kernel =
+                    PolyharmonicBlockCoeff::new(pure_duchon_block_order(order, power), dim);
+                Kernel::Power {
+                    power,
+                    amplification: duchon_kernel_amplification(
+                        centers,
+                        None,
+                        order,
+                        duchon_power_to_usize(power),
                         dim,
-                    )),
-                ),
-            },
+                        None,
+                        None,
+                        Some(&kernel),
+                    ),
+                    kernel,
+                }
+            }
         };
         let z = duchon_kernel_constraint_nullspace(centers, effective)?;
         Ok(Self::assemble(centers.to_owned(), closed, order, kernel, z))
@@ -288,27 +294,37 @@ impl FixedDuchonBasis {
                     .collect()
             })
             .collect();
+        /// How many rows share one product with `z`.
+        const ROW_BLOCK: usize = 256;
         let kernel_columns = self.z.ncols();
         let mut out = Array3::<f64>::zeros((t.nrows(), self.columns(), axes.len()));
-        out.axis_iter_mut(Axis(0))
+        out.axis_chunks_iter_mut(Axis(0), ROW_BLOCK)
             .into_par_iter()
-            .zip(t.axis_iter(Axis(0)).into_par_iter())
-            .try_for_each_init(
-                || Array2::<f64>::zeros((self.centers.nrows(), axes.len())),
-                |kernel, (mut row, point)| {
-                    for (center, partials) in self.centers.rows().into_iter().zip(kernel.rows_mut())
+            .zip(t.axis_chunks_iter(Axis(0), ROW_BLOCK).into_par_iter())
+            .try_for_each(|(mut block, points)| {
+                // A row for every partial of every point.
+                let mut kernel =
+                    Array2::<f64>::zeros((points.nrows() * axes.len(), self.centers.nrows()));
+                for (point, mut partials) in points
+                    .rows()
+                    .into_iter()
+                    .zip(kernel.axis_chunks_iter_mut(Axis(0), axes.len()))
+                {
+                    for (center, partials) in
+                        self.centers.rows().into_iter().zip(partials.columns_mut())
                     {
                         self.kernel_partials(point, center, &axes, partials)?;
                     }
+                }
+                let kernel = kernel.dot(&self.z);
+                for ((row, point), kernel) in block
+                    .outer_iter_mut()
+                    .zip(points.rows())
+                    .zip(kernel.axis_chunks_iter(Axis(0), axes.len()))
+                {
                     let (mut kernel_block, mut polynomials) =
-                        row.view_mut().split_at(Axis(0), kernel_columns);
-                    ndarray::linalg::general_mat_mul(
-                        1.0,
-                        &self.z.t(),
-                        &*kernel,
-                        0.0,
-                        &mut kernel_block,
-                    );
+                        row.split_at(Axis(0), kernel_columns);
+                    kernel_block.assign(&kernel.t());
                     let centered = &point - &self.origin;
                     for (exponents, mut partials) in
                         self.monomials.iter().zip(polynomials.rows_mut())
@@ -317,9 +333,9 @@ impl FixedDuchonBasis {
                             *partial = monomial_partial(exponents, centered.view(), axes);
                         }
                     }
-                    Ok::<(), BasisError>(())
-                },
-            )?;
+                }
+                Ok::<(), BasisError>(())
+            })?;
         Ok(out)
     }
 
@@ -359,11 +375,12 @@ impl FixedDuchonBasis {
                 return Ok(());
             }
             Kernel::Power {
-                power,
+                kernel,
                 amplification,
+                ..
             } => {
-                let block_order = pure_duchon_block_order(self.order, *power);
-                (*amplification, polyharmonic_kernel_triplet(r, block_order, dim)?)
+                let [value, slope, bend] = kernel.derivatives(r)?;
+                (*amplification, (value, slope, bend))
             }
             Kernel::Blended {
                 length_scale,
