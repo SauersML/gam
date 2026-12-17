@@ -861,8 +861,9 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
-        OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
-        fit_once, growth_directions, joint_refinement_prefix, standard_result,
+        OuterStationarityCertificate, StandardFitResult, adaptive_refinements, chain_proposal,
+        complete_fit, criterion_bounds, fit_once, growth_directions, joint_refinement_prefix,
+        standard_result,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
