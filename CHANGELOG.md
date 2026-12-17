@@ -8,7 +8,12 @@
   intervals and draws all come from one law. The summary says so, and by how much it may be too narrow.
   This replaces the separate boundary-mode approximation, and constrained fits whose curvature is
   positive do not change.
-
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
 - **A binomial fit with a learned link no longer runs into a place that is not there.** The search
   for the smoothing parameters of `link(type=flexible(...))` weighs how wide the likelihood is around
   the fitted coefficients, by its curvature at that one point. Part of that curvature comes from the
@@ -17,6 +22,11 @@
   down (#2748). The criterion now leaves that part out. For given smoothing parameters the
   coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
   fits with a learned link, change.
+- **`summary()` works for every fit with a learned link.** Its corrected degrees of freedom need a
+  likelihood curvature that is never negative. They took the full one, with the part that comes from
+  the link's bending, and `summary()` stopped with "WPS PSD trace is negative beyond roundoff" where
+  that part won. They now take the curvature the criterion reads. The corrected AIC of these fits
+  changes; coefficients, standard errors and p-values do not.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
