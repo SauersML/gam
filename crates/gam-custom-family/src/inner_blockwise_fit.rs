@@ -4190,12 +4190,17 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
         }
         // Cold-start path: copy prior β where dimensions match
         // (best-effort; mismatched blocks keep the freshly-built
-        // initial state).
+        // initial state). A constrained block's hook may only refuse a β
+        // outside its constraints, and a start can lie there: the one past a
+        // mode's saddle does. Such a block's start is seated below.
         for (b, beta_seed) in seed.block_beta.iter().enumerate() {
             if beta_seed.len() == states[b].beta.len() {
-                let beta_projected =
-                    family.post_update_block_beta(&states, b, &specs[b], beta_seed.clone())?;
-                states[b].beta.assign(&beta_projected);
+                let start = if family.block_linear_constraints(&states, b, &specs[b])?.is_some() {
+                    beta_seed.clone()
+                } else {
+                    family.post_update_block_beta(&states, b, &specs[b], beta_seed.clone())?
+                };
+                states[b].beta.assign(&start);
             }
         }
         cached_active_sets = seed.active_sets.clone();
