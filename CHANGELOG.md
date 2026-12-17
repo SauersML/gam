@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A survival fit whose rows all enter late is an average over the baseline's total rise.** The
+  likelihood of such rows has only differences of the cumulative hazard, and it often grows until the
+  baseline stops rising, at a level without limit. gam refused such tables, although the posterior is
+  an ordinary one: 118 of 240 simulated tables with 12 to 900 rows, now 8. Every such one-cause fit
+  with `survival_likelihood="transformation"` now averages over the total rise and reports the mean
+  and the covariance of that average, so fits that already worked change a little too. They take 3.4
+  times as long in the median (never over 7 s in these tables), and the median error of their survival
+  curve is 0.0211, before 0.0206. Weibull fits and fits of several causes still need a best fit (#4593).
+
 - **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
   every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
   family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
