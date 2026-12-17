@@ -557,9 +557,9 @@ mod tests {
             let refused = gam::inference::model::FittedModel::from_saved_bytes(document.as_bytes())
                 .err()
                 .expect("these bytes are not a model this build can read");
-            let raised = saved_model_error_to_pyerr(refused);
-            assert_eq!(text(&raised, "variant"), variant, "{document}");
             crate::test_support::attach(|py| {
+                let raised = saved_model_error_to_pyerr(refused);
+                assert_eq!(text(&raised, "variant"), variant, "{document}");
                 assert!(raised.get_type(py).is(&py.get_type::<DataError>()));
                 let message = raised.value(py).to_string();
                 assert!(message.contains(says), "{message}");

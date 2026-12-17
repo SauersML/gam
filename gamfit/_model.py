@@ -126,189 +126,67 @@ class Model:
         id_column: str | None = None,
         time_grid: Sequence[float] | None = None,
     ) -> Any:
-        """Predict from new ``data``.
+        """Predict for the rows of ``data``.
+
+        ``docs/predictions.md`` has an example for every kind of interval.
 
         Parameters
         ----------
         data : table-like
-            Input rows in any format accepted by :func:`gamfit.fit`
-            (``pandas.DataFrame``, ``pyarrow.Table``, ``polars.DataFrame``,
-            ``dict`` of columns, ``list`` of record dicts, a NumPy array, ...).
-            Columns must cover every predictor referenced by the fitted formula.
-        interval : float, "conformal", or None, default None
-            Single uncertainty knob. ``None`` returns the point prediction(s)
-            only. A float in ``(0, 1)`` (e.g. ``0.95``) requests the full
-            uncertainty decomposition at that pointwise coverage; the output
-            gains ``linear_predictor_standard_error`` (the posterior SD of η),
-            ``posterior_mean_standard_error`` (the posterior SD of the
-            response, from the same η integral as ``posterior_mean``),
-            ``posterior_mean_lower``, and ``posterior_mean_upper`` columns
-            alongside ``linear_predictor_plugin`` / ``mean_plugin`` /
-            ``posterior_mean``. On survival models it
-            also produces per-cell hazard / survival SEs.
-
-            Pass ``interval="conformal"`` for a distribution-free conformal
-            band at ``conformal_level`` coverage in ``posterior_mean_lower`` /
-            ``posterior_mean_upper`` — the same routes as ``gam predict
-            --conformal``. Exactly one of ``training_data`` or ``calibration``
-            is required. With ``training_data`` it is the full-conformal set
-            built on the labeled rows plus the candidate test row: every
-            labeled row is used for both fitting and calibration. A
-            Gaussian-identity model gets the set of the fit that re-selects the
-            smoothing strength by REML on the augmented rows, so
-            the finite-sample ``conformal_level`` coverage theorem holds; it
-            costs one Cholesky per test point plus a cold REML refit at each
-            finite endpoint. A Bernoulli-logit model with one selected strength
-            re-selects it by augmented LAML once per label, using a canonical
-            start and the augmented design's resolvability domain. A failed
-            selection raises an error. Other Bernoulli-logit models (a subset of
-            ``{0, 1}``), Poisson-log and negative-binomial-log (candidates
-            enumerated up to a data-derived tail beyond which none can conform;
-            NB theta frozen at its fitted value) and Gamma-log (Pearson score,
-            so the set is a band in ``y / mu``) refit the augmented penalized
-            likelihood per candidate at the frozen penalty. Discrete ties are
-            broken by one independent uniform per prediction row. Numerical
-            uncertainty is enclosed conservatively. Offsets are honoured. A model
-            fitted with prior
-            weights raises ``FormulaError``: the candidate point
-            has no weight, so use ``calibration=`` (split conformal) instead.
-            The saved model carries only the ``p x p`` frozen penalty and its
-            smoothing-parameter count, never per-row training data, so the
-            labeled rows are passed again here. The per-row
-            ``conformal_certificate`` output column is 0 (exact_frozen: nothing
-            to re-select), 1 (honest_refit), or 2 (conservative_frozen: GLM
-            numerical enclosure) where the guarantee holds; a
-            negative code is a typed refusal where the row carries the
-            frozen-penalty set with no finite-sample guarantee for the
-            selection step (several smoothing parameters, a payload without the
-            count, a degenerate criterion, or ``-7`` glm_frozen_penalty for a
-            count/Gamma fit that selected a smoothing parameter or NB theta).
-            Coverage is marginal under exchangeability of the supplied rows
-            and a fixed symmetric design/penalty construction, not conditional
-            on features. A training-only learned basis need not satisfy this.
-            The set is a union of ``conformal_set_components`` intervals and
-            the bounds report its outer envelope (NaN for an empty randomized
-            set). ``conformal_lower_closed`` and ``conformal_upper_closed`` are
-            1 when the corresponding finite endpoint is included and 0 otherwise;
-            both are 0 for an empty set. With ``calibration`` it is the
-            split-conformal band ``mu_hat(x) +/- q_hat * s(x)`` calibrated on
-            that held-out fold, with finite-sample marginal coverage
-            ``>= conformal_level`` regardless of model misspecification, for
-            any standard GAM family.
+            New rows, as any table that :func:`gamfit.fit` takes. The response may be missing.
+        interval : float, "conformal" or None
+            Coverage between 0 and 1 of an interval for the mean, ``"conformal"`` for an interval
+            for new observations that does not rely on the model being right, or ``None`` for
+            predictions only.
         conformal_level : float, default 0.9
-            Target marginal coverage in ``(0, 1)`` when ``interval="conformal"``
-            (e.g. ``0.95`` for a 95% interval). Ignored when ``interval`` is a
-            float or ``None``.
+            Coverage of the conformal interval. It holds on average over new rows that come from
+            the same population as the labelled ones, not at each value of the predictors.
         calibration : table-like, optional
-            Held-out *labeled* calibration fold (not used in fitting) for the
-            split-conformal band; ``interval="conformal"`` only. It must contain
-            the response column in addition to the predictors, and may be of
-            any size independent of the training set.
+            Labelled rows that were not used in the fit, for a split-conformal interval.
         training_data : table-like, optional
-            Labeled rows (predictors and response) for the exact full-conformal
-            set; ``interval="conformal"`` only, and exclusive with
-            ``calibration``. Normally the training table the model was fitted
-            on (``gam predict --conformal --training-data``).
+            The labelled training rows, for a full-conformal interval. ``interval="conformal"``
+            needs this or ``calibration``. A model with prior weights needs ``calibration``.
         covariance_mode : {"conditional", "smoothing"}, optional
-            Posterior covariance source for the interval (CLI<->Python parity
-            with ``gam predict --covariance-mode``). ``"conditional"`` uses the
-            conditional posterior ``H^{-1}`` only; ``"smoothing"`` requires the
-            first-order smoothing-corrected covariance
-            ``H^{-1} + J Var(rho_hat) J^T`` and errors if it cannot be formed.
-            ``None`` (the default) uses the covariance the fit *publishes* —
-            the one ``summary()`` prices its standard errors from: the
-            smoothing-corrected matrix whenever the fit carries it, otherwise
-            the conditional one (a fit certified at an infinite-smoothing rail,
-            for instance) — and the result names the resolved definition in
-            ``covariance_source``. Read
-            with a numeric ``interval`` and with ``calibration``, for every family — including the
-            curved-inverse-link families (binomial / Bernoulli) whose default
-            point is the posterior mean: the mode shapes the reported SE and the
-            credible bounds, while the posterior-mean point itself always
-            integrates the conditional posterior and is unaffected.
+            Covariance behind the interval: with the smoothing parameters taken as known, or with
+            their uncertainty added. The default is the one that ``summary()`` uses, and the
+            result names it in ``covariance_source``. ``"smoothing"`` is refused when the fit
+            could not compute it. The predicted mean is the same for both.
         observation_interval : bool, default False
-            When ``True``, with a numeric ``interval``, the output also gains
-            ``observation_lower`` / ``observation_upper`` columns — the
-            response-scale *prediction* interval
-            ``Var(y_new|x) = Var(mu_hat) + Var(Y|mu)`` — for families that
-            support it (Gaussian, Poisson, Gamma, Negative-Binomial, Beta,
-            Tweedie, and binomial/Bernoulli via the conditional ``p(1-p)``
-            variance). The credible ``posterior_mean_lower`` /
-            ``posterior_mean_upper`` are left
-            untouched. A weighted model needs its weight column in ``data``.
+            With a numeric ``interval``, add ``observation_lower`` and ``observation_upper`` for a
+            new observation. A weighted model needs its weight column in ``data``.
         return_type : {"dict", "pandas", "numpy", "polars", "pyarrow"}, optional
-            Force a specific output container. ``None`` (default) mirrors the
-            shape of ``data`` (and the training table where unambiguous).
-            ``"numpy"`` is a structured array with one named field per output
-            column, read by the same names as a DataFrame
-            (``pred["posterior_mean_lower"]``).
-        id_column : str or None, default None
-            Name of a column of ``data`` that comes first in the output, with its
-            values as they are, so that predictions can be joined to the input.
-        time_grid : sequence of float or None, default None
-            Survival models only: the times every row's hazard, survival and
-            cumulative hazard are evaluated at, in place of the model's own
-            grid over the training follow-up. A caller that reads one
-            follow-up window per row passes that window's times and pays
-            for those cells alone.
+            Type of the returned table. By default the type of ``data``. ``"numpy"`` is a
+            structured array with one field per column.
+        id_column : str, optional
+            Column of ``data`` to put first in the result, so that it can be joined to ``data``.
+        time_grid : sequence of float, optional
+            Survival models: the times to evaluate, instead of the model's own grid. An interval is
+            computed for each row and each time.
 
         Returns
         -------
-        ndarray | PredictionResult | DataFrame | SurvivalPrediction | CompetingRisksPrediction
-            The shape depends on the model class and on whether ``interval``,
-            ``id_column``, or ``return_type`` was set:
+        ndarray, table, SurvivalPrediction or CompetingRisksPrediction
+            A plain call returns a one-dimensional array of means. With ``interval``,
+            ``id_column`` or ``return_type`` it is a table:
 
-            * Standard GAM, no interval / id_column / return_type: a 1-D
-              ``ndarray`` of point predictions on the response scale (the
-              posterior-mean fitted value).
-            * Standard GAM with ``interval`` / ``id_column`` / ``return_type``:
-              a table (dict / DataFrame / ...) with columns
-              ``linear_predictor_plugin`` (``X·beta_hat``), ``mean_plugin``
-              (its inverse-link image), and ``posterior_mean`` (the default
-              response-scale point prediction). When ``interval`` is set it
-              adds ``linear_predictor_standard_error`` (``SE(η)``),
-              ``posterior_mean_standard_error`` (``√Var[link^{-1}(η)]``) plus
-              ``posterior_mean_lower`` / ``posterior_mean_upper`` (the
-              inverse link of the η credible quantiles).
-              When the requested table container is ``"dict"``, the return is
-              a ``PredictionResult``: it supports normal mapping access
-              (``pred["posterior_mean"]``) and column attributes
-              (``pred.posterior_mean``, ``pred.posterior_mean_standard_error``,
-              ``pred.posterior_mean_lower``, ``pred.posterior_mean_upper``).
-            * Bernoulli marginal-slope: a 1-D ``ndarray`` of probabilities. Its
-              table form carries ``linear_predictor``, ``mean`` and, for a fit
-              with no score warp, link deviation or residual repair block, the analytic
-              derivative of that posterior-mean probability in the score
-              column as supplied: ``mean_score_derivative``
-              (``d mean / dz``) and ``probit_score_derivative``
-              (``d probit(mean) / dz``, NaN where ``mean`` rounds to 0 or 1).
-              Both come from the posterior nodes that integrate ``mean``.
-            * Transformation-normal: a 1-D ``ndarray`` of the response-scale
-              conditional mean ``E[Y|x]``, a covariate-only
-              quantity that does not require the outcome column.
-            * Survival models: :class:`SurvivalPrediction`.
-            * Competing-risks models: :class:`CompetingRisksPrediction`.
+            * ``posterior_mean``: the prediction, averaged over the uncertainty in the
+              coefficients. The plain call returns this column.
+            * ``linear_predictor_plugin`` and ``mean_plugin``: linear predictor and mean at the
+              estimated coefficients. Under a curved link this mean differs slightly from
+              ``posterior_mean``.
+            * with ``interval``: ``posterior_mean_lower``, ``posterior_mean_upper``,
+              ``posterior_mean_standard_error`` and ``linear_predictor_standard_error``.
+            * with ``"conformal"`` and ``training_data``: also ``conformal_certificate``, which is
+              0, 1 or 2 where the coverage is guaranteed and negative where it is not;
+              ``conformal_set_components``, the number of pieces of the set whose outer ends are
+              reported; and ``conformal_lower_closed`` and ``conformal_upper_closed``, 1 when the
+              end belongs to the set.
 
-        Notes
-        -----
-        The response-scale ``posterior_mean`` is the **posterior mean** point estimate,
-        never the plug-in mode: for a curved inverse link it is the
-        coefficient-uncertainty-integrated ``E[link^{-1}(X·beta)]`` (the value
-        the ``gam predict`` CLI reports by default), not ``link^{-1}(X·beta_hat)``.
-        The choice is a property of the model alone, so it is the same whether
-        or not ``interval`` is requested. For effectively-linear models
-        (identity-link Gaussian, …) the integral collapses to the plug-in, so
-        the two coincide exactly.
-
-        ``mean_plugin`` is always exactly
-        ``link^{-1}(linear_predictor_plugin)``. For Gaussian / identity-link
-        GLMs all three explicit estimands are numerically identical. For a
-        curved inverse link, ``posterior_mean`` generally differs from
-        ``mean_plugin`` by a term of the order of the posterior variance, and the
-        averages of the training rows add up to their responses as the plug-in
-        values do under a canonical link. The names intentionally expose that
-        distinction instead of presenting two different estimands as a generic
-        ``linear_predictor`` / ``mean`` pair.
+            Marginal-slope models for a yes/no outcome return probabilities. Their table has
+            ``linear_predictor``, ``mean`` and, without a learned link, score warp or residual
+            columns, the slopes ``mean_score_derivative`` and ``probit_score_derivative`` in the
+            score. Survival models return a :class:`SurvivalPrediction`, and models of competing
+            risks a :class:`CompetingRisksPrediction`.
         """
         rows, table_kind = self._table(data)
         row_ids = identifiers(data, id_column)
