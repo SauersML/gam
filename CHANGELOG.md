@@ -58,10 +58,11 @@
 
 - **A survival marginal-slope fit on several scores needs less memory, and names a shape it does not
   follow** (gam#2949). The certificate that chooses the scores' law kept a covariance for every
-  person, arm and fold; it now forms each when it reads it: 89 MB instead of 1,879 MB at the peak
-  for 50,000 people and 12 scores, with the same laws. Where the third moment of a score still
-  changes with the covariates after its mean and variance are taken out, the fit is recorded
-  uncertified with that score's name, because no law of several scores follows a moving shape yet.
+  person, arm and fold; it now forms each when it reads it, and builds the folds in parallel. For
+  50,000 people and 12 scores on seven threads that is about 265 MB instead of 1,870 MB at the peak
+  and 24 s instead of 102 s, with the same laws. Where the third moment of a score still changes
+  with the covariates after its mean and variance are taken out, the fit is recorded uncertified
+  with that score's name, because no law of several scores follows a moving shape yet.
   The same holds where a score's mean or variance moves in a way the marginal formula's terms do
   not follow: every law compared misses it, so their comparison used to certify such a fit.
 - **An event-history fit no longer diverges at a high Gauss-Hermite order** (gam#4594). The filter
