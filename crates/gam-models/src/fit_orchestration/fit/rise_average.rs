@@ -4,7 +4,8 @@
 //! `e^{b + γᵀI(t)}`. With `T = Σγ` the total rise, a baseline with `T → 0` and `b + ln T` held keeps
 //! every difference finite. The likelihood then often grows all the way, so there is no best fit,
 //! while the posterior is as proper as any other: the volume `γ` can take shrinks as `T^{p−1}`. A
-//! Laplace value at the best fit does not exist there, and near there it is far off.
+//! Laplace value at the best fit does not exist there, and near there it is far off. So every fit
+//! of such rows is the average below, whether its likelihood has a best fit or not.
 //!
 //! # The average
 //! For a place `c > 0` let `h_c(γ) = ½κ(T/c − 1)²` hold the total rise near `c`. Over `u = ln c`,
@@ -65,7 +66,7 @@ pub(super) struct RiseAverage {
     resolution: f64,
     /// `r − p`.
     log_volume: f64,
-    /// The constant hazard's `θ`, or equal shares: the start where no neighbour is known.
+    /// Equal shares, from which the first place starts.
     start: Array1<f64>,
     /// The line of `ln c`. The first average finds where the posterior is and how wide.
     line: std::cell::Cell<(Line, bool)>,
@@ -87,17 +88,13 @@ impl RiseAverage {
         let Some(intercept) = intercept.filter(|&column| column >= columns) else {
             return Ok(None);
         };
-        // Few rows can put the constant hazard outside the cone. Equal shares are always inside.
-        let mut start = model.exponential_baseline_start(intercept).unwrap_or_else(|| {
-            Array1::from_shape_fn(model.coefficient_dim(), |j| if j < columns { 1.0 } else { 0.0 })
-        });
         let Some(resolution) =
             gam_solve::rho_optimizer::criterion_statistical_resolution(model.n_observations())
         else {
             return Ok(None);
         };
-        let rise = start.slice(s![..columns]).sum();
-        start.slice_mut(s![..columns]).mapv_inplace(|value| value / rise);
+        let mut start = Array1::<f64>::zeros(model.coefficient_dim());
+        start.slice_mut(s![..columns]).fill((columns as f64).recip());
         let mut lower_bounds = Array1::from_elem(start.len(), f64::NEG_INFINITY);
         lower_bounds.slice_mut(s![..columns]).fill(0.0);
         // The rank of all time penalties together, each at the same size.
@@ -111,7 +108,6 @@ impl RiseAverage {
             }
         }
         let rank = penalty_matrix_root(&penalty).map_err(FitFailure::numerical)?.nrows();
-        let centre = rise.ln();
         Ok(Some(Self {
             model: model.clone(),
             lower_bounds,
@@ -121,7 +117,7 @@ impl RiseAverage {
             log_volume: rank as f64 - columns as f64,
             start,
             line: std::cell::Cell::new((
-                Line::Whole { centre, scale: 1.0, reach: [centre; 2] },
+                Line::Whole { centre: 0.0, scale: 1.0, reach: [0.0; 2] },
                 false,
             )),
             last: std::cell::RefCell::new(None),
@@ -300,8 +296,8 @@ impl RiseAverage {
         })
     }
 
-    /// The best fit with the total rise held near `e^place`, from the neighbour's shares or, where
-    /// that fails, from the common start. Either start gets the level of its place.
+    /// The best fit with the total rise held near `e^place`, from the shares of the place next to it
+    /// and the level that suits them.
     fn held_fit(
         &self,
         model: &WorkingModelSurvival,
@@ -309,31 +305,25 @@ impl RiseAverage {
         next: Option<&Array1<f64>>,
     ) -> Result<(WorkingModelSurvival, WorkingModelPirlsResult), EstimationError> {
         let mut held = model.with_rise_held(place.exp(), self.stiffness);
+        let refused = |reason: String| EstimationError::TrialPointRefused {
+            reason: format!("the survival fit with its total rise held at {:.3e}: {reason}", place.exp()),
+        };
+        let mut start = next.unwrap_or(&self.start).clone();
+        start[self.intercept] = 0.0;
+        start[self.intercept] = held
+            .stationary_level(&start)
+            .ok_or_else(|| refused("no level suits its start".to_string()))?;
         let options = survival_pirls_options(Some(&self.lower_bounds));
-        let mut failure = String::new();
-        for from in next.into_iter().chain([&self.start]) {
-            let mut start = from.clone();
-            start[self.intercept] = 0.0;
-            start[self.intercept] = held.stationary_level(&start).unwrap_or(from[self.intercept]);
-            match run_survival_pirls(&mut held, start, &options, "survival fit with its total rise held") {
-                Ok(summary) if survival_pirls_status_is_certified(summary.status) => {
-                    return Ok((held, summary));
-                }
-                Ok(summary) => {
-                    failure = format!(
-                        "status {:?} after {} iterations, gradient norm {:.3e}",
-                        summary.status, summary.iterations, summary.lastgradient_norm
-                    );
-                }
-                Err(error) => failure = error.to_string(),
-            }
+        let summary =
+            run_survival_pirls(&mut held, start, &options, "survival fit with its total rise held")
+                .map_err(|error| refused(error.to_string()))?;
+        if !survival_pirls_status_is_certified(summary.status) {
+            return Err(refused(format!(
+                "status {:?} after {} iterations, gradient norm {:.3e}",
+                summary.status, summary.iterations, summary.lastgradient_norm
+            )));
         }
-        Err(EstimationError::TrialPointRefused {
-            reason: format!(
-                "the survival fit with its total rise held at {:.3e} did not converge: {failure}",
-                place.exp()
-            ),
-        })
+        Ok((held, summary))
     }
 }
 

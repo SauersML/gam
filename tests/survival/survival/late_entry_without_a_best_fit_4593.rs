@@ -2,8 +2,8 @@
 //!
 //! The likelihood of such rows has only differences of the cumulative hazard. On these six it
 //! grows as the baseline stops rising and its level makes up for it, so there is no best fit, and
-//! the smoothing search used to refuse the table. The posterior exists all the same, and the fit
-//! now averages over the baseline's total rise.
+//! the smoothing search used to refuse the table. The posterior exists all the same, and every
+//! fit of such rows now averages over the baseline's total rise.
 
 use csv::StringRecord;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};

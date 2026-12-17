@@ -3532,31 +3532,18 @@ fn fit_single_hazard(
     // final solve and the edf both read them. Without a smoothing
     // coordinate (a parametric Weibull fit) there is no outer search: 0 iterations and no
     // certificate, which assembly reads as a fixed-strength fit (#2301).
-    let select = |averaged: Option<&RiseAverage>| {
-        optimize_survival_transformation_smoothing(
-            &model,
-            &penalty_blocks,
-            &beta0,
-            intercept_column,
-            lower_bounds.as_ref(),
-            averaged,
-        )
-    };
+    //
     // When every row enters late, the best fit can lie at a baseline that does not rise at all,
-    // and the search then has no mode to price. Only the average over the total rise has a value
-    // there (#4593).
-    let (selection, averaged) = match select(None) {
-        Err(refusal) if refusal.error_category() == gam_problem::ErrorCategory::Convergence => {
-            let Some(averaged) = RiseAverage::of(&model, &penalty_blocks, intercept_column)? else {
-                return Err(refusal);
-            };
-            log::info!(
-                "survival fit: no single best fit ({refusal}); averaging over the baseline's total rise"
-            );
-            (select(Some(&averaged))?, Some(averaged))
-        }
-        selection => (selection?, None),
-    };
+    // where there is no mode to price. Every such fit is averaged over the total rise (#4593).
+    let averaged = RiseAverage::of(&model, &penalty_blocks, intercept_column)?;
+    let selection = optimize_survival_transformation_smoothing(
+        &model,
+        &penalty_blocks,
+        &beta0,
+        intercept_column,
+        lower_bounds.as_ref(),
+        averaged.as_ref(),
+    )?;
     if let Some(selection) = selection.as_ref() {
         model
             .set_penalty_lambdas(&selection.lambdas)
