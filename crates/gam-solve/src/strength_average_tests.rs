@@ -21,48 +21,72 @@ fn log_determinant(matrix: &Array2<f64>) -> f64 {
     values.iter().map(|value| value.ln()).sum()
 }
 
-/// Eight rows on an unpenalized level and three coefficients under two penalties. The first
-/// restrains two directions, the second one of them and the third direction.
+/// A fit with one unpenalized level, all other coefficients under one of two penalties or both.
 struct Example {
     gram: Array2<f64>,
     response: Array1<f64>,
     energy: f64,
     penalties: Vec<CanonicalPenalty>,
+    /// The rows without the level's.
+    degrees: f64,
 }
 
-const ROWS: usize = 8;
-/// All but the unpenalized level.
-const DEGREES: f64 = 7.0;
-
 impl Example {
-    fn new() -> Self {
-        let design = Array2::from_shape_fn((ROWS, 4), |(row, column)| {
-            let x = row as f64 / 3.5 - 1.0;
-            [1.0, x, x * x - 0.4, (3.0 * x).sin()][column]
-        });
-        let y = array![0.3, -0.9, 0.4, 0.1, 1.3, 0.2, 1.9, 0.8];
+    fn of(design: Array2<f64>, y: Array1<f64>, penalties: Vec<CanonicalPenalty>) -> Self {
         Self {
             gram: design.t().dot(&design),
             response: design.t().dot(&y),
             energy: y.dot(&y),
-            penalties: vec![
-                penalty(array![[1.0, 0.0, 0.0], [0.0, 0.7, 0.2]], 1, 4),
-                penalty(array![[0.0, 0.5, 0.0], [0.0, 0.0, 0.9]], 1, 4),
-            ],
+            penalties,
+            degrees: y.len() as f64 - 1.0,
         }
+    }
+
+    /// Eight rows and three coefficients. The first penalty restrains two directions, the second
+    /// one of them and the third direction.
+    fn new() -> Self {
+        let design = Array2::from_shape_fn((8, 4), |(row, column)| {
+            let x = row as f64 / 3.5 - 1.0;
+            [1.0, x, x * x - 0.4, (3.0 * x).sin()][column]
+        });
+        let penalties = vec![
+            penalty(array![[1.0, 0.0, 0.0], [0.0, 0.7, 0.2]], 1, 4),
+            penalty(array![[0.0, 0.5, 0.0], [0.0, 0.0, 0.9]], 1, 4),
+        ];
+        Self::of(design, array![0.3, -0.9, 0.4, 0.1, 1.3, 0.2, 1.9, 0.8], penalties)
+    }
+
+    /// Groups of five rows beside a slope. The level takes up what the groups have in common, so
+    /// neither the data nor the slope's penalty sees that direction of theirs.
+    fn groups_beside_a_slope(groups: usize) -> Self {
+        let x = |row: usize| (1.7 * (row * row) as f64).sin();
+        let design = Array2::from_shape_fn((5 * groups, 2 + groups), |(row, column)| match column {
+            0 => 1.0,
+            1 => x(row),
+            _ => f64::from(u8::from(row / 5 == column - 2)),
+        });
+        let y = Array1::from_shape_fn(5 * groups, |row| {
+            let effect = 0.4 * (2.9 * (row / 5) as f64).cos();
+            1.3 * x(row) + effect + 0.5 * (2.3 * row as f64).cos()
+        });
+        Self::of(design, y, vec![
+            penalty(array![[1.0]], 1, 2 + groups),
+            penalty(Array2::eye(groups), 2, 2 + groups),
+        ])
     }
 
     /// The coefficients, `H⁻¹`, the penalized deviance, `ln|H| − ln|S|₊` and the degrees of
     /// freedom at two strengths, each from its definition.
     fn at(&self, strengths: &Array1<f64>) -> (Array1<f64>, Array2<f64>, f64, f64, f64) {
-        let mut penalty = Array2::<f64>::zeros((4, 4));
+        let size = self.gram.nrows();
+        let mut penalty = Array2::<f64>::zeros((size, size));
         for (part, &strength) in self.penalties.iter().zip(strengths) {
             penalty
                 .slice_mut(s![part.col_range.clone(), part.col_range.clone()])
                 .scaled_add(strength, &part.local);
         }
         let hessian = &self.gram + &penalty;
-        let mut inverse = Array2::<f64>::eye(4);
+        let mut inverse = Array2::<f64>::eye(size);
         hessian
             .cholesky(Side::Lower)
             .expect("a positive definite Hessian")
@@ -106,40 +130,50 @@ fn assert_close(actual: &Array2<f64>, expected: &Array2<f64>, tolerance: f64) {
 
 /// The average is the ratio of integrals it stands for. Here they are sums over a fine grid of
 /// `ln λ`, with every fit solved anew and the prior read as the slope of its degrees of freedom.
+/// Along the direction that the groups have in common, pull and curvature are rounding. Three sizes
+/// of groups are there because one alone can have a pull of exactly zero.
 #[test]
 fn the_average_is_the_integral_over_refits() {
-    let example = Example::new();
-    let strengths = array![2.0, 0.6];
-    for index in [0, 1] {
+    let examples = [
+        (Example::new(), array![2.0, 0.6]),
+        (Example::groups_beside_a_slope(3), array![0.3, 8.0]),
+        (Example::groups_beside_a_slope(4), array![0.3, 8.0]),
+        (Example::groups_beside_a_slope(5), array![0.3, 8.0]),
+    ];
+    for ((example, strengths), index) in examples.iter().flat_map(|case| [(case, 0), (case, 1)]) {
+        let size = example.gram.nrows();
+        let degrees = example.degrees;
         let refit = |log_strength: f64| {
             let mut strengths = strengths.clone();
             strengths[index] = log_strength.exp();
             example.at(&strengths)
         };
         let step = 0.02;
-        let (mut total, mut mean, mut second) = (0.0, Array1::<f64>::zeros(4), Array2::<f64>::zeros((4, 4)));
+        let (mut total, mut mean) = (0.0, Array1::<f64>::zeros(size));
+        let mut second = Array2::<f64>::zeros((size, size));
         for node in -1000..=1000 {
             let place = node as f64 * step;
             let (beta, inverse, deviance, volume, _) = refit(place);
             let slope = refit(place - 0.5 * step).4 - refit(place + 0.5 * step).4;
-            let weight = slope * (-0.5 * (DEGREES * deviance.ln() + volume)).exp();
+            let weight = slope * (-0.5 * (degrees * deviance.ln() + volume)).exp();
             total += weight;
             mean.scaled_add(weight, &beta);
-            let outer = Array2::from_shape_fn((4, 4), |(row, column)| beta[row] * beta[column]);
-            second.scaled_add(weight, &(inverse * (deviance / DEGREES) + outer));
+            let outer = Array2::from_shape_fn((size, size), |(row, column)| beta[row] * beta[column]);
+            second.scaled_add(weight, &(inverse * (deviance / degrees) + outer));
         }
         mean /= total;
-        let covariance = second / total - Array2::from_shape_fn((4, 4), |(row, column)| mean[row] * mean[column]);
+        let square = Array2::from_shape_fn((size, size), |(row, column)| mean[row] * mean[column]);
+        let covariance = second / total - square;
 
-        let deviance = example.at(&strengths).2;
+        let deviance = example.at(strengths).2;
         let noise = NoiseVariance::Profiled {
-            estimate: deviance / DEGREES,
+            estimate: deviance / degrees,
             deviance,
-            degrees: DEGREES,
+            degrees,
             floor: example.energy,
         };
-        let average = example.average(&strengths, index, noise);
-        let (averaged, law) = example.law(&strengths, &average);
+        let average = example.average(strengths, index, noise);
+        let (averaged, law) = example.law(strengths, &average);
         assert_close(&law, &covariance, 1e-3);
         for ((actual, want), variance) in averaged.iter().zip(&mean).zip(covariance.diag()) {
             assert!((actual - want).abs() <= 1e-3 * variance.sqrt(), "{averaged} against {mean}");
