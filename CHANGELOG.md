@@ -1,8 +1,8 @@
 ## Unreleased
 
-- **A fit says when its smoothing parameters are not certified.** Where rounding leaves the smoothing
-  criterion with a large error, the search stops because it can no longer tell one value from
-  another. Such a fit was called certified, and only the log named the error. It reaches 24.9 in a
+- **A fit says when its smoothing parameters are not certified.** Where numerical error leaves the
+  smoothing criterion known only roughly, a search that stops does not show that it found the
+  minimum. Such a fit was called certified, and only the log named the error. It reaches 24.9 in a
   survival marginal-slope fit of 195,780 simulated rows. Above 0.5, `gam fit` and the report now
   say "NOT certified", the fit prints a note (in Python, a warning), and
   `summary().convergence["certified"]` is `False`. `convergence["outer"]["criterion_error"]` holds
