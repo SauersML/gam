@@ -4644,6 +4644,7 @@ pub(crate) fn reml_log_lambda_of_spectrum(
         },
         None,
     )
+    .map(|(rho, _)| rho)
 }
 
 /// The REML objective with one profiled dispersion per response column.
