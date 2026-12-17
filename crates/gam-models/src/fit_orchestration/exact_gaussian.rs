@@ -580,6 +580,7 @@ fn deterministic_gaussian_standard_fit(
         wiggle_penalty_metadata: None,
         working_rows: None,
         row_scale: gam_terms::smooth::Scale::PROFILED,
+        row_copies: None,
     }))
 }
 

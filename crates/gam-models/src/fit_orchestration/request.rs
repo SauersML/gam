@@ -168,6 +168,9 @@ pub struct StandardFitResult {
     /// scale of its own. A row of several trials varies at most once more for each of them, and
     /// does where all agree. A yes/no row is one trial, and a Poisson count the limit of ever more.
     pub row_scale: gam_terms::smooth::Scale,
+    /// How often each row was seen, where its weight says that and its law has no scale of its
+    /// own. Once without.
+    pub row_copies: Option<Arc<Array1<f64>>>,
 }
 
 impl StandardFitResult {

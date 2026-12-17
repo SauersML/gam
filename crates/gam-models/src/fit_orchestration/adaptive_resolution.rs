@@ -380,7 +380,10 @@ fn excess_scale(result: &StandardFitResult) -> Option<f64> {
     let edf = result.fit.edf_total().or(mode.map(|mode| mode.edf))?;
     let missed = result.working_misses()?;
     let squares = (&missed * &missed).dot(&result.working_weights()?);
-    let rows = scale.counted(result.fit.training_sample_size() as f64);
+    let rows = match &result.row_copies {
+        Some(copies) => copies.sum(),
+        None => result.fit.training_sample_size() as f64,
+    };
     Some(scale.hold(squares / (rows - edf)))
 }
 
@@ -392,6 +395,7 @@ fn working_data<'a>(
         response: response.view(),
         weights: result.working_weights()?,
         scale: working_scale(result),
+        copies: result.row_copies.as_ref().map(|copies| copies.view()),
     })
 }
 
@@ -1454,7 +1458,8 @@ mod adaptive_spatial_resolution_tests {
     }
 
     /// The weight of a count says how often its row was seen, so a table with weights and the
-    /// same rows written out show one scale and give up the same evidence at every size.
+    /// same rows written out get one fit, show one scale and give up the same evidence at every
+    /// size.
     #[test]
     fn counts_with_weights_are_their_rows_written_out() {
         let weighted = || {
@@ -1471,11 +1476,13 @@ mod adaptive_spatial_resolution_tests {
             let needed =
                 gam_terms::smooth::needed_internal_knots(basis, data.values.view(), 79, &working);
             let sizes = needed.expect("a valid basis").expect("an open B-spline").sizes;
-            (excess_scale(fit).expect("working rows"), sizes)
+            (fit.fit.deviance, excess_scale(fit).expect("working rows"), sizes)
         };
-        let (scale, sizes) = seen(fit_rows("y ~ s(x)", "poisson", weighted(), Some(9)));
-        let (again, copies) = seen(fit_rows("y ~ s(x)", "poisson", written_out, Some(9)));
+        let (deviance, scale, sizes) = seen(fit_rows("y ~ s(x)", "poisson", weighted(), Some(9)));
+        let (missed, again, copies) = seen(fit_rows("y ~ s(x)", "poisson", written_out, Some(9)));
+        assert!((deviance / missed - 1.0).abs() < 1e-5, "{deviance} and {missed}");
         assert!((scale / again - 1.0).abs() < 1e-3, "{scale} and {again}");
+        assert!(sizes.len() > 1, "{sizes:?}");
         assert_eq!(sizes.len(), copies.len(), "{sizes:?} and {copies:?}");
         for (size, copy) in sizes.iter().zip(&copies) {
             assert_eq!(size.resolution, copy.resolution);

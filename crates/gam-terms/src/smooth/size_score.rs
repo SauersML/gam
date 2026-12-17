@@ -33,8 +33,6 @@ pub(super) type Lanes = [f64; LANES];
 pub struct Scale {
     least: f64,
     most: f64,
-    /// The rows that each row stands for in the mean.
-    copies: f64,
 }
 
 impl Scale {
@@ -49,17 +47,7 @@ impl Scale {
     }
 
     pub const fn between(least: f64, most: f64) -> Self {
-        Self { least, most, copies: 1.0 }
-    }
-
-    /// The same bounds for rows of which each stands for `copies` in the mean.
-    pub const fn repeated(self, copies: f64) -> Self {
-        Self { copies, ..self }
-    }
-
-    /// The rows that `rows` stand for.
-    pub fn counted(&self, rows: f64) -> f64 {
-        rows * self.copies
+        Self { least, most }
     }
 
     /// The scale for rows whose squares say `profiled`.
@@ -71,7 +59,7 @@ impl Scale {
 #[derive(Clone, Copy)]
 pub(super) struct Noise {
     pub(super) bounds: Scale,
-    /// The rows that those with weight stand for, less the unpenalized functions.
+    /// [`WorkingData::rows`], less the unpenalized functions.
     pub(super) freedom: f64,
 }
 
@@ -123,7 +111,7 @@ pub(super) trait SizeScore: Sync {
     /// The range of `ρ` outside which the penalty is nothing or everything.
     fn range(&self) -> (f64, f64);
     fn penalty_rank(&self) -> f64;
-    /// The rows that carry weight.
+    /// [`WorkingData::rows`].
     fn observations(&self) -> f64;
     fn noise(&self) -> Noise;
     /// The evidence at each `ρ` of `rhos`. `None` where the working response leaves no scale to
@@ -388,16 +376,13 @@ impl SpectralModel {
         if least > most {
             return Ok(None);
         }
-        let observations = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
+        let observations = data.rows();
         let model = Self {
             penalized,
             lines,
             spread,
             observations,
-            noise: Noise {
-                bounds: data.scale,
-                freedom: data.scale.counted(observations) - lines as f64,
-            },
+            noise: Noise { bounds: data.scale, freedom: observations - lines as f64 },
             range: (least + log_gradient_resolution(), most - log_gradient_resolution()),
             errors: [error / see, error / bend],
         };
