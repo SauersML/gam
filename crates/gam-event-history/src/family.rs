@@ -20,13 +20,13 @@ use super::marginal::{
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
 use super::scalar::{Jet, OneSeed, Rows, TANGENT_WIDTH, TwoSeed, add_real, recip};
-use gam_custom_family::{JeffreysArming, fit_custom_family, fit_custom_family_arming_on_evidence};
+use gam_custom_family::{JeffreysArming, arm_on_evidence, fit_custom_family};
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
     JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative,
 };
 use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
-use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
+use gam_problem::{BlockWorkingSet, CustomFamilyError, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam_math::nested_dual::JetField;
 use gam_problem::CoefficientCoordinate;
@@ -2466,9 +2466,17 @@ pub(crate) fn fit_at_rank(
     loop {
         let solved = match (admitted.take(), &jeffreys) {
             (Some(admitted), _) => Ok(admitted.fit),
-            (None, None) if atoms == 0 => {
-                fit_custom_family_arming_on_evidence(&built.family, &built.specs, &options)
-            }
+            // The fit without the prior may have stopped far down a mark without events, where the
+            // prior has no pull left, so the fit with it starts afresh.
+            (None, None) if atoms == 0 => arm_on_evidence(
+                fit_custom_family(&built.family, &built.specs, &options),
+                |fit| fit,
+                CustomFamilyError::jeffreys_arming_evidence,
+                |evidence, _| {
+                    let family = built.family.with_jeffreys_armed(Some(evidence));
+                    fit_custom_family(&family, &built.specs, &options)
+                },
+            ),
             (None, evidence) => {
                 let family = built.family.with_jeffreys_armed(evidence.as_ref());
                 fit_custom_family(&family, &built.specs, &options).map(|mut fit| {
@@ -2982,9 +2990,13 @@ fn propose_atom(
     };
     if turning > 0.0 {
         let next_order = 2 * order - 1;
-        let (value, slope) = probe.gain(vectors.column(0), turning)?;
-        let (next_value, next_slope) =
-            ProfileSampler::new(fit, atom.log_rate, next_order)?.gain(vectors.column(0), turning)?;
+        let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+        let read = |probe: &ProfileSampler| probe.gain(vectors.column(0), turning);
+        let ((value, slope), (next_value, next_slope)) =
+            match read(&probe).and_then(|here| Ok((here, read(&next_probe)?))) {
+                Ok(gains) => gains,
+                Err(error) => return unresolved_sample(error),
+            };
         let mut corrected = profiles.clone();
         corrected[0] = profiles[0].corrected(turning, next_value - value, next_slope - slope);
         let next = evidence(&corrected)?;
