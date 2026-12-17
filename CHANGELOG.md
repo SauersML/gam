@@ -1186,7 +1186,9 @@
   This holds for models with one predictor and with several: location-scale, flexible-link,
   marginal-slope, multinomial and all survival models, and fits with `bounded()` coefficients.
   In a Gaussian location-scale fit with thirty weak groups the 95 % intervals held the truth in 88 %
-  of cases before, and in 63 % where the group variance was estimated at zero.
+  of cases before, and in 63 % where the group variance was estimated at zero. They now hold it in
+  96 % and 94 %. With strong groups they stay at 91 %, where a fit with one predictor has 95 %: they
+  are 9 % narrower there.
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
