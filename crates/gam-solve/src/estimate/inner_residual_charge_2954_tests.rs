@@ -87,7 +87,7 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
         "inner_residual_charge_2954",
     )
     .expect("the penalty canonicalizes");
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x_dm, &specs);
+    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
     let x_fit = conditioning.apply_to_design(&x_dm);
     let mut state = RemlState::newwith_offset(
         y.view(),
