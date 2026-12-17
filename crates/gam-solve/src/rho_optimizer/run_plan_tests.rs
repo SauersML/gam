@@ -1216,6 +1216,7 @@ fn score_parts_2269(residual: f64) -> crate::estimate::outer_eval_capture::RhoGr
         lambda: 1.0,
         block_quadratic: 0.0,
         rank: 160,
+        penalty_share: None,
         dim: 160,
         fixed_beta: 0.0,
         logdet_h: SCORE_CHANNEL_2269,
