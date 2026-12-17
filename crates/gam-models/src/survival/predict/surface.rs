@@ -10,7 +10,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use super::*;
 use crate::coefficient_law::{
-    CoefficientLaw, FunctionalScale, Functionals, NODE_CHUNK_FUNCTIONALS,
+    CoefficientLaw, FunctionalScale, Functionals, NODE_CHUNK_FUNCTIONALS, NodeLaws,
 };
 use crate::survival::construction::{SURVIVAL_TIME_FLOOR, SurvivalTimeBasisConfig};
 
@@ -548,6 +548,30 @@ pub(super) fn integrate_family<C: Sync, T: Send + Sync>(
     tables: impl Fn(&C, ArrayView2<'_, f64>) -> Result<T, String> + Sync,
     evaluate: impl Fn(&C, &T, usize, usize, &mut [f64]) + Sync,
 ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
+    integrate_family_along(
+        law,
+        plugin,
+        band_level,
+        exit_index,
+        chunk,
+        tables,
+        |chunk: &C, tables: &T, node, row, values: &mut [f64], _: &mut NodeLaws| {
+            evaluate(chunk, tables, node, row, values);
+        },
+    )
+}
+
+/// [`integrate_family`] with an `evaluate` that may give a cell its exact moments over the
+/// coefficients a node stands for ([`CoefficientLaw::integrate_along`]).
+pub(super) fn integrate_family_along<C: Sync, T: Send + Sync>(
+    law: &CoefficientLaw,
+    plugin: &SurvivalPredictResult,
+    band_level: Option<f64>,
+    exit_index: bool,
+    chunk: impl Fn(Range<usize>) -> Result<C, SurvivalPredictError>,
+    tables: impl Fn(&C, ArrayView2<'_, f64>) -> Result<T, String> + Sync,
+    evaluate: impl Fn(&C, &T, usize, usize, &mut [f64], &mut NodeLaws) + Sync,
+) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
     let (rows, columns) = plugin.survival.dim();
     let mut moments = SurvivalPosteriorMoments::zeros(rows, columns);
     let mut band = band_level.map(|_| Array2::from_elem((rows, columns), (1.0, 1.0)));
@@ -570,11 +594,13 @@ pub(super) fn integrate_family<C: Sync, T: Send + Sync>(
     for start in (0..rows).step_by(size) {
         let end = (start + size).min(rows);
         let prepared = chunk(start..end)?;
-        let integrated = law.integrate(
+        let integrated = law.integrate_along(
             end - start,
             &functionals,
             &|nodes| tables(&prepared, nodes),
-            &|tables: &T, node, row, values| evaluate(&prepared, tables, node, row, values),
+            &|tables: &T, node, row, values, laws| {
+                evaluate(&prepared, tables, node, row, values, laws);
+            },
         )?;
         for (row, integrated) in (start..end).zip(integrated) {
             for column in 0..columns {
