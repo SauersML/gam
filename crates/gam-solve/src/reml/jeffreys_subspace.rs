@@ -1176,7 +1176,7 @@ pub fn under_identified_subspace_in_metric(
     let mut symmetric = a.to_owned();
     symmetrize_contiguous(&mut symmetric);
     // `W = L⁻¹ A L⁻ᵀ` for the metric `L Lᵀ`.
-    let mut whitened = metric.projected_dense(&symmetric);
+    let mut whitened = metric.inverse_root.projected(&symmetric);
     symmetrize_contiguous(&mut whitened);
     let (eigenvalues, eigenvectors) = whitened.eigh(Side::Lower).map_err(|e| {
         format!("under_identified_subspace_in_metric: whitened eigendecomposition failed: {e}")
@@ -1186,7 +1186,7 @@ pub fn under_identified_subspace_in_metric(
         return Ok(selected);
     }
     // Back to the model's own coordinates: `v = L⁻ᵀ w`.
-    orthonormalize_columns(&metric.inverse_root.dot(&selected))
+    orthonormalize_columns(&metric.inverse_root.factor.dot(&selected))
 }
 
 /// Columns of `eigenvectors` whose eigenvalue is below one observation-equivalent.

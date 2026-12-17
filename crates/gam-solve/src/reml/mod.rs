@@ -25,6 +25,7 @@ mod inner_strategy;
 // `gam-custom-family` crate reaches the Jeffreys-subspace items it consumes.
 pub mod jeffreys_subspace;
 pub(crate) mod laml_logdet;
+pub(crate) mod penalized_root;
 pub mod outer_eval;
 pub mod penalty_logdet;
 pub mod per_atom_efs;
@@ -4200,8 +4201,7 @@ pub(crate) enum CriterionRankPredicate {
     /// `H`'s identified subspace: the eigenvalues above `p·ε·‖H‖₂`, never fewer
     /// than `rank(S_λ)` ([`reml_outer_engine::DenseSpectralOperator::identified_rank`]).
     IdentifiedSubspace,
-    /// The root `B = [√W·X; √λ_k R_k]`'s singular values, every mode priced
-    /// (#2644, gam#2735).
+    /// The root `B = [√W·X; √λ_k R_k]` itself (#2644, gam#2735): every direction it resolves.
     RootScale,
 }
 
@@ -4349,9 +4349,18 @@ pub(crate) fn applied_canonical_penalties_for(
     reparam: &gam_terms::construction::ReparamResult,
     canonical_penalties: &Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
 ) -> Result<Arc<Vec<gam_terms::construction::CanonicalPenalty>>, EstimationError> {
+    let projected = projected_canonical_penalties(reparam, canonical_penalties)?;
+    Ok(projected.unwrap_or_else(|| Arc::clone(canonical_penalties)))
+}
+
+/// [`applied_canonical_penalties_for`], or `None` where they are the canonical ones.
+pub(crate) fn projected_canonical_penalties(
+    reparam: &gam_terms::construction::ReparamResult,
+    canonical_penalties: &[gam_terms::construction::CanonicalPenalty],
+) -> Result<Option<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>, EstimationError> {
     let split = reparam.null_split();
-    if split.declared_null_dim() == 0 || canonical_penalties.is_empty() {
-        return Ok(Arc::clone(canonical_penalties));
+    if split.declared_null_dim() == 0 {
+        return Ok(None);
     }
     let projected = canonical_penalties
         .iter()
@@ -4365,22 +4374,25 @@ pub(crate) fn applied_canonical_penalties_for(
                  subspace failed: {error}"
             ))
         })?;
-    // `projected_canonical` returns `None` when the projection is below the
-    // root's own noise, so an all-`None` result IS the identity and is handed
-    // back as the original `Arc` rather than as a copy.
+    // Each is `None` where the projection is below the root's own noise.
     if projected.iter().all(Option::is_none) {
-        return Ok(Arc::clone(canonical_penalties));
+        return Ok(None);
     }
-    Ok(Arc::new(
-        projected
-            .into_iter()
-            .zip(canonical_penalties.iter())
-            .map(|(projected, penalty)| projected.unwrap_or_else(|| penalty.clone()))
-            .collect(),
-    ))
+    let applied = projected
+        .into_iter()
+        .zip(canonical_penalties)
+        .map(|(projected, penalty)| projected.unwrap_or_else(|| penalty.clone()))
+        .collect();
+    Ok(Some(Arc::new(applied)))
 }
 
 impl EvalShared {
+    /// The factor of the inner solve, where the criterion is priced on it. With the Jeffreys term it
+    /// is priced on eigenpairs.
+    pub(crate) fn penalized_root(&self) -> Option<&Arc<penalized_root::PenalizedRoot>> {
+        self.pirls_result.penalized_root.as_ref().filter(|_| self.firth_dense_operator.is_none())
+    }
+
     pub(crate) fn matches(&self, key: &Option<Vec<u64>>) -> bool {
         match (&self.key, key) {
             (None, None) => true,
@@ -4417,10 +4429,15 @@ impl EvalShared {
         if let Some(applied) = self.applied_canonical_penalties.get() {
             return Ok(Arc::clone(applied));
         }
-        let applied = applied_canonical_penalties_for(
-            &self.pirls_result.reparam_result,
-            canonical_penalties,
-        )?;
+        let applied = match &self.pirls_result.penalized_root {
+            Some(root) => {
+                root.projected_penalties().unwrap_or_else(|| Arc::clone(canonical_penalties))
+            }
+            None => applied_canonical_penalties_for(
+                &self.pirls_result.reparam_result,
+                canonical_penalties,
+            )?,
+        };
         match self.applied_canonical_penalties.set(Arc::clone(&applied)) {
             Ok(()) => Ok(applied),
             Err(_) => Ok(Arc::clone(
@@ -4778,7 +4795,8 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 /// * the `ReparamResult` payload `s_transformed`, `qs`, `e_transformed` and
 ///   `u_truncated`, but not its penalties, which all evaluations share;
 /// * the p-length penalized gradient, the Jeffreys row score and any
-///   transformed inequality constraints.
+///   transformed inequality constraints;
+/// * the factored root of a dense Gaussian fit.
 /// A small constant overhead absorbs scalar fields, enum discriminants, and
 /// the HashMap entry. Every array the entry alone owns is counted: an
 /// entry that under-reports lets the cache hold many times its byte budget.
@@ -4810,6 +4828,7 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
         + pen_h
         + stab_h
         + result.reparam_result.resident_bytes()
+        + result.penalized_root.as_ref().map_or(0, |root| root.resident_bytes())
         + 1024
 }
 

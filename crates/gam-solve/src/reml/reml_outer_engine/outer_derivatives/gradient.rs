@@ -394,20 +394,16 @@ pub(crate) fn criterion_logdet_trace(
 /// `tr(G·λS)` from the penalty's root, `‖√λ R·G_block‖²`. Against the squared block it carries an
 /// error of `O(ε·κ(H))` on a number the rank bounds (#2644).
 ///
-/// An operator priced from the Hessian's own root reads the trace off that root's left singular
-/// vectors ([`DenseSpectralOperator::root_penalty_mode_terms`], #2959). A weight without a real root
-/// is priced from the squared block.
+/// A backend that factored the Hessian's own root reads the trace off the penalty's rows of its
+/// orthonormal factor (#2959). A weight without a real root is priced from the squared block.
 pub(crate) fn penalty_logdet_trace(
     hop: &dyn HessianFactorization,
     penalty: usize,
     coord: &PenaltyCoordinate,
     lambda: f64,
 ) -> f64 {
-    if let Some(terms) = hop
-        .as_exact_dense_spectral()
-        .and_then(|spectral| spectral.root_penalty_mode_terms(penalty, lambda))
-    {
-        terms.sum()
+    if let Some(range) = hop.penalty_range(penalty, lambda) {
+        range.trace()
     } else if let Some((root, start, end)) = coord.scaled_block_root(lambda) {
         hop.trace_logdet_block_root(root.view(), start, end)
     } else {

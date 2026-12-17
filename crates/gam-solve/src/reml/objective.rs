@@ -1024,8 +1024,25 @@ impl<'a> RemlState<'a> {
             mode,
         )?;
 
-        let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
-        let hessian_op = Arc::clone(&decision.operator);
+        // A fit solved through the root of its rows is priced on that solve's own factor. Every other
+        // one is priced on eigenpairs.
+        let (hessian_op, spectral): (Arc<dyn super::reml_outer_engine::HessianFactorization>, _) =
+            match bundle.penalized_root() {
+                Some(root) => {
+                    if root.active_rank() < penalty_rank {
+                        crate::bail_invalid_estim!(
+                            "the penalized rows have rank {} and the penalties {penalty_rank}: the \
+                             weakest penalty is below the rounding of the rows",
+                            root.active_rank()
+                        );
+                    }
+                    (root.clone(), None)
+                }
+                None => {
+                    let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
+                    (decision.operator.clone(), Some(Arc::clone(&decision.operator)))
+                }
+            };
 
         let nullspace_dim = beta.len().saturating_sub(penalty_rank) as f64;
 
@@ -1035,7 +1052,8 @@ impl<'a> RemlState<'a> {
             use faer::Side;
             use gam_linalg::faer_ndarray::FaerEigh;
             let h_logdet = hessian_op.logdet();
-            let mut h_eigs = hessian_op.raw_spectrum().to_vec();
+            let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
+            let mut h_eigs = decision.operator.raw_spectrum().to_vec();
             h_eigs.sort_by(|a, b| b.total_cmp(a));
             let h_above_one = h_eigs.iter().filter(|&&s| s > 1.0).count();
             let h_max = h_eigs.first().copied().unwrap_or(f64::NEG_INFINITY);
@@ -1100,10 +1118,11 @@ impl<'a> RemlState<'a> {
         let firth = bundle
             .firth_dense_operator
             .as_ref()
-            .map(|jeffreys| -> Result<_, EstimationError> {
+            .zip(spectral.as_ref())
+            .map(|(jeffreys, spectral)| -> Result<_, EstimationError> {
                 let laplace = super::firth_laplace::FirthLaplace::new(
                     Arc::clone(jeffreys),
-                    &hessian_op,
+                    spectral,
                     self.observed_weight_jets(pirls_result)?,
                 )?;
                 let inner_curvature = DenseSpectralOperator::from_symmetric_with_structural_rank(
@@ -1149,7 +1168,8 @@ impl<'a> RemlState<'a> {
 
     /// The spectral operator the dense criterion prices at `bundle`'s point, with
     /// the rank decision behind it. `H` is decomposed once per point, whatever
-    /// orders are evaluated there.
+    /// orders are evaluated there. For a fit priced on the factor of its own solve these are that
+    /// factor's eigenpairs, for the readers of single directions.
     fn dense_rank_decision(
         &self,
         rho: &Array1<f64>,
@@ -1162,6 +1182,18 @@ impl<'a> RemlState<'a> {
             return Ok(Arc::clone(decision));
         }
         let pirls_result = bundle.pirls_result.as_ref();
+        if let Some(root) = bundle.penalized_root() {
+            let hessian =
+                self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref());
+            let operator = root.spectral(&hessian).map_err(EstimationError::InvalidInput)?;
+            let decision = Arc::new(super::CriterionRankDecision {
+                predicate: super::CriterionRankPredicate::RootScale,
+                penalty_rank,
+                hessian: Arc::new(hessian),
+                operator: Arc::new(operator),
+            });
+            return Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)));
+        }
 
         // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
         // subtracts the Jeffreys part from it (`super::firth_laplace`).

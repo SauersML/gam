@@ -18,13 +18,13 @@ use super::{
     pirls_data_log_kernel_from_eta,
 };
 use crate::estimate::EstimationError;
+use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
 use faer::sparse::SparseColMat;
-use gam_linalg::faer_ndarray::shortest_least_squares;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 use gam_linalg::utils::inf_norm;
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
-use ndarray::{ArcArray1, Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use std::sync::{Arc, OnceLock};
 
 /// Once-built, hyperparameter-invariant length-`n` row carrier for a
@@ -143,48 +143,7 @@ pub struct GaussianFixedCache {
     /// is not stored sparse.
     pub xtwx_sparse_orig: Option<Arc<SparseColMat<usize, f64>>>,
     /// The root of the rows, formed by the first dense solve.
-    row_root: OnceLock<GaussianRowRoot>,
-}
-
-/// `√W·[X  y − offset] = Q·[R q; 0 ρ]` with orthonormal columns in `Q`: all that a penalized
-/// Gaussian fit needs of the rows, at their own rounding and not at that of `XᵀWX`.
-#[derive(Debug)]
-pub(crate) struct GaussianRowRoot {
-    /// `R`.
-    root: Array2<f64>,
-    /// `q`.
-    response: Array1<f64>,
-    /// `ρ²`, the weighted sum of squares that no coefficients reach.
-    unreachable: f64,
-}
-
-impl GaussianRowRoot {
-    fn new(
-        design: &DesignMatrix,
-        weights: ArrayView1<'_, f64>,
-        response: ArrayView1<'_, f64>,
-    ) -> Result<Self, EstimationError> {
-        let (factor, _) = crate::estimate::reml::laml_logdet::weighted_row_root(
-            design,
-            weights,
-            Some(response),
-            gam_runtime::resource::MemoryGovernor::global(),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        let p = design.ncols();
-        let kept = factor.nrows().min(p);
-        Ok(Self {
-            root: factor.slice(s![..kept, ..p]).to_owned(),
-            response: factor.slice(s![..kept, p]).to_owned(),
-            unreachable: factor.slice(s![kept.., p]).iter().map(|v| v * v).sum(),
-        })
-    }
-
-    /// `XᵀW(Xβ + offset − y)` and the weighted residual sum of squares at `beta`.
-    fn score_and_weighted_rss(&self, beta: &Array1<f64>) -> (Array1<f64>, f64) {
-        let miss = self.root.dot(beta) - &self.response;
-        (self.root.t().dot(&miss), self.unreachable + miss.dot(&miss))
-    }
+    row_root: OnceLock<RowTriangle>,
 }
 
 /// A coefficient vector near every penalized fit, with its residual `r = y − offset − Xβ`.
@@ -209,15 +168,11 @@ impl GaussianFixedCache {
     }
 
     /// `XᵀWXβ − XᵀW(y − offset)` and the weighted residual sum of squares at `beta`, in the
-    /// original basis and without the rows.
+    /// original basis and without the rows, for a sparse solve.
     ///
-    /// After a dense solve both come from the root it used. A sparse solve forms no root, and
-    /// there both are taken as differences to the reference fit. Taken from `(y − offset)ᵀW(y − offset)`,
+    /// Both are taken as differences to the reference fit. Taken from `(y − offset)ᵀW(y − offset)`,
     /// the residual sum would lose the digits by which that is larger.
     pub fn score_and_weighted_rss(&self, beta: &Array1<f64>) -> (Array1<f64>, f64) {
-        if let Some(rows) = self.row_root.get() {
-            return rows.score_and_weighted_rss(beta);
-        }
         let start = &self.reference;
         let step = beta - &start.beta;
         let mut score = self.xtwx_orig.dot(&step);
@@ -230,14 +185,17 @@ impl GaussianFixedCache {
 /// Identity-link solver that operates in original or QS-transformed coordinates
 /// without materializing X·Qs.  When the design is sparse and `qs` is `None`
 /// (sparse-native path), uses sparse Cholesky for O(nnz^{1.5}) cost instead
-/// of the O(p³) dense Cholesky.
+/// of the O(p³) dense factorization.
+///
+/// `response` is `z − offset`, formed only where the cache doesn't hold what is needed of it, and
+/// `components` are the summands of `penalty` for the dense path.
 pub(super) fn solve_penalized_least_squares_implicit(
     x_original: &DesignMatrix,
     transform: Option<&WorkingReparamTransform>,
-    z: ArrayView1<f64>,
+    response: impl Fn() -> Array1<f64>,
     weights: ArrayView1<f64>,
-    offset: ArrayView1<f64>,
     penalty: &PirlsPenalty,
+    components: &PenaltyComponents<'_>,
     gaussian_fixed_cache: Option<&GaussianFixedCache>,
 ) -> Result<StablePLSResult, EstimationError> {
     let p_dim = penalty.dim();
@@ -245,7 +203,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
     // `z = y`, so a cached solve never walks the rows (#2435).
     let weighted_response = || match gaussian_fixed_cache {
         Some(cache) => cache.xtwy_orig.clone(),
-        None => x_original.transpose_vector_multiply(&((&z - &offset) * &weights)),
+        None => x_original.transpose_vector_multiply(&(response() * &weights)),
     };
     // `XᵀWX·v` in original coordinates, without the penalty that rounds the assembled matrix.
     let gram_times = |v: &Array1<f64>| match gaussian_fixed_cache {
@@ -286,6 +244,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
             beta: Coefficients::new(betavec),
             penalized_hessian: SymmetricMatrix::Sparse(h_sparse),
             edf,
+            root: None,
         });
     }
 
@@ -343,11 +302,9 @@ pub(super) fn solve_penalized_least_squares_implicit(
 
     // 2. The coefficients are not solved from `H`, which is rounded at its largest entry: a length
     //    scale beyond the data's range leaves the design directions whose curvature is below that
-    //    rounding, and the fit then keeps or loses them by chance. They minimize
-    //    `‖[R·Qs; E]·β − [q; 0]‖` instead, with the root `R` of the rows and `E` of the penalty.
-    //    The degrees of freedom are the share of the rows in what the columns span.
-    let from_the_rows =
-        || GaussianRowRoot::new(x_original, weights, (&z - &offset).view());
+    //    rounding, and the fit then keeps or loses them by chance. They come from the rows and the
+    //    penalties' roots instead, in one factorization that the criterion reads as well.
+    let from_the_rows = || RowTriangle::new(x_original, weights, response().view());
     let fresh;
     let rows = match gaussian_fixed_cache {
         Some(cache) => match cache.row_root.get() {
@@ -362,36 +319,13 @@ pub(super) fn solve_penalized_least_squares_implicit(
             &fresh
         }
     };
-    let seen = rows.root.nrows();
-    let mut stacked = Array2::<f64>::zeros((seen + penalty.root.nrows(), p_dim));
-    match transform {
-        Some(transform) => stacked
-            .slice_mut(s![..seen, ..])
-            .assign(&gam_linalg::faer_ndarray::fast_ab(&rows.root, transform.0.as_ref())),
-        None => stacked.slice_mut(s![..seen, ..]).assign(&rows.root),
-    }
-    stacked.slice_mut(s![seen.., ..]).assign(&penalty.root);
-    let mut target = Array1::<f64>::zeros(stacked.nrows());
-    target.slice_mut(s![..seen]).assign(&rows.response);
-    // A column is measured by what it has in the rows, before the rotation cancels any of it: what
-    // is left of a column that the rows don't see is then no direction of its own. A column that no
-    // row touches is measured by its penalty.
-    let length = |column: ArrayView1<'_, f64>| column.dot(&column).sqrt();
-    let in_rows = rows.root.map_axis(Axis(0), length);
-    let mut size = transform.map_or(in_rows.clone(), |turn| turn.column_norms(&in_rows));
-    for (size, column) in size.iter_mut().zip(penalty.root.columns()) {
-        if *size == 0.0 {
-            *size = Some(length(column)).filter(|&own| own > 0.0).unwrap_or(1.0);
-        }
-    }
-    let fit = shortest_least_squares(&stacked, &target, &size)
-        .map_err(EstimationError::LinearSystemSolveFailed)?;
-    let edf = fit.range.slice(s![..seen, ..]).iter().map(|v| v * v).sum();
-
+    let (root, fit) = PenalizedRoot::new(rows, components)?;
+    let beta = transform.map_or_else(|| fit.beta.clone(), |turn| turn.apply_transpose(&fit.beta));
     Ok(StablePLSResult {
-        beta: Coefficients::new(fit.solution),
+        beta: Coefficients::new(beta),
         penalized_hessian: SymmetricMatrix::Dense(penalized_hessian),
-        edf,
+        edf: fit.edf,
+        root: Some((Arc::new(root), fit)),
     })
 }
 
@@ -434,7 +368,32 @@ fn refined_solution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
+    use gam_terms::construction::CanonicalPenalty;
+    use ndarray::{Axis, array, s};
+
+    /// The solve for a single penalty with this root.
+    fn solve(
+        design: &DesignMatrix,
+        y: &Array1<f64>,
+        root: &Array2<f64>,
+    ) -> (StablePLSResult, PirlsPenalty) {
+        let penalty = PirlsPenalty { gram: root.t().dot(root), root: root.clone() };
+        let canonical = [CanonicalPenalty::from_dense_root(root.clone(), root.ncols())];
+        let components =
+            PenaltyComponents { canonical: &canonical, projected: None, lambdas: &[1.0] };
+        let weights = Array1::ones(y.len());
+        let fit = solve_penalized_least_squares_implicit(
+            design,
+            None,
+            || y.clone(),
+            weights.view(),
+            &penalty,
+            &components,
+            None,
+        )
+        .expect("the penalized solve");
+        (fit, penalty)
+    }
 
     /// The design `Q·D·Vᵀ` has singular values down to `1e-9`, whose squares lie below the
     /// rounding of `XᵀX`, and the response lies along the weakest of them too. For the penalty
@@ -455,20 +414,8 @@ mod tests {
         let x = (&waves.slice(s![.., ..p]) * &reach).dot(&turn);
         let y = waves.sum_axis(Axis(1));
         let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x.clone()));
-        let (weights, offset) = (Array1::ones(n), Array1::zeros(n));
         for strength in [1e-9_f64, 3e-9, 1e-8] {
-            let root = Array2::<f64>::eye(p) * strength;
-            let penalty = PirlsPenalty { gram: root.t().dot(&root), root };
-            let fit = solve_penalized_least_squares_implicit(
-                &design,
-                None,
-                y.view(),
-                weights.view(),
-                offset.view(),
-                &penalty,
-                None,
-            )
-            .expect("the penalized solve");
+            let (fit, penalty) = solve(&design, &y, &(Array2::<f64>::eye(p) * strength));
             let beta = fit.beta.as_ref();
             let left = &y - &x.dot(beta);
             let found = left.dot(&left) + penalty.quadratic(beta);
@@ -478,11 +425,14 @@ mod tests {
             let edf: f64 = reach.iter().map(|&d| kept(d)).sum();
             assert!((fit.edf - edf).abs() < 1e-5, "edf {} for {edf} at {strength}", fit.edf);
 
-            let rows = GaussianRowRoot::new(&design, weights.view(), y.view()).expect("a root");
-            let (score, rss) = rows.score_and_weighted_rss(beta);
-            assert!((rss / left.dot(&left) - 1.0).abs() < 1e-6, "{rss} for {}", left.dot(&left));
-            let score_gap = &score + &x.t().dot(&left);
-            assert!(score_gap.iter().all(|gap| gap.abs() < 1e-6), "{score_gap}");
+            let (_, read) = fit.root.as_ref().expect("a dense solve keeps its factor");
+            let exact = |term: &dyn Fn(f64) -> f64| reach.iter().map(|&d| term(kept(d))).sum::<f64>();
+            let rss = 1.0 + exact(&|share| (1.0 - share).powi(2));
+            assert!((read.weighted_rss / rss - 1.0).abs() < 1e-5, "{} for {rss}", read.weighted_rss);
+            let held = exact(&|share| share * (1.0 - share));
+            assert!((read.penalty - held).abs() < 1e-5, "{} for {held}", read.penalty);
+            let gap = &read.data_score + &read.penalty_score;
+            assert!(gap.iter().all(|gap| gap.abs() < 1e-14), "{gap}");
         }
     }
 
@@ -499,17 +449,8 @@ mod tests {
         let y = x.dot(&array![1.0, 2.0, 2.0, -1.0, 0.5, 5.0]);
         let mut root = Array2::<f64>::zeros((1, p));
         root[[0, p - 1]] = 3e8;
-        let penalty = PirlsPenalty { gram: root.t().dot(&root), root };
-        let fit = solve_penalized_least_squares_implicit(
-            &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            None,
-            y.view(),
-            Array1::ones(n).view(),
-            Array1::zeros(n).view(),
-            &penalty,
-            None,
-        )
-        .expect("the penalized solve");
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x));
+        let (fit, _) = solve(&design, &y, &root);
         // The shortest solution splits the level evenly.
         let expected = array![1.5, 1.5, 2.0, -1.0, 0.5, 0.0];
         let found = fit.beta.as_ref();
@@ -542,10 +483,6 @@ mod tests {
             1 => -2.0 * root,
             _ => 0.0,
         });
-        let penalty = PirlsPenalty {
-            gram: penalty_root.t().dot(&penalty_root),
-            root: penalty_root,
-        };
         let lines = Array2::from_shape_fn((p, 2), |(j, k)| (j as f64).powi(k as i32));
         let seen = x.dot(&lines);
         let (gram, target) = (seen.t().dot(&seen), seen.t().dot(&y));
@@ -557,16 +494,7 @@ mod tests {
         let sparse = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse design");
         let dense = gam_linalg::matrix::DenseDesignMatrix::from(x.clone());
         for design in [DesignMatrix::Dense(dense), DesignMatrix::from(sparse)] {
-            let fit = solve_penalized_least_squares_implicit(
-                &design,
-                None,
-                y.view(),
-                Array1::ones(n).view(),
-                Array1::zeros(n).view(),
-                &penalty,
-                None,
-            )
-            .expect("the penalized solve");
+            let (fit, _) = solve(&design, &y, &penalty_root);
             let miss = x.dot(&(fit.beta.as_ref() - &free));
             let excess = miss.dot(&miss);
             assert!(

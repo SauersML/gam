@@ -1449,6 +1449,7 @@ impl FaceModeResponse {
             .sqrt();
         let scaled_inverse_trace: f64 = factor
             .inverse_root
+            .factor
             .indexed_iter()
             .map(|((i, _), entry)| diagonal[i] * entry * entry)
             .sum();
@@ -1464,7 +1465,7 @@ impl FaceModeResponse {
         span.basis = z.dot(&span.basis);
         span.rounding_band = softest * relative_error;
         Some(Self {
-            root: z.dot(&factor.inverse_root),
+            root: z.dot(&factor.inverse_root.factor),
             span,
             unresolved: None,
         })

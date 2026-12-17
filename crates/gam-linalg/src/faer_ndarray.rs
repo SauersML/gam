@@ -1205,6 +1205,8 @@ pub struct ShortestLeastSquares {
     pub factor: Array2<f64>,
     /// The columns of `A` in the order of the pivots.
     pub order: Vec<usize>,
+    /// Orthonormal columns that span the `x` with `A x = 0`.
+    pub unseen: Array2<f64>,
 }
 
 /// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
@@ -1235,6 +1237,7 @@ pub fn shortest_least_squares(
             range: Array2::zeros((m, 0)),
             factor: Array2::zeros((0, n)),
             order: (0..n).collect(),
+            unseen: Array2::eye(n),
         });
     }
     let scaled = a / size;
@@ -1276,8 +1279,8 @@ pub fn shortest_least_squares(
         unseen[[column, j]] = size[column].recip();
     }
     if free > 0 {
-        let (basis, _) = unseen.qr()?;
-        solution -= &basis.dot(&basis.t().dot(&solution));
+        (unseen, _) = unseen.qr()?;
+        solution -= &unseen.dot(&unseen.t().dot(&solution));
     }
     if solution.iter().any(|value| !value.is_finite()) {
         return Err(FaerLinalgError::FactorizationFailed {
@@ -1294,7 +1297,7 @@ pub fn shortest_least_squares(
         }
     }
     let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
-    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward })
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward, unseen })
 }
 
 pub enum FaerSymmetricFactor {
