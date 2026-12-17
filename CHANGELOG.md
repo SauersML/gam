@@ -14,6 +14,11 @@
   down (#2748). The criterion now leaves that part out. For given smoothing parameters the
   coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
   fits with a learned link, change.
+- **`summary()` works for every fit with a learned link.** Its corrected degrees of freedom need a
+  likelihood curvature that is never negative. They took the full one, with the part that comes from
+  the link's bending, and `summary()` stopped with "WPS PSD trace is negative beyond roundoff" where
+  that part won. They now take the curvature the criterion reads. The corrected AIC of these fits
+  changes; coefficients, standard errors and p-values do not.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
