@@ -622,8 +622,9 @@ pub fn starting_resolution(
 
 /// A bound on the bends of a basis at its [`starting_resolution`], from what a built basis says of
 /// itself: `rows` observations never start it with more, beside the functions its penalties leave
-/// free. `None` for a basis whose size stays as it was asked for, and for the sphere, a curved
-/// space and a measure jet.
+/// free. `None` for a basis whose size stays as it was asked for, for the sphere, a curved space
+/// and a measure jet, and for a factor smooth, where a bound for each level let a covariate that
+/// follows a curve common to the levels pass for an effect.
 pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
     let resolved = |covariates| {
         penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))
@@ -644,7 +645,6 @@ pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
             // Without the constant.
             Some(sizes.iter().product::<usize>().max(budget).saturating_sub(1))
         }
-        BasisMetadata::FactorSmooth { group_levels, .. } => Some(resolved(1) * group_levels.len()),
         _ => None,
     }
 }

@@ -107,7 +107,7 @@ impl SummaryBlockOffset {
             let shapes: Vec<(&ActivePenalty, f64)> = penalties
                 .iter()
                 .zip(strengths)
-                .filter(|(penalty, _)| !ridges_null_functions(penalty, &term.metadata))
+                .filter(|(penalty, _)| !ridges_null_functions(penalty))
                 .collect();
             // In units of the largest, so that a single penalty enters as it is.
             let largest = shapes.iter().map(|(_, strength)| *strength).fold(0.0_f64, f64::max);
@@ -124,17 +124,12 @@ impl SummaryBlockOffset {
     }
 }
 
-/// Whether `penalty` is a ridge on functions that the penalties on shape leave free. In a factor
-/// smooth each of those functions has one of its own, with a rank for each level.
-fn ridges_null_functions(penalty: &ActivePenalty, metadata: &BasisMetadata) -> bool {
-    let info = &penalty.info;
-    match (&info.source, metadata) {
-        (PenaltySource::DoublePenaltyNullspace | PenaltySource::TensorGlobalRidge, _) => true,
-        (_, BasisMetadata::FactorSmooth { group_levels, .. }) => {
-            info.effective_rank <= group_levels.len()
-        }
-        _ => false,
-    }
+/// Whether `penalty` is a ridge on functions that the penalties on shape leave free.
+fn ridges_null_functions(penalty: &ActivePenalty) -> bool {
+    matches!(
+        penalty.info.source,
+        PenaltySource::DoublePenaltyNullspace | PenaltySource::TensorGlobalRidge
+    )
 }
 
 /// Build the smooth/random-effect rows of a model summary.
