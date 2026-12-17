@@ -1520,6 +1520,7 @@ pub(crate) fn reml_laml_evaluate(
                 lambda,
                 block_quadratic,
                 rank: solution.penalty_coords[idx].rank(),
+                penalty_share: incl_logdet_s.then_some(solution.penalty_logdet.first[idx]),
                 dim: solution.penalty_coords[idx].dim(),
                 fixed_beta,
                 logdet_h: ld_h,

@@ -15,12 +15,13 @@
 //! point is asked the same question about its railed coordinates (#2392).
 
 use super::bridges::evaluate_with_certificate_evidence;
-use super::decrement_bands::outer_value_band;
+use super::decrement_bands::{coordinate_parts, outer_value_band};
 use super::run::{
     OuterConfig, outer_dominance_band, outer_model_domain_bounds_template,
     outer_value_agreement_bound, terminal_state_is_reset,
 };
 use super::{OuterEvalOrder, OuterObjective, OuterResult};
+use crate::estimate::outer_eval_capture::RhoGradientParts;
 use ndarray::Array1;
 
 /// What [`walk_tails`] found.
@@ -34,6 +35,31 @@ pub(super) enum FlatTail {
     /// errors both values were computed with: the first one that shows a slope, or the lowest
     /// where none does.
     Falls { rho: Array1<f64>, value: f64 },
+}
+
+/// The sizes of the terms a smoothing parameter's slope is the sum of, added up: the penalty's
+/// energy, the two log determinants together (each is about `rank/2` where the penalty is heavy, and
+/// what is left of them is what the data hold against it), and everything else in the slope.
+fn slope_size(part: &RhoGradientParts, slope: f64) -> f64 {
+    let determinants = part.logdet_h + part.logdet_s;
+    part.fixed_beta.abs() + determinants.abs() + (slope - part.fixed_beta - determinants).abs()
+}
+
+/// Whether the rest of the way `way` from here, `room` e-folds long, can lower the criterion by no
+/// more than about the band `b = level`, so that it needs no trial. Two cases:
+///
+/// * The terms stay so small that their growth by `e^room` keeps them below `b`.
+/// * The way leads out of an end. The terms add up to less than `√b`, and either the penalty holds
+///   its whole rank and gets heavier, or it holds none and gets lighter. Every term is then on
+///   its last stretch and decays like `e^{−s}`, so all that is left of the way changes the
+///   criterion by the slope, up to `O(b)`.
+fn nothing_ahead(part: &RhoGradientParts, slope: f64, way: f64, room: f64, level: f64) -> bool {
+    let (size, small) = (slope_size(part, slope), level.sqrt());
+    let out_of_an_end = part.penalty_share.is_some_and(|share| {
+        let shared = if way > 0.0 { part.rank as f64 - share } else { share };
+        0.5 * shared.abs() <= small
+    });
+    size * room.exp() <= level || (size <= small && out_of_an_end && -way * slope <= level)
 }
 
 /// Walk the smoothing parameters of `result` that show no minimum there, all of them or
@@ -53,9 +79,12 @@ pub(super) enum FlatTail {
 /// must not hide another that falls by hundreds further out.
 ///
 /// Every term of the criterion is a transition in `ρ_k` whose slope grows at most like `e^s`
-/// over `s` e-folds. The largest slope `g` among the walking coordinates is therefore below
-/// `√b` until `ln(√b/g)` further on: that is the stride, and it cannot step over the place
-/// where a slope first shows. A slope below the rounding of the criterion counts as that.
+/// over `s` e-folds. A slope is the difference of such terms ([`slope_size`]), and it can be small
+/// because they cancel, so their sizes are added up: the largest sum `g` among the walking
+/// coordinates bounds every slope by `√b` until `ln(√b/g)` further on. That is the stride, and it
+/// cannot step over the place where a slope first shows. A way is not walked at all where nothing can
+/// show on the rest of it ([`nothing_ahead`]). An evaluation that publishes no terms leaves `g` the
+/// slope itself, or the rounding of the criterion where that is larger.
 ///
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
 /// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
@@ -86,26 +115,38 @@ pub(super) fn walk_tails(
     let own_error = result.criterion_certificate.as_ref().and_then(|own| own.value_band);
     let own_error = own_error.unwrap_or_else(|| outer_value_band(config, value, None));
     let mut lowest: Option<(Array1<f64>, f64, f64)> = None;
+    let room = |k: usize, way: f64, at: f64| if way < 0.0 { at - lower[k] } else { upper[k] - at };
+    let open = |parts: &[RhoGradientParts], k: usize, slope: f64, way: f64, at: f64| {
+        coordinate_parts(config, parts, k)
+            .is_none_or(|part| !nothing_ahead(part, slope, way, room(k, way, at), level))
+    };
+    let sizes = |parts: &[RhoGradientParts], slopes: &Array1<f64>| -> Array1<f64> {
+        let size = |(k, &slope): (usize, &f64)| match coordinate_parts(config, parts, k) {
+            Some(part) => slope_size(part, slope).max(f64::EPSILON),
+            None => slope.abs().max(rounding),
+        };
+        slopes.iter().enumerate().map(size).collect()
+    };
     for downhill in [-1.0, 1.0] {
         let walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
             .filter(|k| among.is_none_or(|among| among.contains(k)))
             .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
             .map(|k| (k, if gradient[k] > 0.0 { downhill } else { -downhill }))
             .filter(|&(k, way)| {
-                let room = if way < 0.0 { rho[k] - lower[k] } else { upper[k] - rho[k] };
                 let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
-                room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
+                room(k, way, rho[k]) >= 1.0
+                    && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
+                    && open(&result.final_parts, k, gradient[k], way, rho[k])
             })
             .collect();
-        let mut groups = vec![(walking, 0.0, gradient.clone())];
-        while let Some((mut walking, mut passed, mut slopes)) = groups.pop() {
+        let mut groups = vec![(walking, 0.0, sizes(&result.final_parts, gradient))];
+        while let Some((mut walking, mut passed, mut terms)) = groups.pop() {
             if !walking.is_empty() && terminal_state_is_reset(obj, config) {
                 obj.reset();
             }
             while !walking.is_empty() {
                 walked = true;
-                let steepest =
-                    walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
+                let steepest = walking.iter().map(|&(k, _)| terms[k]).fold(0.0, f64::max);
                 let reach = passed + (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
                 let mut trial = rho.clone();
                 for &(k, way) in &walking {
@@ -122,7 +163,7 @@ pub(super) fn walk_tails(
                             groups.extend(
                                 walking
                                     .chunks(half)
-                                    .map(|half| (half.to_vec(), passed, slopes.clone())),
+                                    .map(|half| (half.to_vec(), passed, terms.clone())),
                             );
                         }
                         log::info!(
@@ -138,10 +179,14 @@ pub(super) fn walk_tails(
                      changes by {:.6e}",
                     eval.cost - value
                 );
-                (passed, slopes) = (reach, eval.gradient);
+                let slopes = &eval.gradient;
+                (passed, terms) = (reach, sizes(&evidence.parts, slopes));
                 let slope_shows = walking.iter().any(|&(k, _)| slopes[k].abs() > level);
                 walking.retain(|&(k, way)| {
-                    trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
+                    trial[k] > lower[k]
+                        && trial[k] < upper[k]
+                        && way * slopes[k] <= level
+                        && open(&evidence.parts, k, slopes[k], way, trial[k])
                 });
                 let error = outer_value_band(config, eval.cost, Some(&evidence));
                 let (floor, floor_error) =

@@ -291,6 +291,10 @@ pub struct RhoGradientParts {
     /// `rank(S_k)` as the outer penalty coordinate represents it (rows of its
     /// root), and the ambient dimension it acts on.
     pub rank: usize,
+    /// `λ_k·tr(S_λ⁺S_k)`: how much of its rank this penalty holds against the others on the same
+    /// directions, from none where they dominate to `rank` where it does. `None` where the
+    /// criterion prices no `log|S_λ|₊`.
+    pub penalty_share: Option<f64>,
     pub dim: usize,
     pub fixed_beta: f64,
     pub logdet_h: f64,
@@ -758,6 +762,7 @@ pub fn fold_certificate_parts(to_outer: &[Option<usize>], coordinates: usize) {
             };
             sum.block_quadratic += part.block_quadratic;
             sum.rank += part.rank;
+            sum.penalty_share = sum.penalty_share.zip(part.penalty_share).map(|(a, b)| a + b);
             sum.dim = sum.dim.max(part.dim);
             sum.fixed_beta += part.fixed_beta;
             sum.logdet_h += part.logdet_h;
@@ -851,6 +856,7 @@ mod tests {
             lambda: 2.0,
             block_quadratic: 2.0 * fixed_beta,
             rank,
+            penalty_share: Some(rank as f64),
             dim: 9,
             fixed_beta,
             logdet_h: 0.25,
@@ -867,6 +873,7 @@ mod tests {
             panic!("one coordinate, got {:?}", evidence.parts);
         };
         assert_eq!((sum.index, sum.rank, sum.dim), (0, 8, 9));
+        assert_eq!(sum.penalty_share, Some(8.0));
         assert_eq!((sum.fixed_beta, sum.logdet_h, sum.logdet_s), (5.0, 0.5, -4.0));
         assert_eq!(sum.total, 1.5);
     }

@@ -476,6 +476,7 @@ fn evidence_2954(
                     lambda: 1.0,
                     block_quadratic: 2.0 * fixed_beta,
                     rank,
+                    penalty_share: None,
                     dim: rank,
                     fixed_beta,
                     logdet_h,
