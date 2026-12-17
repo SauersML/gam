@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **The p-values in a fit with `noise_formula` are read from the expected information.** The test of a
+  smooth read the observed curvature of the mean and the noise together. Without its penalties that
+  need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The mean and the
+  noise are now tested apart, as the test of a group had been. With a link wiggle nothing changes.
+
+- **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
+  covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
+  zero when the size of its basis was chosen. The size could be wrong, and the slope with it.
 - **A latent survival fit whose events do not depend on time ends.** Its Weibull shape goes to 0,
   and the scale leaves the range of a double long before that. The latent models searched past that
   point, where every step is refused, and the fit was refused after many of them. They now search
@@ -50,6 +58,13 @@
   down (#2748). The criterion now leaves that part out. For given smoothing parameters the
   coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
   fits with a learned link, change.
+- **A survival fit with a strongly smoothed curve no longer stops short of its optimum.** The penalty
+  of such a curve is a small sum of much larger terms, and adding them in plain precision gave the
+  objective an error larger than the solver expects from rounding: 1e-5 in a fit to the `lung` data.
+  The last step of the inner solve was then refused, and with it the fit (`LmStepSearchExhausted`).
+  Whether that happened could depend on the processor. The penalty is now summed in twice the
+  precision; no tolerance changes.
+
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
@@ -57,7 +72,13 @@
   time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
   in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
   every row do not change.
-
+- **A Gaussian fit takes its coefficients from the rows and no longer from `X'WX + S`.** That matrix
+  is rounded at its largest entry. Where a smooth's length scale grows beyond the range of the data,
+  its functions become nearly equal, and what the data say about their differences fell below the
+  rounding: the deviance jumped from one length scale to the next, and the search ended as "not
+  stationary". Of 16 simulated steps with 300 rows, `y ~ matern(x)` was refused for 7. The
+  coefficients, the degrees of freedom and the residual sum of squares now come from a QR
+  factorization of the rows. Designs that are stored sparse are solved as before.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.
@@ -498,6 +519,7 @@
   | a straight line | 96, 94, 92 % | 98, 97, 97 % |
   | no effect | 96, 96, 96 % | 99, 99, 99 % |
   | thirty weak groups of five rows (one level) | 89 % | 95 % |
+  | such groups beside a slope (one level) | 87 % | 94 % |
 
   So for a weak wave in strong noise the 95 % band still covers about 80 %, and gam#4631 stays open.
   Averaged over curves as rough as the average itself expects them, the band covers 95 %; this wave is
@@ -541,9 +563,11 @@
   intervals held the truth in 96.8 % of cases before and in 89.7 % with this change alone; those of
   the fit without the bound did in 89.9 %. The gap was in the tables whose group variance is
   estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
-  extra width had hidden it. With the average, on 200 tables of this kind, they hold the truth in
-  95.0 % of cases, with the bound and without it, and in 91 % where the group variance is estimated
-  at zero. Without the bound that was 65 % before, and with it 97 % at 1.8 times the width.
+  extra width had hidden it. With the average, on 120 new tables, they hold the truth in 93 % of
+  cases where the slope is 12 standard errors above the bound, as before, and are 13 % narrower.
+  Where posterior draws meet the bound there is no average, and they hold it less often than before:
+  90 % at 4 standard errors, 84 % at 1, and 89 % where the slope is below the bound. Before it was
+  95, 92 and 93 %.
 
   An increasing smooth with flat stretches still covers too little (gam#4633): its 95 % band holds
   the truth in 81 % of cases, as before, where the smooth without the constraint is at 95 %. Of 400

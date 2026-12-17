@@ -395,7 +395,10 @@ fn record_certificate_inputs(
         None => operator_error,
     };
     if let Some(logdet_forward_error) = forward_error {
-        record_certificate_inner_factor(InnerFactorCondition { logdet_forward_error });
+        record_certificate_inner_factor(InnerFactorCondition {
+            logdet_forward_error,
+            penalty_forward_error: solution.penalty_logdet.value_error,
+        });
     }
     let handed = take_certificate_band_residual();
     let source =
