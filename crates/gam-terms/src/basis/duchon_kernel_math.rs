@@ -56,18 +56,6 @@ pub fn build_duchon_operator_penalty_matrices(
     })
 }
 
-pub fn build_thin_plate_penalty_matrix(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-) -> Result<ThinPlatePenaltyMatrix, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    let kernel_transform = thin_plate_kernel_constraint_nullspace(centers, &mut workspace.cache)?;
-    let (penalty, _) =
-        build_thin_plate_penalty_matrices(centers, length_scale, &kernel_transform, false)?;
-    let (penalty, _) = normalize_penalty(&penalty);
-    Ok(ThinPlatePenaltyMatrix { penalty })
-}
-
 pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     centers: ArrayView2<'_, f64>,
     collocation_points: ArrayView2<'_, f64>,
@@ -383,11 +371,12 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
         d0,
         d1,
         d2,
-        third_order_gram: None,
+        d3: None,
         collocation_points: collocation_points.to_owned(),
         kernel_nullspace_transform: Some(z),
         polynomial_block_cols: poly_cols,
         kernel_amplification,
+        decay: 0.0,
     })
 }
 
@@ -3185,29 +3174,6 @@ mod bessel_k_accuracy_tests {
                  (change {:.3e} > budget {budget:.3e})",
                 (above - below).abs()
             );
-        }
-    }
-
-    /// The crate carries a SECOND `K` — `closed_form_penalty::bessel_k`, a
-    /// Temme-series/Steed-continued-fraction evaluator for arbitrary real order.
-    /// It is full precision and always was, so before the Chebyshev fit the two
-    /// implementations of `K₀`/`K₁` in this crate disagreed by up to `1.6e−7`
-    /// depending on which one a caller happened to reach. They must not.
-    #[test]
-    fn the_two_bessel_k_implementations_in_this_crate_agree() {
-        use crate::basis::closed_form_penalty::bessel_k;
-        for x in [
-            0.01_f64, 0.1, 0.5, 1.0, 1.99, 2.0, 2.01, 2.5, 4.0, 7.0, 15.0, 40.0, 120.0,
-        ] {
-            for (order, fast) in [(0.0_f64, bessel_k0_stable(x)), (1.0, bessel_k1_stable(x))] {
-                let general = bessel_k(order, x);
-                let error = (fast - general).abs() / general.abs();
-                assert!(
-                    error < 1e-13,
-                    "K{order}({x}): fast path {fast:.17e} vs Temme/Steed {general:.17e} \
-                     (rel {error:.3e})"
-                );
-            }
         }
     }
 

@@ -50,28 +50,6 @@ impl GpuDispatchPolicy {
     /// `p` below this is inadmissible under every reachable policy.
     pub(crate) const MIN_CALIBRATABLE_POTRF_P: usize = 64;
 
-    /// Minimum problem dimension for the fp32+refinement path.
-    ///
-    /// Below this threshold the fp64 GEMV needed for the residual check costs
-    /// more than the savings from fp32 factorization. The threshold is set so
-    /// that a single `p × p` DGEMV (2p² flops) is at least 10× cheaper than
-    /// the `p³/3` POTRF (i.e. p ≥ 64) while still leaving margin for the
-    /// POTRF/POTRS launches. In practice `p ≥ 64` matches the existing
-    /// `potrf_min_p = 512` floor for GPU dispatch, so the refinement path only
-    /// activates when the GPU factorization path is already chosen.
-    pub const REFINEMENT_MIN_P: usize = 64;
-
-    /// Return `true` when the problem is large enough that attempting fp32
-    /// factorization + iterative refinement can be profitable (`p ≥
-    /// REFINEMENT_MIN_P`: below it the fp64 residual GEMV is not amortised by
-    /// the fp32 POTRF savings). The caller still factors in fp64 when the fp32
-    /// POTRF fails or the refined residual does not certify within
-    /// `crate::solver::refinement_step_budget`.
-    #[inline]
-    pub const fn iterative_refinement_should_attempt(p: usize) -> bool {
-        p >= Self::REFINEMENT_MIN_P
-    }
-
     pub const fn xtwx_target_is_gpu(&self, n: usize, p: usize, materialized: bool) -> bool {
         materialized && n > 0 && p > 0 && self.xtwx_flops(n, p) >= self.dense_reduction_flops_min()
     }
@@ -219,27 +197,6 @@ impl GpuDispatchPolicy {
     /// Fewest columns of a device Hessian or border. Below it the work is dominated
     /// by launch latency and transfers rather than arithmetic.
     pub const DEVICE_LOOP_MIN_P: usize = 32;
-}
-
-#[cfg(test)]
-mod refinement_policy_tests {
-    use super::*;
-
-    #[test]
-    fn refinement_policy_admits_large_p() {
-        assert!(GpuDispatchPolicy::iterative_refinement_should_attempt(512));
-        assert!(GpuDispatchPolicy::iterative_refinement_should_attempt(
-            GpuDispatchPolicy::REFINEMENT_MIN_P
-        ));
-    }
-
-    #[test]
-    fn refinement_policy_rejects_small_p() {
-        assert!(!GpuDispatchPolicy::iterative_refinement_should_attempt(
-            GpuDispatchPolicy::REFINEMENT_MIN_P - 1
-        ));
-        assert!(!GpuDispatchPolicy::iterative_refinement_should_attempt(0));
-    }
 }
 
 #[cfg(test)]

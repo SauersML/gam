@@ -2,7 +2,6 @@ use super::*;
 
 mod columns;
 mod family;
-mod latent;
 mod location_scale;
 mod marginal_slope;
 mod secondary;
@@ -42,7 +41,6 @@ pub(crate) use validation::{
     requests_bernoulli_marginal_slope,
 };
 
-use latent::*;
 use secondary::*;
 use validation::*;
 

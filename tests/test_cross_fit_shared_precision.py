@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+import pytest
+
 import gamfit
 
 
@@ -59,6 +61,13 @@ def test_cross_fit_shared_precision_groups_accept_per_model_labels() -> None:
     assert update["fits"][0]["label"] == "g"
     assert update["n_fits"] == 1
     assert update["dimension"] == 3
+
+
+def test_a_label_for_a_model_that_is_not_there_is_refused() -> None:
+    model = gamfit.fit(_table(1.0), "y ~ x + group(g)", family="gaussian")
+    group = gamfit.inference.SharedPrecisionGroup("level", labels={"disease_b": "g"})
+    with pytest.raises(ValueError, match="'disease_b', which is no model"):
+        gamfit.inference.cross_fit_shared_precision_groups({"disease_a": model}, [group])
 
 
 def test_cross_fit_shared_precision_groups_skip_fits_where_group_is_absent() -> None:

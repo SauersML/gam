@@ -178,7 +178,7 @@ pub use geometry::{
 pub use inference::hmc_io as hmc;
 pub use inference::{generative, model_comparison, probability, quadrature, sample};
 pub use solver::{
-    estimate, gaussian_reml, mixture_link, pirls, progress_log, topology_selector,
+    estimate, gaussian_reml, mixture_link, pirls, progress_log,
 };
 pub use terms::{basis, construction, term_builder};
 

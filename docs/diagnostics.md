@@ -42,9 +42,10 @@ print(report.metrics)                   # mae, rmse, bias, r_squared
 model.plot(data, kind="observed_vs_predicted")
 ```
 
-`diagnose` compares predictions with any labelled table, so pass held-out rows to
-measure how well the model predicts. `model.residuals(data)` returns residuals
-alone.
+`diagnose` compares predictions with any table that has the response, so pass
+held-out rows to measure how well the model predicts. `model.residuals(data)`
+returns residuals alone. For a survival model use the
+[concordance](survival.md#survival-models) instead.
 
 | You see | Try |
 | --- | --- |
@@ -63,7 +64,9 @@ print(comparison["winner"], comparison["evidence_summary"])
 ```
 
 `compare_models` ranks fits by AIC, corrected for the estimation of the smoothing
-parameters. The fits must use the same response, rows and kind of likelihood; it
+parameters. Two fits whose AICs differ by less than `2 / n` are tied, for example
+when a smooth is switched off, and the one with fewer coefficients is ranked first.
+The fits must use the same response, rows and kind of likelihood; it
 refuses pairs that cannot be compared, such as Poisson and negative binomial.
 
 For the evidence for a single term, see [p-values](pvalues.md).

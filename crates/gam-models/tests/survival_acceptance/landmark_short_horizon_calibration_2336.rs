@@ -392,33 +392,9 @@ fn landmark_marginal_slope_is_calibrated_at_short_horizons_and_continuous_at_ori
     // Before anything that can touch the global rayon pool.
     super::initialize_cpu_fitting();
     let cohort = build_cohort(SEED, 0.0);
-    let default_anchor = fit_and_report(
-        "marginal-slope anchor=default",
-        &cohort,
-        &marginal_slope_config(),
-    );
-    let origin_anchor = fit_and_report(
-        "marginal-slope anchor=0",
-        &cohort,
-        &FitConfig {
-            survival_time_anchor: Some(0.0),
-            ..marginal_slope_config()
-        },
-    );
-    for (label, report) in [("anchor=default", &default_anchor), ("anchor=0", &origin_anchor)] {
-        assert_calibrated(label, &cohort, report);
-        assert_continuous_at_origin(label, report);
-    }
-    // The anchor only centers the time basis; both fits represent the same class.
-    for j in 0..HORIZONS.len() {
-        let relative =
-            (default_anchor.incidence[j] - origin_anchor.incidence[j]).abs() / origin_anchor.incidence[j];
-        assert!(
-            relative <= 0.02,
-            "the time anchor moved the predicted incidence at t={} by {relative:.4}",
-            HORIZONS[j]
-        );
-    }
+    let report = fit_and_report("marginal-slope", &cohort, &marginal_slope_config());
+    assert_calibrated("marginal-slope", &cohort, &report);
+    assert_continuous_at_origin("marginal-slope", &report);
 }
 
 #[test]

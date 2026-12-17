@@ -1045,13 +1045,12 @@ fn solve_constant_curvature_kappa_profile(
         &format!("constant-curvature likelihood profile term {term_idx}"),
     )?;
     if !result.converged() {
-        crate::bail_invalid_estim!(
-            "constant-curvature likelihood-profile κ optimization did not converge for term {} after {} iterations (negative_log_evidence={:.6e}, final_grad_norm={})",
-            term_idx,
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "constant-curvature likelihood profile of term {term_idx} stopped after {} iterations (negative_log_evidence={:.6e}, final_grad_norm={})",
             result.iterations,
             result.final_value,
             result.final_grad_norm_report(),
-        );
+        )));
     }
     let kappa_hat = result.rho[0];
     // Read ℓ̂ off the SAME profile object the solve just used, so the reported

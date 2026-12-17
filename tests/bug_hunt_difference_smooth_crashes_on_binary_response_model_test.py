@@ -44,10 +44,11 @@ def test_difference_smooth_on_binary_response_model() -> None:
 
     # The contrast is on the link scale and never consumes the response, so it
     # must succeed for a binary model rather than raising the 0.5 schema error.
-    out = model.difference_smooth(
+    contrast = model.difference_smooth(
         view="x", group="g", pairs=[("A", "B")], n=10
     )
-    assert len(out) == 10
+    out = {name: np.asarray(contrast[name]) for name in ("x", "diff", "se", "lower", "upper")}
+    assert len(out["x"]) == 10
     assert np.all(np.isfinite(out["diff"]))
     assert np.all(out["se"] >= 0)
     assert np.all(out["upper"] >= out["lower"])

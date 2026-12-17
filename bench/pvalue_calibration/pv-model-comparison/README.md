@@ -210,7 +210,7 @@ the comparison document names a p-value.
 
 **The SE of the AIC difference is not added either.** A Vuong-style SE needs
 each fit's per-row log-likelihood contributions. A saved model does not carry
-those, and `compare_models` accepts saved bytes. For *nested* models under the
+those, and a loaded model has to rank like a fresh one. For *nested* models under the
 null the per-row differences also tend to zero, so the Vuong variance
 degenerates in exactly the case this lane is about. The ranking reports
 `delta_aic` and the Akaike evidence ratio, with no sampling-error claim.

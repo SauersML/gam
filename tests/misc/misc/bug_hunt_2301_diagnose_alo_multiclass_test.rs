@@ -535,7 +535,7 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
     fit.arg("fit")
         .arg(&full_csv)
         .arg(fit_formula)
-        .arg("--transformation-normal")
+        .args(["--family", "transformation-normal"])
         .arg("--out")
         .arg(&full_model);
     run_or_panic(fit, "gam fit transformation-normal (#2301 ALO numeric)");
@@ -563,7 +563,7 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
             .arg("fit")
             .arg(&fold_csv)
             .arg(fit_formula)
-            .arg("--transformation-normal")
+            .args(["--family", "transformation-normal"])
             .arg("--out")
             .arg(&refit_model);
         run_or_panic(

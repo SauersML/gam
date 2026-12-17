@@ -1899,21 +1899,15 @@ mod cuda_backend {
         Some(CholeskyVerdict::Factored)
     }
 
-    /// Single-matrix lower Cholesky POTRF. Thin adapter over the shared
-    /// precision-generic core in `solver.rs`
-    /// ([`crate::solver::potrf_info_in_place_generic`]) so the cuSOLVER
-    /// bufferSize/POTRF/info scaffold lives in exactly one place: `info == 0`
-    /// is [`CholeskyVerdict::Factored`], `info > 0` is
-    /// [`CholeskyVerdict::NotPositiveDefinite`], and an execution fault is
-    /// `None`. The batched variant (`cusolverDnDpotrfBatched`) above is kept
-    /// separate by design.
+    /// [`crate::solver::potrf_info_in_place`] with its `info` as a verdict; an
+    /// execution fault is `None`.
     fn potrf_lower_in_place(
         solver: &DnHandle,
         stream: &std::sync::Arc<cudarc::driver::CudaStream>,
         p: usize,
         a: &mut cudarc::driver::CudaSlice<f64>,
     ) -> Option<CholeskyVerdict> {
-        match crate::solver::potrf_info_in_place_generic::<f64>(solver, stream, p, a).ok()? {
+        match crate::solver::potrf_info_in_place(solver, stream, p, a).ok()? {
             0 => Some(CholeskyVerdict::Factored),
             _ => Some(CholeskyVerdict::NotPositiveDefinite),
         }

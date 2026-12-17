@@ -36,7 +36,7 @@
 //!     finite when the response has dispersion around the fitted mean, and an
 //!     exactly noise-free response has φ = ∞ (the post-REML (β, φ) alternation
 //!     then diverges and the fit refuses with
-//!     `BetaPrecisionRefinementDidNotConverge`, measured φ 1.1 → 1.0e12 →
+//!     `ScaleDidNotSettle`, measured φ 1.1 → 1.0e12 →
 //!     5.1e23 before the refusal existed).
 
 use gam::{

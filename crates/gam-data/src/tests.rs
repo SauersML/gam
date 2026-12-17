@@ -540,23 +540,12 @@ fn arrow_reader_streams_typed_columns_in_supplied_order() {
 }
 
 #[test]
-fn arrow_reader_rejects_empty_duplicate_and_mismatched_headers() {
+fn arrow_reader_rejects_duplicate_and_mismatched_headers() {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "source",
         arrow::datatypes::DataType::Int32,
         false,
     )]));
-
-    let mut empty_name_reader = RecordBatchIterator::new(
-        Vec::<Result<RecordBatch, ArrowError>>::new(),
-        schema.clone(),
-    );
-    let empty_name = encode_arrow_record_batch_reader_with_inferred_schema(
-        &mut empty_name_reader,
-        vec!["  ".to_string()],
-    )
-    .expect_err("blank header should fail");
-    assert!(matches!(empty_name, DataError::EmptyInput { .. }));
 
     let mut duplicate_reader = RecordBatchIterator::new(
         Vec::<Result<RecordBatch, ArrowError>>::new(),
@@ -570,7 +559,7 @@ fn arrow_reader_rejects_empty_duplicate_and_mismatched_headers() {
         vec!["x".to_string(), "x".to_string()],
     )
     .expect_err("duplicate header should fail");
-    assert!(matches!(duplicate, DataError::SchemaMismatch { .. }));
+    assert_eq!(String::from(duplicate), "column 'x' has a duplicate name");
 
     let mut mismatch_reader =
         RecordBatchIterator::new(Vec::<Result<RecordBatch, ArrowError>>::new(), schema);
@@ -1528,7 +1517,7 @@ fn fit_boundary_rejects_empty_duplicate_and_one_level_factor() {
         },
     ];
     let expected = [
-        "column '<table>' has no observations",
+        "the table has no rows",
         "column 'x' has a duplicate name",
         "column 'group' is a factor with fewer than two levels",
     ];

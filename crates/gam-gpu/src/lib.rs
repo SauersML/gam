@@ -20,6 +20,7 @@ pub mod numerics_device;
 pub mod policy;
 pub mod pool;
 pub mod row_kernel_race;
+#[cfg(target_os = "linux")]
 pub mod solver;
 
 pub use device::GpuDeviceInfo;
@@ -562,18 +563,6 @@ mod policy_tests {
             shared.set(policy);
             assert_eq!(shared.get(), policy);
         }
-    }
-
-    #[test]
-    fn execution_path_defaults_to_cpu() {
-        use gam_problem::ExecutionPath;
-        // The truthful execution-path classifier must default to the CPU path,
-        // so a result struct that is never told otherwise cannot claim the
-        // device (the original `used_device: bool` defaulted the same way, but
-        // now the "no device" state is a named, non-lying variant).
-        assert_eq!(ExecutionPath::default(), ExecutionPath::Cpu);
-        assert!(!ExecutionPath::Cpu.used_device());
-        assert!(ExecutionPath::GpuResidentFull.used_device());
     }
 
     #[test]

@@ -31,7 +31,7 @@
 //! (differentiate `2w·T′ = R − T` j times by Leibniz). [`distance_kappa_jet`] composes them
 //! with [`gam_math::jet_tower::Tower2`].
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold};
 use gam_math::jet_tower::Tower2;
@@ -250,21 +250,6 @@ impl ConstantCurvature {
         Ok(Separation { span, denominator, distance })
     }
 
-    /// Gyration `gyr[a, b]v = ⊖(a ⊕ b) ⊕ (a ⊕ (b ⊕ v))` — the holonomy
-    /// rotation of Möbius addition; the exact parallel-transport rotation
-    /// between tangent spaces in this chart.
-    fn gyration(
-        &self,
-        a: ArrayView1<'_, f64>,
-        b: ArrayView1<'_, f64>,
-        v: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let bv = self.mobius_add(b, v)?;
-        let abv = self.mobius_add(a, bv.view())?;
-        let ab = self.mobius_add(a, b)?;
-        let neg_ab = ab.mapv(|z| -z);
-        self.mobius_add(neg_ab.view(), abv.view())
-    }
 }
 
 /// What [`ConstantCurvature::separation`] finds: `‖y − x‖`, `D` and the geodesic distance.
@@ -331,33 +316,6 @@ impl RiemannianManifold for ConstantCurvature {
         }))
     }
 
-    /// Transport along the polyline rows of `point_along` by composed
-    /// per-segment gyrations, rescaled by the conformal factors so the
-    /// Riemannian norm is preserved exactly:
-    /// `PT_{a→b}(v) = (λ_a/λ_b) · gyr[b, −a] v`.
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.check_len("constant-curvature transport vector", vec.len())?;
-        if point_along.nrows() < 2 {
-            return Ok(vec.to_owned());
-        }
-        let mut carried = vec.to_owned();
-        for seg in 0..(point_along.nrows() - 1) {
-            let a = point_along.row(seg);
-            let b = point_along.row(seg + 1);
-            self.check_len("constant-curvature transport waypoint", a.len())?;
-            let lam_ratio = self.chart_gauge(b)? / self.chart_gauge(a)?; // λ_a/λ_b
-            let neg_a = a.mapv(|z| -z);
-            carried = self
-                .gyration(b, neg_a.view(), carried.view())?
-                .mapv(|z| z * lam_ratio);
-        }
-        Ok(carried)
-    }
-
     fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         self.check_len("constant-curvature metric point", point.len())?;
         let lam = self.conformal_factor(point)?;
@@ -375,69 +333,6 @@ impl RiemannianManifold for ConstantCurvature {
         let lam = self.conformal_factor(point)?;
         let scale = lam * lam;
         Ok(tangent.mapv(|value| value * scale))
-    }
-
-    /// Conformal-metric Christoffels with `∂_i ln λ = −κ λ x_i`:
-    /// `Γ^k_{ij} = δ_{ik} φ_j + δ_{jk} φ_i − δ_{ij} φ_k`.
-    fn christoffel_symbols(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Vec<Array2<f64>>> {
-        self.check_len("constant-curvature Christoffel point", point.len())?;
-        let lam = self.conformal_factor(point)?;
-        let phi: Vec<f64> = point.iter().map(|&xi| -self.kappa * lam * xi).collect();
-        let d = self.dim;
-        let mut out = Vec::with_capacity(d);
-        for k in 0..d {
-            let mut gamma_k = Array2::zeros((d, d));
-            for i in 0..d {
-                for j in 0..d {
-                    let mut val = 0.0;
-                    if i == k {
-                        val += phi[j];
-                    }
-                    if j == k {
-                        val += phi[i];
-                    }
-                    if i == j {
-                        val -= phi[k];
-                    }
-                    gamma_k[[i, j]] = val;
-                }
-            }
-            out.push(gamma_k);
-        }
-        Ok(out)
-    }
-
-    /// Constant by construction — the defining property of the family.
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        self.check_len("constant-curvature sectional point", point.len())?;
-        self.check_len("constant-curvature sectional u", tangent_pair.0.len())?;
-        self.check_len("constant-curvature sectional v", tangent_pair.1.len())?;
-        self.chart_gauge(point)?;
-        // Sectional curvature is a property of a tangent 2-PLANE: a 1-D
-        // manifold has none, and a degenerate (collinear) pair spans none —
-        // the space-form identity K = κ·D/D is 0/0 there, not κ. The metric
-        // is conformal (λ²·g_euclid), so 2-plane degeneracy is exactly
-        // Euclidean Gram degeneracy: D = ⟨u,u⟩⟨v,v⟩ − ⟨u,v⟩².
-        if self.dim < 2 {
-            return Err(GeometryError::Singular(
-                "sectional curvature undefined below dimension 2 (no tangent 2-plane)",
-            ));
-        }
-        let (u, v) = tangent_pair;
-        let uu = u.dot(&u);
-        let vv = v.dot(&v);
-        let uv = u.dot(&v);
-        let gram_det = uu * vv - uv * uv;
-        if !(gram_det > f64::EPSILON * uu * vv) {
-            return Err(GeometryError::Singular(
-                "sectional curvature undefined on a degenerate (collinear or zero) tangent pair",
-            ));
-        }
-        Ok(self.kappa)
     }
 
     /// Euclidean reverse-mode VJP of `y = exp_x(v)` w.r.t. BOTH `x` and `v`,
@@ -808,26 +703,6 @@ mod tests {
         }
     }
 
-    /// Parallel transport is a linear isometry: the Riemannian norm
-    /// λ‖·‖ is preserved along the polyline, at every sign of κ.
-    #[test]
-    fn parallel_transport_preserves_riemannian_norm() {
-        let path = ndarray::arr2(&[[0.05, 0.1], [0.2, -0.15], [-0.1, 0.25]]);
-        let v = array![0.3, -0.4];
-        for &kappa in &[-1.2, 0.0, 1.4] {
-            let m = ConstantCurvature::new(2, kappa);
-            let out = m.parallel_transport(path.view(), v.view()).expect("pt");
-            let lam_a = m.conformal_factor(path.row(0)).expect("λ_a");
-            let lam_b = m.conformal_factor(path.row(2)).expect("λ_b");
-            let n_in = lam_a * v.dot(&v).sqrt();
-            let n_out = lam_b * out.dot(&out).sqrt();
-            assert!(
-                (n_in - n_out).abs() <= 1e-11 * n_in.max(1.0),
-                "κ={kappa}: transport norm {n_out} vs {n_in}"
-            );
-        }
-    }
-
     /// The analytic Euclidean reverse-mode VJP of `exp_map` (w.r.t. BOTH the
     /// base point and the tangent) matches central finite differences of the
     /// forward map, at every sign of κ and across the series branch. For each
@@ -881,66 +756,6 @@ mod tests {
                         "κ={kappa}: v̄[{j}] analytic {} fd {vbar_fd}",
                         v_bar[j]
                     );
-                }
-            }
-        }
-    }
-
-    /// Sectional curvature is κ — the family's defining identity, exposed
-    /// through the trait so curvature-consuming code needs no special case.
-    #[test]
-    fn sectional_curvature_is_kappa() {
-        let m = ConstantCurvature::new(3, -0.37);
-        let p = array![0.1, 0.0, -0.2];
-        let u = array![1.0, 0.0, 0.0];
-        let v = array![0.0, 1.0, 0.0];
-        let k = m
-            .sectional_curvature(p.view(), (u.view(), v.view()))
-            .expect("sectional");
-        assert!((k + 0.37).abs() <= 1e-15);
-    }
-
-    /// The closed-form conformal Christoffels (`∂_i ln λ = −κλx_i`) must equal
-    /// the Levi-Civita symbols rebuilt from a finite difference of
-    /// `metric_tensor` alone:
-    /// `Γ^k_{ij} = ½ Σ_l g^{kl}(∂_i g_{jl} + ∂_j g_{il} − ∂_l g_{ij})`.
-    /// This pins the analytic `christoffel_symbols` against the metric it is
-    /// supposed to be the connection of — independent of the `∂ln λ` algebra —
-    /// at every sign of κ.
-    #[test]
-    fn christoffel_matches_fd_of_metric() {
-        let d = 2usize;
-        let x = array![0.22, -0.13];
-        let h = 1e-5;
-        for &kappa in &[-1.4, -0.5, 0.0, 0.7, 1.9] {
-            let m = ConstantCurvature::new(d, kappa);
-            // Inverse of the conformal metric g = λ²δ is g^{-1} = λ^{-2}δ.
-            let lam = m.conformal_factor(x.view()).expect("λ");
-            let g_inv_diag = 1.0 / (lam * lam);
-            // ∂_a g_{ij} via central FD of metric_tensor (dg[a][[i,j]]).
-            let mut dg: Vec<Array2<f64>> = Vec::with_capacity(d);
-            for a in 0..d {
-                let mut xp = x.clone();
-                xp[a] += h;
-                let mut xn = x.clone();
-                xn[a] -= h;
-                let gp = m.metric_tensor(xp.view()).expect("g+");
-                let gn = m.metric_tensor(xn.view()).expect("g-");
-                dg.push((&gp - &gn).mapv(|v| v / (2.0 * h)));
-            }
-            let gamma = m.christoffel_symbols(x.view()).expect("Γ");
-            for k in 0..d {
-                for i in 0..d {
-                    for j in 0..d {
-                        // g^{kl} is diagonal, so only l = k contributes.
-                        let expected =
-                            0.5 * g_inv_diag * (dg[i][[j, k]] + dg[j][[i, k]] - dg[k][[i, j]]);
-                        assert!(
-                            (gamma[k][[i, j]] - expected).abs() <= 1e-6 * expected.abs().max(1.0),
-                            "κ={kappa}: Γ^{k}_{{{i}{j}}} analytic {} vs FD-metric {expected}",
-                            gamma[k][[i, j]]
-                        );
-                    }
                 }
             }
         }

@@ -50,7 +50,7 @@ resolver = "3"
 # solves the ARC subproblem to its rounding on every spectrum (opt#19). This is
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
-opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "fe6034d91ff8f02f7303da635ed3f133f6943fe9" }
+opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "18291d208d4b3c98d17b79a366561988db1f300c" }
 cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "cublaslt", "cusparse", "cusolver", "cusolvermg", "curand", "nvtx", "cupti", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints.rust]
@@ -99,11 +99,6 @@ libm = "0.2.16"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cudarc.workspace = true
-
-[[bench]]
-name = "closed_form_criterion"
-path = "bench/cargo_benches/closed_form_criterion.rs"
-harness = false
 
 [[bench]]
 name = "spatial_basis_construction"

@@ -33,9 +33,8 @@ pub(crate) struct BmsFlexRowKernelCapability {
     pub(crate) residual_repair: bool,
 }
 
-/// The device row kernel (`crate::bms::gpu::row`) transcribes the Gaussian
-/// cell-moment branch of `lower_bms_flex_row_order2_from_parts` field for
-/// field, with score-warp and link-deviation blocks of any width. It has no
+/// The device row kernel (`crate::bms::gpu::row`) lowers a standard-normal flex
+/// row to order two, with score-warp and link-deviation blocks of any width. It has no
 /// discrete-grid lowering and no residual repair rows.
 pub(crate) const BMS_FLEX_ROW_KERNEL_CAPABILITY: BmsFlexRowKernelCapability =
     BmsFlexRowKernelCapability {
@@ -179,22 +178,6 @@ impl BmsFlexGpuBackend {
         self.inner
             .module
             .get_or_compile(&self.inner.ctx, "bms_flex", PROBE_KERNEL_SOURCE)
-    }
-
-    /// Return a short string describing the backend state, for logs.
-    pub fn describe(&self) -> String {
-        #[cfg(target_os = "linux")]
-        {
-            return format!(
-                "bms_flex backend: device={:?} module_loaded={}",
-                self.inner.ctx.name().ok(),
-                self.inner.module.get().is_some()
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            "bms_flex backend: unavailable (not Linux)".to_string()
-        }
     }
 }
 

@@ -113,10 +113,8 @@ pub trait VectorLikelihood {
     /// off-diagonal output coupling must override this, as multinomial-logit
     /// does (per-row Fisher block `p_a (δ_ab − p_b)`).
     ///
-    /// The returned array is consumed by
-    /// [`gam_solve::pirls::dense_block_xtwx`] /
-    /// `gam_solve::pirls::dense_block_xtwy` to build `XᵀWX` and `XᵀWy`
-    /// for vector-response IRLS in output-major coefficient ordering.
+    /// [`gam_solve::pirls::dense_block_xtwx`] builds `XᵀWX` from the returned
+    /// array, in output-major coefficient ordering.
     fn hess_block(
         &self,
         eta: ArrayView2<f64>,

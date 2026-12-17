@@ -189,7 +189,8 @@ def main() -> None:
     ok, elapsed = run([
         "fit", ref_csv,
         "pgs ~ duchon(pc1, pc2, pc3, pc4, centers=20)",
-        "--transformation-normal",
+        "--family",
+        "transformation-normal",
         "--scale-dimensions",
         "--out", fit1_model,
     ], "Fit 1: Transformation-normal PIT")

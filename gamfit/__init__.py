@@ -13,10 +13,9 @@ attribute access:
 
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
-- ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
-  analytic penalties
+- ``gamfit.smooth`` -- smooth terms and their bases
 - ``gamfit.reml`` -- array-level REML / ridge primitives
-- ``gamfit.topology`` -- topology selection and stacking
+- ``gamfit.topology`` -- choice between topologies
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
 - ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
   ``gamfit.sklearn``
@@ -51,8 +50,7 @@ from ._api import (
     validate_formula,
 )
 from ._compare import compare_models
-from ._event_history import EventHistoryModel, fit_event_history
-from ._joint_events import JointEventModel, fit_joint_event_model, load_joint_event_model
+from ._event_history import EventHistoryModel, EventHistoryPredictor, fit_event_history
 from ._model import Model, competing_risks_cif
 from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
@@ -60,7 +58,7 @@ from ._response_geometry import ResponseGeometryModel
 __all__ = [
     "CtnStage1",
     "EventHistoryModel",
-    "JointEventModel",
+    "EventHistoryPredictor",
     "Model",
     "MultinomialModel",
     "ResponseGeometryModel",
@@ -70,9 +68,7 @@ __all__ = [
     "competing_risks_cif",
     "fit",
     "fit_event_history",
-    "fit_joint_event_model",
     "load",
-    "load_joint_event_model",
     "loads",
     "validate_formula",
 ]
@@ -86,7 +82,6 @@ _SUBMODULES = frozenset(
         "errors",
         "inference",
         "manifolds",
-        "penalties",
         "reml",
         "response_geometry",
         "results",
@@ -104,7 +99,6 @@ if _TYPE_CHECKING:
         errors,
         inference,
         manifolds,
-        penalties,
         reml,
         response_geometry,
         results,
@@ -126,7 +120,7 @@ def __getattr__(name: str) -> _ModuleType | str:
         # ``importlib.metadata`` is the largest single cost of ``import gamfit``
         # after numpy, and a fit never needs it.
         # A gamfit that is not an installed distribution has no version to
-        # report, so the lookup raises instead of inventing one (gam#3157).
+        # report, so the lookup raises instead of inventing one.
         from importlib import metadata
 
         version = metadata.version("gamfit")

@@ -629,11 +629,7 @@ fn survival_posterior_covariance(
     }
 }
 
-/// Exact selected posterior covariance projected onto coefficients that can
-/// affect a survival prediction. The absorbed stage-one influence block in a
-/// marginal-slope fit is persisted for inference provenance but deliberately
-/// drops out of deployment, so its trailing coordinates are not quadrature
-/// dimensions.
+/// Exact selected posterior covariance of a survival fit's coefficients.
 fn survival_prediction_posterior_factor(
     model: &SavedModel,
     covariance_mode: SurvivalPredictionCovarianceMode,
@@ -646,24 +642,6 @@ fn survival_prediction_posterior_factor(
         .map_err(|error| SurvivalPredictError::PosteriorCovariance {
             reason: error.to_string(),
         })?;
-    let inactive_tail = if require_saved_survival_likelihood_mode(model)?
-        == SurvivalLikelihoodMode::MarginalSlope
-    {
-        model
-            .saved_prediction_runtime()?
-            .influence_absorber_width
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let active_len = fit.beta.len().checked_sub(inactive_tail).ok_or_else(|| {
-        SurvivalPredictError::IncompatibleSchema {
-            reason: format!(
-                "saved survival influence-absorber width {inactive_tail} exceeds the {} fitted coefficients",
-                fit.beta.len()
-            ),
-        }
-    })?;
     let covariance = survival_posterior_covariance(&fit, covariance_mode)?;
     if covariance.nrows() != fit.beta.len() || covariance.ncols() != fit.beta.len() {
         return Err(SurvivalPredictError::PosteriorCovariance {
@@ -677,12 +655,8 @@ fn survival_prediction_posterior_factor(
             ),
         });
     }
-    let cone_coords = survival_posterior_cone_coordinates(model, active_len)?;
-    Ok((
-        fit.beta.clone(),
-        covariance.slice(s![..active_len, ..active_len]).to_owned(),
-        cone_coords,
-    ))
+    let cone_coords = survival_posterior_cone_coordinates(model, fit.beta.len())?;
+    Ok((fit.beta.clone(), covariance.clone(), cone_coords))
 }
 
 fn saved_model_with_survival_coefficients(
@@ -3205,9 +3179,8 @@ fn predict_survival_surfaces(
     // `log Λ(t)` by the CONSTANT `X(anchor)ᵀγ`, which is why the defect is
     // invisible on ordinary right-censored data: the anchor there is the
     // earliest entry, i.e. the time origin, where `I_k(left) = 0` exactly and
-    // the shift is zero. It appears the moment the anchor moves — on any
-    // genuinely left-truncated dataset, which takes the robust interior anchor
-    // by rule (#751/#1790/#2631), and on any explicit `survival_time_anchor`.
+    // the shift is zero. It appears on any genuinely left-truncated dataset,
+    // which takes the robust interior anchor by rule (#751/#1790/#2631).
     //
     // Measured on a 1200-row `Surv(entry, exit, event) ~ s(x)` fit with hazard
     // `0.4·exp(0.9x)` (gam#2705): the same data fitted at anchor `1e-7` and at
@@ -4381,14 +4354,13 @@ fn build_joint_marginal_slope_predict_context(
     if saved_runtime.score_warp.is_some()
         || saved_runtime.link_deviation.is_some()
         || saved_runtime.baseline_time_wiggle.is_some()
-        || saved_runtime.influence_absorber_width.is_some()
         || model.slope_time_basis.is_some()
         || model.score_transform.is_some()
     {
         return Err(SurvivalPredictError::UnsupportedConfiguration {
             reason: "saved survival marginal-slope joint latent law serves rigid time-constant \
                      per-score slopes on external scores only; this model also names a flex \
-                     block, time wiggle, influence absorber, follow-up margin or score transform"
+                     block, time wiggle, follow-up margin or score transform"
                 .to_string(),
         });
     }
@@ -4809,8 +4781,7 @@ fn marginal_slope_cell(
 /// and its complete time tangent
 /// `eta_t = (∂eta/∂q) q_t + (∂eta/∂b) b_t`. In rigid mode both partials have
 /// closed forms; empirical and flexible latent laws carry their exact implicit
-/// calibration pull-backs. This mirrors `compute_survival_timepoint_exact` in
-/// `survival_marginal_slope.rs`.
+/// calibration pull-backs.
 fn evaluate_marginal_slope_cell(
     ctx: &MarginalSlopePredictContext,
     cell: &MarginalSlopeCell,
@@ -6387,20 +6358,14 @@ pub fn build_saved_survival_marginal_slope_predictor(
 
     let saved_score_runtime = saved_runtime.score_warp;
     let saved_link_runtime = saved_runtime.link_deviation;
-    // #461: the absorbed Stage-1 influence block (when present) is the trailing
-    // block. Its `γ` is DROPPED at predict (the orthogonalized β̂ is a
-    // training-fit property), so it is NOT read below — but it IS persisted, so
-    // the saved block count includes it.
-    let influence_absorber_width = saved_runtime.influence_absorber_width;
     let blocks = &fit_saved.blocks;
     let expected_blocks = 3
         + usize::from(saved_score_runtime.is_some())
-        + usize::from(saved_link_runtime.is_some())
-        + usize::from(influence_absorber_width.is_some());
+        + usize::from(saved_link_runtime.is_some());
     if blocks.len() != expected_blocks {
         return Err(SurvivalPredictError::IncompatibleSchema {
             reason: format!(
-                "saved survival marginal-slope model requires {} blocks [time, marginal, slope{}{}{}], got {}",
+                "saved survival marginal-slope model requires {} blocks [time, marginal, slope{}{}], got {}",
                 expected_blocks,
                 if saved_score_runtime.is_some() {
                     ", score-warp"
@@ -6409,11 +6374,6 @@ pub fn build_saved_survival_marginal_slope_predictor(
                 },
                 if saved_link_runtime.is_some() {
                     ", link-deviation"
-                } else {
-                    ""
-                },
-                if influence_absorber_width.is_some() {
-                    ", influence-absorber(dropped)"
                 } else {
                     ""
                 },

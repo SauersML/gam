@@ -804,9 +804,8 @@ fn active_set_reduction_leaves_an_inward_railed_coordinate_free_2454() {
 /// `V(ρ) = A(-q + q²/2)`, `q = exp(ρ★ − ρ)`, has its unique minimum at
 /// `ρ★ = 12`. At the upper rail its clean exponential band has positive
 /// gradient, so descent points inward and the upper rail is provably wrong.
-/// The detector used to be accidentally nested under `Some(H)`, making this
-/// evidence unusable for gradient-only BFGS objectives even though neither the
-/// pencil-constant sign nor its drift band requires curvature.
+/// The evidence must not need a Hessian: a gradient-only BFGS objective can rail
+/// on the wrong side too.
 #[test]
 fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
     const AMPLITUDE: f64 = 1.0e4;
@@ -855,9 +854,10 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         .result
         .wrong_rail_reseed
         .expect("first-order clean-tail evidence must publish an inward pull-back");
+    // The reseed is the lowest state of the walk inward, which may lie past the minimum.
     assert!(
-        reseed[0] < 29.9 && reseed[0] > RHO_STAR,
-        "pull-back should leave the rail inside the informative descent band: {reseed:?}",
+        reseed[0] < 29.9 && cost(&reseed) < 0.1 * cost(&array![RHO_STAR]),
+        "the reseed must leave the rail for a state near the minimum: {reseed:?}",
     );
 
     // Exercise the actual outer optimizer from the published checkpoint. This

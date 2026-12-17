@@ -24,9 +24,14 @@ fn read_fit_request_json_file(path: &Path, label: &str) -> Result<String, String
         .map_err(|error| format!("failed to read {label} '{}': {error}", path.display()))
 }
 
-fn fit_request_document_from_fit_args(
+/// The request of the invocation, from `--request` or from the flags.
+pub(crate) fn fit_request_document(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::FitRequestDocument, String> {
+    if let Some(path) = args.request.as_ref() {
+        let raw = read_fit_request_json_file(path, "--request document")?;
+        return crate::config_resolve::FitRequestDocument::from_json(&raw);
+    }
     let formula = args
         .formula_positional
         .as_deref()
@@ -45,9 +50,9 @@ fn fit_request_document_from_fit_args(
         baseline_rate: args.baseline_rate,
         baseline_scale: args.baseline_scale,
         baseline_shape: args.baseline_shape,
-        baseline_target: Some(args.baseline_target.clone()),
+        baseline_target: args.baseline_target.clone(),
         expectile_tau: args.expectile_tau.clone(),
-        family: Some(args.family.clone()),
+        family: args.family.clone(),
         firth: args.firth.then_some(true),
         frailty_kind,
         frailty_sd: args.frailty_sd,
@@ -64,8 +69,7 @@ fn fit_request_document_from_fit_args(
         // canonical default; `Some(mode)` is the explicit request (#2301).
         survival_likelihood: args.survival_likelihood.clone(),
         threshold_time_k: args.threshold_time_k,
-        time_basis: Some(args.time_basis.clone()),
-        transformation_normal: args.transformation_normal.then_some(true),
+        time_basis: args.time_basis.clone(),
         weights: args.weights_column.clone(),
         z_column: args.z_column.clone(),
         residual_columns: (!args.residual_columns.is_empty())
@@ -78,14 +82,7 @@ fn fit_request_document_from_fit_args(
 pub(crate) fn resolve_fit_invocation(
     args: &FitArgs,
 ) -> Result<crate::config_resolve::ResolvedFitRequest, String> {
-    if let Some(path) = args.request.as_ref() {
-        let raw = read_fit_request_json_file(path, "--request document")?;
-        crate::config_resolve::parse_fit_request_json(&raw)
-    } else {
-        crate::config_resolve::resolve_fit_request_document(fit_request_document_from_fit_args(
-            args,
-        )?)
-    }
+    crate::config_resolve::resolve_fit_request_document(fit_request_document(args)?)
 }
 
 /// Expand an automatic `.` term against every column of the data file with the
@@ -117,7 +114,10 @@ fn expand_cli_automatic_formula(
 }
 
 /// Mistakes that would otherwise show as a syntax error, or only after the fit.
-fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) -> Result<(), String> {
+pub(crate) fn refuse_swapped_arguments_and_missing_folder(
+    args: &FitArgs,
+    formula: &str,
+) -> Result<(), String> {
     if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
         return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
     }
@@ -131,6 +131,9 @@ fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) ->
 }
 
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
+    if let Some(geometry) = args.response_geometry.as_deref() {
+        return run_fit_response_geometry(&args, geometry);
+    }
     let resolved_invocation = resolve_fit_invocation(&args)?;
     refuse_swapped_arguments_and_missing_folder(&args, &resolved_invocation.formula)?;
     let fit_config = resolved_invocation.fit_config;
@@ -169,21 +172,11 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         return Ok(run_fit_multinomial(&args, &parsed, &formula_text, &fit_config)?);
     }
     // Transformation-normal fits go through the library materializer, which refuses
-    // link(...), linkwiggle(...), frailty, a noise formula and marginal-slope
-    // settings. It reads neither Firth nor another family, so those are refused here.
-    let family_names_transformation_normal = fit_config
-        .family
-        .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("transformation-normal"));
-    if fit_config.transformation_normal || family_names_transformation_normal {
-        if fit_config.firth {
-            return Err("--firth is not supported for the transformation-normal family".into());
-        }
-        if !family_names_transformation_normal {
-            if let Some(family) = fit_config.family.as_deref() {
-                return Err(format!("--transformation-normal conflicts with --family {family}").into());
-            }
-        }
+    // link(...), linkwiggle(...), frailty, Firth, a noise formula and marginal-slope
+    // settings.
+    if gam::families::fit_orchestration::family_requests_transformation_normal(
+        fit_config.family.as_deref(),
+    ) {
         return run_library_formula_fit(&args, &parsed, formula_text, &fit_config);
     }
     // Bernoulli marginal-slope fits go through the library materializer, which
@@ -462,7 +455,6 @@ fn refuse_survival_only_settings_without_surv(fit_config: &FitConfig) -> Result<
         || fit_config.threshold_time_k.is_some()
         || fit_config.sigma_time_k.is_some()
         || fit_config.slope_time_k.is_some()
-        || fit_config.survival_time_anchor.is_some()
         || !fit_config
             .resolved_survival_likelihood()
             .eq_ignore_ascii_case("transformation")

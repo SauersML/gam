@@ -111,11 +111,8 @@ pub enum WorkflowError {
         /// It decides the failure's category; `reason` renders it (#2937).
         refit_failure: Option<Box<WorkflowError>>,
     },
-    /// Formula parsing / term-resolution failed before materialization; the
-    /// source retains the parser-layer category and argument context.
-    FormulaDsl {
-        source: gam_terms::inference::formula_dsl::FormulaDslError,
-    },
+    /// The formula cannot be parsed, or one of its terms cannot be resolved.
+    FormulaDsl(gam_terms::inference::formula_dsl::FormulaDslError),
     /// A formula referenced a column that does not exist in the input data.
     /// Carries the structured payload through to the FFI boundary so the
     /// Python side can raise `gamfit.errors.ColumnNotFoundError` with `column`,
@@ -176,7 +173,7 @@ impl std::fmt::Display for WorkflowError {
                 "smooth term '{term}' needs a larger basis than {current_resolution}, and the fit with \
                  {attempted_resolution} was not accepted: {reason}"
             ),
-            WorkflowError::FormulaDsl { source } => write!(f, "{source}"),
+            WorkflowError::FormulaDsl(error) => std::fmt::Display::fmt(error, f),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
             // Reconstruct the display text from the structured payload so
             // CLI / `to_string()` consumers see the same prose the legacy
@@ -223,7 +220,7 @@ impl std::fmt::Display for WorkflowError {
                         "marginal-slope family controls"
                     }
                 };
-                write!(f, "transformation_normal cannot be combined with {control}")
+                write!(f, "the transformation-normal family cannot be combined with {control}")
             }
             WorkflowError::Data(source) => std::fmt::Display::fmt(source, f),
             WorkflowError::WarmStartRefused { refusal } => match refusal {
@@ -248,7 +245,7 @@ impl std::fmt::Display for WorkflowError {
 impl std::error::Error for WorkflowError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            WorkflowError::FormulaDsl { source, .. } => Some(source),
+            WorkflowError::FormulaDsl(error) => error.source(),
             // Renders exactly its failure, so it is transparent to the chain.
             WorkflowError::Fit(failure) => failure.source(),
             WorkflowError::InvalidConfig { .. }
@@ -313,7 +310,7 @@ impl WorkflowError {
             Self::SchemaMismatch { .. } | Self::InvalidData { .. } => ErrorCategory::Data,
             Self::InvalidConfig { .. }
             | Self::MissingDependency { .. }
-            | Self::FormulaDsl { .. }
+            | Self::FormulaDsl(_)
             | Self::ColumnNotFound { .. }
             | Self::MarginalSlopeLink { .. }
             | Self::TransformationNormalConflict { .. }
@@ -336,7 +333,7 @@ impl WorkflowError {
             | Self::SchemaMismatch { .. }
             | Self::MissingDependency { .. }
             | Self::InvalidData { .. }
-            | Self::FormulaDsl { .. }
+            | Self::FormulaDsl(_)
             | Self::ColumnNotFound { .. }
             // A marginal-slope link the fit cannot declare: a configuration refusal.
             | Self::MarginalSlopeLink { .. }
@@ -368,7 +365,7 @@ impl WorkflowError {
             Self::SchemaMismatch { .. } => "WorkflowError::SchemaMismatch",
             Self::MissingDependency { .. } => "WorkflowError::MissingDependency",
             Self::InvalidData { .. } => "WorkflowError::InvalidData",
-            Self::FormulaDsl { .. } => "WorkflowError::FormulaDsl",
+            Self::FormulaDsl(_) => "WorkflowError::FormulaDsl",
             Self::ColumnNotFound { .. } => "WorkflowError::ColumnNotFound",
             Self::MarginalSlopeLink { .. } => "WorkflowError::MarginalSlopeLink",
             Self::TransformationNormalConflict { .. } => {
@@ -1281,15 +1278,9 @@ impl From<crate::survival::lognormal_kernel::LognormalKernelError> for WorkflowE
     }
 }
 
-/// Cross-module cascade: a `FormulaDslError` raised inside `materialize` /
-/// `fit_from_formula` (via `parse_formula`, `parse_surv_response`, etc.) flows
-/// up with its parser-layer source attached instead of stringifying into a
-/// generic workflow configuration bucket.
 impl From<gam_terms::inference::formula_dsl::FormulaDslError> for WorkflowError {
-    fn from(err: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
-        Self::FormulaDsl {
-            source: err,
-        }
+    fn from(error: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
+        Self::FormulaDsl(error)
     }
 }
 

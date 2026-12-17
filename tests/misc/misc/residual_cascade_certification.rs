@@ -403,11 +403,11 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
         "premise: this fixture must reach the rank-maximal design (n − nullity)"
     );
     assert!(
-        cert.gain > 20.0 * 1e-3 * fit.rss_pen,
+        cert.gain > 20.0 * 1e-3 * fit.rss_pen(),
         "premise: the minted fit must be one the fixed relative bar would have refused, \
          got gain {} against 1e-3·rss_pen {}",
         cert.gain,
-        1e-3 * fit.rss_pen
+        1e-3 * fit.rss_pen()
     );
 
     let grid = 30;

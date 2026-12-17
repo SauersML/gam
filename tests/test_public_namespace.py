@@ -21,7 +21,7 @@ import gamfit
 TOP_LEVEL = {
     "CtnStage1",
     "EventHistoryModel",
-    "JointEventModel",
+    "EventHistoryPredictor",
     "Model",
     "MultinomialModel",
     "ResponseGeometryModel",
@@ -31,9 +31,7 @@ TOP_LEVEL = {
     "competing_risks_cif",
     "fit",
     "fit_event_history",
-    "fit_joint_event_model",
     "load",
-    "load_joint_event_model",
     "loads",
     "validate_formula",
 }
@@ -43,7 +41,6 @@ SUBMODULES = {
     "errors",
     "inference",
     "manifolds",
-    "penalties",
     "reml",
     "response_geometry",
     "results",
@@ -157,3 +154,5 @@ def test_a_plot_without_matplotlib_names_the_extra(monkeypatch: typing.Any) -> N
     model = gamfit.fit({"x": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], "y": [0.1, 0.9, 2.1, 2.9, 4.2, 5.0]}, "y ~ x")
     with pytest.raises(ImportError, match=r"pip install 'gamfit\[plot\]'"):
         model.plot({"x": [0.0, 1.0], "y": [0.0, 1.0]})
+    with pytest.raises(ImportError, match=r"pip install 'gamfit\[plot\]'"):
+        model.plot_terms()

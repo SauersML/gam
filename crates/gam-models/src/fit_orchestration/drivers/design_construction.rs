@@ -277,7 +277,9 @@ fn fit_term_collection_on_realized_design(
                 .zip(&design.penaltyinfo)
                 .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
                 .collect::<Vec<_>>()
-        });
+        })
+        // A scale too small for `f64` is recorded as zero, and no strength is known through it.
+        .filter(|start| start.iter().all(|value| value.is_finite()));
     let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
@@ -3526,25 +3528,21 @@ fn fit_bounded_term_collection_with_design(
                 "bounded coefficient covariance cannot produce standard errors: {err}"
             ))
         })?;
-    // #2903: with lambda selected, `fit_custom_family` minted the first-order
-    // correction `C = A·V_ρ·Aᵀ`, `A = V_cond·U`, `U[:, k] = λ_k S_k θ̂`, on the latent
-    // coefficients from the certified outer rho-Hessian. The user coefficients are
-    // `M·b(θ)`, so `∂β_user/∂ρ = M·J·∂θ̂/∂ρ` and C reaches user scale through the
-    // conditional covariance's own congruence. It carries no dispersion factor,
-    // because `∂θ̂/∂ρ` has none. A fit that selects no lambda has `Vp = Vb`
-    // exactly; a penalized fit whose correction was refused keeps the typed absence.
-    let smoothing_corrected = match (
-        fit.smoothing_correction(),
-        fit.smoothing_correction_method(),
-    ) {
-        (Some(latent_correction), Some(method)) => Some((
-            bounded_latent_bilinear_to_user(latent_correction, &jac_diag, &conditioning)?,
-            method,
-        )),
-        _ => None,
+    // #2903: with lambda selected, `fit_custom_family` minted the correction `C` on the
+    // latent coefficients from the certified outer rho-Hessian, and the first-order one
+    // beside it. The user coefficients are `M·b(θ)`, so both reach user scale through the
+    // conditional covariance's own congruence. They carry no dispersion factor: the latent
+    // fit ran at the dispersion. A fit that selects no lambda has `Vp = Vb` exactly; a
+    // penalized fit whose correction was refused keeps the typed absence.
+    let to_user = |latent: Option<&Array2<f64>>| {
+        latent
+            .map(|latent| bounded_latent_bilinear_to_user(latent, &jac_diag, &conditioning))
+            .transpose()
     };
-    let covariance_corrected = match (smoothing_corrected.as_ref(), beta_covariance.as_ref()) {
-        (Some((correction, _)), Some(v_cond)) => Some(v_cond + correction),
+    let smoothing_correction = to_user(fit.smoothing_correction())?;
+    let smoothing_correction_first_order = to_user(fit.smoothing_correction_first_order())?;
+    let covariance_corrected = match (smoothing_correction.as_ref(), beta_covariance.as_ref()) {
+        (Some(correction), Some(v_cond)) => Some(v_cond + correction),
         (None, Some(v_cond)) if fit_penalties.is_empty() => Some(v_cond.clone()),
         _ => None,
     };
@@ -3585,20 +3583,11 @@ fn fit_bounded_term_collection_with_design(
                 penalty_block_trace,
                 edf_rank_bound: Vec::new(),
                 edf_total,
-                // This lane publishes only the first-order correction, so its
-                // retained first-order pair is its primary pair.
-                smoothing_correction: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
-                smoothing_correction_first_order: smoothing_corrected
-                    .as_ref()
-                    .map(|(correction, _)| correction.clone()),
-                smoothing_correction_method_first_order: smoothing_corrected
-                    .as_ref()
-                    .map(|(_, method)| *method),
+                smoothing_correction,
+                smoothing_correction_method: fit.smoothing_correction_method(),
+                smoothing_correction_first_order,
+                smoothing_correction_method_first_order: fit
+                    .smoothing_correction_method_first_order(),
                 smoothing_correction_absence,
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
@@ -3639,7 +3628,6 @@ fn fit_bounded_term_collection_with_design(
                 reml_score: fit_objective,
                 stable_penalty_term: penalty_term,
                 penalized_objective: fit_objective,
-                used_device: false,
                 outer_iterations: fit.outer_iterations,
                 // Sealed result ⇒ outer convergence was certified at assembly.
                 outer_converged: true,
@@ -5167,6 +5155,81 @@ mod refit_seed_2902_tests {
         assert!(design <= 1e-9, "the shipped spec replays another design: {design:.3e}");
         assert!(predicted <= 1e-9, "a training row is not predicted as fitted: {predicted:.3e}");
         assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
+    }
+
+    /// Far below the distance of its centers a Matérn smooth records the scales of its tension
+    /// and its third-order penalty as zero. A refit then starts where a first fit does, and not
+    /// at a start with `NaN` in it.
+    #[test]
+    fn a_refit_carries_no_start_through_a_scale_recorded_as_zero() {
+        let sites = ndarray::array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [1.4, 1.5], [2.2, 0.4]];
+        let n = 60;
+        let data = Array2::from_shape_fn((n, 2), |(row, axis)| sites[[row % 5, axis]]);
+        let y = Array1::from_shape_fn(n, |row| (row % 5) as f64 + 0.1 * (row as f64).sin());
+        let (weights, offset) = (Array1::<f64>::ones(n), Array1::<f64>::zeros(n));
+        let spec = TermCollectionSpec {
+            linear_terms: vec![],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0, 1],
+                    spec: gam_terms::basis::MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: gam_terms::basis::CenterStrategy::UserProvided(sites),
+                        length_scale: gam_terms::basis::MaternLengthScale::fixed(1e-6),
+                        nu: gam_terms::basis::MaternNu::FiveHalves,
+                        include_intercept: false,
+                        double_penalty: false,
+                        identifiability: gam_terms::basis::MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+                joint_null_rotation: None,
+            }],
+            level: Default::default(),
+        };
+        let design = build_term_collection_design(data.view(), &spec).expect("a Matérn design");
+        let strengths: Vec<f64> = design
+            .penaltyinfo
+            .iter()
+            .map(|block| 1.0 - block.penalty.normalization_scale.ln())
+            .collect();
+        assert!(strengths.contains(&f64::INFINITY), "a scale must be zero here: {strengths:?}");
+        let start_of = |start_log_strengths: Option<Vec<f64>>| {
+            let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
+            let sink = Arc::clone(&seen);
+            observe_next_outer_seed(
+                0,
+                Box::new(
+                    move |probe: &mut dyn OuterSeedProbe| -> Result<(), EstimationError> {
+                        *sink.lock().expect("the observer sink lock is not poisoned") = Some(probe.layout().clone());
+                        Ok(())
+                    },
+                ),
+            );
+            let fitted = fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                weights.view(),
+                offset.view(),
+                &spec,
+                LikelihoodSpec::new(
+                    ResponseFamily::Gaussian,
+                    InverseLink::Standard(StandardLink::Identity),
+                ),
+                &FitOptions { start_log_strengths, ..FitOptions::default() },
+            );
+            let layout = seen
+                .lock().expect("the observer sink lock is not poisoned")
+                .take()
+                .expect("the outer search entered a seed");
+            (layout.seed.to_vec(), fitted.is_ok())
+        };
+        assert_eq!(start_of(Some(strengths)), start_of(None));
     }
 
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at

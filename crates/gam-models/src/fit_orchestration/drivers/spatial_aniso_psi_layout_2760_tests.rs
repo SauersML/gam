@@ -18,7 +18,7 @@ mod spatial_aniso_psi_layout_2760_tests {
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;
     use gam_terms::basis::{
         DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OneDimensionalBoundary,
-        SpatialIdentifiability, duchon_max_active_operator_derivative_order, resolve_duchon_orders,
+        SpatialIdentifiability,
     };
     use gam_terms::smooth::spatial_term_uses_per_axis_psi;
     use ndarray::{Array1, Array2};
@@ -38,13 +38,6 @@ mod spatial_aniso_psi_layout_2760_tests {
     }
 
     fn aniso_duchon_spec() -> TermCollectionSpec {
-        let operator_penalties = DuchonOperatorPenaltySpec::default();
-        let (nullspace_order, power) = resolve_duchon_orders(
-            AXES,
-            DuchonNullspaceOrder::Linear,
-            duchon_max_active_operator_derivative_order(&operator_penalties),
-            Some(1.0),
-        );
         TermCollectionSpec {
             linear_terms: vec![],
             random_effect_terms: vec![],
@@ -58,12 +51,14 @@ mod spatial_aniso_psi_layout_2760_tests {
                         center_strategy: CenterStrategy::FarthestPoint { num_centers: 24 },
                         periodic: None,
                         length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                        power: power as f64,
-                        nullspace_order,
+                        // The smallest power whose kernel has the first derivatives that the
+                        // default penalties need: 2·(2 + power) > AXES + 1.
+                        power: 2.0,
+                        nullspace_order: DuchonNullspaceOrder::Linear,
                         identifiability: SpatialIdentifiability::default(),
                         // The `--scale-dimensions` request: one log-scale per axis.
                         aniso_log_scales: Some(vec![0.0; AXES]),
-                        operator_penalties,
+                        operator_penalties: DuchonOperatorPenaltySpec::default(),
                         boundary: OneDimensionalBoundary::Open,
                     },
                     input_scale: None,

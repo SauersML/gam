@@ -27,9 +27,10 @@ const RESOLVABLE_CURVATURE: f64 = -1.0e-4;
 const ALPHA_MAX: f64 = 1.0;
 
 /// `V(θ) = ½|θ|²`, refusing every evaluation off the checkpoint and counting every
-/// evaluation it was asked for.
+/// evaluation it was asked for. Its Hessian claims `claimed` along the first axis.
 #[derive(Default)]
 struct RefusingCriterion {
+    claimed: Option<f64>,
     evaluations: usize,
     refused_trials: usize,
 }
@@ -67,7 +68,9 @@ impl OuterObjective for RefusingCriterion {
         Ok(OuterEval {
             cost: self.value(theta)?,
             gradient: theta.clone(),
-            hessian: HessianValue::Unavailable,
+            hessian: self.claimed.map_or(HessianValue::Unavailable, |claimed| {
+                HessianValue::Dense(array![[claimed, 0.0], [0.0, 1.0]])
+            }),
             inner_beta_hint: None,
         })
     }
@@ -199,6 +202,27 @@ fn an_unresolvable_claim_is_decided_with_no_trial_evaluated_3036() {
         objective.evaluations, 0,
         "resolvability is decided before any trial, so nothing may be evaluated"
     );
+}
+
+/// Nothing is tried for such a claim, so nothing has to be restored either: the certificate
+/// takes as many evaluations as at the same point without a negative curvature.
+#[test]
+fn an_unresolvable_claim_costs_the_certificate_no_evaluation_3036() {
+    let evaluations = |claimed: f64| {
+        let mut objective = RefusingCriterion {
+            claimed: Some(claimed),
+            ..RefusingCriterion::default()
+        };
+        let audited = audit_stationary_point(&mut objective, Array1::zeros(2), 1000, 10, "#3036")
+            .expect("the point is stationary and the claim cannot refuse it");
+        let certificate = audited.criterion_certificate.expect("a certified point has one");
+        (certificate.curvature, objective.evaluations)
+    };
+    let (withdrawn, with_claim) = evaluations(UNRESOLVABLE_CURVATURE);
+    assert_eq!(withdrawn, CurvatureEvidence::CriterionUnresolvable);
+    let (measured, without_claim) = evaluations(-UNRESOLVABLE_CURVATURE);
+    assert_eq!(measured, CurvatureEvidence::Measured { psd: true });
+    assert_eq!(with_claim, without_claim);
 }
 
 /// The rule decides only resolvability. A resolvable claim whose trials cannot be evaluated

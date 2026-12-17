@@ -1087,6 +1087,15 @@ pub(crate) fn reml_laml_evaluate(
         None
     };
 
+    // `tr(G_ε·C[v_k])` of the family's curvature correction, from the batch above where it was formed.
+    let rho_correction_trace = |idx: usize| {
+        rho_operator_correction_traces
+            .as_ref()
+            .and_then(|traces| traces[idx])
+            .or_else(|| rho_corrections[idx].as_ref().map(|c| c.trace_logdet(hop)))
+            .unwrap_or(0.0)
+    };
+
     // Cancellation-free fused logdet gradient for singleton penalty blocks (a2).
     //
     // On the exact-dense-spectral path the ρ_k-gradient of `½·log|H|` subtracts
@@ -1139,17 +1148,16 @@ pub(crate) fn reml_laml_evaluate(
                 // case: overlapping / coalesced / full-span-ridge penalties). The
                 // integer-rank singletons keep the cheaper block-indicator /
                 // range-projector fusions and never pay this extra
-                // eigendecomposition. `from_assembled` matches the tolerance of the
-                // penalty-logdet cost path (both eigendecompose the same `S_λ`), so
-                // the reconstructed weight sum reproduces `det1[k]` — the runtime
-                // gate below trusts the fused value only when it does.
+                // eigendecomposition. The cost takes its spectrum from the penalties'
+                // scaled roots. The assembled `S_λ` loses weak modes beside a large
+                // `λ`, and the gate below refuses the fused value then.
                 let p = ds.dim();
                 let penalty_supports: Vec<Vec<bool>> = (0..k)
                     .map(|idx| penalty_column_support(&solution.penalty_coords[idx], p))
                     .collect();
                 let any_fractional =
                     (0..k).any(|idx| penalty_supports_overlap(&penalty_supports, idx));
-                let joint_whitening: Option<(Array2<f64>, f64)> = if any_fractional {
+                let joint_whitening: Option<Array2<f64>> = if any_fractional {
                     let mut s_lambda = Array2::<f64>::zeros((p, p));
                     for l in 0..k {
                         let (block, start, end) =
@@ -1161,13 +1169,7 @@ pub(crate) fn reml_laml_evaluate(
                         s_lambda, None,
                     )
                     .ok()
-                    // The condition number of the spectrum this whitening kept is
-                    // what the two routes' agreement below is denominated in, so it
-                    // travels with the factor.
-                    .map(|pld| {
-                        let condition = pld.retained_spectral_condition();
-                        (pld.w_factor, condition)
-                    })
+                    .map(|pld| pld.w_factor)
                 } else {
                     None
                 };
@@ -1180,13 +1182,7 @@ pub(crate) fn reml_laml_evaluate(
                         // The family curvature correction C[v_k] has no paired det
                         // term; add its logdet trace back so the fused value equals
                         // `tr(G_ε·(λ_k S_k + C)) − det1[k]`.
-                        // Reuses the batched `tr(G_ε·C_k)` when it was formed
-                        // above rather than tracing each correction a second time.
-                        let correction_trace = rho_operator_correction_traces
-                            .as_ref()
-                            .and_then(|traces| traces[idx])
-                            .or_else(|| rho_corrections[idx].as_ref().map(|c| c.trace_logdet(hop)))
-                            .unwrap_or(0.0);
+                        let correction_trace = rho_correction_trace(idx);
                         // Integer det derivative ⇒ PROPORTIONAL SINGLETON block
                         // (`log|λ_k S_k|₊ = rank·ρ_k + const`), det term is exactly
                         // `−rank`: fuse against the block-coordinate identity
@@ -1267,7 +1263,7 @@ pub(crate) fn reml_laml_evaluate(
                         // cost's `det1[k]` — the runtime self-consistency gate that
                         // keeps this off any lane whose `det1` is not this exact
                         // joint quantity (e.g. a not-yet-cutover per-block seam).
-                        let (ws, whitening_condition) = joint_whitening.as_ref()?;
+                        let ws = joint_whitening.as_ref()?;
                         let (fused, weight_sum) = ds.fused_logdet_gradient_weighted_block(
                             idx,
                             &s_block,
@@ -1276,21 +1272,17 @@ pub(crate) fn reml_laml_evaluate(
                             curvature_lambdas[idx],
                             ws,
                         );
-                        // Both numbers are `λ_k·tr(S_λ⁺ S_k)`: one from the cost's
-                        // eigendecomposition of `S_λ`, one from this whitening's.
-                        // Two backward-stable decompositions of the same matrix
-                        // place its spectrum within `p·ε·‖S_λ‖₂` of each other, and
-                        // the pseudo-inverse turns that into a relative `p·ε·κ` on
-                        // the trace, `κ` the retained spectrum's condition number;
-                        // on top of that each sum is a `p`-term accumulation of
-                        // non-negative weights. Outside that the two routes are not
-                        // computing the same quantity, which is what this gate is
-                        // for, and the fused value is refused.
-                        let agreement_band =
-                            gam_linalg::roundoff::accumulation_band(
-                                p,
-                                weight_sum.abs() + det1_k.abs(),
-                            ) + p as f64 * f64::EPSILON * whitening_condition * det1_k.abs();
+                        // Both numbers are `λ_k·tr(S_λ⁺ S_k)`, summed over `p²`
+                        // products, and the fused value is off by their difference.
+                        // `trace − det1[k]` is off by the rounding of those sums only.
+                        // So the fused value counts where the two agree to that
+                        // rounding. A band that grew with the condition of `S_λ`
+                        // accepted a whitening that had lost a whole mode, which put
+                        // ½ on the gradient.
+                        let agreement_band = gam_linalg::roundoff::accumulation_band(
+                            p * p,
+                            weight_sum.abs() + det1_k.abs(),
+                        );
                         if !((weight_sum - det1_k).abs() <= agreement_band) {
                             return None;
                         }
@@ -1376,6 +1368,13 @@ pub(crate) fn reml_laml_evaluate(
                     0.0
                 } else if let Some(ref projected_traces) = projected_trace_values {
                     projected_traces[idx]
+                } else if let Some(terms) = hop
+                    .as_exact_dense_spectral()
+                    .and_then(|ds| ds.root_penalty_mode_terms(idx, curvature_lambdas[idx]))
+                {
+                    // The eigenvectors' own error, times √λ over the mode's size, would enter
+                    // the trace below (#2959 D2).
+                    terms.sum() + rho_correction_trace(idx)
                 } else if let Some(ref exact_traces) = exact_dense_trace_values {
                     exact_traces[idx]
                 } else if let Some(kernel) = solution.penalty_subspace_trace.as_ref() {

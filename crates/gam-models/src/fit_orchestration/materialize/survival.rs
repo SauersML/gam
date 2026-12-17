@@ -421,7 +421,6 @@ pub(crate) fn materialize_survival<'a>(
         survival_mode,
         &age_entry,
         &age_exit,
-        config.survival_time_anchor,
     )?;
     let exact_derivative_guard = survival_derivative_guard_for_likelihood(survival_mode);
 
@@ -519,12 +518,11 @@ pub(crate) fn materialize_survival<'a>(
     // inverse link, as `link` does; both are read, and a `link` argument that
     // names a different link from the formula's is refused by name. A fit
     // without a link takes its inverse link from the residual law. The link
-    // choice (strict or flexible) is the resolver's reading of all three
-    // spellings, so a `flexible(...)` in the `link` argument beside the
-    // formula's `link(...)`, or `flexible_link=True`, is read (gam#3298).
+    // choice (strict or flexible) is the resolver's reading of both spellings,
+    // so a `flexible(...)` in the `link` argument beside the formula's
+    // `link(...)` is read (gam#3298).
     let formula_link = parsed.linkspec.as_ref();
-    let resolved_link_choice =
-        resolve_link_spellings(formula_link, config.link.as_deref(), config.flexible_link)?;
+    let resolved_link_choice = resolve_link_spellings(formula_link, config.link.as_deref())?;
     let link_name = formula_link
         .map(|spec| spec.link.as_str())
         .or(config.link.as_deref());
@@ -542,9 +540,9 @@ pub(crate) fn materialize_survival<'a>(
         },
     )?;
     // `loglog` and `cauchit` are single-component mixtures, not link choices a
-    // link deviation can flex, so a request to flex one, by `flexible_link` or
-    // by `flexible(...)`, is refused here rather than dropped or refused only
-    // after the location-scale fit has run (gam#3298).
+    // link deviation can flex, so `flexible(...)` of one is refused here rather
+    // than dropped or refused only after the location-scale fit has run
+    // (gam#3298).
     let link_choice = match resolved_link_choice {
         Some(choice)
             if choice.mixture_components.is_none()
@@ -554,8 +552,8 @@ pub(crate) fn materialize_survival<'a>(
                 return Err(WorkflowError::InvalidConfig {
                     reason: format!(
                         "a survival {} link is a single-component mixture, not a link a link \
-                         deviation can flex, so flexible(...) and flexible_link=True are refused \
-                         for it; use the plain {} link",
+                         deviation can flex, so flexible(...) is refused for it; use the plain \
+                         {} link",
                         choice.link.name(),
                         choice.link.name()
                     ),
@@ -639,7 +637,8 @@ pub(crate) fn materialize_survival<'a>(
         SurvivalCovariateTermBlockTemplate::Static
     };
     let log_sigmaspec = if let Some(noise) = config.noise_formula.as_deref() {
-        let mut noise_parsed = parse_formula(&format!("{} ~ {noise}", parsed.response))?;
+        let (_, mut noise_parsed) =
+            parse_matching_auxiliary_formula(noise, &parsed.response, "noise_formula")?;
         apply_secondary_predictor_basis_parsimony(&mut noise_parsed.terms, data.values.nrows());
         // Use the same aliased col_map as the main termspec — survival
         // marginal-slope reserves `z` as a placeholder for `--z-column`,
@@ -704,7 +703,6 @@ pub(crate) fn materialize_survival<'a>(
         let (base_link, link_choice) = super::marginal_slope::resolve_marginal_slope_link(
             parsed.linkspec.as_ref(),
             config.link.as_deref(),
-            config.flexible_link,
             "survival marginal-slope",
         )?;
         // A flexible link, however it was asked for, is the main formula's default link
@@ -1028,7 +1026,6 @@ pub(crate) fn materialize_survival<'a>(
                 link_dev: marginal_slope_link_dev.clone(),
                 latent_z_policy: config.marginal_slope_latent_policy(),
                 declared_latent_law: config.declared_latent_law_grid()?,
-                score_influence_jacobian: None,
             },
             options: blockwise_fit_options(config),
             kappa_options: config.spatial_optimization.clone(),
@@ -1346,7 +1343,7 @@ mod survival_only_setting_routing_tests {
             (
                 "time_basis is read only",
                 FitConfig {
-                    time_basis: "bspline".to_string(),
+                    time_basis: "linear".to_string(),
                     ..FitConfig::default()
                 },
             ),

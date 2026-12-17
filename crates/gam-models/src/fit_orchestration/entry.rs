@@ -60,9 +60,9 @@ pub fn canonical_standard_fit_options(
         // works for every family (the `COV_MAX_P` diagonal fallback caps cost).
         compute_inference: true,
         // The count for the loops that still take one: the negative-binomial
-        // alternation, the expectile LAWS iterations, the bounded-effect
-        // custom-family search and the latent-coordinate joint search. Each
-        // refuses with a typed error when it runs out without its certificate.
+        // alternation, the expectile LAWS iterations and the bounded-effect
+        // custom-family search. Each refuses with a typed error when it runs out
+        // without its certificate.
         // The standard REML/LAML search takes no count (#2817).
         max_iter: 200,
         // Outer REML/LAML smoothing-selection tolerance. `1e-10` (effective
@@ -79,6 +79,7 @@ pub fn canonical_standard_fit_options(
         // no formula fit consults ambient process state.
         persistent_warm_start_store: config.persistent_warm_start_store.clone(),
         start_log_strengths: None,
+        preliminary: false,
     }
 }
 
@@ -1561,7 +1562,6 @@ fn deterministic_gaussian_standard_fit(
             // finite smoothing-coordinate proxies stored for serialization.
             stable_penalty_term: penalty_quadratic,
             penalized_objective: None,
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -1604,7 +1604,6 @@ fn deterministic_gaussian_standard_fit(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        wiggle_saved_index_shift: None,
     }))
 }
 
@@ -1788,6 +1787,59 @@ fn exact_gaussian_coefficients(
     Some(beta)
 }
 
+/// Whether some row lies so far from the least-squares fit that no exact fit
+/// exists. It reads the design in chunks of rows, and noise shows in the first.
+///
+/// `false` decides nothing: [`exact_gaussian_coefficients`] does. So a row counts
+/// only when the rounding of the solve cannot explain it. The certified solve
+/// needs `κ(X)² ≲ 1/ε`, and the error it leaves in a fitted value is at most about
+/// `ε·κ(X)·‖W^{1/2}X‖·‖β‖/√w ≤ √ε·‖W^{1/2}X‖·‖β‖/√w`.
+fn a_row_refutes_an_exact_fit(
+    design: &gam_linalg::matrix::DesignMatrix,
+    adjusted_response: &Array1<f64>,
+    weights: &Array1<f64>,
+) -> bool {
+    let Ok(gram) = design.diag_xtw_x(weights) else {
+        return false;
+    };
+    let Ok(rhs) = design.compute_xtwy(weights, adjusted_response) else {
+        return false;
+    };
+    let Ok(solution) = gam_linalg::utils::certified_symmetric_solve(
+        &gram,
+        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+        &rhs,
+        "Gaussian normal equations before the exact-fit test",
+    ) else {
+        return false;
+    };
+    let beta = solution.into_solution();
+    let (n, p) = (design.nrows(), design.ncols());
+    let gamma = gam_linalg::roundoff::accumulation_growth(p + 1);
+    let solve_error = (f64::EPSILON * gram.diag().sum() * beta.dot(&beta)).sqrt();
+    let chunk = gam_linalg::utils::row_chunk_for_byte_budget(n, p);
+    for start in (0..n).step_by(chunk) {
+        let Ok(rows) = design.try_row_chunk(start..(start + chunk).min(n)) else {
+            return false;
+        };
+        for (row, x) in (start..).zip(rows.rows()) {
+            let (y, weight) = (adjusted_response[row], weights[row]);
+            if weight == 0.0 {
+                continue;
+            }
+            let (mut fitted, mut operands) = (0.0, y.abs());
+            for (&value, &coefficient) in x.iter().zip(&beta) {
+                fitted += value * coefficient;
+                operands += (value * coefficient).abs();
+            }
+            if (y - fitted).abs() > gamma * operands + solve_error / weight.sqrt() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod exact_gaussian_boundary_tests {
     use super::exact_gaussian_coefficients;
@@ -1843,16 +1895,42 @@ mod exact_gaussian_boundary_design_reuse_tests {
     }
 
     fn standard_request<'a>(data: &'a Dataset) -> StandardFitRequest<'a> {
+        request_for("y ~ te(x0, x1)", data)
+    }
+
+    fn request_for<'a>(formula: &str, data: &'a Dataset) -> StandardFitRequest<'a> {
         let config = FitConfig {
             family: Some("gaussian".to_string()),
             ..FitConfig::default()
         };
-        match materialize("y ~ te(x0, x1)", data, &config)
+        match materialize(formula, data, &config)
             .expect("materialize")
             .request
         {
             FitRequest::Standard(request) => request,
-            _ => panic!("a Gaussian te() formula materializes a standard request"),
+            _ => panic!("a Gaussian formula materializes a standard request"),
+        }
+    }
+
+    /// Noise is seen in the rows, so the design of two smooths stays in blocks. A
+    /// line in the same covariates passes the row test and still reaches the
+    /// boundary.
+    #[test]
+    fn only_an_exact_response_makes_a_dense_copy_of_the_design() {
+        let mut data = noisy_surface();
+        let formula = "y ~ s(x0) + s(x1)";
+        match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
+            ExactGaussianVerdict::Interior(design) => assert!(design.design.as_dense().is_none()),
+            _ => panic!("a noisy response has no exact fit"),
+        }
+        for mut row in data.values.rows_mut() {
+            row[2] = 1.5 - 2.0 * row[0] + 0.25 * row[1];
+        }
+        match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
+            ExactGaussianVerdict::Boundary(boundary) => {
+                assert!(boundary.design.design.as_dense().is_some());
+            }
+            _ => panic!("a line is an exact fit of two smooths"),
         }
     }
 
@@ -2036,7 +2114,6 @@ fn exact_gaussian_boundary(
         || !request.spec.random_effect_terms.is_empty()
         || request.options.linear_constraints.is_some()
         || request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.penalty_block_gamma_priors.is_empty()
         || request.spec.linear_terms.iter().any(|term| {
             !matches!(
@@ -2065,6 +2142,12 @@ fn exact_gaussian_boundary(
             .weights
             .iter()
             .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        return Ok(ExactGaussianVerdict::Interior(design));
+    }
+    // The design keeps a dense copy once it has one, as long as the fit itself.
+    if design.design.as_dense().is_none()
+        && a_row_refutes_an_exact_fit(&design.design, &adjusted_response, request.weights.as_ref())
     {
         return Ok(ExactGaussianVerdict::Interior(design));
     }
@@ -2449,10 +2532,10 @@ pub(crate) fn fit_materialized_standard_with_notes(
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
 ///
 /// Every open adaptive term proposes the next level of its NESTED refinement
-/// chain ([`gam_terms::smooth::refined_adaptive_resolution`]). There is no
-/// trigger threshold: neither an EDF-saturation margin nor a lack-of-fit
-/// statistic decides whether to try. The refit's REML/LAML evidence decides
-/// whether to keep it, and only through a comparison that is valid:
+/// chain ([`gam_terms::smooth::refined_adaptive_resolution`]). A refit costs as
+/// much as the fit in hand or more, so one is made only when that fit gives a
+/// reason for it ([`wants_refinement`]). The refit's REML/LAML evidence decides
+/// whether to keep the level, and only through a comparison that is valid:
 ///
 /// * the two bases are nested with the same unpenalized null space and the
 ///   same penalty order (checked on the realized, frozen knots and centers,
@@ -2465,15 +2548,16 @@ pub(crate) fn fit_materialized_standard_with_notes(
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
-///   for: this loop proposes every level unconditionally, so a refusal there is
-///   the outcome of an experiment the engine chose to run.
+///   for: a refusal there is the outcome of an experiment the engine chose to
+///   run.
 ///
 /// The refinements are tried jointly for the terms that fit the residual rank
 /// together, then alone in formula order. A tensor smooth has several
-/// ([`growth_directions`]) and joins no other term. A term none of whose
-/// refinements is certified better or converges, or one of whose realized
-/// refinements is not nested, is closed and never proposed again, so the loop
-/// terminates.
+/// ([`growth_directions`]) and joins no other term. A joint refit is made when
+/// one of its terms has a reason to grow, for growth of one can show what
+/// another is short of. A term none of whose refinements is certified better or
+/// converges, or one of whose realized refinements is not nested, is closed and
+/// never proposed again, so the loop terminates.
 fn finish_adaptive_spatial_fit(
     formula: &str,
     data: &Dataset,
@@ -2534,12 +2618,8 @@ fn finish_adaptive_spatial_fit(
             {
                 continue;
             }
-            if let [single] = attempt.as_slice()
-                && single.splits_several_margins()
-                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
-            {
-                log_refinements(&attempt, "not tried, the residuals show nothing");
-                open[single.term_index] = false;
+            if !attempt.iter().any(|refinement| refinement.wanted) {
+                log_refinements(&attempt, "not tried, this fit gives no reason to");
                 continue;
             }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
@@ -2548,9 +2628,8 @@ fn finish_adaptive_spatial_fit(
             // the absence of evidence that the larger basis is better. It used
             // to be the one outcome that discarded the incumbent — a converged,
             // certified fit was thrown away because a refinement this loop
-            // proposes UNCONDITIONALLY refused, and the refusal reported the
-            // caller's own model as under-resolved although nothing had
-            // measured it so (#4529). It now closes the attempt on the same
+            // proposes refused, and the refusal reported the caller's own model
+            // as under-resolved (#4529). It now closes the attempt on the same
             // rule as a non-improving refit, records why, and leaves the
             // incumbent standing. Only a refit that breaks the loop's own
             // invariant — a different estimator representation for the same
@@ -2614,15 +2693,88 @@ fn finish_adaptive_spatial_fit(
     }
 }
 
-/// Whether the residuals of a fit show, or were not tested for, structure that
-/// the basis of `term` cannot represent.
-fn may_lack_fit(
-    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+/// Whether the converged `result` itself gives a reason to refit smooth `term`
+/// at `proposed`.
+///
+/// For a one-dimensional B-spline the evidence at both sizes is read from the
+/// working model, the other terms held where the fit left them
+/// ([`gam_terms::smooth::needed_internal_knots`]). For a tensor smooth the
+/// residuals have to follow the columns that `proposed` adds. A term that
+/// neither question covers is always worth a refit, and so is one whose larger
+/// basis cannot be built: the refit then says why and `result` stands. None is
+/// worth one where `result` meets the data already
+/// ([`gam_terms::smooth::WorkingData::is_met_by`]).
+fn wants_refinement(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
 ) -> bool {
-    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
-    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
-    !tested || lacking.any(|row| row.term_idx == term)
+    let Some(mode) = result.fit.artifacts.pirls.as_ref() else {
+        return true;
+    };
+    let columns = result.design.column_layout().smooth_ranges[term].1.clone();
+    let mut own = Array1::<f64>::zeros(result.fit.beta.len());
+    own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
+    let missed = &mode.solveworking_response - &mode.final_eta;
+    let response = result.design.design.apply(&own) + &missed;
+    let working = gam_terms::smooth::WorkingData {
+        response: response.view(),
+        weights: mode.solveweights.view(),
+        // An estimated scale still holds the signal that this basis is too small for, so
+        // every size profiles its own. The weights' own estimate is a constant factor.
+        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
+    };
+    if working.is_met_by((&missed * &missed).dot(&mode.solveweights)) {
+        return false;
+    }
+    let next = match proposed {
+        AdaptiveResolution::InternalKnots(next) => *next,
+        AdaptiveResolution::TensorIntervals(_) => {
+            let Some(finer) = finer_design(result, basis, term, data, proposed) else {
+                return true;
+            };
+            let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+                &result.design.design,
+                &finer.design,
+                &result.fit,
+            );
+            let level = crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL;
+            return p_value.is_none_or(|p_value| p_value < level);
+        }
+        AdaptiveResolution::Centers(_)
+        | AdaptiveResolution::PeriodicBasis(_)
+        | AdaptiveResolution::HarmonicDegree(_) => return true,
+    };
+    let needed =
+        gam_terms::smooth::needed_internal_knots(basis, data.values.view(), next, &working);
+    !matches!(needed, Ok(Some(needed)) if needed != next)
+}
+
+/// Smooth `term` alone, built at the size `proposed`, or `None` where that fails.
+fn finer_design(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    term: usize,
+    data: &Dataset,
+    proposed: &AdaptiveResolution,
+) -> Option<TermCollectionDesign> {
+    let values = data.values.view();
+    let mut basis = basis.clone();
+    gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, proposed, proposed).ok()?;
+    let finer = TermCollectionSpec {
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
+            basis,
+            joint_null_rotation: None,
+            frozen_parametric_residualization: None,
+            ..result.resolvedspec.smooth_terms[term].clone()
+        }],
+        level: result.resolvedspec.level.clone(),
+    };
+    build_term_collection_design(values, &finer).ok()
 }
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
@@ -2840,18 +2992,9 @@ struct AdaptiveRefinement {
     only: bool,
     /// Whether the term's other refinements of `current` come before this one.
     last: bool,
-}
-
-impl AdaptiveRefinement {
-    fn splits_several_margins(&self) -> bool {
-        let resolutions = (&self.current, &self.proposed);
-        let (AdaptiveResolution::TensorIntervals(from), AdaptiveResolution::TensorIntervals(to)) =
-            resolutions
-        else {
-            return false;
-        };
-        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
-    }
+    /// Whether the fit at `current` gives a reason to try this one
+    /// ([`wants_refinement`]).
+    wanted: bool,
 }
 
 /// The supports the next level of a term is looked for in, in their order.
@@ -2861,8 +3004,7 @@ impl AdaptiveRefinement {
 /// So each margin is split alone first, the finest one before the others, since
 /// it is the one the data have asked for so far. All margins together come last,
 /// for a ridge across the covariates, which no margin shows alone. That is the
-/// largest refit of all and usually declined, so it is made only when the
-/// residuals show such structure ([`may_lack_fit`]).
+/// largest refit of all and usually declined.
 fn growth_directions(
     current: &AdaptiveResolution,
     support: AdaptiveResolution,
@@ -2996,16 +3138,18 @@ fn adaptive_refinements(
         }
         open[term_index] = !levels.is_empty();
         let count = levels.len();
-        let numbered = levels.into_iter().enumerate();
-        refinements.extend(numbered.map(|(i, (proposed, added_width))| AdaptiveRefinement {
-            term_index,
-            term_name: term_name.clone(),
-            current: current.clone(),
-            proposed,
-            added_width,
-            only: count == 1,
-            last: i + 1 == count,
-        }));
+        for (i, (proposed, added_width)) in levels.into_iter().enumerate() {
+            refinements.push(AdaptiveRefinement {
+                term_index,
+                term_name: term_name.clone(),
+                current: current.clone(),
+                wanted: wants_refinement(result, basis, term_index, data, &proposed),
+                proposed,
+                added_width,
+                only: count == 1,
+                last: i + 1 == count,
+            });
+        }
     }
     Ok(refinements)
 }
@@ -3013,10 +3157,12 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, OuterCriterionCertificate,
-        OuterStationarityCertificate, chain_proposal, criterion_bounds, growth_directions,
-        joint_refinement_prefix,
+        AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
+        OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
+        fit_from_formula_once_with_notes, growth_directions, joint_refinement_prefix,
+        standard_result,
     };
+    use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
 
     fn width(resolution: &AdaptiveResolution) -> usize {
@@ -3037,7 +3183,71 @@ mod adaptive_spatial_resolution_tests {
             added_width,
             only: true,
             last: true,
+            wanted: true,
         }
+    }
+
+    /// Which refinements a fit of 1,500 rows of `surface` with `noise` at the size
+    /// `start` gives a reason for, in the order they would be tried.
+    fn wanted(
+        formula: &str,
+        start: Option<AdaptiveResolution>,
+        noise: fn(i32) -> f64,
+        surface: fn(f64, f64) -> f64,
+    ) -> Vec<bool> {
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let z = (0.618_033_988_749_895 * f64::from(i)).fract();
+            StringRecord::from([surface(x, z) + noise(i), x, z].map(|v| v.to_string()).to_vec())
+        });
+        let headers = ["y", "x", "z"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the surface");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            adaptive_resolution: Some(vec![start]),
+            ..FitConfig::default()
+        };
+        let outcome = fit_from_formula_once_with_notes(formula, &data, &config);
+        let outcome = outcome.expect("the surface fits");
+        let fit = standard_result(&outcome).expect("a standard fit");
+        let levels = adaptive_refinements(fit, &data, &mut [true]).expect("a matching term list");
+        levels.iter().map(|level| level.wanted).collect()
+    }
+
+    /// A refit costs more than the fit in hand, so a smooth whose basis already
+    /// carries its curve must not ask for one. A curve that turns more often than
+    /// the first basis can follow must.
+    #[test]
+    fn only_a_curve_the_basis_cannot_follow_asks_for_a_refit() {
+        // Faster than any basis compared here can follow.
+        let noise = |i: i32| if i % 2 == 0 { 0.3 } else { -0.3 };
+        assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| 2.0 * x), [false]);
+        assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| (60.0 * x).sin()), [true]);
+        // Without noise a larger basis is better for ever, but no reason to refit.
+        assert_eq!(wanted("y ~ s(x)", None, |_| 0.0, |x, _| (6.0 * x).sin()), [false]);
+        // Both ends are flat.
+        let flat = "y ~ s(x, bc=clamped)";
+        assert_eq!(wanted(flat, None, noise, |_, _| 1.0), [false]);
+        let waves = |x: f64, _: f64| (20.0 * std::f64::consts::PI * x).cos();
+        assert_eq!(wanted(flat, None, noise, waves), [true]);
+    }
+
+    /// The same for a tensor smooth, split by split: a wave along `z` asks for a
+    /// finer margin of `z` and not of `x`. The question has an answer for a wide
+    /// basis too, where a refit takes longest.
+    #[test]
+    fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
+        let noise = |i: i32| {
+            let turns = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            0.3 * (std::f64::consts::TAU * turns).sin()
+        };
+        for start in [None, Some(AdaptiveResolution::TensorIntervals(vec![16, 16]))] {
+            let flat = wanted("y ~ te(x, z)", start, noise, |x, z| x - 0.5 * z);
+            assert_eq!(flat, [false; 3]);
+        }
+        let along_z = wanted("y ~ te(x, z)", None, noise, |x, z| x * (40.0 * z).sin());
+        assert_eq!(along_z[..2], [false, true]);
     }
 
     #[test]
@@ -3233,13 +3443,12 @@ fn fit_materialized_once_with_notes(
     // is a refcount bump too).
     let standard_covariate_frame = match &mat.request {
         FitRequest::Standard(request) => Some(BasisAdequacyInputs {
-            frame: request.data.clone(),
+            frame: request.data,
             y: request.y.clone(),
             prior_weights: request.weights.clone(),
             canonical_family: crate::fit_orchestration::drivers::basis_adequacy_canonical_family(
                 &request.family,
                 request.wiggle.is_some(),
-                request.latent_coord.is_some(),
             ),
         }),
         _ => None,
@@ -3307,11 +3516,6 @@ fn fit_materialized_once_with_notes(
         request => fit_model(request)?,
     };
     inference_notes.advisories.extend(result.advisories());
-    if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
-        inference_notes
-            .advisories
-            .extend(falling_link::falling_link_notes(fit, inputs.prior_weights.view()));
-    }
     Ok(attach_basis_adequacy(
         result,
         standard_covariate_frame,
@@ -3323,7 +3527,7 @@ fn fit_materialized_once_with_notes(
 /// What [`attach_basis_adequacy`] needs from the standard request, kept across
 /// the `fit_model` move.
 struct BasisAdequacyInputs<'a> {
-    frame: StandardFitData<'a>,
+    frame: ArrayView2<'a, f64>,
     y: std::sync::Arc<ndarray::Array1<f64>>,
     prior_weights: std::sync::Arc<ndarray::Array1<f64>>,
     canonical_family: Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily>,
@@ -3782,7 +3986,6 @@ fn fit_expectile_laws(
         wiggle,
         coefficient_groups,
         penalty_block_gamma_priors,
-        latent_coord,
     } = base_request;
     // The materializer already resolved the inner family to Gaussian-identity
     // from `gaussian_config`; assert it so a future materializer change that
@@ -3797,11 +4000,9 @@ fn fit_expectile_laws(
         });
     }
 
-    if wiggle.is_some() || latent_coord.is_some() {
+    if wiggle.is_some() {
         return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support flexible-link wiggle or latent \
-                     coordinates"
-                .to_string(),
+            reason: "expectile regression does not support flexible-link wiggle".to_string(),
         });
     }
 
@@ -3857,7 +4058,6 @@ fn fit_expectile_laws(
             wiggle: None,
             coefficient_groups: coefficient_groups.clone(),
             penalty_block_gamma_priors: penalty_block_gamma_priors.clone(),
-            latent_coord: None,
         };
         let result = fit_standard_model(request).map_err(WorkflowError::from)?;
         // Training-scale fitted mean μ = X·β (identity link, zero-checked
@@ -4271,7 +4471,6 @@ pub fn residual_cascade_structural_signature(
         return None;
     }
     if request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
@@ -4412,23 +4611,18 @@ pub fn residual_cascade_fast_path(
 }
 
 /// Parse a formula, resolve it against a dataset, and produce a ready-to-fit `FitRequest`.
-pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> bool {
+pub fn family_requests_transformation_normal(family: Option<&str>) -> bool {
     family
         .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
         .as_deref()
         == Some("transformation-normal")
 }
 
-/// Refuse `firth=true` on a route whose fit reads no Firth setting.
-///
-/// Only the standard route passes `config.firth` to the solver; the survival,
-/// transformation-normal and location-scale fits run with Firth off. The CLI
-/// refused `--firth` on those routes itself, so `gamfit.fit(..., firth=True)`
-/// and a Rust caller got a fit without Firth instead of the refusal.
-fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
+/// Refuse `firth`, which only the standard fit reads.
+fn refuse_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
     if config.firth {
         return Err(WorkflowError::InvalidConfig {
-            reason: format!("firth is not supported for {model}; that fit reads no Firth setting"),
+            reason: format!("firth is not supported for {model}; that fit does not read it"),
         });
     }
     Ok(())
@@ -4483,32 +4677,18 @@ fn materialize_impl<'a>(
     check_smooths(&parsed, config)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
     let col_map = data.column_map();
-    let family_transformation_normal =
-        family_requests_transformation_normal(config.family.as_deref());
-    let transformation_normal_config;
-    let effective_config = if family_transformation_normal && !config.transformation_normal {
-        // `family="transformation-normal"` is a documented spelling of the CTN
-        // model class, not a Gaussian identity likelihood. Normalize it into the
-        // same orchestration flag used by `transformation_normal=true` before any
-        // dispatch/validation branch can silently treat the request as standard.
-        transformation_normal_config = FitConfig {
-            transformation_normal: true,
-            ..config.clone()
-        };
-        &transformation_normal_config
-    } else {
-        config
-    };
+    // A model class of its own, not a likelihood of the standard fit.
+    let transformation_normal = family_requests_transformation_normal(config.family.as_deref());
 
     let materialized = if let Some((left_col, right_col, event_col)) =
         parse_surv_interval_response(&parsed.response)?
     {
-        if effective_config.transformation_normal {
+        if transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
                 conflict: TransformationNormalConflict::SurvIntervalResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_firth(config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
         // `log[S(L) − S(R)]` interval contribution. Route the left boundary `L`
@@ -4520,7 +4700,7 @@ fn materialize_impl<'a>(
             &parsed,
             data,
             &col_map,
-            effective_config,
+            config,
             None,
             &left_col,
             &event_col,
@@ -4528,13 +4708,13 @@ fn materialize_impl<'a>(
             structural_only,
         )
     } else if let Some((entry_col, exit_col, event_col)) = parse_surv_response(&parsed.response)? {
-        if effective_config.transformation_normal {
+        if transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
                 conflict: TransformationNormalConflict::SurvResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
-        if !effective_config.residual_columns.is_empty() {
+        refuse_firth(config, "survival models")?;
+        if !config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
                 reason: "residual_columns is a Bernoulli marginal-slope block (gam#2924); the \
                          survival marginal-slope family takes it once gam#2923 lands"
@@ -4549,7 +4729,7 @@ fn materialize_impl<'a>(
             &parsed,
             data,
             &col_map,
-            effective_config,
+            config,
             entry_col.as_deref(),
             &exit_col,
             &event_col,
@@ -4572,42 +4752,24 @@ fn materialize_impl<'a>(
         // non-survival branch a non-default value (e.g. "weibull") would be
         // discarded and the fit would silently degrade to an ordinary GAM
         // (#1767). Reject it at the same chokepoint.
-        reject_survival_only_config_for_nonsurvival(effective_config)?;
-        if effective_config.transformation_normal {
-            // Issue #789A: a Bernoulli marginal-slope request with
-            // `transformation_normal=true` used to dispatch as a CTN fit while
-            // retaining marginal-slope controls, leaving the transformation path
-            // in a non-advancing loop. CTN score calibration now uses the
-            // explicit `ctn_stage1` recipe instead, so the legacy boolean is a
-            // hard configuration error for marginal-slope requests.
-            reject_marginal_slope_controls_for_transformation_normal(effective_config)?;
-            if effective_config.noise_formula.is_some() {
+        reject_survival_only_config_for_nonsurvival(config)?;
+        if transformation_normal {
+            reject_marginal_slope_controls_for_transformation_normal(config)?;
+            if config.noise_formula.is_some() {
                 return Err(WorkflowError::TransformationNormalConflict {
                     conflict: TransformationNormalConflict::NoiseFormula,
                 });
             }
-            refuse_unread_firth(effective_config, "the transformation-normal family")?;
-            // The transformation-normal fit has its own likelihood and reads no
-            // other family, so `transformation_normal=true` beside another family
-            // is a conflict, not a family to drop.
-            if let Some(family) = effective_config.family.as_deref()
-                && !family_requests_transformation_normal(Some(family))
-            {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "transformation_normal conflicts with family `{family}`; the \
-                         transformation-normal fit reads no other family"
-                    ),
-                });
-            }
-            materialize_transformation_normal(&parsed, data, &col_map, effective_config)
-        } else if requests_bernoulli_marginal_slope(effective_config) {
-            materialize_bernoulli_marginal_slope(&parsed, data, &col_map, effective_config)
-        } else if effective_config.noise_formula.is_some() {
-            refuse_unread_firth(effective_config, "noise_formula location-scale fits")?;
-            materialize_location_scale(&parsed, data, &col_map, effective_config)
+            refuse_firth(config, "the transformation-normal family")?;
+            materialize_transformation_normal(&parsed, data, &col_map, config)
+        } else if requests_bernoulli_marginal_slope(config) {
+            refuse_firth(config, "marginal-slope fits")?;
+            materialize_bernoulli_marginal_slope(&parsed, data, &col_map, config)
+        } else if config.noise_formula.is_some() {
+            refuse_firth(config, "noise_formula location-scale fits")?;
+            materialize_location_scale(&parsed, data, &col_map, config)
         } else {
-            materialize_standard(&parsed, data, &col_map, effective_config)
+            materialize_standard(&parsed, data, &col_map, config)
         }
     }?;
     refuse_unread_term_constraints(&materialized.request)?;
@@ -5197,15 +5359,6 @@ mod unread_firth_and_family_refusal_tests {
             (
                 "y ~ x",
                 FitConfig {
-                    transformation_normal: true,
-                    firth: true,
-                    ..FitConfig::default()
-                },
-                "firth is not supported for the transformation-normal family",
-            ),
-            (
-                "y ~ x",
-                FitConfig {
                     family: Some("transformation-normal".to_string()),
                     firth: true,
                     ..FitConfig::default()
@@ -5241,34 +5394,17 @@ mod unread_firth_and_family_refusal_tests {
     }
 
     #[test]
-    fn transformation_normal_beside_another_family_is_refused() {
-        let message = refusal(
-            "y ~ x",
-            FitConfig {
-                transformation_normal: true,
-                family: Some("poisson".to_string()),
-                ..FitConfig::default()
-            },
-        );
-        assert!(
-            message.contains("transformation_normal conflicts with family `poisson`"),
-            "got: {message}"
-        );
-    }
-
-    #[test]
     fn the_routes_that_read_their_settings_still_materialize() {
         let data = dataset();
         let tn = materialize(
             "y ~ x",
             &data,
             &FitConfig {
-                transformation_normal: true,
                 family: Some("transformation_normal".to_string()),
                 ..FitConfig::default()
             },
         )
-        .expect("transformation_normal=true with its own family name");
+        .expect("the transformation-normal family");
         assert!(matches!(tn.request, FitRequest::TransformationNormal(_)));
         let firth = materialize(
             "e ~ x",

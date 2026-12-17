@@ -26,10 +26,11 @@
 
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use faer::Side;
-use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x_with_parallelism, pool_parallelism};
 use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, s};
 
 /// Generalized eigenvalues `γ_j` of the Gram `G = XᵀX` (or `XᵀWX`) against the
 /// penalty `S` on the penalty's range space, quotiented by `ker(S)`: with
@@ -529,9 +530,10 @@ impl ResolvabilityDomain {
 /// The weighted Gram `X_rᵀ W X_r` of each range's columns `r`. A sparse design
 /// is read column by column: a range whose columns share no row gets only its
 /// diagonal `Σ w x²`, any other range the exact products of its column pairs.
-/// A dense or lazy design is streamed in the library's byte-balanced row chunks
-/// (`byte_balanced_row_chunk`), so no `p × p` matrix is formed, and a range
-/// Gram that comes out exactly diagonal is kept as its diagonal.
+/// A dense or lazy design is read in the library's byte-balanced row chunks
+/// (`byte_balanced_row_chunk`), several at once, so no `p × p` matrix is formed.
+/// The chunks' Grams are added in a fixed tree, whatever the number of threads,
+/// and a range Gram that comes out exactly diagonal is kept as its diagonal.
 fn range_grams(
     weights: ArrayView1<'_, f64>,
     design: &DesignMatrix,
@@ -591,26 +593,31 @@ fn range_grams(
         }
         return Ok(grams);
     }
-    let mut grams: Vec<Array2<f64>> = ranges
-        .iter()
-        .map(|range| Array2::<f64>::zeros((range.len(), range.len())))
-        .collect();
     let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, n);
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        let rows = end - start;
-        design
-            .row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| format!("ρ-domain Gram failed to stream design rows: {err}"))?;
-        let row_weights = weights.slice(s![start..end]).insert_axis(Axis(1));
-        for (range, gram) in ranges.iter().zip(grams.iter_mut()) {
-            let block = chunk.slice(s![0..rows, range.clone()]);
-            let weighted = &block * &row_weights;
-            *gram += &block.t().dot(&weighted);
-        }
-    }
+    let grams = par_deterministic_try_block_fold_by_work(
+        n.div_ceil(chunk_rows),
+        chunk_rows,
+        |chunks| {
+            let rows = chunks.start * chunk_rows..(chunks.end * chunk_rows).min(n);
+            let chunk = design
+                .try_row_chunk(rows.clone())
+                .map_err(|err| format!("ρ-domain Gram failed to stream design rows: {err}"))?;
+            let row_weights = weights.slice(s![rows]);
+            let gram = |range: &std::ops::Range<usize>| {
+                let block = chunk.slice(s![.., range.clone()]);
+                fast_xt_diag_x_with_parallelism(&block, &row_weights, pool_parallelism())
+            };
+            Ok::<_, String>(ranges.iter().map(gram).collect::<Vec<_>>())
+        },
+        |mut left, right| {
+            for (sum, part) in left.iter_mut().zip(&right) {
+                *sum += part;
+            }
+            Ok(left)
+        },
+    )?;
     Ok(grams
+        .unwrap_or_else(|| ranges.iter().map(|r| Array2::zeros((r.len(), r.len()))).collect())
         .into_iter()
         .map(|gram| match exact_diagonal(&gram) {
             Some(diagonal) => RangeGram::Diagonal(diagonal),
@@ -740,6 +747,36 @@ mod tests {
             "complementary ridge upper edge {} must stay the shared edge {expected}",
             upper[1]
         );
+    }
+
+    /// A dense design of several row chunks gives each range the Gram of its own
+    /// columns, with weights of either sign.
+    #[test]
+    fn range_grams_of_several_row_chunks_match_the_written_out_sums() {
+        let (rows, columns) = (4_100, 600);
+        let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(columns, rows);
+        assert!(rows > 2 * chunk_rows, "one chunk holds {chunk_rows} of {rows} rows");
+        let x = Array2::from_shape_fn((rows, columns), |(i, j)| {
+            ((i * 7 + j * 13 + i * j) % 31) as f64 / 8.0 - 2.0
+        });
+        let weights = Array1::from_shape_fn(rows, |i| ((i * 5) % 11) as f64 / 4.0 - 0.5);
+        let ranges = [1..4, 588..600];
+        let design = DesignMatrix::from(x.clone());
+        let grams = range_grams(weights.view(), &design, &ranges).expect("Grams");
+        assert_eq!(grams.len(), ranges.len());
+        for (range, gram) in ranges.iter().zip(&grams) {
+            let gram = gram.to_dense();
+            for (a, column_a) in range.clone().enumerate() {
+                for (b, column_b) in range.clone().enumerate() {
+                    let terms = (0..rows).map(|i| x[[i, column_a]] * weights[i] * x[[i, column_b]]);
+                    let (sum, size) =
+                        terms.fold((0.0, 0.0), |(sum, size), t| (sum + t, size + t.abs()));
+                    let gap = (gram[[a, b]] - sum).abs();
+                    let bound = 2.0 * rows as f64 * f64::EPSILON * size;
+                    assert!(gap <= bound, "{range:?} [{a}, {b}]: gap {gap}, bound {bound}");
+                }
+            }
+        }
     }
 
     /// A many-level factor's range Gram is read column by column from the sparse

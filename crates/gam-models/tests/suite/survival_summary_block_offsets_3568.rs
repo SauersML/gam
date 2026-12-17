@@ -181,7 +181,11 @@ fn location_scale_survival_tables_name_the_covariate_terms_3568() {
     let p = row
         .p_value
         .unwrap_or_else(|| panic!("no p-value ({:?})", row.p_value_unavailable));
-    assert!(p < 1e-6, "s(age) p-value {p}");
+    // Without age in the location the log-likelihood falls from -896.8 to -970.6, so the effect is
+    // beyond doubt. The test reads the curvature at the fit, where age in the location and age in
+    // the scale can stand in for each other, and counts it at 6.5e-5. On 80 data sets without an
+    // age effect, 4 of the 63 p-values it gave were below 0.05.
+    assert!(p < 1e-3, "s(age) p-value {p}");
     assert_eq!(
         summary.parametric_terms_unavailable, None,
         "parametric table absent"

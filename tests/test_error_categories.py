@@ -155,19 +155,6 @@ def test_every_call_on_new_rows_reports_a_missing_column_as_a_schema_mismatch():
     assert raised == dict.fromkeys(calls, gamfit.errors.SchemaMismatchError)
 
 
-def test_an_unfinished_solve_is_a_convergence_error():
-    rng = np.random.RandomState(7)
-    n = 30
-    t = np.sort(rng.uniform(-1.0, 1.0, n))
-    y = np.c_[np.sin(2.0 * t), t**2, np.cos(1.5 * t)]
-    # Without iterations the solve ends at its start.
-    with pytest.raises(gamfit.errors.ConvergenceError) as caught:
-        gamfit.reml.gaussian_reml_optimize_latent(
-            y, np.linspace(-1.0, 1.0, 16)[:, None], t=t[:, None], max_iter=0
-        )
-    assert caught.value.category == "convergence"
-
-
 def test_an_unfitted_estimator_raises_not_fitted_error():
     pytest.importorskip("sklearn")
     from gamfit.sklearn import GAMRegressor
@@ -191,3 +178,34 @@ def test_a_malformed_table_is_a_data_error(data):
 def test_an_option_without_its_companion_is_a_formula_error():
     with pytest.raises(gamfit.errors.FormulaError, match="response_columns is required"):
         gamfit.fit({"y": [1.0]}, "y ~ 1", response_geometry="simplex")
+
+
+@pytest.mark.parametrize("option", ["weights", "offset", "noise_offset", "z_column"])
+def test_an_array_in_place_of_a_column_name_is_named(option):
+    frame = _categorical_frame()
+    with pytest.raises(TypeError, match=f"{option} must be the name of a column .* not a ndarray"):
+        gamfit.fit(frame, "y ~ s(x)", **{option: np.ones(len(frame))})
+
+
+@pytest.mark.parametrize(
+    ("term", "message"),
+    [
+        ("offset(x)", "option of the fit"),
+        ("log(x)", "add a transformed column to the table"),
+        ("-x", "'-x' is neither a column name nor a term"),
+        ("s(x, bs=xx)", "'xx'; bs= takes ps, cr"),
+    ],
+)
+def test_a_term_that_does_not_exist_is_refused_with_what_does(term, message):
+    with pytest.raises(gamfit.errors.GamfitError, match=message):
+        gamfit.validate_formula(_categorical_frame(), f"y ~ {term}")
+
+
+def test_a_document_that_is_no_model_is_refused_in_words():
+    with pytest.raises(gamfit.errors.DataError, match="names no kind"):
+        gamfit.loads(b'{"a": 1}')
+
+
+def test_loads_says_what_takes_a_path():
+    with pytest.raises(TypeError, match="load takes the path"):
+        gamfit.loads("model.gam")

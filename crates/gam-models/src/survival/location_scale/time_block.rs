@@ -414,7 +414,7 @@ pub(crate) fn structural_time_coefficient_lower_bounds(
         //    no shape signal, there is nothing to constrain with a structural
         //    lower-bound ridge, and the right answer is `Ok(None)`.
         //
-        // 2. `--time-basis ispline` (or bspline) without timewiggle. Here
+        // 2. `--time-basis ispline` without timewiggle. Here
         //    the basis was *intended* to span exit-time variation; a
         //    degenerate build that produces only sub-tolerance entries
         //    points at a real numerical bug upstream (knot inference,

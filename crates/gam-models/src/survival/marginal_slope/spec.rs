@@ -64,19 +64,6 @@ pub struct SurvivalMarginalSlopeTermSpec {
     pub slope_template: SurvivalCovariateTermBlockTemplate,
     pub score_warp: Option<DeviationBlockConfig>,
     pub link_dev: Option<DeviationBlockConfig>,
-    /// Out-of-fold Stage-1 score-influence Jacobian `J = ∂z/∂θ₁` (n × p₁) for a
-    /// CTN → marginal-slope chain (issue #461, §3 of
-    /// `marginal_slope_orthogonal_design.md`). When `Some`, the score-warp build
-    /// site installs the absorbed influence block
-    /// `Z_infl = diag(s_f · β̂₀(x_i)) · J` instead of the free-spline score-warp:
-    /// the realized x-dependent Stage-1 leakage directions in η-space are
-    /// appended as a null-penalized absorbed block (gauge priority 80,
-    /// orthogonalized against marginal ⊕ slope), making the β estimating
-    /// equation Neyman-orthogonal to `span(Z_infl)`. When `None` (raw `z` with
-    /// no Stage-1 model), the free-warp `score_warp` path is used unchanged.
-    /// Populated out-of-fold by `crossfit_score_calibration` in
-    /// `solver/workflow.rs`; mirrors the BMS spec field of the same name.
-    pub score_influence_jacobian: Option<Array2<f64>>,
     /// Policy for the latent score `z`: the normalisation applied first (the
     /// default `Frozen { mean: 0, sd: 1 }` is an identity that only checks and
     /// warns), the standard-normal adequacy thresholds, and — through its
@@ -249,16 +236,8 @@ pub struct SurvivalMarginalSlopeFitResult {
     pub time_wiggle_ncols: usize,
     pub score_warp_runtime: Option<DeviationRuntime>,
     pub link_dev_runtime: Option<DeviationRuntime>,
-    /// Width `p₁` of the absorbed Stage-1 influence block (#461) when the fit
-    /// hosted a dedicated additive absorber (the trailing block). `None` when no
-    /// CTN Stage-1 chain produced an influence Jacobian. The predictor drops the
-    /// absorber's `γ`; this width lets it account for the extra trailing block
-    /// and slice `γ` out of the joint covariance.
-    pub influence_absorber_width: Option<usize>,
-    /// Exact residualized training-row absorber design.  This is likelihood
-    /// state, not prediction state: ordinary prediction drops the fitted
-    /// absorber, while saved-model ALO must replay its row Jacobian exactly.
-    pub influence_absorber_design: Option<Array2<f64>>,
+    /// The requested flex blocks the other terms already reproduce.
+    pub cross_block_warnings: Vec<crate::bms::CrossBlockIdentifiabilityWarning>,
 }
 
 impl SurvivalMarginalSlopeFitResult {
@@ -435,29 +414,6 @@ pub(crate) fn validate_spec(spec: &SurvivalMarginalSlopeTermSpec) -> Result<(), 
             reason: "survival-marginal-slope requires finite non-negative weights".to_string(),
         }
         .into());
-    }
-    if let Some(jac) = spec.score_influence_jacobian.as_ref() {
-        // #461 absorbed influence Jacobian `J = ∂z/∂θ₁` (n × p₁): must align with
-        // the fit rows and be finite. A zero-column J carries no leakage
-        // directions; the build site treats it as no absorber, but a row
-        // mismatch or non-finite entry is a hard error (the residualization Gram
-        // and the per-row Z̃ projection both assume `n` aligned finite rows).
-        if jac.nrows() != n {
-            return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
-                reason: format!(
-                    "survival-marginal-slope score_influence_jacobian has {} rows, expected {n}",
-                    jac.nrows()
-                ),
-            }
-            .into());
-        }
-        if jac.iter().any(|&v| !v.is_finite()) {
-            return Err(SurvivalMarginalSlopeError::InvalidInput {
-                reason: "survival-marginal-slope score_influence_jacobian must be finite"
-                    .to_string(),
-            }
-            .into());
-        }
     }
     if spec.z.iter().any(|&zi| !zi.is_finite()) {
         return Err(SurvivalMarginalSlopeError::InvalidInput {

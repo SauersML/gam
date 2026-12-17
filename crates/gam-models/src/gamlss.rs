@@ -60,7 +60,7 @@ use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 // `split_wiggle_penalty_orders`) are imported inside that block instead, so they
 // are not flagged unused in a non-test `--lib` build; downstream consumers import
 // from `families::wiggle` directly.
-use crate::wiggle::{SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
+use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_centred_warp_from_seed, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
 
 use crate::inference::generative::{CustomFamilyGenerative, GenerativeSpec, NoiseModel};
 
@@ -126,20 +126,20 @@ use binomial_q_derivs::{
 
 mod validation;
 use validation::{
-    minimum_monotone_wiggle_knot_count, validate_binomial_location_scale_termspec,
-    validate_binomial_location_scalewiggle_termspec, validate_binomial_response,
-    validate_blockrows, validate_gaussian_location_scale_termspec,
-    validate_gaussian_location_scalewiggle_termspec, validate_len_match, validate_term_weights,
-    validateweights,
+    validate_binomial_location_scale_termspec, validate_binomial_location_scalewiggle_termspec,
+    validate_binomial_response, validate_gaussian_location_scale_termspec,
+    validate_gaussian_location_scalewiggle_termspec, validate_term_weights,
 };
 
-mod channel_rows;
+pub(crate) mod channel_rows;
 use channel_rows::ChannelRow;
 
-mod likelihood_rows;
-use likelihood_rows::{ChannelRowFamily, LikelihoodRows, WiggleHessianWorkspace};
+pub(crate) mod likelihood_rows;
+use likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, LikelihoodRows, WiggleHessianWorkspace,
+};
 
-mod design_motion;
+pub(crate) mod design_motion;
 use design_motion::design_motion_hooks;
 
 mod weighted_design_products;

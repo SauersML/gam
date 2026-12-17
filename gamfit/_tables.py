@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import math
 import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -56,25 +55,33 @@ def normalize_table(
     """
     views, kind = _table_column_views(data, positional_headers)
     if not views:
-        raise DataError("column '<table>' has no columns")
+        raise DataError("the table has no columns")
     if columns is not None:
-        wanted = columns(list(views)) if callable(columns) else columns
+        wanted = set(columns(list(views)) if callable(columns) else columns)
         names = [name for name in views if name in wanted] or list(views)[:1]
         views = {name: views[name] for name in names}
         if kind in _ARROW_TABLE_KINDS:
             data = data.select(names)
     headers = list(views)
     if len(views[headers[0]]) == 0:
-        raise DataError("column '<table>' has no observations")
+        raise DataError("the table has no rows")
 
     from ._binding import rust_module
 
     if kind in _ARROW_TABLE_KINDS:
         return rust_module().encoded_table_from_arrow(headers, data), kind
     native = rust_module().encoded_table_from_columns(
-        headers, [_column_payload(name, view) for name, view in views.items()]
+        [(name, _column_payload(name, view)) for name, view in views.items()]
     )
     return native, kind
+
+
+def model_table(model: Any, data: Any) -> tuple[_EncodedTable, str]:
+    """:func:`normalize_table` for a fitted model of the engine: of a named table only the columns
+    of the training table, and an array in the order that the predictors had there."""
+    return normalize_table(
+        data, columns=model.training_headers, positional_headers=model.positional_headers
+    )
 
 
 # Table kinds whose frames export the Arrow C stream themselves (Polars natively,
@@ -127,11 +134,9 @@ def _column_payload(name: str, values: Any) -> Any:
 
 def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
     if dtype.kind not in _NUMERIC_DTYPE_KINDS + _CELL_DTYPE_KINDS:
-
         raise DataError(
-            f"unsupported column dtype {dtype} for column '{name}'; "
-            "convert it to numbers (a date to days since a start date) or strings, "
-            "or drop it from the data"
+            f"column '{name}' has the dtype {dtype}, which a formula cannot read; convert it to "
+            "numbers (a date to days since a start date) or strings, or drop it from the data"
         )
 
 
@@ -231,6 +236,16 @@ def table_columns(data: Any) -> tuple[dict[str, list[Any]], str]:
     """The table's columns as Python lists, and its container kind."""
     views, kind = _table_column_views(data)
     return {name: vector_values(name, view) for name, view in views.items()}, kind
+
+
+def identifiers(data: Any, column: str | None) -> list[Any] | None:
+    """The cells of ``column`` as the caller holds them, so that a result joins their table."""
+    if column is None:
+        return None
+    views, _kind = _table_column_views(data)
+    if column not in views:
+        raise FormulaError(f"id_column {column!r} is not a column of the data")
+    return vector_values(column, views[column])
 
 
 def restore_output_table(
@@ -366,21 +381,6 @@ def collect_record_headers(rows: list[Mapping[str, Any]]) -> tuple[list[str], di
     return headers, key_map
 
 
-def coerce_numeric_vector(values: Sequence[Any], *, label: str) -> list[float]:
-    numeric: list[float] = []
-    for index, value in enumerate(values):
-        try:
-            numeric_value = float(value)
-        except (TypeError, ValueError) as exc:
-            raise DataError(
-                f"{label} contains a non-numeric value at position {index + 1}: {value!r}"
-            ) from exc
-        if not math.isfinite(numeric_value):
-            raise DataError(f"{label} contains non-finite value at position {index + 1}")
-        numeric.append(numeric_value)
-    return numeric
-
-
 def table_column_names(data: Any) -> list[str] | None:
     """Column names of a named table, or ``None`` for a positional input.
 
@@ -456,19 +456,6 @@ def with_columns(data: Any, extra: Mapping[str, Any]) -> Any:
         return out
     columns, _kind = _table_column_views(data)
     return {**columns, **extra}
-
-
-def drop_columns(data: Any, names: Sequence[str]) -> Any:
-    """Return ``data`` without the named columns, keeping its table library."""
-    kind = detect_table_kind(data)
-    if kind == "pandas":
-        return data.drop(columns=[label for label in data.columns if str(label) in names])
-    if kind == "polars":
-        return data.drop([label for label in data.columns if label in names])
-    if kind == "pyarrow":
-        return data.drop_columns([label for label in data.column_names if label in names])
-    columns, _kind = _table_column_views(data)
-    return {name: values for name, values in columns.items() if name not in names}
 
 
 def vector_values(name: str, values: Any) -> list[Any]:

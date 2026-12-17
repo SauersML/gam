@@ -4640,8 +4640,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             //
             // EARLY-EXIT THRESHOLD MUST BOUND THE NLL, NOT THE FULL OBJECTIVE
             // (was a stall — gam#787/#785, duchon centers≥20). The family's
-            // `bernoulli_margslope_line_search_ll_with_early_exit` short-
-            // circuits the row sweep when the accumulated `-Σ wᵢ log CDF` (the
+            // `log_likelihood_only_with_options` short-circuits the row sweep when the accumulated `-Σ wᵢ log CDF` (the
             // NLL ALONE — no penalty, no Jeffreys Φ) exceeds the threshold; its
             // monotone-lower-bound proof is valid only for the NLL term. But the
             // accept test is on the FULL augmented objective

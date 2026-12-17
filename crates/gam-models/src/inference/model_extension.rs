@@ -1,16 +1,10 @@
-//! Deployment-time model surgery: extending a fitted model with a new
-//! random-effect group level without a refit.
-//!
-//! This capability used to live entirely inside the PyO3 boundary crate, which
-//! made it reachable from Python only. SPEC rule 9 (CLI / Python / Rust
-//! parity) requires one source of truth, so the typed request and the whole
-//! mutation live here next to [`FittedModel`]; the FFI layer is now a thin
-//! JSON adapter over [`FittedModel::extend_with_group`].
+//! Extending a fitted model with new levels of a random effect, without a refit.
 
 use crate::inference::model::{
     ColumnKindTag, FittedModel, FittedModelPayload, PredictModelClass, SavedDeploymentExtension,
     SchemaColumn, saved_lambdas_index_rebuilt_layout,
 };
+use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
 use gam_solve::model_types::PosteriorCenter;
 use gam_terms::smooth::{
@@ -21,11 +15,7 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// A request to extend a fitted model with one or more new group levels.
-///
-/// The field set is the on-wire contract the Python `extend_with_group` API
-/// already spoke; it is plain serde over core types, so the CLI and Rust
-/// library callers can build it directly instead of round-tripping JSON.
+/// The new levels of one group.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendGroupRequest {
@@ -72,7 +62,7 @@ impl FittedModel {
         if !matches!(self.predict_model_class(), PredictModelClass::Standard) {
             return Err(format!(
                 "extend_with_group currently supports standard GAM models only; got '{}'",
-                self.predict_model_class().name()
+                prediction_model_class_label(self)
             ));
         }
         if self.has_link_wiggle() {
@@ -832,7 +822,6 @@ mod unseen_level_prior_scale_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: None,

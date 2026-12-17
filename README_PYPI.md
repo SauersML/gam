@@ -21,8 +21,8 @@ Docs: <https://gamfit.readthedocs.io/>
 pip install "gamfit[pandas,plot]"
 ```
 
-Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed. For the
-command line:
+Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed, except on
+free-threaded Python, where `pip` builds from source. For the command line:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
@@ -148,10 +148,9 @@ Note, this README was written mostly by Claude, with some feedback from the huma
 
 AGPL-3.0-or-later. See [LICENSE](https://github.com/SauersML/gam/blob/main/LICENSE).
 
-## Live codebase city
+## The codebase as a city
 
-[![Latest GAM Codebase City: files become buildings, failures become fires, and repository relationships become roads](https://raw.githubusercontent.com/SauersML/gam/main/docs/images/codebase-city-latest.png)](https://gam-codebase-city.sauerslabs.chatgpt.site)
+![The repository drawn as a city: files become buildings, failures become fires, and repository relationships become roads](https://raw.githubusercontent.com/SauersML/gam/main/docs/images/codebase-city-latest.png)
 
-The city is rebuilt from the repository's files, crates, issues, commits,
-tests, failures, Actions runs, and measurement history. The preview is checked
-and refreshed every two hours. [Explore the live 3D city.](https://gam-codebase-city.sauerslabs.chatgpt.site)
+Files are buildings, failures are fires, and roads join related parts of the
+repository.

@@ -6,7 +6,7 @@
 //! Ban-scanner-safe: a bare `#[cfg(test)] mod rigid_row_tensors_3022_tests;` in
 //! `bms/mod.rs` with the allowed `*_tests` name.
 
-use super::exact_eval_cache::RigidRowTensors;
+use super::exact_eval_cache::RowTensors;
 use super::multistart_member_2359_tests::{member, rigid_fixture};
 use super::row_kernel::BernoulliRigidRowKernel;
 use crate::row_kernel::RowKernel;
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[test]
 fn concurrent_row_sweeps_build_each_row_once_3022() {
     let n_rows = 64usize;
-    let table = RigidRowTensors::<f64>::new(n_rows);
+    let table = RowTensors::<f64>::new(n_rows);
     let builds: Vec<AtomicUsize> = (0..n_rows).map(|_| AtomicUsize::new(0)).collect();
     let build = |row: usize| -> Result<f64, String> {
         builds[row].fetch_add(1, Ordering::Relaxed);
@@ -42,7 +42,7 @@ fn concurrent_row_sweeps_build_each_row_once_3022() {
 /// A failed row build reaches every reader of that row, and only that row.
 #[test]
 fn a_failed_row_build_reaches_its_readers_3022() {
-    let table = RigidRowTensors::<f64>::new(3);
+    let table = RowTensors::<f64>::new(3);
     let build = |row: usize| {
         if row == 1 {
             Err("row 1 is non-finite".to_string())

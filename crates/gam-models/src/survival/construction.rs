@@ -31,8 +31,8 @@ use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
     BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
-    evaluate_bspline_derivative_scalar, ispline_columns_varying_on, ispline_modelling_interval,
-    ispline_value, ispline_value_and_first_derivative, quantile_knot_support,
+    ispline_columns_varying_on, ispline_modelling_interval, ispline_value,
+    ispline_value_and_first_derivative, quantile_knot_support,
 };
 use gam_terms::inference::formula_dsl::{LinkWiggleFormulaSpec, parse_link_choice};
 use ndarray::{Array1, Array2, Array3, array, s};
@@ -157,10 +157,6 @@ pub(crate) fn fitted_weibull_baseline_from_linear_time_beta(
 pub enum SurvivalTimeBasisConfig {
     None,
     Linear,
-    BSpline {
-        degree: usize,
-        knots: Array1<f64>,
-    },
     /// I-spline value rows on the `log(t)` axis with non-negative
     /// coefficients (`γ ≥ 0`) enforcing structural monotonicity of
     /// `q(t) = I_basis(log t) · γ`. This replaces the row-wise
@@ -570,7 +566,7 @@ pub fn parse_survival_inverse_link(
             .map_err(|e| format!("invalid survival {name} link state: {e}"));
         }
     }
-    let choice = parse_link_choice(input.link, false).map_err(|err| {
+    let choice = parse_link_choice(input.link).map_err(|err| {
         let err = err.to_string();
         if let Some(raw) = input.link {
             let name = raw.trim().to_ascii_lowercase();
@@ -1386,10 +1382,10 @@ pub fn parse_survival_time_basis_config(
                 keep_cols: Vec::new(),
             })
         }
-        "linear" | "bspline" => {
+        "linear" => {
             // Forward to the shared structural-basis check so error text
-            // stays consistent with every other call site. `linear` /
-            // `bspline` are not structural, so this always returns Err;
+            // stays consistent with every other call site. `linear` is
+            // not structural, so this always returns Err;
             // we map a (currently impossible) `Ok` to an explicit error
             // string instead of `unreachable!`, keeping the match total
             // without relying on a never-executes claim.
@@ -1531,37 +1527,27 @@ pub fn build_survival_time_basis(
             .min(dim_cap.max(1))
     }
 
-    /// Infer a survival time knot vector, reporting the PUBLIC basis degree
-    /// the returned vector can actually carry.
+    /// Knots for an I-spline baseline of `degree`, and the degree they carry.
     ///
-    /// `build_bspline_basis_1d` may auto-shrink the requested degree when the
-    /// data cannot support it (issue #340) -- with 4 rows a degree-4 clamped
-    /// vector is not constructible, so it silently returns a degree-3 one and
-    /// records that in `BasisMetadata::BSpline1D::degree`. Callers must be told,
-    /// or they will hand a shrunk vector to a consumer sized for the degree they
-    /// asked for.
-    fn infer_survival_time_knots_with_degree(
+    /// The I-spline of degree `d` needs the clamped knots of the B-splines of
+    /// degree `d + 1`, and `build_bspline_basis_1d` lowers that degree when the
+    /// data are too few for it (issue #340: 4 rows cannot carry degree 4).
+    fn infer_survival_time_knots(
         combined: &Array1<f64>,
-        knot_degree: usize,
-        validation_degree: usize,
+        degree: usize,
         num_internal_knots: usize,
-        basis_options: BasisOptions,
     ) -> Result<(Array1<f64>, usize), String> {
-        // Identifiability/termination guard: never request more baseline
-        // internal knots than the observed time resolution supports. See
-        // `data_capped_internal_knots` for the full rationale (a flat smoothing
-        // ridge on an over-parameterized baseline is what makes the survival
-        // location-scale exact-joint outer search fail to terminate).
-        let num_internal_knots =
-            data_capped_internal_knots(combined, validation_degree, num_internal_knots);
-
         let built = build_bspline_basis_1d(
             combined.view(),
             &BSplineBasisSpec {
-                degree: knot_degree,
+                degree: degree + 1,
                 penalty_order: 2,
                 knotspec: BSplineKnotSpec::Automatic {
-                    num_internal_knots,
+                    num_internal_knots: data_capped_internal_knots(
+                        combined,
+                        degree,
+                        num_internal_knots,
+                    ),
                     placement: gam_terms::basis::BSplineKnotPlacement::Quantile,
                     adaptive: false,
                 },
@@ -1572,59 +1558,12 @@ pub fn build_survival_time_basis(
             },
         )
         .map_err(|e| format!("failed to infer survival time knots: {e}"))?;
-        let (knots, built_degree) = match built.metadata {
-            BasisMetadata::BSpline1D { knots, degree, .. } => {
-                (knots, degree.unwrap_or(knot_degree))
+        match built.metadata {
+            BasisMetadata::BSpline1D { knots, degree: Some(carried), .. } if carried > 1 => {
+                Ok((knots, carried - 1))
             }
-            _ => {
-                return Err(
-                    "internal error: expected BSpline1D metadata for survival time basis"
-                        .to_string(),
-                );
-            }
-        };
-        // `knot_degree` is the clamped B-spline degree used to size
-        // the knot vector. `validation_degree` is the public basis
-        // degree passed to the final evaluator. They differ for
-        // I-splines because `create_basis(..., BasisOptions::i_spline())`
-        // internally raises the public degree by one to its working
-        // B-spline antiderivative degree. Validating with
-        // `knot_degree` here would raise a second time and reject the
-        // coherent knot vector we just inferred.
-        // The caller's two degrees differ by a fixed raise: `i_spline()`
-        // lifts the public degree to its working B-spline antiderivative
-        // degree, so `knot_degree == validation_degree + raise`. When the
-        // builder shrinks the vector, the public degree has to come down
-        // by the same raise or the two stop describing one geometry.
-        let raise = knot_degree.saturating_sub(validation_degree);
-        let effective_validation_degree = built_degree.saturating_sub(raise);
-        create_basis::<Dense>(
-            combined.view(),
-            KnotSource::Provided(knots.view()),
-            effective_validation_degree,
-            basis_options,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok((knots, effective_validation_degree))
-    }
-
-    /// Knot vector only, for the callers whose consumer degree is the one they
-    /// passed in (no i-spline raise, so a shrink cannot desynchronise anything).
-    fn infer_survival_time_knots(
-        combined: &Array1<f64>,
-        knot_degree: usize,
-        validation_degree: usize,
-        num_internal_knots: usize,
-        basis_options: BasisOptions,
-    ) -> Result<Array1<f64>, String> {
-        infer_survival_time_knots_with_degree(
-            combined,
-            knot_degree,
-            validation_degree,
-            num_internal_knots,
-            basis_options,
-        )
-        .map(|(knots, _)| knots)
+            _ => Err("the survival times are too few to carry an I-spline baseline".to_string()),
+        }
     }
 
     match cfg {
@@ -1673,107 +1612,6 @@ pub fn build_survival_time_basis(
                 keep_cols: None,
             })
         }
-        SurvivalTimeBasisConfig::BSpline {
-            degree,
-            knots,
-        } => {
-            let knotvec = if knots.is_empty() {
-                let num_internal_knots = infer_knots_if_needed.ok_or_else(|| {
-                    "internal error: bspline time basis requested without knot source".to_string()
-                })?;
-                let combined = survival_time_knot_input(&log_entry, &log_exit);
-                infer_survival_time_knots(
-                    &combined,
-                    degree,
-                    degree,
-                    num_internal_knots,
-                    BasisOptions::value(),
-                )?
-            } else {
-                knots
-            };
-
-            let entry_basis = build_bspline_basis_1d(
-                log_entry.view(),
-                &BSplineBasisSpec {
-                    degree,
-                    penalty_order: 2,
-                    knotspec: BSplineKnotSpec::Provided(knotvec.clone()),
-                    double_penalty: false,
-                    identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
-                    boundary_conditions: BSplineBoundaryConditions::default(),
-                },
-            )
-            .map_err(|e| format!("failed to build bspline entry basis: {e}"))?;
-            let exit_basis = build_bspline_basis_1d(
-                log_exit.view(),
-                &BSplineBasisSpec {
-                    degree,
-                    penalty_order: 2,
-                    knotspec: BSplineKnotSpec::Provided(knotvec.clone()),
-                    double_penalty: false,
-                    identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
-                    boundary_conditions: BSplineBoundaryConditions::default(),
-                },
-            )
-            .map_err(|e| format!("failed to build bspline exit basis: {e}"))?;
-
-            let p_time = exit_basis.design.ncols();
-            // Build derivative basis as sparse triplets — B-spline derivatives
-            // have the same local support as the basis itself (at most degree+1
-            // nonzeros per row), so building dense first wastes memory.
-            let mut deriv_triplets = Vec::with_capacity(n * (degree + 1));
-            let mut deriv_buf = vec![0.0_f64; p_time];
-            for i in 0..n {
-                deriv_buf.fill(0.0);
-                evaluate_bspline_derivative_scalar(
-                    log_exit[i],
-                    knotvec.view(),
-                    degree,
-                    &mut deriv_buf,
-                )
-                .map_err(|e| format!("failed to evaluate bspline derivative: {e}"))?;
-                let chain = 1.0 / age_exit[i].max(SURVIVAL_TIME_FLOOR);
-                for j in 0..p_time {
-                    let v = deriv_buf[j] * chain;
-                    if v != 0.0 {
-                        deriv_triplets.push(faer::sparse::Triplet::new(i, j, v));
-                    }
-                }
-            }
-            // Every triplet is indexed inside `n × p_time` by construction, so
-            // assembly fails only on allocation, which is an error, not a
-            // reason to build a second (dense) copy of the same matrix.
-            let x_derivative_time = DesignMatrix::Sparse(SparseDesignMatrix::new(
-                faer::sparse::SparseColMat::try_new_from_triplets(n, p_time, &deriv_triplets)
-                    .map_err(|e| format!("failed to assemble the time derivative design: {e:?}"))?,
-            ));
-
-            let nullspace_dims = entry_basis
-                .active_penalties
-                .iter()
-                .map(|penalty| penalty.nullity)
-                .collect();
-            let penalties = entry_basis
-                .active_penalties
-                .into_iter()
-                .map(|penalty| penalty.matrix)
-                .collect();
-
-            Ok(SurvivalTimeBuildOutput {
-                x_entry_time: entry_basis.design,
-                x_exit_time: exit_basis.design,
-                x_derivative_time,
-                nullspace_dims,
-                penalties,
-                basisname: "bspline".to_string(),
-                degree: Some(degree),
-                knots: Some(knotvec.to_vec()),
-                keep_cols: None,
-            })
-        }
         SurvivalTimeBasisConfig::ISpline {
             degree,
             knots,
@@ -1799,18 +1637,9 @@ pub fn build_survival_time_basis(
                     "internal error: ispline time basis requested without knot source".to_string()
                 })?;
                 let combined = survival_time_knot_input(&log_entry, &log_exit);
-                let (knotvec, effective_degree) = infer_survival_time_knots_with_degree(
-                    &combined,
-                    requested_bspline_degree,
-                    degree,
-                    num_internal_knots,
-                    BasisOptions::i_spline(),
-                )?;
-                let effective_bspline_degree =
-                    effective_degree.checked_add(1).ok_or_else(|| {
-                        "ispline degree overflow while building knot basis".to_string()
-                    })?;
-                (knotvec, effective_degree, effective_bspline_degree)
+                let (knotvec, degree) =
+                    infer_survival_time_knots(&combined, degree, num_internal_knots)?;
+                (knotvec, degree, degree + 1)
             } else {
                 (knots, degree, requested_bspline_degree)
             };
@@ -2262,14 +2091,6 @@ pub fn resolved_survival_time_basis_config_from_build(
     match basisname {
         "none" => Ok(SurvivalTimeBasisConfig::None),
         "linear" => Ok(SurvivalTimeBasisConfig::Linear),
-        "bspline" => Ok(SurvivalTimeBasisConfig::BSpline {
-            degree: degree.ok_or_else(|| "survival bspline basis is missing degree".to_string())?,
-            knots: Array1::from_vec(
-                knots
-                    .cloned()
-                    .ok_or_else(|| "survival bspline basis is missing knots".to_string())?,
-            ),
-        }),
         "ispline" => Ok(SurvivalTimeBasisConfig::ISpline {
             degree: degree.ok_or_else(|| "survival ispline basis is missing degree".to_string())?,
             knots: Array1::from_vec(
@@ -2292,45 +2113,8 @@ pub fn resolved_survival_time_basis_config_from_build(
 // `center_survival_time_designs_at_anchor` subtracts the time-basis row at the
 // anchor from every entry/exit design row, so the anchor sets the origin of the
 // baseline-hazard reparameterization. WHICH time to anchor at is a function of
-// exactly three things — the likelihood mode, the entry/exit data, and an
-// optional caller override — so it is decided in exactly one place,
+// the likelihood mode and the entry/exit data, decided in one place,
 // [`resolve_survival_time_anchor_for_mode`], which every front end calls.
-//
-// It used to be decided in two. `materialize_survival` (the engine path behind
-// `fit_from_formula` and the Python FFI) promoted the robust anchor for any
-// left-truncated dataset and hardcoded the override to `None`; `gam-cli`'s
-// survival path promoted it only for marginal-slope and owned the
-// `--survival-time-anchor` override. Three consequences, all of them #2631:
-//
-//   1. The same formula, data and config produced a DIFFERENT fit depending on
-//      which front end ran it — a left-truncated location-scale (or latent)
-//      model centered at the robust median exit under `fit_from_formula` and at
-//      the earliest entry under the CLI.
-//   2. Because the override lived only in the CLI copy, and the CLI's own
-//      default (transformation / Weibull) route delegates to the engine copy,
-//      `--survival-time-anchor` was SILENTLY IGNORED on the default route.
-//   3. `FitRequestConfigDocument` — the "complete scientific model
-//      configuration" that `--survival-time-anchor` declares a conflict with —
-//      had no field for the anchor at all, so a fit-request document could not
-//      express what the flag it excludes expresses.
-//
-// A rule that lives in two places is a rule that disagrees with itself. The
-// anchor is model configuration, not front-end transport, so the override now
-// travels on `FitConfig` and the rule below is the only thing that reads it.
-
-/// Validate a caller-supplied survival time-anchor override.
-///
-/// Honored verbatim by every likelihood mode (subject to the `SURVIVAL_TIME_FLOOR`
-/// clamp that keeps `log(anchor)` finite), because a caller who names the anchor
-/// is overriding the conditioning heuristic on purpose.
-pub(crate) fn validate_survival_time_anchor_override(time_anchor: f64) -> Result<f64, String> {
-    if !time_anchor.is_finite() || time_anchor < 0.0 {
-        return Err(format!(
-            "survival time anchor must be finite and non-negative, got {time_anchor}"
-        ));
-    }
-    Ok(time_anchor.max(SURVIVAL_TIME_FLOOR))
-}
 
 /// Earliest-entry anchor — the default for data that is NOT left-truncated.
 ///
@@ -2409,7 +2193,6 @@ pub(crate) fn survival_data_is_left_truncated(age_entry: &Array1<f64>) -> bool {
 /// **The** survival time-basis anchor rule. Every front end calls this and
 /// nothing else.
 ///
-/// * An explicit `time_anchor` wins, in every mode.
 /// * Marginal-slope always takes the robust interior anchor: its `γ = 0`
 ///   monotone-cone seed is where #751 was measured, and the fix was applied
 ///   there unconditionally.
@@ -2427,11 +2210,7 @@ pub fn resolve_survival_time_anchor_for_mode(
     survival_mode: SurvivalLikelihoodMode,
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
-    time_anchor: Option<f64>,
 ) -> Result<f64, String> {
-    if let Some(explicit) = time_anchor {
-        return validate_survival_time_anchor_override(explicit);
-    }
     if survival_mode == SurvivalLikelihoodMode::MarginalSlope
         || survival_data_is_left_truncated(age_entry)
     {
@@ -2458,28 +2237,6 @@ pub fn evaluate_survival_time_basis_row(
         // its location absorbed by the mean intercept. See the Linear arm of
         // `build_survival_time_basis`.
         SurvivalTimeBasisConfig::Linear => Ok(array![age.ln()]),
-        SurvivalTimeBasisConfig::BSpline { degree, knots, .. } => {
-            if knots.is_empty() {
-                return Err(
-                    "survival BSpline anchor evaluation requires resolved knot metadata"
-                        .to_string(),
-                );
-            }
-            let built = build_bspline_basis_1d(
-                log_age.view(),
-                &BSplineBasisSpec {
-                    degree: *degree,
-                    penalty_order: 2,
-                    knotspec: BSplineKnotSpec::Provided(knots.clone()),
-                    double_penalty: false,
-                    identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
-                    boundary_conditions: BSplineBoundaryConditions::default(),
-                },
-            )
-            .map_err(|e| format!("failed to evaluate survival bspline anchor row: {e}"))?;
-            Ok(built.design.to_dense().row(0).to_owned())
-        }
         SurvivalTimeBasisConfig::ISpline {
             degree,
             knots,
@@ -5006,50 +4763,42 @@ fn time_margin_log_times(
     }
 }
 
-/// A provided-knot log-time B-spline basis at the rows that have a log-time;
-/// the rows without one (origin entries) are zero rows.
-fn time_margin_value_rows(
+/// The log-time B-splines on `knots`, or a derivative of them, at the rows that
+/// have a log-time; the rows without one (origin entries) are zero.
+fn time_margin_rows(
     log_times: &[Option<f64>],
-    knots: &Array1<f64>,
+    knots: ndarray::ArrayView1<'_, f64>,
+    degree: usize,
+    options: BasisOptions,
+    context: &str,
+) -> Result<Array2<f64>, String> {
+    let present: Array1<f64> = log_times.iter().copied().flatten().collect();
+    let (rows, _) =
+        create_basis::<Dense>(present.view(), KnotSource::Provided(knots), degree, options)
+            .map_err(|e| format!("{context}: {e}"))?;
+    let mut out = Array2::zeros((log_times.len(), rows.ncols()));
+    let targets = out.outer_iter_mut().zip(log_times);
+    for ((mut target, _), row) in targets.filter(|(_, t)| t.is_some()).zip(rows.outer_iter()) {
+        target.assign(&row);
+    }
+    Ok(out)
+}
+
+/// `d/dt` of [`time_margin_rows`]: the derivative in `log t` over `t`. An
+/// origin entry keeps its zero row, where `1/t` is not finite.
+fn time_margin_tangent_rows(
+    log_times: &[Option<f64>],
+    times: ndarray::ArrayView1<'_, f64>,
+    knots: ndarray::ArrayView1<'_, f64>,
     degree: usize,
     context: &str,
 ) -> Result<Array2<f64>, String> {
-    let p_time = knots.len().checked_sub(degree + 1).ok_or_else(|| {
-        format!(
-            "{context}: {} knots are insufficient for degree {degree}",
-            knots.len()
-        )
-    })?;
-    let active: Vec<usize> = (0..log_times.len())
-        .filter(|&row| log_times[row].is_some())
-        .collect();
-    let mut out = Array2::<f64>::zeros((log_times.len(), p_time));
-    if active.is_empty() {
-        return Ok(out);
-    }
-    let compact = Array1::from_iter(active.iter().filter_map(|&row| log_times[row]));
-    let build = build_bspline_basis_1d(
-        compact.view(),
-        &BSplineBasisSpec {
-            degree,
-            penalty_order: 2,
-            knotspec: BSplineKnotSpec::Provided(knots.clone()),
-            double_penalty: false,
-            identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
-            boundary_conditions: BSplineBoundaryConditions::default(),
-        },
-    )
-    .map_err(|e| format!("{context}: {e}"))?;
-    let dense = build.design.to_dense();
-    if dense.ncols() != p_time {
-        return Err(format!(
-            "{context}: the basis has {} columns but its knot geometry requires {p_time}",
-            dense.ncols()
-        ));
-    }
-    for (k, &row) in active.iter().enumerate() {
-        out.row_mut(row).assign(&dense.row(k));
+    let order = BasisOptions::first_derivative();
+    let mut out = time_margin_rows(log_times, knots, degree, order, context)?;
+    for ((mut row, log_time), &time) in out.outer_iter_mut().zip(log_times).zip(times) {
+        if log_time.is_some() {
+            row *= 1.0 / time;
+        }
     }
     Ok(out)
 }
@@ -5179,51 +4928,10 @@ pub(crate) fn slope_time_margin_rows(
     abscissa: TimeMarginAbscissa,
 ) -> Result<SlopeTimeMarginRows, String> {
     let log_times = time_margin_log_times(times, abscissa, "slope time margin")?;
-    let knots = Array1::from_vec(time_basis.knots.clone());
-    let p_time = knots
-        .len()
-        .checked_sub(time_basis.degree + 1)
-        .ok_or_else(|| {
-            format!(
-                "the saved slope time margin has {} knots, insufficient for degree {}",
-                knots.len(),
-                time_basis.degree,
-            )
-        })?;
-    if p_time == 0 {
-        return Err("the replayed slope time margin has zero columns".to_string());
-    }
-    let mut derivative = Array2::<f64>::zeros((times.len(), p_time));
-    derivative
-        .as_slice_mut()
-        .expect("zeros are contiguous")
-        .chunks_mut(p_time)
-        .enumerate()
-        .try_for_each(|(row, output)| -> Result<(), String> {
-            // An origin entry has no log-time: its tangent row stays zero.
-            let Some(log_time) = log_times[row] else {
-                return Ok(());
-            };
-            let mut derivative_log_time = vec![0.0_f64; p_time];
-            evaluate_bspline_derivative_scalar(
-                log_time,
-                knots.view(),
-                time_basis.degree,
-                &mut derivative_log_time,
-            )
-            .map_err(|error| format!("failed to replay the slope time-margin tangent: {error}"))?;
-            let log_time_tangent = 1.0 / times[row];
-            for column in 0..p_time {
-                output[column] = derivative_log_time[column] * log_time_tangent;
-            }
-            Ok(())
-        })?;
-    let value = time_margin_value_rows(
-        &log_times,
-        &knots,
-        time_basis.degree,
-        "failed to replay the slope time margin",
-    )?;
+    let knots = ndarray::ArrayView1::from(&time_basis.knots);
+    let (degree, context) = (time_basis.degree, "failed to replay the slope time margin");
+    let value = time_margin_rows(&log_times, knots, degree, BasisOptions::value(), context)?;
+    let derivative = time_margin_tangent_rows(&log_times, times, knots, degree, context)?;
     Ok(SlopeTimeMarginRows { value, derivative })
 }
 
@@ -5348,43 +5056,21 @@ fn finish_time_varying_survival_covariate_template(
         ));
     }
     let log_entry = entry_log_times(age_entry.view());
-    let log_exit = exit_log_times(age_exit.view(), block_name)?;
-    let time_design_entry = time_margin_value_rows(
+    let log_exit = time_margin_log_times(age_exit.view(), TimeMarginAbscissa::Exit, block_name)?;
+    let time_design_entry = time_margin_rows(
         &log_entry,
-        &knots,
+        knots.view(),
         time_degree,
+        BasisOptions::value(),
         &format!("failed to evaluate {block_name} time-margin basis at entry"),
     )?;
-    let p_time = time_design_exit.ncols();
-    if p_time == 0 {
-        return Err(format!(
-            "{block_name} time-margin basis resolved to zero columns"
-        ));
-    }
-    let mut time_design_derivative_exit = Array2::<f64>::zeros((age_exit.len(), p_time));
-    time_design_derivative_exit
-        .as_slice_mut()
-        .expect("zeros are contiguous")
-        .par_chunks_mut(p_time)
-        .enumerate()
-        .try_for_each(|(i, row_out)| -> Result<(), String> {
-            let mut deriv_buf = vec![0.0_f64; p_time];
-            evaluate_bspline_derivative_scalar(
-                log_exit[i],
-                knots.view(),
-                time_degree,
-                &mut deriv_buf,
-            )
-            .map_err(|e| {
-                format!("failed to evaluate {block_name} time-margin derivative basis: {e}")
-            })?;
-            let chain = 1.0 / age_exit[i];
-            for j in 0..p_time {
-                row_out[j] = deriv_buf[j] * chain;
-            }
-            Ok(())
-        })?;
-
+    let time_design_derivative_exit = time_margin_tangent_rows(
+        &log_exit,
+        age_exit.view(),
+        knots.view(),
+        time_degree,
+        &format!("failed to evaluate {block_name} time-margin derivative at exit"),
+    )?;
     // The roughness `∫ f″(u)² du` the basis builder ships leaves `{1, u}`
     // unpenalized (`u = log t`), so a linear drift of the block along follow-up
     // is never shrunk and no smoothing parameter can take the block back to one
@@ -5434,14 +5120,14 @@ mod tests {
         SurvivalLikelihoodMode::LatentBinary,
     ];
 
-    use super::{SURVIVAL_TIME_FLOOR,SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode, SurvivalMarginalSlopeFrozenOffsetChart, SurvivalTimeBasisConfig, baseline_chain_rule_gradient, baseline_offset_theta_partials, build_survival_marginal_slope_baseline_geometry, build_survival_marginal_slope_baseline_offsets, build_survival_time_basis, build_survival_timewiggle_from_baseline, evaluate_survival_baseline, evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta, gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative, gompertz_first_shape_series_switch, gompertz_offset_shape_series_switch, gompertz_second_shape_series_switch, gompertz_shape_derivatives, gompertz_hazard_components, marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode, survival_baseline_config_from_theta, survival_baseline_theta_from_config, survival_data_is_left_truncated, survival_earliest_entry_time_anchor, survival_robust_interior_time_anchor, validate_survival_time_anchor_override};
+    use super::{SURVIVAL_TIME_FLOOR,SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode, SurvivalMarginalSlopeFrozenOffsetChart, SurvivalTimeBasisConfig, baseline_chain_rule_gradient, baseline_offset_theta_partials, build_survival_marginal_slope_baseline_geometry, build_survival_marginal_slope_baseline_offsets, build_survival_time_basis, build_survival_timewiggle_from_baseline, evaluate_survival_baseline, evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta, gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative, gompertz_first_shape_series_switch, gompertz_offset_shape_series_switch, gompertz_second_shape_series_switch, gompertz_shape_derivatives, gompertz_hazard_components, marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode, survival_baseline_config_from_theta, survival_baseline_theta_from_config, survival_data_is_left_truncated, survival_earliest_entry_time_anchor, survival_robust_interior_time_anchor};
     use super::optimize_survival_baseline_config;
     use super::{
         center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
         resolved_survival_time_basis_config_from_build,
     };
     use super::{
-        DesignMatrix, SurvivalCovariateTermBlockTemplate,
+        DesignMatrix, SurvivalCovariateTermBlockTemplate, SurvivalCovariateTimeBasis,
         build_time_varying_survival_covariate_template, slope_time_margin_rows,
         replay_slope_follow_up_designs, replay_slope_time_margin_value_tangent_design,
     };
@@ -5602,7 +5288,6 @@ mod tests {
             SurvivalLikelihoodMode::MarginalSlope,
             &age_entry,
             &age_exit,
-            None,
         )
         .expect("resolve marginal-slope default time anchor");
 
@@ -5611,24 +5296,6 @@ mod tests {
             (anchor - 19.0).abs() <= 1e-12,
             "marginal-slope default anchor should be median exit, got {anchor}"
         );
-    }
-
-    /// An explicit anchor is the caller overriding the conditioning heuristic on
-    /// purpose, so it wins in every mode — including the modes whose default
-    /// would have been the median exit.
-    #[test]
-    fn explicit_time_anchor_wins_in_every_mode() {
-        let age_entry = array![9.0, 1.0, 4.0, 6.0];
-        let age_exit = array![20.0, 12.0, 18.0, 30.0];
-        for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let anchor =
-                resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, Some(7.5))
-                    .expect("resolve explicit time anchor");
-            assert!(
-                (anchor - 7.5).abs() <= 1e-12,
-                "explicit anchor must round-trip for {mode:?}, got {anchor}"
-            );
-        }
     }
 
     /// Ordinary right-censored data (`entry == 0`) keeps the earliest-entry
@@ -5642,7 +5309,7 @@ mod tests {
             if mode == SurvivalLikelihoodMode::MarginalSlope {
                 continue;
             }
-            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, None)
+            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit)
                 .expect("resolve right-censored time anchor");
             assert!(
                 (anchor - SURVIVAL_TIME_FLOOR).abs() <= 1e-18,
@@ -5662,7 +5329,7 @@ mod tests {
         let age_exit = array![20.0, 12.0, 18.0, 30.0];
         assert!(survival_data_is_left_truncated(&age_entry));
         for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, None)
+            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit)
                 .expect("resolve left-truncated time anchor");
             assert!(
                 (anchor - 19.0).abs() <= 1e-12,
@@ -5688,7 +5355,7 @@ mod tests {
             "a cohort with some rows entering at positive delayed-entry times is left-truncated"
         );
         for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, None)
+            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit)
                 .expect("resolve staggered-entry time anchor");
             assert!(
                 (anchor - 19.0).abs() <= 1e-12,
@@ -5944,32 +5611,6 @@ mod tests {
         assert!(
             seen.iter().all(|&hit| hit),
             "SURVIVAL_LIKELIHOOD_MODES is missing a variant: {seen:?}"
-        );
-    }
-
-    /// A caller-supplied anchor is validated once, in one place, so every front
-    /// end refuses the same values with the same message.
-    #[test]
-    fn time_anchor_override_rejects_non_finite_and_negative_values() {
-        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(
-                validate_survival_time_anchor_override(bad).is_err(),
-                "override {bad} must be refused"
-            );
-            assert!(
-                resolve_survival_time_anchor_for_mode(
-                    SurvivalLikelihoodMode::Transformation,
-                    &array![0.0, 1.0],
-                    &array![5.0, 6.0],
-                    Some(bad),
-                )
-                .is_err(),
-                "the rule must refuse override {bad}"
-            );
-        }
-        assert_eq!(
-            validate_survival_time_anchor_override(0.0).expect("zero is a legal anchor"),
-            SURVIVAL_TIME_FLOOR
         );
     }
 
@@ -8135,6 +7776,40 @@ mod tests {
     }
 
     // ── gam#2765 / gam#2767: the slope follow-up margin replays exactly ──
+
+    /// The tangent of the slope margin is the derivative of its value in `t`
+    /// inside the knots, at both boundary knots and beyond them, and an entry at
+    /// time zero has zero rows instead of `0 · 1/0`.
+    #[test]
+    fn slope_time_margin_tangent_is_the_derivative_of_its_value() {
+        let (first, last) = (0.5_f64, 8.0_f64);
+        let mut knots = vec![first.ln(); 4];
+        knots.extend([0.0, 1.1]);
+        knots.extend([last.ln(); 4]);
+        let basis = SurvivalCovariateTimeBasis { degree: 3, knots };
+        let rows = |times: &Array1<f64>| {
+            slope_time_margin_rows(&basis, times.view(), super::TimeMarginAbscissa::Entry)
+                .expect("slope margin rows")
+        };
+        let times = array![0.0, 0.1, first, 0.9, 1.0, 3.0, last, 40.0];
+        let step = 1e-5;
+        let at = rows(&times);
+        let above = rows(&(&times * (1.0 + step))).value;
+        let below = rows(&(&times * (1.0 - step))).value;
+        assert_eq!(at.derivative.dim(), (times.len(), 6));
+        assert!(at.value.row(0).iter().all(|&v| v == 0.0));
+        assert!(at.derivative.row(0).iter().all(|&v| v == 0.0));
+        for (row, &time) in times.iter().enumerate().skip(1) {
+            let slope = (&above.row(row) - &below.row(row)) / (2.0 * step * time);
+            assert!(at.derivative.row(row).iter().any(|v| v.abs() > 1e-3));
+            for (exact, measured) in at.derivative.row(row).iter().zip(&slope) {
+                assert!(
+                    (exact - measured).abs() < 1e-3 * (1.0 + exact.abs()),
+                    "t = {time}: tangent {exact}, difference quotient {measured}"
+                );
+            }
+        }
+    }
 
     /// The predict-time replay must reproduce the fit-time margin bit for bit.
     ///

@@ -53,20 +53,19 @@ use crate::transformation_normal::{
 
 use crate::wiggle::{WiggleBlockConfig, WigglePenaltyMetadata};
 
-use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam_data::ColumnKindTag;
 
 use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
 
 use gam_terms::smooth::{
     CoefficientGroupSpec, LinearTermSpec,
-    SpatialLengthScaleOptimizationOptions, StandardLatentCoordConfig, TermCollectionDesign,
+    SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
     TermCollectionSpec,
 };
 
 use crate::fit_orchestration::drivers::{
     SpatialLengthScaleOptimizationTiming,
     fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
-    fit_term_collectionwith_latent_coord_optimization,
     fit_term_collectionwith_spatial_length_scale_optimization_on_design,
     freeze_term_collection_from_design,
 };
@@ -74,8 +73,6 @@ use crate::fit_orchestration::drivers::{
 use gam_terms::smooth::build_term_collection_design;
 
 use crate::survival::PenaltyBlock;
-
-use gam_terms::latent::{AuxPriorFamily, AuxPriorStrength, LatentCoordValues, LatentIdMode};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
@@ -131,19 +128,11 @@ use gam_terms::term_builder::{
     smooth_type_uses_spatial_center_heuristic,
 };
 
-/// Shared analytic-penalty descriptor parser. Both this in-process workflow
-/// pipeline and the Python FFI (`gam-pyffi`) build their analytic-penalty
-/// registries through [`descriptors::build_analytic_penalty_registry_from_descriptors`],
-/// so the descriptor schema, defaults, shape checks, and error messages are
-/// identical for every caller.
-pub mod descriptors;
-
 mod deviation;
 pub mod drivers;
 
 mod entry;
 mod error;
-mod falling_link;
 mod fit;
 mod fit_config;
 mod materialize;

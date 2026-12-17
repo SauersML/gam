@@ -254,498 +254,6 @@ pub(crate) fn hash_array2<S: ndarray::Data<Elem = f64>>(
     }
 }
 
-pub(crate) fn hash_aux_prior_strength(
-    hasher: &mut Fingerprinter,
-    strength: gam_terms::latent::AuxPriorStrength,
-) {
-    use gam_terms::latent::AuxPriorStrength;
-    match strength {
-        AuxPriorStrength::Auto => hasher.write_str("auto"),
-        AuxPriorStrength::Fixed(value) => {
-            hasher.write_str("fixed");
-            hasher.write_f64(value);
-        }
-    }
-}
-
-pub(in crate::estimate) fn latent_id_mode_cache_fingerprint(
-    id_mode: &gam_terms::latent::LatentIdMode,
-) -> u64 {
-    use gam_terms::latent::{AuxPriorFamily, LatentIdMode};
-    let mut hasher = Fingerprinter::new();
-    hasher.write_str("latent-id-mode-cache-v1");
-    match id_mode {
-        LatentIdMode::AuxPrior {
-            u,
-            family,
-            strength,
-        } => {
-            hasher.write_str("aux-prior");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxPriorDimSelection {
-            u,
-            family,
-            strength,
-            ..
-        } => {
-            hasher.write_str("aux-prior-dim-selection");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::DimSelection { .. } => hasher.write_str("dim-selection"),
-        LatentIdMode::IsometryToReference {
-            reference,
-            strength,
-        } => {
-            hasher.write_str("isometry-to-reference");
-            hash_array2(&mut hasher, reference);
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxOutcome { head, .. } => {
-            use gam_terms::decoders::behavioral_head::AuxOutcomeFamily;
-            hasher.write_str("aux-outcome");
-            match head.family() {
-                AuxOutcomeFamily::Binomial => hasher.write_str("binomial"),
-                AuxOutcomeFamily::Multinomial { n_classes } => {
-                    hasher.write_str("multinomial");
-                    hasher.write_usize(n_classes);
-                }
-            }
-            hasher.write_usize(head.n_obs());
-            hasher.write_f64(head.effective_labeled_count());
-        }
-        LatentIdMode::None => hasher.write_str("none"),
-    }
-    hasher.finish_u64()
-}
-
-pub(crate) fn hash_array3(hasher: &mut Fingerprinter, values: &ndarray::Array3<f64>) {
-    let (a, b, c) = values.dim();
-    hasher.write_usize(a);
-    hasher.write_usize(b);
-    hasher.write_usize(c);
-    for &value in values {
-        hasher.write_f64(value);
-    }
-}
-
-pub(crate) fn hash_psi_slice(
-    hasher: &mut Fingerprinter,
-    target: &gam_terms::analytic_penalties::PsiSlice,
-) {
-    hasher.write_usize(target.range.start);
-    hasher.write_usize(target.range.end);
-    match target.latent_dim {
-        Some(latent_dim) => {
-            hasher.write_bool(true);
-            hasher.write_usize(latent_dim);
-        }
-        None => hasher.write_bool(false),
-    }
-}
-
-pub(crate) fn hash_gumbel_temperature_schedule(
-    hasher: &mut Fingerprinter,
-    schedule: &gam_problem::schedule::GumbelTemperatureSchedule,
-) {
-    use gam_problem::schedule::ScheduleKind;
-
-    hasher.write_f64(schedule.tau_start);
-    hasher.write_f64(schedule.tau_min);
-    match &schedule.decay {
-        ScheduleKind::Geometric { rate } => {
-            hasher.write_str("geometric");
-            hasher.write_f64(*rate);
-        }
-        ScheduleKind::Linear { steps } => {
-            hasher.write_str("linear");
-            hasher.write_usize(*steps);
-        }
-        ScheduleKind::ReciprocalIter => hasher.write_str("reciprocal-iter"),
-    }
-    hasher.write_usize(schedule.iter_count);
-}
-
-pub(crate) fn hash_gumbel_schedule_option(
-    hasher: &mut Fingerprinter,
-    schedule: &Option<gam_problem::schedule::GumbelTemperatureSchedule>,
-) {
-    match schedule {
-        Some(schedule) => {
-            hasher.write_bool(true);
-            hash_gumbel_temperature_schedule(hasher, schedule);
-        }
-        None => hasher.write_bool(false),
-    }
-}
-
-pub(crate) fn hash_isometry_reference(
-    hasher: &mut Fingerprinter,
-    reference: &gam_terms::analytic_penalties::IsometryReference,
-) {
-    use gam_terms::analytic_penalties::IsometryReference;
-
-    match reference {
-        IsometryReference::Euclidean => hasher.write_str("euclidean"),
-        IsometryReference::UserSupplied(values) => {
-            hasher.write_str("user-supplied");
-            hash_array2(hasher, values.as_ref());
-        }
-    }
-}
-
-pub(crate) fn hash_weight_field(
-    hasher: &mut Fingerprinter,
-    field: &gam_terms::analytic_penalties::WeightField,
-) {
-    use gam_terms::analytic_penalties::WeightField;
-
-    match field {
-        WeightField::Identity => hasher.write_str("identity"),
-        WeightField::Factored { u, rank, p_out } => {
-            hasher.write_str("factored");
-            hash_array2(hasher, u.as_ref());
-            hasher.write_usize(*rank);
-            hasher.write_usize(*p_out);
-        }
-    }
-}
-
-pub(crate) fn hash_sparsity_kind(
-    hasher: &mut Fingerprinter,
-    kind: gam_terms::analytic_penalties::SparsityKind,
-) {
-    use gam_terms::analytic_penalties::SparsityKind;
-
-    match kind {
-        SparsityKind::SmoothedL1 { eps } => {
-            hasher.write_str("smoothed-l1");
-            hasher.write_f64(eps);
-        }
-        SparsityKind::Hoyer => hasher.write_str("hoyer"),
-        SparsityKind::Log { delta } => {
-            hasher.write_str("log");
-            hasher.write_f64(delta);
-        }
-    }
-}
-
-pub(crate) fn hash_difference_op_kind(
-    hasher: &mut Fingerprinter,
-    kind: &gam_terms::analytic_penalties::DifferenceOpKind,
-) {
-    use gam_terms::analytic_penalties::DifferenceOpKind;
-
-    match kind {
-        DifferenceOpKind::ForwardDiff1D => hasher.write_str("forward-diff-1d"),
-        DifferenceOpKind::GraphEdges(edges) => {
-            hasher.write_str("graph-edges");
-            hasher.write_usize(edges.len());
-            for &(from, to) in edges {
-                hasher.write_usize(from);
-                hasher.write_usize(to);
-            }
-        }
-    }
-}
-
-pub(crate) fn hash_groups(hasher: &mut Fingerprinter, groups: &[Vec<usize>]) {
-    hasher.write_usize(groups.len());
-    for group in groups {
-        hasher.write_usize(group.len());
-        for &axis in group {
-            hasher.write_usize(axis);
-        }
-    }
-}
-
-pub(crate) fn hash_analytic_penalty_kind(
-    hasher: &mut Fingerprinter,
-    penalty: &gam_terms::analytic_penalties::AnalyticPenaltyKind,
-) {
-    use gam_terms::analytic_penalties::{AnalyticPenaltyKind, PenaltyConcavity};
-
-    hasher.write_str(penalty.name());
-    hasher.write_str(&format!("{:?}", penalty.tier()));
-    hasher.write_usize(penalty.rho_count());
-    match penalty {
-        AnalyticPenaltyKind::Isometry(p) => {
-            hasher.write_str("isometry");
-            hash_psi_slice(hasher, &p.target);
-            hash_isometry_reference(hasher, &p.reference);
-            hasher.write_usize(p.rho_index);
-            hasher.write_usize(p.p_out);
-            hash_weight_field(hasher, &p.weight);
-            hasher.write_f64(p.scalar_weight);
-            // The `jacobian_cache` / `jacobian_second_cache` /
-            // `third_decoder_derivative` slots are interior-mutable
-            // (`RwLock<Option<Arc<…>>>`), lazily populated, and θ-DEPENDENT:
-            // the SAE/IFT driver calls `refresh_caches` each outer step so the
-            // cached J / H / K reflect the Jacobian at the *current* outer θ.
-            // They are NOT part of this penalty's identity — they are a pure
-            // (recomputable) function of the basis + θ, and the basis identity
-            // is already captured exactly by the hashed design matrix / latent
-            // fingerprint. Hashing the live cache snapshot made
-            // the persistent warm-start key non-reproducible across otherwise
-            // identical fits: a cold fit opens its session with the slots empty
-            // (`None`), while a repeat fit sees them populated from the prior
-            // run's converged θ, so the key drifted and the `skip-outer-
-            // validation` warm hit was lost (issue #1048). The stored payload is
-            // the converged (ρ, β) — equivalence to recomputing is unaffected by
-            // dropping these derived snapshots from the key, so we deliberately
-            // do NOT hash them.
-        }
-        AnalyticPenaltyKind::Sparsity(p) => {
-            hasher.write_str("sparsity");
-            hasher.write_str(&format!("{:?}", p.target_tier));
-            hash_sparsity_kind(hasher, p.kind);
-            hasher.write_f64(p.weight);
-            hasher.write_bool(p.learns_smoothing());
-        }
-        AnalyticPenaltyKind::SoftmaxAssignmentSparsity(p) => {
-            hasher.write_str("softmax-assignment-sparsity");
-            hasher.write_usize(p.k_atoms);
-            hasher.write_f64(p.temperature);
-            hasher.write_f64(p.weight);
-        }
-        AnalyticPenaltyKind::OrderedBetaBernoulli(p) => {
-            hasher.write_str("ibp-assignment");
-            hasher.write_usize(p.k_max);
-            hasher.write_f64(p.alpha);
-            hasher.write_f64(p.tau);
-            hash_gumbel_schedule_option(hasher, &p.temperature_schedule);
-            hasher.write_bool(p.learnable_alpha);
-            hasher.write_f64(p.weight);
-        }
-        AnalyticPenaltyKind::Ard(p) => {
-            hasher.write_str("ard");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.latent_dim);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.rho_indices.len());
-            for &idx in &p.rho_indices {
-                hasher.write_usize(idx);
-            }
-            hasher.write_f64(p.n_eff);
-        }
-        AnalyticPenaltyKind::TopKActivation(p) => {
-            hasher.write_str("topk-activation");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.k);
-            hasher.write_usize(p.latent_dim);
-            hasher.write_f64(p.weight);
-        }
-        AnalyticPenaltyKind::SmoothThreshold(p) => {
-            hasher.write_str("smooth_threshold");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.latent_dim);
-            hash_array_view(hasher, p.thresholds.view());
-            hasher.write_f64(p.weight);
-            hasher.write_f64(p.smoothing_eps);
-        }
-        AnalyticPenaltyKind::TotalVariation(p) => {
-            hasher.write_str("total-variation");
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hash_difference_op_kind(hasher, &p.difference_op);
-            hasher.write_f64(p.smoothing_eps);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::NuclearNorm(p) => {
-            hasher.write_str("nuclear-norm");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_f64(p.smoothing_eps);
-            match p.max_rank {
-                Some(max_rank) => {
-                    hasher.write_bool(true);
-                    hasher.write_usize(max_rank);
-                }
-                None => hasher.write_bool(false),
-            }
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::BlockSparsity(p) => {
-            hasher.write_str("block-sparsity");
-            hash_psi_slice(hasher, &p.target);
-            hash_groups(hasher, &p.groups);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_f64(p.smoothing_eps);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::MechanismSparsity(p) => {
-            hasher.write_str("mechanism-sparsity");
-            hash_psi_slice(hasher, &p.target);
-            hash_groups(hasher, &p.feature_groups);
-            hasher.write_f64(p.weight);
-            hasher.write_f64(p.smoothing_eps);
-            hasher.write_f64(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::RowPrecisionPrior(p) => {
-            hasher.write_str("row-precision-prior");
-            hash_array3(hasher, &p.lambda_per_row);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-            hash_psi_slice(hasher, &p.target);
-        }
-        AnalyticPenaltyKind::IvaeRidgeMeanGauge(p) => {
-            hasher.write_str("ivae-ridge-mean-gauge");
-            hash_array2(hasher, &p.aux);
-            hash_array2(hasher, &p.ridge_inv);
-            hasher.write_f64(p.ridge_eps);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-            hash_psi_slice(hasher, &p.target);
-        }
-        AnalyticPenaltyKind::ParametricRowPrecisionPrior(p) => {
-            hasher.write_str("parametric-row-precision-prior");
-            hash_array2(hasher, &p.aux);
-            hash_array_view(hasher, p.log_alpha.view());
-            hash_array_view(hasher, p.raw_beta.view());
-            hash_array2(hasher, &p.mu);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hash_psi_slice(hasher, &p.target);
-        }
-        AnalyticPenaltyKind::ScadMcp(p) => {
-            hasher.write_str("scad-mcp");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_f64(p.gamma);
-            hasher.write_f64(p.smoothing_eps);
-            match p.variant {
-                PenaltyConcavity::Mcp => hasher.write_str("mcp"),
-                PenaltyConcavity::Scad => hasher.write_str("scad"),
-            }
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::BlockOrthogonality(p) => {
-            hasher.write_str("block-orthogonality");
-            hash_psi_slice(hasher, &p.target);
-            hash_groups(hasher, &p.groups);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::DecoderIncoherence(p) => {
-            hasher.write_str("decoder-incoherence");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.block_sizes.len());
-            for &m in &p.block_sizes {
-                hasher.write_usize(m);
-            }
-            hasher.write_usize(p.p_out);
-            hasher.write_usize(p.k_atoms);
-            hasher.write_usize(p.pairs.len());
-            for &(j, k, w) in &p.pairs {
-                hasher.write_usize(j);
-                hasher.write_usize(k);
-                hasher.write_f64(w);
-            }
-            hasher.write_f64(p.weight);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::Orthogonality(p) => {
-            hasher.write_str("orthogonality");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.latent_dim);
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::NestedPrefix(p) => {
-            hasher.write_str("nested-prefix");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_str(&format!("{:?}", p.target_tier));
-            hasher.write_usize(p.prefix_sizes.len());
-            for &m in &p.prefix_sizes {
-                hasher.write_usize(m);
-            }
-            hasher.write_usize(p.shell_weights.len());
-            for &w in &p.shell_weights {
-                hasher.write_f64(w);
-            }
-            hasher.write_f64(p.eps);
-            hasher.write_usize(p.rho_indices.len());
-            for &idx in &p.rho_indices {
-                hasher.write_usize(idx);
-            }
-        }
-        AnalyticPenaltyKind::Monotonicity(p) => {
-            hasher.write_str("monotonicity");
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            hasher.write_f64(p.direction);
-            hasher.write_f64(p.smoothing_eps);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::SheafConsistency(p) => {
-            hasher.write_str("sheaf-consistency");
-            hasher.write_f64(p.weight());
-            let dims = p.stalk_dims();
-            hasher.write_usize(dims.len());
-            for &d in dims {
-                hasher.write_usize(d);
-            }
-        }
-        AnalyticPenaltyKind::HarmonicRoughness(p) => {
-            hasher.write_str("harmonic-roughness");
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            // Per-period diagonal weights are the penalty's identity: the
-            // resolved operator tiles them across the `n_eff` rows, so two
-            // penalties with equal (weight, n_eff, rho_index) but different
-            // row_weights are distinct and must not share a warm-start key.
-            hasher.write_usize(p.row_weights.len());
-            for &w in &p.row_weights {
-                hasher.write_f64(w);
-            }
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-    }
-}
-
-pub(crate) fn analytic_penalty_registry_fingerprint(
-    registry: &gam_terms::analytic_penalties::AnalyticPenaltyRegistry,
-) -> u64 {
-    let mut hasher = Fingerprinter::new();
-    hasher.write_str("analytic-penalty-registry-v1");
-    hasher.write_usize(registry.penalties.len());
-    for penalty in &registry.penalties {
-        hash_analytic_penalty_kind(&mut hasher, penalty);
-    }
-    hasher.finish_u64()
-}
-
 pub(crate) fn hash_design_matrix(
     hasher: &mut Fingerprinter,
     design: &DesignMatrix,
@@ -1162,8 +670,13 @@ pub(crate) struct Gam784BlockDesign {
 
 /// `s = A t` for a column-major `A`, the moved axes in order. Every path (one
 /// node, the node batch, the rounding band, the second-order pass) forms `s`
-/// here, so the same `t` gives the bit-identical `s` on each.
-fn displacement_into(design: &Array2<f64>, t: ArrayView1<'_, f64>, s: &mut [f64]) {
+/// here, so the same `t` gives the bit-identical `s` on each, over any `rows`.
+fn displacement_into(
+    design: &Array2<f64>,
+    rows: std::ops::Range<usize>,
+    t: ArrayView1<'_, f64>,
+    s: &mut [f64],
+) {
     assert_eq!(
         t.len(),
         design.ncols(),
@@ -1173,7 +686,7 @@ fn displacement_into(design: &Array2<f64>, t: ArrayView1<'_, f64>, s: &mut [f64]
     for (column, &step) in design.columns().into_iter().zip(t) {
         if step != 0.0 {
             let column = column.to_slice().expect("the block design is column-major");
-            sweep_rows::<AddScaled, 1, 1, 1, 0>([step], [column], [&mut *s]);
+            sweep_rows::<AddScaled, 1, 1, 1, 0>([step], [&column[rows.clone()]], [&mut *s]);
         }
     }
 }
@@ -1241,12 +754,15 @@ impl NodeScratch {
 }
 
 impl Gam784BlockTarget<'_> {
-    /// The per-row displacement `s = X_t V_b t = A t` of a whitened block
-    /// displacement `t`.
-    pub(crate) fn displacement(&self, t: ArrayView1<'_, f64>) -> Vec<f64> {
-        let mut s = vec![0.0; self.eta_hat.len()];
-        displacement_into(&self.block_design.product, t, &mut s);
-        s
+    /// The displacement `s = X_t V_b t = A t` of the rows `rows` under a whitened
+    /// block displacement `t`.
+    pub(crate) fn displacement(
+        &self,
+        rows: std::ops::Range<usize>,
+        t: ArrayView1<'_, f64>,
+        s: &mut [f64],
+    ) {
+        displacement_into(&self.block_design.product, rows, t, s);
     }
 
     /// The excess, the displaced score and the rounding band at `t`. A row that
@@ -1258,7 +774,8 @@ impl Gam784BlockTarget<'_> {
         keep_score: bool,
         with_band: bool,
     ) -> BlockNodeEvaluation {
-        displacement_into(&self.block_design.product, t, &mut scratch.displacement);
+        let rows = 0..scratch.displacement.len();
+        self.displacement(rows, t, &mut scratch.displacement);
         let evaluated = self
             .canonical_node(t, scratch, with_band)
             .or_else(|| self.oracle_node(t, scratch, with_band).ok())
@@ -1295,7 +812,8 @@ impl Gam784BlockTarget<'_> {
         if !with_band {
             return Some((excess, 0.0));
         }
-        displacement_into(&self.block_design.absolute, t.mapv(f64::abs).view(), moved);
+        let t = t.mapv(f64::abs);
+        displacement_into(&self.block_design.absolute, 0..moved.len(), t.view(), moved);
         Some((excess, rows.excess_band(s, weights, moved, self.displacement_growth())))
     }
 

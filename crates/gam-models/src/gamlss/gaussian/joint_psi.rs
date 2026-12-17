@@ -79,8 +79,6 @@ impl GaussianLsRow {
 }
 
 impl ChannelRow<2> for GaussianLsRow {
-    const TAYLOR_ORDER: [i32; 2] = [0, 0];
-
     #[inline(always)]
     fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
         let atom = self.order2();

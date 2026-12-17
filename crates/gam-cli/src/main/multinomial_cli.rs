@@ -1,64 +1,41 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MULTINOMIAL_MODEL_CLASS, MultinomialFitRequest, MultinomialModelEnvelope,
-    MultinomialSavedModel, MultinomialSpreadDecline, fit_penalized_multinomial_formula,
+    MultinomialFitRequest, MultinomialSavedModel, MultinomialSpreadDecline,
+    fit_penalized_multinomial_formula,
     predict_multinomial_formula, predict_multinomial_formula_with_se,
 };
+use gam_problem::saved_model::{saved_model_header, write_saved_model};
 
-/// Peek a model file's JSON discriminator to detect a persisted multinomial
-/// envelope before committing to a full `SavedModel` deserialize. Returns
-/// `false` for a standard `SavedModel` file (no matching discriminator) and for
-/// an unreadable / non-JSON file — in the latter case the caller's own
-/// `SavedModel::load_from_path` surfaces the real error.
-pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    value.get("model_class").and_then(|v| v.as_str()) == Some(MULTINOMIAL_MODEL_CLASS)
+/// The kind of the saved model at `path`. A file that cannot be read has none: the caller's own load
+/// reports the error.
+pub(crate) fn saved_model_kind(path: &Path) -> Option<String> {
+    saved_model_header(&std::fs::read(path).ok()?).ok()?.kind
 }
 
-/// Reject a multinomial model at the entry of a post-fit command that has no
-/// multinomial path (`diagnose` / `sample` / `generate` / `report`). The Python
-/// surface exposes only `fit`/`predict`/`summary` for the multinomial family, so
-/// this is a clean parity boundary rather than a deferral — it turns the
-/// otherwise-cryptic `SavedModel` JSON parse failure into a directed message.
-pub(crate) fn reject_multinomial_model(path: &Path, command: &str) -> Result<(), String> {
-    if is_multinomial_model_file(path) {
-        return Err(format!(
-            "`gam {command}` does not support multinomial models; multinomial supports `fit` and \
-             `predict` (per-class softmax probabilities)"
-        ));
-    }
-    Ok(())
+/// Refuse a model with several outputs at the entry of a command that reads only scalar models. The
+/// Python package has the same commands for these models.
+pub(crate) fn refuse_multi_output_model(path: &Path, command: &str) -> Result<(), String> {
+    let (kind, supported) = match saved_model_kind(path).as_deref() {
+        Some(SAVED_MULTINOMIAL_KIND) => (SAVED_MULTINOMIAL_KIND, "`fit` and `predict`"),
+        Some(SAVED_RESPONSE_GEOMETRY_KIND) => {
+            (SAVED_RESPONSE_GEOMETRY_KIND, "`fit`, `predict` and `summary`")
+        }
+        _ => return Ok(()),
+    };
+    Err(format!("`gam {command}` does not support {kind} models; they support {supported}"))
 }
 
 fn load_multinomial_model(path: &Path) -> Result<MultinomialSavedModel, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed to read multinomial model '{}': {e}", path.display()))?;
-    let envelope = MultinomialModelEnvelope::from_json_bytes(&bytes).map_err(|e| {
-        format!(
-            "failed to parse multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
-    Ok(envelope.saved)
+    MultinomialSavedModel::from_saved_bytes(&bytes)
+        .map_err(|e| format!("failed to parse multinomial model '{}': {e}", path.display()))
 }
 
-fn write_multinomial_model(path: &Path, saved: MultinomialSavedModel) -> Result<(), String> {
-    let bytes = MultinomialModelEnvelope::new(saved)
-        .map_err(|e| e.to_string())?
-        .to_json_bytes()
-        .map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| {
-        format!(
-            "failed to write multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
+fn write_multinomial_model(path: &Path, saved: &MultinomialSavedModel) -> Result<(), String> {
+    let bytes = saved.to_saved_bytes().map_err(|e| e.to_string())?;
+    write_saved_model(path, &bytes).map_err(|e| e.to_string())?;
     cli_out!("saved model: {}", path.display());
     Ok(())
 }
@@ -125,9 +102,6 @@ pub(crate) fn run_fit_multinomial(
             "--slope-formula/--z-column is not supported for --family multinomial".to_string(),
         );
     }
-    if fit_config.transformation_normal {
-        return Err("--transformation-normal conflicts with --family multinomial".to_string());
-    }
     if fit_config.firth {
         return Err(
             "--firth is not accepted for --family multinomial: the Firth/Jeffreys separation \
@@ -177,7 +151,7 @@ pub(crate) fn run_fit_multinomial(
     );
 
     print_multinomial_fit_summary(&saved);
-    write_multinomial_model(out, saved)
+    write_multinomial_model(out, &saved)
 }
 
 /// Predict per-class softmax probabilities for a persisted multinomial model.

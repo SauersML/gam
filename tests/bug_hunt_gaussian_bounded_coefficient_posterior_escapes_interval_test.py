@@ -50,9 +50,7 @@ import gamfit
 
 def _bounded_slope_draws(model: Any, frame: pd.DataFrame) -> np.ndarray:
     samples = model.sample(frame, samples=4000, seed=1)
-    names = list(samples.coefficient_names)
-    slope_idx = names.index("beta_1") if "beta_1" in names else len(names) - 1
-    return np.asarray(samples.to_numpy())[:, slope_idx]
+    return np.asarray(samples.to_numpy())[:, 1]
 
 
 def test_binomial_bounded_posterior_stays_in_interval_control() -> None:

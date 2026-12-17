@@ -1,10 +1,20 @@
 //! Models of a response on a manifold, and the transforms of `gamfit.response_geometry`.
 
-use crate::*;
+use crate::convert::{Numbers, json_to_py};
+use crate::errors::{
+    DataError, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
+    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, workflow_error_to_pyerr,
+};
+use crate::PyObject;
+use crate::table::PyEncodedTable;
 use gam::geometry::{response_curvature, simplex, sphere};
 use gam_predict::response_geometry::{
     ResponseGeometryError, ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
+use ndarray::{Array1, ArrayView1, ArrayView2};
+use numpy::{IntoPyArray, PyArray1, PyArray2};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyType};
 use std::sync::Arc;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -18,18 +28,19 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// A fitted model of a response on a manifold. It pickles as its saved bytes.
 #[pyclass(module = "gamfit._rust", name = "_ResponseGeometryModel", frozen)]
-struct PyResponseGeometryModel {
+pub(crate) struct PyResponseGeometryModel {
     model: Arc<ResponseGeometryModel>,
 }
 
 #[pymethods]
 impl PyResponseGeometryModel {
     #[new]
-    fn new(py: Python<'_>, saved: Vec<u8>) -> PyResult<Self> {
+    pub(crate) fn open(saved: Bound<'_, PyBytes>) -> PyResult<Self> {
+        let document = saved.as_bytes();
         let model = detach_typed_py_result(
-            py,
-            "loading a response-geometry model",
-            move || ResponseGeometryModel::from_saved_bytes(&saved),
+            saved.py(),
+            "opening a saved response-geometry model",
+            move || ResponseGeometryModel::from_saved_bytes(document),
             saved_document_error_to_pyerr,
         )?;
         Ok(Self {
@@ -56,25 +67,36 @@ impl PyResponseGeometryModel {
         &self.model.template().payload().training_table_kind
     }
 
-    fn summary(&self, py: Python<'_>) -> PyResult<PyObject> {
-        json_value_to_py(py, &self.model.summary())
+    #[getter]
+    fn inference_notes(&self) -> Vec<String> {
+        self.model.template().payload().inference_notes.clone()
     }
 
-    /// `(response, tangent)` at the rows of a table.
+    /// See [`gam_predict::model_frame::positional_headers`].
+    fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
+        gam_predict::model_frame::model_positional_headers(self.model.template(), width)
+            .map_err(frame_error_to_pyerr)
+    }
+
+    fn summary(&self, py: Python<'_>) -> PyResult<PyObject> {
+        json_to_py(py, &self.model.summary())
+    }
+
+    /// The response at the rows of a table.
     fn predict<'py>(
         &self,
         py: Python<'py>,
         rows: PyRef<'py, PyEncodedTable>,
-    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let model = Arc::clone(&self.model);
         let dataset = rows.for_model(py, model.template())?;
-        let (response, tangent) = detach_typed_py_result(
+        let response = detach_typed_py_result(
             py,
             "response-geometry prediction",
             move || model.predict(dataset),
             DataError::new_err,
         )?;
-        Ok((response.into_pyarray(py), tangent.into_pyarray(py)))
+        Ok(response.into_pyarray(py))
     }
 }
 

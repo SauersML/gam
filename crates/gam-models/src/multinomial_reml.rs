@@ -1238,12 +1238,9 @@ impl MultinomialFamily {
                 // but they are **not** gauge-redundant aliases: the true joint
                 // Jacobian is block-diagonal `blkdiag(X, …, X)` with full rank
                 // `(K−1)·P`. Supplying an `AdditiveBlockJacobian` that places
-                // block `a`'s design in its own output channel routes
-                // canonicalisation through the channel-aware identifiability
-                // audit (one output per class). Without it the flat audit
-                // assembles `[X | X | … | X]` over the same N rows, mistakes the
-                // repeated columns for aliases, and strips every block past
-                // `class_0` to width 0 — the failure in #363. The declaration
+                // block `a`'s design in its own output channel says so; without it
+                // the audit would see `[X | X | … | X]` over the same N rows and
+                // strip every block past `class_0` to width 0 (#363). The declaration
                 // is wrapped in `MultinomialClassChannelJacobian` so it ALSO
                 // says the block owns its geometry at raw width: this family
                 // assembles from the `X` it captured, never from the callback,
@@ -5484,6 +5481,7 @@ mod tests {
                 &specs,
                 &vec![gam_problem::CoefficientCoordinate::Spanning; specs.len()],
                 None,
+                &[],
             )
             .expect("a rank-deficient shared design must canonicalise, not fail closed");
 

@@ -2,8 +2,8 @@
 (pyGAM audit PKG-02 / api F1, lane pyclass-module-path).
 
 The research pyclasses declared ``module = "gam_pyffi._rust"`` (a crate name,
-not an importable Python module), and ``_EncodedTable`` / ``_JointEventModel``
-/ ``_EventHistoryModel`` declared no module at all, so they reported
+not an importable Python module), and ``_EncodedTable`` and
+``_EventHistoryModel`` declared no module at all, so they reported
 ``builtins``. Either way ``pickle`` could not resolve the class by reference,
 ``repr`` pointed at a path that does not exist, and ``importlib`` could not
 find the class from its own ``__module__`` / ``__qualname__``.
@@ -28,8 +28,8 @@ _EXPORTED_CLASSES = sorted(
 def test_extension_exports_classes() -> None:
     # Guard against the parametrization below silently collapsing to nothing.
     assert "_FittedModel" in _EXPORTED_CLASSES
-    assert "SphereManifold" in _EXPORTED_CLASSES
-    assert "ARDPenalty" in _EXPORTED_CLASSES
+    assert "_EncodedTable" in _EXPORTED_CLASSES
+    assert "ConvergenceError" in _EXPORTED_CLASSES
 
 
 @pytest.mark.parametrize("name", _EXPORTED_CLASSES)

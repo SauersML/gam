@@ -7431,7 +7431,7 @@ fn unit_weight_structural_edf_rejects_noncanonical_log_strengths() {
 /// the optimizer's lower wall is the independent default `-10`; a term whose
 /// edf=1 crossing ρ* fell in `(-12, -10)` got an upper bound at ρ* < -10,
 /// inverting the box and panicking in `project_to_bounds`' `f64::clamp(min, max)`
-/// with `min > max` across the FFI (the binomial `flexible_link=True` fit).
+/// with `min > max` across the FFI (the binomial fit with a flexible link).
 ///
 /// This constructs exactly that term: two range directions with generalized
 /// eigenvalues γ = 2e-5, so edf(ρ) = 2·γ/(γ+e^ρ) crosses 1 at

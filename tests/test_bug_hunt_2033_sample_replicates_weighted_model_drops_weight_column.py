@@ -11,7 +11,7 @@ in a frame from which it had already been projected away and raised
 ``weights column 'w' not found`` for **every** weighted model — even when the
 caller passed the weight column in explicitly.
 
-The fix keeps the weight column in ``prediction_consumable_columns`` so it
+The fix keeps the weight column among those that a prediction reads, so it
 survives projection. A later root-cause cutover (#2300) made it required at
 replicate time: replacing a missing fitted weight by one samples from a
 different observation law and must fail loudly.

@@ -123,7 +123,7 @@ fn build_fixture(n: usize, seed: u64) -> (Vec<String>, Vec<csv::StringRecord>, V
 
 fn fit_ctn(dataset: &EncodedDataset) -> (FittedModel, Array1<f64>) {
     let config = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload(

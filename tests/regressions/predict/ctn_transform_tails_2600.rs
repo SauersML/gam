@@ -95,7 +95,7 @@ fn fit_lognormal_ctn(unit: f64) -> Fixture {
     let dataset =
         encode_recordswith_inferred_schema(headers, rows).expect("encode the lognormal column");
     let config = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload("y ~ 1".to_string(), &dataset, &config)
@@ -577,5 +577,5 @@ fn ctn_prediction_publishes_the_posterior_mean_and_the_observation_band() {
     assert!(band.linear_predictor_standard_error.is_none());
 
     let refusal = publish(Some(0.95), false).err().expect("no band of the mean").to_string();
-    assert!(refusal.contains("no response-scale standard error"), "{refusal}");
+    assert!(refusal.contains("no interval for the mean"), "{refusal}");
 }

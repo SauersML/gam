@@ -173,7 +173,7 @@ fn latent_binary_criterion_differentiates_the_moving_guard() {
         x_time_exit: problem.prepared.design_exit.clone(),
         x_mean: problem.blocks[1].design.clone(),
         time_derivative_guard_rows: problem.prepared.derivative_guard_rows.clone(),
-        quadctx: Arc::new(QuadratureContext::new()),
+        kernels: Arc::new(KernelStore::new(ROWS)),
         baseline_theta_rows: None,
         jeffreys_armed: false,
     };
@@ -201,7 +201,7 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
         unloaded_mass_right: zeros,
         x_mean: problem.blocks[1].design.clone(),
         time_derivative_guard_rows: problem.prepared.derivative_guard_rows.clone(),
-        quadctx: Arc::new(QuadratureContext::new()),
+        kernels: Arc::new(KernelStore::new(ROWS)),
         baseline_theta_rows: None,
         jeffreys_armed: false,
     };

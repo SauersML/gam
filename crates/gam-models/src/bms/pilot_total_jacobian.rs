@@ -53,7 +53,7 @@ pub(crate) struct BmsCalibratedPilot<'a> {
     z: &'a Array1<f64>,
     observed_intercept: Array1<f64>,
     observed_slope: Array1<f64>,
-    eta: Array1<f64>,
+    pub(crate) eta: Array1<f64>,
     link_argument: Array1<f64>,
     /// `∂A_i/∂η_m,i = g_i·q'_i`.
     marginal_scale: Array1<f64>,
@@ -166,7 +166,7 @@ impl<'a> BmsCalibratedPilot<'a> {
 
     /// Calibrate every row at marginal predictor `marginal_eta` and observed
     /// slope `observed_slope`.
-    fn calibrated(
+    pub(crate) fn calibrated(
         latent_measure: &'a LatentMeasureKind,
         base_link: &InverseLink,
         probit_scale: f64,

@@ -317,7 +317,7 @@ pub fn fast_av_view_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     av_into(a.view(), v.view(), out, compensated_dot);
 }
 
-/// Apply a symmetric matrix by [`fused_dot`], for iterations such as Lanczos
+/// Apply a symmetric matrix by `fused_dot`, for iterations such as Lanczos
 /// that certify the residual of what they return.
 pub fn symmetric_matvec_into(
     matrix: &Array2<f64>,

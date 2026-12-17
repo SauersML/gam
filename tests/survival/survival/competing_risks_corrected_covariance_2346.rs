@@ -5,22 +5,18 @@
 //! back) stop hard-erroring on competing-risks models.
 //!
 //! The fit-side chain under test (gam-custom-family):
-//! `joint_smoothing_correction` builds the first-order ρ-uncertainty inflation
-//! `C = A·V_ρ·Aᵀ` (`A = V_cond·U`, `U[:,o] = (∂S_λ/∂ρ_o)·β̂`) from the SAME
-//! analytic outer ρ-Hessian the criterion certificate judged, excludes rail
-//! coordinates (#2337 Thm 2.3), lifts `C` through the identifiability gauge
-//! alongside the conditional covariance, and publishes
-//! `beta_covariance_corrected = V_cond + C` with
-//! `FirstOrderIdentifiedSubspace` provenance on the fit inference.
+//! `smoothing_corrected` averages over every smoothing parameter and builds the first-order
+//! correction `J·V_ρ·Jᵀ` beside it, from the SAME analytic outer ρ-Hessian the criterion
+//! certificate judged, without the rail coordinates (#2337 Thm 2.3). Both are lifted through
+//! the identifiability gauge alongside the conditional covariance.
 //!
 //! Assertions:
 //! 1. presence — the corrected covariance and its typed method are on the fit;
 //! 2. shape — corrected matches the conditional covariance dimensions
 //!    (cross-cause blocks retained, nothing collapsed per-cause);
-//! 3. inflation — `C = V_c − V_cond` is the PSD ρ-uncertainty term, so every
-//!    diagonal of the corrected matrix is ≥ the conditional diagonal (within
-//!    roundoff) and at least one strictly grows (the smoothing parameters of a
-//!    REML fit on finite data are not known exactly);
+//! 3. inflation — the first-order term is PSD and not zero (the smoothing parameters of a
+//!    REML fit on finite data are not known exactly), and the averaged one is not zero. An
+//!    average may also shrink a variance, so its sign is not asserted;
 //! 4. symmetry + finiteness of the corrected matrix.
 
 use csv::StringRecord;
@@ -128,22 +124,13 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
         .fit
         .smoothing_correction_method()
         .expect("#2346: the corrected covariance must carry its typed method provenance");
-    match method {
-        SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-            active_rank,
-            rho_dimension,
-        } => {
-            assert!(
-                active_rank >= 1 && active_rank <= rho_dimension,
-                "#2346: identified interior rank {active_rank} must be within the \
-                 rho dimension {rho_dimension}",
-            );
-        }
-        other => panic!(
-            "#2346: expected FirstOrderIdentifiedSubspace provenance, got {other:?} — \
-             a named approximation must not be reported as the exact first-order channel"
+    assert!(
+        matches!(
+            method,
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension } if rho_dimension >= 1
         ),
-    }
+        "#2346: every selected smoothing parameter is averaged over, got {method:?}",
+    );
 
     // (2) Shape: the corrected matrix lives on the SAME stacked coefficient
     // space (cross-cause blocks retained).
@@ -153,16 +140,21 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
         "#2346: corrected covariance must match the conditional stacked dimensions"
     );
 
-    // (3) The ρ-uncertainty term `C = A·V_ρ·Aᵀ` is PSD, and REML smoothing
+    // (3) The first-order term `C = J·V_ρ·Jᵀ` is PSD, and REML smoothing
     // parameters on finite data carry genuine uncertainty, so `C` is not zero.
     // The theorem is about `C` on the ambient Gaussian `N(β̂, V_cond)`: both
     // published covariances are that law and `N(β̂, V_cond + C)` truncated to the
     // baseline cone (gam#3575), and truncation does not preserve the per-coordinate
     // order of two Gaussians' variances, so their diagonals are not compared.
-    let correction = fit
+    let averaged = fit
         .fit
         .smoothing_correction()
         .expect("#2346: the corrected covariance must carry its ρ-uncertainty term");
+    assert_eq!(averaged.dim(), conditional.dim(), "#2346: averaged correction shape");
+    let correction = fit
+        .fit
+        .smoothing_correction_first_order()
+        .expect("#2346: the first-order term is kept beside the average");
     assert_eq!(correction.dim(), conditional.dim(), "#2346: correction shape");
     let p = corrected.nrows();
     let frobenius = correction.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -181,6 +173,10 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
         (0..p).any(|i| correction[[i, i]] > resolution),
         "#2346: the ρ-uncertainty inflation must strictly widen at least one ambient \
          coefficient variance (a zero correction means the channel is dead)"
+    );
+    assert!(
+        averaged.iter().any(|value| value.abs() > resolution),
+        "#2346: the average over the smoothing parameters must change the covariance"
     );
 
     // (4) Symmetry + finiteness.

@@ -1,8 +1,8 @@
-//! The crate's test-only rounding-bound tracker (#2961 bar ruling): two routes
-//! to one quantity agree within the sum of their own forward rounding bounds,
-//! above a magnitude floor.
+//! The crate's test-only rounding-bound tracker: a value beside the forward
+//! rounding bound of the route that produced it.
 #![cfg(test)]
 
+use crate::scalar::Jet;
 use gam_math::nested_dual::JetField;
 
 /// A value carried with the forward rounding bound of the route that
@@ -18,8 +18,8 @@ use gam_math::nested_dual::JetField;
 /// MIN_POSITIVE) >= ulp(f)`, plus the propagated `|f'| mu`.
 /// - `crate::scalar::{sqrt, recip}`: derived. IEEE 754 squareRoot and
 ///   division are correctly rounded, within half an ulp.
-/// - `crate::scalar::{exp, ln}`: CITED FROM THE RUNTIME LIBM (glibc 2.28
-///   dbl-64 on MSI's Rocky 8.10), not derived from Rust's contract, which
+/// - `crate::scalar::{exp, ln}`: CITED FROM THE RUNTIME LIBM (glibc 2.28,
+///   dbl-64), not derived from Rust's contract, which
 ///   leaves the precision of `f64::exp` and `f64::ln` unspecified. glibc
 ///   2.28's `sysdeps/ieee754/dbl-64/e_exp.c` (IBM uexp.c) states "Maximum ULP
 ///   error is 0.500008" (:281-282, :332), and `e_log.c` (IBM ulog.c) states
@@ -45,18 +45,16 @@ impl Bound {
     pub(crate) fn rounding(&self) -> f64 {
         f64::EPSILON * self.scale
     }
-
-    /// The bar on the difference of two routes to one quantity: the sum of
-    /// their own bounds.
-    pub(crate) fn bar(&self, other: &Bound) -> f64 {
-        self.rounding() + other.rounding()
-    }
 }
 
 /// Scaling by zero or a power of two (including +-1) is exact whenever the
 /// result is zero or normal.
 fn exact_scaling(s: f64, value: f64) -> bool {
     s == 0.0 || (s.abs().log2().fract() == 0.0 && (value == 0.0 || value.is_normal()))
+}
+
+impl Jet for Bound {
+    const ORDER: usize = 0;
 }
 
 impl JetField for Bound {
@@ -119,20 +117,4 @@ impl JetField for Bound {
     fn with_value(&self, value: f64) -> Self {
         Self { value, ..*self }
     }
-}
-
-/// `|production - oracle| <= bar`, with the oracle above the bar.
-pub(crate) fn agrees(production: &Bound, oracle: &Bound, name: &str) {
-    let bar = production.bar(oracle);
-    assert!(
-        oracle.value.abs() > bar,
-        "{name}: {} is below its bar {bar}",
-        oracle.value
-    );
-    assert!(
-        (production.value - oracle.value).abs() <= bar,
-        "{name}: production {}, oracle {}, bar {bar}",
-        production.value,
-        oracle.value
-    );
 }

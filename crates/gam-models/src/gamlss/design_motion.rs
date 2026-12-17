@@ -6,6 +6,7 @@
 //! first_order_terms(a)                  V_a,   s_a,   H_a
 //! second_order_terms(a, b)              V_ab,  s_ab,  H_ab
 //! hessian_directional_derivative(a, u)  D_u H_a
+//! …_all_beta_axes(a, u), (a, b)         D_e D_u H_a,  D_e H_ab  along every axis e
 //! ```
 //!
 //! The caller adds the motion of the penalties and the response of the
@@ -16,8 +17,9 @@ use super::channel_rows::{self, Channels, Motion};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::outer_subsample::{OuterScoreSubsample, WeightedOuterRow};
-use gam_problem::{DriftDerivResult, ExactNewtonJointPsiTerms};
+use gam_problem::{CustomFamilyError, DriftDerivResult, ExactNewtonJointPsiTerms};
 use gam_runtime::resource::ResourcePolicy;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
@@ -25,12 +27,12 @@ struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
     policy: ResourcePolicy,
     block_states: Vec<ParameterBlockState>,
     hyper_layout: CustomFamilyHyperLayout,
-    designs: Vec<Arc<Array2<f64>>>,
+    designs: Vec<ChannelDesign>,
     subsample: Option<Arc<OuterScoreSubsample>>,
     /// By ψ, `None` for one that moves no design.
     motions: Vec<Option<Motion>>,
-    /// The rows for one coefficient direction and those for two.
-    rows: [OnceLock<LikelihoodRows<F::Row>>; 2],
+    /// The rows for one coefficient direction, for two and for three.
+    rows: [OnceLock<LikelihoodRows<F::Row>>; 3],
 }
 
 /// The design-motion terms of `family` at `block_states`.
@@ -56,19 +58,15 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
         }
         .into());
     }
-    let designs = specs[..F::PREDICTORS]
-        .iter()
-        .map(|spec| spec.design.try_to_dense_arc_with_policy(&spec.name, policy))
-        .collect::<Result<_, _>>()?;
     let mut workspace = DesignMotionWorkspace {
         family: family.clone(),
         policy: policy.clone(),
         block_states: block_states.to_vec(),
         hyper_layout: hyper_layout.clone(),
-        designs,
+        designs: family.channel_designs(block_states, specs, policy)?,
         subsample,
         motions: Vec::new(),
-        rows: [OnceLock::new(), OnceLock::new()],
+        rows: [const { OnceLock::new() }; 3],
     };
     workspace.motions = (0..hyper_layout.len())
         .map(|psi| workspace.first_motion(psi))
@@ -77,32 +75,44 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
 }
 
 impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
-    /// The motion in which only the design of `block` moves.
-    fn motion(&self, block: usize, map: PsiDesignMap) -> Result<Motion, String> {
-        let mut designs: Vec<PsiDesignMap> = self
-            .designs
-            .iter()
-            .map(|design| PsiDesignMap::Zero {
-                nrows: design.nrows(),
-                ncols: design.ncols(),
-            })
-            .collect();
-        designs[block] = map;
-        Motion::new(designs, &self.block_states)
+    /// The motion in which only the designs of `block` move: `map` takes how many
+    /// rows its derivative has and which of them a channel reads.
+    fn motion(
+        &self,
+        block: usize,
+        map: impl Fn(usize, Range<usize>) -> Result<PsiDesignMap, CustomFamilyError>,
+    ) -> Result<Motion, String> {
+        let designs = self.designs.iter().map(|channel| {
+            let (n, p) = channel.design.dim();
+            if channel.block == block && p > 0 {
+                map(n * channel.copies, n * channel.copy..n * (channel.copy + 1))
+            } else {
+                Ok(PsiDesignMap::Zero { nrows: n, ncols: p })
+            }
+        });
+        let designs = designs
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let coefficients = self.designs.iter();
+        Motion::new(
+            designs,
+            coefficients.map(|channel| self.block_states[channel.block].beta.view()),
+        )
     }
 
     fn first_motion(&self, psi: usize) -> Result<Option<Motion>, String> {
         let Some((block, _, derivative)) = self.hyper_layout.design_derivative(psi) else {
             return Ok(None);
         };
-        let Some(design) = self.designs.get(block) else {
+        if block >= F::PREDICTORS {
             return Ok(None);
-        };
-        let (n, p) = design.dim();
+        }
+        let p = self.block_states[block].beta.len();
         let label = format!("design of block {block} along ψ {psi}");
-        let map = resolve_custom_family_x_psi_map(derivative, n, p, 0..n, &label, &self.policy)
-            .map_err(|error| error.to_string())?;
-        self.motion(block, map).map(Some)
+        self.motion(block, |n, rows| {
+            resolve_custom_family_x_psi_map(derivative, n, p, rows, &label, &self.policy)
+        })
+        .map(Some)
     }
 
     /// The second derivative along `a` and `b`. A ψ moves one block, so two ψ of
@@ -114,17 +124,17 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
         else {
             return Ok(None);
         };
-        let (n, p) = self.designs[block].dim();
-        let map = if block == other {
-            let label = format!("design of block {block} along ψ {a} and ψ {b}");
+        let p = self.block_states[block].beta.len();
+        let label = format!("design of block {block} along ψ {a} and ψ {b}");
+        self.motion(block, |n, rows| {
+            if block != other {
+                return Ok(PsiDesignMap::Zero { nrows: rows.len(), ncols: p });
+            }
             resolve_custom_family_x_psi_psi_map(
-                first, second, place, n, p, 0..n, &label, &self.policy,
+                first, second, place, n, p, rows, &label, &self.policy,
             )
-            .map_err(|error| error.to_string())?
-        } else {
-            PsiDesignMap::Zero { nrows: n, ncols: p }
-        };
-        self.motion(block, map).map(Some)
+        })
+        .map(Some)
     }
 
     fn first(&self, psi: usize) -> Result<Option<&Motion>, String> {
@@ -137,6 +147,12 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
     /// The rows for `directions` directions. Deeper rows serve as well, and of
     /// two concurrent first requests the second is dropped.
     fn rows(&self, directions: usize) -> Result<&LikelihoodRows<F::Row>, String> {
+        if directions > F::DIRECTIONS {
+            return Err(format!(
+                "the likelihood rows go to {} coefficient directions, {directions} are needed",
+                F::DIRECTIONS
+            ));
+        }
         let kept = &self.rows[directions - 1..];
         if let Some(rows) = kept.iter().find_map(OnceLock::get) {
             return Ok(rows);
@@ -146,8 +162,30 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
     }
 
     fn channels<'a>(&'a self, rows: &'a LikelihoodRows<F::Row>) -> Channels<'a> {
-        let designs: Vec<&Array2<f64>> = self.designs.iter().map(Arc::as_ref).collect();
-        rows.channels(&designs)
+        let start = |block: usize| -> usize {
+            self.block_states[..block].iter().map(|state| state.beta.len()).sum()
+        };
+        let predictors = self.designs.iter();
+        let predictors = predictors.map(|channel| (start(channel.block), &*channel.design));
+        let wiggle = rows.basis.iter().map(|design| (start(F::PREDICTORS), design));
+        Channels::reading(predictors.chain(wiggle))
+    }
+
+    /// `term` along the unit vector of every coefficient.
+    fn along_every_axis(
+        channels: &Channels<'_>,
+        term: impl Fn(&Array1<f64>) -> Result<Array2<f64>, String> + Sync,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let total = channels.coefficient_count();
+        (0..total)
+            .into_par_iter()
+            .map(|axis| {
+                let mut unit = Array1::zeros(total);
+                unit[axis] = 1.0;
+                term(&unit)
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     fn sampled(&self) -> Option<&[WeightedOuterRow]> {
@@ -201,6 +239,42 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
         let rows = self.rows(2)?;
         channel_rows::hessian_drift(&self.channels(rows), motion, u, self.sampled(), rows.row())
             .map(|drift| Some(DriftDerivResult::Dense(drift)))
+    }
+
+    fn hessian_second_directional_derivative_all_beta_axes(
+        &self,
+        psi: usize,
+        u: &Array1<f64>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let Some(motion) = self.first(psi)? else {
+            return Ok(None);
+        };
+        let rows = self.rows(3)?;
+        let channels = self.channels(rows);
+        Self::along_every_axis(&channels, |axis| {
+            let sampled = self.sampled();
+            channel_rows::hessian_second_drift(&channels, motion, u, axis, sampled, rows.row())
+        })
+    }
+
+    fn second_order_hessian_directional_derivative_all_beta_axes(
+        &self,
+        a: usize,
+        b: usize,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let (Some(first), Some(second)) = (self.first(a)?, self.first(b)?) else {
+            return Ok(None);
+        };
+        let Some(both) = self.second_motion(a, b)? else {
+            return Ok(None);
+        };
+        let rows = self.rows(3)?;
+        let channels = self.channels(rows);
+        let motions = [first, second, &both];
+        Self::along_every_axis(&channels, |axis| {
+            let sampled = self.sampled();
+            channel_rows::second_order_drift(&channels, motions, axis, sampled, rows.row())
+        })
     }
 }
 

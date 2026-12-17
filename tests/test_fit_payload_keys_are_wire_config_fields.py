@@ -5,13 +5,7 @@ deserializes as ``FitRequestConfigDocument``, which is ``#[serde(deny_unknown_fi
 A key the document does not name is therefore not "ignored" — it is a hard
 ``unknown field`` error that kills the call before any fitting happens.
 
-That is exactly how the public kwargs ``penalties=`` and ``latents=`` died: they
-were marshalled under their *kwarg* names while the document names them
-``analytic_penalties`` and ``latent_coordinates``. Every call that used them raised
-``unknown field``, and
-nothing arbitrated between the two spellings (fixed in ``54aa3340c``).
-
-It is the same failure class as #2631, where the survival time-anchor rule was
+Two keywords of ``fit`` once died that way. It is the same failure class as #2631, where the survival time-anchor rule was
 written once in the engine and once in the CLI and the two disagreed: a front end
 and the engine each owning their own copy of one contract, with no seam that
 makes disagreement impossible. This test is that seam for the payload keys. It
@@ -35,15 +29,6 @@ pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
 
 import gamfit
 from gamfit._fit_request import FitOptions, fit_request
-
-
-class _Latent:
-    """Minimal duck-type accepted as a latent."""
-
-    def __init__(self) -> None:
-        self.name = "u"
-        self.n = 8
-        self.d = 2
 
 
 _UNKNOWN_PROBE_KEY = "zz_not_a_wire_config_field"
@@ -97,11 +82,9 @@ def _fully_populated_payload() -> dict[str, typing.Any]:
         "family": "gaussian",
         "offset": "off",
         "weights": "w",
-        "transformation_normal": True,
         "negative_binomial_theta": 2.5,
         "expectile_tau": 0.9,
         "survival_likelihood": "location-scale",
-        "survival_time_anchor": 25.0,
         "baseline_target": "weibull",
         "baseline_scale": 2.5,
         "baseline_shape": 1.0,
@@ -117,10 +100,7 @@ def _fully_populated_payload() -> dict[str, typing.Any]:
         "firth": True,
         "noise_formula": "s(x)",
         "noise_offset": "logvar",
-        "flexible_link": True,
         "precision_hyperpriors": {"block": {"shape": 2.0, "rate": 1.0}},
-        "latents": {"u": _Latent()},
-        "penalties": [{"kind": "ard", "target": "u"}],
         "smooths": {"x": _bspline_descriptor()},
         "residual_columns": ["r"],
     }
@@ -146,26 +126,3 @@ def test_every_emitted_fit_payload_key_is_a_known_wire_config_field() -> None:
         "payload key to the document's spelling (the kwarg name stays whatever "
         "reads best in Python), or add the field to the document."
     )
-
-
-def test_the_historically_misspelled_keys_stay_fixed() -> None:
-    """The specific spellings that were dead, pinned by name.
-
-    The set test above is the general guard; this one names them so a
-    regression reads as itself rather than as an anonymous set difference.
-    """
-
-    payload = _fully_populated_payload()
-
-    for wire_name, kwarg_name in (
-        ("latent_coordinates", "latents"),
-        ("analytic_penalties", "penalties"),
-    ):
-        source = payload
-        assert wire_name in source, (
-            f"fit(..., {kwarg_name}=...) must be marshalled as {wire_name!r}"
-        )
-        assert kwarg_name not in source, (
-            f"{kwarg_name!r} is the Python kwarg name, not the wire field name; "
-            "emitting it makes the call fail with `unknown field`"
-        )

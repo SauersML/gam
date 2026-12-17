@@ -4,7 +4,8 @@ use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::DataError;
 use crate::load::{projected_headers, resolve_requested_columns};
 use crate::table::{
-    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, project_encoded_to_schema,
+    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, check_names,
+    project_encoded_to_schema,
 };
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::{TakeOptions, cast, take};
@@ -157,24 +158,7 @@ pub fn encode_arrow_record_batch_reader_with_inferred_schema(
     reader: &mut dyn RecordBatchReader,
     headers: Vec<String>,
 ) -> Result<EncodedDataset, DataError> {
-    if headers.is_empty() {
-        return Err(DataError::EmptyInput {
-            reason: "Arrow table must have at least one header column".to_string(),
-        });
-    }
-    let mut seen = HashSet::with_capacity(headers.len());
-    for (column, header) in headers.iter().enumerate() {
-        if header.trim().is_empty() {
-            return Err(DataError::EmptyInput {
-                reason: format!("Arrow header at column {} cannot be empty", column + 1),
-            });
-        }
-        if !seen.insert(header.as_str()) {
-            return Err(DataError::SchemaMismatch {
-                reason: format!("duplicate Arrow header '{header}'"),
-            });
-        }
-    }
+    check_names(&headers)?;
     let schema = reader.schema();
     if schema.fields().len() != headers.len() {
         return Err(DataError::SchemaMismatch {

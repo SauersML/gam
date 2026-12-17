@@ -22,60 +22,8 @@ pub struct StandardBinomialWiggleConfig {
     pub refit_options: BlockwiseFitOptions,
 }
 
-/// Clone-cheap training-matrix backing for a standard fit.
-///
-/// Ordinary formula fits borrow the projected [`Dataset`] matrix all the way
-/// through fitting. A latent-coordinate fit has to augment that matrix during
-/// materialization, so it moves the augmented allocation into an [`Arc`]. In
-/// both cases cloning this handle aliases the same storage; outer estimators
-/// such as expectile LAWS can therefore issue repeated fit requests without
-/// copying the complete `n x p` dataset on every iteration.
-#[derive(Clone)]
-pub enum StandardFitData<'a> {
-    Borrowed(ArrayView2<'a, f64>),
-    Shared(Arc<Array2<f64>>),
-}
-
-impl<'a> StandardFitData<'a> {
-    pub fn borrowed(data: ArrayView2<'a, f64>) -> Self {
-        Self::Borrowed(data)
-    }
-
-    pub fn shared(data: Array2<f64>) -> Self {
-        Self::Shared(Arc::new(data))
-    }
-
-    pub fn view(&self) -> ArrayView2<'_, f64> {
-        match self {
-            Self::Borrowed(data) => data.view(),
-            Self::Shared(data) => data.view(),
-        }
-    }
-
-    pub fn nrows(&self) -> usize {
-        match self {
-            Self::Borrowed(data) => data.nrows(),
-            Self::Shared(data) => data.nrows(),
-        }
-    }
-
-    pub fn ncols(&self) -> usize {
-        match self {
-            Self::Borrowed(data) => data.ncols(),
-            Self::Shared(data) => data.ncols(),
-        }
-    }
-
-    pub fn column(&self, index: usize) -> ArrayView1<'_, f64> {
-        match self {
-            Self::Borrowed(data) => data.column(index),
-            Self::Shared(data) => data.column(index),
-        }
-    }
-}
-
 pub struct StandardFitRequest<'a> {
-    pub data: StandardFitData<'a>,
+    pub data: ArrayView2<'a, f64>,
     /// Clone-cheap immutable response backing. Iterative estimators retain one
     /// allocation while issuing multiple standard-fit requests.
     pub y: Arc<Array1<f64>>,
@@ -91,7 +39,6 @@ pub struct StandardFitRequest<'a> {
     pub wiggle: Option<StandardBinomialWiggleConfig>,
     pub coefficient_groups: Vec<CoefficientGroupSpec>,
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
-    pub latent_coord: Option<StandardLatentCoordConfig>,
 }
 
 pub struct GaussianLocationScaleFitRequest<'a> {
@@ -222,11 +169,6 @@ pub struct StandardFitResult {
     /// Exact canonical function-penalty semantics and smoothing-parameter
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
-    /// Frozen-index mean-coordinate shift for the predict runtime (#2141),
-    /// persisted into the payload's `link_wiggle_index_shift`. Lets predict
-    /// evaluate the warp basis at the frozen index `η̂` the fit pinned it at,
-    /// rather than at the de-aliased base predictor.
-    pub wiggle_saved_index_shift: Option<Vec<f64>>,
 }
 
 impl StandardFitResult {
@@ -315,12 +257,12 @@ pub enum FitResult {
 impl FitResult {
     /// What the fit itself found to differ from the request, for the reader of its notes.
     pub(crate) fn advisories(&self) -> Vec<String> {
-        match self {
-            Self::BernoulliMarginalSlope(result) => {
-                result.cross_block_warnings.iter().map(|warning| warning.advisory()).collect()
-            }
-            _ => Vec::new(),
-        }
+        let dropped = match self {
+            Self::BernoulliMarginalSlope(result) => &result.cross_block_warnings,
+            Self::SurvivalMarginalSlope(result) => &result.cross_block_warnings,
+            _ => return Vec::new(),
+        };
+        dropped.iter().map(|warning| warning.advisory()).collect()
     }
 }
 
@@ -440,8 +382,6 @@ pub struct FitConfig {
     pub negative_binomial_theta: Option<f64>,
     /// Link: "identity", "logit", "probit", "cloglog", "sas", "beta-logistic", or None.
     pub link: Option<String>,
-    /// Whether to use flexible (wiggle-augmented) link.
-    pub flexible_link: bool,
     /// Optional additive offset column for the primary linear predictor.
     pub offset_column: Option<String>,
     /// Optional additive offset column for the noise/log-scale predictor.
@@ -468,22 +408,6 @@ pub struct FitConfig {
     /// (#2301 — no library-side string default). `Some(_)` on a non-survival
     /// response is a typed configuration error.
     pub survival_likelihood: Option<String>,
-    /// Explicit centering anchor for the baseline time basis, in the data's own
-    /// time units. `None` (the default) lets
-    /// [`resolve_survival_time_anchor_for_mode`] pick it from the likelihood mode
-    /// and the truncation shape of the data: the robust interior median exit for
-    /// marginal-slope and for any genuinely left-truncated dataset (#751/#1790),
-    /// the earliest entry age otherwise.
-    ///
-    /// This is model configuration, not front-end transport (#2631). It used to
-    /// exist only as the CLI's `--survival-time-anchor`, which meant the flag was
-    /// silently dropped on the CLI's own default (transformation / Weibull)
-    /// route — that route delegates to `fit_from_formula`, which had nowhere to
-    /// receive it — and a `gam.fit-request` document could not express the anchor
-    /// even though the flag declares a conflict with `--request`.
-    ///
-    /// [`resolve_survival_time_anchor_for_mode`]: crate::survival::resolve_survival_time_anchor_for_mode
-    pub survival_time_anchor: Option<f64>,
     /// Residual distribution: "gaussian", "logistic", "gumbel".
     pub survival_distribution: String,
     pub threshold_time_k: Option<usize>,
@@ -571,12 +495,6 @@ pub struct FitConfig {
     /// formula family. Front ends must set model-wide spatial knobs here rather
     /// than mutating a request after materialization.
     pub spatial_optimization: SpatialLengthScaleOptimizationOptions,
-    /// Route the fit through the transformation-normal family.  When set, the
-    /// formula terms are treated as the covariate side of the transformation
-    /// model and the response basis is built internally.  Incompatible with
-    /// `noise_formula` and with `Surv(...)` responses.
-    pub transformation_normal: bool,
-
     /// Enable Firth bias reduction for standard single-parameter families.
     pub firth: bool,
 
@@ -611,15 +529,6 @@ pub struct FitConfig {
     /// user-defined coefficient group.
     pub penalty_block_gamma_priors: Vec<(String, f64, f64)>,
 
-    /// Python `gamfit.fit(..., latents={...})` configuration. This reaches
-    /// the standard formula workflow as an owned latent-coordinate block:
-    /// the named smooth's synthetic covariates are rebuilt from `t`, and
-    /// joint REML optimizes `[rho, vec(t)]` through latent design hyper-dirs.
-    pub latents: Option<JsonValue>,
-    /// Python `gamfit.fit(..., penalties=[...])` analytic-penalty descriptors,
-    /// validated against the declared latent-coordinate blocks before a
-    /// standard latent fit starts.
-    pub analytic_penalties: Option<JsonValue>,
     /// Settings for smooths of the main, noise and slope formulas, by the columns of the term.
     pub smooths: Vec<SmoothOverride>,
     /// Explicit cross-process warm-start capability.
@@ -675,7 +584,6 @@ impl Default for FitConfig {
             family: None,
             negative_binomial_theta: None,
             link: None,
-            flexible_link: false,
             offset_column: None,
             noise_offset_column: None,
             frailty: FrailtySpec::None,
@@ -688,7 +596,6 @@ impl Default for FitConfig {
             time_degree: 3,
             time_num_internal_knots: 8,
             survival_likelihood: None,
-            survival_time_anchor: None,
             survival_distribution: "gaussian".into(),
             threshold_time_k: None,
             threshold_time_degree: 3,
@@ -711,7 +618,6 @@ impl Default for FitConfig {
             frozen_ctn: None,
             scale_dimensions: false,
             spatial_optimization: SpatialLengthScaleOptimizationOptions::default(),
-            transformation_normal: false,
             firth: false,
             gpu_policy: gam_gpu::GpuPolicy::Auto,
             resource_policy: None,
@@ -719,8 +625,6 @@ impl Default for FitConfig {
             training_table_kind: "unknown".to_string(),
             coefficient_groups: Vec::new(),
             penalty_block_gamma_priors: Vec::new(),
-            latents: None,
-            analytic_penalties: None,
             smooths: Vec::new(),
             persistent_warm_start_store: None,
             adaptive_resolution: None,

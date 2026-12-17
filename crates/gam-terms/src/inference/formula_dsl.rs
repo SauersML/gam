@@ -133,7 +133,14 @@ pub(crate) fn parse_formula_dsl(formula: &str) -> Result<FormulaDslParse, String
     validate_balanced_delimiters(formula, "invalid formula syntax")?;
     let mut parsed =
         FormulaParser::parse(Rule::formula, formula).map_err(|e| FormulaDslError::ParseError {
-            reason: format!("invalid formula syntax: {e}"),
+            reason: if formula.contains('~') {
+                format!("invalid formula syntax: {e}")
+            } else {
+                format!(
+                    "invalid formula syntax: `{formula}` has no `~` between the response and the \
+                     terms, as in `y ~ s(x)`"
+                )
+            },
         })?;
     let formula_pair = parsed.next().ok_or_else(|| FormulaDslError::ParseError {
         reason: "invalid formula syntax: empty parse".to_string(),
@@ -757,6 +764,22 @@ fn unquote_column(raw: &str) -> String {
     }
 }
 
+/// The reference a formula names the column `name` by: the bare name where it is
+/// an identifier, the backtick-quoted name otherwise. The inverse of
+/// `unquote_column`; a name no reference can denote (empty, or holding a
+/// backtick) is an error.
+pub fn column_reference(name: &str) -> Result<String, String> {
+    if is_exact_ident(name) {
+        return Ok(name.to_string());
+    }
+    let quoted = format!("`{name}`");
+    if is_backtick_ident(&quoted) {
+        Ok(quoted)
+    } else {
+        Err(format!("no formula can reference a column named {name:?}"))
+    }
+}
+
 /// Split `a:b:c` on the `:` separators that sit outside backtick quotes.
 fn split_outside_backticks(raw: &str, sep: char) -> Vec<&str> {
     let mut pieces = Vec::new();
@@ -855,9 +878,10 @@ fn parse_call_pair(call: Pair<'_, Rule>) -> Result<FunctionCallSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallArgSpec, ParsedTerm, formula_response_column, parse_formula, parse_formula_dsl,
-        parse_function_call, parse_linkwiggle_formulaspec, parsed_term_column_names,
-        parsed_terms_reference_column, validate_marginal_slope_z_alias_exclusion,
+        CallArgSpec, ParsedTerm, column_reference, formula_response_column, formula_text,
+        formula_with_response, parse_formula, parse_formula_dsl, parse_function_call,
+        parse_linkwiggle_formulaspec, parse_matching_auxiliary_formula, parsed_term_column_names,
+        parsed_terms_reference_column, unquote_column, validate_marginal_slope_z_alias_exclusion,
         validate_marginal_slope_z_column_exclusion,
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1201,7 +1225,7 @@ mod tests {
         // this list.
         for formula in ["y ~ x - z", "y ~ -x", "y ~ (x)", "y ~ x - 2"] {
             let err = parse_formula(formula).expect_err("expected formula parse failure");
-            assert!(err.to_string().contains("unsupported top-level RHS term"));
+            assert!(err.to_string().contains("is neither a column name nor a term"));
         }
     }
 
@@ -1756,6 +1780,35 @@ mod tests {
             (entry.as_deref(), exit.as_str(), event.as_str()),
             (Some("entry t"), "exit t", "event flag")
         );
+    }
+
+    #[test]
+    fn a_column_reference_parses_back_to_its_name() {
+        for name in ["x", "x.1", "my col", "a, b", "f (x)", "2020", "h\u{f6}he"] {
+            let reference = column_reference(name).expect("a referable name");
+            assert_eq!(unquote_column(&reference), name);
+            let parsed = parse_formula(&format!("y ~ s({reference})")).expect("parses");
+            let mut columns = std::collections::BTreeSet::new();
+            parsed_term_column_names(&parsed.terms, &mut columns);
+            assert_eq!(columns.into_iter().collect::<Vec<_>>(), [name]);
+        }
+        assert_eq!(column_reference("x.1").unwrap(), "x.1");
+        assert!(column_reference("").is_err());
+        assert!(column_reference("a`b").is_err());
+    }
+
+    #[test]
+    fn a_formula_keeps_its_response_when_it_is_written_again() {
+        for response in ["y", "body mass", "a ~ b", "Surv(`t 0`, `t 1`, event)"] {
+            let text = formula_text(response, "s(x)").expect("a formula");
+            assert_eq!(parse_formula(&text).expect("parses").response, response);
+            let (_, noise) = parse_matching_auxiliary_formula("1", response, "noise_formula")
+                .expect("an auxiliary formula");
+            assert_eq!(noise.response, response);
+        }
+        for formula in ["`a ~ b` ~ s(x)", "y ~ s(x)", "s(x)"] {
+            assert_eq!(formula_with_response(formula, "my y").unwrap(), "`my y` ~ s(x)");
+        }
     }
 
     #[test]
@@ -2851,10 +2904,6 @@ pub fn parse_surv_interval_response(
     }
 }
 
-/// The data column a formula's response names: the trimmed left-hand side that
-/// [`parse_formula`] stores as the response. `None` when the formula does not
-/// parse, or when the response is a `Surv(...)` or `SurvInterval(...)` call
-/// naming several columns.
 /// Source text of the automatic `.` term: "every data column the rest of the
 /// fit does not already use". It is expanded against the data schema by
 /// [`crate::inference::automatic_formula::expand_automatic_formula`].
@@ -2865,6 +2914,28 @@ pub(crate) fn formula_rhs_terms(formula: &str) -> Result<(String, Vec<String>), 
     Ok((parsed.response_expr, parsed.rhs_terms))
 }
 
+/// The formula that [`parse_formula`] reads as `response` and the text `terms`. The response is
+/// a column's name, or a `Surv(...)` or `SurvInterval(...)` call.
+pub fn formula_text(response: &str, terms: &str) -> Result<String, String> {
+    let names_several = parse_surv_response(response)?.is_some()
+        || parse_surv_interval_response(response)?.is_some();
+    let left = if names_several { response.to_string() } else { column_reference(response)? };
+    Ok(format!("{left} ~ {terms}"))
+}
+
+/// `formula` for the response `response`, in place of its own if it has one.
+pub fn formula_with_response(formula: &str, response: &str) -> Result<String, String> {
+    let terms = match top_level_formula_separator(formula)? {
+        Some(separator) => &formula[separator + 1..],
+        None => formula,
+    };
+    formula_text(response, terms.trim())
+}
+
+/// The data column a formula's response names: the trimmed left-hand side that
+/// [`parse_formula`] stores as the response. `None` when the formula does not
+/// parse, or when the response is a `Surv(...)` or `SurvInterval(...)` call
+/// naming several columns.
 pub fn formula_response_column(formula: &str) -> Option<String> {
     let response = parse_formula_dsl(formula).ok()?.response_expr;
     match (
@@ -2916,7 +2987,7 @@ pub fn parse_matching_auxiliary_formula(
             ),
         });
     }
-    let parsed_formula = parse_formula(&format!("{response} ~ {rhs}"))?;
+    let parsed_formula = parse_formula(&formula_text(response, rhs)?)?;
     Ok((rhs.to_string(), parsed_formula))
 }
 
@@ -3891,8 +3962,14 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
                 });
             }
             _ => {
+                let advice = if name == "offset" {
+                    "an offset is an option of the fit that names a column, not a term"
+                } else {
+                    "a formula computes nothing from a column, so add a transformed column to the \
+                     table first"
+                };
                 return Err(format!(
-                    "unknown term function `{name}` in '{raw}'. Supported: bounded(), linear(), nonnegative(), nonpositive(), smooth()/s(), cyclic(), thinplate()/thin_plate()/tps(), te(), t2(), ti(), fs(), sz(), group(), factor(), sphere()/sos()/spherical(), s2(), matern(), duchon(), mjs(), curv(), pca(), slope(), linkwiggle(), timewiggle(), link(), survmodel()"
+                    "unknown term function `{name}` in '{raw}'; {advice}. Supported: bounded(), linear(), nonnegative(), nonpositive(), smooth()/s(), cyclic(), thinplate()/thin_plate()/tps(), te(), t2(), ti(), fs(), sz(), group(), factor(), sphere()/sos()/spherical(), s2(), matern(), duchon(), mjs(), curv(), pca(), slope(), linkwiggle(), timewiggle(), link(), survmodel()"
                 ));
             }
         }
@@ -3901,7 +3978,10 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
     let ident = raw.trim();
     if !is_column_ref(ident) {
         return Err(FormulaDslError::UnknownIdentifier {
-            reason: format!("unsupported top-level RHS term: {raw}"),
+            reason: format!(
+                "'{raw}' is neither a column name nor a term such as s(x); a formula computes \
+                 nothing from a column, and a name with other characters goes in backticks"
+            ),
         }
         .into());
     }
@@ -3919,21 +3999,12 @@ fn parse_term_quoted(raw: &str) -> Result<ParsedTerm, String> {
 // Link choice parsing
 // ---------------------------------------------------------------------------
 
-pub fn parse_link_choice(
-    raw: Option<&str>,
-    flexible_flag: bool,
-) -> Result<Option<LinkChoice>, FormulaDslError> {
-    if raw.is_none() && !flexible_flag {
+/// The link named by `raw`: a link, `flexible(link)`, or `blended(...)`/`mixture(...)` of several.
+pub fn parse_link_choice(raw: Option<&str>) -> Result<Option<LinkChoice>, FormulaDslError> {
+    let Some(raw) = raw else {
         return Ok(None);
-    }
-    let Some(v) = raw else {
-        return Ok(Some(LinkChoice {
-            mode: LinkMode::Flexible,
-            link: LinkFunction::Probit,
-            mixture_components: None,
-        }));
     };
-    let t = v.trim().to_ascii_lowercase();
+    let t = raw.trim().to_ascii_lowercase();
     if let Some(inner) = t
         .strip_prefix("flexible(")
         .and_then(|s| s.strip_suffix(')'))
@@ -3973,13 +4044,6 @@ pub fn parse_link_choice(
         .and_then(|s| s.strip_suffix(')'))
         .or_else(|| t.strip_prefix("mixture(").and_then(|s| s.strip_suffix(')')))
     {
-        if flexible_flag {
-            return Err(FormulaDslError::IncompatibleTerm {
-                reason:
-                    "--flexible-link cannot be combined with --link blended(...)/mixture(...); blended inverse links are not flexible-link mode"
-                        .to_string(),
-            });
-        }
         let components = parse_link_component_list(inner)?;
         return Ok(Some(LinkChoice {
             mode: LinkMode::Strict,
@@ -3988,21 +4052,9 @@ pub fn parse_link_choice(
         }));
     }
 
-    let link = parse_linkname(&t)?;
-    if flexible_flag && !linkname_supports_joint_wiggle(link) {
-        return Err(FormulaDslError::IncompatibleTerm {
-            reason:
-                "--flexible-link does not support sas/beta-logistic links; wiggle is only supported for jointly fit standard links"
-                    .to_string(),
-        });
-    }
     Ok(Some(LinkChoice {
-        mode: if flexible_flag {
-            LinkMode::Flexible
-        } else {
-            LinkMode::Strict
-        },
-        link,
+        mode: LinkMode::Strict,
+        link: parse_linkname(&t)?,
         mixture_components: None,
     }))
 }

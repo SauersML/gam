@@ -1444,7 +1444,6 @@ dependencies = [
  "cudarc",
  "faer",
  "gam-linalg",
- "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "libloading",
@@ -1461,9 +1460,7 @@ version = "0.3.157"
 dependencies = [
  "faer",
  "gam-linalg",
- "gam-math",
  "gam-problem",
- "gam-runtime",
  "gam-workspace-hack",
  "log",
  "ndarray",
@@ -1619,13 +1616,11 @@ dependencies = [
 
 [[package]]
 name = "gam-pyffi"
-version = "0.1.276"
+version = "0.1.277"
 dependencies = [
  "arrow",
- "faer",
  "gam",
  "gam-build-identity",
- "gam-math",
  "gam-predict",
  "gam-problem",
  "gam-runtime",
@@ -1634,9 +1629,6 @@ dependencies = [
  "ndarray",
  "numpy",
  "pyo3",
- "rand 0.10.2",
- "rand_distr 0.6.0",
- "rayon",
  "serde",
  "serde_json",
 ]
@@ -2849,7 +2841,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "opt"
 version = "0.9.0"
-source = "git+https://github.com/SauersML/opt.git?rev=fe6034d91ff8f02f7303da635ed3f133f6943fe9#fe6034d91ff8f02f7303da635ed3f133f6943fe9"
+source = "git+https://github.com/SauersML/opt.git?rev=18291d208d4b3c98d17b79a366561988db1f300c#18291d208d4b3c98d17b79a366561988db1f300c"
 dependencies = [
  "faer",
  "log",

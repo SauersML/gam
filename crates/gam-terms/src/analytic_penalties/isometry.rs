@@ -103,8 +103,8 @@ impl std::fmt::Debug for IsometryReference {
 
 /// Isometry-to-reference penalty (canonical-coordinate gauge term).
 ///
-/// Lives on ext-coords: the target slice is a row of the `LatentCoordValues` flat
-/// vector (row-major `n_obs × d`). Owns one ρ-axis (`log μ_iso`).
+/// Lives on ext-coords: the target slice is a row of the flat vector of
+/// coordinates (row-major `n_obs × d`). Owns one ρ-axis (`log μ_iso`).
 ///
 /// Penalizes `½ μ Σ_n ‖g_n(t) − g^ref(t_n)‖²_F`, where the pullback metric
 /// at row `n` is
@@ -129,8 +129,8 @@ impl std::fmt::Debug for IsometryReference {
 /// once and then `g_n = M_n^T M_n` (`d × d`). Cost per row:
 /// `O(p · r · d + r · d²)`, independent of `p²`.
 ///
-/// **When to use.** Whenever a `LatentCoord` block is in play without an
-/// auxiliary variable (`AuxPrior`) to break the diffeomorphism gauge. Fixes
+/// **When to use.** Whenever a block of latent coordinates is in play without an
+/// auxiliary variable (`IvaeRidgeMeanGauge`) to break the diffeomorphism gauge. Fixes
 /// the audit finding that ARD is not a standalone gauge fix. With a Euclidean
 /// reference, the penalty pulls the decoder toward a local isometry, which is
 /// enough to make the inner Hessian on `t` full-rank and the IFT well-defined.

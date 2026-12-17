@@ -145,14 +145,13 @@ fn python_rust_ffi_parity_gaussian_linear_case() {
     let null_dim = value["null_dim"]
         .as_f64()
         .expect("a standard formula fit publishes its penalty null-space dimension");
-    let expected_headline = gam::solver::topology_selector::tk_normalized_score(
+    let expected_headline = gam::solver::estimate::comparable_reml_score(
         raw_reml_py,
-        null_dim,
+        Some(null_dim as usize),
         value["null_space_logdet"].as_f64(),
-        1,
-        gam::solver::evidence::TopologyScoreScale::PerObservation,
     )
-    .expect("summary null-space metadata must admit the TK normalizer");
+    .expect("summary null-space metadata must admit the TK normalizer")
+    .expect("a fit with null-space metadata has a comparable criterion");
     assert!(
         (reml_py - expected_headline).abs() <= 1e-9,
         "comparable reml py={reml_py} expected={expected_headline} \

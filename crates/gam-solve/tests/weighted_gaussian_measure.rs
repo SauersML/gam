@@ -3,7 +3,7 @@
 
 use gam_solve::gaussian_reml::{
     gaussian_reml_blocks_orthogonal_shared_scale, gaussian_reml_fit_blocks_backward_analytic,
-    gaussian_reml_fit_blocks_exact, gaussian_reml_free_b_score, gaussian_reml_multi_closed_form,
+    gaussian_reml_fit_blocks_exact, gaussian_reml_multi_closed_form,
     gaussian_reml_multi_closed_form_backward_from_fit, gaussian_reml_multi_closed_form_with_cache,
     gaussian_reml_multi_shared_dispersion_closed_form,
 };
@@ -61,17 +61,6 @@ fn independent_and_shared_dispersion_scores_obey_whitening_measure() {
             .expect("whitened independent fit");
     assert_close(fit.reml_score, white.reml_score + jacobian, 1e-10);
     assert_close(fit.rho, white.rho, 1e-8);
-    let free = gaussian_reml_free_b_score(
-        x.view(),
-        y.view(),
-        fit.coefficients.view(),
-        fit.rho,
-        penalty.view(),
-        Some(weights.view()),
-    )
-    .expect("free coefficient score");
-    assert_close(free.reml_score, fit.reml_score, 1e-10);
-
     let pooled = gaussian_reml_multi_shared_dispersion_closed_form(
         x.view(),
         y.view(),

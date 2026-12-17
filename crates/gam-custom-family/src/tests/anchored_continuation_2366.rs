@@ -548,6 +548,41 @@ fn double_well_options() -> BlockwiseFitOptions {
     }
 }
 
+/// A penalty over all coefficients takes part in the solve of a family with one block and no
+/// Hessian workspace: the mode is the stationary point with that penalty, and the reported penalty
+/// counts it. With both penalties the tilted wells have a single minimum.
+#[test]
+fn a_joint_penalty_takes_part_in_the_solve_of_a_single_block() {
+    let strength = 6.0_f64;
+    let penalty = gam_problem::JointPenaltySpec {
+        label: None,
+        matrix: array![[1.0]],
+        initial_log_lambda: strength.ln(),
+        nullspace_dim: 0,
+        group: None,
+    };
+    let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(vec![penalty]), vec![strength.ln()], 1)
+        .expect("a penalty on one coefficient");
+    let options = BlockwiseFitOptions {
+        joint_penalties: Some(Arc::new(bundle)),
+        ..double_well_options()
+    };
+    let inner = inner_blockwise_fit(
+        &TiltedDoubleWellFamily::new(TILT),
+        &[double_well_spec(-2.0)],
+        &[array![0.0]],
+        &options,
+        None,
+    )
+    .expect("one minimum");
+    assert!(inner.converged);
+    let beta = inner.block_states[0].beta[0];
+    let slope = 4.0 * beta * (beta * beta - 1.0) + TILT + (1.0 + strength) * beta;
+    assert!(slope.abs() < 1e-7, "at {beta} the objective with both penalties still has slope {slope}");
+    let expected = 0.5 * (1.0 + strength) * beta * beta;
+    assert!((inner.penalty_value - expected).abs() < 1e-9, "{} against {expected}", inner.penalty_value);
+}
+
 /// The continuation corrector and the ordinary inner solve must return the
 /// identical coefficient mode, while the corrector constructs zero of the two
 /// determinant artifacts. Feeding that owned mode to the endpoint evaluator
@@ -1716,6 +1751,7 @@ fn a_walk_that_tries_to_cross_the_fold_publishes_one_branch_per_theta_2973() {
             &point,
             ModeStarts {
                 incumbent: state.warm_start_for(&point),
+                walk: None,
                 fixed: &[],
             },
             &gam_problem::RhoPrior::Flat,
@@ -1886,6 +1922,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     };
     let shallow = evaluate(ModeStarts {
         incumbent: None,
+        walk: None,
         fixed: &[],
     });
     let shallow_beta = shallow.warm_start.block_beta[0][0];
@@ -1896,6 +1933,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     let fixed = [Some(deep_well_seed_3173())];
     let from_shallow = evaluate(ModeStarts {
         incumbent: Some(&shallow.warm_start),
+        walk: None,
         fixed: &fixed,
     });
     let published = from_shallow.warm_start.block_beta[0][0];
@@ -1910,6 +1948,7 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     );
     let from_deep = evaluate(ModeStarts {
         incumbent: Some(&from_shallow.warm_start),
+        walk: None,
         fixed: &fixed,
     });
     assert!(
@@ -1967,6 +2006,7 @@ fn a_branch_that_ends_at_its_fold_hands_over_to_the_lowest_rival_3173() {
             &array![1.2],
             ModeStarts {
                 incumbent: Some(&start.warm_start),
+                walk: None,
                 fixed,
             },
             &gam_problem::RhoPrior::Flat,
@@ -2016,6 +2056,91 @@ fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
         1,
         "at any other θ the fixed starts are solved again"
     );
+}
+
+/// #2349: after the cold switch the canonical seed leads and the walk's own mode stays among the
+/// starts.
+///
+/// The canonical seed is in the shallow well and the walk in the deep one. At ρ = 0.5 both are
+/// minima, and the lower one is the walk's. At ρ = 3 the wells are one, so the two starts tie.
+#[test]
+fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_seed_2349() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let penalty_counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
+    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
+        .expect("single-penalty label layout");
+    let shallow = crate::assembly::ConstrainedWarmStart {
+        block_beta: vec![array![2.0]],
+        ..deep_well_seed_3173()
+    };
+    let evaluate = |state: &mut CustomOuterState, rho: f64| {
+        let theta = array![rho];
+        let cold = state.take_force_cold();
+        state.adopt_accepted_steps();
+        let starts = if cold {
+            state.cold_mode_starts_for(&theta, Some(&shallow))
+        } else {
+            state.mode_starts_for(&theta)
+        };
+        let eval = evaluate_on_branch(
+            &family,
+            &specs,
+            &options,
+            &layout,
+            &theta,
+            starts,
+            &gam_problem::RhoPrior::Flat,
+            EvalMode::ValueAndGradient,
+        )
+        .expect("a mode");
+        if cold {
+            state.record_cold_mode(&theta, eval.warm_start.clone());
+        }
+        state.record_first_order_mode(eval.warm_start.clone());
+        (eval.objective, eval.warm_start.block_beta[0][0])
+    };
+    // A walk that `steps` lead through the deep well before the switch.
+    let walk = |steps: &[f64]| {
+        let (cold, accepted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let mut state = CustomOuterState::new_with_cold_signal(
+            Some(deep_well_seed_3173()),
+            Arc::clone(&cold),
+            Arc::clone(&accepted),
+        )
+        .with_fixed_starts(vec![Some(shallow.clone())]);
+        for &rho in steps {
+            evaluate(&mut state, rho);
+            accepted.fetch_add(1, Ordering::Relaxed);
+        }
+        cold.store(true, Ordering::Relaxed);
+        (state, accepted)
+    };
+
+    let (mut state, accepted) = walk(&[0.4, 0.45]);
+    let trial = evaluate(&mut state, 0.5);
+    assert!(is_deep_mode_2973(0.5, trial.1), "the walk's mode is the lower one: {trial:?}");
+    let filed = |state: &CustomOuterState, rho: f64| {
+        state.cold_mode_starts_for(&array![rho], Some(&shallow)).fixed.is_empty()
+    };
+    assert!(filed(&state, 0.5), "the filed mode is served where nothing has moved");
+    accepted.fetch_add(1, Ordering::Relaxed);
+    state.adopt_accepted_steps();
+    assert!(filed(&state, 0.5), "and where the walk has accepted that mode");
+    assert!(!filed(&state, 0.48));
+
+    // The certificate reads the same value after a reset, with another point priced in between.
+    evaluate(&mut state, 0.48);
+    state.reset();
+    let certified = evaluate(&mut state, 0.5);
+    let bound = gam_solve::rho_optimizer::outer_value_agreement_bound(trial.0, certified.0);
+    assert!((trial.0 - certified.0).abs() <= bound, "{trial:?} against {certified:?}");
+
+    // Where the starts tie, the walk leaves no trace.
+    let ties = [&[0.4, 0.45][..], &[2.0], &[3.1, 3.05]].map(|steps| evaluate(&mut walk(steps).0, 3.0));
+    let canonical = evaluate(&mut CustomOuterState::new(Some(shallow.clone())), 3.0);
+    assert_eq!(ties, [canonical; 3]);
 }
 
 /// The same tilted double well, over a family that declares its inner objective globally convex.
@@ -2357,6 +2482,7 @@ fn an_uncontinued_published_mode_is_probed_past_its_saddle_3173() {
             &array![well_rho, quadratic_rho],
             ModeStarts {
                 incumbent: None,
+                walk: None,
                 fixed: &[],
             },
             &gam_problem::RhoPrior::Flat,

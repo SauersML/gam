@@ -159,25 +159,6 @@ impl RiemannianManifold for StiefelManifold {
         stiefel_canonical_log(&y, &y_target, self.n, self.k)
     }
 
-    fn parallel_transport(
-        &self,
-        point_along: ArrayView2<'_, f64>,
-        vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.parallel_transport(point_along, vec);
-        }
-        check_len("Stiefel transported vector", vec.len(), self.ambient_dim())?;
-        // Parallel transport along a Stiefel geodesic under the canonical
-        // connection has no elementary closed form for k > 1, and endpoint
-        // tangent projection is *not* parallel transport (it does not preserve
-        // the canonical inner product and can annihilate nonzero vectors).
-        // Refuse rather than return a mathematically false value.
-        Err(GeometryError::Unsupported(
-            "Stiefel parallel_transport: no closed-form transport for k > 1",
-        ))
-    }
-
     /// Gram matrix of the **canonical metric**
     /// `⟨Δ₁, Δ₂⟩ = tr(Δ₁ᵀ(I − ½YYᵀ)Δ₂)`, expressed in the flattened ambient
     /// basis so that `vec(Δ₁)ᵀ G vec(Δ₂)` reproduces this inner
@@ -241,35 +222,6 @@ impl RiemannianManifold for StiefelManifold {
         let delta = self.frame(&tangent, "Stiefel metric tangent")?;
         let (y, delta) = (y.view(), delta.view());
         Ok(flatten(&minus_y_times(delta, y, product(y.t(), delta).view(), 0.5)))
-    }
-
-    fn sectional_curvature(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_pair: (ArrayView1<'_, f64>, ArrayView1<'_, f64>),
-    ) -> GeometryResult<f64> {
-        if let Some(sphere) = self.as_sphere() {
-            return sphere.sectional_curvature(point, tangent_pair);
-        }
-        check_len("Stiefel curvature point", point.len(), self.ambient_dim())?;
-        check_len(
-            "Stiefel curvature tangent u",
-            tangent_pair.0.len(),
-            self.ambient_dim(),
-        )?;
-        check_len(
-            "Stiefel curvature tangent v",
-            tangent_pair.1.len(),
-            self.ambient_dim(),
-        )?;
-        // The canonical-metric Stiefel sectional curvature for k > 1 is a
-        // nontrivial expression in the horizontal/vertical components of the
-        // tangent pair; returning 0.0 (flat) is simply wrong (St(n, 1) is the
-        // curvature-+1 sphere, handled above). Until the full curvature tensor
-        // is wired up, refuse rather than report a false flat value.
-        Err(GeometryError::Unsupported(
-            "Stiefel sectional_curvature: no closed-form value for k > 1",
-        ))
     }
 
     fn project_tangent(
@@ -794,8 +746,8 @@ mod tangent_basis_tests {
 #[cfg(test)]
 mod stiefel_tests {
     use super::StiefelManifold;
-    use crate::manifold::{GeometryError, RiemannianManifold, from_flat};
-    use ndarray::{Array1, Array2};
+    use crate::manifold::{RiemannianManifold, from_flat};
+    use ndarray::Array1;
 
     #[test]
     fn constructor_rejects_invalid_args() {
@@ -968,29 +920,6 @@ mod stiefel_tests {
             (d_norm - r_norm).abs() < 1e-9,
             "geodesic distance not preserved: ‖Δ‖={d_norm:.6}, ‖Δ̂‖={r_norm:.6}"
         );
-    }
-
-    #[test]
-    fn parallel_transport_k_gt_1_returns_unsupported() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let path = Array2::from_shape_vec((1, 6), vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
-        let v = Array1::from(vec![0.0_f64, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        match st.parallel_transport(path.view(), v.view()) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported for k>1, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn sectional_curvature_k_gt_1_returns_unsupported() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let u = Array1::from(vec![0.0_f64, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        let v = Array1::from(vec![0.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        match st.sectional_curvature(y.view(), (u.view(), v.view())) {
-            Err(GeometryError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported for k>1, got {other:?}"),
-        }
     }
 
     #[test]

@@ -40,7 +40,7 @@ def test_numpy_columns_encode_as_their_python_lists() -> None:
 def test_normalize_table_rejects_zero_row_mapping() -> None:
     from gamfit.errors import DataError
 
-    with pytest.raises(DataError, match="has no observations"):
+    with pytest.raises(DataError, match="the table has no rows"):
         normalize_table({"x": [], "y": []})
 
 

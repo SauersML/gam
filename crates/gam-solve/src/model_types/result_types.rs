@@ -12,8 +12,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
 
-pub use gam_problem::ExecutionPath;
-
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
     profiled_gaussian_standard_deviation: Option<f64>,
@@ -144,7 +142,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -257,7 +254,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -334,7 +330,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -540,7 +535,6 @@ mod per_term_edf_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -1364,8 +1358,9 @@ pub struct OuterCriterionCertificate {
     pub newton_polish: Option<NewtonPolishRecord>,
     /// How far the reported criterion value can sit from the criterion's true
     /// minimum, when the certificate's own evidence bounds it (#3331). `Some`
-    /// only when the Newton decrement certified the point: the decrement is the
-    /// one verdict that bounds the decrease left to the minimum. A first-order
+    /// only when a Newton decrement was formed at the point: it is the one
+    /// verdict that bounds the decrease left to the minimum, also where the
+    /// value's own rounding is above what the data can resolve. A first-order
     /// (gradient-band) certificate bounds the slope, not the value, so it
     /// carries `None`, as does a certificate stored before this field existed.
     #[serde(default)]
@@ -1998,6 +1993,10 @@ pub struct FitOptions {
     /// normalized by. That is the strength of the penalty itself, which a nested
     /// basis of another size shares and the normalized `λ` does not.
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The fit is only where another search starts. Its own search stops at the first
+    /// certified point and does not follow the criterion along level smoothing parameters:
+    /// the later search does that at its own end, on the model that is published.
+    pub preliminary: bool,
 }
 
 impl Default for FitOptions {
@@ -2018,6 +2017,7 @@ impl Default for FitOptions {
             rho_prior: gam_problem::RhoPrior::default(),
             persistent_warm_start_store: None,
             start_log_strengths: None,
+            preliminary: false,
         }
     }
 }
@@ -2036,10 +2036,8 @@ impl Default for FitOptions {
 /// MAP in ρ, with an underived `sd = 3.0` — for as long as nobody re-read the
 /// `Default` impl. The damage was not only statistical: a prior whose gradient
 /// survives into the λ→∞ tail makes `ĉ = −e^ρ ∂V/∂ρ` divergent, and the
-/// measured rail-reasoning paths (`try_certify_asymptote_rail`,
-/// `detect_wrong_rail_pullback`) decide by testing that `ĉ` is CONSTANT. One
-/// `Default` disabled the face certificate and the repair path for a
-/// coordinate stuck on the wrong bound.
+/// measured rail certificate (`try_certify_asymptote_rail`) decides by testing
+/// that `ĉ` is CONSTANT. One `Default` disabled it.
 #[cfg(test)]
 mod tests_certification_refusal_2550 {
     use super::{
@@ -3065,12 +3063,6 @@ impl std::fmt::Debug for FitArtifacts {
     }
 }
 
-/// Serde default for `max_node_criterion_rise` on models written before the
-/// field existed: the rise was not measured, which is not the same as zero.
-fn unmeasured_criterion_rise() -> f64 {
-    f64::NAN
-}
-
 /// Which posterior covariance definition an uncertainty surface was built from.
 ///
 /// This is the library's ONE covariance-definition vocabulary, and it lives
@@ -3131,29 +3123,9 @@ pub enum SmoothingCorrectionMethod {
         active_rank: usize,
         rho_dimension: usize,
     },
-    /// Sigma-point integration of the smoothing-parameter posterior over a
-    /// finite node set. No fit mints this any more: the correction is the
-    /// analytic first-order one for every smoothing dimension. The variant is
-    /// kept only so models saved by earlier releases still deserialize, and it
-    /// is never reported as exact WPS.
-    SigmaPointCubature {
-        rank: usize,
-        n_points: usize,
-        /// Worst criterion rise `V(node) − V(ρ̂)` over the evaluation nodes the
-        /// correction was built from, against the `1/2` a one-sigma node is
-        /// asserted to sit at.
-        ///
-        /// This is the honest characterisation of the approximation, and it
-        /// replaces the perturbation ledger: what makes a sigma-point estimate
-        /// trustworthy is not that the rho-Hessian was left unperturbed, it is
-        /// that the nodes sit where the posterior actually has mass. A value of
-        /// `3309` — measured, before #2728 — says a node with posterior weight
-        /// `e^-3309` was carrying weight 1/2.
-        ///
-        /// `NaN` on a fit deserialized from before this field existed.
-        #[serde(default = "unmeasured_criterion_rise")]
-        max_node_criterion_rise: f64,
-    },
+    /// The first-order correction with each parameter's own part exchanged for the average over it
+    /// ([`crate::strength_average`]).
+    AveragedOverStrengths { rho_dimension: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.
@@ -3181,13 +3153,6 @@ pub enum SmoothingCorrectionAbsence {
     /// that owns the coefficient mode assembled no ψ scores `∂_ψ∇_β F`, so the mode response
     /// `∂β̂/∂ψ` that carries their uncertainty into the coefficients is unknown (#2677).
     FamilyHyperScoresUnrecorded { psi_dimension: usize },
-    /// A constrained fit's outer coordinates include `psi_dimension` design (ψ) axes. The
-    /// θ-mixture moves each node's precision by the penalties' exact `λ` dependence, and a ψ
-    /// axis's is the family's own second design derivative, which no family publishes (#3229).
-    ConstrainedMixtureOverDesignAxes { psi_dimension: usize },
-    /// A constrained fit whose posterior is not a truncation of an ambient Gaussian (a certified
-    /// boundary-mode law) has no node laws for the θ-mixture to be built from (#3229).
-    ConstrainedMixtureWithoutAmbientMoments,
 }
 
 /// Why a custom-family outer search declares no analytic ρ-Hessian.
@@ -3247,16 +3212,6 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
                 "the evaluation that owns the coefficient mode recorded no scores for its \
                  {psi_dimension} family hyperparameter(s), so their mode response is unknown"
             ),
-            Self::ConstrainedMixtureOverDesignAxes { psi_dimension } => write!(
-                f,
-                "the constrained smoothing-corrected mixture moves the precision along its \
-                 smoothing axes only, and this fit has {psi_dimension} design axis/axes"
-            ),
-            Self::ConstrainedMixtureWithoutAmbientMoments => write!(
-                f,
-                "the constrained posterior is a boundary-mode law, not a truncation of an \
-                 ambient Gaussian, so it has no node laws to mix"
-            ),
         }
     }
 }
@@ -3267,10 +3222,8 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
 /// publishes standard errors without a covariance (#2960). The correction `C = J·V_ρ·Jᵀ` is then
 /// kept as the square-root factor it is assembled from, `C = B·Bᵀ` with `B` of shape `p × r`
 /// (`r` the identified rank of `V_ρ`), so no `p × p` matrix is formed. A consumer applies
-/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor. A constrained fit's corrected law is
-/// instead the θ-mixture of its truncated node laws its geometry carries (#3229): there
-/// `standard_errors` are the mixture's, published through one factored node precision per node,
-/// and `B` is only the first-order factor the corrected-EDF reads, never an ambient inflation.
+/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law is the
+/// truncation at `Vp`'s own lift, `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the dense branch builds it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactorizedSmoothingCorrection {
     /// `B` in the frame of the published coefficients, `C = B·Bᵀ`.
@@ -3792,7 +3745,6 @@ pub struct UnifiedFitResultParts {
     /// Absent exactly when [`Self::reml_score`] is absent; the constructor
     /// rejects any other pairing.
     pub penalized_objective: Option<f64>,
-    pub used_device: bool,
     pub outer_iterations: usize,
     pub outer_converged: bool,
     pub outer_gradient_norm: Option<f64>,
@@ -4164,7 +4116,6 @@ mod assembly_inner_status_gate_tests {
             reml_score: Some(0.0),
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
-            used_device: false,
             outer_iterations: 0,
             outer_converged: true,
             outer_gradient_norm: Some(0.0),
@@ -5066,24 +5017,137 @@ mod assembly_inner_status_gate_tests {
     }
 
     fn score_test_p_value(fit: &UnifiedFitResult) -> f64 {
-        let hessian = fit.saved_frame_penalized_hessian().unwrap().unwrap();
-        let gram = fit.saved_frame_weighted_gram().unwrap().unwrap();
-        let beta = fit.beta_from_gauge_shift().unwrap();
-        gam_terms::inference::smooth_score_test::smooth_score_test(
-            gam_terms::inference::smooth_score_test::SmoothScoreTestInput {
-                beta: beta.view(),
-                penalized_hessian: &hessian,
-                weighted_gram: &gram,
-                coeff_range: 0..2,
-                structural_penalties: &[Array2::eye(2)],
-                random_effects: &[],
-                scale: gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
-                    covariance_scale: 1.0,
-                },
-            },
-        )
-        .expect("the term is testable")
-        .p_value
+        score_test_p_value_beside(fit, &[])
+    }
+
+    fn score_test_p_value_beside(
+        fit: &UnifiedFitResult,
+        random_effects: &[std::ops::Range<usize>],
+    ) -> f64 {
+        let mut test = crate::estimate::smooth_term_summary::ScoreTestFit::of(fit)
+            .expect("the fit carries its curvatures");
+        test.scale = gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
+            covariance_scale: 1.0,
+        };
+        test.test_coefficients(0..2, &[Array2::eye(2)], random_effects)
+            .expect("the term is testable")
+            .p_value
+    }
+
+    /// gam#3568: the test belongs to the saved coefficients. A gauge that ties a smooth to a
+    /// penalized coefficient of another block, however strongly, and one that holds a further
+    /// coefficient fixed give the p-value of the fit expressed in the saved frame, also when that
+    /// other coefficient is a random effect, which keeps its prior.
+    #[test]
+    fn the_score_test_does_not_depend_on_the_gauge_3568() {
+        let gram = ndarray::array![[3.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 1.5]];
+        let hessian = &gram + &(Array2::<f64>::eye(3) * 0.7);
+        let saved = ndarray::array![0.3, -0.2, 1.0];
+        let last = 2..3;
+        let beside: [&[std::ops::Range<usize>]; 2] = [&[], std::slice::from_ref(&last)];
+        let in_saved_frame = identity_frame_fit(&saved, &hessian, &gram);
+        let expected = beside.map(|random| score_test_p_value_beside(&in_saved_frame, random));
+        assert!(expected.iter().all(|&p| p > 0.0 && p < 1.0));
+        assert!((expected[0] - expected[1]).abs() > 1e-4, "the prior of a random effect counts");
+        for coupling in [-0.4, -5.0] {
+            let mix = ndarray::array![[2.0, 1.0, coupling], [0.5, 1.0, 0.3], [0.0, 0.0, 1.0]];
+            let first = (0.8 - coupling) / 1.5;
+            let theta = ndarray::array![first, -0.5 - 0.5 * first, 1.0];
+            let pull = |form: &Array2<f64>| mix.t().dot(&form.dot(&mix));
+            for fixed in [0, 1] {
+                let mut fit = identity_frame_fit(&theta, &pull(&hessian), &pull(&gram));
+                let lift =
+                    ndarray::concatenate![ndarray::Axis(0), mix, Array2::zeros((fixed, 3))];
+                fit.lift_to_saved_frame(&gam_problem::Gauge::from_t(
+                    lift,
+                    &[2, 1 + fixed],
+                    &[2, 1],
+                ))
+                .expect("a section lifts");
+                for (a, b) in fit.beta.iter().zip([0.3, -0.2, 1.0, 0.0]) {
+                    assert!((a - b).abs() <= 1e-14, "{a} vs {b}");
+                }
+                for (expected, random) in expected.iter().zip(beside) {
+                    let got = score_test_p_value_beside(&fit, random);
+                    assert!(
+                        (expected - got).abs() <= 1e-10,
+                        "coupling {coupling}, {fixed} fixed, random {}: {expected} vs {got}",
+                        random.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// gam#3568: a constrained fit is tested on the face its mode lies on, so also when its
+    /// posterior moments were declined. That is the test of the model without the
+    /// coefficient the active row fixes, whatever the curvature off the face.
+    #[test]
+    fn declined_moments_keep_the_score_test_3568() {
+        use crate::constrained_posterior::{
+            ConePosteriorMomentDecline, ConstrainedPosteriorGeometry,
+        };
+        use crate::estimate::SmoothPValueUnavailable;
+        use gam_terms::inference::smooth_score_test::{
+            ScoreTestScale, SmoothScoreTestInput, smooth_score_test,
+        };
+        let known = ScoreTestScale::Known { covariance_scale: 1.0 };
+        let gram = ndarray::array![[3.0, 0.5, 0.2], [0.5, 2.0, 0.1], [0.2, 0.1, 1.5]];
+        let mut hessian = gram.clone();
+        hessian[[0, 0]] += 0.7;
+        hessian[[1, 1]] += 0.7;
+        hessian[[2, 2]] = -1.0;
+        let p_value = |beta: Array1<f64>, row: [f64; 3], bound: f64| {
+            let mut fit = identity_frame_fit(&beta, &hessian, &gram);
+            let constraints = gam_problem::LinearInequalityConstraints::new(
+                Array2::from_shape_vec((1, 3), row.to_vec()).expect("one row"),
+                ndarray::array![bound],
+            )
+            .expect("a finite row");
+            let decline = ConePosteriorMomentDecline::at_converged_mode(
+                hessian.view(),
+                &constraints,
+                &beta,
+                "the precision is indefinite".to_string(),
+            )
+            .expect("the mode is feasible");
+            assert_eq!(decline.active_rows, vec![0]);
+            fit.geometry.as_mut().expect("the fixture has a geometry").constrained_posterior =
+                Some(ConstrainedPosteriorGeometry::with_decline(constraints, beta, decline));
+            let mut test = crate::estimate::smooth_term_summary::ScoreTestFit::of(&fit)
+                .expect("the face carries a working score");
+            test.scale = known;
+            test.test_coefficients(0..1, &[Array2::eye(1)], &[]).map(|test| test.p_value)
+        };
+
+        let on_face = |form: &Array2<f64>| form.slice(ndarray::s![0..2, 0..2]).to_owned();
+        let expected = smooth_score_test(SmoothScoreTestInput {
+            beta: ndarray::array![0.3, -0.2].view(),
+            penalized_hessian: &on_face(&hessian),
+            weighted_gram: &on_face(&gram),
+            coeff_range: 0..1,
+            structural_penalties: &[Array2::eye(1)],
+            random_effects: &[],
+            scale: known,
+        })
+        .expect("the model without the fixed coefficient is testable")
+        .p_value;
+        for bound in [0.0, 1.5] {
+            let got = p_value(ndarray::array![0.3, -0.2, bound], [0.0, 0.0, 1.0], bound)
+                .expect("the active row leaves the term alone");
+            assert!((expected - got).abs() <= 1e-12, "bound {bound}: {expected} vs {got}");
+        }
+        assert!(expected > 0.0 && expected < 1.0);
+        assert_eq!(
+            p_value(ndarray::array![0.0, -0.2, 1.0], [1.0, 0.0, 0.0], 0.0).err(),
+            Some(SmoothPValueUnavailable::NotIdentified),
+            "the active row fixes the term itself"
+        );
+        assert_eq!(
+            p_value(ndarray::array![0.3, -0.2, 1.0], [1.0, 0.0, 0.0], 0.3).err(),
+            Some(SmoothPValueUnavailable::FitCurvatureUnavailable),
+            "the active row holds the term away from the centre of its penalty"
+        );
     }
 
     /// gam#3346 acceptance: under a square gauge (the mean-wiggle de-alias
@@ -5374,9 +5438,6 @@ pub struct UnifiedFitResult {
     /// the same complete objective as `reml_score`, not `-ℓ + penalty + reml_score`,
     /// and it is absent on exactly the fits whose criterion is absent.
     penalized_objective: Option<f64>,
-    /// Whether the converged fit used a GPU execution path for its final inner solve.
-    #[serde(default)]
-    pub used_device: bool,
     /// Number of outer (smoothing parameter) iterations.
     pub outer_iterations: usize,
     /// Sealed proof that the inner and outer optimization layers converged.
@@ -5872,7 +5933,7 @@ impl UnifiedFitResult {
 
     /// [`Self::reml_score`] made comparable across models by the Tierney-Kadane
     /// normalizer over this fit's penalty null space
-    /// ([`crate::topology_selector::comparable_reml_score`]).
+    /// ([`crate::estimate::comparable_reml_score`]).
     ///
     /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
     /// correction to a criterion and a fit without one has no comparable score,
@@ -5882,9 +5943,9 @@ impl UnifiedFitResult {
         let Some(raw) = self.reml_score() else {
             return Ok(None);
         };
-        crate::topology_selector::comparable_reml_score(
+        crate::estimate::comparable_reml_score(
             raw,
-            self.artifacts.null_space_dim.map(|dim| dim as f64),
+            self.artifacts.null_space_dim,
             self.artifacts.null_space_logdet,
         )
     }
@@ -6027,7 +6088,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             outer_converged: _,
             outer_gradient_norm,
@@ -6434,7 +6494,6 @@ impl UnifiedFitResult {
             reml_score,
             stable_penalty_term,
             penalized_objective,
-            used_device,
             outer_iterations,
             convergence,
             outer_gradient_norm,
@@ -6484,7 +6543,6 @@ impl UnifiedFitResult {
             reml_score: self.reml_score,
             stable_penalty_term: self.stable_penalty_term,
             penalized_objective: self.penalized_objective,
-            used_device: self.used_device,
             outer_iterations: self.outer_iterations,
             outer_converged: true,
             outer_gradient_norm: self.outer_gradient_norm,

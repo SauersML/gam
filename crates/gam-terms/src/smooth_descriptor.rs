@@ -554,7 +554,7 @@ mod tests {
     use crate::inference::formula_dsl::parse_formula;
     use crate::smooth::SmoothBasisSpec;
     use crate::term_builder::build_termspec;
-    use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
+    use gam_data::{ColumnKindTag, EncodedDataset, SchemaColumn};
     use serde_json::{Value, json};
 
     fn smooth(columns: &[&str], smooth: Value) -> SmoothOverride {
@@ -690,21 +690,15 @@ mod tests {
     }
 
     fn table() -> EncodedDataset {
-        let headers = ["y", "x", "z"].map(String::from).to_vec();
         let values = Array2::from_shape_fn((60, 3), |(i, j)| {
             ((i * (j + 1)) as f64 * 0.7).sin() * 0.5 + 0.5 + j as f64
         });
-        let columns = headers.iter().map(|name| SchemaColumn {
-            name: name.clone(),
+        let columns = ["y", "x", "z"].map(|name| SchemaColumn {
+            name: name.to_string(),
             kind: ColumnKindTag::Continuous,
             levels: vec![],
         });
-        EncodedDataset {
-            schema: DataSchema { columns: columns.collect() },
-            column_kinds: vec![ColumnKindTag::Continuous; headers.len()],
-            headers,
-            values,
-        }
+        EncodedDataset::new(columns.to_vec(), values)
     }
 
     fn built(term: &str, settings: Value) -> Result<SmoothBasisSpec, String> {

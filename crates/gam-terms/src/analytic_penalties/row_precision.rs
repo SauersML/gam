@@ -10,8 +10,8 @@ use gam_problem::{LOG_STRENGTH_MAX, LOG_STRENGTH_MIN, checked_exp_log_strength};
 /// Evaluates the row-wise precision energy `½ μ Σ_n t_nᵀ Λ_n t_n`, with the
 /// `ρ`-dependent Gaussian precision normalizer when `μ` is learnable. Callers
 /// pass one positive-definite precision matrix per row. This is not the iVAE
-/// conditional-mean gauge `½ μ ||t - h(u)||²`; use `LatentIdMode::AuxPrior`
-/// for the ridge/linear projection-residual gauge.
+/// conditional-mean gauge `½ μ ||t - h(u)||²`; use
+/// [`IvaeRidgeMeanGauge`] for the projection-residual gauge.
 #[derive(Debug, Clone)]
 pub struct RowPrecisionPriorPenalty {
     pub lambda_per_row: Array3<f64>,
