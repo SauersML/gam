@@ -7,7 +7,6 @@ use super::residual_repair_kernel::{
     residual_hessian_second_directional_derivative,
     residual_hessian_second_directional_derivative_all_axes,
 };
-use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::row_kernel::*;
 use super::*;

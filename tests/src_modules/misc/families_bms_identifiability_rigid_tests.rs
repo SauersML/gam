@@ -693,9 +693,6 @@ fn row_fourths_reject_bad_direction_lengths() {
     let cache = family
         .build_exact_eval_cache(&block_states)
         .expect("exact eval cache");
-    let row_ctx = family
-        .build_row_exact_context(0, &block_states)
-        .expect("row context");
     let bad_dir = array![1.0];
     let good_dir = array![0.0, 1.0];
 

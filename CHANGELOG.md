@@ -40,6 +40,11 @@
   A survival marginal-slope fit with one slope per score lacked a term in the same way. It now
   chooses its smoothing on the gradient alone.
 
+- **A measure-jet smooth of two or more variables keeps its default size.** A fit starts most smooths
+  small and gives them more functions while the data ask for them. That needs every size to contain
+  the one before, which no size of `mjs()` does, because it moves its centers to the middle of the
+  rows nearest to them. So `mjs(x, z)` stayed at the small size: 9 centers for 484 rows, now 16. A
+  size given with `centers=` was never affected.
 - **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
   any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
   methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
