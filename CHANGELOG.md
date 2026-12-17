@@ -13,6 +13,14 @@
   rounding of the log determinant is larger, so the outcome depended on the processor. The check now
   allows the error the evaluation states for itself, at most the `1/(2n)` the fit is judged to.
 
+- **A large error of the criterion no longer certifies a fit.** Beside a very heavy penalty the
+  criterion's value can carry a large rounding error, which gam estimates. Where that error was
+  above `1/(2n)`, the certificate took it as its tolerance without an upper limit. A fit with a
+  flexible link on 500 rows was certified with a slope of 2.2, ten above the minimum, because
+  its criterion of 440 stated an error of 11,000. The certificate now uses at most an error of 1/2,
+  the change of the criterion over one standard deviation of a smoothing parameter. A fit that
+  needs more is refused, and the message names the error.
+
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
   the scale of the largest penalty, so with penalties of very different size it could drop
