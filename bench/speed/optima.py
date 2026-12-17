@@ -7,8 +7,8 @@ The table holds the lowest criterion that three builds of gam found on each data
 that fit. The exit status is 1 when a fit fails or its error is more than 25% higher; at the wrong optimum
 it is 1.7 to 25 times as high. The distance to the best criterion is printed and does not decide: it
 moves with every change of a penalty or a constant. Where gam grows the basis itself there is none,
-because criteria of different bases do not compare. Those formulas are here a second time with the
-size gam starts at (k=49 or 61), because a grown basis can hide a search that failed on the first.
+because criteria of different bases do not compare. Those formulas are here a second time with a
+given size (k=49 or 61), because a basis that grows can hide a search that failed at one of its sizes.
 Their best errors were found without gam, on a basis of the same size with the same two penalties: the
 lowest restricted likelihood from a grid of smoothing parameters, or from 300 random starts for four terms.
 """
