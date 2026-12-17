@@ -1,7 +1,7 @@
 //! Every kind of fit that chooses smoothing parameters publishes the covariance corrected
 //! for their error, which intervals use by default.
 
-use crate::common::covariance::{assert_corrected, assert_covariance};
+use crate::common::covariance::{assert_averaged, assert_corrected, assert_covariance};
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, UnifiedFitResult, fit_gamwith_heuristic_log_lambdas};
@@ -98,9 +98,7 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
     let group = (0..300).map(|i| format!("g{}", i % 6)).collect();
     let data = table(&[("g", group), ("y", numbers(&y))]);
     let fit = fit_standard("y ~ group(g)", &data, &config("gaussian")).fit;
-    assert_covariance(&fit);
-    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 };
-    assert_eq!(fit.smoothing_correction_method(), Some(averaged));
+    assert_averaged(&fit);
     let size = |correction: Option<&Array2<f64>>| {
         correction.expect("a correction").iter().fold(0.0_f64, |most, v| most.max(v.abs()))
     };

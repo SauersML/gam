@@ -11,6 +11,14 @@
 - **A complementary log-log model with few events predicts.** The search for the posterior's centre
   ended with "saturated Bernoulli row inconsistent with response" where a row without an event could
   have a probability that rounds to one. It now reads the slope of the log likelihood itself.
+- **The p-values in a fit with `noise_formula` are read from the expected information.** The test of a
+  smooth read the observed curvature of the mean and the noise together. Without its penalties that
+  need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The mean and the
+  noise are now tested apart, as the test of a group had been. With a link wiggle nothing changes.
+
+- **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
+  covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
+  zero when the size of its basis was chosen. The size could be wrong, and the slope with it.
 - **A latent survival fit whose events do not depend on time ends.** Its Weibull shape goes to 0,
   and the scale leaves the range of a double long before that. The latent models searched past that
   point, where every step is refused, and the fit was refused after many of them. They now search
@@ -61,6 +69,13 @@
   down (#2748). The criterion now leaves that part out. For given smoothing parameters the
   coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
   fits with a learned link, change.
+- **A survival fit with a strongly smoothed curve no longer stops short of its optimum.** The penalty
+  of such a curve is a small sum of much larger terms, and adding them in plain precision gave the
+  objective an error larger than the solver expects from rounding: 1e-5 in a fit to the `lung` data.
+  The last step of the inner solve was then refused, and with it the fit (`LmStepSearchExhausted`).
+  Whether that happened could depend on the processor. The penalty is now summed in twice the
+  precision; no tolerance changes.
+
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
