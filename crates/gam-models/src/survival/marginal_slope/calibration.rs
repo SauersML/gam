@@ -3,7 +3,7 @@
 //! intercept calibration evaluated over them.
 
 use super::*;
-use crate::bms::moving_law_rule::MovingLawError;
+use crate::bms::moving_law_rule::{MovingLawError, MovingLawRowLaw, log_grid_anchor_probabilities};
 
 impl SurvivalMarginalSlopeFamily {
     pub(crate) fn denested_partition_cells(
@@ -81,9 +81,10 @@ impl SurvivalMarginalSlopeFamily {
             );
         }
         let (a, _) = self.solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, None)?;
+        let index = self.flex_index(slope, beta_h, beta_w)?;
         let mut probabilities = Vec::with_capacity(law.nodes.len());
         for &u in &law.nodes {
-            let eta = self.flex_survival_denested_index(u, a, slope, beta_h, beta_w)?;
+            let (eta, _) = index.at(a, u)?;
             probabilities.push(crate::bms::estimated_latent_law::survival_tail_probability(q, eta));
         }
         let (residual, law_sd, scale) =
@@ -101,40 +102,17 @@ impl SurvivalMarginalSlopeFamily {
         Ok((residual, law_sd, scale, probabilities))
     }
 
-    /// The flex program's de-nested index `η(u)` at node `u` and intercept `a`.
-    fn flex_survival_denested_index(
-        &self,
-        u: f64,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<f64, String> {
-        let partials = shared_observed_denested_cell_partials(
-            u,
-            a,
-            slope,
-            self.score_warp.as_ref(),
-            beta_h,
-            self.link_dev.as_ref(),
-            beta_w,
-            self.probit_frailty_scale(),
-        )?;
-        Ok(eval_coeff4_at(&partials.coeff, u))
-    }
-
     /// The moving-law certificate's `(ln S, ln(1 − S))` of one flex survival anchor
     /// under `law` (gam#2926, gam#4028): `S = E[Φ(−η(U))]` at the program's own
-    /// intercept, `Σ_k w_k Φ(−η(u_k))` on a finite law and the exact integral over
-    /// the negated cubic cells on a Gaussian law, through
-    /// [`crate::bms::moving_law_rule::MovingLawRowLaw::denested_anchor_log_probabilities`].
+    /// intercept. On a Gaussian law both tails are summed, each from positive terms, and the
+    /// larger is one less the smaller.
     fn flex_survival_anchor_log_probabilities(
         &self,
         q: f64,
         slope: f64,
         beta_h: Option<&Array1<f64>>,
         beta_w: Option<&Array1<f64>>,
-        law: &crate::bms::moving_law_rule::MovingLawRowLaw,
+        law: &MovingLawRowLaw,
     ) -> Result<(f64, f64), MovingLawError> {
         if self.score_dim() != 1 {
             return Err(MovingLawError::Unsupported {
@@ -145,21 +123,23 @@ impl SurvivalMarginalSlopeFamily {
         let (a, _) = self
             .solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, None)
             .map_err(program)?;
-        law.denested_anchor_log_probabilities(
-            |u| {
-                Ok(-self
-                    .flex_survival_denested_index(u, a, slope, beta_h, beta_w)
-                    .map_err(program)?)
-            },
-            || {
-                Ok(self
-                    .denested_partition_cells(a, slope, beta_h, beta_w)
-                    .map_err(program)?
-                    .into_iter()
-                    .map(|partition| partition.cell.negated())
-                    .collect())
-            },
-        )
+        let index = self.flex_index(slope, beta_h, beta_w).map_err(program)?;
+        match *law {
+            MovingLawRowLaw::Finite(ref law) => log_grid_anchor_probabilities(law, |u| {
+                index.at(a, u).map(|(eta, _)| -eta).map_err(program)
+            }),
+            MovingLawRowLaw::Gaussian { mean, sd } => {
+                let gaussian = CalibrationLaw::Gaussian { mean, sd };
+                let tail = |sign: f64| index.tail(gaussian, a, sign).map(|(tail, _, _)| tail);
+                let (survival, failure) =
+                    (tail(-1.0).map_err(program)?, tail(1.0).map_err(program)?);
+                Ok(if survival <= failure {
+                    (survival.ln(), (-survival).ln_1p())
+                } else {
+                    ((-failure).ln_1p(), failure.ln())
+                })
+            }
+        }
     }
 
     /// The moving-law certificate's two anchors of `row` (gam#2926): the exit and
@@ -177,7 +157,7 @@ impl SurvivalMarginalSlopeFamily {
         row: usize,
         time_row: usize,
         block_states: &[ParameterBlockState],
-        law: &crate::bms::moving_law_rule::MovingLawRowLaw,
+        law: &MovingLawRowLaw,
     ) -> Result<[(f64, f64); 2], MovingLawError> {
         if self.flex_timewiggle_active() {
             return Err(MovingLawError::Unsupported {

@@ -467,6 +467,7 @@ fn dedup_sorted_tagged_breakpoints(points: &mut Vec<(f64, PartitionEdge)>) {
     });
 }
 
+/// A point inside the interval. An infinite side is entered by a step that rounding keeps.
 #[inline]
 pub fn interval_probe_point(left: f64, right: f64) -> Result<f64, String> {
     if !(left < right) {
@@ -480,9 +481,9 @@ pub fn interval_probe_point(left: f64, right: f64) -> Result<f64, String> {
     } else if left == f64::NEG_INFINITY && right == f64::INFINITY {
         Ok(0.0)
     } else if left == f64::NEG_INFINITY && right.is_finite() {
-        Ok(right - 1.0)
+        Ok(right - right.abs().max(1.0))
     } else if left.is_finite() && right == f64::INFINITY {
-        Ok(left + 1.0)
+        Ok(left + left.abs().max(1.0))
     } else {
         Err(CubicCellKernelError::invalid_interval(format!(
             "interval probe requires finite bounds or full infinities, got [{left}, {right}]"
@@ -2139,10 +2140,21 @@ fn finite_cell_value_by_rule(cell: DenestedCubicCell, rule: &CertifiedGaussLegen
     terms.sum::<f64>() * half_width / std::f64::consts::TAU.sqrt()
 }
 
-/// The nodes a finite cell needs: with them, or with [`TERMINAL_GL_ORDER`] where that is fewer,
-/// Gauss–Legendre gives `V = ∫ e^{−z²/2}·Φ(η) dz` within one unit roundoff of itself, and every moment
-/// `M_k = ∫ zᵏ·e^{−q} dz`, `k ≤ max_degree`, within one unit roundoff of `σᵏ·M_0`. The scale
-/// `σ = min(max|z|, max(1, min|z|))`, over the cell, is at most the moment's own.
+/// The polynomial `Σ_k c_k·xᵏ` as `Σ_k d_k·(x − by)ᵏ`.
+pub fn shifted_polynomial<const TERMS: usize>(mut c: [f64; TERMS], by: f64) -> [f64; TERMS] {
+    for first in 0..TERMS {
+        for k in (first..TERMS - 1).rev() {
+            c[k] += by * c[k + 1];
+        }
+    }
+    c
+}
+
+/// The nodes a finite cell needs, for an index of degree five at most: with them, or with
+/// [`TERMINAL_GL_ORDER`] where that is fewer, Gauss–Legendre gives `V = ∫ e^{−z²/2}·Φ(η) dz` within one
+/// unit roundoff of itself, and every moment `M_k = ∫ zᵏ·e^{−q} dz`, `k ≤ max_degree`, within one unit
+/// roundoff of `σᵏ·M_0`. The scale `σ = min(max|z|, max(1, min|z|))`, over the cell, is at most the
+/// moment's own.
 ///
 /// **The rule's error.** Let `z = c + h·t` map `[−1, 1]` onto the cell. If `|f| ≤ M` for `t` inside the
 /// Bernstein ellipse of radius `ρ > 1`, the rule with `m` nodes errs by at most
@@ -2151,37 +2163,38 @@ fn finite_cell_value_by_rule(cell: DenestedCubicCell, rule: &CertifiedGaussLegen
 ///
 /// **The integrand on the ellipse.** Write `w` for `e^{−η²/2}` or `Φ`. Both satisfy
 /// `|w(s + iy)| ≤ e^{y²/2}·w(s)`: for `Φ` because it integrates `φ` along a horizontal line. With
-/// `x = Re z`, the cubic has `|Re η(z) − η(x)| ≤ Y²·D₂/2` and `|Im η(z)| ≤ I = Y(D + |c₃|Y²)`, where `D`,
-/// `D₂` and `H` bound `|η′|`, `|η″|` and `|Re η|` there. As `|(log w)′(s)| ≤ |s| + 1`,
-/// `|f(z)| ≤ |z|ᵏ·F(x)·exp(½Y² + ½I² + ½(H + 1)Y²D₂)` with `F(x) = e^{−x²/2}·w(η(x))`.
-/// Beyond an edge of the cell `F` grows by at most `exp(g·Δ + ½Δ²·max(0, (H + 1)D₂ − 1))`,
+/// `x = Re z` and `T_k` a bound on `|η⁽ᵏ⁾|/k!` over `|x − c| ≤ X`, Taylor's formula at `x` gives
+/// `|Re η(z) − η(x)| ≤ S = Y²T₂ + Y⁴T₄` and `|Im η(z)| ≤ I = YT₁ + Y³T₃ + Y⁵T₅` for an index of degree
+/// five at most. Let `H = T₀ + S` bound `|Re η|`. As `|(log w)′(s)| ≤ |s| + 1`,
+/// `|f(z)| ≤ |z|ᵏ·F(x)·exp(½Y² + ½I² + (H + 1)S)` with `F(x) = e^{−x²/2}·w(η(x))`.
+/// Beyond an edge of the cell `F` grows by at most `exp(g·Δ + ½Δ²·max(0, 2(H + 1)T₂ − 1))`,
 /// `Δ = X − h`, where `g ≥ 0` bounds the slope of `log F` outward at that edge, because
-/// `(log F)″ ≤ −1 + (H + 1)D₂`: `log w` is concave. At the edge itself `(log Φ)′(s)` lies between
+/// `(log F)″ ≤ −1 + 2(H + 1)T₂`: `log w` is concave. At the edge itself `(log Φ)′(s)` lies between
 /// `max(0, −s)` and `max(0, −s) + 1`.
 ///
 /// **The integral from below.** The maximum of `F` on the cell has at least `h` of it on one side, and
-/// `|(log F)′| ≤ Λ = |c| + X + (H + 1)D`, so `∫F ≥ max F·h/(1 + hΛ)`.
+/// `|(log F)′| ≤ Λ = |c| + X + (H + 1)T₁`, so `∫F ≥ max F·h/(1 + hΛ)`.
 ///
 /// Every `ρ` gives a sufficient count. The radii go down from the one that suits a narrow cell, and
 /// the search ends where the count grows again.
-fn finite_cell_order(cell: DenestedCubicCell, max_degree: usize) -> usize {
+fn finite_cell_order<const TERMS: usize>(
+    [left, right]: [f64; 2],
+    index: &[f64; TERMS],
+    max_degree: usize,
+) -> usize {
     const RADII: [f64; 7] = [16.0, 8.0, 4.0, 2.0, 1.5, 1.25, 1.125];
-    let center = 0.5 * (cell.left + cell.right);
-    let half_width = 0.5 * (cell.right - cell.left);
-    let slope_at = |z: f64| (3.0 * cell.c3 * z + 2.0 * cell.c2) * z + cell.c1;
+    let center = 0.5 * (left + right);
+    let half_width = 0.5 * (right - left);
     // The bound on the outward slope of `log F` at an edge, for both weights.
     let outward = |z: f64, side: f64| {
-        let (eta, slope) = (cell.eta(z), side * slope_at(z));
+        let about = shifted_polynomial(*index, z);
+        let (eta, slope) = (about[0], side * about[1]);
         let lower = (-eta).max(0.0);
         let probability = (lower * slope).max((lower + 1.0) * slope);
         (probability.max(-eta * slope) - side * z).max(0.0)
     };
-    let edge_slope = outward(cell.left, -1.0).max(outward(cell.right, 1.0));
-    // The cubic about the center.
-    let e0 = cell.eta(center).abs();
-    let e1 = slope_at(center).abs();
-    let e2 = (cell.c2 + 3.0 * cell.c3 * center).abs();
-    let e3 = cell.c3.abs();
+    let edge_slope = outward(left, -1.0).max(outward(right, 1.0));
+    let sizes = shifted_polynomial(*index, center).map(f64::abs);
     let farthest = center.abs() + half_width;
     let nearest = (center.abs() - half_width).max(0.0);
     let scale = farthest.min(nearest.max(1.0));
@@ -2190,16 +2203,17 @@ fn finite_cell_order(cell: DenestedCubicCell, max_degree: usize) -> usize {
         let inverse = 1.0 / radius;
         let (reach, rise) =
             (0.5 * half_width * (radius + inverse), 0.5 * half_width * (radius - inverse));
-        let slope = e1 + (2.0 * e2 + 3.0 * e3 * reach) * reach;
-        let curvature = 2.0 * e2 + 6.0 * e3 * reach;
+        let taylor = shifted_polynomial(sizes, reach);
+        let bound = |k: usize| taylor.get(k).copied().unwrap_or(0.0);
         let square = rise * rise;
-        let steepest = e0 + slope * reach + 0.5 * square * curvature + 1.0;
-        let imaginary = rise * (slope + e3 * square);
+        let shift = square * (bound(2) + square * bound(4));
+        let imaginary = rise * (bound(1) + square * (bound(3) + square * bound(5)));
+        let steepest = bound(0) + shift + 1.0;
         let beyond = reach - half_width;
-        let growth = 0.5 * (square + imaginary * imaginary + steepest * square * curvature)
-            + beyond * (edge_slope + 0.5 * beyond * (steepest * curvature - 1.0).max(0.0))
+        let growth = 0.5 * (square + imaginary * imaginary) + steepest * shift
+            + beyond * (edge_slope + 0.5 * beyond * (2.0 * steepest * bound(2) - 1.0).max(0.0))
             + max_degree as f64 * ((center.abs() + reach + rise) / scale).ln();
-        let share = 1.0 + half_width * (center.abs() + reach + steepest * slope);
+        let share = 1.0 + half_width * (center.abs() + reach + steepest * bound(1));
         let constant = 64.0 / 15.0 * share / (UNIT_ROUNDOFF * (1.0 - inverse * inverse));
         let nodes = (constant.ln() + growth) / (2.0 * radius.ln());
         if nodes < fewest {
@@ -2265,7 +2279,9 @@ fn finite_cell_rule(
     max_degree: usize,
 ) -> Option<(DenestedCubicCell, &'static CertifiedGaussLegendreRule)> {
     let window = representable_non_affine_interval(cell, max_degree)?;
-    Some((window, gl_rule(finite_cell_order(window, max_degree))))
+    let index = [window.c0, window.c1, window.c2, window.c3];
+    let order = finite_cell_order([window.left, window.right], &index, max_degree);
+    Some((window, gl_rule(order)))
 }
 
 /// The moments of a finite cell.
@@ -2332,31 +2348,53 @@ fn evaluate_non_affine_cell_derivative_state(
 ///   value. This form sums positive node terms, so it has no orthant
 ///   difference to lose where the value underflows.
 /// * A curved cell is finite. Its window is the cell clipped to the radius the
-///   linear value clips to, [`gaussian_moment_underflow_radius`]`(0)`. Beyond
+///   linear value clips to, [`gaussian_moment_underflow_radius`]. Beyond
 ///   that radius `φ(z)Φ(η) ≤ φ(z)`, so the dropped mass is at most `2Φ(−R)`.
 pub fn visit_cell_log_quadrature(
     cell: DenestedCubicCell,
+    visit: impl FnMut(f64, f64),
+) -> Result<f64, String> {
+    // The calibration's second derivative reads the moments through degree nine.
+    let index = [cell.c0, cell.c1, cell.c2, cell.c3];
+    visit_polynomial_log_quadrature([cell.left, cell.right], index, 9, visit)
+}
+
+/// [`visit_cell_log_quadrature`] of the cell on `[left, right]` whose index is `Σ_k c_k·zᵏ`, of
+/// degree five at most, with the moments through `max_degree` as exact as its value.
+pub fn visit_polynomial_log_quadrature<const TERMS: usize>(
+    [left, right]: [f64; 2],
+    index: [f64; TERMS],
+    max_degree: usize,
     mut visit: impl FnMut(f64, f64),
 ) -> Result<f64, String> {
-    validate_cell_inputs(cell)?;
-    let (left, right, log_dropped) = if cell.c2 == 0.0 && cell.c3 == 0.0 {
-        affine_log_window(cell)?
+    let affine = index[2..].iter().all(|&c| c == 0.0);
+    if !(left < right && index.iter().all(|c| c.is_finite()))
+        || !(affine || left.is_finite() && right.is_finite())
+    {
+        return Err(CubicCellKernelError::invalid_cell_shape(format!(
+            "a cell needs finite coefficients on an interval, and finite ends unless it is affine; \
+             got [{left}, {right}] with {index:?}"
+        ))
+        .into());
+    }
+    let (left, right, log_dropped) = if affine {
+        affine_log_window(DenestedCubicCell {
+            left,
+            right,
+            c0: index[0],
+            c1: index[1],
+            c2: 0.0,
+            c3: 0.0,
+        })?
     } else {
-        if !(cell.left.is_finite() && cell.right.is_finite()) {
-            return Err(CubicCellKernelError::invalid_cell_shape(format!(
-                "semi-infinite cell [{}, {}] must be affine (c2=c3=0), got c2={:.3e}, c3={:.3e}",
-                cell.left, cell.right, cell.c2, cell.c3
-            ))
-            .into());
-        }
-        let radius = gaussian_moment_underflow_radius(0);
-        let (left, right) = (cell.left.max(-radius), cell.right.min(radius));
-        let log_dropped = if left > cell.left || right < cell.right {
+        let radius = gaussian_moment_underflow_radius(max_degree);
+        let (inner_left, inner_right) = (left.max(-radius), right.min(radius));
+        let log_dropped = if inner_left > left || inner_right < right {
             std::f64::consts::LN_2 + normal_logcdf(-radius)
         } else {
             f64::NEG_INFINITY
         };
-        (left, right, log_dropped)
+        (inner_left, inner_right, log_dropped)
     };
     if !(left < right) {
         return Ok(log_dropped);
@@ -2364,8 +2402,7 @@ pub fn visit_cell_log_quadrature(
     let center = 0.5 * (left + right);
     let half_width = 0.5 * (right - left);
     let log_scale = half_width.ln() - 0.5 * std::f64::consts::TAU.ln();
-    // The calibration's second derivative reads the moments through degree nine.
-    let rule = gl_rule(finite_cell_order(DenestedCubicCell { left, right, ..cell }, 9));
+    let rule = gl_rule(finite_cell_order([left, right], &index, max_degree));
     for (&node, &weight) in rule.nodes.iter().zip(&rule.weights) {
         let z = center + half_width * node;
         visit(z, weight.ln() + log_scale - 0.5 * z * z);
@@ -5419,6 +5456,10 @@ mod tests {
         }
     }
 
+    fn order_of(cell: DenestedCubicCell, max_degree: usize) -> usize {
+        finite_cell_order([cell.left, cell.right], &[cell.c0, cell.c1, cell.c2, cell.c3], max_degree)
+    }
+
     /// The largest error of the rule with `order` nodes on `cell`, over what [`finite_cell_order`]
     /// promises plus the rounding of both sums: one unit roundoff of the value, and of `σᵏ·M_0` for
     /// every moment. The reference takes eight panels of the cell, each with the largest rule.
@@ -5476,6 +5517,63 @@ mod tests {
         errors.into_iter().fold(0.0, |worst, error| if error <= worst { worst } else { error })
     }
 
+    /// A quintic index's rule, against eight panels of the cell with the largest rule: the probability
+    /// and the first and last moments a flexible row reads.
+    #[test]
+    fn a_quintic_index_is_integrated_to_rounding_979() {
+        const DEGREE: i32 = 24;
+        const PANELS: usize = 8;
+        let mut state = 0x0979_0000_0005_u64;
+        let mut unit = || (gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 / (1_u64 << 53) as f64;
+        let mut fewer = 0;
+        for _ in 0..200 {
+            let mut between = |low: f64, high: f64| low + (high - low) * unit();
+            let half_width = between(0.02_f64.ln(), 2.0_f64.ln()).exp();
+            let center = between(-4.0, 4.0);
+            let local = [4.0, 2.0, 1.0, 0.5, 0.25, 0.1].map(|bound: f64| between(-bound, bound));
+            let integrals = |left: f64, right: f64, order: usize| {
+                let rule = gl_rule(order);
+                let mut sums = [0.0; 3];
+                for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
+                    let z = 0.5 * (left + right) + 0.5 * (right - left) * node;
+                    let eta = shifted_polynomial(local, z - center)[0];
+                    let mass = 0.5 * (right - left) * weight * (-0.5 * z * z).exp();
+                    let density = mass * (-0.5 * eta * eta).exp();
+                    for (sum, term) in
+                        sums.iter_mut().zip([mass * normal_cdf(eta), density, density * z.powi(DEGREE)])
+                    {
+                        *sum += term;
+                    }
+                }
+                sums
+            };
+            let (left, right) = (center - half_width, center + half_width);
+            let index = shifted_polynomial(local, -center);
+            let order = finite_cell_order([left, right], &index, DEGREE as usize);
+            if order < TERMINAL_GL_ORDER {
+                fewer += 1;
+            }
+            let mut reference = [0.0; 3];
+            for panel in 0..PANELS {
+                let edge = |k: usize| left + (right - left) * k as f64 / PANELS as f64;
+                let part = integrals(edge(panel), edge(panel + 1), TERMINAL_GL_ORDER);
+                for (sum, term) in reference.iter_mut().zip(part) {
+                    *sum += term;
+                }
+            }
+            let nearest = 0.0_f64.clamp(left, right).abs();
+            let scale = left.abs().max(right.abs()).min(nearest.max(1.0));
+            let sizes = [reference[0], reference[1], reference[1] * scale.powi(DEGREE)];
+            for ((got, want), size) in integrals(left, right, order).iter().zip(reference).zip(sizes) {
+                assert!(
+                    (got - want).abs() <= 1e-11 * size + f64::MIN_POSITIVE,
+                    "{got:e} against {want:e} with {order} nodes on [{left}, {right}], index {index:?}"
+                );
+            }
+        }
+        assert!(fewer >= 150, "only {fewer} of 200 cells take fewer nodes than the largest rule");
+    }
+
     /// The node count of [`finite_cell_order`] keeps its promise on cells of every width, place and
     /// steepness a flexible row meets, and on wider and steeper ones. Half the nodes break it, so the
     /// count is not a loose one.
@@ -5493,7 +5591,7 @@ mod tests {
             let center = between(-6.0, 6.0);
             let cubic = [between(-8.0, 8.0), between(-4.0, 4.0), between(-1.0, 1.0), between(-0.5, 0.5)];
             let cell = cell_about(center, half_width, cubic);
-            let order = finite_cell_order(cell, max_degree);
+            let order = order_of(cell, max_degree);
             orders.push(order);
             if order == TERMINAL_GL_ORDER {
                 continue;
@@ -5529,7 +5627,7 @@ mod tests {
         for center in [-2.5, -1.0, 0.0, 0.4, 1.5, 3.0] {
             for slope in [-1.5, 0.3, 1.0] {
                 let cell = cell_about(center, 0.25, [slope * center, slope, 0.1, -0.05]);
-                let orders = [9, 16].map(|degree| finite_cell_order(cell, degree));
+                let orders = [9, 16].map(|degree| order_of(cell, degree));
                 assert!(orders[0] <= 20 && orders[1] <= 28, "{orders:?} nodes for {cell:?}");
             }
         }

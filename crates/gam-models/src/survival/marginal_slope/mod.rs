@@ -152,7 +152,7 @@ mod row_derivatives;
 mod row_math;
 pub(crate) mod slope_geometry;
 mod spec;
-mod timepoint_exact;
+pub(crate) mod timepoint_exact;
 mod timewiggle_geometry;
 
 pub use alo_replay::*;
@@ -180,6 +180,7 @@ pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
+pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
 
 #[cfg(test)]
 mod test_support;

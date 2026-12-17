@@ -5,21 +5,6 @@
 use super::*;
 
 impl SurvivalMarginalSlopeFamily {
-    pub(crate) fn observed_denested_eta_chi(
-        &self,
-        row: usize,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<(f64, f64), String> {
-        let z_obs = self.observed_score_projection(row);
-        let obs = self.observed_denested_cell_partials(row, a, b, beta_h, beta_w)?;
-        let eta = eval_coeff4_at(&obs.coeff, z_obs);
-        let chi = eval_coeff4_at(&obs.dc_da, z_obs);
-        Ok((eta, chi))
-    }
-
     pub(crate) fn observed_denested_cell_partials(
         &self,
         row: usize,
@@ -213,64 +198,6 @@ impl SurvivalMarginalSlopeFamily {
             .transpose()
     }
 
-    /// The smaller tail `T(a)` of the flex calibration on a declared finite law
-    /// and its first two `a`-derivatives: the node sum that replaces the
-    /// Gaussian integral over the de-nested cells (gam#2948). At node `u_k`, with `U = a + b·u_k`,
-    /// `η_k = s·(U + b·h(u_k) + w(U))` and `χ_k = ∂η_k/∂a = s·(1 + w′(U))`.
-    ///
-    /// On the survival side (`q ≥ 0`) the tail is the marginal survival
-    /// `T = Σ_k w_k Φ(−η_k)`,
-    /// with `T_a = −Σ_k w_k φ(η_k) χ_k` and
-    /// `T_aa = −Σ_k w_k φ(η_k)(s·w″(U) − η_k χ_k²)`; otherwise it is the
-    /// marginal failure `T = Σ_k w_k Φ(η_k)`, whose derivatives are the same
-    /// sums with the opposite sign. The calibration identity is `T(a) = Φ(∓q)`
-    /// (gam#2971). `T` is returned as summed, never as a difference against
-    /// `Φ(∓q)`: a difference cannot resolve a tail below one ulp of `Φ(∓q)`,
-    /// which the log-tail root solve must be able to read at every probe.
-    pub(crate) fn evaluate_law_survival_tail(
-        &self,
-        grid: AnchorGrid<'_>,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        survival_side: bool,
-    ) -> Result<(f64, f64, f64), String> {
-        let scale = self.probit_frailty_scale();
-        // `T` integrates `Φ(∓η)`, so its `a`-derivatives carry `∓φ(η)`.
-        let sign = if survival_side { -1.0 } else { 1.0 };
-        let mut tail = 0.0;
-        let mut tail_a = 0.0;
-        let mut tail_aa = 0.0;
-        for (&node, &weight) in grid.nodes.iter().zip(grid.weights) {
-            let score = match (self.score_warp.as_ref(), beta_h) {
-                (Some(runtime), Some(beta)) => {
-                    runtime.local_cubic_at(beta.view(), node)?.evaluate(node)
-                }
-                _ => 0.0,
-            };
-            let u = a + slope * node;
-            let (deviation, deviation_d1, deviation_d2) = match (self.link_dev.as_ref(), beta_w) {
-                (Some(runtime), Some(beta)) => {
-                    let span = runtime.local_cubic_at(beta.view(), u)?;
-                    (
-                        span.evaluate(u),
-                        span.first_derivative(u),
-                        span.second_derivative(u),
-                    )
-                }
-                _ => (0.0, 0.0, 0.0),
-            };
-            let eta = scale * (u + slope * score + deviation);
-            let chi = scale * (1.0 + deviation_d1);
-            let density = crate::probability::normal_pdf(eta);
-            tail += weight * crate::probability::normal_cdf(sign * eta);
-            tail_a += sign * weight * density * chi;
-            tail_aa += sign * weight * density * (scale * deviation_d2 - eta * chi * chi);
-        }
-        Ok((tail, tail_a, tail_aa))
-    }
-
     pub(crate) fn row_neglog_flex_value(
         &self,
         row: usize,
@@ -325,8 +252,10 @@ impl SurvivalMarginalSlopeFamily {
             }
             .into());
         }
-        let (eta0, _) = self.observed_denested_eta_chi(row, a0, g, beta_h, beta_w)?;
-        let (eta1, chi1) = self.observed_denested_eta_chi(row, a1, g, beta_h, beta_w)?;
+        let index = self.flex_index(g, beta_h, beta_w)?;
+        let z = self.observed_score_projection(row);
+        let (eta0, _) = index.at(a0, z)?;
+        let (eta1, chi1) = index.at(a1, z)?;
         if !chi1.is_finite() || chi1 <= 0.0 {
             return Err(SurvivalMarginalSlopeError::NumericalFailure {
                 reason: format!(

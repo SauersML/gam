@@ -13,10 +13,10 @@ impl SurvivalMarginalSlopeFamily {
         beta_w: Option<&Array1<f64>>,
         slot: Option<(usize, SurvivalInterceptSlotKind)>,
     ) -> Result<(f64, f64), String> {
-        // gam#2948: a family anchored on a declared finite law solves the
-        // identity on that law's nodes; on the Gaussian law the de-nested cells
-        // integrate it.
+        // gam#2948: a family anchored on a declared finite law solves the identity on that law.
         let law = self.flex_law_grid(slot.map(|(row, _)| row))?;
+        let measure = CalibrationLaw::declared(law);
+        let index = self.flex_index(slope, beta_h, beta_w)?;
         // The identity `T(a) = Φ(∓q)` is solved on its SMALLER tail and in log
         // units (gam#2971): the residual is `log T(a) − log Φ(∓q)`, with `T` the
         // marginal survival `Σ Φ(−η)` when `q ≥ 0` and the marginal failure
@@ -25,32 +25,13 @@ impl SurvivalMarginalSlopeFamily {
         // `a` in a wide band met it, so the solve returned whatever seed it was
         // given, and the row likelihood followed the warm-start slot's history
         // rather than β. A relative residual pins the root however it is seeded.
-        let survival_side = q >= 0.0;
-        let log_target = if survival_side {
-            crate::probability::normal_logcdf(-q)
-        } else {
-            crate::probability::normal_logcdf(q)
-        };
-        // The terms one evaluation of `T` sums: the law's nodes, or at most one
-        // de-nested cell per breakpoint of either deviation plus the two tails.
-        let terms = match law {
-            Some(grid) => grid.len(),
-            None => {
-                self.score_warp
-                    .as_ref()
-                    .map_or(0, |runtime| runtime.breakpoints().len())
-                    + self
-                        .link_dev
-                        .as_ref()
-                        .map_or(0, |runtime| runtime.breakpoints().len())
-                    + 1
-            }
-        };
+        let sign = if q >= 0.0 { -1.0 } else { 1.0 };
+        let log_target = crate::probability::normal_logcdf(-q.abs());
+        let terms = index.summed_terms(measure);
         let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, terms);
         let tolerance = crate::latent_anchor::ANCHOR_LOG_RESIDUAL_TOL.max(rounding);
         let eval = |a: f64| -> Result<(f64, f64, f64), String> {
-            let (tail, tail_a, tail_aa) =
-                self.calibration_smaller_tail(law, a, slope, beta_h, beta_w, survival_side)?;
+            let (tail, tail_a, tail_aa) = index.tail(measure, a, sign)?;
             if !(tail.is_finite() && tail > 0.0) {
                 return Err(SurvivalMarginalSlopeError::NumericalFailure {
                     reason: format!(
@@ -151,68 +132,5 @@ impl SurvivalMarginalSlopeFamily {
         }
 
         Ok((a, density))
-    }
-
-    /// `(T, T′, T″)` of the calibration's smaller tail at `a` (gam#2971): the
-    /// marginal survival `Σ Φ(−η)` on the survival side, the marginal failure
-    /// `Σ Φ(η)` otherwise. On the Gaussian law every de-nested cell contributes
-    /// its own positive probability, and on a finite law every node does, so
-    /// nothing subtracts probabilities near one and nothing subtracts the
-    /// target `Φ(∓q)`.
-    pub(crate) fn calibration_smaller_tail(
-        &self,
-        law: Option<AnchorGrid<'_>>,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        survival_side: bool,
-    ) -> Result<(f64, f64, f64), String> {
-        if let Some(grid) = law {
-            return self.evaluate_law_survival_tail(grid, a, slope, beta_h, beta_w, survival_side);
-        }
-        let cells = self.denested_partition_cells(a, slope, beta_h, beta_w)?;
-        let scale = self.probit_frailty_scale();
-        // The survival tail integrates `Φ(−η)`, the failure tail `Φ(η)`.
-        let sign = if survival_side { -1.0 } else { 1.0 };
-        let mut tail = 0.0;
-        let mut tail_a = 0.0;
-        let mut tail_aa = 0.0;
-        for partition_cell in cells {
-            let index = partition_cell.cell;
-            let cell = exact_kernel::DenestedCubicCell {
-                left: index.left,
-                right: index.right,
-                c0: sign * index.c0,
-                c1: sign * index.c1,
-                c2: sign * index.c2,
-                c3: sign * index.c3,
-            };
-            let state = exact_kernel::evaluate_cell_moments(cell, 9)?;
-            tail += state.value;
-            let (dc_da_index, _) = exact_kernel::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let (dc_daa_index, _, _) = exact_kernel::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let dc_da = scale_coeff4(dc_da_index, sign * scale);
-            let dc_daa = scale_coeff4(dc_daa_index, sign * scale);
-            tail_a += exact_kernel::cell_first_derivative_from_moments(&dc_da, &state.moments)?;
-            tail_aa += exact_kernel::cell_second_derivative_from_moments(
-                cell,
-                &dc_da,
-                &dc_da,
-                &dc_daa,
-                &state.moments,
-            )?;
-        }
-        Ok((tail, tail_a, tail_aa))
     }
 }
