@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
 - **The search for a length scale goes on past the limits it started with.** The smoothing strengths
   were searched between limits taken at the starting length. Where the best length lay far from it, the
   search could end on such a limit and report a length that is no optimum. It now takes the limits
