@@ -39,6 +39,12 @@
   covariance and says why. The conditional covariance is unaffected.
   A survival marginal-slope fit with one slope per score lacked a term in the same way. It now
   chooses its smoothing on the gradient alone.
+- **A learned length scale can grow as long as the data want it.** The search for the length of a
+  `matern()` smooth began at one of two short lengths and kept the limits that the smoothing
+  strengths have there. At long lengths these limits are wrong, and the search stopped at them: on
+  smooth surfaces with 400 rows it ended at a length near 3.5 where 8 to 32 is better. The limits now
+  hold for every length that is searched, and the start is chosen among three lengths, the third one
+  close to the limit of a long kernel (#2668).
 - **A convex smooth with many functions is no longer refused at the start.** `s(x, k=40,
   shape=convex)` failed on 4 of 20 simulated samples of 400 rows with "EP stopped contracting after 3
   sweeps". The iteration behind the evidence of a constrained fit had tried a shortcut, found no way
@@ -78,6 +84,10 @@
   the fit's own error is about half a unit for each degree of freedom, and this is what 1 % more of
   that error is worth. A Gaussian fit with 20 smooths and 10,000 rows takes 8.1 seconds instead of
   21.0, a yes/no fit with four smooths 4.5 instead of 10.2, with the same error against the truth.
+- **A penalized slope can be fitted in any unit of its covariate.** A fit took a column with a penalty
+  of its own as it was given. `linear(x, min=...)` on a covariate of size 1e8, such as a position in
+  base pairs, was refused, and so was a penalized slope beside a smooth on one of size 1e-8. The column
+  and its penalty are now scaled for the solve, by a power of two.
 - **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
   covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
   zero when the size of its basis was chosen, so the size could be wrong.
@@ -134,6 +144,9 @@
   stationary". Of 16 simulated steps with 300 rows, `y ~ matern(x)` was refused for 7. The
   coefficients, the degrees of freedom and the residual sum of squares now come from a QR
   factorization of the rows. Designs that are stored sparse are solved as before.
+- **The check for too small a basis runs on the final fit only** (gam#4595). It also ran on every
+  size a growing smooth only tried, where nobody reads it. For yes/no and count fits it now works
+  over pairs of rows where that takes less arithmetic than working over pairs of columns.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

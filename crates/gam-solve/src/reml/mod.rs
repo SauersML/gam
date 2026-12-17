@@ -1247,9 +1247,10 @@ mod tests {
         };
         let before = solves();
         assert!(
-            !state
+            state
                 .decide_block_correction_admission(&rho, None)
-                .expect("decision"),
+                .expect("decision")
+                .is_none(),
             "the correction never applies to a Gaussian-identity fit"
         );
         assert_eq!(solves(), before, "the decision must not run an inner solve");

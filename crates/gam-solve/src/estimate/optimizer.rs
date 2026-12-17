@@ -69,7 +69,7 @@ pub(crate) fn optimize_external_design_with_specs(
     w: ArrayView1<'_, f64>,
     x: DesignMatrix,
     offset: ArrayView1<'_, f64>,
-    s_list: Vec<PenaltySpec>,
+    mut s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError> {
@@ -82,6 +82,7 @@ pub(crate) fn optimize_external_design_with_specs(
     }
     let p = x.ncols();
     validate_penalty_specs(&s_list, p, ROUTE)?;
+    let conditioning = ParametricColumnConditioning::for_fit(&x, &mut s_list);
     let (canonical, nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
         &opts.fit.nullspace_dims,
@@ -89,7 +90,6 @@ pub(crate) fn optimize_external_design_with_specs(
         ROUTE,
     )?;
     let k = canonical.len();
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &s_list);
     let x_fit = conditioning.apply_to_design(&x);
     let mut constraints =
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
@@ -185,7 +185,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut restart: Option<Restart> = None;
     let mut lower_face_probe = None;
     let mut outer = loop {
-        let outer = match &shape {
+        let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
                 let (mut outer, probe) = search.over_rho_and_shape(&mut state, shape)?;
                 lower_face_probe = probe;
@@ -211,14 +211,15 @@ pub(crate) fn optimize_external_design_with_specs(
             }
         };
         // An admitted correction changes the criterion, so the search goes on
-        // under it from this optimum (#1082). The band the certificate judged
-        // the criterion in is what the correction is resolved to (#3004).
+        // under it from this optimum (#1082), unless the optimum is that of the
+        // corrected criterion too (#4595). The band the certificate judged the
+        // criterion in is what the correction is resolved to (#3004).
         let rho = outer.rho.slice(s![..k]).to_owned();
         if !opts.fit.evidence_only
             && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
-            && state.decide_block_correction_admission(
+            && let Some((_, gradient)) = state.decide_block_correction_admission(
                 &rho,
                 outer
                     .criterion_certificate
@@ -226,6 +227,7 @@ pub(crate) fn optimize_external_design_with_specs(
                     .and_then(|certificate| certificate.criterion_error)
                     .map(|error| error.value_band),
             )?
+            && !search.stays_optimal(&mut outer, &gradient)
         {
             restart = Some(Restart {
                 rho,
