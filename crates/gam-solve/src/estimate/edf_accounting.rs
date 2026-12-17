@@ -614,7 +614,7 @@ mod tests {
 
     /// #2901: the Gaussian location-scale wiggle fit of #2635 converges on its feasible
     /// cone with an indefinite ambient precision, and its location block traced
-    /// −2.656741e-4 against a band of 1.5616e-13 (job 1223783). Nothing certifies
+    /// −2.656741e-4 against a band of 1.5616e-13. Nothing certifies
     /// `H ≻ 0` on an uncertified block, so the trace publishes raw with
     /// `edf_by_block = rank − tr` unclamped, where refusing it deleted the converged fit.
     #[test]

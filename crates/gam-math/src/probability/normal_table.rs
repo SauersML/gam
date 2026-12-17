@@ -14,7 +14,7 @@
 //!   degree 13, so the owner never forms the cancelling `1 − t·R`. The owner `normal_left_tail_ratios` reads `R = Q·√(2π)`
 //!   and `N` from here, with bounds from the proven constants.
 //!
-//! The coefficients are gam-2928's 48-node Chebyshev interpolants at 50 digits (`phi_fit.py 0.75 16 14 12 10 0.5`),
+//! The coefficients are 48-node Chebyshev interpolants at 50 digits (`phi_fit.py 0.75 16 14 12 10 0.5`),
 //! rounded to `f64`. `N`'s come from the same generator fitting `1 − t·M(t)`. This module's tests PROVE the published
 //! constants [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and [`NORMAL_CDF_RELATIVE_ERROR`] from IEEE-754 semantics and the
 //! cited `libm::exp` contract. They do not rely on a grid of measurements. Each piece's approximation error is bounded

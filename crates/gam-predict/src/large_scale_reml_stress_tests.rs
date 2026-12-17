@@ -87,7 +87,7 @@ const PC_DIM_COVERAGE: usize = 4;
 // "total outer iterations across all solver restarts", summed over every
 // started seed and every reseed retry. Three seeds that each converge in 15
 // iterations carry a total of 45 when no run came near a cap of 40. The coverage
-// twin read "35 of 30" in census 597798, consistent with one seed exhausting 30
+// twin read "35 of 30" in one run, consistent with one seed exhausting 30
 // iterations and a later seed converging in 5. That total counted a run which
 // minted nothing. A run that exhausts its cap cannot mint a fit (SPEC 20): it
 // ends `Exhausted`, and the seed cascade moves on. So the fit's existence is the
@@ -1032,7 +1032,7 @@ fn large_scale_reml_stress_coverage() {
     //
     //     The published interval is not compared with the conditional one. The
     //     default correction is sigma-point cubature, whose estimand
-    //     `E_ρ[φH⁻¹] + Cov_ρ[β̂]` is not ⪰ `Vb` at `ρ̂`. MSI job 1161302 measured
+    //     `E_ρ[φH⁻¹] + Cov_ρ[β̂]` is not ⪰ `Vb` at `ρ̂`. A run measured
     //     published coverage 0.9422 against conditional 0.9431 over 3200 points,
     //     at width ratio 0.9968, while `Vb + C₁` covered 0.9437 at width ratio
     //     1.0023. A coverage inequality between intervals that do not nest is a

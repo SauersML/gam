@@ -6,7 +6,7 @@
 // `.expect(..)` and compared the solver's message with the published one using `assert_eq!`. So a solver that
 // reported `ObjectiveFailed` without having evaluated anything (a refused seed or initial metric, a
 // solver-internal exit), or a publication that disagreed with it, crashed the fit instead of returning an
-// error. A lane probe hit exactly that: a synthetic ARC exit panicked at run_plan.rs:2076 (job 1150334).
+// error. A probe hit exactly that: a synthetic ARC exit panicked at run_plan.rs:2076.
 
 use super::*;
 use gam_problem::estimation_error::OuterObjectiveErrorSource;

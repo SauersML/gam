@@ -423,8 +423,8 @@ fn invert_two_by_two(matrix: &Array2<f64>) -> Array2<f64> {
 /// the second-order posterior is improper (`ℓ ≤ 0` while `−½oᵀQo` grows along it),
 /// so there is no spread to publish and the point moments must not need `T`. `T`
 /// itself stays positive definite, as a fit's certified terminal precision does on
-/// the penguins real-data fit, whose `Q` has six negative eigenvalues (pool job
-/// 602869).
+/// the penguins real-data fit, whose `Q` has six negative eigenvalues (cluster
+/// run).
 #[test]
 fn ratio_predictive_declines_intervals_where_the_fitted_quadratic_is_improper_1082() {
     let (design, labels, weights) = training_frame();

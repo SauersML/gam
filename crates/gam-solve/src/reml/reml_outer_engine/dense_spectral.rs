@@ -549,7 +549,7 @@ impl DenseSpectralOperator {
     /// The same terms formed from the eigenvectors, `λ·g_jᵀ S g_j`, carry `v_j`'s
     /// error through `√λ·R` and divide it by `σ_j`. On #2959 M4's fixture that put
     /// the analytic `½log|H|` gradient 2.595e-3 from its central difference at
-    /// ρ₁ = 17.2 (lane probe job 1220428), with a penalty railed at λ = 2.95e7
+    /// ρ₁ = 17.2, with a penalty railed at λ = 2.95e7
     /// beside a mode at σ ≈ 3e-7.
     pub(crate) fn root_penalty_mode_terms(&self, penalty: usize, scale: f64) -> Option<Array1<f64>> {
         Some(column_energies(self.penalty_range(penalty, scale)?.rows()))

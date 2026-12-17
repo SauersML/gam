@@ -2762,7 +2762,7 @@ pub(crate) fn an_unsizable_accumulation_refuses_nothing_2748() {
 /// it replaced admitted the gap as rounding.
 ///
 /// Both ladders are verbatim from lane-only prints in the trust loop under this
-/// charge (job 1245154).
+/// charge.
 ///
 /// The refused arm is `survival_marginal_slope_removes_the_conditional_latent_shift`'s
 /// cycle-2 ladder. Attempt 0 reads the trial through the fused workspace
@@ -2772,7 +2772,7 @@ pub(crate) fn an_unsizable_accumulation_refuses_nothing_2748() {
 /// step does not move is not the objective moving, and 3.4e-4 is seven times what
 /// any summation at this state can round by. Under the crude scale the ceiling was
 /// 1.08, and the same solve's cycle 21 accepted a 3.58e-2 objective INCREASE on
-/// such a claim (job 1245153).
+/// such a claim.
 ///
 /// The admitted arm is gam#2612's banded witness, cycle 5, whose flat ~1e-10
 /// discrepancy is the penalty's real rounding. It must survive the tighter

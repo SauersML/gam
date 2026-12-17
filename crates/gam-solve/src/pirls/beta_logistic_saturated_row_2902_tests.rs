@@ -32,7 +32,7 @@ struct Reference {
 }
 
 /// The #2685 parametric fixture's certified shapes with the shape bound lifted
-/// (job 1144648 arm B), and the η its assembly refused at.
+/// (measured), and the η its assembly refused at.
 const CERTIFIED_A: f64 = 0.014935714318017365;
 const CERTIFIED_B: f64 = 0.0059760228950059434;
 const CERTIFIED: Reference = Reference {

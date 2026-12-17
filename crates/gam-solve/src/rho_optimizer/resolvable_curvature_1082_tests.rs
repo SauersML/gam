@@ -6,7 +6,7 @@
 use super::{incumbent_curvature, rail_relaxed_bounds, reduced_hessian_psd_at_point};
 use ndarray::array;
 
-/// The penguin arm-1 unbiased probe incumbent (job 383312): the analytic
+/// The penguin arm-1 unbiased probe incumbent: the analytic
 /// `λ_min` on the judged sub-block against the criterion resolution the
 /// terminal adjudication measured at the same point.
 const PENGUIN_LAMBDA_MIN_1082: f64 = -6.695751e-7;

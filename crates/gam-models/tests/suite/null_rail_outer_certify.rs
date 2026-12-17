@@ -1,9 +1,9 @@
-//! pyGAM audit B2 (`bench/pygam_audit`, lane `null-rail-certify`): Poisson and
+//! Found in a comparison with pyGAM: Poisson and
 //! binomial additive fits that the released wheel left stalled against a
 //! railed smoothing parameter must end on a certified outer optimum.
 //!
-//! The fixtures are the audit's Monte Carlo draws (`inference/mc.py`, cells
-//! `pois` and `binom`): `y ~ s(x1) + s(x2) + s(x3)` with truth
+//! The fixtures are that comparison's Monte Carlo draws, Poisson and
+//! binomial: `y ~ s(x1) + s(x2) + s(x3)` with truth
 //! `b0 + a1 sin(2 pi x1) + a3 cos(2 pi x3)`. The outer coordinates are each
 //! smooth's wiggle penalty followed by its null-space shrinkage penalty, so
 //! `railed=[4]` below is the wiggle penalty of the weak `s(x3)`. The rows are

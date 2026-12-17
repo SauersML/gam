@@ -2861,7 +2861,7 @@ fn bernoulli_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
 /// The deterministic labels are separated by a smooth latent surface, keeping
 /// the Jeffreys term active at the finite Firth mode.
 ///
-/// The MSI harness runs this probe with info logging and requires the production
+/// The cluster harness runs this probe with info logging and requires the production
 /// `[979-TRUE-HESSIAN]` line (component, M_DD, and M_true spectra plus
 /// current-vs-true contraction), the returned-mode tangent spectrum, and the
 /// terminal completion-call/cycle ledger.

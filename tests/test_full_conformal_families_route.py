@@ -136,8 +136,7 @@ def test_glm_full_conformal_covers_at_the_nominal_level(family: str) -> None:
     shape from that model and re-select its strengths for every candidate. The other
     families keep the penalty frozen; selecting it on the labeled rows (the usual
     call) then costs O(1/n) coverage, which is why their ``conformal_certificate`` is
-    negative, and bench/pygam_audit/conformal_coverage.md reports that route's
-    coverage.
+    negative.
     """
 
     rng = np.random.default_rng(20260919)

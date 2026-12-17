@@ -723,7 +723,7 @@ fn a_stationary_seed_is_certified_without_walking() {
 /// A budget-exhausted fixed-point walk publishes the best iterate it evaluated,
 /// not a worse last iterate (#2817).
 ///
-/// On #2080's wide-p fixture (job 507123) seed 0's HybridEFS walk evaluated a
+/// On #2080's wide-p fixture seed 0's HybridEFS walk evaluated a
 /// criterion of 2.649e1 and then published its last iterate at 3.873e2. Here the
 /// EFS map proposes a step that halves in norm at every evaluation, and every
 /// backtracking probe accepts it (the value route reads 0), while the

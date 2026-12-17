@@ -698,7 +698,7 @@ mod fisher_tail_tests {
 
     #[test]
     fn probit_fisher_tail_jets_match_high_precision_reference_values() {
-        // Independently differentiated at 100 decimal digits on MSI, using
+        // Independently differentiated at 100 decimal digits on the cluster, using
         // the exact binary64 arguments and direct erfc probabilities.
         let cases: [(f64, [f64; 5]); 3] = [
             (30.0, [
@@ -1928,7 +1928,7 @@ fn beta_logistic_shapes(log_shape_center: f64, epsilon: f64) -> (f64, f64) {
 /// Unstandardized, the shapes and `β` both carry the scale of `η`. A flatter link
 /// lets `β` grow while the observed information collapses, and LAML's `½ log|H|`
 /// lowers the criterion along that shared direction although the fit worsens. On
-/// the #2685 fixture with the old shape bound lifted (job 1144648), the criterion
+/// the #2685 fixture with the old shape bound lifted, the criterion
 /// fell by 3.04 while the deviance rose by 0.82. Max η went from 12.8 to 438.4, and
 /// Δ log|H| = −14.35 against 4·ln(438.4/12.8) = 14.13. Standardized, `(ε, log δ)`
 /// move only skew and tails.

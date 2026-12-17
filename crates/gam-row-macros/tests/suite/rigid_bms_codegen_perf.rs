@@ -564,8 +564,8 @@ fn generated_rigid_bms_matches_strongest_hand_932() {
     // `fourth` and `fourth_full` are `faster`: the generated lowering must
     // beat the strongest direct analytic schedule of the same row. `third`
     // and `third_full` are `not_slower`, a contract decision taken on 09-12:
-    // the two programs are within 3% of each other in instructions (pool job
-    // 539972), the generated arm wins on EPYC 7763 and physical EPYC 9534 and
+    // the two programs are within 3% of each other in instructions (cluster
+    // run), the generated arm wins on EPYC 7763 and physical EPYC 9534 and
     // loses on EPYC 9V74, and the one code-shape margin left, absorbing the
     // outcome sign, was measured and lost on three hosts (`row_program.rs`,
     // dense compose arm). No speed claim is made there, and the cell fails

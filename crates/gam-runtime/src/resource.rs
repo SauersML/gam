@@ -1519,7 +1519,7 @@ mod resource_policy_tests {
 mod governor_budget_is_capacity_determined_2702_tests {
     use super::*;
 
-    /// The MSI compute node the incident was measured on: a `--mem=8g` job on a
+    /// The cluster compute node the incident was measured on: a `--mem=8g` job on a
     /// box with hundreds of GB free.
     const HOST_AVAILABLE_BYTES: u64 = 448_648_040_448;
     const HOST_TOTAL_BYTES: u64 = 527_799_400 * 1024;

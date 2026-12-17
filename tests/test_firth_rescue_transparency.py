@@ -49,7 +49,7 @@ def _estimator_line(text: str) -> str:
 
 
 def _mc_binom_rep(rep: int) -> dict[str, np.ndarray]:
-    # bench/pygam_audit/inference/mc.py, cell "binom": n=400, eta = 1.5 sin(2 pi x1)
+    # Simulated yes/no data: n=400, eta = 1.5 sin(2 pi x1)
     # + 0.6 cos(2 pi x3), Bernoulli draws, seeded by 1000 + rep.
     rng = np.random.default_rng(1000 + rep)
     x = rng.uniform(0, 1, (400, 3))

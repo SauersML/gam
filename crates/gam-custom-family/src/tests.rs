@@ -3917,7 +3917,7 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
 ///
 /// The latent survival chart moves its derivative guard with θ, so a mode
 /// carried from one probe can violate the next probe's guard. The family then
-/// refused the start before any inner cycle (job 657828). The seed must be seated
+/// refused the start before any inner cycle. The seed must be seated
 /// inside the declared set before the family sees it. A seed that is already
 /// feasible must reach the family bit for bit.
 #[test]
@@ -3974,7 +3974,7 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     // the solver probes the declared joint curvature at the spec's cold start
     // (`exact_newton_joint_hessian_with_specs`), and that probe evaluates the
     // family. So the seed is the first β the family sees past the cold start,
-    // and it must arrive bit for bit (job 1102363 read the probe's 2.5 here).
+    // and it must arrive bit for bit (one run read the probe's 2.5 here).
     let feasible_seed = lower + 2.5;
     let feasible = OneBlockBarrierDomainFamily {
         lower,
@@ -4608,7 +4608,7 @@ fn a_count_capped_inner_solve_never_publishes_a_certificate_above_its_target_262
 /// below the objective tolerance. The residual is still about 1e-2. The
 /// returned-mode certificate used to accept that state through its step-floor
 /// disjunct within a few cycles, as event-history's `cycles=3/1200` exits at
-/// residual 3.07e-4 against 1.4e-6 did (job 1148116).
+/// residual 3.07e-4 against 1.4e-6 did.
 #[test]
 fn a_decrement_at_the_step_floor_never_certifies_a_mode_above_its_target_2627() {
     let family = TwoBlockInexactNewtonModelFamily {
@@ -4702,7 +4702,7 @@ fn a_head_never_settles_above_its_residual_target_at_decrement_resolution_2627()
 /// A pre-line-search exit marked that state converged, the head revoked it, and
 /// the next cycle marked it again, so the correction never ran. sas_2904's
 /// constrained probes read residual 3.197e-6 bit-identical from cycle 1137 to the
-/// budget (surv2695's job 1118533). The correction must be applied on every face:
+/// budget. The correction must be applied on every face:
 /// without a bound, with an inactive bound, and with the mode on its bound, where
 /// the head certifies on the face tangent. After one exact Newton step the free
 /// residual is at rounding, so any bar between rounding and the start's 5e-7
@@ -4825,7 +4825,7 @@ fn a_correction_the_line_search_rejects_is_refused_not_certified_at_an_unchanged
 /// measurement: the trust-floor accept or a rejected-cycle certificate. A head
 /// that read the post-step record found no residual there and revoked the same
 /// state until the budget. sas_2904's constrained probes read `residual=inf/NaN,
-/// decrement=1.022e-19` for 1200 cycles (job 1161499). The mark now records its
+/// decrement=1.022e-19` for 1200 cycles. The mark now records its
 /// state's residual and target, so the solve settles well before the budget, at
 /// both heads.
 #[test]

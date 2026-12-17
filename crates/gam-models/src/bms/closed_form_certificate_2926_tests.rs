@@ -184,7 +184,7 @@ fn an_exact_gaussian_score_fires_the_certificate_at_its_design_rate_2926() {
 /// `Σλ`), and the power follows from the noncentral weighted chi-square
 /// `T = Σ_k λ_k (Z_k + ν_k)² + ‖C^{1/2}β_⊥‖²` over the noise Gram's eigenbasis
 /// (the population model of this pin, evaluated in `power2926.py` and
-/// `power2926b.py` on MSI, gam#2926).
+/// `power2926b.py` on the cluster, gam#2926).
 /// It reproduces the pin's null exactly: fire rate 0.050 at both sizes, and noise
 /// energy 0.3076 against the recorded 0.3081. Its predictions:
 /// - the upper tail stretched above +1σ (mean +0.042, variance 1.176, skewness

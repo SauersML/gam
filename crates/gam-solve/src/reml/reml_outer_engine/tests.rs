@@ -2852,7 +2852,7 @@ pub(crate) fn envelope_inconsistent_gradient_skips_outer_hessian_assembly() {
 fn a_suppressed_envelope_gradient_is_refused_never_zeroed_979() {
     // A caller that turned the suppressed gradient into zeros handed the outer optimizer a
     // stationary point: BFGS converged on ||g|| = 0 and the screening certificate called it
-    // stationary (#979, job 1131465). Every derivative-bearing mode must refuse, and only a
+    // stationary (#979). Every derivative-bearing mode must refuse, and only a
     // value-only evaluation, whose gradient slot nobody reads, gets the zero placeholder.
     let solution = build_sentinel_tripwire_solution(DispersionHandling::ProfiledGaussian, None);
     for mode in [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian] {
@@ -2967,8 +2967,8 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
 fn an_outer_search_refuses_where_the_envelope_tripwire_fires_979() {
     // Every derivative-bearing evaluation of this objective trips the envelope tripwire. A
     // search that took the suppressed gradient as zeros converged on its first gradient
-    // evaluation and certified |g| = 0; the #979 160x6 survival repro did exactly that (job
-    // 1131465). The search must instead meet the refusal and return no converged result.
+    // evaluation and certified |g| = 0; the #979 160x6 survival repro did exactly that (cluster
+    // run). The search must instead meet the refusal and return no converged result.
     let mut objective = TripwireOuterObjective {
         solution: build_sentinel_tripwire_solution(DispersionHandling::ProfiledGaussian, None),
         derivative_refusals: 0,

@@ -9,7 +9,7 @@
 //! also dropped the final accepted step, which is still pending when the
 //! optimizer stops. So all six re-solved the inner problem cold at a θ whose mode
 //! the walk had already certified. On the event-history prior-centred fit that
-//! was six identical 26-cycle solves, about 61 s (job 1212656). This replays that
+//! was six identical 26-cycle solves, about 61 s. This replays that
 //! sequence against `CustomOuterState` and counts the family evaluations.
 use super::*;
 use crate::test_support::outerobjectivegradienthessian_labeled;

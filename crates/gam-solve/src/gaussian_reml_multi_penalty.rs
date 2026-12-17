@@ -1517,7 +1517,7 @@ mod tests {
         );
     }
 
-    /// fr-compile's regime: smooth, noise-free targets the basis represents only approximately, so the residual is
+    /// The regime: smooth, noise-free targets the basis represents only approximately, so the residual is
     /// small against ‖Y‖ but resolved. Profiling σ² makes REML invariant to `Y → cY`: `ρ̂` is unchanged and
     /// `V(cY) = V(Y) + ν·ln c` exactly, since `q` scales by `c²` and the log-determinants do not see `Y`.
     #[test]

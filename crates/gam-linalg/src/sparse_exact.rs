@@ -1306,8 +1306,8 @@ mod tests {
     /// solution meets its system to roundoff, on two 3D Laplacians and a
     /// penalized spline normal system. Before the solve went through the explicit
     /// simplicial factor, faer's high-level sparse LLT read the process-global
-    /// degree, so pools of different width gave different words (#2627, job
-    /// 1149501).
+    /// degree, so pools of different width gave different words (#2627, cluster
+    /// run).
     #[test]
     fn sparse_spd_solve_words_do_not_depend_on_the_pool_width_2627() {
         let laplacian = |side: usize| {

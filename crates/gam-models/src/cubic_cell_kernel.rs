@@ -2088,7 +2088,7 @@ fn evaluate_affine_cell_derivative_state(
 /// `(n−1)!!`. On a semi-infinite interval `T_n` grows at that same rate, so no
 /// precision is lost; on a finite interval inside the Gaussian bulk `T_n` shrinks
 /// instead. On the cell `[−0.3, 0.2]`, `η = 0.4 − 0.7z`, the anchor's relative
-/// error was 2.0e-2 at degree 15 and 8.3e4 at degree 21 (pool job 580277),
+/// error was 2.0e-2 at degree 15 and 8.3e4 at degree 21,
 /// degrees the BMS row Hessians read. A finite affine cell is an ordinary instance
 /// of the rule's integrand `zᵏ·e^{−½(z² + η²)}`. It arises where a deviation
 /// runtime splits the line at knots and a span is locally linear, and those rows
@@ -3031,7 +3031,7 @@ mod tests {
     /// `T_n = a^{n−1}e^{−a²/2} − b^{n−1}e^{−b²/2} + (n−1)·T_{n−2}` amplifies the
     /// roundoff in `T_0` and `T_1` like `(n−1)!!`, while `T_n` on a finite interval
     /// shrinks relative to it. On `narrow_bulk` it reached relative error 2.0e-2 at
-    /// degree 15 and 2.1e20 at degree 34 (pool job 580277), which is why finite
+    /// degree 15 and 2.1e20 at degree 34, which is why finite
     /// affine cells take the quadrature rule. The Simpson reference with
     /// 20 000 panels carries a truncation error below 1e-11 relative on these
     /// cells, far under the 1e-8 bar. Every cell is measured and printed before any

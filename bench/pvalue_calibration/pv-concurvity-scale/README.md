@@ -1,7 +1,5 @@
 # Summary smooth-term p-values: concurvity, large n, weights, offsets, trials, heteroscedasticity
 
-Lane: `bench/pygam_audit/lanes/pv-concurvity-scale.md`.
-
 The p-value studied is `summary().smooth_terms[s(x2)].p_value`: the
 rank-truncated Wald test of Wood (2013) that the summary table publishes. In
 every cell `s(x2)` is exactly null under H0; power is measured on the same

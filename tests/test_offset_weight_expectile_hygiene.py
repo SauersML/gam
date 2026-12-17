@@ -1,6 +1,6 @@
 """Offset, prior-weight and expectile-asymmetry argument hygiene.
 
-pyGAM audit findings (bench/pygam_audit):
+Found in a comparison with pyGAM:
 
 * **F9** — an all-zero or 0/1 offset column was stored as a ``binary`` schema
   column at fit time, so any other offset at predict time was refused

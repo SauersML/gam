@@ -1,8 +1,8 @@
 //! A plain Poisson `y ~ te(x0, x1)` fit must finish: the #784 block-local
 //! correction on a multi-axis block is integrated axis by axis.
 //!
-//! The pyGAM audit's speed cell (`bench/pygam_audit/speed/worker.py gamfit
-//! poisson 10000 te 2`) never returned: killed at 900 s, where seeds 0 and 1
+//! In a comparison with pyGAM, 10,000 rows of simulated Poisson data (seed 2)
+//! never returned: killed at 900 s, where seeds 0 and 1
 //! took about 13 s. At its certified Laplace optimum the skewness verdict
 //! admitted an `m = 7` block (seed 0: `m = 8`), and the order search raised
 //! a tensor Gauss–Hermite rule over all of it — `4^7 = 16384` nodes, about

@@ -1021,7 +1021,7 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
 /// length scale ℓ (#2901). Its penalty blocks are rooted at the structural ranks
 /// frozen there (578b781e71). The #2454 fixture's Matérn Grams keep all eleven
 /// eigenvalues resolved only near that ψ: one to two fall inside the rounding band by
-/// ψ = 0 (lane probe 1283290), and those trials are refused. A ρ-gradient check on
+/// ψ = 0, and those trials are refused. A ρ-gradient check on
 /// that fixture is therefore taken at the ψ its model was fitted at.
 fn frozen_matern_log_kappa(frozen: &TermCollectionSpec) -> f64 {
     match &frozen.smooth_terms[0].basis {
@@ -1626,7 +1626,7 @@ fn duchon_hybrid_psi_components_match_fd_order0_power9_16d() {
 /// checkpoint: the root prices every mode there, with penalty 1 railed at
 /// λ ≈ 2.95e7 beside a mode at σ ≈ 6.1e-8. The penalty trace formed from the
 /// operator's eigenvectors put the analytic ∂V/∂ρ₁ at +2.595e-3 against
-/// differences of −1.352e-5 (lane probe job 1275539, the M4 hunk without D2); read
+/// differences of −1.352e-5 (the M4 hunk without D2); read
 /// off the root's left singular vectors it is −1.351328e-5. Past the rounding-band
 /// crossing (ρ₁ ≥ 17.23) the inner mode's softest curvature is inside its band and
 /// the evaluation refuses the trial (gam#2765), so that side has no value to
@@ -1740,7 +1740,7 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
 /// gradient is `eval_full` and the differences are `eval_cost` of one context.
 /// Before b8e85910a re-derived the Matérn triplet in the collection chart, the
 /// design's tension block was amplified truncation, and at this θ0 the analytic
-/// slope was −14.08 against differences of +3.24 (MSI job 399027).
+/// slope was −14.08 against differences of +3.24.
 ///
 /// The reference is a Richardson extrapolation of central differences at h and
 /// 2h. The bar is four times its disagreement with the extrapolation at 2h and 4h,
@@ -1764,8 +1764,8 @@ fn production_kappa_route_psi_gradient_matches_its_value_2895() {
 /// analytic ψ-gradient holds it fixed. While `reset_surface` zeroed the freeze,
 /// every evaluation on a new design re-anchored the shape at ρ = 0 on that
 /// design, so differences of the value carried ∂V/∂ν · dν/dψ, a channel the
-/// analytic slope does not have. On the gamma-log `matern(x, z)` CLI fit (MSI job
-/// 630400) the re-anchored shape alternated between 4.4642 and 4.2889 on adjacent
+/// analytic slope does not have. On the gamma-log `matern(x, z)` CLI fit (cluster
+/// run) the re-anchored shape alternated between 4.4642 and 4.2889 on adjacent
 /// κ trials at ψ ≈ −0.5953, and the κ search spent 1133 evaluations with 23 failed
 /// line searches.
 #[test]
@@ -2065,7 +2065,7 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
 ///   rhoALL@30               1.3324e-7  1.3324e-7  1.3324e-7   psi 3.6220e-11
 /// ```
 ///
-/// Re-measured at 66539c4b5 (job 578200), after the #2818 restoration:
+/// Re-measured at 66539c4b5, after the #2818 restoration:
 ///
 /// ```text
 ///   rhoALL@21  rho j=0/1/2  3.4849e-7  1.9127e-6  2.1448e-7   psi -1.0305e-5
@@ -2173,7 +2173,7 @@ fn outer_gradient_at_large_rho_has_a_lambda_infinity_face_2450() {
         //
         // The ψ gradient carries no barrier, so on the face it IS the REML tail. An
         // absolute bar on it encodes one fixture's tail constant: the #2545 ladder had
-        // c_psi ≈ +388 (2.9394e-7 at ρ=21), while job 578200 at 66539c4b5 measured
+        // c_psi ≈ +388 (2.9394e-7 at ρ=21), while a run at 66539c4b5 measured
         // −1.0305e-5 / −5.1308e-7 / −2.5545e-8 / −1.2718e-9 at ρ = 21/24/27/30, i.e.
         // c_psi = −1.3591e4 at every rung, with FD agreeing at 21, 27 and 30. The law is
         // what this gate is about, so it is asserted in the form the ρ tail uses below:

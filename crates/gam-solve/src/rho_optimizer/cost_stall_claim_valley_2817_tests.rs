@@ -2,7 +2,7 @@
 //!
 //! The pin is a curved valley `u = ρ₀ − ρ₁²`,
 //! `f = V₀ + ½·wall·u² + ½·slope·(ρ₁ − 3)²`, searched on the gradient-only BFGS
-//! route. Scan v2 (job 1128119 at 7eb9b6a531) measured the old guard claiming at
+//! route. Scan v2 (at 7eb9b6a531) measured the old guard claiming at
 //! both starts: `origin=BfgsCostStallExit, claimed_converged=true` at
 //! |Pg| 2.289e-1 against a certificate bound of 1.073e-1 from (0.5, 0), and at
 //! |Pg| 2.019e-1 against 6.532e-2 from (4, −2). The claims came through the

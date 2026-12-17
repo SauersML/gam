@@ -13,8 +13,8 @@
 //!
 //! The block target now reports its feasibility cuts and the correction integrates on the
 //! truncated normal, transporting each rule onto the feasible interval, where the integrand is
-//! smooth and the rule converges geometrically. The fixture is the sweep's seed-0 cell,
-//! exported from `bench/pygam_compare/worker.py::make_data`.
+//! smooth and the rule converges geometrically. The fixture is one simulated data set
+//! (seed 0) of a comparison with pyGAM.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
