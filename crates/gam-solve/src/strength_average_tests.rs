@@ -226,8 +226,8 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
     .expect("the line has an average")
     .expect("the data see the slope");
     let direction = average.directions[[0, 0]];
-    let law = average.noise * factor
-        + direction * direction * (average.between[[0, 0]] + average.change()[0]);
+    let between = average.between.row(0).dot(&average.between.row(0));
+    let law = average.noise * factor + direction * direction * (between + average.change()[0]);
     assert!((law / variance - 1.0).abs() <= 1e-3, "variance {law} against {variance}");
     let gap = (away + average.shift[0] - mean).abs();
     assert!(gap <= 1e-3 * variance.sqrt(), "the mean is off by {gap}, the variance is {variance}");
