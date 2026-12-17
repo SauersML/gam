@@ -1316,8 +1316,10 @@ pub struct LogSurvivalJet {
     /// `ln S(μ,σ)`.
     pub log_survival: f64,
     /// Entry `j` is `σ^j ∂_μ^j S` in signed-log form; entry 0 is `(ln S, +1)`,
-    /// and entries past the requested order stay zero.
+    /// and entries past `order` stay zero.
     pub scaled_mu_derivatives: [LogSurvivalSignedValue; LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER + 1],
+    /// Highest order actually filled in.
+    pub order: usize,
     pub mode: IntegratedExpectationMode,
 }
 
@@ -1446,6 +1448,7 @@ pub fn log_survival_jet(
         return LogSurvivalJet {
             log_survival,
             scaled_mu_derivatives: scaled,
+            order,
             mode: IntegratedExpectationMode::ExactClosedForm,
         };
     }
@@ -1468,6 +1471,7 @@ pub fn log_survival_jet(
         return LogSurvivalJet {
             log_survival,
             scaled_mu_derivatives: survival,
+            order,
             mode: IntegratedExpectationMode::ControlledAsymptotic,
         };
     }
@@ -1505,6 +1509,7 @@ pub fn log_survival_jet(
     LogSurvivalJet {
         log_survival,
         scaled_mu_derivatives: scaled,
+        order,
         mode: IntegratedExpectationMode::ControlledAsymptotic,
     }
 }
