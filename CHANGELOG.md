@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A survival fit with a strongly smoothed curve no longer stops short of its optimum.** The penalty
+  of such a curve is a small sum of much larger terms, and adding them in plain precision gave the
+  objective an error larger than the solver expects from rounding: 1e-5 in a fit to the `lung` data.
+  The last step of the inner solve was then refused, and with it the fit (`LmStepSearchExhausted`).
+  Whether that happened could depend on the processor. The penalty is now summed in twice the
+  precision; no tolerance changes.
+
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
