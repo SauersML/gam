@@ -274,7 +274,8 @@ fn only_the_slope_of_the_determinants_within_a_solution_is_taken_out() {
     };
     let found = wells.averaged().criterion.cost;
     assert!((found - value(0.0)).abs() < 1e-5, "{found} against {}", value(0.0));
-    assert!((found - value(1.0)).abs() > 1e-2, "the shares under e^(-f-L) would give the same");
+    // The two closed forms are 0.009 apart here.
+    assert!((found - value(1.0)).abs() > 1e-3, "the shares under e^(-f-L) would give the same");
 }
 
 /// An intercept with many events and other columns of ±1, balanced, each with a penalty of 1. The
