@@ -35,6 +35,18 @@ impl SparseDesignMatrix {
         }
     }
 
+    /// The same design with each `(column, _, divisor)` of `columns` divided.
+    pub fn with_columns_divided(&self, columns: &[(usize, f64, f64)]) -> Self {
+        let mut matrix = (*self.matrix).clone();
+        let (symbolic, values) = matrix.parts_mut();
+        for &(column, _, divisor) in columns {
+            for value in &mut values[symbolic.col_range(column)] {
+                *value /= divisor;
+            }
+        }
+        Self::new(matrix)
+    }
+
     fn gram_parts(&self) -> Result<(&GramPattern, &SparseRowMat<usize, f64>), String> {
         let rows = self
             .csr_ref()
