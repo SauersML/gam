@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::bms::exact_runtime_from_saved;
-use crate::inference::model::{SavedAnchorKind, SavedCompiledFlexBlock};
+use crate::inference::model::SavedCompiledFlexBlock;
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
 pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
@@ -73,85 +73,6 @@ pub struct SurvivalMarginalSlopeSavedAloReplay {
     /// A row's likelihood, every raw coefficient of which is its own coordinate.
     pub row: AloRowProgram,
     pub block_dimensions: Vec<usize>,
-}
-
-fn dense_hstack(designs: &[DesignMatrix], context: &str) -> Result<Array2<f64>, String> {
-    DesignMatrix::hstack(designs.to_vec())?
-        .try_to_dense_arc(context)
-        .map(|matrix| matrix.as_ref().clone())
-}
-
-fn flex_anchor_rows(
-    saved: &SavedCompiledFlexBlock,
-    parametric_rows: &Array2<f64>,
-    score_warp: Option<&DeviationRuntime>,
-    score_argument: &Array1<f64>,
-    label: &str,
-) -> Result<Option<Array2<f64>>, String> {
-    if saved.anchor_correction.is_none() {
-        if !saved.anchor_components.is_empty() {
-            return Err(format!(
-                "saved survival marginal-slope {label} has anchor components without an anchor correction"
-            ));
-        }
-        return Ok(None);
-    }
-    let mut parametric_width = 0usize;
-    let mut flex_width = None;
-    let mut saw_flex = false;
-    for (component, saved_component) in saved.anchor_components.iter().enumerate() {
-        match &saved_component.kind {
-            SavedAnchorKind::Parametric { ncols, .. } if !saw_flex => {
-                parametric_width = parametric_width.checked_add(*ncols).ok_or_else(|| {
-                    format!("saved survival marginal-slope {label} anchor width overflows usize")
-                })?;
-            }
-            SavedAnchorKind::Parametric { .. } => {
-                return Err(format!(
-                    "saved survival marginal-slope {label} parametric anchor component {component} follows a flex component"
-                ));
-            }
-            SavedAnchorKind::FlexEvaluation { ncols } if !saw_flex => {
-                saw_flex = true;
-                flex_width = Some(*ncols);
-            }
-            SavedAnchorKind::FlexEvaluation { .. } => {
-                return Err(format!(
-                    "saved survival marginal-slope {label} has more than one flex anchor component"
-                ));
-            }
-        }
-    }
-    if parametric_width != parametric_rows.ncols() {
-        return Err(format!(
-            "saved survival marginal-slope {label} parametric anchor width is {parametric_width}; rebuilt fit-time rows have {} columns",
-            parametric_rows.ncols(),
-        ));
-    }
-    let Some(flex_width) = flex_width else {
-        return Ok(Some(parametric_rows.clone()));
-    };
-    let score_warp = score_warp.ok_or_else(|| {
-        format!(
-            "saved survival marginal-slope {label} needs a score-warp flex anchor, but no score-warp runtime exists"
-        )
-    })?;
-    let score_rows = score_warp.design_at_training_with_residual(score_argument)?;
-    if score_rows.ncols() != flex_width {
-        return Err(format!(
-            "saved survival marginal-slope {label} flex anchor width is {flex_width}; score-warp runtime emits {}",
-            score_rows.ncols(),
-        ));
-    }
-    let mut rows = Array2::<f64>::zeros((
-        parametric_rows.nrows(),
-        parametric_rows.ncols() + flex_width,
-    ));
-    rows.slice_mut(s![.., ..parametric_rows.ncols()])
-        .assign(parametric_rows);
-    rows.slice_mut(s![.., parametric_rows.ncols()..])
-        .assign(&score_rows);
-    Ok(Some(rows))
 }
 
 fn validate_replay_input(
@@ -286,55 +207,13 @@ pub fn replay_saved_survival_marginal_slope_alo(
 ) -> Result<SurvivalMarginalSlopeSavedAloReplay, String> {
     validate_replay_input(&input)?;
     let n = input.event.len();
-    let location_anchor = dense_hstack(
-        &[input.design_exit.clone(), input.marginal_design.clone()],
-        "saved survival marginal-slope location anchor",
-    )?;
-    let slope_dense = input
-        .slope_design
-        .try_to_dense_arc("saved survival marginal-slope slope anchor")?;
-    let mut parametric_anchor =
-        Array2::<f64>::zeros((n, location_anchor.ncols() + slope_dense.ncols()));
-    parametric_anchor
-        .slice_mut(s![.., ..location_anchor.ncols()])
-        .assign(&location_anchor);
-    parametric_anchor
-        .slice_mut(s![.., location_anchor.ncols()..])
-        .assign(&slope_dense.view());
-
-    let score_anchor = input
-        .score_warp_runtime
-        .map(|saved| {
-            flex_anchor_rows(
-                saved,
-                &parametric_anchor,
-                None,
-                input.latent_z,
-                "score-warp",
-            )
-        })
-        .transpose()?
-        .flatten();
     let score_warp = input
         .score_warp_runtime
-        .map(|saved| exact_runtime_from_saved(saved, score_anchor.as_ref(), "score-warp"))
+        .map(|saved| exact_runtime_from_saved(saved, "score-warp"))
         .transpose()?;
-    let link_anchor = input
-        .link_deviation_runtime
-        .map(|saved| {
-            flex_anchor_rows(
-                saved,
-                &parametric_anchor,
-                score_warp.as_ref(),
-                input.latent_z,
-                "link-deviation",
-            )
-        })
-        .transpose()?
-        .flatten();
     let link_dev = input
         .link_deviation_runtime
-        .map(|saved| exact_runtime_from_saved(saved, link_anchor.as_ref(), "link-deviation"))
+        .map(|saved| exact_runtime_from_saved(saved, "link-deviation"))
         .transpose()?;
 
     let z_matrix = input.latent_z.clone().insert_axis(Axis(1));

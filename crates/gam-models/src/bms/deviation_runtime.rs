@@ -3,7 +3,7 @@ use gam_runtime::span::span_index_for_breakpoints;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_ab};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::basis::ispline_ramp_basis_dense;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1};
 
 /// Require a breakpoint sequence suitable for BMS span lookup: finite,
 /// strictly increasing, and long enough to define at least one span.
@@ -71,52 +71,6 @@ gam_linalg::impl_reason_error_boilerplate! {
     }
 }
 
-/// The anchor correction a saved model carries.
-///
-/// `anchor_correction` is a d × k matrix M, and
-/// `anchor_components` = the per-anchor predict-time tags (the parent
-/// predictor uses them to rebuild `n_row` at predict-time rows). The
-/// post-residualisation row evaluator is
-///
-///   design_row(x) = pure_span_row(x) − n_row · M
-///
-/// M already contains the orthonormalising rotation, so no
-/// separate rotation matrix is stored on the install state.
-#[derive(Clone, Debug)]
-pub(crate) struct InstalledFlexBlock {
-    /// Anchor correction matrix `M ∈ R^{d × k}`. The design evaluator subtracts
-    /// `n_row · M` per row.
-    pub anchor_correction: Array2<f64>,
-    /// Per-anchor predict-time tags, in the order the anchors were stacked
-    /// (parametric before flex). `sum(ncols)` equals the row dimension of
-    /// `anchor_correction`.
-    pub anchor_components: Vec<AnchorComponentTag>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum AnchorComponentTag {
-    /// Parametric anchor — at predict time the parent predictor reconstructs
-    /// the per-row vector from the saved marginal/slope blocks; the
-    /// runtime only needs to know which block and how many columns. The
-    /// `block` tag is consumed by the serde plumbing in
-    /// `inference::model::SavedAnchorComponent`.
-    Parametric {
-        block: ParametricAnchorBlock,
-        ncols: usize,
-    },
-    /// Flex-evaluation anchor — a sibling flex block's design at training
-    /// rows (post-reparameterisation, in the same coordinate frame the
-    /// predictor will use at predict time). The number of columns equals
-    /// the sibling block's reparameterised basis dimension.
-    FlexEvaluation { ncols: usize },
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub enum ParametricAnchorBlock {
-    Marginal,
-    Slope,
-}
-
 pub(crate) fn integrate_polynomial_product(left: &[f64], right: &[f64], width: f64) -> f64 {
     let mut total = 0.0;
     for (left_power, &left_coeff) in left.iter().enumerate() {
@@ -162,14 +116,6 @@ pub struct DeviationRuntime {
     /// Used for constant-tail continuation outside support: the deviation
     /// saturates at this value for all z > right endpoint.
     pub(crate) right_boundary_value_row: Array1<f64>,
-    /// The anchor correction of a saved model that carries one.
-    pub(crate) installed_flex_block: Option<InstalledFlexBlock>,
-    /// Stacked parametric-anchor rows at training rows (n × d). Used by
-    /// `design_at_training_with_residual` to rebuild `block.design` after
-    /// orthogonalisation. Dropped before serialisation; predict-time
-    /// reconstruction rebuilds anchor rows fresh at the predict-time
-    /// feature rows.
-    pub(crate) anchor_rows_at_training: Option<Array2<f64>>,
 }
 
 /// `Σ_m coefficients[m]·(x − left)^m`: a deviation, or one of its basis functions, on the span from
@@ -338,14 +284,11 @@ impl DeviationRuntime {
     /// from knots would rerun rank selection and cross-block
     /// orthogonalisation, potentially changing both the coefficient frame and
     /// the function.  Saved-model inference must instead consume the frozen
-    /// span coefficients and anchor map byte-for-byte.  The caller is
-    /// responsible for validating the saved schema marker before entering
-    /// this constructor.
+    /// span coefficients byte-for-byte.  The caller is responsible for validating
+    /// the saved schema marker before entering this constructor.
     pub(crate) fn from_saved_tables(
         breakpoints: Array1<f64>,
         span_coefficients: Vec<Array2<f64>>,
-        installed_flex_block: Option<InstalledFlexBlock>,
-        anchor_rows_at_training: Option<Array2<f64>>,
     ) -> Result<Self, String> {
         validate_breakpoints(
             breakpoints.as_slice().ok_or_else(|| {
@@ -407,50 +350,6 @@ impl DeviationRuntime {
             .into());
         }
         let monotonicity_constraint_rows = derivative_controls(&breakpoints, &span_coefficients);
-        match (&installed_flex_block, &anchor_rows_at_training) {
-            (Some(installed), Some(rows)) => {
-                if rows.ncols() != installed.anchor_correction.nrows() {
-                    return Err(DeviationRuntimeError::DimensionMismatch {
-                        reason: format!(
-                            "saved deviation replay anchor rows have {} columns; anchor correction requires {}",
-                            rows.ncols(),
-                            installed.anchor_correction.nrows(),
-                        ),
-                    }
-                    .into());
-                }
-                if installed.anchor_correction.ncols() != basis_dim {
-                    return Err(DeviationRuntimeError::DimensionMismatch {
-                        reason: format!(
-                            "saved deviation replay anchor correction has {} columns; basis has {basis_dim}",
-                            installed.anchor_correction.ncols(),
-                        ),
-                    }
-                    .into());
-                }
-            }
-            (Some(_), None) => {
-                return Err(DeviationRuntimeError::DimensionMismatch {
-                    reason: "saved deviation replay has an anchor correction but no row-aligned anchor design"
-                        .to_string(),
-                }
-                .into());
-            }
-            (None, Some(rows)) if rows.ncols() != 0 => {
-                return Err(DeviationRuntimeError::DimensionMismatch {
-                    reason: format!(
-                        "saved deviation replay has {} anchor columns but no anchor correction",
-                        rows.ncols()
-                    ),
-                }
-                .into());
-            }
-            // No anchor correction was saved, so a zero-column anchor design
-            // (or no anchor design at all) is the consistent no-anchor replay
-            // and needs no cross-check.
-            (None, None) | (None, Some(_)) => {}
-        }
-
         Ok(Self {
             basis_dim,
             // The persisted tables are already the fitted constrained
@@ -461,8 +360,6 @@ impl DeviationRuntime {
             span_coefficients,
             monotonicity_constraint_rows,
             right_boundary_value_row,
-            installed_flex_block,
-            anchor_rows_at_training,
         })
     }
 
@@ -584,8 +481,6 @@ impl DeviationRuntime {
             span_coefficients,
             monotonicity_constraint_rows,
             right_boundary_value_row,
-            installed_flex_block: None,
-            anchor_rows_at_training: None,
         })
     }
 
@@ -660,77 +555,6 @@ impl DeviationRuntime {
         Ok(())
     }
 
-    /// The anchor correction a saved model carries, if any.
-    pub(crate) fn installed_flex_block(&self) -> Option<&InstalledFlexBlock> {
-        self.installed_flex_block.as_ref()
-    }
-
-    /// Evaluate `design(values) - anchor_rows · M` where `anchor_rows` is
-    /// the n × d parametric-anchor matrix at the same rows as `values`.
-    /// Mandatory when an installed flex block is present; for runtimes
-    /// without one this is equivalent to `design(values)` and `anchor_rows`
-    /// must be `n × 0`.
-    pub(crate) fn design_with_anchor_rows(
-        &self,
-        values: &Array1<f64>,
-        anchor_rows: ArrayView2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let mut out = self.evaluate_span_polynomial_design_raw(values, 0)?;
-        if let Some(installed) = &self.installed_flex_block {
-            if anchor_rows.nrows() != values.len() {
-                return Err(DeviationRuntimeError::DimensionMismatch {
-                    reason: format!(
-                        "design_with_anchor_rows: anchor_rows has {} rows, expected {} (matching values)",
-                        anchor_rows.nrows(),
-                        values.len(),
-                    ),
-                }
-                .into());
-            }
-            if anchor_rows.ncols() != installed.anchor_correction.nrows() {
-                return Err(DeviationRuntimeError::DimensionMismatch {
-                    reason: format!(
-                        "design_with_anchor_rows: anchor_rows has {} cols, expected {} (sum of component ncols)",
-                        anchor_rows.ncols(),
-                        installed.anchor_correction.nrows(),
-                    ),
-                }
-                .into());
-            }
-            let subtract = anchor_rows.dot(&installed.anchor_correction);
-            out = out - subtract;
-        } else if anchor_rows.ncols() != 0 {
-            // Permit empty 0-col anchor rows without complaint; otherwise
-            // hard-error so callers don't silently pass mismatched rows.
-            return Err(DeviationRuntimeError::DimensionMismatch {
-                reason: format!(
-                    "design_with_anchor_rows: runtime has no installed flex block but anchor_rows has {} cols",
-                    anchor_rows.ncols(),
-                ),
-            }
-            .into());
-        }
-        Ok(out)
-    }
-
-    /// Rebuild the training-row design after orthogonalisation, using
-    /// the replayed `anchor_rows_at_training`.
-    pub(crate) fn design_at_training_with_residual(
-        &self,
-        values: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if let Some(rows) = self.anchor_rows_at_training.as_ref() {
-            self.design_with_anchor_rows(values, rows.view())
-        } else if self.installed_flex_block.is_some() {
-            Err(
-                "design_at_training_with_residual: runtime has installed_flex_block but no cached training anchor rows"
-                    .to_string(),
-            )
-        } else {
-            self.design(values)
-        }
-    }
-
     // ── public field accessors ──
 
     pub fn basis_dim(&self) -> usize {
@@ -777,10 +601,7 @@ impl DeviationRuntime {
         Ok::<(), _>(())
     }
 
-    /// Raw span polynomial design evaluation, without any
-    /// anchor-residual subtraction. Internal — callers that need the
-    /// residualised design must go through `design()` (which asserts no
-    /// residual) or `design_with_anchor_rows()`.
+    /// The `derivative_order`-th derivative of every basis function at `values`, one row each.
     pub(super) fn evaluate_span_polynomial_design_raw(
         &self,
         values: &Array1<f64>,
@@ -827,17 +648,7 @@ impl DeviationRuntime {
         Ok(out)
     }
 
-    /// Pure-span design (no anchor-residual subtraction). Callers must
-    /// ensure the runtime has no anchor residual; otherwise use
-    /// `design_with_anchor_rows`. Derivative paths are unaffected: the
-    /// residual subtraction `n_row · M` is constant in the candidate
-    /// argument, so its derivatives are identically zero.
     pub fn design(&self, values: &Array1<f64>) -> Result<Array2<f64>, String> {
-        assert!(
-            self.installed_flex_block.is_none(),
-            "DeviationRuntime::design called on a runtime with an installed flex block; \
-             use design_with_anchor_rows or design_at_training_with_residual instead"
-        );
         self.evaluate_span_polynomial_design_raw(values, 0)
     }
 

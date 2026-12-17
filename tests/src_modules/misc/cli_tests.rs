@@ -1881,8 +1881,6 @@ fn saved_bernoulli_marginal_slope_replays_main_and_slope_deviation_runtimes() {
         span_c1: vec![vec![0.0]],
         span_c2: vec![vec![0.0]],
         span_c3: vec![vec![0.0]],
-        anchor_correction: None,
-        anchor_components: Vec::new(),
     };
     let fit_result = compact_saved_multiblock_fit_result(
         vec![
@@ -4187,8 +4185,6 @@ fn saved_prediction_runtime_validates_survival_anchored_deviation_runtime() {
         span_c1: vec![vec![0.0, 0.0]],
         span_c2: vec![vec![0.0, 0.0]],
         span_c3: vec![vec![0.0, 0.0]],
-        anchor_correction: None,
-        anchor_components: Vec::new(),
     });
     let model = SavedModel::from_payload(payload);
 
@@ -4209,8 +4205,6 @@ fn saved_survival_flex_exit_helper_with_zero_scorewarp_matches_rigid() {
         span_c1: vec![vec![0.0]],
         span_c2: vec![vec![0.0]],
         span_c3: vec![vec![0.0]],
-        anchor_correction: None,
-        anchor_components: Vec::new(),
     };
     let zero_beta = Array1::zeros(saved_runtime.basis_dim);
 
