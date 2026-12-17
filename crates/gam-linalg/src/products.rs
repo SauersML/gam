@@ -126,23 +126,6 @@ fn compensated_dot_body(a: &[f64], b: &[f64]) -> f64 {
 }
 
 #[inline(always)]
-fn fused_dot_body(a: &[f64], b: &[f64]) -> f64 {
-    assert_eq!(a.len(), b.len(), "fused_dot: operand length mismatch");
-    let mut sum = [0.0_f64; FMA_LANES];
-    let (mut a_runs, mut b_runs) = (a.chunks_exact(FMA_LANES), b.chunks_exact(FMA_LANES));
-    for (x, y) in a_runs.by_ref().zip(b_runs.by_ref()) {
-        for lane in 0..FMA_LANES {
-            sum[lane] = x[lane].mul_add(y[lane], sum[lane]);
-        }
-    }
-    let mut tail = 0.0;
-    for (&x, &y) in a_runs.remainder().iter().zip(b_runs.remainder()) {
-        tail = x.mul_add(y, tail);
-    }
-    tail + ((sum[0] + sum[1]) + (sum[2] + sum[3])) + ((sum[4] + sum[5]) + (sum[6] + sum[7]))
-}
-
-#[inline(always)]
 fn add_weighted_rows_body(rows: &[f64], v: &[f64], out: &mut [f64]) {
     for (&weight, row) in v.iter().zip(rows.chunks_exact(out.len())) {
         for (entry, &x) in out.iter_mut().zip(row) {
@@ -159,7 +142,7 @@ fn fma_axpy_into_body(alpha: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
-// The dot products stay calls, one per row: inlined into a loop over rows, the
+// The dot product stays a call, one per row: inlined into a loop over rows, the
 // eight lanes are no longer packed into vectors, and a product that fits in the
 // cache takes two to three times as long.
 compiled_for_fma!(
@@ -168,12 +151,6 @@ compiled_for_fma!(
     /// result is as accurate as one computed in twice the precision and rounded.
     /// The extra arithmetic hides under the memory traffic of the matrix.
     pub compensated_dot, compensated_dot_fma_avx2 = compensated_dot_body(a: &[f64], b: &[f64]) -> f64
-);
-compiled_for_fma!(
-    /// Dot product with one FMA per term and no compensation, for iterations that
-    /// certify their own residual: at 2,000 terms its error is still four orders of
-    /// magnitude below a `1e-8` contract.
-    pub(crate) fused_dot, fused_dot_fma_avx2 = fused_dot_body(a: &[f64], b: &[f64]) -> f64
 );
 compiled_for_fma!(
     /// `out += Σ_i v[i]·rows[i]`.
@@ -200,23 +177,15 @@ fn kernel_should_parallelize(n: usize, p: usize) -> bool {
         && rayon::current_num_threads() > 1
 }
 
-/// One of the dot products above.
-type Dot = fn(&[f64], &[f64]) -> f64;
-
 /// `out[i] = rows[i]·v`.
-fn dot_rows(rows: &[f64], v: &[f64], out: &mut [f64], dot: Dot) {
+fn dot_rows(rows: &[f64], v: &[f64], out: &mut [f64]) {
     for (entry, row) in out.iter_mut().zip(rows.chunks_exact(v.len())) {
-        *entry = dot(row, v);
+        *entry = compensated_dot(row, v);
     }
 }
 
-/// `out = a·v`, by one `dot` per row when `a` is row-major and contiguous.
-fn av_into(
-    a: ArrayView2<'_, f64>,
-    v: ArrayView1<'_, f64>,
-    mut out: ArrayViewMut1<'_, f64>,
-    dot: Dot,
-) {
+/// `out = a·v`, by one [`compensated_dot`] per row when `a` is row-major and contiguous.
+fn av_into(a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>, mut out: ArrayViewMut1<'_, f64>) {
     let (n, p) = a.dim();
     assert_eq!(v.len(), p, "vector length must match A cols");
     assert_eq!(out.len(), n, "output length must match A rows");
@@ -229,9 +198,9 @@ fn av_into(
             let chunk_rows = KERNEL_PAR_MIN_FLOP.div_ceil(p).clamp(64, 1024);
             out.par_chunks_mut(chunk_rows)
                 .zip(a.par_chunks(chunk_rows * p))
-                .for_each(|(out, a)| dot_rows(a, v, out, dot));
+                .for_each(|(out, a)| dot_rows(a, v, out));
         } else {
-            dot_rows(a, v, out, dot);
+            dot_rows(a, v, out);
         }
         return;
     }
@@ -314,27 +283,7 @@ pub fn fast_av_view_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     v: &ArrayBase<S2, Ix1>,
     out: ArrayViewMut1<'_, f64>,
 ) {
-    av_into(a.view(), v.view(), out, compensated_dot);
-}
-
-/// Apply a symmetric matrix by `fused_dot`, for iterations such as Lanczos
-/// that certify the residual of what they return.
-pub fn symmetric_matvec_into(
-    matrix: &Array2<f64>,
-    vector: &[f64],
-    output: &mut [f64],
-) -> Result<(), String> {
-    let n = matrix.nrows();
-    if matrix.ncols() != n || vector.len() != n || output.len() != n {
-        return Err(format!(
-            "symmetric matvec shape mismatch: matrix={:?}, vector={}, output={}",
-            matrix.dim(),
-            vector.len(),
-            output.len()
-        ));
-    }
-    av_into(matrix.view(), vector.into(), output.into(), fused_dot);
-    Ok(())
+    av_into(a.view(), v.view(), out);
 }
 
 /// Compute `Aᵀ·v`.
@@ -401,7 +350,7 @@ pub(crate) fn fast_normal_av(
     sum_row_blocks(rows, out_slice, |start, rows, sum| {
         let mut products = [0.0; ATV_BLOCK_ROWS];
         let products = &mut products[..rows.len() / v_slice.len()];
-        dot_rows(rows, v_slice, products, compensated_dot);
+        dot_rows(rows, v_slice, products);
         for (product, &weight) in products.iter_mut().zip(&w[start..]) {
             *product *= weight;
         }

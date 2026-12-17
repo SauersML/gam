@@ -128,13 +128,6 @@ pub(crate) struct SurvivalLocationScaleSpec {
     /// Per-row θ-tangents of the time offsets when a nonlinear baseline's shape
     /// is an outer hyper coordinate (#3413); `None` for a fixed baseline.
     pub baseline_theta_tangents: Option<Arc<SurvivalBaselineThetaTangents>>,
-    /// Explicit persistent warm-start cache session. See
-    /// [`BlockwiseFitOptions::cache_session`].
-    pub cache_session: Option<std::sync::Arc<gam_runtime::warm_start::Session>>,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Persistent warm-start mirror sessions; see
-    /// [`BlockwiseFitOptions::cache_mirror_sessions`].
-    pub cache_mirror_sessions: Vec<std::sync::Arc<gam_runtime::warm_start::Session>>,
 }
 
 #[derive(Clone)]
@@ -185,13 +178,6 @@ pub struct SurvivalLocationScaleTermSpec {
     /// which the outer optimizer selects together with ρ; `time_block`'s own
     /// offsets are the seed realization. `None` for a linear baseline.
     pub baseline_chart: Option<crate::survival::construction::SurvivalLocationScaleBaselineChart>,
-    /// Explicit persistent warm-start cache session. See
-    /// [`crate::custom_family::BlockwiseFitOptions::cache_session`].
-    pub cache_session: Option<std::sync::Arc<gam_runtime::warm_start::Session>>,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Explicit persistent warm-start mirror sessions. See
-    /// [`crate::custom_family::BlockwiseFitOptions::cache_mirror_sessions`].
-    pub cache_mirror_sessions: Vec<std::sync::Arc<gam_runtime::warm_start::Session>>,
 }
 
 pub(crate) const DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD: f64 = 1e-6;
@@ -271,13 +257,13 @@ pub struct SurvivalLocationScaleFitResultParts {
     /// could satisfy, because the correction was produced and then dropped
     /// rather than never computed (#2677).
     pub covariance_corrected: Option<Array2<f64>>,
-    /// The correction term `C` alone (raw frame), and the first-order one after it,
-    /// each with the typed provenance that produced it. `V_c = V_cond + C`, so this
-    /// is the same lift as the two covariances above. `None` is a typed absence,
-    /// never an error.
-    pub smoothing_correction: Option<[
-        (Array2<f64>, gam_solve::model_types::SmoothingCorrectionMethod); 2
-    ]>,
+    /// The correction term `C` alone (raw frame) with the typed provenance that produced it.
+    /// `V_c = V_cond + C`, so this is the same lift as the two covariances above. `None` is a
+    /// typed absence, never an error.
+    pub smoothing_correction:
+        Option<(Array2<f64>, gam_solve::model_types::SmoothingCorrectionMethod)>,
+    /// The first-order correction beside an averaged one, in the same frame.
+    pub smoothing_correction_first_order: Option<Array2<f64>>,
     /// Why the inner fit minted no correction although it selected ρ, carried through
     /// finalization with the correction it stands in for (#2677).
     pub smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
@@ -418,6 +404,7 @@ pub fn survival_fit_from_parts(
         covariance_conditional,
         covariance_corrected,
         smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         geometry,
         penalty_block_trace,
@@ -763,13 +750,7 @@ pub fn survival_fit_from_parts(
         .map_err(|reason| {
             format!("survival location-scale corrected standard errors are invalid: {reason}")
         })?;
-    let [averaged, first_order] = match smoothing_correction {
-        Some(corrections) => corrections.map(Some),
-        None => [None, None],
-    };
-    let (smoothing_correction, smoothing_correction_method) = averaged.unzip();
-    let (smoothing_correction_first_order, smoothing_correction_method_first_order) =
-        first_order.unzip();
+    let (smoothing_correction, smoothing_correction_method) = smoothing_correction.unzip();
     let inference = geometry
         .as_ref()
         .map(|geom| gam_solve::estimate::FitInference {
@@ -779,13 +760,11 @@ pub fn survival_fit_from_parts(
             penalty_block_trace: penalty_block_trace.clone(),
             edf_rank_bound: edf_rank_bound.clone(),
             edf_total,
-            smoothing_correction_first_order,
-            smoothing_correction_method_first_order,
             smoothing_correction,
             smoothing_correction_method,
+            smoothing_correction_first_order,
             smoothing_correction_absence: smoothing_correction_absence.clone(),
             penalized_hessian: geom.penalized_hessian.clone(),
-            reparam_qs: None,
             dispersion: gam_solve::estimate::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -793,7 +772,6 @@ pub fn survival_fit_from_parts(
             coefficient_influence: None,
             weighted_gram: weighted_gram.clone(),
             identified_subspace: None,
-            working_residual: None,
         });
 
     let deviance = -2.0 * log_likelihood;
@@ -826,7 +804,6 @@ pub fn survival_fit_from_parts(
         constraint_kkt: None,
         artifacts: crate::model_types::FitArtifacts {
             pirls: None,
-            posterior_center: Default::default(),
             null_space_logdet: None,
             null_space_dim: None,
             null_deviance: None,
@@ -851,47 +828,12 @@ pub fn survival_fit_from_parts(
             // point `warm_start_from` could resume.
             outer_warm_start: None,
             coefficient_mode_selection,
-            // Parts carry no designs; the term fit records the threshold
-            // predictor's random-effect rows once its designs are assembled.
-            random_effect_tests: Vec::new(),
-            linear_term_tests: Vec::new(),
+            posterior_center: Default::default(),
+            working_model: None,
         },
         inner_cycles: 0,
     })
     .map_err(|e| e.to_string())
-}
-
-#[derive(Clone)]
-pub struct SurvivalLocationScalePredictInput {
-    pub x_time_exit: Array2<f64>,
-    pub eta_time_offset_exit: Array1<f64>,
-    pub time_wiggle_knots: Option<Array1<f64>>,
-    pub time_wiggle_degree: Option<usize>,
-    pub time_wiggle_ncols: usize,
-    pub x_threshold: DesignMatrix,
-    pub eta_threshold_offset: Array1<f64>,
-    pub x_log_sigma: DesignMatrix,
-    pub eta_log_sigma_offset: Array1<f64>,
-    pub x_link_wiggle: Option<DesignMatrix>,
-    pub link_wiggle_knots: Option<Array1<f64>>,
-    pub link_wiggle_degree: Option<usize>,
-    pub inverse_link: InverseLink,
-}
-
-#[derive(Clone, Debug)]
-pub struct SurvivalLocationScalePredictResult {
-    pub eta: Array1<f64>,
-    pub survival_prob: Array1<f64>,
-    /// `ln` of `survival_prob`, evaluated in log space (finite wherever `eta` is).
-    pub log_survival_prob: Array1<f64>,
-}
-
-#[derive(Clone)]
-pub struct SurvivalLocationScalePredictUncertaintyResult {
-    pub eta: Array1<f64>,
-    pub survival_prob: Array1<f64>,
-    pub eta_standard_error: Array1<f64>,
-    pub response_standard_error: Option<Array1<f64>>,
 }
 
 pub(crate) fn initial_log_lambdas<T>(

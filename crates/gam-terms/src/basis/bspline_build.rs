@@ -202,7 +202,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
             auto_shrink_note,
             anchor_offset_coeffs,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -341,7 +340,6 @@ pub(crate) fn build_cubic_regression_basis_1d(
             knots: knots.clone(),
             identifiability_transform: transform,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -551,19 +549,18 @@ pub(crate) fn project_penalty_to_psd_cone(
     matrix: &Array2<f64>,
     context: &str,
 ) -> Result<Array2<f64>, BasisError> {
-    let sym = symmetrize_penalty(matrix);
-    let n = sym.nrows();
-    if n != sym.ncols() {
+    let n = matrix.nrows();
+    if n != matrix.ncols() {
         crate::bail_dim_basis!(
             "{context}: penalty must be square for the PSD projection, got {}x{}",
             n,
-            sym.ncols()
+            matrix.ncols()
         );
     }
+    let (sym, evals, evecs) = spectral_summary(matrix)?;
     if n == 0 {
         return Ok(sym);
     }
-    let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
     let min_ev = evals.iter().copied().fold(f64::INFINITY, f64::min);
     if min_ev >= 0.0 {
         return Ok(sym);
@@ -704,8 +701,7 @@ pub(crate) fn spectral_noise_tolerance(evals: &Array1<f64>) -> f64 {
 ///   genuinely penalizes (positive curvature). Spans `range(S)`; its square
 ///   root enters the penalty root `R` (so `RᵀR = S` on this subspace).
 /// * [`Null`](EigenClass::Null) — `|ev| <= tol`: an *unpenalized* direction
-///   (`Sβ = 0`). Spans `null(S)`; this is what gets absorbed into the
-///   parametric block so the inner solve sees no flat penalty direction.
+///   (`Sβ = 0`). Spans `null(S)`.
 /// * [`Negative`](EigenClass::Negative) — `ev < -tol`: a direction of genuine
 ///   *negative* curvature — the penalty is non-PSD there. This is NEITHER
 ///   range nor null: it must never be square-rooted into `R` (its sqrt is
@@ -749,10 +745,9 @@ impl EigenClass {
 /// spectrum: which eigen-indices are range, null, and negative-curvature.
 ///
 /// This is the single source of truth for `rank` / `nullity` /
-/// `negative_dim` and for every subspace basis (`null_basis`, the joint
-/// absorption ordering). Building it once from `(evals, tol)` and deriving
-/// all answers from it is what makes the range/null/negative convention
-/// impossible to apply inconsistently across call sites (#1425).
+/// `negative_dim` and for the null basis. Building it once from `(evals, tol)`
+/// and deriving all answers from it is what makes the range/null/negative
+/// convention impossible to apply inconsistently across call sites (#1425).
 #[derive(Debug, Clone)]
 pub(crate) struct SpectralClassification {
     /// Indices (into the eigenvalue array) with `ev > tol`.
@@ -761,13 +756,6 @@ pub(crate) struct SpectralClassification {
     pub(crate) null_idx: Vec<usize>,
     /// Indices with `ev < -tol` — genuine negative curvature (non-PSD).
     pub(crate) negative_idx: Vec<usize>,
-    /// The rank cutoff the Range/Null split was computed against.
-    pub(crate) rank_tol: f64,
-    /// The noise cutoff the Null/Negative split was computed against. Carried
-    /// separately because a single stored tolerance cannot reproduce a
-    /// two-tolerance partition — a reconstruction from one value would silently
-    /// re-merge the two decisions this split exists to separate.
-    pub(crate) noise_tol: f64,
 }
 
 impl SpectralClassification {
@@ -791,8 +779,6 @@ impl SpectralClassification {
             range_idx,
             null_idx,
             negative_idx,
-            rank_tol,
-            noise_tol,
         }
     }
 
@@ -828,63 +814,71 @@ impl SpectralClassification {
     pub(crate) fn iszero(&self) -> bool {
         self.range_idx.is_empty() && self.negative_idx.is_empty()
     }
-
-    /// Eigenvector columns spanning `null(S)`, or `None` when full-rank.
-    pub(crate) fn null_basis(&self, evecs: &Array2<f64>) -> Option<Array2<f64>> {
-        if self.null_idx.is_empty() {
-            return None;
-        }
-        Some(evecs.select(Axis(1), &self.null_idx))
-    }
-
-    /// Column order for the absorption rotation `Q = [U_range | U_neg | U_null]`:
-    /// genuinely-penalized directions first (range, then any non-PSD negative
-    /// directions — penalized in the sense of *not unpenalized*), with the
-    /// `nullity()` genuine null columns LAST so the absorption stage can take
-    /// the trailing block. Within range, descending by eigenvalue for a stable,
-    /// well-conditioned leading block.
-    pub(crate) fn absorption_order(&self, evals: &Array1<f64>) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..evals.len()).collect();
-        order.sort_by(|&a, &b| {
-            let null_a =
-                EigenClass::of(evals[a], self.rank_tol, self.noise_tol) == EigenClass::Null;
-            let null_b =
-                EigenClass::of(evals[b], self.rank_tol, self.noise_tol) == EigenClass::Null;
-            match (null_a, null_b) {
-                (false, true) => std::cmp::Ordering::Less,
-                (true, false) => std::cmp::Ordering::Greater,
-                // Both genuinely null (or both non-null): descending by
-                // eigenvalue. NaN/sign ties are unlikely on a symmetric
-                // penalty but handled safely.
-                _ => evals[b]
-                    .partial_cmp(&evals[a])
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            }
-        });
-        order
-    }
 }
 
+/// The sets of coefficients that a symmetric matrix couples: it is block diagonal on them.
+fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
+    fn root(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    let n = sym.nrows();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for row in 0..n {
+        for column in 0..row {
+            if sym[[row, column]] != 0.0 {
+                let (left, right) = (root(&mut parent, row), root(&mut parent, column));
+                parent[left.max(right)] = left.min(right);
+            }
+        }
+    }
+    let mut sets = vec![Vec::new(); n];
+    for index in 0..n {
+        sets[root(&mut parent, index)].push(index);
+    }
+    sets.retain(|set| !set.is_empty());
+    sets
+}
+
+/// A penalty made symmetric, its eigenvalues in ascending order and its eigenvectors.
+///
+/// Coefficients that the penalty does not couple are decomposed apart. The curves of the
+/// levels of `bs="fs"` and the ridge of a random effect are such penalties: with `G` levels of
+/// `q` coefficients that is `G·q³` work and not `(G·q)³`.
 pub(crate) fn spectral_summary(
     penalty: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>), BasisError> {
     let sym = symmetrize_penalty(penalty);
-    if crate::construction::is_diagonal(sym.view()) {
-        // A diagonal matrix is its own eigendecomposition: the spectrum is the
-        // diagonal and the eigenvectors are the coordinate axes, returned in the
-        // ascending order `eigh` uses. A random-effect block is `levels × levels`
-        // and diagonal, so this keeps its analysis out of the O(levels³) solver.
-        let n = sym.nrows();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| sym[[a, a]].total_cmp(&sym[[b, b]]));
-        let evals = order.iter().map(|&j| sym[[j, j]]).collect::<Array1<f64>>();
-        let mut evecs = Array2::<f64>::zeros((n, n));
-        for (col, &j) in order.iter().enumerate() {
-            evecs[[j, col]] = 1.0;
-        }
+    let n = sym.nrows();
+    let sets = coupled_coefficients(&sym);
+    if sets.len() == 1 && n > 1 {
+        let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
         return Ok((sym, evals, evecs));
     }
-    let (evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
+    let mut modes = Vec::with_capacity(n);
+    let mut bases = Vec::with_capacity(sets.len());
+    for (set, members) in sets.iter().enumerate() {
+        let (evals, evecs) = match members.as_slice() {
+            &[only] => (Array1::from_elem(1, sym[[only, only]]), Array2::eye(1)),
+            members => {
+                let block = sym.select(Axis(0), members).select(Axis(1), members);
+                FaerEigh::eigh(&block, Side::Lower).map_err(BasisError::LinalgError)?
+            }
+        };
+        modes.extend(evals.iter().enumerate().map(|(mode, &value)| (value, set, mode)));
+        bases.push(evecs);
+    }
+    modes.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let evals = modes.iter().map(|&(value, ..)| value).collect::<Array1<f64>>();
+    let mut evecs = Array2::<f64>::zeros((n, n));
+    for (column, &(_, set, mode)) in modes.iter().enumerate() {
+        for (row, &member) in sets[set].iter().enumerate() {
+            evecs[[member, column]] = bases[set][[row, mode]];
+        }
+    }
     Ok((sym, evals, evecs))
 }
 
@@ -901,7 +895,7 @@ pub(crate) fn validate_psd_penalty(
             min_eigenvalue: 0.0,
             max_abs_eigenvalue: 0.0,
             // An empty block has no spectrum to scale against; carry the noise
-            // convention itself, as `analyze_penalty_block_with_op` does.
+            // convention itself, as `analyze_penalty_block` does.
             tolerance: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
             effective_rank: 0,
         });
@@ -938,13 +932,6 @@ pub(crate) fn validate_psd_penalty(
 }
 
 pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBlock, BasisError> {
-    analyze_penalty_block_with_op(penalty, None)
-}
-
-pub(crate) fn analyze_penalty_block_with_op(
-    penalty: &Array2<f64>,
-    op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
-) -> Result<CanonicalPenaltyBlock, BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("penalty matrix must be square when analyzing penalty");
     }
@@ -964,7 +951,6 @@ pub(crate) fn analyze_penalty_block_with_op(
             rank_tol: f64::EPSILON,
             noise_tol: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
             iszero: true,
-            op,
         });
     }
 
@@ -988,110 +974,15 @@ pub(crate) fn analyze_penalty_block_with_op(
         rank_tol: tol,
         noise_tol,
         iszero: classes.iszero(),
-        op,
     })
-}
-
-/// Extract the orthonormal basis of `null(S)` from a `CanonicalPenaltyBlock`.
-///
-/// Returns `Some(U_null)` with `U_null.ncols() == block.nullity` when the
-/// block has a non-trivial null space; `None` when the block is full-rank
-/// (`block.nullity == 0`). The columns of `U_null` are the eigenvectors of
-/// `block.sym_penalty` at eigenvalues `|ev| ≤ block.rank_tol` (genuine null
-/// directions only — never the negative-curvature class) — exactly the
-/// directions along which `Sβ = 0` and on which `H_pen = H_loglik + S` carries no
-/// curvature from the penalty. These are the directions that must be
-/// absorbed into the parametric block at construction time so that the
-/// smooth's design is orthogonal to its own null space and the inner Newton
-/// solve does not get stuck refusing a non-existent stationary point.
-pub(crate) fn nullspace_basis_from_block(block: &CanonicalPenaltyBlock) -> Option<Array2<f64>> {
-    if block.nullity == 0 {
-        return None;
-    }
-    // Derive the null basis from the canonical classifier so the columns it
-    // selects are exactly the directions counted in `block.nullity`
-    // (`|ev| <= tol`), never the negative-curvature directions (#1425).
-    SpectralClassification::new(&block.eigenvalues, block.rank_tol, block.noise_tol)
-        .null_basis(&block.eigenvectors)
-}
-
-/// Compute the joint-null absorption rotation for a smooth with one or more
-/// active penalty blocks.
-///
-/// Given the smooth's active penalties `S_1, ..., S_K` (all `p × p`,
-/// symmetric PSD, in the same local coordinate system), return `Q` such
-/// that `Q = [U_range | U_null]` with `U_null` spanning the *joint* null
-/// space `null(Σ_k S_k)` — i.e., the directions annihilated by every
-/// active penalty.
-///
-/// Why the joint and not the per-block null: a per-block null
-/// `null(S_k)` may be penalized by some other `S_j` (`j ≠ k`), so
-/// absorbing it would lose smoothing the data is paying for. Only
-/// directions in the joint null are *genuinely* unpenalized and qualify
-/// for absorption into the parametric block.
-///
-/// Returns `None` when there is no penalty (`penalties.is_empty()`),
-/// when the local dimension is zero, or when the joint penalty is
-/// full-rank (joint nullity = 0). A non-trivial `joint_nullity` is the
-/// only state encoded as `Some`.
-pub(crate) fn compute_joint_null_rotation(
-    penalties: &[ActivePenalty],
-) -> Result<Option<JointNullRotation>, BasisError> {
-    if penalties.is_empty() {
-        return Ok(None);
-    }
-    let p = penalties[0].matrix.nrows();
-    if p == 0 {
-        return Ok(None);
-    }
-    for (k, penalty) in penalties.iter().enumerate() {
-        let s = &penalty.matrix;
-        if s.nrows() != p || s.ncols() != p {
-            crate::bail_dim_basis!(
-                "compute_joint_null_rotation: penalty[{}] is {}×{}, expected {}×{}",
-                k,
-                s.nrows(),
-                s.ncols(),
-                p,
-                p
-            );
-        }
-    }
-    let mut s_sum = Array2::<f64>::zeros((p, p));
-    for penalty in penalties {
-        s_sum += &penalty.matrix;
-    }
-    let (_, evals, evecs) = spectral_summary(&s_sum)?;
-    let tol = spectral_tolerance(&evals);
-    let noise_tol = spectral_noise_tolerance(&evals);
-    // Classify the joint penalty `Σ_k S_k` through the single canonical
-    // partition. Only the genuine joint null (`|ev| <= tol`) is absorbed; a
-    // negative joint eigenvalue (`ev < -tol`) is negative curvature, NOT an
-    // unpenalized direction, and stays in the leading (non-absorbed) block
-    // (#1425).
-    let classes = SpectralClassification::new(&evals, tol, noise_tol);
-    let joint_nullity = classes.nullity();
-    if joint_nullity == 0 {
-        return Ok(None);
-    }
-    // Order columns of Q as [U_range | U_neg | U_null]: the absorption stage
-    // takes the trailing `joint_nullity` columns as the absorbed parametric
-    // block, so the genuine null columns must come last and negative-curvature
-    // columns must NOT be among them.
-    let order = classes.absorption_order(&evals);
-    let rotation = evecs.select(Axis(1), &order);
-    Ok(Some(JointNullRotation {
-        rotation,
-        joint_nullity,
-    }))
 }
 
 /// Canonicalize candidate matrices and partition them into active penalty
 /// identities and separately typed dropped diagnostics.
 ///
 /// A retained candidate is emitted as one [`ActivePenalty`], so its matrix,
-/// nullity, null basis, operator, semantic source, and normalization can never
-/// acquire different positional offsets. Rank-zero candidates exist only in
+/// nullity, semantic source, and normalization can never acquire different
+/// positional offsets. Rank-zero candidates exist only in
 /// `FilteredPenalties::dropped` and therefore cannot be indexed as matrices.
 pub fn filter_penalty_candidates(
     candidates: Vec<PenaltyCandidate>,
@@ -1104,12 +995,10 @@ pub fn filter_penalty_candidates(
             matrix,
             source,
             normalization_scale,
-            kronecker_factors,
-            op,
         } = candidate;
         let structural_null_frame = matrix.structural_null_frame().cloned();
         let energy_factor = matrix.factor().clone();
-        let analysis = analyze_penalty_block_with_op(&matrix, op)?;
+        let analysis = analyze_penalty_block(&matrix)?;
         // A declared frame as wide as the chart says the seminorm vanishes on
         // EVERY representable function: the cyclic harmonic roughness on three
         // translates, whose discrete frequency-zero and frequency-one modes
@@ -1135,8 +1024,6 @@ pub fn filter_penalty_candidates(
         } else {
             None
         };
-        let kronecker_factors =
-            validated_kronecker_factors(kronecker_factors, &analysis.sym_penalty);
         if let Some(reason) = dropped_reason {
             log::trace!(
                 "Dropped inactive penalty block source={:?} original_index={} reason={:?}",
@@ -1184,36 +1071,23 @@ pub fn filter_penalty_candidates(
             let removed = declared_null_dim.saturating_sub(analysis.nullity);
             let rank = analysis.rank - removed;
             let nullity = analysis.nullity + removed;
-            // The declared frame IS the null basis when the declaration is what
-            // was honoured: it is orthonormal by `with_structural_null_frame`'s
-            // own check and spans exactly the `nullity` directions now counted.
-            let null_basis = if removed == 0 {
-                nullspace_basis_from_block(&analysis)
-            } else {
-                structural_null_frame.clone()
-            };
             log::trace!(
                 "Retained penalty block source={:?} original_index={} rank={} \
-                 nullity={} declared={} has_op={} has_null_basis={}",
+                 nullity={} declared={}",
                 source,
                 original_index,
                 rank,
                 nullity,
                 declared_null_dim,
-                analysis.op.is_some(),
-                null_basis.is_some(),
             );
             active.push(ActivePenalty {
                 matrix: analysis.sym_penalty,
                 nullity,
-                null_eigenvectors: null_basis,
-                op: analysis.op,
                 info: ActivePenaltyInfo {
                     source,
                     original_index,
                     effective_rank: rank,
                     normalization_scale,
-                    kronecker_factors,
                     structural_null_frame,
                     // The candidate's own factor, carried rather than
                     // re-derived. `ConstructiveQuadratic` documents it as the
@@ -1239,11 +1113,7 @@ pub fn filter_penalty_candidates(
 
 #[cfg(test)]
 mod atomic_penalty_record_tests {
-    use std::sync::Arc;
-
     use ndarray::array;
-
-    use crate::analytic_penalties::PenaltyOp;
 
     use super::*;
 
@@ -1264,25 +1134,22 @@ mod atomic_penalty_record_tests {
         );
     }
 
-    #[test]
-    fn diagonal_spectral_summary_matches_dense_eigh() {
-        // Unsorted, with a repeated eigenvalue and a two-dimensional null space.
-        let diag = array![3.0, 0.0, 1.5, 3.0, 0.0, 0.25];
-        let penalty = Array2::from_diag(&diag);
-        let (sym, evals, evecs) = spectral_summary(&penalty).expect("diagonal spectrum");
+    fn assert_summary_matches_dense_eigh(penalty: &Array2<f64>, distinct: &[f64]) {
+        let (sym, evals, evecs) = spectral_summary(penalty).expect("spectrum");
         let (dense_evals, dense_evecs) =
             FaerEigh::eigh(&sym, Side::Lower).expect("dense eigendecomposition");
         for (closed, dense) in evals.iter().zip(dense_evals.iter()) {
-            assert!((closed - dense).abs() <= 32.0 * f64::EPSILON * 3.0, "{evals} vs {dense_evals}");
+            assert!((closed - dense).abs() <= 32.0 * f64::EPSILON * 6.0, "{evals} vs {dense_evals}");
         }
-        assert_matrix_roundoff_equal(&evecs.t().dot(&evecs), &Array2::eye(diag.len()));
+        assert_matrix_roundoff_equal(&evecs.t().dot(&evecs), &Array2::eye(penalty.nrows()));
         // Eigenvectors inside a repeated eigenvalue are only defined up to a
         // rotation, so compare the spectral projector of each distinct value.
-        for value in [0.0, 0.25, 1.5, 3.0] {
+        for value in distinct {
             let projector = |values: &Array1<f64>, vectors: &Array2<f64>| {
                 let cols: Vec<usize> = (0..values.len())
                     .filter(|&j| (values[j] - value).abs() <= 1e-12)
                     .collect();
+                assert!(!cols.is_empty(), "no eigenvalue {value} in {values}");
                 let basis = vectors.select(Axis(1), &cols);
                 basis.dot(&basis.t())
             };
@@ -1291,8 +1158,35 @@ mod atomic_penalty_record_tests {
                 &projector(&dense_evals, &dense_evecs),
             );
         }
+    }
+
+    #[test]
+    fn spectral_summary_of_a_diagonal_matches_dense_eigh() {
+        // Unsorted, with a repeated eigenvalue and a two-dimensional null space.
+        let penalty = Array2::from_diag(&array![3.0, 0.0, 1.5, 3.0, 0.0, 0.25]);
+        assert_summary_matches_dense_eigh(&penalty, &[0.0, 0.25, 1.5, 3.0]);
         let block = analyze_penalty_block(&penalty).expect("diagonal block");
         assert_eq!((block.rank, block.nullity, block.negative_dim), (4, 2, 0));
+    }
+
+    /// The second differences of three neighbours have the eigenvalues 0, 0 and 6. Two such
+    /// sets, one of them at half the size, and a single coefficient lie among each other.
+    #[test]
+    fn spectral_summary_of_uncoupled_sets_matches_dense_eigh() {
+        let second = array![1.0, -2.0, 1.0];
+        let mut penalty = Array2::<f64>::zeros((7, 7));
+        for (members, scale) in [([0, 3, 5], 1.0), ([6, 1, 4], 0.5)] {
+            for (i, &row) in members.iter().enumerate() {
+                for (j, &column) in members.iter().enumerate() {
+                    penalty[[row, column]] = scale * second[i] * second[j];
+                }
+            }
+        }
+        penalty[[2, 2]] = 1.0;
+        assert_eq!(coupled_coefficients(&penalty), [vec![0, 3, 5], vec![1, 4, 6], vec![2]]);
+        assert_summary_matches_dense_eigh(&penalty, &[0.0, 1.0, 3.0, 6.0]);
+        let block = analyze_penalty_block(&penalty).expect("block");
+        assert_eq!((block.rank, block.nullity, block.negative_dim), (3, 4, 0));
     }
 
     /// The cyclic harmonic roughness declares `{1, sin, cos}` null. On three
@@ -1317,8 +1211,6 @@ mod atomic_penalty_record_tests {
             .expect("declared frame"),
             source: PenaltySource::Primary,
             normalization_scale: 1.0,
-            kronecker_factors: None,
-            op: None,
         };
 
         let three = filter_penalty_candidates(vec![candidate(3)]).expect("three translates");
@@ -1340,7 +1232,6 @@ mod atomic_penalty_record_tests {
     #[test]
     fn dropped_candidate_cannot_shift_atomic_active_penalty_identity_2315() {
         let primary_matrix = array![[4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-        let primary_op: Arc<dyn PenaltyOp> = Arc::new(primary_matrix.clone());
         let secondary_matrix = array![[0.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
 
         let filtered = filter_penalty_candidates(vec![
@@ -1348,8 +1239,6 @@ mod atomic_penalty_record_tests {
                 matrix: ConstructiveQuadratic::zero(3),
                 source: PenaltySource::Other("dropped-before-active".to_string()),
                 normalization_scale: 11.0,
-                kronecker_factors: None,
-                op: None,
             },
             PenaltyCandidate {
                 matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -1359,8 +1248,6 @@ mod atomic_penalty_record_tests {
                 .expect("constructive primary"),
                 source: PenaltySource::Primary,
                 normalization_scale: 13.0,
-                kronecker_factors: None,
-                op: Some(Arc::clone(&primary_op)),
             },
             PenaltyCandidate {
                 matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -1370,8 +1257,6 @@ mod atomic_penalty_record_tests {
                 .expect("constructive secondary"),
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: 17.0,
-                kronecker_factors: None,
-                op: None,
             },
         ])
         .expect("canonical penalty filtering");
@@ -1394,17 +1279,6 @@ mod atomic_penalty_record_tests {
         assert_eq!(primary.info.normalization_scale, 13.0);
         assert_matrix_roundoff_equal(&primary.matrix, &primary_matrix);
         assert_eq!(primary.nullity, 2);
-        assert_eq!(
-            primary
-                .null_eigenvectors
-                .as_ref()
-                .expect("rank-one primary has a null basis")
-                .ncols(),
-            primary.nullity
-        );
-        let retained_op = primary.op.as_ref().expect("primary operator retained");
-        assert!(Arc::ptr_eq(retained_op, &primary_op));
-        assert_eq!(retained_op.as_dense(), primary.matrix);
 
         let secondary = &filtered.active[1];
         assert_eq!(secondary.info.original_index, 2);
@@ -1413,44 +1287,7 @@ mod atomic_penalty_record_tests {
         assert_eq!(secondary.info.normalization_scale, 17.0);
         assert_matrix_roundoff_equal(&secondary.matrix, &secondary_matrix);
         assert_eq!(secondary.nullity, 1);
-        assert_eq!(
-            secondary
-                .null_eigenvectors
-                .as_ref()
-                .expect("rank-two secondary has a null basis")
-                .ncols(),
-            secondary.nullity
-        );
-        assert!(secondary.op.is_none());
     }
-}
-
-pub(crate) fn validated_kronecker_factors(
-    factors: Option<Vec<Array2<f64>>>,
-    matrix: &Array2<f64>,
-) -> Option<Vec<Array2<f64>>> {
-    let factors = factors?;
-    let Some((first, rest)) = factors.split_first() else {
-        return None;
-    };
-    let mut kron = first.clone();
-    for factor in rest {
-        kron = gam_problem::penalty_matrix::kronecker_product(&kron, factor);
-    }
-    if kron.dim() != matrix.dim() {
-        return None;
-    }
-
-    let scale = kron
-        .iter()
-        .chain(matrix.iter())
-        .fold(0.0_f64, |acc, &value| acc.max(value.abs()))
-        .max(1.0);
-    let max_abs_diff = kron
-        .iter()
-        .zip(matrix.iter())
-        .fold(0.0_f64, |acc, (&lhs, &rhs)| acc.max((lhs - rhs).abs()));
-    (max_abs_diff <= scale * 1e-10).then_some(factors)
 }
 
 /// Exact Gram of the raw (free-end) B-spline basis over its modeling interval
@@ -1469,17 +1306,6 @@ pub(crate) fn cubic_regression_function_gram(
     let (spline_knots, chart) = natural_cubic_chart(knots)?;
     let gram = bspline_function_gram(&spline_knots, 3)?;
     Ok(fast_atb(&chart, &fast_ab(&gram, &chart)))
-}
-
-/// Exact slope energy `D₁ = ∫ b'(x) b'(x)ᵀ dx` of the natural cubic regression
-/// basis over its knot range, the same range [`cubic_regression_function_gram`]
-/// integrates over.
-pub(crate) fn cubic_regression_slope_energy(
-    knots: &Array1<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let slopes = bspline_derivative_penalty_factor(spline_knots.view(), 3, 1)?;
-    Ok(fast_ata(&fast_ab(&slopes, &chart)))
 }
 
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
@@ -1677,30 +1503,7 @@ fn max_abs_row_sum(matrix: &Array2<f64>) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-/// `R = W (NᵀW)⁻¹ Wᵀ` for any full-column-rank null frame `N` and
-/// metric action `W=G N`. A singular restriction means the supplied matrix is
-/// not a valid function metric on the claimed null space and is an error, never
-/// an invitation to substitute a coefficient-space projector.
-fn ridge_from_null_metric_action(
-    n: &Array2<f64>,
-    w: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let c_raw = n.t().dot(w);
-    let (c_sym, evals, evecs) = spectral_summary(&c_raw)?;
-    let tol = generalized_spectral_tolerance(&evals, &c_sym);
-    if let Some(&invalid) = evals.iter().find(|&&value| value <= tol) {
-        crate::bail_invalid_basis!(
-            "function-space null metric is not strictly positive definite; eigenvalue {invalid:.6e} is at or below tolerance {tol:.6e}"
-        );
-    }
-    let mut gz = w.dot(&evecs);
-    for (mut col, &d) in gz.axis_iter_mut(Axis(1)).zip(evals.iter()) {
-        col /= d.sqrt();
-    }
-    Ok(fast_abt(&gz, &gz))
-}
-
-/// Construct the same metric ridge from the metric's own energy FACTOR, so the
+/// The metric ridge `G N (NᵀG N)⁻¹ NᵀG` from the metric's own energy FACTOR, so the
 /// restricted metric is a Gram by construction and cannot come out indefinite.
 ///
 /// `M = Nᵀ G_c N` with `G_c = A_Gᵀ A_G` is identically `(A_G N)ᵀ (A_G N)`. The
@@ -1802,7 +1605,7 @@ pub(crate) fn constructive_ridge_from_null_metric_factor(
 /// convention — [`spectral_tolerance`] — not machine epsilon. This is the
 /// #1425 single-classifier rule applied to the constructive representation: a
 /// direction is unpenalized exactly when its penalty eigenvalue is at or below
-/// `p · 1e-10 · λ_max`, which is what [`analyze_penalty_block_with_op`] reports
+/// `p · 1e-10 · λ_max`, which is what [`analyze_penalty_block`] reports
 /// as `nullity` for the very same block. The energy factor's singular values
 /// are `√λ`, so the cutoff transfers as `√tol`.
 ///
@@ -1832,7 +1635,7 @@ pub(crate) fn constructive_nullspace_basis(
         return Ok(Some(Array2::eye(coefficient_dim)));
     }
     // Canonical eigenvalue-unit cutoff, read off the same dense Gram and with
-    // the same helper `analyze_penalty_block_with_op` uses, so the two can
+    // the same helper `analyze_penalty_block` uses, so the two can
     // never disagree about this block's nullity.
     let sym = symmetrize_penalty(quadratic.dense());
     let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
@@ -1847,39 +1650,6 @@ pub(crate) fn constructive_nullspace_basis(
     }
 }
 
-/// Function-space ridge for an explicitly identified coefficient subspace.
-///
-/// `frame` may be any full-column-rank frame for the target function subspace;
-/// it need not be Euclidean-orthonormal.  With `G` the Gram matrix of the
-/// represented basis under its domain measure, this returns
-///
-/// `R = G N (Nᵀ G N)⁻¹ Nᵀ G`.
-///
-/// This is the same metric projector used by
-/// [`function_space_nullspace_shrinkage`], but accepting a structural frame is
-/// important for penalties such as Duchon's selectable trend block: that block
-/// is a known function subspace even when a separate machine-scale conditioning
-/// term means it is not the numerical null space of another matrix.
-pub(crate) fn function_space_subspace_shrinkage(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    if gram.nrows() != gram.ncols() || frame.nrows() != gram.nrows() {
-        crate::bail_dim_basis!(
-            "function-space subspace shrinkage: frame is {}x{} but Gram is {}x{}",
-            frame.nrows(),
-            frame.ncols(),
-            gram.nrows(),
-            gram.ncols()
-        );
-    }
-    if frame.ncols() == 0 {
-        return Ok(Array2::<f64>::zeros(gram.raw_dim()));
-    }
-    let metric_action = gram.dot(frame);
-    ridge_from_null_metric_action(frame, &metric_action)
-}
-
 /// Complementary function-space trend ridge for an explicitly identified
 /// coefficient subspace.
 ///
@@ -1890,7 +1660,7 @@ pub(crate) fn function_space_subspace_shrinkage(
 /// `R = N (Nᵀ G N) Nᵀ`.
 ///
 /// Unlike the metric PROJECTOR `G N (Nᵀ G N)⁻¹ Nᵀ G` (see
-/// [`function_space_subspace_shrinkage`]), whose range is `span(GN)` and
+/// [`function_space_subspace_shrinkage_derivatives`]), whose range is `span(GN)` and
 /// therefore LEAKS onto every direction the metric couples to the trend — in
 /// particular the constant, which then gets spuriously penalized — this ridge
 /// has range exactly `span(N)`. It annihilates every coefficient orthogonal to
@@ -1920,46 +1690,6 @@ pub(crate) fn function_space_subspace_trend_ridge(
     Ok(symmetrize_penalty(&fast_abt(&fast_ab(frame, &c), frame)))
 }
 
-/// Value + first/second `ψ`-derivatives of the complementary trend ridge
-/// `R(ψ) = N (Nᵀ G(ψ) N) Nᵀ` for a FIXED structural frame `N`. Because `N` is
-/// ψ-independent and `R` is linear in `G`, the jets are the same sandwich with
-/// `G` replaced by its ψ-derivatives — no inverse-of-a-moving-metric terms.
-/// Mirrors the shape contract of [`function_space_subspace_shrinkage_derivatives`].
-pub(crate) fn function_space_subspace_trend_ridge_derivatives(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-    gram_a: &Array2<f64>,
-    gram_b: &Array2<f64>,
-    gram_ab: &Array2<f64>,
-) -> Result<FunctionSpaceSubspaceShrinkageDerivatives, BasisError> {
-    let p = gram.nrows();
-    if gram.ncols() != p
-        || frame.nrows() != p
-        || gram_a.dim() != gram.dim()
-        || gram_b.dim() != gram.dim()
-        || gram_ab.dim() != gram.dim()
-    {
-        crate::bail_dim_basis!(
-            "function-space trend ridge derivative shape mismatch: frame={:?}, G={:?}",
-            frame.dim(),
-            gram.dim()
-        );
-    }
-    let ridge = |g: &Array2<f64>| -> Array2<f64> {
-        if frame.ncols() == 0 {
-            return Array2::<f64>::zeros((p, p));
-        }
-        let c = frame.t().dot(g).dot(frame);
-        symmetrize_penalty(&fast_abt(&fast_ab(frame, &c), frame))
-    };
-    Ok(FunctionSpaceSubspaceShrinkageDerivatives {
-        value: ridge(gram),
-        first_a: ridge(gram_a),
-        first_b: ridge(gram_b),
-        mixed: ridge(gram_ab),
-    })
-}
-
 fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
     let (sym, evals, evecs) = spectral_summary(matrix)?;
     let tol = generalized_spectral_tolerance(&evals, &sym);
@@ -1975,96 +1705,65 @@ fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError
     Ok(fast_abt(&scaled, &evecs))
 }
 
-/// Value, two first derivatives, and their mixed derivative for a fixed
-/// structural subspace under a moving function metric.
-///
-/// For hyper-coordinates `a` and `b`, callers supply `(G, G_a, G_b, G_ab)`.
-/// The subspace frame itself is structural and therefore fixed; only the basis
-/// Gram moves.  All derivatives are closed-form product/inverse rules, so κ and
-/// anisotropy optimizers remain analytic (SPEC: no production finite
-/// differences or autodiff).
-pub(crate) struct FunctionSpaceSubspaceShrinkageDerivatives {
+/// The metric projector `G N (Nᵀ G N)⁻¹ Nᵀ G` of a fixed frame `N`, and its first two
+/// derivatives along one hyper-coordinate that moves the basis Gram `G`.
+pub(crate) struct SubspaceShrinkageJet {
     pub(crate) value: Array2<f64>,
-    pub(crate) first_a: Array2<f64>,
-    pub(crate) first_b: Array2<f64>,
-    pub(crate) mixed: Array2<f64>,
+    pub(crate) first: Array2<f64>,
+    pub(crate) second: Array2<f64>,
 }
 
+/// `gram`, `gram_1` and `gram_2` are the Gram and its two derivatives.
 pub(crate) fn function_space_subspace_shrinkage_derivatives(
     frame: &Array2<f64>,
     gram: &Array2<f64>,
-    gram_a: &Array2<f64>,
-    gram_b: &Array2<f64>,
-    gram_ab: &Array2<f64>,
-) -> Result<FunctionSpaceSubspaceShrinkageDerivatives, BasisError> {
+    gram_1: &Array2<f64>,
+    gram_2: &Array2<f64>,
+) -> Result<SubspaceShrinkageJet, BasisError> {
     let p = gram.nrows();
     if gram.ncols() != p
         || frame.nrows() != p
-        || gram_a.dim() != gram.dim()
-        || gram_b.dim() != gram.dim()
-        || gram_ab.dim() != gram.dim()
+        || gram_1.dim() != gram.dim()
+        || gram_2.dim() != gram.dim()
     {
         crate::bail_dim_basis!(
-            "function-space subspace derivative shape mismatch: frame={:?}, G={:?}, G_a={:?}, G_b={:?}, G_ab={:?}",
+            "function-space subspace derivative shape mismatch: frame={:?}, G={:?}, G'={:?}, G''={:?}",
             frame.dim(),
             gram.dim(),
-            gram_a.dim(),
-            gram_b.dim(),
-            gram_ab.dim()
+            gram_1.dim(),
+            gram_2.dim()
         );
     }
     if frame.ncols() == 0 {
         let zero = || Array2::<f64>::zeros((p, p));
-        return Ok(FunctionSpaceSubspaceShrinkageDerivatives {
-            value: zero(),
-            first_a: zero(),
-            first_b: zero(),
-            mixed: zero(),
-        });
+        return Ok(SubspaceShrinkageJet { value: zero(), first: zero(), second: zero() });
     }
 
-    let w = gram.dot(frame);
-    let w_a = gram_a.dot(frame);
-    let w_b = gram_b.dot(frame);
-    let w_ab = gram_ab.dot(frame);
-    let c = frame.t().dot(&w);
-    let c_a = frame.t().dot(&w_a);
-    let c_b = frame.t().dot(&w_b);
-    let c_ab = frame.t().dot(&w_ab);
+    let [(w, c), (w_1, c_1), (w_2, c_2)] = [gram, gram_1, gram_2].map(|g| {
+        let w = g.dot(frame);
+        let c = frame.t().dot(&w);
+        (w, c)
+    });
     let inverse = strict_metric_inverse(&c)?;
-    let inverse_a = -fast_ab(&fast_ab(&inverse, &c_a), &inverse);
-    let inverse_b = -fast_ab(&fast_ab(&inverse, &c_b), &inverse);
-    let inverse_ab = fast_ab(
-        &fast_ab(&fast_ab(&fast_ab(&inverse, &c_b), &inverse), &c_a),
-        &inverse,
-    ) + fast_ab(
-        &fast_ab(&fast_ab(&fast_ab(&inverse, &c_a), &inverse), &c_b),
-        &inverse,
-    ) - fast_ab(&fast_ab(&inverse, &c_ab), &inverse);
+    let inverse_1 = -fast_ab(&fast_ab(&inverse, &c_1), &inverse);
+    let inverse_2 = fast_ab(&fast_ab(&inverse_1, &c_1), &inverse).mapv(|value| -2.0 * value)
+        - fast_ab(&fast_ab(&inverse, &c_2), &inverse);
 
     let sandwich = |left: &Array2<f64>, middle: &Array2<f64>, right: &Array2<f64>| {
         fast_abt(&fast_ab(left, middle), right)
     };
     let value = sandwich(&w, &inverse, &w);
-    let first_a =
-        sandwich(&w_a, &inverse, &w) + sandwich(&w, &inverse_a, &w) + sandwich(&w, &inverse, &w_a);
-    let first_b =
-        sandwich(&w_b, &inverse, &w) + sandwich(&w, &inverse_b, &w) + sandwich(&w, &inverse, &w_b);
-    let mixed = sandwich(&w_ab, &inverse, &w)
-        + sandwich(&w_a, &inverse_b, &w)
-        + sandwich(&w_a, &inverse, &w_b)
-        + sandwich(&w_b, &inverse_a, &w)
-        + sandwich(&w, &inverse_ab, &w)
-        + sandwich(&w, &inverse_a, &w_b)
-        + sandwich(&w_b, &inverse, &w_a)
-        + sandwich(&w, &inverse_b, &w_a)
-        + sandwich(&w, &inverse, &w_ab);
+    // The terms left out here are the transposes of those that count twice.
+    let first = sandwich(&w_1, &inverse, &w) * 2.0 + sandwich(&w, &inverse_1, &w);
+    let second = sandwich(&w_2, &inverse, &w) * 2.0
+        + sandwich(&w_1, &inverse_1, &w) * 4.0
+        + sandwich(&w_1, &inverse, &w_1) * 2.0
+        + sandwich(&w, &inverse_2, &w);
 
-    Ok(FunctionSpaceSubspaceShrinkageDerivatives {
+    Ok(SubspaceShrinkageJet {
         value: symmetrize_penalty(&value),
-        first_a: symmetrize_penalty(&first_a),
-        first_b: symmetrize_penalty(&first_b),
-        mixed: symmetrize_penalty(&mixed),
+        first: symmetrize_penalty(&first),
+        second: symmetrize_penalty(&second),
     })
 }
 
@@ -2450,26 +2149,11 @@ mod function_space_null_shrinkage_tests {
         );
     }
 
-    fn affine_chart_gram(
-        base: &Array2<f64>,
-        tangent_a: &Array2<f64>,
-        tangent_b: &Array2<f64>,
-        coordinate_a: f64,
-        coordinate_b: f64,
-    ) -> Array2<f64> {
-        let chart = base
-            + &tangent_a.mapv(|value| coordinate_a * value)
-            + &tangent_b.mapv(|value| coordinate_b * value);
-        symmetrize_penalty(&fast_ata(&chart))
-    }
-
     #[test]
     fn function_space_subspace_shrinkage_derivatives_match_independent_central_differences() {
-        // G(a,b) is induced by an explicitly moving, full-rank function chart
-        // B(a,b) = B0 + a Ba + b Bb.  The structural frame is deliberately
-        // non-coordinate and non-orthogonal, so every product/inverse-rule term
-        // contributes.  Finite differences below rebuild the VALUE projector;
-        // they do not reuse the derivative implementation under test.
+        // G(t) is the Gram of an explicitly moving, full-rank chart B(t) = B + t B'. The frame is
+        // neither a coordinate frame nor orthogonal, so every term of the product and inverse
+        // rules contributes. The differences rebuild the value from its formula.
         let base = array![
             [1.0, 0.2, -0.3],
             [0.1, 1.1, 0.4],
@@ -2477,124 +2161,39 @@ mod function_space_null_shrinkage_tests {
             [0.7, -0.8, 0.2],
             [-0.2, 0.6, -0.9],
         ];
-        let tangent_a = array![
+        let tangent = array![
             [0.2, -0.4, 0.1],
             [-0.3, 0.2, 0.5],
             [0.4, 0.1, -0.2],
             [0.1, 0.3, 0.4],
             [-0.5, 0.2, 0.3],
         ];
-        let tangent_b = array![
-            [-0.1, 0.3, 0.2],
-            [0.5, -0.2, 0.1],
-            [0.2, 0.4, -0.3],
-            [-0.4, 0.1, 0.5],
-            [0.3, -0.5, 0.2],
-        ];
         let frame = array![[1.0, 0.25], [-0.4, 1.1], [0.7, -0.3]];
-
-        let gram = affine_chart_gram(&base, &tangent_a, &tangent_b, 0.0, 0.0);
-        let gram_a =
-            symmetrize_penalty(&(fast_atb(&tangent_a, &base) + fast_atb(&base, &tangent_a)));
-        let gram_b =
-            symmetrize_penalty(&(fast_atb(&tangent_b, &base) + fast_atb(&base, &tangent_b)));
-        let gram_ab = symmetrize_penalty(
-            &(fast_atb(&tangent_a, &tangent_b) + fast_atb(&tangent_b, &tangent_a)),
-        );
-        let gram_aa = symmetrize_penalty(&fast_atb(&tangent_a, &tangent_a).mapv(|v| 2.0 * v));
-
-        let analytic = function_space_subspace_shrinkage_derivatives(
-            &frame, &gram, &gram_a, &gram_b, &gram_ab,
-        )
-        .expect("analytic mixed moving-metric projector jet");
-        let value = function_space_subspace_shrinkage(&frame, &gram)
-            .expect("value moving-metric projector");
+        let gram_at =
+            |t: f64| symmetrize_penalty(&fast_ata(&(&base + &tangent.mapv(|value| t * value))));
+        let gram_1 = symmetrize_penalty(&(fast_atb(&tangent, &base) + fast_atb(&base, &tangent)));
+        let gram_2 = symmetrize_penalty(&fast_ata(&tangent)).mapv(|value| 2.0 * value);
+        let analytic =
+            function_space_subspace_shrinkage_derivatives(&frame, &gram_at(0.0), &gram_1, &gram_2)
+                .expect("analytic moving-metric projector jet");
+        let value_at = |t: f64| {
+            let action = gram_at(t).dot(&frame);
+            let m = frame.t().dot(&action);
+            let determinant = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
+            let inverse = array![[m[[1, 1]], -m[[0, 1]]], [-m[[1, 0]], m[[0, 0]]]] / determinant;
+            action.dot(&inverse).dot(&action.t())
+        };
+        let value = value_at(0.0);
         assert_matrix_close("value", &analytic.value, &value, 5.0e-13, 5.0e-14);
-
-        let first_step = 1.0e-5;
-        let value_a_plus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, first_step, 0.0),
-        )
-        .expect("value at +a");
-        let value_a_minus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -first_step, 0.0),
-        )
-        .expect("value at -a");
-        let value_b_plus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, 0.0, first_step),
-        )
-        .expect("value at +b");
-        let value_b_minus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, 0.0, -first_step),
-        )
-        .expect("value at -b");
-        let fd_a = (&value_a_plus - &value_a_minus) / (2.0 * first_step);
-        let fd_b = (&value_b_plus - &value_b_minus) / (2.0 * first_step);
-        assert_matrix_close("first a", &analytic.first_a, &fd_a, 2.0e-7, 2.0e-10);
-        assert_matrix_close("first b", &analytic.first_b, &fd_b, 2.0e-7, 2.0e-10);
-
-        let second_step = 2.0e-4;
-        let value_aa_plus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, second_step, 0.0),
-        )
-        .expect("value at second-order +a");
-        let value_aa_minus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -second_step, 0.0),
-        )
-        .expect("value at second-order -a");
-        let fd_aa =
-            (&value_aa_plus - &(&value * 2.0) + &value_aa_minus) / (second_step * second_step);
-        let analytic_aa = function_space_subspace_shrinkage_derivatives(
-            &frame, &gram, &gram_a, &gram_a, &gram_aa,
-        )
-        .expect("analytic diagonal moving-metric projector jet")
-        .mixed;
-        assert_matrix_close("second diagonal a", &analytic_aa, &fd_aa, 2.0e-5, 2.0e-7);
-
-        let value_pp = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, second_step, second_step),
-        )
-        .expect("value at +a,+b");
-        let value_pm = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, second_step, -second_step),
-        )
-        .expect("value at +a,-b");
-        let value_mp = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -second_step, second_step),
-        )
-        .expect("value at -a,+b");
-        let value_mm = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -second_step, -second_step),
-        )
-        .expect("value at -a,-b");
-        let fd_ab =
-            (&value_pp - &value_pm - &value_mp + &value_mm) / (4.0 * second_step * second_step);
-        assert_matrix_close("mixed a,b", &analytic.mixed, &fd_ab, 2.0e-5, 2.0e-7);
-
-        // These guards make the fixture discriminating: hard-coded zero first,
-        // diagonal-second, or mixed derivatives cannot satisfy the FD oracle.
-        for (label, derivative, finite_difference) in [
-            ("first a", &analytic.first_a, &fd_a),
-            ("first b", &analytic.first_b, &fd_b),
-            ("second diagonal a", &analytic_aa, &fd_aa),
-            ("mixed a,b", &analytic.mixed, &fd_ab),
-        ] {
-            assert!(
-                max_abs(derivative) > 1.0e-4 && max_abs(finite_difference) > 1.0e-4,
-                "{label} fixture must have a resolved nonzero signal; analytic={:.3e}, FD={:.3e}",
-                max_abs(derivative),
-                max_abs(finite_difference),
-            );
+        let step = 1.0e-5;
+        let first = (value_at(step) - value_at(-step)) / (2.0 * step);
+        assert_matrix_close("first", &analytic.first, &first, 2.0e-7, 2.0e-10);
+        let step = 2.0e-4;
+        let second = (value_at(step) - &value * 2.0 + value_at(-step)) / (step * step);
+        assert_matrix_close("second", &analytic.second, &second, 2.0e-5, 2.0e-7);
+        // A derivative hard-coded to zero cannot pass.
+        for (label, derivative) in [("first", &first), ("second", &second)] {
+            assert!(max_abs(derivative) > 1.0e-4, "the {label} derivative is not resolved here");
         }
     }
 

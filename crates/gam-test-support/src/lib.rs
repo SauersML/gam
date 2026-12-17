@@ -9,10 +9,13 @@
 pub mod calibration;
 pub mod cli_harness;
 pub mod fd_derivative;
+pub mod log_capture;
 pub mod reference;
+pub mod rng;
 pub mod synthetic;
 
 pub use fd_derivative::FdDerivativeJudgement;
+pub use log_capture::{LogCapture, capture_logs};
 
 // `no_densify_design` (and the operator-backed fixture behind it) is a
 // linear-algebra fixture; it lives in `gam-linalg-test-support`, the dev-only
@@ -25,7 +28,7 @@ pub use gam_linalg_test_support::{
 
 // The stderr backend for production's `log::debug!` diagnostics is `log` in,
 // stderr out — it owns no model-layer type, so by the rule above it lives in
-// `gam-runtime` (which already owns `span`/`process_monitor`/`loop_progress` and
+// `gam-runtime` (which already owns `span`/`loop_progress` and
 // already depends on `log`) and is re-exported here. Without a backend installed
 // the `log` facade DROPS every record, which is why the BMS intercept counters,
 // the GL-ladder histogram and the certificate-bound discriminator have all been

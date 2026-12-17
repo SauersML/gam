@@ -157,9 +157,6 @@ fn penalized_location_spec(x: &Array1<f64>, age_exit: &Array1<f64>) -> SurvivalL
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     }
 }

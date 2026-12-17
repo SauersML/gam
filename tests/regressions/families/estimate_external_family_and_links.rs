@@ -4,8 +4,8 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
 
 fn base_opts() -> FitOptions {
+    gam::init_parallelism();
     FitOptions {
-        compute_inference: true,
         max_iter: 40,
         nullspace_dims: vec![0],
         ..FitOptions::default()

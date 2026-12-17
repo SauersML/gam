@@ -19,14 +19,11 @@ mod joint_unpenalized_dim_tests {
         ActivePenalty {
             matrix,
             nullity,
-            null_eigenvectors: None,
-            op: None,
             info: ActivePenaltyInfo {
                 source,
                 original_index,
                 effective_rank,
                 normalization_scale: 1.0,
-                kronecker_factors: None,
                 structural_null_frame: None,
                 // This fixture builds a penalty from a matrix, so it has no
                 // factor to carry and the readers take their Gram path.
@@ -182,14 +179,12 @@ mod spatial_psi_bound_coordinate_tests {
                         length_scale: crate::basis::MaternLengthScale::fixed(1.0),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },
                     input_scale: Some(input_scale),
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -245,14 +240,12 @@ mod spatial_psi_bound_coordinate_tests {
                             length_scale: crate::basis::MaternLengthScale::fixed(length_scale),
                             nu: MaternNu::FiveHalves,
                             include_intercept: false,
-                            double_penalty: true,
                             identifiability: MaternIdentifiability::CenterSumToZero,
                             aniso_log_scales: None,
                         },
                         input_scale: Some(input_scale),
                     },
                     shape: ShapeConstraint::None.into(),
-                    joint_null_rotation: None,
                 }],
                 level: Default::default(),
             };
@@ -347,6 +340,21 @@ mod tensor_function_space_runtime_tests {
         }
     }
 
+    /// `M` of the penalty `S ⊗ M` (`M ⊗ S` for the second margin), where `S` is the unit-norm
+    /// roughness of margin `dim` and both margins have the same number of functions.
+    fn other_margin_factor(penalty: &Array2<f64>, dim: usize) -> Array2<f64> {
+        let p = penalty.nrows().isqrt();
+        assert_eq!(p * p, penalty.nrows());
+        let at = |own: usize, other: usize| if dim == 0 { own * p + other } else { other * p + own };
+        let mut own = Array2::from_shape_fn((p, p), |(i, j)| {
+            (0..p).map(|k| penalty[[at(i, k), at(j, k)]]).sum::<f64>()
+        });
+        own /= own.iter().map(|value| value * value).sum::<f64>().sqrt();
+        Array2::from_shape_fn((p, p), |(k, l)| {
+            own.indexed_iter().map(|((i, j), s)| s * penalty[[at(i, k), at(j, l)]]).sum()
+        })
+    }
+
     #[test]
     fn function_space_tensor_ridge_uses_exact_canonical_runtime() {
         let data = array![
@@ -395,18 +403,12 @@ mod tensor_function_space_runtime_tests {
                 if *part_dim != dim {
                     continue;
                 }
-                let factors = penalty
-                    .info
-                    .kronecker_factors
-                    .as_ref()
-                    .expect("a tensor margin part keeps its Kronecker factors");
-                assert_eq!(factors.len(), 2);
                 let through_range = match range_margins.as_slice() {
                     [] => false,
                     [other] if *other == 1 - dim => true,
                     other => panic!("margin {dim} part through unexpected margins {other:?}"),
                 };
-                let previous = parts.insert(through_range, factors[1 - dim].clone());
+                let previous = parts.insert(through_range, other_margin_factor(&penalty.matrix, dim));
                 assert!(previous.is_none(), "margin {dim} repeats a part");
             }
             let null_mass = parts.get(&false).expect("null-function part");
@@ -417,7 +419,8 @@ mod tensor_function_space_runtime_tests {
             // from eigendecompositions of `G`, whose backward error is
             // `p·ε·‖G‖₂` (the spectrum band) and whose forward error in `G⁻¹`
             // carries `κ(G)`; a quadratic form against `1` multiplies by
-            // `‖1‖² = p`, and summing the `p²` entries adds `γ_{2p²}`.
+            // `‖1‖² = p`, and summing the `p²` entries adds `γ_{2p²}`, as does
+            // reading `G` back from the product.
             let (gram_evals, _) = {
                 use gam_linalg::faer_ndarray::FaerEigh;
                 gram.eigh(faer::Side::Lower).expect("other-margin Gram spectrum")
@@ -428,7 +431,7 @@ mod tensor_function_space_runtime_tests {
             let spectrum_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(
                 gram_evals.as_slice().expect("contiguous spectrum"),
             );
-            let tol = gam_linalg::roundoff::accumulation_growth(2 * gram.len())
+            let tol = gam_linalg::roundoff::accumulation_growth(4 * gram.len())
                 + (largest / smallest) * gram.nrows() as f64 * spectrum_band;
             assert!(
                 (gram.sum() - 1.0).abs() <= tol,
@@ -645,151 +648,9 @@ mod tensor_function_space_runtime_tests {
 }
 
 #[cfg(test)]
-mod random_effect_signed_zero_tests {
-    use super::{RandomEffectTermSpec, build_random_effect_block};
-    use ndarray::array;
-
-    fn spec() -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: "g".to_string(),
-            feature_col: 0,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }
-    }
-
-    #[test]
-    fn signed_zero_rows_share_one_group() {
-        // A column mixing +0.0 and -0.0 for the physically same group must
-        // intern as ONE level, and every row (either spelling) must resolve to
-        // that single group column — the #2145 fit-side regression.
-        let data = array![[-0.0_f64], [0.0], [1.0], [-0.0], [1.0]];
-        let block = build_random_effect_block(data.view(), &spec()).unwrap();
-        assert_eq!(
-            block.num_groups, 2,
-            "0.0/-0.0 must not split into two groups"
-        );
-        // Rows 0,1,3 are the same group; rows 2,4 the other.
-        assert_eq!(block.group_ids[0], block.group_ids[1]);
-        assert_eq!(block.group_ids[0], block.group_ids[3]);
-        assert_eq!(block.group_ids[2], block.group_ids[4]);
-        assert_ne!(block.group_ids[0], block.group_ids[2]);
-    }
-
-    #[test]
-    fn frozen_positive_zero_matches_negative_zero_row() {
-        // A model frozen on +0.0 must resolve a -0.0 prediction row to the same
-        // column — the #2145 predict-side regression that dropped the effect.
-        let mut s = spec();
-        s.frozen_levels = Some(vec![0.0_f64.to_bits(), 1.0_f64.to_bits()]);
-        let data = array![[-0.0_f64], [1.0]];
-        let block = build_random_effect_block(data.view(), &s).unwrap();
-        assert_eq!(
-            block.group_ids[0],
-            Some(0),
-            "-0.0 must match the +0.0 column"
-        );
-        assert_eq!(block.group_ids[1], Some(1));
-    }
-
-    #[test]
-    fn frozen_negative_zero_matches_positive_zero_row() {
-        // The symmetric direction: a legacy model interned on -0.0 (pre-fix)
-        // must still resolve a +0.0 prediction row after canonicalization.
-        let mut s = spec();
-        s.frozen_levels = Some(vec![(-0.0_f64).to_bits(), 1.0_f64.to_bits()]);
-        let data = array![[0.0_f64], [1.0]];
-        let block = build_random_effect_block(data.view(), &s).unwrap();
-        assert_eq!(
-            block.group_ids[0],
-            Some(0),
-            "+0.0 must match the -0.0 column"
-        );
-    }
-
-    // ---- #2137: fixed factor (`factor(g)`) strict-unseen enforcement --------
-
-    fn fixed_factor_spec() -> RandomEffectTermSpec {
-        // A numeric-coded `factor(year)`: full one-hot,
-        // FIXED (`lenient_unseen=false`), vocabulary pinned at fit.
-        let mut s = spec();
-        s.name = "year".to_string();
-        s.lenient_unseen = false;
-        s
-    }
-
-    #[test]
-    fn fixed_factor_rejects_unseen_numeric_level_at_predict() {
-        // The numeric-coded `factor(year)` gap (#2137): the column reaches the
-        // operator as plain numbers (no categorical schema to pre-filter it), so
-        // the operator that owns the frozen vocabulary must reject an unseen
-        // code rather than encode an all-zero (centering-point) row.
-        let mut s = fixed_factor_spec();
-        s.frozen_levels = Some(vec![2000.0_f64.to_bits(), 2001.0_f64.to_bits()]);
-        let data = array![[2000.0_f64], [1999.0]];
-        let err = build_random_effect_block(data.view(), &s)
-            .expect_err("an unseen fixed-factor level must be rejected");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("unseen level"),
-            "message must name the defect: {msg}"
-        );
-        assert!(
-            msg.contains("1999"),
-            "message must name the integer level (not 1999.0): {msg}"
-        );
-        assert!(msg.contains("year"), "message must name the column: {msg}");
-    }
-
-    #[test]
-    fn fixed_factor_accepts_seen_numeric_levels_at_predict() {
-        // Control: every seen level still resolves; strictness rejects only the
-        // genuinely out-of-vocabulary code.
-        let mut s = fixed_factor_spec();
-        s.frozen_levels = Some(vec![2000.0_f64.to_bits(), 2001.0_f64.to_bits()]);
-        let data = array![[2001.0_f64], [2000.0]];
-        let block = build_random_effect_block(data.view(), &s).unwrap();
-        assert_eq!(block.group_ids[0], Some(1));
-        assert_eq!(block.group_ids[1], Some(0));
-    }
-
-    #[test]
-    fn fixed_factor_at_fit_time_derives_vocabulary_and_never_false_rejects() {
-        // At FIT (`frozen_levels=None`) the vocabulary is derived from this very
-        // data, so no row is unseen — the strict guard must not fire even though
-        // the factor is strict.
-        let mut s = fixed_factor_spec();
-        s.frozen_levels = None;
-        let data = array![[2000.0_f64], [2001.0], [2002.0], [2000.0]];
-        let block = build_random_effect_block(data.view(), &s)
-            .expect("fit-time build must not reject its own levels");
-        assert_eq!(block.num_groups, 3);
-    }
-
-    #[test]
-    fn random_effect_still_tolerates_unseen_numeric_level() {
-        // Non-regression: a lenient random effect (`group`/`re`/`s(bs="re")`)
-        // encodes an unseen level as an all-zero (population-mean) row, NOT a
-        // rejection — the held-out-group contract (#2102) is unchanged.
-        let mut s = spec(); // lenient_unseen = true
-        s.frozen_levels = Some(vec![2000.0_f64.to_bits(), 2001.0_f64.to_bits()]);
-        let data = array![[2000.0_f64], [1999.0]];
-        let block = build_random_effect_block(data.view(), &s)
-            .expect("a random effect tolerates unseen levels");
-        assert_eq!(block.group_ids[0], Some(0));
-        assert_eq!(
-            block.group_ids[1], None,
-            "unseen level → population mean, not a reject"
-        );
-    }
-}
-
-#[cfg(test)]
 mod pca_function_mass_tests {
-    use super::{PenaltySource, build_pca_smooth_basis, parse_f64_2d_npy_header};
+    use super::{PenaltySource, build_pca_smooth_basis};
     use ndarray::{Array1, Array2, array};
-    use std::io::Write;
-    use std::path::PathBuf;
 
     fn quadratic_form(matrix: &Array2<f64>, coefficients: &Array1<f64>) -> f64 {
         coefficients.dot(&matrix.dot(coefficients))
@@ -803,80 +664,11 @@ mod pca_function_mass_tests {
         );
     }
 
-    fn write_f64_npy(scores: &Array2<f64>) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "gam_terms_pca_function_mass_{}.npy",
-            std::process::id()
-        ));
-        let mut header = format!(
-            "{{'descr': '<f8', 'fortran_order': False, 'shape': ({}, {}), }}",
-            scores.nrows(),
-            scores.ncols()
-        );
-        while (10 + header.len() + 1) % 16 != 0 {
-            header.push(' ');
-        }
-        header.push('\n');
-        let header_len = u16::try_from(header.len()).expect("test .npy header fits u16");
-
-        let mut file = std::fs::File::create(&path).expect("create test .npy");
-        file.write_all(b"\x93NUMPY").expect("write .npy magic");
-        file.write_all(&[1, 0]).expect("write .npy version");
-        file.write_all(&header_len.to_le_bytes())
-            .expect("write .npy header length");
-        file.write_all(header.as_bytes())
-            .expect("write .npy header");
-        for &value in scores {
-            file.write_all(&value.to_le_bytes())
-                .expect("write .npy score");
-        }
-        path
-    }
-
-    fn npy_v1_bytes(mut header: String) -> Vec<u8> {
-        while (10 + header.len() + 1) % 16 != 0 {
-            header.push(' ');
-        }
-        header.push('\n');
-        let header_len = u16::try_from(header.len()).expect("test header fits v1");
-        let mut bytes = b"\x93NUMPY".to_vec();
-        bytes.extend_from_slice(&[1, 0]);
-        bytes.extend_from_slice(&header_len.to_le_bytes());
-        bytes.extend_from_slice(header.as_bytes());
-        bytes
-    }
-
-    #[test]
-    fn npy_header_parser_uses_exact_ast_fields_2293() {
-        let path = PathBuf::from("scores.npy");
-        let bytes = npy_v1_bytes(
-            "{'shape':(3, 2), 'note':'True', 'descr':'<f8', 'fortran_order':False,}".to_string(),
-        );
-        let (offset, rows, cols) =
-            parse_f64_2d_npy_header(&bytes, &path).expect("valid reordered header");
-        assert_eq!((rows, cols), (3, 2));
-        assert_eq!(offset, bytes.len());
-
-        for header in [
-            "{'descr':'<f8','fortran_order':True,'shape':(3,2),}",
-            "{'descr':'>f8','fortran_order':False,'shape':(3,2),}",
-            "{'descr':'<f8','shape':(3,2),}",
-            "{'descr':'<f8','fortran_order':'False','shape':(3,2),}",
-            "{'descr':'<f8','fortran_order':False,'shape':(6,),}",
-        ] {
-            let invalid = npy_v1_bytes(header.to_string());
-            assert!(
-                parse_f64_2d_npy_header(&invalid, &path).is_err(),
-                "{header}"
-            );
-        }
-    }
-
     #[test]
     fn pca_penalty_quadratic_equals_empirical_fitted_function_norm() {
         let data = array![[1.0, 2.0], [-1.0, 0.5], [2.0, -0.5], [0.25, -1.5]];
         let basis = array![[1.0, 0.5], [-0.25, 2.0]];
-        let built = build_pca_smooth_basis(data.view(), &[0, 1], &basis, false, None, None, 2)
+        let built = build_pca_smooth_basis(data.view(), &[0, 1], &basis, false, None, true)
             .expect("full-rank PCA basis");
         let coefficients = array![0.7, -1.2];
         let design = built.design.to_dense();
@@ -902,10 +694,10 @@ mod pca_function_mass_tests {
         // transform * transformed_coefficients == base_coefficients.
         let transformed_coefficients = array![1.5, -4.4];
 
-        let base = build_pca_smooth_basis(scores.view(), &[0, 1], &identity, false, None, None, 2)
+        let base = build_pca_smooth_basis(scores.view(), &[0, 1], &identity, false, None, true)
             .expect("base PCA chart");
         let transformed =
-            build_pca_smooth_basis(scores.view(), &[0, 1], &transform, false, None, None, 2)
+            build_pca_smooth_basis(scores.view(), &[0, 1], &transform, false, None, true)
                 .expect("reparameterized PCA chart");
 
         let fitted_base = base.design.to_dense().dot(&base_coefficients);
@@ -931,8 +723,7 @@ mod pca_function_mass_tests {
             &Array2::<f64>::eye(2),
             false,
             None,
-            None,
-            2,
+            true,
         );
         let err = result.err().expect("zero score column must be rejected");
         let message = err.to_string();
@@ -969,7 +760,7 @@ mod pca_function_mass_tests {
             let data = Array2::from_shape_fn((rows, 2), |_| uniform());
             for (label, basis) in [("duplicated", &duplicated), ("summed", &summed)] {
                 let result =
-                    build_pca_smooth_basis(data.view(), &[0, 1], basis, false, None, None, 16);
+                    build_pca_smooth_basis(data.view(), &[0, 1], basis, false, None, true);
                 let err = result.err().unwrap_or_else(|| {
                     panic!("{label} component in dataset {dataset} must be rejected")
                 });
@@ -979,50 +770,6 @@ mod pca_function_mass_tests {
                     "{label} dataset {dataset}: unexpected error: {message}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn lazy_and_dense_pca_function_mass_penalties_match() {
-        let scores = array![[1.0, 2.0], [-1.0, 0.5], [2.0, -0.5], [0.25, -1.5]];
-        let path = write_f64_npy(&scores);
-        let dense = build_pca_smooth_basis(
-            scores.view(),
-            &[0, 1],
-            &Array2::<f64>::eye(2),
-            false,
-            None,
-            None,
-            2,
-        )
-        .expect("dense PCA basis");
-        let lazy_data = Array2::<f64>::zeros((scores.nrows(), 0));
-        let lazy = build_pca_smooth_basis(
-            lazy_data.view(),
-            &[],
-            &Array2::<f64>::zeros((0, scores.ncols())),
-            false,
-            None,
-            Some(&path),
-            2,
-        )
-        .expect("lazy PCA basis");
-        std::fs::remove_file(&path).expect("remove test .npy");
-
-        for (&left, &right) in dense.active_penalties[0]
-            .matrix
-            .iter()
-            .zip(lazy.active_penalties[0].matrix.iter())
-        {
-            assert_close(left, right);
-        }
-        for (&left, &right) in dense
-            .design
-            .to_dense()
-            .iter()
-            .zip(lazy.design.to_dense().iter())
-        {
-            assert_close(left, right);
         }
     }
 }
@@ -1070,12 +817,11 @@ mod factor_smooth_null_component_tests {
 
     fn build(flavour: FactorSmoothFlavour, n_levels: usize) -> LocalSmoothTermBuild {
         let spec = FactorSmoothSpec {
-            continuous_cols: vec![0],
+            feature_col: 0,
             group_col: 1,
             marginal: marginal(),
             flavour,
             group_frozen_levels: None,
-            frozen_global_orthogonality: None,
             adaptive: false,
         };
         build_factor_smooth(
@@ -1083,6 +829,7 @@ mod factor_smooth_null_component_tests {
             &spec,
             "null_components",
             &mut BasisWorkspace::new(),
+            true,
         )
         .expect("build factor smooth")
     }
@@ -1132,7 +879,7 @@ mod factor_smooth_null_component_tests {
 
     #[test]
     fn fs_null_penalties_charge_the_constant_and_the_centred_line_separately() {
-        let built = build(FactorSmoothFlavour::Fs {}, 2);
+        let built = build(FactorSmoothFlavour::Fs, 2);
         let p = knots().len() - DEGREE - 1;
         let nulls: Vec<Array2<f64>> = built.active_penalties[1..]
             .iter()
@@ -1289,18 +1036,6 @@ mod factor_smooth_null_component_tests {
         assert!((parts[0][[0, 0]] - 1.0).abs() <= 1e-12);
         assert!((parts[1][[1, 1]] - 1.0).abs() <= 1e-12 && (parts[1][[2, 2]] - 1.0).abs() <= 1e-12);
     }
-
-    /// The cubic-regression slope energy is exact on the functions it can
-    /// represent: zero on the constant and `b − a` on `f(x) = x`, whose value
-    /// coefficients are the knots themselves.
-    #[test]
-    fn cubic_regression_slope_energy_is_exact_on_linear_functions() {
-        let cr_knots = Array1::from(vec![-0.4, 0.1, 0.35, 1.2, 2.0]);
-        let d = crate::basis::cubic_regression_slope_energy(&cr_knots).expect("D1");
-        let ones = Array1::<f64>::ones(cr_knots.len());
-        assert!(charge(&d, &ones).abs() <= 1e-12);
-        assert!((charge(&d, &cr_knots) - 2.4).abs() <= 1e-12);
-    }
 }
 
 #[cfg(test)]
@@ -1323,26 +1058,21 @@ mod factor_smooth_heldout_group_tests {
         }
     }
 
-    fn factor_smooth_term(
-        flavour: FactorSmoothFlavour,
-        frozen: Option<Vec<u64>>,
-    ) -> SmoothTermSpec {
+    fn factor_smooth_term(frozen: Option<Vec<u64>>) -> SmoothTermSpec {
         SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "fs_heldout".to_string(),
             basis: SmoothBasisSpec::FactorSmooth {
                 spec: FactorSmoothSpec {
-                    continuous_cols: vec![0],
+                    feature_col: 0,
                     group_col: 1,
                     marginal: pinned_marginal(),
-                    flavour,
+                    flavour: FactorSmoothFlavour::Fs,
                     group_frozen_levels: frozen,
-                    frozen_global_orthogonality: None,
                     adaptive: false,
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }
     }
 
@@ -1352,43 +1082,13 @@ mod factor_smooth_heldout_group_tests {
         FROZEN_01.iter().map(|v| v.to_bits()).collect()
     }
 
-    /// #2365: in the frozen (predict/replay) context, a `bs="re"` row whose
-    /// group is outside the training vocabulary must build with an all-zero
-    /// row — zero fitted deviation, population prediction — instead of
-    /// erroring before the random-effect operator can apply its held-out-group
-    /// contract.
-    #[test]
-    fn re_heldout_group_row_is_zero_deviation() {
-        let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
-        let term = factor_smooth_term(FactorSmoothFlavour::Re, Some(frozen_bits()));
-        let mut workspace = BasisWorkspace::default();
-        let build = build_single_local_smooth_term(data.view(), &term, &mut workspace)
-            .expect("a held-out group must not fail the bs=\"re\" design build");
-        let dense = build
-            .design
-            .try_to_dense_by_chunks("heldout test")
-            .expect("dense");
-        assert!(
-            dense.row(2).iter().all(|&v| v == 0.0),
-            "unseen-group row must carry zero deviation across every group block, got {:?}",
-            dense.row(2)
-        );
-        assert!(
-            dense.row(0).iter().any(|&v| v != 0.0) && dense.row(1).iter().any(|&v| v != 0.0),
-            "in-vocabulary rows must still populate their group blocks"
-        );
-    }
-
     /// The `fs` flavour estimates a per-level deviation FUNCTION — an unseen
     /// level has no zero-deviation population fallback — so the frozen-context
     /// build must stay strict (#2102/#2137 must not regress through #2365).
     #[test]
     fn fs_heldout_group_stays_strict() {
         let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
-        let term = factor_smooth_term(
-            FactorSmoothFlavour::Fs {},
-            Some(frozen_bits()),
-        );
+        let term = factor_smooth_term(Some(frozen_bits()));
         let mut workspace = BasisWorkspace::default();
         let err = match build_single_local_smooth_term(data.view(), &term, &mut workspace) {
             Ok(_) => panic!("fs must reject an unseen grouping level"),
@@ -1402,17 +1102,38 @@ mod factor_smooth_heldout_group_tests {
 }
 
 #[cfg(test)]
-mod linear_term_contract_tests {
-    use super::LinearTermSpec;
+mod linear_term_input_tests {
+    use super::*;
 
     #[test]
-    fn missing_linear_double_penalty_deserializes_to_unpenalized_mle() {
-        let term: LinearTermSpec = serde_json::from_str(r#"{"name":"x","feature_col":0}"#)
-            .expect("minimal saved linear term");
-        assert!(
-            !term.double_penalty,
-            "descriptor and formula defaults must both preserve parametric MLE semantics"
-        );
+    fn a_missing_value_in_any_column_of_a_parametric_term_is_refused() {
+        let spec = TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x".to_string(),
+                feature_cols: vec![0],
+                double_penalty: false,
+                coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
+                coefficient_min: None,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: vec![RandomEffectTermSpec {
+                numeric_cols: vec![1],
+                ..RandomEffectTermSpec::of_factor("z:g", 2, false)
+            }],
+            smooth_terms: Vec::new(),
+            level: Default::default(),
+        };
+        let complete = Array2::<f64>::ones((4, 3));
+        validate_term_collection_finite_inputs(complete.view(), &spec).expect("complete data");
+        for col in 0..3 {
+            let mut data = complete.clone();
+            data[[2, col]] = f64::NAN;
+            let refusal = validate_term_collection_finite_inputs(data.view(), &spec)
+                .expect_err("a missing value")
+                .to_string();
+            assert!(refusal.contains(&format!("feature column {col} row 2")), "got: {refusal}");
+        }
     }
 }
 
@@ -1434,27 +1155,12 @@ mod frozen_factor_level_collection_tests {
         }
     }
 
-    fn linear_gate(name: &str, col: usize, value: f64) -> LinearTermSpec {
-        LinearTermSpec {
-            name: name.to_string(),
-            feature_col: col,
-            feature_cols: Vec::new(),
-            categorical_levels: vec![(col, value.to_bits())],
-            double_penalty: false,
-            coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-            coefficient_min: None,
-            coefficient_max: None,
-            frozen_function_mass: None,
-        }
-    }
-
     fn smooth(name: &str, basis: SmoothBasisSpec) -> SmoothTermSpec {
         SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: name.to_string(),
             basis,
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }
     }
 
@@ -1476,12 +1182,7 @@ mod frozen_factor_level_collection_tests {
     fn categorical_main_effect_is_collected_outside_the_smooth_tree() {
         let spec = TermCollectionSpec {
             linear_terms: Vec::new(),
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "g".to_string(),
-                feature_col: 1,
-                frozen_levels: Some(vec![2.0_f64.to_bits(), 1.0_f64.to_bits()]),
-                lenient_unseen: false,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("g", 1, false).with_levels(&[2.0, 1.0])],
             smooth_terms: vec![smooth(
                 "s(x)",
                 SmoothBasisSpec::BSpline1D {
@@ -1505,62 +1206,50 @@ mod frozen_factor_level_collection_tests {
     /// contributes to the same canonical union, including factors nested under
     /// multiple smooth wrappers.  Numeric wrappers/coordinates remain absent.
     #[test]
-    fn collector_unifies_linear_random_effect_and_nested_smooth_factor_carriers() {
+    fn collector_unifies_interaction_main_effect_and_nested_smooth_factor_carriers() {
         let nested = SmoothBasisSpec::ByVariable {
             by_col: 2,
-            kind: BySmoothKind::Level {
-                level_bits: 3.0_f64.to_bits(),
-            },
             by: ByVariableSpec::Level {
                 value_bits: 3.0_f64.to_bits(),
                 label: "three".to_string(),
             },
-            inner: Box::new(SmoothBasisSpec::FactorSumToZero {
-                by_col: 3,
-                levels: vec![5.0_f64.to_bits(), 4.0_f64.to_bits()],
-                frozen_global_orthogonality: None,
-                inner: Box::new(SmoothBasisSpec::BySmooth {
-                    by_kind: ByVarKind::Factor {
-                        feature_col: 4,
-                        ordered: false,
-                        frozen_levels: Some(vec![7.0_f64.to_bits(), 6.0_f64.to_bits()]),
-                    },
-                    smooth: Box::new(SmoothBasisSpec::FactorSmooth {
-                        spec: FactorSmoothSpec {
-                            continuous_cols: vec![8],
-                            group_col: 5,
-                            marginal: marginal(),
-                            flavour: FactorSmoothFlavour::Fs {},
-                            group_frozen_levels: Some(vec![9.0_f64.to_bits(), 8.0_f64.to_bits()]),
-                            frozen_global_orthogonality: None,
-                            adaptive: false,
-                        },
-                    }),
-                }),
+            inner: Box::new(SmoothBasisSpec::FactorSmooth {
+                spec: FactorSmoothSpec {
+                    feature_col: 8,
+                    group_col: 3,
+                    marginal: marginal(),
+                    flavour: FactorSmoothFlavour::Sz,
+                    group_frozen_levels: Some(vec![5.0_f64.to_bits(), 4.0_f64.to_bits()]),
+                    adaptive: false,
+                },
             }),
         };
         let numeric_wrappers = SmoothBasisSpec::ByVariable {
             by_col: 10,
-            kind: BySmoothKind::Numeric,
             by: ByVariableSpec::Numeric,
-            inner: Box::new(SmoothBasisSpec::BySmooth {
-                by_kind: ByVarKind::Numeric { feature_col: 11 },
-                smooth: Box::new(SmoothBasisSpec::BSpline1D {
-                    feature_col: 12,
-                    spec: marginal(),
-                }),
+            inner: Box::new(SmoothBasisSpec::BSpline1D {
+                feature_col: 12,
+                spec: marginal(),
             }),
         };
         let spec = TermCollectionSpec {
-            // The two signed-zero spellings are the same gate under the design
-            // contract and must collapse to one representative level.
-            linear_terms: vec![linear_gate("zero+", 0, 0.0), linear_gate("zero-", 0, -0.0)],
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "main".to_string(),
-                feature_col: 1,
-                frozen_levels: Some(vec![2.0_f64.to_bits(), 1.0_f64.to_bits()]),
-                lenient_unseen: false,
-            }],
+            linear_terms: Vec::new(),
+            random_effect_terms: vec![
+                RandomEffectTermSpec::of_factor("main", 1, false).with_levels(&[2.0, 1.0]),
+                // Both spellings of zero are the same level of the design.
+                RandomEffectTermSpec {
+                    factor_cols: vec![0, 1],
+                    frozen: Some(FrozenCells {
+                        cells: vec![
+                            vec![0.0_f64.to_bits(), 1.0_f64.to_bits()],
+                            vec![(-0.0_f64).to_bits(), 2.0_f64.to_bits()],
+                        ],
+                        center: 0.0,
+                        function_mass: 1.0,
+                    }),
+                    ..RandomEffectTermSpec::of_factor("cells", 0, false)
+                },
+            ],
             smooth_terms: vec![
                 smooth("nested", nested),
                 smooth("numeric", numeric_wrappers),
@@ -1573,141 +1262,17 @@ mod frozen_factor_level_collection_tests {
         assert_eq!(levels.get(&1), Some(&canonical_levels(&[1.0, 2.0])));
         assert_eq!(levels.get(&2), Some(&canonical_levels(&[3.0])));
         assert_eq!(levels.get(&3), Some(&canonical_levels(&[4.0, 5.0])));
-        assert_eq!(levels.get(&4), Some(&canonical_levels(&[6.0, 7.0])));
-        assert_eq!(levels.get(&5), Some(&canonical_levels(&[8.0, 9.0])));
         assert_eq!(
             levels.len(),
-            6,
+            4,
             "only categorical carriers belong in the map"
         );
-        for numeric_col in [8, 10, 11, 12] {
+        for numeric_col in [8, 10, 12] {
             assert!(
                 !levels.contains_key(&numeric_col),
                 "numeric feature column {numeric_col} was misclassified as categorical"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod declared_joint_unpenalized_dim_tests {
-    use super::{
-        ActivePenalty, ActivePenaltyInfo, PenaltySource, declared_joint_unpenalized_dim,
-        joint_unpenalized_dim,
-    };
-    use ndarray::{Array2, array};
-
-    fn active_penalty(matrix: Array2<f64>, frame: Option<Array2<f64>>) -> ActivePenalty {
-        ActivePenalty {
-            matrix,
-            nullity: 0,
-            null_eigenvectors: None,
-            op: None,
-            info: ActivePenaltyInfo {
-                source: PenaltySource::Primary,
-                original_index: 0,
-                effective_rank: 0,
-                normalization_scale: 1.0,
-                kronecker_factors: None,
-                structural_null_frame: frame,
-                energy_factor: None,
-            },
-        }
-    }
-
-    /// The conditioning-ridge shape the Duchon builder ships, reduced to
-    /// arithmetic: a block whose third direction carries `√ε` relative to its
-    /// largest eigenvalue, which is what
-    /// `DUCHON_AFFINE_NATIVE_RIDGE_REL = 1.4901161193847656e-8` puts on the
-    /// affine slope columns so they stay in the effective null space while
-    /// remaining structurally non-zero.
-    fn conditioned_affine_penalty() -> Array2<f64> {
-        array![
-            [1.0, 0.0, 0.0],
-            [0.0, 0.5, 0.0],
-            [0.0, 0.0, f64::EPSILON.sqrt()],
-        ]
-    }
-
-    /// The declared frame for that block: the one direction the builder placed
-    /// the ridge on, as an orthonormal 3×1 basis.
-    fn affine_frame() -> Array2<f64> {
-        array![[0.0], [0.0], [1.0]]
-    }
-
-    /// Negative control, and the reason the declaration is needed: `√ε` is
-    /// seven orders above the spectrum's own rounding band, so the measurement
-    /// resolves the conditioned direction as penalized and reports a joint null
-    /// dimension of zero. Both readings agree here because there is nothing
-    /// declared to disagree with.
-    #[test]
-    fn an_undeclared_conditioning_ridge_reads_as_penalized_by_both_1561() {
-        let penalties = [active_penalty(conditioned_affine_penalty(), None)];
-        assert_eq!(joint_unpenalized_dim(3, &penalties), 0);
-        assert_eq!(declared_joint_unpenalized_dim(3, &penalties), 0);
-    }
-
-    /// gam#1561: with the frame declared, the same block reports the direction
-    /// as unpenalized. This is the number a term's EDF is then held above.
-    #[test]
-    fn a_declared_frame_is_read_where_the_spectrum_resolves_the_direction_1561() {
-        let penalties = [active_penalty(
-            conditioned_affine_penalty(),
-            Some(affine_frame()),
-        )];
-        assert_eq!(joint_unpenalized_dim(3, &penalties), 0);
-        assert_eq!(declared_joint_unpenalized_dim(3, &penalties), 1);
-    }
-
-    /// A frame with a different row count describes another block's
-    /// coordinates. Rotating it into this chart would be inventing a transform
-    /// nobody carried, so that penalty falls through to its measurement.
-    #[test]
-    fn a_frame_from_another_chart_is_not_used_1561() {
-        let penalties = [active_penalty(
-            conditioned_affine_penalty(),
-            Some(array![[0.0], [1.0]]),
-        )];
-        assert_eq!(declared_joint_unpenalized_dim(3, &penalties), 0);
-    }
-
-    /// With nothing declared the projector route answers exactly what the
-    /// penalty-sum route answers, on both shapes `joint_unpenalized_dim`'s own
-    /// tests pin: one penalty leaving two coordinates alone, and the #1360
-    /// complementary pair whose per-penalty null spaces are disjoint.
-    #[test]
-    fn the_projector_route_agrees_with_the_penalty_sum_where_nothing_is_declared() {
-        let single = [active_penalty(
-            array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 5.0]],
-            None,
-        )];
-        assert_eq!(declared_joint_unpenalized_dim(3, &single), 2);
-        assert_eq!(
-            declared_joint_unpenalized_dim(3, &single),
-            joint_unpenalized_dim(3, &single)
-        );
-
-        let complementary = [
-            active_penalty(
-                array![[0.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
-                None,
-            ),
-            active_penalty(
-                array![[4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                None,
-            ),
-        ];
-        assert_eq!(declared_joint_unpenalized_dim(3, &complementary), 0);
-        assert_eq!(
-            declared_joint_unpenalized_dim(3, &complementary),
-            joint_unpenalized_dim(3, &complementary)
-        );
-    }
-
-    #[test]
-    fn a_term_with_no_penalty_is_wholly_unpenalized() {
-        assert_eq!(declared_joint_unpenalized_dim(4, &[]), 4);
-        assert_eq!(declared_joint_unpenalized_dim(0, &[]), 0);
     }
 }
 
@@ -1731,8 +1296,17 @@ mod level_design_tests {
                 code => code as f64,
             });
             let row_levels = level_indices(codes.view(), &levels);
-            let helmert = orthonormal_helmert_contrasts(n_levels);
-            for contrasts in [Array2::eye(n_levels), helmert] {
+            // Column j sets level j + 1 against those before it.
+            let against = Array2::from_shape_fn((n_levels, n_levels - 1), |(level, j)| {
+                if level <= j {
+                    1.0
+                } else if level == j + 1 {
+                    -(level as f64)
+                } else {
+                    0.0
+                }
+            });
+            for contrasts in [Array2::eye(n_levels), against] {
                 let dense = Array2::from_shape_fn((n, p * contrasts.ncols()), |(i, column)| {
                     let level = i % (n_levels + 1);
                     if level == n_levels {

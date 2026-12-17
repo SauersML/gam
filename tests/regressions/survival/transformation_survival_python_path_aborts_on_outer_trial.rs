@@ -30,34 +30,9 @@
 //! entry the Python wrapper uses) on seed 0 — the seed the issue reports as a
 //! hard failure — and asserts (a) no abort and (b) covariate recovery.
 
-use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-
-use gam::utils::splitmix64;
-/// Deterministic, dependency-free PRNG (SplitMix64) for bit-reproducible data.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn next_uniform(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        (bits as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_uniform();
-        let u2 = self.next_uniform();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
+use crate::common::dataset;
+use gam::test_support::rng::TestRng;
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 
 #[test]
 fn transformation_survival_library_path_does_not_abort_on_outer_trial() {
@@ -72,20 +47,20 @@ fn transformation_survival_library_path_does_not_abort_on_outer_trial() {
     let n = 300usize;
     let beta_x_true = 0.8_f64;
     let shape_true = 0.4_f64.exp();
-    let mut rng = SplitMix64::new(0x0000_0000_0000_0000);
+    let mut rng = TestRng::new(0x0000_0000_0000_0000);
 
     let mut entry = Vec::with_capacity(n);
     let mut exit = Vec::with_capacity(n);
     let mut event = Vec::with_capacity(n);
     let mut x = Vec::with_capacity(n);
     for _ in 0..n {
-        let xi = rng.next_normal();
+        let xi = rng.normal();
         // PH: log Λ(t|x) = log Λ_0(t) + β_x·x  ⇒  scale_i = exp(-β_x·x/shape).
         let scale_i = (-(beta_x_true * xi) / shape_true).exp();
-        let u = rng.next_uniform();
+        let u = rng.unit();
         let event_time = scale_i * (-u.ln()).powf(1.0 / shape_true);
         // Independent right-censoring time (~35% censoring on this design).
-        let cens = 1.4_f64 * (-rng.next_uniform().ln());
+        let cens = 1.4_f64 * (-rng.unit().ln());
         let (obs, ev) = if event_time <= cens {
             (event_time, 1.0)
         } else {
@@ -102,23 +77,7 @@ fn transformation_survival_library_path_does_not_abort_on_outer_trial() {
         "sanity: design should be ordinary right-censored (events={n_events}/{n})"
     );
 
-    let headers = vec![
-        "entry".to_string(),
-        "exit".to_string(),
-        "event".to_string(),
-        "x".to_string(),
-    ];
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(vec![
-                entry[i].to_string(),
-                exit[i].to_string(),
-                event[i].to_string(),
-                x[i].to_string(),
-            ])
-        })
-        .collect();
-    let data = encode_recordswith_inferred_schema(headers, rows).expect("encode survival data");
+    let data = dataset(&[("entry", &entry), ("exit", &exit), ("event", &event), ("x", &x)]);
 
     // The general transformation (Royston-Parmar I-spline) baseline — the mode
     // that builds REML-selected time-smoothing blocks and therefore runs the

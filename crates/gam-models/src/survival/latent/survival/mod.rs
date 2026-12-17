@@ -21,7 +21,7 @@ use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, fit_custom_family_arming_on_evidence,
-    fit_custom_family_fixed_log_lambdas,
+    fit_custom_family_fixed_log_lambda_warm_start,
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
@@ -31,6 +31,7 @@ use crate::probability::{
 };
 use crate::quadrature::QuadratureContext;
 use crate::sigma_link::{exp_sigma_eta_for_sigma_scalar, exp_sigma_from_eta_scalar};
+use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
 use crate::survival::construction::SurvivalBaselineConfig;
 use crate::survival::latent::interval::{
     LatentFrailtyResolution, LatentIntervalModel, LatentIntervalRowView,
@@ -49,6 +50,7 @@ use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 // `value`/`compose_unary`/… now live on the shared `JetField` base (JetScalar: JetField);
 // the concrete `row_jet.base.value()` reads below need it in scope.
 use gam_math::nested_dual::JetField;
+use gam_solve::inference::alo::AloRowGeometry;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use smallvec::SmallVec;
@@ -358,6 +360,9 @@ pub struct LatentSurvivalFamily {
     pub weights: Array1<f64>,
     pub latent_sd_fixed: Option<f64>,
     pub hazard_loading: HazardLoading,
+    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
+    /// their likelihood is not conditioned on it.
+    pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub unloaded_hazard_exit: Array1<f64>,
@@ -395,6 +400,9 @@ pub(crate) struct LatentBinaryFamily {
     pub weights: Array1<f64>,
     pub latent_sd: f64,
     pub hazard_loading: HazardLoading,
+    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
+    /// their likelihood is not conditioned on it.
+    pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub x_time_entry: Array2<f64>,
@@ -672,6 +680,7 @@ pub(crate) fn fit_latent_survival_terms(
         weights: spec.weights.clone(),
         latent_sd_fixed: latent_sd,
         hazard_loading,
+        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
         unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
         unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
         unloaded_hazard_exit: spec.unloaded_hazard_exit.clone(),
@@ -765,36 +774,29 @@ pub(crate) fn fit_latent_survival_terms(
         // The surrogate reads interval rows at `L` only, so the (unused)
         // `q_right` channel cannot drift the fit; leaving the right design/mass
         // in place is harmless (no interval row remains to read it).
-        // Fixed-λ surrogate: no outer smoothing loop runs here, and the inner
-        // solve is convergence-gated inside `fit_custom_family_fixed_log_lambdas`,
-        // so the assembled surrogate fit is (vacuously) outer-converged.
-        let warm_fit = fit_custom_family_fixed_log_lambdas(&warm_family, &blocks, options, None)
-            .map_err(|surrogate_error| {
-                // The surrogate's solver error, carried whole (#2937).
-                FitFailure::from(surrogate_error).context(format!(
-                    "latent interval warm start: the {surrogate_name} surrogate fit failed \
-                     (so the interval fit cannot be safely warm-started; the surrogate has an \
-                     interior optimum and should converge — investigate the surrogate, not the \
-                     interval kernel)"
-                ))
-            })?;
-        let warm_beta_usable = warm_fit
-            .block_states
-            .iter()
-            .any(|s| s.beta.iter().all(|v| v.is_finite()) && s.beta.iter().any(|&v| v != 0.0));
-        if !warm_beta_usable {
+        // A start reads the surrogate's mode at the blocks' own log λ and nothing of its
+        // posterior.
+        let (warm_betas, converged, cycles) =
+            fit_custom_family_fixed_log_lambda_warm_start(&warm_family, &blocks, options).map_err(
+                |surrogate_error| {
+                    // The surrogate's solver error, carried whole (#2937).
+                    FitFailure::from(surrogate_error).context(format!(
+                        "latent interval warm start: the {surrogate_name} surrogate fit failed \
+                         (so the interval fit cannot be safely warm-started; the surrogate has an \
+                         interior optimum and should converge — investigate the surrogate, not the \
+                         interval kernel)"
+                    ))
+                },
+            )?;
+        if !converged || warm_betas.iter().flatten().all(|&v| v == 0.0) {
             return Err(FitFailure::numerical(format!(
-                "latent interval warm start: the {surrogate_name} surrogate returned a \
-                 degenerate (non-finite or all-zero) β across every block; the warm start \
-                 cannot seed the interval fit. This indicates the surrogate's time-block \
-                 design is rank-deficient or the inner solve stalled at the seed — \
-                 investigate the surrogate before retrying the interval fit."
+                "latent interval warm start: the {surrogate_name} surrogate has no usable mode \
+                 after {cycles} cycles (converged: {converged}, otherwise every coefficient is \
+                 zero), so it cannot start the interval fit"
             )));
         }
-        for (block, state) in blocks.iter_mut().zip(warm_fit.block_states.iter()) {
-            if state.beta.iter().all(|v| v.is_finite()) {
-                block.initial_beta = Some(state.beta.clone());
-            }
+        for (block, beta) in blocks.iter_mut().zip(warm_betas) {
+            block.initial_beta = Some(beta);
         }
     }
     // The baseline chart is a set of family-owned outer coordinates selected
@@ -1207,6 +1209,7 @@ pub(crate) fn fit_latent_binary_terms(
         weights: spec.weights.clone(),
         latent_sd,
         hazard_loading,
+        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
         unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
         unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
         x_time_entry: time_prepared.design_entry.clone(),
@@ -2010,7 +2013,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
     let entry_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
         latent_survival_map_entry_direction(latent_survival_basis_direction(a))
     });
-    let denominator = if q_entry == f64::NEG_INFINITY {
+    let denominator = if row.mass_entry == 0.0 {
         // Entry at time zero truncates nothing.
         B::Jet::row_constant(0.0)
     } else {
@@ -3312,11 +3315,6 @@ where
 impl LatentSurvivalFamily {
     /// Assemble the per-row [`LatentSurvivalRow`] for `row_idx` from the family's
     /// unloaded-mass/hazard fields and the supplied per-row time quantiles.
-    ///
-    /// Shared by every per-row reduction (log-likelihood, gradient, Hessian,
-    /// directional third derivatives): each previously inlined an identical
-    /// `event_type` lookup followed by the same 12-argument
-    /// `build_latent_survival_row` call. Behavior is unchanged.
     fn build_row_at(
         &self,
         row_idx: usize,
@@ -3330,6 +3328,7 @@ impl LatentSurvivalFamily {
             row_idx,
             self.hazard_loading,
             event_type,
+            self.entry_at_origin[row_idx],
             q_entry,
             q_exit,
             qdot_exit,
@@ -3404,6 +3403,7 @@ fn build_latent_survival_row(
     row_index: usize,
     hazard_loading: HazardLoading,
     event_type: LatentSurvivalEventType,
+    entry_at_origin: bool,
     q_entry: f64,
     q_exit: f64,
     qdot_exit: f64,
@@ -3420,7 +3420,7 @@ fn build_latent_survival_row(
             ),
         });
     }
-    if q_exit < q_entry {
+    if !entry_at_origin && q_exit < q_entry {
         return Err(LatentSurvivalError::NumericalFailure {
             reason: format!(
                 "latent survival requires q_exit >= q_entry so cumulative mass is monotone, got q_entry={q_entry}, q_exit={q_exit}"
@@ -3447,7 +3447,9 @@ fn build_latent_survival_row(
             ),
         });
     }
-    let mass_entry = q_entry.exp();
+    // The time basis evaluates an entry at the origin at a small positive age, where a
+    // baseline of small shape has already gathered mass; `H(0) = 0` has none.
+    let mass_entry = if entry_at_origin { 0.0 } else { q_entry.exp() };
     let mass_exit = q_exit.exp();
     let row = match event_type {
         LatentSurvivalEventType::RightCensored => {
@@ -3751,6 +3753,7 @@ pub struct LatentSurvivalAloRowInput<'a> {
     pub hazard_loading: HazardLoading,
     pub event_code: u8,
     pub prior_weight: f64,
+    pub entry_at_origin: bool,
     pub q_entry: f64,
     pub q_exit: f64,
     pub qdot_exit: f64,
@@ -3770,19 +3773,13 @@ pub struct LatentBinaryAloRowInput<'a> {
     pub hazard_loading: HazardLoading,
     pub event: u8,
     pub prior_weight: f64,
+    pub entry_at_origin: bool,
     pub q_entry: f64,
     pub q_exit: f64,
     pub mu: f64,
     pub sigma: f64,
     pub unloaded_mass_entry: f64,
     pub unloaded_mass_exit: f64,
-}
-
-/// Exact NLL row geometry returned by the saved latent-window replay seam.
-pub struct LatentWindowAloRowGeometry {
-    pub nll_score: Array1<f64>,
-    pub observed_hessian: Array2<f64>,
-    pub coordinate_values: Array1<f64>,
 }
 
 fn validate_saved_alo_weight(weight: f64, context: &str) -> Result<(), String> {
@@ -3840,7 +3837,7 @@ fn checked_saved_alo_scale_matrix(
 /// applies the row weight and flips only the score to the NLL convention.
 pub fn latent_survival_alo_row_geometry(
     input: LatentSurvivalAloRowInput<'_>,
-) -> Result<LatentWindowAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     validate_saved_alo_weight(input.prior_weight, "latent-survival ALO")?;
     let mut coordinate_values = vec![
         input.q_entry,
@@ -3859,7 +3856,7 @@ pub fn latent_survival_alo_row_geometry(
     let coordinate_values = Array1::from_vec(coordinate_values);
     let dimension = coordinate_values.len();
     if input.prior_weight == 0.0 {
-        return Ok(LatentWindowAloRowGeometry {
+        return Ok(AloRowGeometry {
             nll_score: Array1::zeros(dimension),
             observed_hessian: Array2::zeros((dimension, dimension)),
             coordinate_values,
@@ -3887,6 +3884,7 @@ pub fn latent_survival_alo_row_geometry(
         0,
         input.hazard_loading,
         event_type,
+        input.entry_at_origin,
         input.q_entry,
         input.q_exit,
         input.qdot_exit,
@@ -3923,7 +3921,7 @@ pub fn latent_survival_alo_row_geometry(
         input.prior_weight,
         "latent-survival ALO observed Hessian",
     )?;
-    Ok(LatentWindowAloRowGeometry {
+    Ok(AloRowGeometry {
         nll_score,
         observed_hessian,
         coordinate_values,
@@ -3936,12 +3934,12 @@ pub fn latent_survival_alo_row_geometry(
 /// separate downstream ALO covariance channel.
 pub fn latent_binary_alo_row_geometry(
     input: LatentBinaryAloRowInput<'_>,
-) -> Result<LatentWindowAloRowGeometry, String> {
+) -> Result<AloRowGeometry, String> {
     validate_saved_alo_weight(input.prior_weight, "latent-binary ALO")?;
     let coordinate_values = Array1::from_vec(vec![input.q_entry, input.q_exit, input.mu]);
     const DIMENSION: usize = 3;
     if input.prior_weight == 0.0 {
-        return Ok(LatentWindowAloRowGeometry {
+        return Ok(AloRowGeometry {
             nll_score: Array1::zeros(DIMENSION),
             observed_hessian: Array2::zeros((DIMENSION, DIMENSION)),
             coordinate_values,
@@ -3966,6 +3964,7 @@ pub fn latent_binary_alo_row_geometry(
         0,
         input.hazard_loading,
         LatentSurvivalEventType::RightCensored,
+        input.entry_at_origin,
         input.q_entry,
         input.q_exit,
         1.0,
@@ -4016,7 +4015,7 @@ pub fn latent_binary_alo_row_geometry(
         input.prior_weight,
         "latent-binary ALO observed Hessian",
     )?;
-    Ok(LatentWindowAloRowGeometry {
+    Ok(AloRowGeometry {
         nll_score,
         observed_hessian,
         coordinate_values,
@@ -4240,6 +4239,7 @@ impl LatentBinaryFamily {
             row_idx,
             self.hazard_loading,
             LatentSurvivalEventType::RightCensored,
+            self.entry_at_origin[row_idx],
             q_entry,
             q_exit,
             1.0,
@@ -4298,17 +4298,6 @@ impl<F> ExactNewtonJointHessianWorkspace for LatentHessianWorkspace<F>
 where
     F: LatentRowFamily + Send + Sync + 'static,
 {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.cached_dense_hessian().map(Some)
     }

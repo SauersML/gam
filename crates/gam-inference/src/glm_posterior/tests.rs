@@ -613,10 +613,8 @@ fn hmc_whitening_consumes_standard_fit_inference_hessian() {
             smoothing_correction: None,
             smoothing_correction_method: None,
             smoothing_correction_first_order: None,
-            smoothing_correction_method_first_order: None,
             smoothing_correction_absence: None,
             penalized_hessian: hessian.clone().into(),
-            reparam_qs: None,
             dispersion: Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,
@@ -624,7 +622,6 @@ fn hmc_whitening_consumes_standard_fit_inference_hessian() {
             coefficient_influence: None,
             weighted_gram: None,
             identified_subspace: None,
-            working_residual: None,
         }),
         None,
     );

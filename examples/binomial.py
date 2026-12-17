@@ -14,7 +14,7 @@ data["case"] = np.where(rng.uniform(size=n) < risk, "yes", "no")
 model = gamfit.fit(data, "case ~ s(age) + smoker", family="binomial")
 
 print(model.summary())
-print(model.basis_check(data))
+print(model.summary().basis_checks)
 
 new = pd.DataFrame({"age": [30, 70], "smoker": ["no", "yes"]})
 print(model.predict(new, interval=0.95).T)  # P(case == "yes")

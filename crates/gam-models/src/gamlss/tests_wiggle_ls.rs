@@ -1,6 +1,6 @@
 // Child module of `gamlss::tests` (see the `#[path]` declaration there):
 // wiggle-family FD gates, binomial location-scale expected-info and release
-// cells, NB dispersion convergence, and the zz2155 mode-geography probes.
+// cells, and NB dispersion convergence.
 // Split out of tests.rs for the source-file length budget only.
 #![cfg(test)]
 
@@ -450,46 +450,6 @@ pub(crate) fn selected_wiggle_function_penalties_keep_order_one() {
 
     assert_eq!(selected.block.penalties.len(), 2);
     assert_eq!(selected.block.nullspace_dims, vec![0, 2]);
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_generative_matches_coremu() {
-    let n = 7usize;
-    let y = Array1::from_vec(vec![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
-    let weights = Array1::from_vec(vec![1.0; n]);
-    let eta_t = Array1::from_vec(vec![0.8, -0.4, 0.2, -1.1, 0.0, 0.5, -0.7]);
-    let eta_ls = Array1::from_vec(vec![-3.0, -1.2, -0.1, 0.3, 1.1, 2.0, 4.0]);
-
-    let family = BinomialLocationScaleFamily {
-        y: y.clone(),
-        weights: weights.clone(),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        threshold_design: None,
-        log_sigma_design: None,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-    let states = vec![
-        ParameterBlockState {
-            beta: Array1::zeros(1),
-            eta: eta_t.clone(),
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(1),
-            eta: eta_ls.clone(),
-        },
-    ];
-    let spec = family.generativespec(&states).expect("generative spec");
-    let core = binomial_location_scale_core(&y, &weights, &eta_t, &eta_ls, None, &family.link_kind)
-        .expect("core");
-    for i in 0..n {
-        assert!(
-            (spec.mean[i] - core.mu[i]).abs() < 1e-7,
-            "mean mismatch at {i}: got {}, expected {}",
-            spec.mean[i],
-            core.mu[i]
-        );
-    }
 }
 
 /// The batched outer-gradient override on `BinomialLocationScaleFamily`
@@ -1478,9 +1438,7 @@ fn nb_dispersion_working_set_stays_bounded_above_optimum_1606() {
 // point (`fit_custom_family_fixed_log_lambdas`, which runs `inner_blockwise_fit`
 // and returns `Err` when the inner solve fails to converge — the same
 // non-convergence the profile-objective evaluator escalates), and must converge
-// and predict finite, strictly positive per-row means. The Python repro
-// (`bug_hunt_nb_location_scale_inner_solve_abort_test`) cannot run under the
-// build.rs author-guard deadlock, so this Rust-level fit stands in for it.
+// and predict finite, strictly positive per-row means.
 #[test]
 fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     use super::super::dispersion_family::{DispersionFamilyKind, DispersionGlmLocationScaleFamily};
@@ -3161,4 +3119,3 @@ pub(crate) fn gaussian_wiggle_joint_hessian_and_directional_derivatives_match_ex
         );
     }
 }
-

@@ -73,9 +73,7 @@ pub use constant_curvature_smooth::{
     realized_constant_curvature_length_scale,
 };
 
-pub(crate) use constant_curvature_smooth::{
-    constant_curvature_center_chart_radius2, constant_curvature_data_chart_radius2,
-};
+pub(crate) use constant_curvature_smooth::constant_curvature_chart_radius2;
 
 pub use measure_jet_predict::{
     MeasureJetExtrapolationSpectrum, measure_jet_ambient_gradient,
@@ -93,7 +91,7 @@ pub use measure_jet_smooth::{
     realized_measure_jet_length_scale,
 };
 
-pub(crate) use measure_jet_smooth::{measure_jet_alpha_window, measure_jet_chart_at_length_scale};
+pub(crate) use measure_jet_smooth::measure_jet_alpha_window;
 
 pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
@@ -147,8 +145,6 @@ mod zz_measure_polar_harmonic_jet_tests;
 #[cfg(test)]
 mod zz_basis_is_capacity_determined_2684_tests;
 
-#[cfg(test)]
-mod zz_aniso_psi_rotation_2760_tests;
 #[cfg(test)]
 mod zz_duchon_axis_psi_2735_tests;
 #[cfg(test)]

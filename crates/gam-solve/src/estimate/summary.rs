@@ -17,7 +17,7 @@ pub struct ParametricTermSummary {
     pub test: ParametricTest,
     /// Why `pvalue` is absent for a ridged linear term. `None` whenever
     /// `pvalue` is present, and for every Wald-tested row.
-    pub pvalue_unavailable: Option<ParametricPValueUnavailable>,
+    pub pvalue_unavailable: Option<PValueUnavailable>,
 }
 
 /// The test behind a parametric row's statistic and p-value.
@@ -36,37 +36,6 @@ impl ParametricTest {
         match self {
             Self::Wald => "wald",
             Self::VarianceComponentScore => "variance_component_score",
-        }
-    }
-}
-
-/// Why a ridged linear term reports no p-value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParametricPValueUnavailable {
-    /// The variance-component score test could not be computed, with the
-    /// test's own reason.
-    VarianceComponent(gam_terms::inference::random_effect_test::RandomEffectTestUnavailable),
-    /// The fit carries no score-test record for this ridged term: a model
-    /// saved before the test existed, or a fit route that does not compute it.
-    VarianceComponentTestNotRecorded,
-}
-
-impl ParametricPValueUnavailable {
-    /// Serialized label carried into the model payload and the Python surface.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::VarianceComponent(reason) => reason.label(),
-            Self::VarianceComponentTestNotRecorded => "linear_term_test_not_recorded",
-        }
-    }
-
-    /// One-line explanation printed beside the summary table.
-    pub fn explanation(self) -> &'static str {
-        match self {
-            Self::VarianceComponent(reason) => reason.explanation(),
-            Self::VarianceComponentTestNotRecorded => {
-                "the fit carries no variance-component score test for this ridged linear term"
-            }
         }
     }
 }
@@ -94,16 +63,16 @@ pub struct SmoothTermSummary {
     pub lambdas: Vec<f64>,
     /// Why `pvalue` is absent, when the term or the fit leaves no valid
     /// reference law. `None` whenever `pvalue` is present.
-    pub pvalue_unavailable: Option<SmoothPValueUnavailable>,
+    pub pvalue_unavailable: Option<PValueUnavailable>,
 }
 
-/// Why a smooth term reports no significance p-value.
+/// Why a term reports no significance p-value.
 ///
 /// A reason, not a status: each variant names the property of the term, or the
 /// missing piece of the fit, that leaves no valid reference distribution, so an
 /// absent p-value is never confusable with a term that was never tested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmoothPValueUnavailable {
+pub enum PValueUnavailable {
     /// The term is shape-constrained (`shape=` monotone, convex, concave).
     ///
     /// Its coefficients live in a cone `δ ≥ 0`, and the null `f ≡ 0` is the
@@ -121,14 +90,6 @@ pub enum SmoothPValueUnavailable {
     ///   REML-selected λ shrink every face together, and the mixture weights
     ///   move with them.
     ShapeConstrained,
-    /// The term has coefficient directions that none of its penalties shrink.
-    ///
-    /// The score test treats the smooth as the variance components
-    /// `β_j ~ N(0, Σ_l τ_l·S_l⁺)`, one per penalty, and tests `τ = 0`. A direction outside every
-    /// penalty's range is a fixed effect of the term, which `τ = 0` does not
-    /// remove, so "no effect" is not the variance-component null and the
-    /// score's reference law does not describe it.
-    UnpenalizedDirection,
     /// The fit carries no exact penalized Hessian `H` and weighted Gram
     /// `X'WX` in one coefficient layout (its inference block was not kept), or
     /// they are not one finite fit. The score and its covariance are read off
@@ -139,8 +100,9 @@ pub enum SmoothPValueUnavailable {
     /// is standardized by) cannot be resolved from its likelihood metadata.
     DispersionUnavailable,
     /// The term is not identified apart from the rest of the model: the other
-    /// coefficients' penalized Hessian is not positive definite, or the term's
-    /// score has no variance left once they are fitted.
+    /// coefficients' penalized Hessian is not positive definite, the term's
+    /// score has no variance left once they are fitted, or a constraint that the
+    /// fit binds holds one of its coefficients.
     NotIdentified,
     /// The fit's likelihood curvature `H − S(λ)` is indefinite on the term's
     /// score once the other coefficients are fitted. A custom family's
@@ -148,21 +110,14 @@ pub enum SmoothPValueUnavailable {
     /// positive semidefinite at a penalized mode; the score then has no
     /// covariance to refer it to.
     IndefiniteCurvature,
-    /// The scale is estimated, but the fit records no working residual, or the
+    /// The scale is estimated, but the fit records no working model, or the
     /// full model fit unpenalized leaves no residual (`n⁺ ≤ rank(X'WX)`) for
     /// the denominator `D′/ν` of the reference law (gam#3832).
     ResidualDfUnavailable,
-    /// A random-effect term whose variance-component score test
-    /// (`gam_terms::inference::random_effect_test`) could not be computed, with
-    /// the test's own reason.
-    RandomEffect(gam_terms::inference::random_effect_test::RandomEffectTestUnavailable),
-    /// A random-effect term the fit carries no test record for: a model saved
-    /// before the test existed, or a fit route that does not compute it.
-    RandomEffectTestNotRecorded,
 }
 
 impl From<gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal>
-    for SmoothPValueUnavailable
+    for PValueUnavailable
 {
     /// The score test's own refusal, named on the summary surface. One mapping
     /// for every caller of the kernel, so the scalar and multinomial tables
@@ -171,7 +126,6 @@ impl From<gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal>
         use gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal as Refusal;
         match refusal {
             Refusal::InconsistentFit => Self::FitCurvatureUnavailable,
-            Refusal::UnpenalizedDirection => Self::UnpenalizedDirection,
             Refusal::NotIdentified => Self::NotIdentified,
             Refusal::IndefiniteCurvature => Self::IndefiniteCurvature,
             Refusal::ResidualDfUnavailable => Self::ResidualDfUnavailable,
@@ -179,19 +133,16 @@ impl From<gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal>
     }
 }
 
-impl SmoothPValueUnavailable {
+impl PValueUnavailable {
     /// Serialized label carried into the model payload and the Python surface.
     pub fn label(self) -> &'static str {
         match self {
             Self::ShapeConstrained => "shape_constrained",
-            Self::UnpenalizedDirection => "unpenalized_direction",
             Self::FitCurvatureUnavailable => "fit_curvature_unavailable",
             Self::DispersionUnavailable => "dispersion_unavailable",
             Self::NotIdentified => "not_identified",
             Self::IndefiniteCurvature => "indefinite_curvature",
             Self::ResidualDfUnavailable => "residual_df_unavailable",
-            Self::RandomEffect(reason) => reason.label(),
-            Self::RandomEffectTestNotRecorded => "random_effect_test_not_recorded",
         }
     }
 
@@ -202,11 +153,6 @@ impl SmoothPValueUnavailable {
                 "shape-constrained: the null f = 0 is the apex of the constraint cone, so no \
                  chi-square, spectral or chi-bar-square reference is valid for the truncated \
                  posterior mean; no p-value is reported"
-            }
-            Self::UnpenalizedDirection => {
-                "unpenalized direction: some coefficient direction of the term is shrunk by no \
-                 penalty, so f = 0 is not the variance-component null tau = 0; no p-value is \
-                 reported"
             }
             Self::FitCurvatureUnavailable => {
                 "fit curvature unavailable: the fit kept no exact penalized Hessian and weighted \
@@ -227,11 +173,7 @@ impl SmoothPValueUnavailable {
             Self::ResidualDfUnavailable => {
                 "residual df unavailable: the scale is estimated but the full model fit \
                  unpenalized leaves no residual to estimate it from (or the fit recorded no \
-                 working residual); no p-value is reported"
-            }
-            Self::RandomEffect(reason) => reason.explanation(),
-            Self::RandomEffectTestNotRecorded => {
-                "the fit carries no variance-component test for this random effect"
+                 working model); no p-value is reported"
             }
         }
     }
@@ -554,12 +496,12 @@ mod pvalue_unavailable_tests {
         ] {
             assert_eq!(
                 smooth_pvalue_unavailable(&shape),
-                Some(SmoothPValueUnavailable::ShapeConstrained),
+                Some(PValueUnavailable::ShapeConstrained),
                 "{shape:?}"
             );
         }
         assert_eq!(
-            SmoothPValueUnavailable::ShapeConstrained.label(),
+            PValueUnavailable::ShapeConstrained.label(),
             "shape_constrained"
         );
     }

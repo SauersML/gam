@@ -17,7 +17,6 @@ fn record(sigma: f64, third: Option<f64>, share: Option<f64>) -> InnerModeFold {
         softest_direction: array![1.0, 0.0],
         third_derivative: third,
         cubic_correction: share,
-        quartic_correction: QuarticShare::NotPriced,
         completion: third.map(|_| CompletionShare::Priced),
     }
 }
@@ -106,10 +105,7 @@ fn the_probe_fires_where_the_correction_is_not_below_what_it_corrects_3173() {
 fn every_graded_record_carries_the_direction_it_was_measured_along_3173() {
     let identity = Array2::<f64>::eye(2);
     let refused = grade_inner_mode_fold(
-        &InvertedSpan {
-            basis: identity.clone(),
-            eigenvalues: vec![0.0, 5.0],
-        },
+        &InvertedSpan::from_eigenpairs(identity.clone(), vec![0.0, 5.0]),
         1.0,
         Some(&|_| panic!("an unresolved curvature is refused before t3 is priced")),
     )
@@ -118,10 +114,7 @@ fn every_graded_record_carries_the_direction_it_was_measured_along_3173() {
     assert_eq!(refused.softest_direction, array![1.0, 0.0]);
 
     let priced = grade_inner_mode_fold(
-        &InvertedSpan {
-            basis: identity,
-            eigenvalues: vec![1.0e-7, 5.0],
-        },
+        &InvertedSpan::from_eigenpairs(identity, vec![1.0e-7, 5.0]),
         1.0,
         Some(&|direction: &Array1<f64>| Ok((direction[0].powi(3), CompletionShare::Priced))),
     )

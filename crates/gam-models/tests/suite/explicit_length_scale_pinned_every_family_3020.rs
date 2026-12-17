@@ -10,24 +10,14 @@
 //! the family.
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_terms::basis::MaternLengthScale;
 use gam_terms::smooth::{SmoothBasisSpec, TermCollectionSpec, spatial_term_supports_hyper_optimization};
+use gam_test_support::rng::TestRng;
 
 const ROWS: usize = 300;
 const PINNED: f64 = 0.7;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// Columns `y, entry, exit, event, x1, x2, z`: a smooth 2-D signal
 /// `f(x1, x2) = sin(πx1)·cos(πx2/2)` drives a Gaussian response `y`, a probit
@@ -37,17 +27,17 @@ fn dataset() -> EncodedDataset {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let mut state = 0x3020u64;
+    let mut rng = TestRng::new(0x3020);
     let rows = (0..ROWS)
         .map(|_| {
-            let x1 = 2.0 * next_unit(&mut state) - 1.0;
-            let x2 = 2.0 * next_unit(&mut state) - 1.0;
-            let z = next_gauss(&mut state);
+            let x1 = 2.0 * rng.unit() - 1.0;
+            let x2 = 2.0 * rng.unit() - 1.0;
+            let z = rng.normal();
             let f = (std::f64::consts::PI * x1).sin() * (std::f64::consts::FRAC_PI_2 * x2).cos();
-            let y = f + 0.3 * next_gauss(&mut state);
-            let yb = u8::from(next_unit(&mut state) < normal_cdf(0.8 * f + 0.7 * z));
-            let t = (0.5 * f + 0.5 * next_gauss(&mut state)).exp();
-            let c = (0.4 + 2.0 * next_unit(&mut state)).exp();
+            let y = f + 0.3 * rng.normal();
+            let yb = u8::from(rng.unit() < normal_cdf(0.8 * f + 0.7 * z));
+            let t = (0.5 * f + 0.5 * rng.normal()).exp();
+            let c = (0.4 + 2.0 * rng.unit()).exp();
             let (exit, event) = if t <= c { (t, 1u8) } else { (c, 0u8) };
             StringRecord::from(vec![
                 format!("{y:.17e}"),

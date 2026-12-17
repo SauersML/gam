@@ -163,7 +163,7 @@ pub struct ExactNewtonOuterCurvature {
 mod validate_blockspec_tests {
     use crate::{CustomFamilyError, ParameterBlockSpec};
     use gam_linalg::matrix::DesignMatrix;
-    use ndarray::{Array1, array};
+    use ndarray::array;
 
     fn block(name: &str) -> ParameterBlockSpec {
         ParameterBlockSpec {
@@ -173,14 +173,7 @@ mod validate_blockspec_tests {
                 [1.0]
             ])),
             offset: array![0.0, 0.0],
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }
     }
 

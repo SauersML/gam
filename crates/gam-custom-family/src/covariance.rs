@@ -2167,7 +2167,7 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
         h_proj_inverse[[out_col, out_col]] = 1.0 / m_evals[src_col];
     }
     // The eigenpairs the kernel drops, from the same decomposition: its derivative couples them to
-    // the kept ones (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
+    // the kept ones (`PenaltySubspaceTrace::pseudo_logdet_cross`).
     let dropped: Vec<usize> = (0..m_evals.len()).filter(|index| !kept.contains(index)).collect();
     let mut dropped_basis = Array2::<f64>::zeros((precision_dim, dropped.len()));
     let mut dropped_eigenvalues = Array1::<f64>::zeros(dropped.len());
@@ -2200,9 +2200,9 @@ pub struct SmoothingCorrected {
     /// What the strengths, each averaged over, and the family's own coordinates add to `Σ`.
     pub correction: Array2<f64>,
     pub method: gam_solve::model_types::SmoothingCorrectionMethod,
-    /// `J·V_θ·Jᵀ` with `J = ∂β̂/∂θ`, for the corrected degrees of freedom.
-    pub first_order: Array2<f64>,
-    pub method_first_order: gam_solve::model_types::SmoothingCorrectionMethod,
+    /// `J·V_θ·Jᵀ` with `J = ∂β̂/∂θ` beside an averaged `correction`, for the corrected degrees of
+    /// freedom.
+    pub first_order: Option<Array2<f64>>,
     /// `Σ + correction`, truncated to the constraints of a constrained fit.
     pub covariance: Array2<f64>,
 }
@@ -2276,7 +2276,6 @@ impl OuterOptimum<'_> {
                 nullity: end - start - root.nrows(),
                 root: root.into_shared(),
                 positive_eigenvalues: Vec::new(),
-                op: None,
             })
         };
         let penalties = tied.iter().map(penalty).collect::<Result<_, _>>()?;
@@ -2288,7 +2287,9 @@ impl OuterOptimum<'_> {
 ///
 /// Every strength is averaged over, with the others and `ψ` at their optimum
 /// ([`gam_solve::strength_average`]). A strength without an average, and `ψ`, keep their part of
-/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346).
+/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346). So does every strength of a fit
+/// whose draws meet a constraint
+/// ([`gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::averaged_correction`]).
 ///
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
 /// covariance is not: that one is already truncated, and both the coefficients' response and the
@@ -2334,11 +2335,20 @@ pub(crate) fn smoothing_corrected(
             outer.hessian.dim(),
         )));
     }
-    let (theta_covariance, active_rank) =
-        match identified_theta_covariance(outer.hessian, outer.gradient, outer.excluded) {
-            Ok(identified) => identified,
-            Err(absence) => return Ok(Err(absence)),
-        };
+    let inverted = match gam_solve::estimate::invert_identified_rho_hessian(
+        outer.hessian,
+        0,
+        outer.gradient,
+        None,
+        outer.excluded,
+        &[],
+    ) {
+        Ok(inverted) => inverted,
+        Err(refusal) => {
+            return Ok(Err(SmoothingCorrectionAbsence::InteriorRhoHessianRefused { refusal }));
+        }
+    };
+    let theta_covariance = inverted.inverse();
 
     let mut scores = Array2::<f64>::zeros((p, dimension));
     for (index, penalty) in penalties.iter().enumerate().take(count) {
@@ -2372,24 +2382,34 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let averaged = QuadraticFit {
-        gram: &gram,
-        response: &response,
-        penalties: &penalties,
-        strengths: &strengths,
-        noise: NoiseVariance::Known(1.0),
-    }
-    .averaged_correction(&ambient, &rho_covariance)
-    .map_err(CustomFamilyError::trial_point)?;
-    let method_first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-        active_rank,
-        rho_dimension: dimension,
-    };
-    let (mut correction, method) = match averaged {
-        Some(averaged) if count > 0 => {
-            (own + &averaged, SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count })
+    let average = || {
+        QuadraticFit {
+            gram: &gram,
+            response: &response,
+            penalties: &penalties,
+            strengths: &strengths,
+            noise: NoiseVariance::Known(1.0),
         }
-        _ => (first_order.clone(), method_first_order),
+        .averaged_correction(&ambient, &rho_covariance)
+    };
+    let averaged = match posterior {
+        Some(posterior) => posterior.averaged_correction(&ambient, average),
+        None => average(),
+    }
+    .map_err(CustomFamilyError::trial_point)?;
+    let (mut correction, method, first_order) = match averaged {
+        Some(averaged) if count > 0 => (
+            own + &averaged,
+            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count },
+            Some(first_order),
+        ),
+        _ => {
+            let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                active_rank: inverted.root.ncols(),
+                rho_dimension: dimension,
+            };
+            (first_order, method, None)
+        }
     };
     symmetrize_dense_in_place(&mut correction);
 
@@ -2405,67 +2425,9 @@ pub(crate) fn smoothing_corrected(
             correction,
             method,
             first_order,
-            method_first_order,
             covariance,
         })
         .map_err(|detail| SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail }))
-}
-
-/// `V_θ` over all outer coordinates with its rank: the inverse of the outer Hessian on the
-/// identified subspace of the coordinates outside `excluded_outer`, and zero elsewhere.
-///
-/// A direction whose curvature sits under the certificate's own gradient floor `Σ_k |g_k| v_k²` is
-/// a saturated strength, where `∂β̂/∂ρ → 0`, and is dropped. A curvature the certificate could not
-/// have passed is the typed absence.
-pub fn identified_theta_covariance(
-    outer_hessian: &Array2<f64>,
-    outer_gradient: &Array1<f64>,
-    excluded_outer: &[usize],
-) -> Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence> {
-    let dimension = outer_hessian.nrows();
-    if !outer_gradient.is_empty() && outer_gradient.len() != dimension {
-        return Err(gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
-            refusal: format!(
-                "the outer gradient has {} coordinates and the outer Hessian {dimension}",
-                outer_gradient.len()
-            ),
-        });
-    }
-    let included: Vec<usize> =
-        (0..dimension).filter(|index| !excluded_outer.contains(index)).collect();
-    let mut covariance = Array2::<f64>::zeros((dimension, dimension));
-    if included.is_empty() {
-        return Ok((covariance, 0));
-    }
-    let mut hessian = outer_hessian
-        .select(ndarray::Axis(0), &included)
-        .select(ndarray::Axis(1), &included);
-    let gradient = if outer_gradient.is_empty() {
-        Array1::zeros(0)
-    } else {
-        outer_gradient.select(ndarray::Axis(0), &included)
-    };
-    // The two triangles accumulate the same mixed partial separately, so their difference is an
-    // error of the assembly, and the inverse is told its size (#2748).
-    let assembly_error = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
-        "outer rho-Hessian symmetrization defect |(H - H')/2|_2",
-        gam_linalg::matrix::symmetrization_defect_2norm(&hessian),
-    )];
-    gam_linalg::matrix::symmetrize_in_place(&mut hessian);
-    let inverted = gam_solve::estimate::invert_identified_rho_hessian(
-        &hessian,
-        0,
-        &gradient,
-        None,
-        &assembly_error,
-    )
-    .map_err(|refusal| {
-        gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused { refusal }
-    })?;
-    for ((row, column), &value) in inverted.inverse.indexed_iter() {
-        covariance[[included[row], included[column]]] = value;
-    }
-    Ok((covariance, inverted.active_rank))
 }
 
 #[cfg(test)]
@@ -2478,32 +2440,6 @@ mod required_covariance_tests {
     //! knife-edge), so the assertion is deterministic and load-independent.
     use super::*;
     use ndarray::array;
-
-    /// A saturated λ direction whose curvature sits under the certificate's
-    /// gradient floor is dropped from `V_ρ` rather than refusing the whole
-    /// correction, and a curvature below that floor's negative is a typed
-    /// absence (#2346).
-    #[test]
-    fn directions_under_the_gradient_floor_have_no_variance_2346() {
-        let gradient = array![0.0_f64, 1.0e-6];
-        let saturated = array![[2.0_f64, 0.0], [0.0, -1.0e-7]];
-        let (covariance, active_rank) = identified_theta_covariance(&saturated, &gradient, &[])
-            .expect("a direction under the gradient floor is dropped, not refused");
-        assert_eq!(active_rank, 1);
-        for (&actual, want) in covariance.iter().zip([0.5, 0.0, 0.0, 0.0]) {
-            assert!((actual - want).abs() <= 1e-12, "{covariance:?}");
-        }
-
-        let contradicted = array![[2.0_f64, 0.0], [0.0, -1.0e-3]];
-        let absence = identified_theta_covariance(&contradicted, &gradient, &[]);
-        assert!(
-            matches!(
-                absence,
-                Err(gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused { .. })
-            ),
-            "a curvature below the certificate's bar is the typed interior refusal: {absence:?}"
-        );
-    }
 
     #[test]
     fn posterior_inverse_preserves_small_positive_curvature() {
@@ -2597,10 +2533,6 @@ mod required_covariance_tests {
             assert_eq!(specs.len(), 1);
             Ok(Some(array![[-4.0 * weight[[0, 0]]]]))
         }
-
-        fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-            true
-        }
     }
 
     #[test]
@@ -2611,14 +2543,8 @@ mod required_covariance_tests {
                 Array2::zeros((1, 1)),
             )),
             offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],
@@ -2714,10 +2640,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![1],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let state = ParameterBlockState {
             beta,
@@ -2766,10 +2689,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let state = ParameterBlockState {
             beta,
@@ -3082,10 +3002,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let state = ParameterBlockState {
             beta,
@@ -3172,10 +3089,7 @@ mod required_covariance_tests {
             nullspace_dims: vec![0],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta,
@@ -3285,14 +3199,8 @@ mod required_covariance_tests {
                 Array2::zeros((1, 1)),
             )),
             offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],
@@ -3357,14 +3265,8 @@ mod required_covariance_tests {
                 Array2::zeros((1, 1)),
             )),
             offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![],
             initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
             beta: array![0.0],

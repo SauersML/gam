@@ -183,9 +183,8 @@ pub(crate) const MEASURE_JET_PARALLEL_FORM_BUDGET_DOUBLES: usize = 1 << 26;
 /// Realized-design identifiability policy for the measure-jet smooth.
 /// Mirrors [`super::ConstantCurvatureIdentifiability`] (#532): the fit-time
 /// section gets the parametric orthogonalization composed onto it by the global
-/// identifiability pipeline, and the transform is frozen so predict-time rebuilds
-/// replay it verbatim. A search over the range moves it with
-/// [`measure_jet_chart_at_length_scale`].
+/// identifiability pipeline, and the composed transform is frozen so
+/// predict-time (and per-ψ-trial) rebuilds replay it verbatim.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum MeasureJetIdentifiability {
     /// Fit-time default. With the single-scale affine head, the RBF center
@@ -881,84 +880,10 @@ fn condition_representer_section(
     k_cc: &Array2<f64>,
     z_rbf: &Array2<f64>,
 ) -> Result<Array2<f64>, BasisError> {
-    Ok(match representer_section_chart(k_cc, z_rbf, None)?.transform {
+    Ok(match representer_section_chart(k_cc, z_rbf)?.transform {
         Some(transform) => z_rbf.dot(&transform),
         None => z_rbf.clone(),
     })
-}
-
-/// The frozen chart of a term whose range moves to `length_scale`: the section that a build at
-/// that range realizes, with as many representer columns as the frozen one has.
-///
-/// The section solves `AᵀW K_cc(ℓ) Z = 0` and conditions `K_cc(ℓ) Z`, so it belongs to one
-/// range. Beside another one the frozen columns turn into each other. At a long range a column
-/// that carries polynomials of degree `k` is what is left after the lower degrees cancel, and a
-/// change `δ` of `ln ℓ` brings degree `k − 2` back `ℓ²δ` times as large. On a curve in three
-/// dimensions, 16 centers, at `ℓ = 63`, the criterion of the frozen chart rose by 7 to 8 within
-/// `δ = 0.02` on both sides of the starting range, where the criterion of the model itself is
-/// flat to 1e-6. Whether a search could certify the tip of such a peak was up to rounding.
-///
-/// The number of columns stays, so the model has one dimension over the whole search and its
-/// criterion is smooth. `None` where the weakest of them is below the rounding of
-/// `K_cc` itself: the term does not have that many directions at this range. A build asks for
-/// more, the bound on the error of the whole product, before it takes a direction in.
-pub(crate) fn measure_jet_chart_at_length_scale(
-    spec: &MeasureJetBasisSpec,
-    length_scale: f64,
-) -> Result<Option<MeasureJetIdentifiability>, BasisError> {
-    let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability else {
-        // Not frozen: every build realizes the section at its own range.
-        return Ok(Some(spec.identifiability.clone()));
-    };
-    let (CenterStrategy::UserProvided(centers), Some(frozen)) =
-        (&spec.center_strategy, &spec.frozen_quadrature)
-    else {
-        crate::bail_invalid_basis!(
-            "a frozen measure-jet chart can only move with its range when the centers and their \
-             masses are frozen too"
-        );
-    };
-    let m = centers.nrows();
-    let head_lift = measure_jet_affine_head_lift(centers.view(), frozen.masses.view());
-    let head_width = head_lift.ncols();
-    let own_chart = transform.nrows() == m + head_width
-        && transform.ncols() > head_width
-        && transform.indexed_iter().all(|((row, column), &value)| {
-            let head_column = column + head_width >= transform.ncols();
-            if row < m {
-                !head_column || value == 0.0
-            } else {
-                value == f64::from(u8::from(column + m + head_width == row + transform.ncols()))
-            }
-        });
-    if !own_chart {
-        crate::bail_invalid_basis!(
-            "the frozen {}x{} measure-jet chart is not one that a build of {m} representers and \
-             {head_width} affine columns realizes, so it cannot move with the range",
-            transform.nrows(),
-            transform.ncols()
-        );
-    }
-    let kept = transform.ncols() - head_width;
-    let k_cc = measure_jet_design_matrix(centers.view(), centers.view(), length_scale)?;
-    let head_cc = measure_jet_affine_head_block(centers.view(), head_lift.view());
-    let section = representer_null_section(&k_cc, &head_cc, frozen.masses.view())?.1;
-    if section.ncols() < kept {
-        return Ok(None);
-    }
-    let chart = representer_section_chart(&k_cc, &section, Some(kept))?;
-    let resolution = m as f64 * f64::EPSILON;
-    // One column alone stays: it is what a build keeps when it resolves none.
-    if kept > 1 && chart.kept.iter().any(|&(index, _)| chart.singular[index] <= resolution) {
-        return Ok(None);
-    }
-    let columns = match &chart.transform {
-        Some(conditioning) => section.dot(conditioning),
-        None => section,
-    };
-    let mut moved = transform.clone();
-    moved.slice_mut(ndarray::s![..m, ..kept]).assign(&columns);
-    Ok(Some(MeasureJetIdentifiability::FrozenTransform { transform: moved }))
 }
 
 /// The chart [`condition_representer_section`] realizes, with the decomposition
@@ -1023,12 +948,9 @@ impl RepresenterSectionChart {
     }
 }
 
-/// `held` keeps that many directions, the strongest ones, instead of those above the retention
-/// bar: a search over the range holds the number its starting range had.
 fn representer_section_chart(
     k_cc: &Array2<f64>,
     z_rbf: &Array2<f64>,
-    held: Option<usize>,
 ) -> Result<RepresenterSectionChart, BasisError> {
     let width = z_rbf.ncols();
     let pass_through = |singular: Array1<f64>| RepresenterSectionChart {
@@ -1130,11 +1052,9 @@ fn representer_section_chart(
     );
     let visibility = amplification_floor * rank_tolerance.sqrt();
     let retention = existence.max(visibility);
-    let kept: Vec<usize> = match held {
-        // The singular values come in decreasing order.
-        Some(count) => (0..count.min(singular.len())).collect(),
-        None => (0..singular.len()).filter(|&i| singular[i] > retention).collect(),
-    };
+    let kept: Vec<usize> = (0..singular.len())
+        .filter(|&i| singular[i] > retention)
+        .collect();
     let kept = if kept.is_empty() {
         // Every representer direction is below the resolvable floor. Keep the
         // single strongest one rather than emitting an empty block: a term with
@@ -1204,8 +1124,8 @@ fn representer_null_section(
 /// a `CenterSumToZero` build realizes, on its representer rows and columns
 /// (`m × r`).
 ///
-/// A `CenterSumToZero` build realizes the section at every range, and a frozen chart moves
-/// with it ([`measure_jet_chart_at_length_scale`]), so
+/// A frozen transform replays one coefficient chart, so its jets hold `Z` fixed.
+/// A `CenterSumToZero` build realizes the section at every range,
 /// `Z(ℓ) = N(ℓ)·V(ℓ)·D(ℓ)`, and the design and penalty jets have to carry that
 /// motion or they differentiate a function the builder never evaluates. On the
 /// range-screen fixture the frozen-`Z` jet put `V′` 1.5e-3 relative off central
@@ -1234,7 +1154,6 @@ fn representer_section_log_length_jets(
     masses: ArrayView1<'_, f64>,
     head_lift: ArrayView2<'_, f64>,
     kernel: [&Array2<f64>; 3],
-    kept: usize,
 ) -> Result<(Array2<f64>, Array2<f64>), BasisError> {
     let [k_cc, dk_cc, d2k_cc] = kernel;
     let m = centers.nrows();
@@ -1295,7 +1214,7 @@ fn representer_section_log_length_jets(
         - pseudo_inverse.dot(&constraint_second.dot(&section))
         + section.dot(&null_first.t().dot(&null_first));
 
-    let chart = representer_section_chart(k_cc, &section, Some(kept))?;
+    let chart = representer_section_chart(k_cc, &section)?;
     let basis = &chart.right;
     // The jets of `F` as products of the images `E·v`, `E′·v`, `E″·v`: an entry's rounding
     // is then relative to the two directions it pairs. Rotating a formed `E′ᵀE` instead
@@ -1404,7 +1323,9 @@ pub(crate) fn bounding_box_diagonal(points: ArrayView2<'_, f64>) -> f64 {
 /// (`V = −256.3`) — 21.7 log units deeper, with held-out RMSE `0.0084` against
 /// `0.0175`, i.e. the same basis fitting 2.1× better and beating `tp` on both
 /// the criterion and the truth instead of losing on both. A local descent
-/// seeded inside the first basin cannot cross that barrier. The λ that
+/// seeded inside the first basin cannot cross that barrier, and the frozen
+/// coefficient chart the ψ trials rebuild in stops being evaluable ~1.6× past
+/// the seed, so the search terminates essentially where it started. The λ that
 /// comes back is then a faithful readout of a range nothing could move — which
 /// is the "1-D fits select a too-large λ" this screen exists to end.
 ///
@@ -2814,8 +2735,6 @@ pub fn build_measure_jet_basis(
                     .with_structural_null_frame(null_frame.clone(), "measure-jet scale penalty")?,
                 source: PenaltySource::MeasureJetScale { level },
                 normalization_scale: c_l,
-                kronecker_factors: None,
-                op: None,
             });
         }
     } else {
@@ -2840,8 +2759,6 @@ pub fn build_measure_jet_basis(
                 .with_structural_null_frame(null_frame.clone(), "measure-jet primary penalty")?,
             source: PenaltySource::Primary,
             normalization_scale: c_primary,
-            kronecker_factors: None,
-            op: None,
         });
     }
     // Explicit null recovery is a genuine statistical component: penalize the
@@ -2857,8 +2774,6 @@ pub fn build_measure_jet_basis(
                 .scaled(1.0 / c_null, "normalized measure-jet null-function penalty")?,
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_null,
-            kronecker_factors: None,
-            op: None,
         });
         // The chart of a frozen fit can have taken the whole affine head. The ridge then
         // goes here as it did in the fit, so that every trial of the range search has the
@@ -2900,7 +2815,6 @@ pub fn build_measure_jet_basis(
             // centers' frame — the errors-in-variables input-noise scale (#2225).
             sigma_coord,
         },
-        joint_null_rotation: None,
     })
 }
 
@@ -2926,30 +2840,11 @@ pub fn build_measure_jet_basis(
 /// align to the FITTED penalty list via
 /// `ActivePenaltyInfo.original_index` when the candidate filter dropped
 /// any.
-///
-/// `collection_chart` is the fixed map from the term's own columns to those of the collection it
-/// is fitted in. The jets come in the collection's columns, `Z(ℓ)·T₀` and its motion `∂Z(ℓ)·T₀`.
 pub fn build_measure_jet_basis_psi_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &MeasureJetBasisSpec,
-    collection_chart: Option<&Array2<f64>>,
 ) -> Result<AnisoBasisPsiDerivatives, BasisError> {
-    let own = realize_measure_jet_geometry(data, spec)?;
-    let own_columns = own.z.ncols();
-    let geom = match collection_chart {
-        Some(chart) if chart.nrows() != own_columns => crate::bail_dim_basis!(
-            "the collection's chart takes {} columns, the measure-jet term has {own_columns}",
-            chart.nrows()
-        ),
-        Some(chart) => {
-            let mut placed = spec.clone();
-            placed.identifiability = MeasureJetIdentifiability::FrozenTransform {
-                transform: own.z.dot(chart),
-            };
-            realize_measure_jet_geometry(data, &placed)?
-        }
-        None => own,
-    };
+    let geom = realize_measure_jet_geometry(data, spec)?;
     let band = MeasureJetBand {
         eps: geom.eps_band.clone(),
         log_step: geom.log_step,
@@ -2969,9 +2864,10 @@ pub fn build_measure_jet_basis_psi_derivatives(
     // The Gaussian representer range moves both the FIT design and the center
     // evaluation map `E = [K_cc | A_head] Z`. The affine head is ℓ-invariant,
     // so its raw derivative columns are exactly zero before applying the Gauge
-    // section. The section moves with the range, in a `CenterSumToZero` build
-    // (#2902 row 5) and in a trial of the range search alike, so the jets carry
-    // its motion as well.
+    // section. A frozen transform is the replay contract: rank/gauge realization
+    // happens once at fit time, then every ψ trial differentiates the same
+    // coefficient chart. A `CenterSumToZero` build realizes the section at every
+    // ℓ, so its jets carry the section's own motion as well (#2902 row 5).
     let length_scale_jets = if spec.learn_length_scale {
         let (dk_data, d2k_data) =
             measure_jet_design_log_length_jets(data, geom.centers.view(), geom.length_scale)?;
@@ -3002,52 +2898,59 @@ pub fn build_measure_jet_basis_psi_derivatives(
             design_first: geom.coefficient_gauge.restrict_design(&dk_data_aug),
             design_second: geom.coefficient_gauge.restrict_design(&d2k_data_aug),
         };
-        let kernel_centers = measure_jet_design_matrix(
-            geom.centers.view(),
-            geom.centers.view(),
-            geom.length_scale,
-        )?;
-        let Some(representer_columns) = own_columns.checked_sub(geom.head_lift.ncols()) else {
-            crate::bail_dim_basis!(
-                "a measure-jet chart of {own_columns} columns has no room for {} affine ones",
-                geom.head_lift.ncols()
-            );
-        };
-        let (section_first, section_second) = representer_section_log_length_jets(
-            geom.centers.view(),
-            geom.masses.view(),
-            geom.head_lift.view(),
-            [&kernel_centers, &dk_centers, &d2k_centers],
-            representer_columns,
-        )?;
-        if section_first.dim() != (m, representer_columns) {
-            crate::bail_dim_basis!(
-                "measure-jet representer section motion is {:?}, expected ({m}, {representer_columns})",
-                section_first.dim()
-            );
-        }
-        // The head columns do not move.
-        let in_fitted_columns = |motion: Array2<f64>| -> Array2<f64> {
-            let mut own_motion = Array2::<f64>::zeros((m, own_columns));
-            own_motion
-                .slice_mut(ndarray::s![.., ..representer_columns])
-                .assign(&motion);
-            match collection_chart {
-                Some(chart) => own_motion.dot(chart),
-                None => own_motion,
+        if matches!(
+            spec.identifiability,
+            MeasureJetIdentifiability::CenterSumToZero
+        ) {
+            let kernel_centers = measure_jet_design_matrix(
+                geom.centers.view(),
+                geom.centers.view(),
+                geom.length_scale,
+            )?;
+            let (section_first, section_second) = representer_section_log_length_jets(
+                geom.centers.view(),
+                geom.masses.view(),
+                geom.head_lift.view(),
+                [&kernel_centers, &dk_centers, &d2k_centers],
+            )?;
+            let representer_columns = p - geom.head_lift.ncols();
+            if section_first.dim() != (m, representer_columns) {
+                crate::bail_dim_basis!(
+                    "measure-jet representer section motion is {:?}, expected ({m}, {representer_columns})",
+                    section_first.dim()
+                );
             }
-        };
-        let section_first = in_fitted_columns(section_first);
-        let section_second = in_fitted_columns(section_second);
-        let kernel_data = measure_jet_design_matrix(data, geom.centers.view(), geom.length_scale)?;
-        // `∂(KZ) = ∂K·Z + K·∂Z` and `∂²(KZ) = ∂²K·Z + 2∂K·∂Z + K·∂²Z`. The first term of
-        // each is already in place.
-        jets.design_first += &kernel_data.dot(&section_first);
-        jets.design_second +=
-            &(dk_data.dot(&section_first) * 2.0 + kernel_data.dot(&section_second));
-        jets.evaluation_first += &kernel_centers.dot(&section_first);
-        jets.evaluation_second +=
-            &(dk_centers.dot(&section_first) * 2.0 + kernel_centers.dot(&section_second));
+            let kernel_data =
+                measure_jet_design_matrix(data, geom.centers.view(), geom.length_scale)?;
+            // `∂(KZ) = ∂K·Z + K·∂Z` and `∂²(KZ) = ∂²K·Z + 2∂K·∂Z + K·∂²Z` on the
+            // representer columns. The first term of each is already in place;
+            // the head columns do not move.
+            {
+                let mut block = jets
+                    .design_first
+                    .slice_mut(ndarray::s![.., ..representer_columns]);
+                block += &kernel_data.dot(&section_first);
+            }
+            {
+                let mut block = jets
+                    .design_second
+                    .slice_mut(ndarray::s![.., ..representer_columns]);
+                block += &(dk_data.dot(&section_first) * 2.0 + kernel_data.dot(&section_second));
+            }
+            {
+                let mut block = jets
+                    .evaluation_first
+                    .slice_mut(ndarray::s![.., ..representer_columns]);
+                block += &kernel_centers.dot(&section_first);
+            }
+            {
+                let mut block = jets
+                    .evaluation_second
+                    .slice_mut(ndarray::s![.., ..representer_columns]);
+                block +=
+                    &(dk_centers.dot(&section_first) * 2.0 + kernel_centers.dot(&section_second));
+            }
+        }
         Some(jets)
     } else {
         None
@@ -3266,8 +3169,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first,
         penalties_second_diag,
         penalties_cross_pairs: pairs,
@@ -3856,7 +3757,7 @@ mod tests {
     pub(crate) fn psi_producer_matches_fd_per_level_mode() {
         let (data, frozen) = frozen_spec_fixture(0.0, true);
         let derivs =
-            build_measure_jet_basis_psi_derivatives(data.view(), &frozen, None).expect("psi derivatives");
+            build_measure_jet_basis_psi_derivatives(data.view(), &frozen).expect("psi derivatives");
         let l_count = frozen
             .frozen_quadrature
             .as_ref()
@@ -4011,9 +3912,11 @@ mod tests {
         );
     }
 
-    /// Design-moving ℓ dial (#1116): the producer's jets of the design and of every
-    /// normalized penalty against central differences of the REBUILT objects, whose chart
-    /// moves with the range as in a search over it.
+    /// Design-moving ℓ dial (#1116): the producer's design jets and every
+    /// normalized penalty candidate's jets must match central differences of the
+    /// REBUILT objects under frozen geometry. Although the center-value forms
+    /// `Q` and `H₀` are ℓ-invariant, their coefficient pullbacks `E(ℓ)ᵀQ E(ℓ)`
+    /// and `E(ℓ)ᵀH₀E(ℓ)` are not.
     #[test]
     pub(crate) fn psi_producer_matches_fd_length_scale() {
         check_length_scale_jets(false);
@@ -4026,33 +3929,8 @@ mod tests {
         check_length_scale_jets(true);
     }
 
-    /// `X (XᵀX + Σ S_c)⁻¹ Xᵀ` and its first two derivatives from the jets of `X` and `S = Σ S_c`.
-    fn smoother_jets(design: [&Array2<f64>; 3], penalty: [&Array2<f64>; 3]) -> [Array2<f64>; 3] {
-        let [x, x1, x2] = design;
-        let [s, s1, s2] = penalty;
-        let symmetric = |full: Array2<f64>| -> Array2<f64> { (&full + &full.t()) * 0.5 };
-        let h = symmetric(x.t().dot(x) + s);
-        let h1 = symmetric(x1.t().dot(x) * 2.0 + s1);
-        let h2 = symmetric(x2.t().dot(x) * 2.0 + x1.t().dot(x1) * 2.0 + s2);
-        let (values, vectors) = h.eigh(Side::Lower).expect("penalized Gram");
-        assert!(values.iter().all(|&value| value > 0.0), "{values:?}");
-        let g = (&vectors / &values.view().insert_axis(Axis(0))).dot(&vectors.t());
-        let g1 = -g.dot(&h1).dot(&g);
-        let g2 = g.dot(&h1).dot(&g).dot(&h1).dot(&g) * 2.0 - g.dot(&h2).dot(&g);
-        let first = x1.dot(&g).dot(&x.t());
-        let second = x2.dot(&g).dot(&x.t()) + x1.dot(&g1).dot(&x.t()) * 2.0;
-        [
-            x.dot(&g).dot(&x.t()),
-            &first + &first.t() + x.dot(&g1).dot(&x.t()),
-            &second + &second.t() + x.dot(&g2).dot(&x.t()) + x1.dot(&g).dot(&x1.t()) * 2.0,
-        ]
-    }
-
-    /// The jets hold the rotation of the kept columns at the middle range, while a rebuild
-    /// realizes it at its own. The smoother matrix does not see it. All penalties enter it, each
-    /// with its own weight. With a collection chart the constant is taken out of the columns, as
-    /// the collection does it: the chart gives a column its share of the constant by its place.
     fn check_length_scale_jets(multiscale: bool) {
+        // Frozen geometry, so that only ℓ moves across the trials.
         let (data, mut frozen) = frozen_spec_fixture(0.0, multiscale);
         frozen.learn_length_scale = true;
         let energies = if multiscale {
@@ -4060,129 +3938,108 @@ mod tests {
         } else {
             1
         };
-        let MeasureJetIdentifiability::FrozenTransform { transform } = &frozen.identifiability
-        else {
-            panic!("the fixture freezes its chart");
+        let derivs =
+            build_measure_jet_basis_psi_derivatives(data.view(), &frozen).expect("psi derivatives");
+        assert_eq!(
+            derivs.design_first.len(),
+            1 + usize::from(multiscale),
+            "ℓ is the first coordinate, α the second with one penalty per scale"
+        );
+        assert_eq!(derivs.penalties_first[0].len(), energies + 1);
+        // Rebuild design and normalized penalties at ℓ·e^{±h}; the explicit
+        // positive length_scale is honored verbatim while the frozen transform
+        // keeps the coefficient chart fixed.
+        let ell0 = frozen.length_scale;
+        let build_at = |ell: f64| {
+            let trial = MeasureJetBasisSpec {
+                length_scale: ell,
+                ..frozen.clone()
+            };
+            build_measure_jet_basis(data.view(), &trial).expect("trial build")
         };
-        // The last three columns are the constant and the two slopes.
-        let own = transform.ncols();
-        let chart = Array2::<f64>::from_shape_fn((own, own - 1), |(row, column)| {
-            let representer = column < own - 3;
-            if row == own - 3 {
-                if representer { 0.3 } else { 0.0 }
-            } else {
-                f64::from(u8::from(row == if representer { column } else { column + 1 }))
-            }
-        });
-        for chart in [None, Some(&chart)] {
-            let centered = |mut design: Array2<f64>| {
-                if chart.is_some() {
-                    let means = design.mean_axis(Axis(0)).expect("rows");
-                    design -= &means;
-                }
-                design
-            };
-            let sum = |penalties: &[Array2<f64>]| {
-                assert_eq!(penalties.len(), energies + 1, "every penalty stays active");
-                let mut total = Array2::<f64>::zeros(penalties[0].dim());
-                for (index, penalty) in penalties.iter().enumerate() {
-                    total.scaled_add(1.0 / (1.0 + index as f64), penalty);
-                }
-                total
-            };
-            let build_at = |ell: f64| {
-                let mut trial = frozen.clone();
-                trial.length_scale = ell;
-                trial.identifiability = measure_jet_chart_at_length_scale(&frozen, ell)
-                    .expect("the moved chart")
-                    .expect("every direction is resolved here");
-                let MeasureJetIdentifiability::FrozenTransform { transform } =
-                    &mut trial.identifiability
-                else {
-                    panic!("a moved chart stays frozen");
-                };
-                if let Some(chart) = chart {
-                    *transform = transform.dot(chart);
-                }
-                let built = build_measure_jet_basis(data.view(), &trial).expect("trial build");
-                let penalties: Vec<_> =
-                    built.active_penalties.into_iter().map(|penalty| penalty.matrix).collect();
-                (centered(built.design.to_dense()), sum(&penalties))
-            };
-            let zero = |like: &Array2<f64>| Array2::<f64>::zeros(like.dim());
-            let smoother_at = |ell: f64| {
-                let (x, s) = build_at(ell);
-                let [value, ..] = smoother_jets([&x, &zero(&x), &zero(&x)], [&s, &zero(&s), &zero(&s)]);
-                value
-            };
+        let h: f64 = 1e-4;
+        let plus = build_at(ell0 * h.exp());
+        let minus = build_at(ell0 * (-h).exp());
+        let at = build_at(ell0);
+        for built in [&plus, &minus, &at] {
+            assert_eq!(built.active_penalties.len(), energies + 1, "every penalty stays active");
+        }
 
-            let derivs = build_measure_jet_basis_psi_derivatives(data.view(), &frozen, chart)
-                .expect("psi derivatives");
-            assert_eq!(
-                derivs.design_first.len(),
-                1 + usize::from(multiscale),
-                "ℓ is the first coordinate, α the second with one penalty per scale"
+        let x_plus = plus.design.to_dense();
+        let x_minus = minus.design.to_dense();
+        let x_0 = at.design.to_dense();
+        let fd_first = (&x_plus - &x_minus) / (2.0 * h);
+        let fd_second = (&x_plus - &(&x_0 * 2.0) + &x_minus) / (h * h);
+        let scale1 = fd_first.iter().fold(1e-30_f64, |acc, v| acc.max(v.abs()));
+        for (x, y) in derivs.design_first[0].iter().zip(fd_first.iter()) {
+            assert!(
+                (x - y).abs() <= 5e-5 * scale1,
+                "∂X/∂lnℓ: analytic {x:.6e} vs FD {y:.6e}"
             );
-            let ell = frozen.length_scale;
-            let (x, s) = build_at(ell);
-            let [value, first, second] = smoother_jets(
-                [
-                    &x,
-                    &centered(derivs.design_first[0].clone()),
-                    &centered(derivs.design_second_diag[0].clone()),
-                ],
-                [&s, &sum(&derivs.penalties_first[0]), &sum(&derivs.penalties_second_diag[0])],
+        }
+        let scale2 = fd_second.iter().fold(1e-30_f64, |acc, v| acc.max(v.abs()));
+        for (x, y) in derivs.design_second_diag[0].iter().zip(fd_second.iter()) {
+            assert!(
+                (x - y).abs() <= 1e-3 * scale2,
+                "∂²X/∂lnℓ²: analytic {x:.6e} vs FD {y:.6e}"
             );
-            let h: f64 = 1e-3;
-            let (plus, minus) = (smoother_at(ell * h.exp()), smoother_at(ell * (-h).exp()));
-            for (name, jet, difference, tolerance) in [
-                ("first", &first, (&plus - &minus) / (2.0 * h), 5e-5),
-                ("second", &second, (&plus - &(&value * 2.0) + &minus) / (h * h), 1e-3),
-            ] {
-                let scale = difference.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-                let gap = (jet - &difference).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-                eprintln!("{name}: gap {gap:.2e} of {scale:.2e}, chart {}", chart.is_some());
-                assert!(gap <= tolerance * scale, "{name} derivative: gap {gap:e} of {scale:e}");
+        }
+
+        for candidate in 0..=energies {
+            let fd_penalty_first = (&plus.active_penalties[candidate].matrix
+                - &minus.active_penalties[candidate].matrix)
+                / (2.0 * h);
+            let fd_penalty_second = (&plus.active_penalties[candidate].matrix
+                - &(&at.active_penalties[candidate].matrix * 2.0)
+                + &minus.active_penalties[candidate].matrix)
+                / (h * h);
+            // A central difference cannot resolve a derivative below its own
+            // cancellation noise: differencing entries of size `E` at step `h`
+            // leaves `~ε·E/h` in the first difference and `~ε·E/h²` in the
+            // second, whatever the true derivative is. The null component's
+            // shipped matrix (the rebuilt metric-consistent ridge) is EXACTLY
+            // ℓ-invariant, so its analytic jets are exactly zero and its FD is
+            // pure noise — measured at 3.5e-13 against a `1e-12` scale floor
+            // that predates the exact answer. Grading that against a relative
+            // tolerance alone asserts the ORACLE is exact, which it is not.
+            // The factor 8 covers the handful of roundings between the two
+            // rebuilds; it is not a fudge on the gradient, which is still
+            // graded relatively wherever the FD resolves anything.
+            let entry_scale = [&plus, &minus, &at]
+                .iter()
+                .flat_map(|built| built.active_penalties[candidate].matrix.iter())
+                .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+            let first_floor = 8.0 * f64::EPSILON * entry_scale / h;
+            let second_floor = 8.0 * f64::EPSILON * entry_scale / (h * h);
+            let first_scale = fd_penalty_first
+                .iter()
+                .fold(1e-12_f64, |acc, value| acc.max(value.abs()));
+            let second_scale = fd_penalty_second
+                .iter()
+                .fold(1e-10_f64, |acc, value| acc.max(value.abs()));
+            for (analytic, finite_difference) in derivs.penalties_first[0][candidate]
+                .iter()
+                .zip(fd_penalty_first.iter())
+            {
+                assert!(
+                    (analytic - finite_difference).abs() <= 1e-4 * first_scale + first_floor,
+                    "candidate {candidate} ∂S~/∂lnℓ: analytic {analytic:.6e} vs FD \
+                     {finite_difference:.6e} (rel budget {:.3e}, oracle floor {first_floor:.3e})",
+                    1e-4 * first_scale
+                );
+            }
+            for (analytic, finite_difference) in derivs.penalties_second_diag[0][candidate]
+                .iter()
+                .zip(fd_penalty_second.iter())
+            {
+                assert!(
+                    (analytic - finite_difference).abs() <= 5e-3 * second_scale + second_floor,
+                    "candidate {candidate} ∂²S~/∂lnℓ²: analytic {analytic:.6e} vs FD \
+                     {finite_difference:.6e} (rel budget {:.3e}, oracle floor {second_floor:.3e})",
+                    5e-3 * second_scale
+                );
             }
         }
-    }
-
-    /// A trial of the range search is the model a build at that range makes. It is refused where
-    /// the term has fewer directions than the search started with, and so is a chart that is not
-    /// the term's own.
-    #[test]
-    fn a_frozen_chart_moves_with_its_range() {
-        let (data, frozen) = frozen_spec_fixture(0.0, false);
-        let start = frozen.length_scale;
-        for shift in [-0.3_f64, 0.0, 0.02, 0.3] {
-            let ell = start * shift.exp();
-            let mut fresh = frozen.clone();
-            fresh.length_scale = ell;
-            fresh.identifiability = MeasureJetIdentifiability::CenterSumToZero;
-            let mut moved = frozen.clone();
-            moved.length_scale = ell;
-            moved.identifiability = measure_jet_chart_at_length_scale(&frozen, ell)
-                .expect("the moved chart")
-                .expect("every direction is resolved here");
-            let design = |spec: &MeasureJetBasisSpec| {
-                build_measure_jet_basis(data.view(), spec).expect("build").design.to_dense()
-            };
-            let (fresh, moved) = (design(&fresh), design(&moved));
-            assert_eq!(fresh.dim(), moved.dim(), "at {shift}");
-            let gap = (&fresh - &moved).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            assert!(gap <= 1e-12, "the moved chart differs from the build by {gap:e} at {shift}");
-        }
-        let far = measure_jet_chart_at_length_scale(&frozen, start * 1e6).expect("a far range");
-        assert!(far.is_none(), "70 centers have a few directions at such a range");
-
-        let MeasureJetIdentifiability::FrozenTransform { transform } = &frozen.identifiability
-        else {
-            panic!("the fixture freezes its chart");
-        };
-        let mut placed = frozen.clone();
-        placed.identifiability =
-            MeasureJetIdentifiability::FrozenTransform { transform: transform * 2.0 };
-        assert!(measure_jet_chart_at_length_scale(&placed, start).is_err());
     }
 
     /// The `CenterSumToZero` arm's `ln ℓ` design jet against central differences
@@ -4190,9 +4047,16 @@ mod tests {
     ///
     /// # Why this exists beside `psi_producer_matches_fd_length_scale`
     ///
-    /// That test starts from a frozen chart, as the joint search does. The range
-    /// screen builds with `MeasureJetIdentifiability::CenterSumToZero`, and this
-    /// checks the jets it gets, column space by column space, without a penalty.
+    /// That test is the file's only finite-difference gate on the ℓ derivative,
+    /// and it CANNOT reach this code. It builds from `frozen_spec_fixture`, whose
+    /// spec carries `MeasureJetIdentifiability::FrozenTransform`, while
+    /// `representer_section_log_length_jets` is gated on
+    /// `MeasureJetIdentifiability::CenterSumToZero`. A frozen transform replays
+    /// one coefficient chart and holds `Z` fixed; the default arm realizes `Z` at
+    /// every range and has to carry its motion. The two arms are complementary,
+    /// so a 302-line derivative path landed on the default arm — inside an archive
+    /// of a dirty tree, `bf3398e863` — and the suite stayed green while the
+    /// realized `V′` sat at −1314.42 against a central difference of +9.47.
     ///
     /// # The bar
     ///
@@ -4242,7 +4106,7 @@ mod tests {
             "the explicit realized range must rebuild the auto design"
         );
 
-        let derivs = build_measure_jet_basis_psi_derivatives(data.view(), &spec, None)
+        let derivs = build_measure_jet_basis_psi_derivatives(data.view(), &spec)
             .expect("psi derivatives on the CenterSumToZero arm");
         assert_eq!(
             derivs.design_first.len(),

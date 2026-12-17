@@ -1,5 +1,5 @@
 //! Regression test for #1629: `matern(x1, x2)` recovered a fine 2-D surface
-//! ~6× worse than `thinplate()`/`te()`, and `k=` had no effect.
+//! ~6× worse than `tps()`/`te()`, and `k=` had no effect.
 //!
 //! ROOT CAUSE: the cold build evaluates the K Matérn kernel columns at the
 //! default seed length scale, realizes the design over the n data rows, and
@@ -110,7 +110,7 @@ fn matern_cold_design_does_not_collapse_and_k_has_effect_1629() {
 
     // thinplate is the never-collapsing reference (#1629 reported it at ~200).
     // matern must now resolve a comparable basis width, not a fraction of it.
-    let thinplate = cold_design_cols("y ~ thinplate(x1, x2)", &ds, &cfg);
+    let thinplate = cold_design_cols("y ~ tps(x1, x2)", &ds, &cfg);
     assert!(
         matern_default + 40 >= thinplate,
         "matern(x1, x2) ({matern_default} cols) must resolve a basis comparable to \

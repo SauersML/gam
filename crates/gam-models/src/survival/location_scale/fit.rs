@@ -131,7 +131,7 @@ fn fit_survival_location_scale_spec_authority(
     authority: SurvivalLocationScaleFitAuthority<'_>,
 ) -> Result<UnifiedFitResult, FitFailure> {
     let prepared = prepare_survival_location_scale_model(&spec)?;
-    let options = survival_blockwise_fit_options(&spec);
+    let options = survival_blockwise_fit_options();
     // Fully reduced constant-scale PARAMETRIC AFT regime (issue #736/#735/#721):
     // every block is parametric and unpenalized, so REML/LAML smoothing
     // selection is vacuous and the coupled exact-joint REML optimizer is the
@@ -819,9 +819,6 @@ pub(crate) fn fit_survival_location_scale_terms(
             timewiggle_block: spec.timewiggle_block.clone(),
             linkwiggle_block,
             baseline_theta_tangents: baseline.map(|b| Arc::new(b.tangents.clone())),
-            cache_session: spec.cache_session.clone(),
-            persistent_warm_start_store: spec.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: spec.cache_mirror_sessions.clone(),
         })
     };
     // The ρ domain of every block that owns a ρ coordinate (time, threshold,
@@ -850,7 +847,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         let prepared = prepare_survival_location_scale_model(&seed_spec)?;
         let (rho_lower, rho_upper) = crate::fit_orchestration::drivers::realized_blocks_rho_domain(
             &prepared.blockspecs,
-            &survival_blockwise_fit_options(&seed_spec),
+            &survival_blockwise_fit_options(),
             layout.total(),
         )?;
         (rho_lower, rho_upper, prepared.time_parameterization())
@@ -1028,7 +1025,7 @@ pub(crate) fn fit_survival_location_scale_terms(
                 other => other,
             };
             let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(&assembled),
+                &survival_blockwise_fit_options(),
             );
             let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
             let owned = evaluate_custom_family_joint_hyper_owned(
@@ -1078,28 +1075,7 @@ pub(crate) fn fit_survival_location_scale_terms(
             )
         })?;
     let threshold_design = designs.remove(0);
-    let mut fit = solved.fit;
-    // The threshold and log-σ blocks enter the survival likelihood through
-    // `(g(t) − η_t)/σ`, so they are not Fisher-orthogonal and the threshold
-    // block's own score is not its efficient score: every `group()` row of the
-    // threshold predictor says the test has no row state, rather than
-    // reporting that none was recorded.
-    let threshold_start = fit
-        .blocks
-        .iter()
-        .position(|block| block.role == gam_problem::BlockRole::Threshold)
-        .map_or(0, |index| {
-            fit.blocks[..index]
-                .iter()
-                .map(|block| block.beta.len())
-                .sum()
-        });
-    fit.artifacts.random_effect_tests =
-        crate::fit_orchestration::drivers::random_effect_unavailable_records(
-            &threshold_design,
-            threshold_start,
-            gam_terms::inference::random_effect_test::RandomEffectTestUnavailable::NoIrlsRowState,
-        );
+    let fit = solved.fit;
     Ok(SurvivalLocationScaleTermFitResult {
         fit,
         time_parameterization,

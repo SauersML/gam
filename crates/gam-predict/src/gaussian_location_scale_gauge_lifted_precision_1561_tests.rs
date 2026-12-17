@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! #1561: the prediction precision route refused every non-identity coefficient gauge
-//! (`usable_penalized_hessian`). So a custom-family fit whose penalized precision stays on
+//! (`UnifiedFitResult::coefficient_precision`). So a custom-family fit whose penalized precision stays on
 //! the reduced active coordinates of `β = T·θ + a` had no prediction standard errors
 //! whenever the dense covariance was absent.
 //!
@@ -19,7 +19,7 @@
 //! with the rank-reveal slack the identifiability compiler uses.
 
 use crate::gaussian_location_scale::GaussianLocationScalePredictor;
-use crate::{InferenceCovarianceMode, PredictInput, PredictUncertaintyOptions, PredictableModel};
+use crate::{BandRequest, InferenceCovarianceMode, PredictInput, RowTerms, with_posterior};
 use faer::Side;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::faer_ndarray::FaerEigh;
@@ -111,7 +111,6 @@ fn gauge_lifted_precision_predicts_the_dense_covariance_bands_on_a_dropped_colum
             .clone(),
         sigma_floor: 0.01,
         response_scale: fitted.response_scale,
-        covariance: None,
         link_wiggle: None,
     };
     let rows = fitted.fit.mean_design.design.nrows();
@@ -123,15 +122,22 @@ fn gauge_lifted_precision_predicts_the_dense_covariance_bands_on_a_dropped_colum
         auxiliary_scalar: None,
         auxiliary_matrix: None,
     };
-    let options = PredictUncertaintyOptions {
-        covariance_mode: InferenceCovarianceMode::Conditional,
-        includeobservation_interval: false,
-        ..Default::default()
+    let bands = BandRequest {
+        level: 0.95,
+        covariance: InferenceCovarianceMode::Conditional,
+        observation: false,
     };
-
-    let dense = predictor
-        .predict_full_uncertainty(&input, &unified, &options)
-        .expect("dense-covariance prediction");
+    let standard_errors = |fit| {
+        with_posterior(&predictor, fit, Some(&bands), |posterior| {
+            posterior.predict(&input, RowTerms::default())
+        })
+        .and_then(|prediction| prediction)
+        .expect("a prediction")
+        .credible
+        .expect("a band")
+        .eta_standard_error
+    };
+    let dense = standard_errors(&unified);
 
     let mut precision_only = unified.clone();
     precision_only.covariance_conditional = None;
@@ -139,13 +145,7 @@ fn gauge_lifted_precision_predicts_the_dense_covariance_bands_on_a_dropped_colum
         precision_only.beta_covariance().is_none(),
         "the precision arm carries no dense conditional covariance"
     );
-    let lifted = predictor
-        .predict_full_uncertainty(&input, &precision_only, &options)
-        .expect("the gauge-lifted precision predicts standard errors without a dense covariance");
-    assert!(
-        matches!(lifted.covariance_source, InferenceCovarianceMode::Conditional),
-        "the precision arm answers the conditional covariance mode"
-    );
+    let lifted = standard_errors(&precision_only);
 
     let hessian = precision_only
         .penalized_hessian()
@@ -164,15 +164,9 @@ fn gauge_lifted_precision_predicts_the_dense_covariance_bands_on_a_dropped_colum
     );
     let tolerance = 64.0 * f64::EPSILON * (largest / smallest);
 
-    assert_eq!(dense.eta_standard_error.len(), rows);
-    assert_eq!(lifted.eta_standard_error.len(), rows);
+    assert_eq!((dense.len(), lifted.len()), (rows, rows));
     let mut worst = 0.0_f64;
-    for (row, (&from_dense, &from_precision)) in dense
-        .eta_standard_error
-        .iter()
-        .zip(lifted.eta_standard_error.iter())
-        .enumerate()
-    {
+    for (row, (&from_dense, &from_precision)) in dense.iter().zip(&lifted).enumerate() {
         assert!(
             from_dense.is_finite() && from_dense > 0.0,
             "row {row}: the dense-covariance η standard error must be positive and finite, got {from_dense:e}"

@@ -1,11 +1,7 @@
-use gam::inference::probability::{normal_cdf, normal_pdf};
+use gam::inference::probability::normal_pdf;
 use gam::solver::mixture_link::inverse_link_jet_for_inverse_link;
 use gam::types::{InverseLink, LatentCLogLogState, LinkComponent, MixtureLinkState, StandardLink};
 use ndarray::array;
-
-fn central_diff(f: impl Fn(f64) -> f64, x: f64, h: f64) -> f64 {
-    (f(x + h) - f(x - h)) / (2.0 * h)
-}
 
 #[test]
 fn probit_derivative_identities_match_hermite_forms() {
@@ -104,17 +100,5 @@ fn mixture_inverse_link_mu_matches_weighted_component_sum_for_two_components() {
     assert!(
         (mix_jet.mu - expected).abs() < 1e-12,
         "mixture inverse-link mean should equal the probability-weighted sum of component means"
-    );
-}
-
-#[test]
-fn probit_first_derivative_matches_finite_difference() {
-    let eta = -1.1;
-    let h = 1e-6;
-    let num = central_diff(normal_cdf, eta, h);
-    let phi = normal_pdf(eta);
-    assert!(
-        (num - phi).abs() < 1e-6,
-        "normal cdf derivative should match the normal pdf under central finite differences"
     );
 }
