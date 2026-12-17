@@ -1,6 +1,6 @@
 //! Horizontal concatenation of design blocks.
 
-use crate::faer_ndarray::{fast_ab, fast_atb};
+use crate::faer_ndarray::fast_ab;
 use super::dense_design::DenseDesignMatrix;
 use super::design::DesignMatrix;
 use super::gram::{certify_signed_weights, weighted_crossprod_dense};
@@ -12,7 +12,9 @@ use super::random_effect::RandomEffectOperator;
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
-use ndarray::{Array1, Array2, ArrayViewMut2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, s};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use rayon::slice::ParallelSliceMut;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -42,6 +44,13 @@ impl DesignBlock {
             Self::Sparse(s) => s.ncols(),
             Self::RandomEffect(op) => op.ncols(),
             Self::Intercept(_) => 1,
+        }
+    }
+
+    fn as_dense_ref(&self) -> Option<&Array2<f64>> {
+        match self {
+            Self::Dense(design) => design.as_dense_ref(),
+            Self::Sparse(_) | Self::RandomEffect(_) | Self::Intercept(_) => None,
         }
     }
 
@@ -195,6 +204,11 @@ impl BlockDesignOperator {
         })
     }
 
+    /// The columns of block `index`.
+    fn columns(&self, index: usize) -> Range<usize> {
+        self.col_offsets[index]..self.col_offsets[index + 1]
+    }
+
     fn weighted_cross_chunked(
         &self,
         left: &DesignBlock,
@@ -209,13 +223,6 @@ impl BlockDesignOperator {
             let left_chunk = left.try_row_chunk(start..end).map_err(|e| e.to_string())?;
             let right_chunk = right.try_row_chunk(start..end).map_err(|e| e.to_string())?;
             for local in 0..(end - start) {
-                // Cross-block X_iᵀ diag(w) X_j is linear in w and well-defined
-                // for any sign — observed-Hessian assembly (binomial+cloglog,
-                // Gamma+identity, etc.) legitimately supplies signed w_hessian
-                // here. The prior `.max(0.0)` silently zeroed the negative-
-                // curvature contribution, producing an inconsistent off-
-                // diagonal block. Mirrors the dense-rows kernel's sign-correct
-                // accumulation a few hundred lines above.
                 let wi = weights[start + local];
                 if wi == 0.0 {
                     continue;
@@ -234,239 +241,91 @@ impl BlockDesignOperator {
         Ok(cross)
     }
 
-    fn quadratic_form_diag_cross_chunked(
-        &self,
-        block_a: &DesignBlock,
-        block_b: &DesignBlock,
-        m_ab: &Array2<f64>,
-    ) -> Result<Array1<f64>, String> {
-        let mut out = Array1::<f64>::zeros(self.n);
-        for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-            let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-            let a_chunk = block_a
-                .try_row_chunk(start..end)
-                .map_err(|e| e.to_string())?;
-            let b_chunk = block_b
-                .try_row_chunk(start..end)
-                .map_err(|e| e.to_string())?;
-            let a_m = fast_ab(&a_chunk, m_ab);
-            for local in 0..(end - start) {
-                out[start + local] = a_m.row(local).dot(&b_chunk.row(local));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Compute the cross-block X_i' diag(w) X_j for blocks i < j.
+    /// `X_iᵀ·diag(w)·X_j` for two different blocks. A weight may be negative: the
+    /// observed curvature of a non-canonical link is.
     fn cross_block(
         &self,
         i: usize,
         j: usize,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        match (&self.blocks[i], &self.blocks[j]) {
-            // ── Dense × Dense ───────────────────────────────────────────
-            (DesignBlock::Dense(d_i), DesignBlock::Dense(d_j)) => {
-                if let (Some(xi), Some(xj)) = (d_i.as_dense_ref(), d_j.as_dense_ref()) {
-                    weighted_crossprod_dense(xi, weights, xj)
-                } else {
-                    self.weighted_cross_chunked(&self.blocks[i], &self.blocks[j], weights)
-                }
+        let (left, right) = (&self.blocks[i], &self.blocks[j]);
+        match (left, left.as_dense_ref(), right, right.as_dense_ref()) {
+            (DesignBlock::Intercept(_), _, _, _) => {
+                Ok(right.apply_transpose(weights).insert_axis(Axis(0)))
             }
-            (DesignBlock::Dense(_), DesignBlock::Sparse(_))
-            | (DesignBlock::Sparse(_), DesignBlock::Dense(_))
-            | (DesignBlock::Sparse(_), DesignBlock::Sparse(_))
-            | (DesignBlock::Sparse(_), DesignBlock::RandomEffect(_))
-            | (DesignBlock::RandomEffect(_), DesignBlock::Sparse(_)) => {
-                self.weighted_cross_chunked(&self.blocks[i], &self.blocks[j], weights)
+            (_, _, DesignBlock::Intercept(_), _) => {
+                Ok(left.apply_transpose(weights).insert_axis(Axis(1)))
             }
-
-            // ── Dense × RandomEffect ────────────────────────────────────
-            (DesignBlock::Dense(d), DesignBlock::RandomEffect(re)) => {
-                if let Some(dense) = d.as_dense_ref() {
-                    re.weighted_cross_with_dense(dense, weights)
-                } else {
-                    self.weighted_cross_chunked(&self.blocks[i], &self.blocks[j], weights)
-                }
+            (DesignBlock::RandomEffect(a), _, DesignBlock::RandomEffect(b), _) => {
+                a.weighted_cross_with_re(b, weights)
             }
-            (DesignBlock::RandomEffect(re), DesignBlock::Dense(d)) => {
-                if let Some(dense) = d.as_dense_ref() {
-                    let cross_t = re.weighted_cross_with_dense(dense, weights)?;
-                    Ok(cross_t.t().to_owned())
-                } else {
-                    self.weighted_cross_chunked(&self.blocks[i], &self.blocks[j], weights)
-                }
+            (DesignBlock::RandomEffect(levels), _, _, Some(y)) => {
+                Ok(levels.weighted_cross_with_dense(y, weights)?.reversed_axes())
             }
-
-            // ── RandomEffect × RandomEffect ─────────────────────────────
-            (DesignBlock::RandomEffect(re_a), DesignBlock::RandomEffect(re_b)) => {
-                re_a.weighted_cross_with_re(re_b, weights)
+            (_, Some(x), DesignBlock::RandomEffect(levels), _) => {
+                levels.weighted_cross_with_dense(x, weights)
             }
-
-            // ── Intercept × anything ────────────────────────────────────
-            // 1'·diag(w)·B_j  →  (1 × p_j) where entry [0,c] = Σ_i w[i] * B_j[i,c]
-            (DesignBlock::Intercept(_), other) => {
-                // Signed w (no `.max(0.0)`) — see the sign-honest `diag_xtw_x`
-                // contract; this cross term feeds the same XᵀWX assembly.
-                let pj = other.ncols();
-                let mut cross = Array2::<f64>::zeros((1, pj));
-                let row = other.apply_transpose(weights);
-                cross.row_mut(0).assign(&row);
-                Ok(cross)
-            }
-            (other, DesignBlock::Intercept(_)) => {
-                let pi = other.ncols();
-                let mut cross = Array2::<f64>::zeros((pi, 1));
-                let col = other.apply_transpose(weights);
-                cross.column_mut(0).assign(&col);
-                Ok(cross)
-            }
+            (_, Some(x), _, Some(y)) => weighted_crossprod_dense(x, weights, y),
+            _ => self.weighted_cross_chunked(left, right, weights),
         }
     }
 
-    /// Diagonal contribution diag(X_k M X_k') for a single block.
-    fn quadratic_form_diag_block(
+    /// One value per row: `fill` writes those of the rows it is given.
+    fn by_row_chunks(
         &self,
-        block: &DesignBlock,
-        m_kk: &Array2<f64>,
+        fill: impl Fn(Range<usize>, &mut [f64]) -> Result<(), MatrixMaterializationError> + Sync,
     ) -> Result<Array1<f64>, String> {
-        match block {
-            DesignBlock::Dense(d) => {
-                if let Some(dense) = d.as_dense_ref() {
-                    let xm = fast_ab(dense, m_kk);
-                    let mut out = Array1::<f64>::zeros(self.n);
-                    ndarray::Zip::from(&mut out)
-                        .and(dense.rows())
-                        .and(xm.rows())
-                        .par_for_each(|o, dr, xmr| *o = dr.dot(&xmr));
-                    Ok(out)
-                } else {
-                    d.quadratic_form_diag(m_kk)
-                }
-            }
-            DesignBlock::Sparse(s) => {
-                let sparse = DesignMatrix::Sparse(s.clone());
-                sparse.quadratic_form_diag(m_kk)
-            }
-            DesignBlock::RandomEffect(re) => {
-                use rayon::prelude::*;
-                let out: Vec<f64> = re
-                    .group_ids
-                    .par_iter()
-                    .map(|g| g.map(|g| m_kk[[g, g]]).unwrap_or(0.0))
-                    .collect();
-                Ok(Array1::from(out))
-            }
-            DesignBlock::Intercept(_) => {
-                // Row i of intercept block is [1], so contribution = M[0,0] for all i.
-                Ok(Array1::from_elem(self.n, m_kk[[0, 0]]))
-            }
-        }
+        let mut out = vec![0.0; self.n];
+        gam_runtime::parallel::fan_out(|| {
+            out.par_chunks_mut(OPERATOR_ROW_CHUNK_SIZE).enumerate().try_for_each(|(chunk, out)| {
+                let start = chunk * OPERATOR_ROW_CHUNK_SIZE;
+                fill(start..start + out.len(), out)
+            })
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(Array1::from(out))
     }
 
-    /// Cross-block contribution diag(X_a M_ab X_b') for two distinct blocks.
-    fn quadratic_form_diag_cross(
+    /// `diag(X_a·M·X_bᵀ)`, where both may be the same block.
+    fn quadratic_form_diag_pair(
         &self,
-        block_a: &DesignBlock,
-        block_b: &DesignBlock,
-        m_ab: &Array2<f64>,
+        a: &DesignBlock,
+        b: &DesignBlock,
+        middle: ArrayView2<'_, f64>,
     ) -> Result<Array1<f64>, String> {
-        match (block_a, block_b) {
-            (DesignBlock::Dense(da), DesignBlock::Dense(db)) => {
-                if let (Some(da), Some(db)) = (da.as_dense_ref(), db.as_dense_ref()) {
-                    let da_m = fast_ab(da, m_ab);
-                    let mut out = Array1::<f64>::zeros(self.n);
-                    ndarray::Zip::from(&mut out)
-                        .and(da_m.rows())
-                        .and(db.rows())
-                        .par_for_each(|o, ar, br| *o = ar.dot(&br));
-                    Ok(out)
-                } else {
-                    self.quadratic_form_diag_cross_chunked(block_a, block_b, m_ab)
-                }
-            }
-            (DesignBlock::Dense(_), DesignBlock::Sparse(_))
-            | (DesignBlock::Sparse(_), DesignBlock::Dense(_))
-            | (DesignBlock::Sparse(_), DesignBlock::Sparse(_))
-            | (DesignBlock::Sparse(_), DesignBlock::RandomEffect(_))
-            | (DesignBlock::RandomEffect(_), DesignBlock::Sparse(_)) => {
-                self.quadratic_form_diag_cross_chunked(block_a, block_b, m_ab)
-            }
-            (DesignBlock::Dense(d), DesignBlock::RandomEffect(re)) => {
-                let mut out = Array1::<f64>::zeros(self.n);
-                for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-                    let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-                    let chunk = d.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-                    for local in 0..chunk.nrows() {
-                        let i = start + local;
-                        if let Some(g) = re.group_ids[i] {
-                            let mut val = 0.0;
-                            for j in 0..chunk.ncols() {
-                                val += chunk[[local, j]] * m_ab[[j, g]];
-                            }
-                            out[i] = val;
+        match (a, b) {
+            (DesignBlock::RandomEffect(a), DesignBlock::RandomEffect(b)) => {
+                self.by_row_chunks(|rows, out| {
+                    let levels = a.group_ids[rows.clone()].iter().zip(&b.group_ids[rows]);
+                    for (value, levels) in out.iter_mut().zip(levels) {
+                        if let (&Some(g), &Some(h)) = levels {
+                            *value = middle[[g, h]];
                         }
                     }
-                }
-                Ok(out)
+                    Ok(())
+                })
             }
-            (DesignBlock::RandomEffect(re), DesignBlock::Dense(d)) => {
-                let mut out = Array1::<f64>::zeros(self.n);
-                for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-                    let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-                    let chunk = d.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-                    for local in 0..chunk.nrows() {
-                        let i = start + local;
-                        if let Some(g) = re.group_ids[i] {
-                            let mut val = 0.0;
-                            for j in 0..chunk.ncols() {
-                                val += m_ab[[g, j]] * chunk[[local, j]];
-                            }
-                            out[i] = val;
-                        }
+            (DesignBlock::RandomEffect(_), _) => {
+                self.quadratic_form_diag_pair(b, a, middle.reversed_axes())
+            }
+            (_, DesignBlock::RandomEffect(b)) => self.by_row_chunks(|rows, out| {
+                let x = a.try_row_chunk(rows.clone())?;
+                for ((value, x), level) in out.iter_mut().zip(x.rows()).zip(&b.group_ids[rows]) {
+                    if let &Some(g) = level {
+                        *value = x.dot(&middle.column(g));
                     }
                 }
-                Ok(out)
-            }
-            (DesignBlock::RandomEffect(re_a), DesignBlock::RandomEffect(re_b)) => {
-                use rayon::prelude::*;
-                let out: Vec<f64> = re_a
-                    .group_ids
-                    .par_iter()
-                    .zip(re_b.group_ids.par_iter())
-                    .map(|(ga, gb)| match (ga, gb) {
-                        (Some(ga), Some(gb)) => m_ab[[*ga, *gb]],
-                        _ => 0.0,
-                    })
-                    .collect();
-                Ok(Array1::from(out))
-            }
-
-            // Intercept × anything: contribution at row i = m_ab[0, :] · row_i(B_b)
-            (DesignBlock::Intercept(_), other) => {
-                let m_row = m_ab.row(0);
-                let mut out = Array1::<f64>::zeros(self.n);
-                for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-                    let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-                    let chunk = other.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-                    for local in 0..(end - start) {
-                        out[start + local] = chunk.row(local).dot(&m_row);
-                    }
+                Ok(())
+            }),
+            _ => self.by_row_chunks(|rows, out| {
+                let xm = fast_ab(&a.try_row_chunk(rows.clone())?, &middle);
+                let y = b.try_row_chunk(rows)?;
+                for ((value, xm), y) in out.iter_mut().zip(xm.rows()).zip(y.rows()) {
+                    *value = xm.dot(&y);
                 }
-                Ok(out)
-            }
-            (other, DesignBlock::Intercept(_)) => {
-                let m_col = m_ab.column(0);
-                let mut out = Array1::<f64>::zeros(self.n);
-                for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-                    let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-                    let chunk = other.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-                    for local in 0..(end - start) {
-                        out[start + local] = chunk.row(local).dot(&m_col);
-                    }
-                }
-                Ok(out)
-            }
+                Ok(())
+            }),
         }
     }
 }
@@ -483,9 +342,7 @@ impl LinearOperator for BlockDesignOperator {
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
         let mut out = Array1::<f64>::zeros(self.n);
         for (idx, block) in self.blocks.iter().enumerate() {
-            let start = self.col_offsets[idx];
-            let end = self.col_offsets[idx + 1];
-            let slice = vector.slice(s![start..end]).to_owned();
+            let slice = vector.slice(s![self.columns(idx)]).to_owned();
             let contribution = block.apply(&slice);
             out += &contribution;
         }
@@ -495,83 +352,26 @@ impl LinearOperator for BlockDesignOperator {
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
         let mut out = Array1::<f64>::zeros(self.total_cols);
         for (idx, block) in self.blocks.iter().enumerate() {
-            let start = self.col_offsets[idx];
-            let end = self.col_offsets[idx + 1];
-            let transposed = block.apply_transpose(vector);
-            out.slice_mut(s![start..end]).assign(&transposed);
+            out.slice_mut(s![self.columns(idx)]).assign(&block.apply_transpose(vector));
         }
         out
     }
 
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         certify_signed_weights("BlockDesignOperator::diag_xtw_x", weights, self.n)?;
-        let p = self.total_cols;
-        let mut result = Array2::<f64>::zeros((p, p));
-
-        // Diagonal blocks.
-        for (idx, block) in self.blocks.iter().enumerate() {
-            let start = self.col_offsets[idx];
-            let end = self.col_offsets[idx + 1];
-            let block_xtwx = block.diag_xtw_x(weights)?;
+        let mut result = Array2::<f64>::zeros((self.total_cols, self.total_cols));
+        for (i, block) in self.blocks.iter().enumerate() {
+            let rows = self.columns(i);
             result
-                .slice_mut(s![start..end, start..end])
-                .assign(&block_xtwx);
-        }
-
-        // Cross blocks (i, j) for i < j.
-        //
-        // Perf (#1017): the shared weight-scaled design `diag(w)·X_i` is
-        // identical across every pairing `(i, j>i)`. The prior code recomputed
-        // it inside each `cross_block` call (re-scaling X_i by w once per
-        // partner j) and folded the product with a naive O(n·p_i·p_j) triple
-        // loop. We now scale each dense block by `w` exactly ONCE up front and
-        // route every Dense×Dense pair through a single blocked BLAS GEMM
-        // (`fast_atb`), collapsing the c² hand-rolled accumulations into c²
-        // batched matmuls over a design that is weight-scaled c times instead
-        // of O(c²) times. Non-dense pairs keep their specialized kernels.
-        //
-        // Bit-identity: `cross[a,b] = Σ_i w_i · X_i[i,a] · X_j[i,b]` is exactly
-        // `(diag(w)·X_i)ᵀ · X_j`, so pre-scaling then GEMM is the same sum,
-        // reassociated only by the matmul's blocking (≤1e-10).
-        // Only blocks that can appear on the LEFT of an `i < j` pair are ever
-        // read below, so the last block's weight-scaled copy would be a full
-        // n×p_last allocate-and-fill that nothing reads — the whole cost of
-        // this optimization with none of its benefit, once per assembly.
-        let cross_left_blocks = self.blocks.len().saturating_sub(1);
-        let weighted_dense: Vec<Option<Array2<f64>>> = self
-            .blocks
-            .iter()
-            .take(cross_left_blocks)
-            .map(|block| match block {
-                DesignBlock::Dense(d) => d.as_dense_ref().map(|x| {
-                    // diag(w)·X computed once; signed w (no .max(0.0)) to match
-                    // the asymmetric cross-block kernel's sign-correct form.
-                    x * &weights.view().insert_axis(Axis(1))
-                }),
-                _ => None,
-            })
-            .collect();
-
-        for i in 0..cross_left_blocks {
-            for j in (i + 1)..self.blocks.len() {
-                let cross = match (&weighted_dense[i], &self.blocks[j]) {
-                    // Fused Dense×Dense: single GEMM over the shared,
-                    // already-once-scaled left design.
-                    (Some(wx_i), DesignBlock::Dense(d_j)) => match d_j.as_dense_ref() {
-                        Some(x_j) => fast_atb(wx_i, x_j),
-                        None => self.cross_block(i, j, weights)?,
-                    },
-                    _ => self.cross_block(i, j, weights)?,
-                };
-                let si = self.col_offsets[i];
-                let ei = self.col_offsets[i + 1];
-                let sj = self.col_offsets[j];
-                let ej = self.col_offsets[j + 1];
-                result.slice_mut(s![si..ei, sj..ej]).assign(&cross);
-                result.slice_mut(s![sj..ej, si..ei]).assign(&cross.t());
+                .slice_mut(s![rows.clone(), rows.clone()])
+                .assign(&block.diag_xtw_x(weights)?);
+            for j in i + 1..self.blocks.len() {
+                let cross = self.cross_block(i, j, weights)?;
+                let columns = self.columns(j);
+                result.slice_mut(s![columns.clone(), rows.clone()]).assign(&cross.t());
+                result.slice_mut(s![rows.clone(), columns]).assign(&cross);
             }
         }
-
         Ok(result)
     }
 
@@ -579,10 +379,7 @@ impl LinearOperator for BlockDesignOperator {
         certify_signed_weights("BlockDesignOperator::diag_gram", weights, self.n)?;
         let mut out = Array1::<f64>::zeros(self.total_cols);
         for (idx, block) in self.blocks.iter().enumerate() {
-            let start = self.col_offsets[idx];
-            let end = self.col_offsets[idx + 1];
-            let block_diag = block.diag_gram(weights)?;
-            out.slice_mut(s![start..end]).assign(&block_diag);
+            out.slice_mut(s![self.columns(idx)]).assign(&block.diag_gram(weights)?);
         }
         Ok(out)
     }
@@ -624,40 +421,19 @@ impl DenseDesignOperator for BlockDesignOperator {
     }
 
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
-        // diag(X M X'): for each observation i, compute row_i(X) · M · row_i(X)'.
-        // With block structure, this decomposes into diagonal and cross-block terms.
         let mut out = Array1::<f64>::zeros(self.n);
-        let nb = self.blocks.len();
-
-        // Diagonal contributions: diag(X_k M_kk X_k')
-        for k in 0..nb {
-            let sk = self.col_offsets[k];
-            let ek = self.col_offsets[k + 1];
-            let m_kk = middle.slice(s![sk..ek, sk..ek]).to_owned();
-            let block_diag = self.quadratic_form_diag_block(&self.blocks[k], &m_kk)?;
-            out += &block_diag;
-        }
-
-        // Cross-block contributions: 2·diag(X_a M_ab X_b')
-        for a in 0..nb {
-            for b in (a + 1)..nb {
-                let sa = self.col_offsets[a];
-                let ea = self.col_offsets[a + 1];
-                let sb = self.col_offsets[b];
-                let eb = self.col_offsets[b + 1];
-                let m_ab = middle.slice(s![sa..ea, sb..eb]);
-
-                let cross_diag = self.quadratic_form_diag_cross(
-                    &self.blocks[a],
-                    &self.blocks[b],
-                    &m_ab.to_owned(),
-                )?;
-                for i in 0..self.n {
-                    out[i] += 2.0 * cross_diag[i];
-                }
+        for (a, left) in self.blocks.iter().enumerate() {
+            for (b, right) in self.blocks.iter().enumerate().skip(a) {
+                let middle = middle.slice(s![self.columns(a), self.columns(b)]);
+                let term = match left {
+                    DesignBlock::Sparse(x) if a == b => {
+                        DesignMatrix::Sparse(x.clone()).quadratic_form_diag(&middle.to_owned())?
+                    }
+                    _ => self.quadratic_form_diag_pair(left, right, middle)?,
+                };
+                out.scaled_add(if a == b { 1.0 } else { 2.0 }, &term);
             }
         }
-
         certified_quadratic_form_diag("BlockDesignOperator", out)
     }
 
@@ -673,13 +449,12 @@ impl DenseDesignOperator for BlockDesignOperator {
         }
         let mut out = Array2::<f64>::zeros((self.n, cols.len()));
         for (idx, block) in self.blocks.iter().enumerate() {
-            let cs = self.col_offsets[idx];
-            let ce = self.col_offsets[idx + 1];
+            let columns = self.columns(idx);
             let (targets, local): (Vec<usize>, Vec<usize>) = cols
                 .iter()
                 .enumerate()
-                .filter(|&(_, &j)| cs <= j && j < ce)
-                .map(|(k, &j)| (k, j - cs))
+                .filter(|&(_, j)| columns.contains(j))
+                .map(|(k, &j)| (k, j - columns.start))
                 .unzip();
             if local.is_empty() {
                 continue;
@@ -711,9 +486,7 @@ impl DenseDesignOperator for BlockDesignOperator {
             });
         }
         for (idx, block) in self.blocks.iter().enumerate() {
-            let cs = self.col_offsets[idx];
-            let ce = self.col_offsets[idx + 1];
-            block.row_chunk_into(rows.clone(), out.slice_mut(s![.., cs..ce]))?;
+            block.row_chunk_into(rows.clone(), out.slice_mut(s![.., self.columns(idx)]))?;
         }
         Ok(())
     }
@@ -721,10 +494,7 @@ impl DenseDesignOperator for BlockDesignOperator {
     fn to_dense(&self) -> Array2<f64> {
         let mut out = Array2::<f64>::zeros((self.n, self.total_cols));
         for (idx, block) in self.blocks.iter().enumerate() {
-            let start = self.col_offsets[idx];
-            let end = self.col_offsets[idx + 1];
-            let dense_block = block.to_dense();
-            out.slice_mut(s![.., start..end]).assign(&dense_block);
+            out.slice_mut(s![.., self.columns(idx)]).assign(&block.to_dense());
         }
         out
     }
