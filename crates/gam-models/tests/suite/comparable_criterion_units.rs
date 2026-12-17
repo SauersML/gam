@@ -110,6 +110,21 @@ fn a_fit_that_explains_more_scores_better_where_the_scale_is_estimated() {
     }
 }
 
+/// The ridge of a penalized slope is its covariate's mean square, 1e16 for a position in base
+/// pairs. The penalties of a smooth beside it count all the same: this score sizes its basis.
+#[test]
+fn a_ridge_in_large_units_hides_no_other_penalty() {
+    let formula = "y ~ linear(x) + s(z)";
+    let reference = fit(formula, 1.0, 1.0);
+    for unit in [1e4, 1e8] {
+        let other = fit(formula, unit, 1.0);
+        assert_eq!(other.artifacts.null_space_dim, Some(1), "unit {unit}");
+        assert_eq!(other.beta.len(), reference.beta.len(), "unit {unit}");
+        let (found, expected) = (score(&other), score(&reference));
+        assert!((found - expected).abs() <= 1e-5, "unit {unit}: {found}, and {expected} in ones");
+    }
+}
+
 /// A smooth that estimates its length scale is searched and scored on another route.
 #[test]
 fn an_estimated_length_scale_keeps_the_score_in_the_units_of_the_response() {
