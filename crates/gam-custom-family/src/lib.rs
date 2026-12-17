@@ -64,7 +64,7 @@ pub(crate) use gam_solve::model_types::{
 
 // --- lower-crate imports -------------------------------------------------
 pub(crate) use faer::Side;
-pub(crate) use gam_linalg::faer_ndarray::{FaerEigh, fast_atb};
+pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 pub(crate) use gam_linalg::matrix::{
     DesignMatrix,
     LinearOperator,

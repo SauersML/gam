@@ -449,7 +449,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             outer: Some(CertifiedOuter {
                 result: &certified_outer,
                 rho: &rho_star,
-                strength_of: &label_layout.evaluator_to_outer(),
+                strength_of: &label_layout.all_to_outer(),
                 psi_dimension: 0,
                 psi_scores: None,
                 hessian_absence: outer_hessian_absence,
