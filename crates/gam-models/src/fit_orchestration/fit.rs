@@ -1,7 +1,9 @@
 use super::*;
 use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
-use gam_terms::inference::smooth_score_test::{PriorPrecision, PriorStrength, PriorUncertainty};
+use gam_terms::inference::smooth_score_test::{
+    FirstPredictor, PriorPrecision, PriorStrength, PriorUncertainty, WorkingModel,
+};
 use gam_terms::smooth::PenaltyStructureHint;
 
 /// Inner-PIRLS controls shared by the survival-transformation baseline and
@@ -409,7 +411,7 @@ fn record_working_model(
         }
         let scores = pirls.likelihood_score();
         let eta = &pirls.final_eta - &offset - &design.affine_offset;
-        let mut working = gam_terms::inference::smooth_score_test::WorkingModel::new(
+        let mut working = WorkingModel::new(
             &design.design,
             eta.view(),
             pirls.finalweights.view(),
@@ -1489,8 +1491,10 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // the raw offsets) are the raw ones.
     let noise_has_intercept =
         gam_terms::smooth::term_collection_has_global_intercept(&request.spec.log_sigmaspec);
-    // The random-effect score test reads the raw response against the raw
-    // fitted mean and σ the remap below publishes.
+    // The score tests read the raw response against the raw fitted mean and σ
+    // the remap below publishes.
+    let raw_y = request.spec.y.clone();
+    let prior_weights = request.spec.weights.clone();
     if response_scale != 1.0 {
         request.spec.y.mapv_inplace(|v| v / response_scale);
         // The mean (identity-link) offset rides in the same units as y.
@@ -1523,7 +1527,57 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // refusals are shape disagreements inside that result (#2937).
     rescale_gaussian_location_scale_to_raw(&mut result, response_scale, &raw_offsets)
         .map_err(crate::gamlss::assembly_failure)?;
+    let working = mean_working_model(&result, &raw_y, &prior_weights);
+    result.fit.fit.artifacts.working_model = working;
     Ok(result)
+}
+
+/// The working linear model of the mean in a Gaussian location-scale fit, for the score tests of
+/// its terms, in the units of the response. `None` with a link wiggle: the mean is then not linear
+/// in the coefficients of its terms.
+fn mean_working_model(
+    result: &GaussianLocationScaleFitResult,
+    y: &Array1<f64>,
+    prior_weights: &Array1<f64>,
+) -> Option<WorkingModel> {
+    use gam_linalg::matrix::LinearOperator;
+    use gam_problem::BlockRole;
+
+    let fit = &result.fit.fit;
+    let design = &result.fit.mean_design;
+    let ([location, scale], [mean, log_sigma]) = (fit.blocks.as_slice(), fit.block_states.as_slice())
+    else {
+        return None;
+    };
+    if !matches!(location.role, BlockRole::Location | BlockRole::Mean)
+        || scale.role != BlockRole::Scale
+        || location.lambdas.len() != design.penalties.len()
+    {
+        return None;
+    }
+    let floor = result.response_scale * result.sigma_floor;
+    let sigma = log_sigma.eta.mapv(|eta| crate::sigma_link::logb_sigma_from_eta_scalar(floor, eta));
+    let precision = prior_weights / &(&sigma * &sigma);
+    let scores = &precision * &(y - &mean.eta);
+    let mut working = WorkingModel::new(
+        &design.design,
+        design.design.dot(&location.beta).view(),
+        precision.view(),
+        precision.view(),
+        scores.view(),
+    )?;
+    let gram = design.design.diag_xtw_x(&precision).ok()?;
+    // The smoothing parameters are those of the standardized response.
+    let unit = result.response_scale.powi(-2);
+    let mut penalized = gram.clone();
+    for (penalty, lambda) in design.penalties.iter().zip(&location.lambdas) {
+        let columns = penalty.col_range.clone();
+        penalized
+            .slice_mut(s![columns.clone(), columns])
+            .scaled_add(lambda * unit, &penalty.local);
+    }
+    working.first_predictor = Some(FirstPredictor { gram, penalized });
+    Some(working)
 }
 
 pub(crate) fn fit_dispersion_location_scale_model(
@@ -2034,14 +2088,14 @@ fn optimize_survival_transformation_smoothing(
         ));
     }
 
-    // Memoize the most recent (ρ, cost, gradient) triple. The outer BFGS bridge
+    // Memoize every solved (ρ, cost, gradient) triple. The outer BFGS bridge
     // queries this objective through TWO separate closures — a value-only probe
     // (line search) and a value+gradient probe (accepted step) — and routinely
     // re-asks for the SAME ρ across them (a successful line-search point becomes
     // the next gradient evaluation). Each `eval_at` call re-runs the full
     // constrained inner PIRLS over all n rows, so without memoization every
-    // accepted step pays for the identical inner solve twice. Caching one ρ (the
-    // last evaluated) collapses that duplicate to a hash-equality check; the
+    // accepted step pays for the identical inner solve twice. The memory
+    // collapses that duplicate to an equality check; the
     // returned cost/gradient are bit-identical to recomputing, so the BFGS path
     // and every asserted recovery bar are unchanged — only redundant inner
     // solves are removed. This mirrors the gamlss outer evaluator's `last_eval`
@@ -2056,9 +2110,15 @@ fn optimize_survival_transformation_smoothing(
     // then refused a converged fit for pricing value and curvature at two modes.
     // A line-search value probe stores no gradient, so a gradient request at its ρ
     // evaluates at its mode instead of reading one.
-    let eval_cache: std::cell::RefCell<
-        Option<(Array1<f64>, f64, Option<Array1<f64>>, Array1<f64>)>,
-    > = std::cell::RefCell::new(None);
+    //
+    // The certificate follows the criterion away from its point and then asks for that
+    // point again. P-IRLS from the last mode out there can stop short of the certificate's
+    // mode, and a fit already certified was refused. So no solved point is forgotten, and
+    // one asked for again is priced at its own mode, which is also where the next solve
+    // and the published refit start.
+    let solved_points: std::cell::RefCell<
+        Vec<(Array1<f64>, f64, Option<Array1<f64>>, Array1<f64>)>,
+    > = std::cell::RefCell::new(Vec::new());
     // Warm-start chaining for the inner PIRLS across outer probes (#2298). The
     // generic BFGS bridge evaluates this objective at a sequence of spatially
     // adjacent ρ — line-search probes walk along one direction and accepted steps
@@ -2099,15 +2159,15 @@ fn optimize_survival_transformation_smoothing(
     > {
         let physical_smoothing =
             gam_problem::checked_exp_log_strengths(rho_smooth.iter().copied())?;
-        // The cache holds no Hessian, so a curvature request always evaluates: at
-        // the cached mode when the cache is at this ρ, otherwise from P-IRLS. A
+        // The memory holds no Hessian, so a curvature request always evaluates: at
+        // the point's own mode where it was solved before, otherwise from P-IRLS. A
         // gradient request at a value probe's ρ evaluates the same way.
         let wants_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian);
         let wants_gradient = !matches!(order, OuterEvalOrder::Value);
-        let cached_mode = match eval_cache.borrow().as_ref() {
-            Some((cached_rho, cached_cost, cached_grad, cached_beta))
-                if cached_rho == rho_smooth =>
-            {
+        let solved = solved_points.borrow();
+        let cached_mode = match solved.iter().find(|(solved_rho, ..)| solved_rho == rho_smooth) {
+            Some((_, cached_cost, cached_grad, cached_beta)) => {
+                warm_beta.borrow_mut().clone_from(cached_beta);
                 match (wants_hessian, wants_gradient, cached_grad) {
                     (false, false, _) => {
                         return Ok((*cached_cost, None, HessianValue::Unavailable));
@@ -2122,8 +2182,9 @@ fn optimize_survival_transformation_smoothing(
                     _ => Some(cached_beta.clone()),
                 }
             }
-            _ => None,
+            None => None,
         };
+        drop(solved);
         let mut candidate = model.clone();
         candidate
             .set_penalty_lambdas(&physical_smoothing)
@@ -2281,7 +2342,9 @@ fn optimize_survival_transformation_smoothing(
         // Advance the warm start: a certified inner mode the criterion has a value
         // at is the best available seed for the next, adjacent probe.
         *warm_beta.borrow_mut() = beta.clone();
-        *eval_cache.borrow_mut() = Some((rho_smooth.to_owned(), cost, grad.clone(), beta));
+        let mut solved = solved_points.borrow_mut();
+        solved.retain(|(solved_rho, ..)| solved_rho != rho_smooth);
+        solved.push((rho_smooth.to_owned(), cost, grad.clone(), beta));
         Ok((cost, grad, hessian))
     };
 

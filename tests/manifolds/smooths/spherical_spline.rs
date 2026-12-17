@@ -100,7 +100,7 @@ fn centers(formula: &str) -> Vec<usize> {
 /// Order 4 needs 30 centers, which is only the default: a given count is kept (#3149).
 #[test]
 fn sphere_formulas_build_sphere_terms_with_the_right_centers() {
-    assert_eq!(centers("y ~ sphere(lat, lon, k=4) + s(lat, lon, bs=\"sos\", k=4)"), [4, 4]);
+    assert_eq!(centers("y ~ sphere(lat, lon, k=4) + s(lat, lon, bs=\"sphere\", k=4)"), [4, 4]);
     let given = "y ~ sphere(lat, lon, k=25, penalty_order=4, method=sobolev) \
                  + sphere(lat, lon, k=25, penalty_order=2, method=sobolev)";
     assert_eq!(centers(given), [25, 25]);

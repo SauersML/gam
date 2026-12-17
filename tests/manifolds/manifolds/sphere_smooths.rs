@@ -382,18 +382,19 @@ fn unknown_sphere_options_are_refused() {
     let y: Vec<f64> = rows.iter().map(|row| TILT(row)).collect();
     let data = dataset(&[("lat", &column(&rows, 0)), ("lon", &column(&rows, 1)), ("y", &y)]);
     for (options, reasons) in [
-        ("penalty_order=0", ["penalty_order", "got 0"]),
-        ("penalty_order=5", ["penalty_order", "got 5"]),
-        ("method=harmonic, max_degree=33", ["max_degree=33", "too large"]),
+        ("k=10, penalty_order=0", ["penalty_order", "got 0"]),
+        ("k=10, penalty_order=5", ["penalty_order", "got 5"]),
+        ("method=harmonic, max_degree=33", ["max_degree from 1 to 32", "1088 functions"]),
+        ("k=10, method=harmonic, max_degree=3", ["max_degree= or k=", "not both"]),
         // A sphere has no end.
-        ("bc=clamped", ["does not accept", "`bc`"]),
-        ("bc_left=clamped", ["does not accept", "`bc_left`"]),
-        ("bc_right=anchored", ["does not accept", "`bc_right`"]),
-        ("method='pseudo'", ["method", "sobolev"]),
-        ("method='wahba'", ["unknown sphere method `wahba`", "use `sobolev`"]),
-        ("kernel=sobolev", ["unknown option `kernel`", "use `method`"]),
+        ("k=10, bc=clamped", ["does not accept", "`bc`"]),
+        ("k=10, bc_left=clamped", ["does not accept", "`bc_left`"]),
+        ("k=10, bc_right=anchored", ["does not accept", "`bc_right`"]),
+        ("k=10, method='pseudo'", ["method", "sobolev"]),
+        ("k=10, method='wahba'", ["unknown sphere method `wahba`", "use `sobolev`"]),
+        ("k=10, kernel=sobolev", ["unknown option `kernel`", "use `method`"]),
     ] {
-        let error = refusal(&format!("y ~ sphere(lat, lon, k=10, {options})"), &data);
+        let error = refusal(&format!("y ~ sphere(lat, lon, {options})"), &data);
         assert!(reasons.iter().all(|reason| error.contains(reason)), "{options}: {error}");
     }
 }

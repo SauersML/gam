@@ -154,18 +154,6 @@ fn certified_refinement(
         ));
         return Ok(None);
     };
-    // A coordinate that ran to a face of its domain left no strength to
-    // carry: the larger basis may resolve what this one could not.
-    let railed = current_standard
-        .fit
-        .artifacts
-        .criterion_certificate
-        .as_ref()
-        .is_some_and(|certificate| !certificate.lambdas_railed.is_empty());
-    let config = FitConfig {
-        start_log_strengths: current_standard.log_strengths().filter(|_| !railed),
-        ..config.clone()
-    };
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
 
@@ -191,7 +179,10 @@ fn certified_refinement(
             {
                 continue;
             }
-            let candidate_config = config_with_refinements(&config, term_count, &attempt);
+            let candidate_config = FitConfig {
+                start_log_strengths: refit_start(current_standard, &attempt),
+                ..config_with_refinements(config, term_count, &attempt)
+            };
             // A refit that does not converge certifies nothing, which is the
             // same state as one that converges and certifies no criterion gain:
             // the absence of evidence that the larger basis is better. It used
@@ -355,21 +346,24 @@ fn working_data<'a>(
     })
 }
 
-/// The size a smooth with this `basis` needs by the evidence of its working model
-/// ([`gam_terms::smooth::needed_internal_knots`]), or `None` for a basis that score does not
-/// cover or cannot build at a larger size: the refit then says why.
+/// The size a smooth with this `basis` needs by the evidence of its working model, the strength
+/// of that evidence, and whether the size is certified
+/// ([`gam_terms::smooth::needed_internal_knots`]). `None` for a basis that score does not cover.
 fn needed_resolution(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
     limit: &AdaptiveResolution,
     working: &gam_terms::smooth::WorkingData<'_>,
-) -> Option<AdaptiveResolution> {
+) -> Result<Option<(AdaptiveResolution, f64, bool)>, gam_terms::basis::BasisError> {
     let AdaptiveResolution::InternalKnots(limit) = limit else {
-        return None;
+        return Ok(None);
     };
     let values = data.values.view();
-    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working);
-    needed.ok().flatten().map(AdaptiveResolution::InternalKnots)
+    let needed = gam_terms::smooth::needed_internal_knots(basis, values, *limit, working)?;
+    Ok(needed.map(|needed| {
+        let size = AdaptiveResolution::InternalKnots(needed.internal_knots);
+        (size, needed.log_strength, needed.certified)
+    }))
 }
 
 /// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
@@ -515,6 +509,38 @@ fn refined_smooths<'a>(
         .collect()
 }
 
+/// Where the search of a refit starts. A smooth of a new size starts at the strength that size was
+/// chosen for: the strength of a basis that missed a signal flattens the signal at every size, and
+/// the flat curve can be an optimum of the larger basis as well. Where the size came without a
+/// strength, none of that smooth's is known. The other strengths carry over. One that ran to a face
+/// of its domain is not known, because the larger basis may resolve what this one could not.
+fn refit_start(
+    current: &StandardFitResult,
+    refinements: &[&AdaptiveRefinement],
+) -> Option<Vec<f64>> {
+    let mut start = current.log_strengths()?;
+    let certificate = current.fit.artifacts.criterion_certificate.as_ref();
+    for &railed in certificate.iter().flat_map(|certificate| &certificate.lambdas_railed) {
+        start[railed] = f64::NAN;
+    }
+    for refinement in refinements {
+        for (start, block) in start.iter_mut().zip(&current.design.penaltyinfo) {
+            if block.termname.as_deref() != Some(refinement.term_name.as_str()) {
+                continue;
+            }
+            match refinement.log_strength {
+                Some(strength) => {
+                    if matches!(block.penalty.source, gam_terms::basis::PenaltySource::Primary) {
+                        *start = strength;
+                    }
+                }
+                None => *start = f64::NAN,
+            }
+        }
+    }
+    Some(start)
+}
+
 fn config_with_refinements(
     config: &FitConfig,
     term_count: usize,
@@ -572,12 +598,14 @@ fn refinement_declined_note(refinements: &[&AdaptiveRefinement], reason: &str) -
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct AdaptiveRefinement {
     term_index: usize,
     term_name: String,
     current: AdaptiveResolution,
     proposed: AdaptiveResolution,
+    /// `ln λ` of the smooth's roughness penalty where the evidence of `proposed` is best.
+    log_strength: Option<f64>,
     /// Raw coefficients the refinement adds to the design.
     added_width: usize,
     /// Whether the term proposes no other refinement of `current`.
@@ -688,7 +716,7 @@ fn widest_dense_hessian() -> usize {
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
 /// gives a reason for. A term with no identifiable next level is closed; one that
 /// needs none stays open. `notes` says where this machine's memory
-/// ends the sizes compared.
+/// ends the sizes compared, and where a size is not certified.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
@@ -763,9 +791,27 @@ fn adaptive_refinements(
             _ => support.clone(),
         };
         let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
-        let needed =
-            working.as_ref().and_then(|working| needed_resolution(basis, data, &limit, working));
-        if let Some(proposed) = needed {
+        let compared = working
+            .as_ref()
+            .map_or(Ok(None), |working| needed_resolution(basis, data, &limit, working));
+        let (needed, doubt) = match compared {
+            Ok(Some((proposed, _, false))) => {
+                let reason = "too few rows carry weight, and rounding hides how well it fits";
+                (Some((proposed, f64::NAN)), Some(reason.to_string()))
+            }
+            Ok(needed) => (needed.map(|(proposed, strength, _)| (proposed, strength)), None),
+            Err(error) => (Some((current.clone(), f64::NAN)), Some(error.to_string())),
+        };
+        if let Some(reason) = doubt {
+            let note = format!(
+                "Adaptive resolution: the size of '{term_name}' is not certified: {reason}."
+            );
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        let log_strength = needed.as_ref().map(|(_, strength)| *strength);
+        if let Some((proposed, _)) = needed {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
             let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
@@ -802,6 +848,7 @@ fn adaptive_refinements(
             term_name: term_name.clone(),
             current: current.clone(),
             proposed,
+            log_strength,
             added_width,
             only: count == 1,
             last: i + 1 == count,
@@ -835,6 +882,7 @@ mod adaptive_spatial_resolution_tests {
             term_name: format!("s{term_index}"),
             current: AdaptiveResolution::InternalKnots(8),
             proposed: AdaptiveResolution::InternalKnots(17),
+            log_strength: None,
             added_width,
             only: true,
             last: true,

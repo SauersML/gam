@@ -140,8 +140,36 @@ pub(crate) fn penalized_block_rho_domain<'a>(
     (lower, upper)
 }
 
+/// Whether the fit at the length scales a joint search found lies outside the box `lower..upper`
+/// that the search had for the smoothing strengths, with a criterion lower than the search could
+/// reach by more than the criterion resolves.
+///
+/// The edges of that box say where the data stop deciding a strength, for the design the search
+/// started from. The penalties change with the length scale, and with them the edges. A search
+/// that moves far then ends on an edge that is none at its own length scale, and holds that point
+/// for an optimum: the criterion falls on past the edge, and with it along the length scale.
+fn outgrew_strength_box(
+    fit: &UnifiedFitResult,
+    lower: ArrayView1<'_, f64>,
+    upper: ArrayView1<'_, f64>,
+    searched_value: f64,
+    n_obs: usize,
+) -> bool {
+    use gam_solve::rho_optimizer::{criterion_statistical_resolution, outer_value_agreement_bound};
+    let value = fit_score(fit);
+    let resolution = criterion_statistical_resolution(n_obs).unwrap_or(0.0)
+        + outer_value_agreement_bound(value, searched_value);
+    searched_value - value > resolution
+        && fit
+            .search_seed_log_lambdas()
+            .iter()
+            .zip(lower.iter().zip(upper))
+            .any(|(strength, (lower, upper))| strength < lower || strength > upper)
+}
+
 /// Search the length scales jointly with the smoothing strengths and return the better of two
 /// fits by the criterion each ships with: the one at the length scales found, and the incumbent.
+/// Also returns whether that fit outgrew the box of the search ([`outgrew_strength_box`]).
 fn try_exact_joint_spatial_length_scale_optimization(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -153,7 +181,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     options: &FitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
     spatial_terms: &[usize],
-) -> Result<FittedTermCollectionWithSpec, EstimationError> {
+) -> Result<(FittedTermCollectionWithSpec, bool), EstimationError> {
     // Fail loud on nonsensical κ options rather than letting them propagate
     // silent NaNs (e.g. inverted min/max inverts the BFGS window, negative
     // scales produce NaN logs). This is the first function on every outer-κ
@@ -375,11 +403,17 @@ fn try_exact_joint_spatial_length_scale_optimization(
             family,
             options,
         )?;
-        return Ok(FittedTermCollectionWithSpec {
-            kappa_timing: Some(kappa_timing),
-            ..incumbent
-        });
+        let incumbent =
+            FittedTermCollectionWithSpec { kappa_timing: Some(kappa_timing), ..incumbent };
+        return Ok((incumbent, false));
     }
+    let outgrew = outgrew_strength_box(
+        &optimized.fit,
+        lower.slice(s![..rho_dim]),
+        upper.slice(s![..rho_dim]),
+        joint_final_value,
+        data.nrows(),
+    );
 
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
     // length scale marks each moved term's parametric residualization chart stale
@@ -390,12 +424,13 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // 0.098, and the same fit rebuilt on half its own rows moved by 0.61. The
     // freeze replaces a stale chart with the correction the fitted design applied.
     let resolvedspec = freeze_term_collection_from_design(&optimized_spec, &optimized.design)?;
-    Ok(FittedTermCollectionWithSpec {
+    let optimized = FittedTermCollectionWithSpec {
         fit: optimized.fit,
         design: optimized.design,
         resolvedspec,
         kappa_timing: Some(kappa_timing),
-    })
+    };
+    Ok((optimized, outgrew))
 }
 
 /// The joint [ρ, ψ] route's seed and search box, derived from the scalar-ρ
@@ -3746,7 +3781,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
     // Any eligible spatial smooth participates in this outer solve. If an
     // eligible spatial basis does not expose derivative information, that is
     // now a hard error.
-    let (resolvedspec, best, spatial_terms) = match spatial_kappa_incumbent(
+    let (mut resolvedspec, mut best, spatial_terms) = match spatial_kappa_incumbent(
         data,
         y.view(),
         weights.view(),
@@ -3764,18 +3799,38 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
             spatial_terms,
         } => (resolvedspec, best, spatial_terms),
     };
-    try_exact_joint_spatial_length_scale_optimization(
-        data,
-        y.view(),
-        weights.view(),
-        offset.view(),
-        &resolvedspec,
-        &best,
-        family,
-        options,
-        kappa_options,
-        &spatial_terms,
-    )
+    // Each search has the box of the fit it starts from, and goes on from its own result as long
+    // as that has outgrown the box.
+    for _ in 0..kappa_options.max_outer_iter {
+        let (found, outgrew) = try_exact_joint_spatial_length_scale_optimization(
+            data,
+            y.view(),
+            weights.view(),
+            offset.view(),
+            &resolvedspec,
+            &best,
+            family.clone(),
+            options,
+            kappa_options,
+            &spatial_terms,
+        )?;
+        if !outgrew {
+            return Ok(found);
+        }
+        log::debug!(
+            "[spatial-kappa] the fit at the length scales found, criterion {:.6}, lies outside the \
+             smoothing box of the search; going on from there with its own box",
+            fit_score(&found.fit)
+        );
+        resolvedspec = found.resolvedspec;
+        best = FittedTermCollection { fit: found.fit, design: found.design };
+    }
+    Err(EstimationError::RemlOptimizationFailed(format!(
+        "the joint search of length scales and smoothing strengths outgrew the box of its \
+         strengths {} times and has not ended (criterion {:.6})",
+        kappa_options.max_outer_iter,
+        fit_score(&best.fit)
+    )))
 }
 
 /// What the spatial length-scale pipeline hands the joint κ route: a fit that

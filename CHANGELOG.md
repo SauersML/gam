@@ -2,12 +2,28 @@
 
 - **A fit says when its smoothing parameters are not certified.** Where numerical error leaves the
   smoothing criterion known only roughly, a search that stops does not show that it found the
-  minimum. Such a fit was called certified, and only the log named the error. It reaches 24.9 in a
-  survival marginal-slope fit of 195,780 simulated rows. Above 0.5, `gam fit` and the report now
-  say "NOT certified", the fit prints a note (in Python, a warning), and
+  minimum. Such a fit was called certified, and only the log named the error. Above 0.5, `gam fit`
+  and the report now say "NOT certified", the fit prints a note (in Python, a warning), and
   `summary().convergence["certified"]` is `False`. `convergence["outer"]["criterion_error"]` holds
   the error. The fixed-point search and models saved before this was stored state none; their summary
   and report say so. No fit is refused by this, and no number of a fit changes.
+- **The search for a length scale goes on past the limits it started with.** The smoothing strengths
+  were searched between limits taken at the starting length. Where the best length lay far from it, the
+  search could end on such a limit and report a length that is no optimum. It now takes the limits
+  again at the length it found, and goes on.
+- **The p-values of terms in the mean of a fit with `noise_formula` are read from the mean alone.** The
+  test of a smooth read the observed curvature of the mean and the noise together. Without its
+  penalties that need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The
+  mean now has its own expected information, as the test of a group had before, and its error level is
+  estimated. With a link wiggle nothing changes.
+- **Latent survival models no longer condition on surviving the first instant.** A row without
+  delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
+  and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
+  likelihood where the fitted Weibull shape is small: at shape 0.012 four fifths of the hazard up to
+  time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
+  in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
+  every row do not change.
+
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

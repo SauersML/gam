@@ -204,6 +204,20 @@ pub fn sample_saved_model(
     }
 }
 
+/// Refuse Gaussian draws for a fit that withheld its covariance, with the fit's own
+/// reason. The penalised Hessian it still carries gives back exactly what it declined:
+/// a spread without the uncertainty the fit could not account for, and nothing in the
+/// draws would say so (gam#2985).
+fn refuse_withheld_covariance(
+    fit: &gam_solve::estimate::UnifiedFitResult,
+    rationale: &str,
+) -> Result<(), String> {
+    match fit.artifacts.covariance_declined.as_ref() {
+        Some(declined) => Err(format!("{rationale}: {}", declined.explain())),
+        None => Ok(()),
+    }
+}
+
 /// Draw iid samples from the fit's PUBLISHED Gaussian posterior
 /// approximation `N(mode, V)`, where `V` is the smoothing-corrected `Vp`
 /// whenever the fit carries one and the conditional `Vb = cov_scale·H⁻¹`
@@ -226,6 +240,7 @@ pub(crate) fn laplace_gaussian_fallback(
 ) -> Result<NutsResult, String> {
     validate_nuts_config(cfg).map_err(String::from)?;
     let fit = fit_result_from_saved_model_for_prediction(model)?;
+    refuse_withheld_covariance(&fit, rationale)?;
     let mut mode = fit.beta.clone();
     if let Some(shift) = fit.posterior_shift().map_err(|error| error.to_string())? {
         mode += shift;
@@ -269,19 +284,6 @@ pub(crate) fn laplace_gaussian_fallback(
         (Some(corrected), _) => published(corrected, InferenceCovarianceMode::SmoothingCorrected)?,
         (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
         (None, None) => {
-            // An expectile fit's Hessian rebuilds the Gaussian working-model
-            // `Vb`, not the sandwich its bands and summary are priced from.
-            if let gam_models::inference::model::FittedEstimator::Expectile { .. } =
-                model.estimator()
-            {
-                return Err(match fit.artifacts.covariance_declined.as_ref() {
-                    Some(declined) => format!("{rationale}: {}", declined.explain()),
-                    None => format!(
-                        "{rationale}: this expectile fit published no sandwich covariance to \
-                         draw from; refit"
-                    ),
-                });
-            }
             let h = fit.penalized_hessian().ok_or_else(|| {
                 format!(
                     "{rationale}: posterior fallback requires the explicit penalised Hessian; \
@@ -861,6 +863,7 @@ fn sample_standard_truncated(
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
     validate_nuts_config(cfg).map_err(String::from)?;
+    refuse_withheld_covariance(fit, "standard constrained-coefficient posterior")?;
     // Consume the persisted inequality-truncated posterior identity (#2417 /
     // #2419) rather than re-deriving it from the rebuilt design: the reported
     // coefficient vector is the feasible KKT mode, which is NOT the ambient
@@ -1438,12 +1441,8 @@ mod tests {
         assert_eq!(saved, ndarray::array![[1.5, 3.0, 2.0], [-2.5, 7.0, -4.0]]);
     }
 
-    /// A Gaussian location-scale fit is solved on the standardized response and saved in the
-    /// response's units. With a link wiggle its posterior is truncated to nonnegative wiggle
-    /// coefficients, and its draws must come out in the saved units: their mean is the
-    /// published posterior mean, within five Monte Carlo standard errors.
-    #[test]
-    fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
+    /// A Gaussian location-scale fit of 200 rows, with or without a link wiggle.
+    fn location_scale_payload(wiggle: bool) -> gam_models::inference::model::FittedModelPayload {
         use gam_models::fit_orchestration::{
             FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
         };
@@ -1468,7 +1467,7 @@ mod tests {
         let FitRequest::GaussianLocationScale(location_scale) = &mut request else {
             panic!("a noise formula makes a Gaussian location-scale request");
         };
-        location_scale.wiggle = Some(LinkWiggleFormulaSpec {
+        location_scale.wiggle = wiggle.then(|| LinkWiggleFormulaSpec {
             degree: 3,
             num_internal_knots: 4,
             penalty_orders: vec![2],
@@ -1477,10 +1476,43 @@ mod tests {
         let FitResult::GaussianLocationScale(result) = fit_model(request).expect("fit") else {
             panic!("a Gaussian location-scale request gives such a fit");
         };
-        let payload =
-            payload_for_gaussian_location_scale("y ~ x".to_string(), &data, &config, result)
-                .expect("payload");
-        let model = SavedModel::from_payload(payload);
+        payload_for_gaussian_location_scale("y ~ x".to_string(), &data, &config, result)
+            .expect("payload")
+    }
+
+    /// The covariance a fit withholds is withheld from its draws, with and without a
+    /// coefficient cone, although both could be drawn from the Hessian it carries.
+    #[test]
+    fn a_withheld_covariance_refuses_draws_with_its_reason_2985() {
+        for wiggle in [false, true] {
+            let mut payload = location_scale_payload(wiggle);
+            let config = NutsConfig { n_samples: 50, seed: 2985 };
+            let draw = |payload| {
+                constrained_laplace_fallback(&SavedModel::from_payload(payload), &config, "draws")
+            };
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            fit.covariance_conditional = None;
+            fit.covariance_corrected = None;
+            draw(payload.clone()).expect("without a record the Hessian serves the draws");
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            fit.artifacts.covariance_declined = Some(
+                gam_solve::model_types::CovarianceDeclined::
+                    BmsGeneratedRegressorResidualRepairChannelUnavailable {
+                        unavailable_channel: "the test took it away".to_string(),
+                    },
+            );
+            let error = draw(payload).expect_err("a withheld covariance gives no draws");
+            assert!(error.contains("the test took it away"), "wiggle {wiggle}: {error}");
+        }
+    }
+
+    /// A Gaussian location-scale fit is solved on the standardized response and saved in the
+    /// response's units. With a link wiggle its posterior is truncated to nonnegative wiggle
+    /// coefficients, and its draws must come out in the saved units: their mean is the
+    /// published posterior mean, within five Monte Carlo standard errors.
+    #[test]
+    fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
+        let model = SavedModel::from_payload(location_scale_payload(true));
         let saved = fit_result_from_saved_model_for_prediction(&model).expect("saved fit").beta;
         let draws = constrained_laplace_fallback(
             &model,
