@@ -237,10 +237,9 @@ fn a_free_term_beside_a_flat_shape_has_the_errors_of_the_fit_without_it() {
                 contrast(half).sqrt()
             })
         });
-        for ((beside, alone), z) in beside.into_iter().zip(alone).zip(&points[1..]) {
-            let ratio = beside / alone;
-            assert!((0.9..1.1).contains(&ratio), "seed {seed}, z = {z}: {beside} is {ratio} times {alone}");
-        }
+        let ratios: Vec<f64> = beside.iter().zip(&alone).map(|(beside, alone)| beside / alone).collect();
+        let same = ratios.iter().all(|ratio| (0.9..1.1).contains(ratio));
+        assert!(same, "seed {seed}: the errors are {ratios:?} times those without the shaped term");
     }
 }
 
