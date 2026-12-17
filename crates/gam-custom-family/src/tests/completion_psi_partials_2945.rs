@@ -83,6 +83,11 @@ impl ScaledRows {
 }
 
 impl CustomFamily for ScaledRows {
+    /// The block is penalized, and the prior is what the test reads.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Array2::eye(2)))
+    }
+
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let eta = &block_states[0].eta;
         let (scale, exp) = (self.scale(0), eta.mapv(f64::exp));

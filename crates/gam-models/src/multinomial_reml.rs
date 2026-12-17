@@ -3085,9 +3085,9 @@ impl CustomFamily for MultinomialFamily {
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         // The ordinary multinomial negative log-likelihood has Fisher Hessian
         // Xᵀ(diag(p) - ppᵀ)X ≽ 0, and every smoothing penalty is PSD. The
-        // conditioning-gated Jeffreys log-determinant correction is not covered
-        // by that convexity proof, so armed Firth fits retain the anchored
-        // continuation while the unbiased separation probe bypasses it.
+        // Jeffreys prior is not covered by that convexity proof, so armed Firth
+        // fits retain the anchored continuation while the unbiased separation
+        // probe bypasses it.
         self.joint_jeffreys_term_strength == 0.0
     }
 
@@ -5431,7 +5431,7 @@ mod tests {
         let firth = unbiased.with_joint_jeffreys_term(true);
         assert!(
             !firth.inner_coefficient_objective_is_globally_convex(),
-            "the conditioning-gated Jeffreys correction is outside the convexity proof"
+            "the Jeffreys prior is outside the convexity proof"
         );
         let anchor = firth
             .coefficient_mode_homotopy_member(0.0)

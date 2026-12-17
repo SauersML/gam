@@ -178,10 +178,10 @@ fn dense(hessian: &HessianValue) -> &Array2<f64> {
 /// differences of the criterion, and each Hessian column against differences
 /// of the gradient. Every probe re-solves the inner mode.
 ///
-/// `armed` arms the Jeffreys term on its derived span. The term is
-/// conditioning-gated and can vanish at a point. An armed check therefore
-/// requires the term to move the interior Hessian past the grading bar: below
-/// it, the check would grade only the unarmed criterion.
+/// `armed` arms the Jeffreys term on its derived span. The term fades where
+/// the data say enough. An armed check therefore requires the term to move
+/// the interior Hessian past the grading bar: below it, the check would grade
+/// only the unarmed criterion.
 fn check_outer_derivatives(parts: PenalizedMultinomialFormulaParts, armed: bool) {
     let unarmed_family = parts.family.clone().with_joint_jeffreys_term(false);
     let family = parts.family.clone().with_joint_jeffreys_term(armed);
