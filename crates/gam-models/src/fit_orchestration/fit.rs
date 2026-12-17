@@ -426,7 +426,7 @@ fn geometry_rows(
 ) -> Option<crate::gamlss::WorkingRows> {
     let geometry = fit.geometry.as_ref().filter(|_| fit.artifacts.pirls.is_none())?;
     let working = geometry.working.as_ref()?;
-    let eta = design.design.apply(&fit.beta) + &design.affine_offset + &offset;
+    let eta = design.design.matrixvectormultiply(&fit.beta) + &design.affine_offset + &offset;
     Some(crate::gamlss::WorkingRows {
         missed: &working.response - &eta,
         weights: working.weights.clone(),
