@@ -11,9 +11,13 @@
 //! scored, not only the next one: a tone no small span resolves shows no gain at
 //! all until the span that resolves it. A function no row sees costs a size
 //! nothing: it adds `ρ` to `ln|G + λS|`, which the rank of `S` takes away again.
+//!
+//! The curves of an `fs` smooth, one for each group, share their knots and `λ` and no
+//! row, so their evidences add up. The spreads of the groups' levels and slopes are left
+//! out: they say nothing of the bends that a size adds.
 
 use super::size_score::{Evidence, LANES, Lanes, Noise, SizeScore};
-use super::{AdaptiveResolution, SmoothBasisSpec};
+use super::{AdaptiveResolution, FactorSmoothFlavour, SmoothBasisSpec};
 use crate::basis::{
     BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotPlacement,
     BSplineKnotSpec, BandedRows, BasisError, BsplineRows, OneDimensionalBoundary,
@@ -22,7 +26,7 @@ use crate::basis::{
 use gam_math::roundoff::accumulation_growth;
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
-use ndarray::{Array1, ArrayView1, ArrayView2, Axis, Zip};
+use ndarray::{Array1, ArrayView1, ArrayView2, Axis, Zip, s};
 use rayon::prelude::*;
 
 /// The working data of one smooth.
@@ -76,10 +80,10 @@ pub struct NeededSizes {
 /// than its criterion resolves.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
-/// sized open B-spline of one column under `∫(f″)²`, or that times a `by=`
-/// variable, with no end fixed at a value other than zero, at least one internal
-/// knot for every coefficient its ends take away, and no fewer than the root of its
-/// chain, from which on the sizes are nested. It knows nothing of a shape
+/// sized open B-spline of one column under `∫(f″)²`, that times a `by=` variable, or
+/// one such curve for each group (`fs`), with no end fixed at a value other than zero,
+/// at least one internal knot for every coefficient its ends take away, and no fewer
+/// than the root of its chain, from which on the sizes are nested. It knows nothing of a shape
 /// constraint; the refit at the size decides.
 pub fn needed_internal_knots(
     basis: &SmoothBasisSpec,
@@ -99,16 +103,29 @@ pub fn needed_internal_knots(
             WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
         return needed_internal_knots(inner, values, limit, &data);
     }
-    let SmoothBasisSpec::BSpline1D { feature_col, spec } = basis else {
-        return Ok(None);
+    let (feature_col, spec, group_col) = match basis {
+        SmoothBasisSpec::BSpline1D { feature_col, spec } => (*feature_col, spec, None),
+        SmoothBasisSpec::FactorSmooth { spec }
+            if matches!(spec.flavour, FactorSmoothFlavour::Fs) =>
+        {
+            (spec.feature_col, &spec.marginal, Some(spec.group_col))
+        }
+        _ => return Ok(None),
     };
-    let BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } = &spec.knotspec else {
-        return Ok(None);
+    let x = values.column(feature_col);
+    let (num_internal_knots, placement, laid_over) = match &spec.knotspec {
+        BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } => {
+            (*num_internal_knots, *placement, x.to_owned())
+        }
+        BSplineKnotSpec::Generate { num_internal_knots, data_range: (low, high) } => {
+            (*num_internal_knots, BSplineKnotPlacement::Uniform, Array1::from(vec![*low, *high]))
+        }
+        _ => return Ok(None),
     };
     let open = matches!(spec.boundary, OneDimensionalBoundary::Open)
         && !spec.boundary_conditions.has_nonzero_anchor();
     let ends = Ends::new(spec.boundary_conditions);
-    let enough = *num_internal_knots >= ends.lost[0] + ends.lost[1];
+    let enough = num_internal_knots >= ends.lost[0] + ends.lost[1];
     let nested = match placement {
         BSplineKnotPlacement::UniformRefined { root } => root <= num_internal_knots,
         BSplineKnotPlacement::Uniform | BSplineKnotPlacement::Quantile => true,
@@ -116,19 +133,23 @@ pub fn needed_internal_knots(
     if spec.penalty_order != 2 || spec.degree < 2 || !open || !enough || !nested {
         return Ok(None);
     }
-    let x = values.column(*feature_col);
+    let group = |row: usize| {
+        group_col.map_or(0, |column| gam_data::canonical_level_bits(values[[row, column]]))
+    };
     let mut order: Vec<usize> = (0..x.len()).collect();
-    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    order.sort_by(|&a, &b| group(a).cmp(&group(b)).then(x[a].total_cmp(&x[b])));
+    let same = |a: &usize, b: &usize| group(*a) == group(*b);
+    let curves: Vec<usize> = order.chunk_by(same).map(<[usize]>::len).collect();
     let sorted = |column: ArrayView1<'_, f64>| column.select(Axis(0), &order);
     let (x, response, weights) = (sorted(x), sorted(data.response), sorted(data.weights));
     let data =
         WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
     let next = |&size: &usize| Some(refined_internal_knots(size)).filter(|&next| next <= limit);
-    let sizes: Vec<usize> = std::iter::successors(Some(*num_internal_knots), next).collect();
+    let sizes: Vec<usize> = std::iter::successors(Some(num_internal_knots), next).collect();
     let laid = sizes
         .par_iter()
         .map(|&size| {
-            let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
+            let knots = automatic_knot_vector(laid_over.view(), size, placement, spec.degree)?;
             BsplineRows::new(knots.view(), spec.degree, 0)?;
             Ok(knots)
         })
@@ -142,9 +163,12 @@ pub fn needed_internal_knots(
             Err(_) => break,
         }
     }
-    let mut rows = vec![Rows::read(&x, &data, &chain[chain.len() - 1], spec.degree)?];
+    let finest = &chain[chain.len() - 1];
+    let mut rows = vec![Rows::of_curves(x.view(), &data, &curves, finest, spec.degree)?];
     for (at, pair) in chain.windows(2).rev().enumerate() {
-        rows.push(rows[at].coarsened(&pair[1], &pair[0]));
+        let coarser = |curve: &Rows| curve.coarsened(&pair[1], &pair[0]);
+        let coarser: Vec<Rows> = rows[at].iter().map(coarser).collect();
+        rows.push(coarser);
     }
     rows.reverse();
     let optima = rows
@@ -319,7 +343,7 @@ impl Triangle {
     }
 }
 
-/// The rows of the data on the free coefficients of a basis, and what they say
+/// The rows of one curve on the free coefficients of a basis, and what they say
 /// whatever the basis is.
 struct Rows {
     /// The weighted rows `B` with their responses, a root of `BᵀWB`.
@@ -333,9 +357,29 @@ struct Rows {
 }
 
 impl Rows {
+    /// `curves` counts the rows of each curve. They follow each other, and `x` ascends
+    /// within each.
+    fn of_curves(
+        x: ArrayView1<'_, f64>,
+        data: &WorkingData<'_>,
+        curves: &[usize],
+        knots: &Array1<f64>,
+        degree: usize,
+    ) -> Result<Vec<Self>, BasisError> {
+        let mut end = 0;
+        let read = |rows: &usize| {
+            let own = s![end..end + rows];
+            end += rows;
+            let (response, weights) = (data.response.slice(own), data.weights.slice(own));
+            let data = WorkingData { response, weights, scale: data.scale };
+            Self::read(x.slice(own), &data, knots, degree)
+        };
+        curves.iter().map(read).collect()
+    }
+
     /// `x` ascends.
     fn read(
-        x: &Array1<f64>,
+        x: ArrayView1<'_, f64>,
         data: &WorkingData<'_>,
         knots: &Array1<f64>,
         degree: usize,
@@ -348,7 +392,7 @@ impl Rows {
             seen.push(first, &mut row, response, weight);
         }
         let weight = data.weights.sum();
-        let mean = data.weights.dot(x) / weight;
+        let mean = data.weights.dot(&x) / weight;
         let apart = x.iter().zip(data.weights).map(|(x, weight)| weight * (x - mean).powi(2));
         Ok(Self {
             seen,
@@ -428,6 +472,17 @@ struct Swept {
     misfit: Lanes,
     /// The derivative of `misfit` by `ρ`.
     bent: Lanes,
+}
+
+impl Swept {
+    fn add(&mut self, other: &Self) {
+        for lane in 0..LANES {
+            self.log_det[lane] += other.log_det[lane];
+            self.penalized[lane] += other.penalized[lane];
+            self.misfit[lane] += other.misfit[lane];
+            self.bent[lane] += other.bent[lane];
+        }
+    }
 }
 
 impl Sweep {
@@ -604,21 +659,28 @@ impl LogProduct {
 
 /// One size of a chain against the working data.
 struct SizeModel {
-    /// The rows on the coefficients that the ends leave, a root of `G`.
-    seen: Triangle,
-    /// A root of the penalty. Its last two rows are zero but for rounding, the
-    /// straight lines being free, and are left out.
+    /// The rows of each curve on the coefficients that the ends leave, a root of `G`.
+    seen: Vec<Triangle>,
+    /// A root of the penalty of one curve. Its last two rows are zero but for rounding,
+    /// the straight lines being free, and are left out.
     bending: Triangle,
+    /// The curves whose rows are all at one place. Each is free to meet their mean there,
+    /// so they say nothing of a bend, only of the noise.
+    at_one_place: f64,
+    /// The weighted squares by which those rows miss their means.
+    apart: f64,
+    /// The rows that carry weight.
     observations: f64,
     noise: Noise,
-    /// The dimension of the curves without a penalty.
+    /// The dimension of the straight lines, which no penalty holds, of one curve.
     lines: usize,
     /// The range of `ρ` outside which the penalty is nothing or everything. It does
     /// not go below `hidden`.
     domain: (f64, f64),
     /// The `ρ` at which the rounding of the data's rows is as large as the penalty.
     hidden: f64,
-    /// What that rounding is beside the least that the rows say about a straight line.
+    /// What that rounding is beside the least that the rows say about a straight line,
+    /// over all curves.
     loose: f64,
     /// `ln|ZᵀZ| − ln|S|₊` for the coefficients `Z` of the straight lines the ends
     /// allow: a flat prior on the line itself, whatever basis carries it, which
@@ -631,7 +693,7 @@ struct SizeModel {
 
 impl SizeModel {
     fn new(
-        rows: &Rows,
+        curves: &[Rows],
         knots: &Array1<f64>,
         degree: usize,
         ends: &Ends,
@@ -639,7 +701,27 @@ impl SizeModel {
         let curvature = BsplineRows::new(knots.view(), degree, 2)?;
         let (free, width) = (curvature.ncols(), curvature.support());
         let size = free - ends.lost[0] - ends.lost[1];
-        let seen = rows.seen.carried(size, |first, row| ends.restrict(first, free, row));
+        let range = knots[free] - knots[degree];
+        let grown = 2.0 * accumulation_growth(size);
+        let mut seen = Vec::with_capacity(curves.len());
+        let (mut at_one_place, mut apart, mut loose) = (0.0, 0.0, 0.0);
+        let (mut heaviest, mut roots) = (0.0_f64, 0.0);
+        // Without rows the prior of a curve is all there is, and it integrates to one.
+        for rows in curves.iter().filter(|rows| rows.weight > 0.0) {
+            if ends.lines == 2 {
+                let own = grown * range * (rows.weight / rows.spread).sqrt();
+                // Rounding is then as large as all that the rows say about a straight line.
+                if own >= 1.0 {
+                    at_one_place += 1.0;
+                    apart += rows.seen.misfit;
+                    continue;
+                }
+                loose += own;
+            }
+            heaviest = heaviest.max(rows.weight);
+            roots += rows.weight.sqrt();
+            seen.push(rows.seen.carried(size, |first, row| ends.restrict(first, free, row)));
+        }
 
         // `(f″)²` has degree `2(degree − 2)` on a span, which this rule
         // integrates exactly.
@@ -656,31 +738,33 @@ impl SizeModel {
             }
         }
 
-        let seen_at_all = seen.diagonal().into_iter().filter(|&seen| seen > 0.0);
+        let diagonals = seen.iter().flat_map(Triangle::diagonal);
+        let seen_at_all = diagonals.filter(|&seen| seen > 0.0);
         let least_seen = seen_at_all.fold(f64::INFINITY, f64::min);
         let stiffest = bending.diagonal().into_iter().fold(0.0, f64::max);
         // On a range of length `L` a curve obeys `f(x)² ≤ (L³/48)∫(f″)²` without its
         // chord, and `f(x)² ≤ (L³/3)∫(f″)²` without its value at a flat end, so no
         // direction outweighs its penalty beyond the upper edge.
-        let range = knots[free] - knots[degree];
         let bound = if ends.lines == 2 { 48.0 } else { 3.0 };
-        let outweighed = (rows.weight * range.powi(3) / bound).ln();
+        let reach = (range.powi(3) / bound).ln();
+        let outweighed = reach + heaviest.ln();
         // The rotations keep each row up to its own rounding. That of a heavy row reaches
         // directions which only the penalty holds, and moves the penalty's trace by up to
-        // `2γ exp(½(outweighed − ρ))`. At `hidden` this is one.
-        let grown = 2.0 * accumulation_growth(size);
-        let hidden = outweighed + 2.0 * grown.ln();
-        let loose = if ends.lines == 2 {
-            grown * range * (rows.weight / rows.spread).sqrt()
-        } else {
-            0.0
-        };
+        // `2γ exp(½(outweighed − ρ))`. At `hidden` this is one, summed over the curves.
+        let hidden = reach + 2.0 * (grown * roots).ln();
         let last_step = (knots[free + degree - 1] - knots[free - 1]) / degree as f64;
         let lines = if ends.lines == 2 { 2.0 * last_step.ln() } else { 0.0 };
+        let observations: f64 = curves.iter().map(|rows| rows.count).sum();
+        let free_lines = (seen.len() * ends.lines) as f64 + at_one_place;
         Ok(Self {
             seen,
-            observations: rows.count,
-            noise: Noise { known: rows.scale, freedom: rows.count - ends.lines as f64 },
+            at_one_place,
+            apart,
+            observations,
+            noise: Noise {
+                known: curves.first().and_then(|rows| rows.scale),
+                freedom: observations - free_lines,
+            },
             lines: ends.lines,
             domain: (
                 ((least_seen / stiffest).ln() + log_gradient_resolution()).max(hidden),
@@ -705,7 +789,7 @@ impl SizeScore for SizeModel {
     }
 
     fn penalty_rank(&self) -> f64 {
-        (self.seen.rhs.len() - self.lines) as f64
+        (self.seen.len() * (self.bending.rhs.len() - self.lines)) as f64
     }
 
     fn observations(&self) -> f64 {
@@ -717,17 +801,24 @@ impl SizeScore for SizeModel {
     }
 
     fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]> {
-        // Rounding is then as large as all that the rows say about a straight line.
-        if self.loose >= 1.0 {
+        // No row then says anything of a bend.
+        if self.seen.is_empty() {
             return None;
         }
-        let size = self.seen.rhs.len();
+        let size = self.bending.rhs.len();
         let bent = size - self.lines;
-        let swept = Sweep::run(&self.seen, &self.bending, bent, rhos.map(f64::exp));
+        let none = [0.0; LANES];
+        let mut swept =
+            Swept { log_det: none, penalized: none, misfit: [self.apart; LANES], bent: none };
+        for seen in &self.seen {
+            swept.add(&Sweep::run(seen, &self.bending, bent, rhos.map(f64::exp)));
+        }
+        let curves = self.seen.len() as f64;
         let at = |lane: usize| {
             let (rho, misfit) = (rhos[lane], swept.misfit[lane]);
             let scale = self.noise.scale(misfit);
-            let log_det = swept.log_det[lane] - bent as f64 * rho + self.normalizer;
+            let prior = curves * (self.normalizer - bent as f64 * rho);
+            let log_det = swept.log_det[lane] + prior;
             let value = 0.5 * (self.noise.cost(misfit) + log_det);
             (scale > 0.0 && value.is_finite()).then_some(Evidence {
                 rho,
@@ -735,7 +826,7 @@ impl SizeScore for SizeModel {
                 log_det,
                 penalized: swept.penalized[lane],
                 rounding: self.rounding(rho),
-                free: size as f64 - swept.penalized[lane],
+                free: curves * size as f64 + self.at_one_place - swept.penalized[lane],
                 bent: swept.bent[lane],
                 scale,
                 misfit,
@@ -749,10 +840,10 @@ impl SizeScore for SizeModel {
 mod tests {
     use super::*;
     use crate::basis::{BSplineBasisSpec, BSplineIdentifiability};
-    use crate::smooth::ByVariableSpec;
+    use crate::smooth::{ByVariableSpec, FactorSmoothSpec};
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
-    use ndarray::{Array2, s};
+    use ndarray::{Array2, concatenate};
 
     const DEGREE: usize = 3;
 
@@ -780,7 +871,17 @@ mod tests {
         knots: &Array1<f64>,
         ends: &Ends,
     ) -> SizeModel {
-        let rows = Rows::read(x, data, knots, DEGREE).expect("valid knots");
+        model_of(x.view(), data, &[x.len()], knots, ends)
+    }
+
+    fn model_of(
+        x: ArrayView1<'_, f64>,
+        data: &WorkingData<'_>,
+        curves: &[usize],
+        knots: &Array1<f64>,
+        ends: &Ends,
+    ) -> SizeModel {
+        let rows = Rows::of_curves(x, data, curves, knots, DEGREE).expect("valid knots");
         SizeModel::new(&rows, knots, DEGREE, ends).expect("valid knots")
     }
 
@@ -925,11 +1026,12 @@ mod tests {
                 automatic_knot_vector(x.view(), size, placement, DEGREE).expect("valid knots")
             };
             let mut finer = lay(639);
-            let mut rows = Rows::read(&x, &data, &finer, DEGREE).expect("valid knots");
+            let mut rows = Rows::read(x.view(), &data, &finer, DEGREE).expect("valid knots");
             for size in [319, 159, 79, 39, 19, 9] {
                 let knots = lay(size);
                 rows = rows.coarsened(&finer, &knots);
-                let once = SizeModel::new(&rows, &knots, DEGREE, &ends).expect("valid knots");
+                let once = SizeModel::new(std::slice::from_ref(&rows), &knots, DEGREE, &ends);
+                let once = once.expect("valid knots");
                 let apart = model_on(&x, &data, &knots, &ends);
                 assert_eq!(once.domain.1, apart.domain.1);
                 for rho in [-20.0, -9.0, 0.0] {
@@ -978,6 +1080,47 @@ mod tests {
         }
     }
 
+    /// With a known scale the evidences of several curves add up. Rows at one place add only
+    /// what they miss of their mean, and rows without weight nothing.
+    #[test]
+    fn the_evidence_of_several_curves_is_the_sum_of_theirs() {
+        let curves = [200, 90, 30, 5, 4];
+        let place = |count: usize| Array1::from_elem(count, 0.3);
+        let columns = [covariate(200), covariate(90), covariate(30), place(5), covariate(4)];
+        let x = concatenate(Axis(0), &columns.each_ref().map(|column| column.view()));
+        let x = x.expect("columns of numbers");
+        let response = Array1::from_shape_fn(x.len(), |i| (9.0 * x[i]).sin() + noise(i));
+        let weights = Array1::from_shape_fn(x.len(), |i| if i < 325 { 1.0 + x[i] } else { 0.0 });
+        let (ends, knots, rho) = (Ends::new(Default::default()), knots(&x, 17), -4.0);
+        let model = |rows: std::ops::Range<usize>, curves: &[usize], scale: Option<f64>| {
+            let own = s![rows];
+            let (response, weights) = (response.slice(own), weights.slice(own));
+            let data = WorkingData { response, weights, scale };
+            model_of(x.slice(own), &data, curves, &knots, &ends)
+        };
+        let together = model(0..329, &curves, Some(1.0)).evidence(rho).expect("an evidence");
+        let each = [0..200, 200..290, 290..320].map(|rows| {
+            let count = rows.len();
+            model(rows, &[count], Some(1.0)).evidence(rho).expect("an evidence")
+        });
+        let sum = |part: fn(&Evidence) -> f64| each.iter().map(part).sum::<f64>();
+        let there = response.slice(s![320..325]);
+        let apart = 1.3 * (&there - there.sum() / 5.0).mapv(|missed| missed * missed).sum();
+        let misfit = sum(|one| one.misfit) + apart;
+        let profiled = model(0..329, &curves, None).evidence(rho).expect("an evidence");
+        for (name, found, expected) in [
+            ("value", together.value, sum(|one| one.value) + 0.5 * apart),
+            ("penalized", together.penalized, sum(|one| one.penalized)),
+            ("free", together.free, sum(|one| one.free) + 1.0),
+            ("bent", together.bent, sum(|one| one.bent)),
+            ("misfit", together.misfit, misfit),
+            ("scale", profiled.scale, misfit / f64::from(325 - 3 * 2 - 1)),
+        ] {
+            let near = (found - expected).abs() < 1e-9 * (1.0 + expected.abs());
+            assert!(near, "{name}: {found} against {expected}");
+        }
+    }
+
     /// The search meets the lowest value a fine scan of `ρ` finds.
     #[test]
     fn the_search_finds_the_global_optimum() {
@@ -1015,7 +1158,7 @@ mod tests {
             for size in [9, 19, 39] {
                 let model = model(&x, &data, size);
                 let (low, high) = model.domain;
-                let rank = (model.seen.rhs.len() - model.lines) as f64;
+                let rank = model.penalty_rank();
                 let scanned: Vec<Evidence> = (0..=400)
                     .map(|i| low + (high - low) * f64::from(i) / 400.0)
                     .map(|rho| model.evidence(rho).expect("an evidence"))
@@ -1164,5 +1307,45 @@ mod tests {
         let by_value = |i: usize| values[[i, 2]] * tone(100.0 * x[i]);
         let wave = needed(2, ByVariableSpec::Numeric, &by_value);
         assert!(wave.is_some_and(|wave| wave >= 200), "a fast wave times a number: {wave:?}");
+    }
+
+    /// The groups of an `fs` smooth get one size, the one that the curve of either needs. An
+    /// `sz` smooth has a strength for each level, which one search does not find.
+    #[test]
+    fn a_curve_for_each_group_is_sized_by_all_groups() {
+        let x = covariate(6000);
+        let values = Array2::from_shape_fn((x.len(), 2), |(i, column)| match column {
+            0 => x[i],
+            _ => (i % 2) as f64,
+        });
+        let weights = Array1::ones(x.len());
+        let needed = |flavour: FactorSmoothFlavour, truth: &dyn Fn(usize) -> f64| {
+            let SmoothBasisSpec::BSpline1D { spec: mut marginal, .. } = uniform_basis() else {
+                return None;
+            };
+            marginal.knotspec =
+                BSplineKnotSpec::Generate { data_range: (x[0], x[5999]), num_internal_knots: 9 };
+            marginal.double_penalty = true;
+            let spec = FactorSmoothSpec {
+                feature_col: 0,
+                group_col: 1,
+                marginal,
+                flavour,
+                group_frozen_levels: None,
+                adaptive: true,
+            };
+            let basis = SmoothBasisSpec::FactorSmooth { spec };
+            let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            needed_size(&basis, values.view(), 700, &data)
+        };
+        let lines = |i: usize| if i % 2 == 0 { 3.0 - x[i] } else { 2.0 * x[i] };
+        let calm = needed(FactorSmoothFlavour::Fs, &lines);
+        assert!(calm.is_some_and(|calm| calm < 80), "two straight lines: {calm:?}");
+        let one_waves = |i: usize| if i % 2 == 0 { 3.0 - x[i] } else { tone(100.0 * x[i]) };
+        let wave = needed(FactorSmoothFlavour::Fs, &one_waves);
+        assert!(wave.is_some_and(|wave| wave >= 200), "a line and a fast wave: {wave:?}");
+        assert_eq!(needed(FactorSmoothFlavour::Sz, &one_waves), None);
     }
 }
