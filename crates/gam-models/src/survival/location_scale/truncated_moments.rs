@@ -48,10 +48,48 @@ pub(crate) struct TruncatedCoefficientDraws {
     rule: ConstrainedPosteriorJointRule,
     /// `L_res` with `L_res L_resᵀ = Σ_res`, raw × rank.
     residual_factor: Array2<f64>,
-    /// The fit's WHOLE cone in raw coordinates, `rows·β ≥ bounds`: every
-    /// constraint row, in the rule or not (gam#3575).
-    cone: LinearInequalityConstraints,
+    cone: FitCone,
+}
+
+/// The fit's WHOLE cone in raw coordinates, `rows·β ≥ bounds`: every
+/// constraint row, in a rule or not (gam#3575).
+pub(crate) struct FitCone {
+    rows: LinearInequalityConstraints,
     bounds: CoefficientBounds,
+}
+
+impl FitCone {
+    pub(crate) fn new(rows: LinearInequalityConstraints) -> Self {
+        Self { bounds: CoefficientBounds::of(&rows), rows }
+    }
+
+    pub(crate) fn of(fit: &UnifiedFitResult) -> Result<Self, String> {
+        raw_cone(fit).map(Self::new)
+    }
+
+    pub(crate) fn rows(&self) -> &LinearInequalityConstraints {
+        &self.rows
+    }
+
+    /// `coefficients` if they lie in the cone, with those on their bound exactly there.
+    pub(crate) fn admit(&self, mut coefficients: Array1<f64>) -> Option<Array1<f64>> {
+        self.contains(&coefficients).then(|| {
+            self.bounds.hold(&mut coefficients);
+            coefficients
+        })
+    }
+
+    /// Whether a raw coefficient vector is on the right side of every constraint row. Formed as
+    /// `a·β − b`, a slack carries the rounding of that dot product, `γ_(p+1)·(Σ|a_j β_j| + |b|)`,
+    /// so one inside that band is a vector on the wall, which the cone contains.
+    fn contains(&self, coefficients: &Array1<f64>) -> bool {
+        let growth = gam_linalg::roundoff::accumulation_growth(coefficients.len() + 1);
+        self.rows.a.outer_iter().zip(&self.rows.b).all(|(row, &bound)| {
+            let sizes = row.iter().zip(coefficients).map(|(a, beta)| (a * beta).abs());
+            let magnitude = sizes.sum::<f64>() + bound.abs();
+            row.dot(coefficients) - bound >= -growth * magnitude
+        })
+    }
 }
 
 impl TruncatedCoefficientDraws {
@@ -71,26 +109,8 @@ impl TruncatedCoefficientDraws {
     /// for the law restricted to the rows it has, a superset of the cone, so
     /// weighting each node by this indicator and normalizing by the kept weight
     /// is exactly the restriction to the whole cone.
-    ///
-    /// A retained row's slack is the node's own coordinate `u ≥ 0` in exact
-    /// arithmetic; formed as `a·β − b` it carries the rounding of that dot
-    /// product, `γ_(p+1)·(Σ|a_j β_j| + |b|)`, so a slack inside that band is a
-    /// node on the wall, which the cone contains.
     pub(crate) fn inside_cone(&self, coefficients: &Array1<f64>) -> bool {
-        let growth = gam_linalg::roundoff::accumulation_growth(coefficients.len() + 1);
-        self.cone
-            .a
-            .outer_iter()
-            .zip(self.cone.b.iter())
-            .all(|(row, &bound)| {
-                let magnitude = row
-                    .iter()
-                    .zip(coefficients.iter())
-                    .map(|(a, beta)| (a * beta).abs())
-                    .sum::<f64>()
-                    + bound.abs();
-                row.dot(coefficients) - bound >= -growth * magnitude
-            })
+        self.cone.contains(coefficients)
     }
 
     /// The raw coefficient vector at one node of [`Self::rule`].
@@ -119,7 +139,7 @@ impl TruncatedCoefficientDraws {
                 .dot(&ArrayView1::from(tangent));
         // A wall that this node may be across stays with [`Self::inside_cone`].
         if self.inside_cone(&coefficients) {
-            self.bounds.hold(&mut coefficients);
+            self.cone.bounds.hold(&mut coefficients);
         }
         Ok(coefficients)
     }
@@ -203,15 +223,13 @@ impl TruncatedLawPieces {
             &self.walls,
             residual_factor.ncols(),
         )?;
-        let cone = raw_cone(fit)?;
         Ok(TruncatedCoefficientDraws {
             center: self.center,
             lift: self.lift,
             normal_center: self.normal_center,
             rule,
             residual_factor,
-            bounds: CoefficientBounds::of(&cone),
-            cone,
+            cone: FitCone::of(fit)?,
         })
     }
 }
