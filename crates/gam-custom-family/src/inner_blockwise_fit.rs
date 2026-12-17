@@ -5326,4 +5326,7 @@ pub(crate) struct BorrowedJointDerivProvider<'a> {
     /// dispatch cost.
     pub(crate) compute_d2h_many: Option<&'a DriftSecondDerivManyFn<'a>>,
     pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
+    /// The motion of [`StationarityRemainder`], where the drifts above are of a curvature that
+    /// is not the inner objective's Hessian.
+    pub(crate) stationarity_motion: Option<ModeResponseRhsCorrectionFn>,
 }

@@ -5,6 +5,7 @@
 
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::formed_second_derivative_corrections_applied;
+use std::sync::{Mutex, OnceLock};
 
 /// Shared `(term1, term2)` second-derivative correction assembly used by both
 /// the borrowed and owned joint derivative providers. `compute_dh` supplies the
@@ -132,6 +133,10 @@ fn compose_drift(
 }
 
 impl HessianDerivativeProvider for BorrowedJointDerivProvider<'_> {
+    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
+        self.stationarity_motion.clone()
+    }
+
     fn hessian_derivative_correction(
         &self,
         v_k: &Array1<f64>,
@@ -243,6 +248,10 @@ impl HessianDerivativeProvider for BorrowedJointDerivProvider<'_> {
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
         x: &Array1<f64>,
     ) -> Result<Vec<Option<Array1<f64>>>, String> {
+        // The derivatives of a curvature that is no objective's Hessian are not symmetric.
+        if self.stationarity_motion.is_some() {
+            return formed_second_derivative_corrections_applied(self, triples, x);
+        }
         match symmetric_second_derivative_corrections_applied(
             self.compute_dh,
             self.compute_d2h,
@@ -263,6 +272,101 @@ impl HessianDerivativeProvider for BorrowedJointDerivProvider<'_> {
 
     fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
         self.family_outer_hessian_operator.clone()
+    }
+}
+
+/// `C = M_stationarity − M_criterion` of a family with a
+/// [`CustomFamily::criterion_curvature_family`] (gam#2748): the inner solve's curvature is the
+/// criterion's plus `C`.
+pub(crate) struct StationarityRemainder {
+    /// The criterion's Hessian workspace at the mode.
+    pub(crate) criterion: Arc<dyn ExactNewtonJointHessianWorkspace>,
+    /// `C` at the mode, which the operator of the mode response adds.
+    pub(crate) curvature: Array2<f64>,
+    /// `Ċ_j v_i + ∂_iC v_j`, which the second mode response's right-hand side adds.
+    pub(crate) motion: ModeResponseRhsCorrectionFn,
+}
+
+impl StationarityRemainder {
+    /// Between the inner solve's `family` and the `criterion`'s. `solved` is the former's
+    /// workspace at `states` if the inner solve kept it.
+    pub(crate) fn between<F: CustomFamily + Clone + Send + Sync + 'static>(
+        family: &F,
+        criterion: &F,
+        solved: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: SharedCustomFamilyHyperLayout,
+        options: &BlockwiseFitOptions,
+    ) -> Result<Self, CustomFamilyError> {
+        let missing = |part: &str| CustomFamilyError::UnsupportedConfiguration {
+            reason: format!("a criterion with a curvature of its own needs {part} of both curvatures"),
+        };
+        let beta = flatten_state_betas(states, specs);
+        let states = synchronized_states_from_flat_beta(family, specs, states, &beta)?;
+        let workspace = |family: &F| -> Result<_, CustomFamilyError> {
+            family
+                .exact_newton_joint_hessian_workspace_with_options(&states, specs, options)?
+                .ok_or_else(|| missing("the Hessian workspace"))
+        };
+        let stationarity = solved.map_or_else(|| workspace(family), Ok)?;
+        let criterion_workspace = workspace(criterion)?;
+        let dense = |workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>| {
+            workspace.hessian_dense()?.ok_or_else(|| missing("the Hessian"))
+        };
+        let curvature = dense(&stationarity)? - dense(&criterion_workspace)?;
+
+        let drifting = Arc::clone(&criterion_workspace);
+        let kept = Mutex::new(Vec::new());
+        // `D_βC[u]`, formed once for each response the pairs share.
+        let along = move |u: &Array1<f64>| {
+            let drift = |workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>| {
+                workspace.directional_derivative(u)?.ok_or_else(|| missing("the Hessian's derivative"))
+            };
+            kept_along_response(&kept, u, || Ok(drift(&stationarity)? - drift(&drifting)?))
+        };
+        let families = [family.clone(), criterion.clone()];
+        let (specs, options) = (specs.to_vec(), options.clone());
+        let moved = OnceLock::<Vec<Array2<f64>>>::new();
+        // `∂C/∂ψ` for every ψ. Neither family answers for one that moves no design.
+        let along_psi = move |psi: usize, v: &Array1<f64>| -> Result<Array1<f64>, CustomFamilyError> {
+            if let Some(moved) = moved.get() {
+                return Ok(moved[psi].dot(v));
+            }
+            let mut curvatures = vec![Array2::<f64>::zeros((v.len(), v.len())); hyper_layout.len()];
+            for (family, sign) in families.iter().zip([1.0, -1.0]) {
+                let workspace = family
+                    .exact_newton_joint_psi_workspace_with_options(&states, &specs, &hyper_layout, &options)?
+                    .ok_or_else(|| missing("the ψ workspace"))?;
+                for (psi, curvature) in curvatures.iter_mut().enumerate() {
+                    if let Some(terms) = workspace.first_order_terms(psi)? {
+                        let hessian = terms.hessian_psi_operator.as_ref().map(|operator| operator.to_dense());
+                        curvature.scaled_add(sign, &hessian.unwrap_or(terms.hessian_psi));
+                    }
+                }
+            }
+            Ok(moved.get_or_init(|| curvatures)[psi].dot(v))
+        };
+        let motion = move |i: Option<usize>,
+                           j: Option<usize>,
+                           v_i: &Array1<f64>,
+                           v_j: &Array1<f64>|
+              -> Result<Array1<f64>, CustomFamilyError> {
+            let mut rate = -along(v_j)?.dot(v_i);
+            for (psi, v) in [(j, v_i), (i, v_j)] {
+                if let Some(psi) = psi {
+                    rate += &along_psi(psi, v)?;
+                }
+            }
+            Ok(rate)
+        };
+        Ok(Self {
+            criterion: criterion_workspace,
+            curvature,
+            motion: Arc::new(move |i, j, v_i, v_j| {
+                motion(i, j, v_i, v_j).map_err(|error| error.to_string())
+            }),
+        })
     }
 }
 
@@ -297,9 +401,16 @@ pub(crate) struct OwnedJointDerivProvider {
     /// kernels (gam#2922), for the drifts `compute_dh` and `compute_d2h` form.
     pub(crate) second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
     pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
+    /// The motion of [`StationarityRemainder`], where the drifts above are of a curvature that
+    /// is not the inner objective's Hessian.
+    pub(crate) stationarity_motion: Option<ModeResponseRhsCorrectionFn>,
 }
 
 impl HessianDerivativeProvider for OwnedJointDerivProvider {
+    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
+        self.stationarity_motion.clone()
+    }
+
     fn hessian_derivative_correction(
         &self,
         v_k: &Array1<f64>,
@@ -412,6 +523,10 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
         x: &Array1<f64>,
     ) -> Result<Vec<Option<Array1<f64>>>, String> {
+        // The derivatives of a curvature that is no objective's Hessian are not symmetric.
+        if self.stationarity_motion.is_some() {
+            return formed_second_derivative_corrections_applied(self, triples, x);
+        }
         match symmetric_second_derivative_corrections_applied(
             &*self.compute_dh,
             &*self.compute_d2h,
@@ -646,7 +761,7 @@ impl<'a> JeffreysHphiAwareJointDerivatives<'a> {
 }
 
 impl HessianDerivativeProvider for JeffreysHphiAwareJointDerivatives<'_> {
-    fn mode_response_rhs_correction(&self) -> Option<gam_solve::estimate::reml::reml_outer_engine::ModeResponseRhsCorrectionFn> {
+    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
         // The correction is `D(C)` for `C = M_stationarity − M_logdet`. A criterion that
         // prices the completion already carries it in `M_logdet`: `criterion_first` folds
         // `D_β completion` into every `hessian_derivative_correction`, so `C = 0` and the
@@ -1509,6 +1624,7 @@ mod applied_second_corrections_tests {
             compute_d2h_many: None,
             second_correction_traces: None,
             family_outer_hessian_operator: None,
+            stationarity_motion: None,
         }
     }
 

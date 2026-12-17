@@ -764,6 +764,7 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         None,
         None,
         None,
+        None,
     )
     .expect("projected outer evaluation succeeds");
 
@@ -789,6 +790,7 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &no_dh,
         None,
         &no_d2h,
+        None,
         None,
         None,
         None,
@@ -945,6 +947,7 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         None,
         None,
         None,
+        None,
     )
     .expect("projected outer evaluation succeeds on a singular joint Hessian");
 
@@ -1089,6 +1092,7 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             None,
             None,
             None,
+            None,
         )
         .expect("projected eval ok");
 
@@ -1115,6 +1119,7 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &no_dh,
             None,
             &no_d2h,
+            None,
             None,
             None,
             None,
@@ -1457,6 +1462,7 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         &compute_dh,
         None,
         &no_d2h,
+        None,
         None,
         None,
         None,
@@ -9160,6 +9166,7 @@ pub(crate) fn fold_third_derivative_prices_a_moving_curvature_drift_2765() {
         compute_d2h: &d2h,
         compute_d2h_many: None,
         family_outer_hessian_operator: None,
+        stationarity_motion: None,
     };
     let (third, completion) =
         gam_solve::estimate::reml::reml_outer_engine::inner_mode_third_derivative(&provider, &array![1.0])
@@ -9273,6 +9280,7 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
             compute_d2h: &d2h,
             compute_d2h_many: None,
             family_outer_hessian_operator: None,
+            stationarity_motion: None,
         };
         let provider =
             crate::joint_derivatives::JeffreysHphiAwareJointDerivatives::new(Box::new(base), drift, total);

@@ -3046,6 +3046,27 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         hyper_layout.as_ref(),
         &inner,
     )?;
+    // gam#2748: from here on `family` is the one whose curvature the criterion reads.
+    let criterion_family = family.criterion_curvature_family();
+    let stationarity_remainder = criterion_family
+        .as_ref()
+        .map(|criterion| {
+            StationarityRemainder::between(
+                family,
+                criterion,
+                inner.joint_workspace.clone(),
+                &inner.block_states,
+                specs,
+                Arc::clone(&hyper_layout),
+                options,
+            )
+        })
+        .transpose()?;
+    let family = criterion_family.as_ref().unwrap_or(family);
+    let joint_workspace = match &stationarity_remainder {
+        Some(remainder) => Some(Arc::clone(&remainder.criterion)),
+        None => inner.joint_workspace.clone(),
+    };
     let ranges = block_param_ranges(specs);
     let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
     // ── Try to obtain a joint Hessian and route through the unified evaluator ──
@@ -3070,7 +3091,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             &inner.block_states,
             &beta_flat,
         )?);
-        let hessian_workspace = match inner.joint_workspace.clone() {
+        let hessian_workspace = match joint_workspace.clone() {
             Some(workspace) => Some(workspace),
             None => family.exact_newton_joint_hessian_workspace_with_options(
                 synced_joint_states.as_ref(),
@@ -3285,6 +3306,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     None,
                     robust_jeffreys_hphi.clone(),
                     None,
+                    stationarity_remainder,
                 )?;
                 return Ok(OuterObjectiveEvalResult {
                     objective: value_only.objective,
@@ -3632,6 +3654,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                 specs,
                 &ranges,
             )?,
+            stationarity_remainder,
         )?;
         if let Some(gradient) = batched_gradient_override {
             eval_result.gradient = gradient;
@@ -3680,7 +3703,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             &inner.block_states,
             &beta_flat_for_batch,
         )?;
-        let workspace_for_batch = match inner.joint_workspace.clone() {
+        let workspace_for_batch = match joint_workspace.clone() {
             Some(workspace) => Some(workspace),
             None => family.exact_newton_joint_hessian_workspace_with_options(
                 &synced_states_for_batch,
@@ -3704,7 +3727,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                 specs,
                 total,
                 options,
-                inner.joint_workspace.clone(),
+                joint_workspace.clone(),
                 // The bundle's directional closures feed only the
                 // `EvalMode::ValueOnly` `joint_outer_evaluate` below — the
                 // gradient is supplied by the family's batched terms — so
@@ -3793,6 +3816,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         // the H_Φ mode-response drift (a gradient-only term) is not
                         // needed here.
                         None,
+                        stationarity_remainder,
                     )?;
                     return Ok(OuterObjectiveEvalResult {
                         objective: value_only.objective,
@@ -3823,7 +3847,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         specs,
         total,
         options,
-        inner.joint_workspace.clone(),
+        joint_workspace.clone(),
         // gam#979: this bundle drives the unified evaluator at the caller's
         // requested `eval_mode`, so prime exactly the directional caches that
         // mode consumes (none for value-only line-search / seed-screen probes,
@@ -3893,7 +3917,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                 specs,
                 hyper_layout.as_ref(),
                 rho_current,
-                inner.joint_workspace.clone(),
+                joint_workspace.clone(),
                 eval_mode,
             )?,
             robust_jeffreys_hphi,
@@ -3903,6 +3927,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                 specs,
                 &ranges,
             )?,
+            stationarity_remainder,
         )?;
 
         let mut eval_result = eval_result;
@@ -4202,7 +4227,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             specs,
             hyper_layout.as_ref(),
             rho_current,
-            inner.joint_workspace.clone(),
+            joint_workspace.clone(),
             eval_mode,
         )?,
         robust_jeffreys_hphi,
@@ -4212,6 +4237,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             specs,
             &ranges,
         )?,
+        stationarity_remainder,
     )?;
 
     eval_result.hyper_values = hyper_layout.values().clone();

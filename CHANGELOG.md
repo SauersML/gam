@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A binomial fit with a learned link no longer runs into a place that is not there.** The search
+  for the smoothing parameters of `link(type=flexible(...))` weighs how wide the likelihood is around
+  the fitted coefficients, by its curvature at that one point. Part of that curvature comes from the
+  link bending with the index. It can cancel the rest at the point though the likelihood is no
+  wider, and the criterion then fell without limit. Such fits were refused, or certified on the way
+  down (#2748). The criterion now leaves that part out. For given smoothing parameters the
+  coefficients and their standard errors are the same; the smoothing parameters chosen, and so the
+  fits with a learned link, change.
+
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the

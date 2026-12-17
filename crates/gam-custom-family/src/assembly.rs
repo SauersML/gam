@@ -922,7 +922,21 @@ pub(crate) fn joint_outer_evaluate(
     // makes the analytic gradient match the augmented objective. `None` ⇒ the
     // provider is used unwrapped.
     jeffreys_hphi_drift: Option<JeffreysHphiDriftBatchFn>,
+    // What the inner solve's curvature adds to `h_joint_unpen` and its derivatives, for a family
+    // whose criterion reads another curvature (gam#2748).
+    stationarity_remainder: Option<StationarityRemainder>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    let rescaled = rho_curvature_scale != 1.0;
+    if stationarity_remainder.is_some() && (rescaled || robust_jeffreys_phi_hphi.is_some()) {
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "a criterion with a curvature of its own takes neither a Jeffreys term, which \
+                     sets the mode response's operator too, nor a rescaled curvature"
+                .to_string(),
+        });
+    }
+    let (remainder_curvature, stationarity_motion) = stationarity_remainder
+        .map(|remainder| (remainder.curvature, remainder.motion))
+        .unzip();
     let (robust_jeffreys_phi, robust_jeffreys_hphi, robust_jeffreys_completion): (
         Option<f64>,
         Option<Array2<f64>>,
@@ -1141,6 +1155,7 @@ pub(crate) fn joint_outer_evaluate(
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: owned_second_correction_traces,
                 family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
+                stationarity_motion,
             })
         } else {
             Box::new(BorrowedJointDerivProvider {
@@ -1149,6 +1164,7 @@ pub(crate) fn joint_outer_evaluate(
                 compute_d2h,
                 compute_d2h_many,
                 family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
+                stationarity_motion,
             })
         };
 
@@ -1284,12 +1300,18 @@ pub(crate) fn joint_outer_evaluate(
     // is not already in `hessian_op`. `None` everywhere else keeps every other
     // family and every clean fit byte-identical: no completion (or no Jeffreys
     // term at all) means `M_true == M_DD` and there is nothing to separate.
+    //
+    // A criterion with a curvature of its own (gam#2748) leaves the same gap to `M_true`, which
+    // the remainder fills.
     let mode_response_op: Option<Arc<dyn HessianFactorization>> = match (
         robust_jeffreys_hphi.as_ref(),
         robust_jeffreys_completion.as_ref(),
     ) {
         (Some(hphi), Some(completion)) => Some(assemble_operator(Some(&(hphi + completion)))?),
-        _ => None,
+        _ => remainder_curvature
+            .as_ref()
+            .map(|remainder| assemble_operator(Some(remainder)))
+            .transpose()?,
     };
 
     // The pseudo-log-determinant this route installs and the kernel that
@@ -1581,6 +1603,7 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: None,
                 family_outer_hessian_operator: None,
+                stationarity_motion: None,
             })
         } else {
             Box::new(BorrowedJointDerivProvider {
@@ -1589,6 +1612,7 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_d2h,
                 compute_d2h_many,
                 family_outer_hessian_operator: None,
+                stationarity_motion: None,
             })
         };
 
