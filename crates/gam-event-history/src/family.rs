@@ -2962,9 +2962,13 @@ fn propose_atom(
     };
     if turning > 0.0 {
         let next_order = 2 * order - 1;
-        let (value, slope) = probe.gain(vectors.column(0), turning)?;
-        let (next_value, next_slope) =
-            ProfileSampler::new(fit, atom.log_rate, next_order)?.gain(vectors.column(0), turning)?;
+        let next_probe = ProfileSampler::new(fit, atom.log_rate, next_order)?;
+        let read = |probe: &ProfileSampler| probe.gain(vectors.column(0), turning);
+        let ((value, slope), (next_value, next_slope)) =
+            match read(&probe).and_then(|here| Ok((here, read(&next_probe)?))) {
+                Ok(gains) => gains,
+                Err(error) => return unresolved_sample(error),
+            };
         let mut corrected = profiles.clone();
         corrected[0] = profiles[0].corrected(turning, next_value - value, next_slope - slope);
         let next = evidence(&corrected)?;
