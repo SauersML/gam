@@ -260,8 +260,11 @@ pub trait OuterParameters<F> {
 /// The search interval of each of a family's [`OuterParameters`].
 #[derive(Clone, Debug)]
 pub struct OuterParameterDomain {
+    /// Where the search starts, one value per parameter.
     pub start: Array1<f64>,
+    /// The smallest value the search may give each parameter.
     pub lower: Array1<f64>,
+    /// The largest value the search may give each parameter.
     pub upper: Array1<f64>,
     /// Whether a lower bound stands for a limit model, where a search may end.
     pub lower_is_limit: Vec<bool>,
