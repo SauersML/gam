@@ -2379,7 +2379,8 @@ pub(crate) fn smoothing_corrected(
         strengths: &strengths,
         noise: NoiseVariance::Known(1.0),
     }
-    .averaged_correction(&ambient, &rho_covariance);
+    .averaged_correction(&ambient, &rho_covariance)
+    .map_err(CustomFamilyError::trial_point)?;
     let method_first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
         active_rank,
         rho_dimension: dimension,

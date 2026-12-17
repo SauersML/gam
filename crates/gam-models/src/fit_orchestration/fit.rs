@@ -2918,7 +2918,8 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .averaged_correction(&ambient_conditional, &rho_covariance);
+                        .averaged_correction(&ambient_conditional, &rho_covariance)
+                        .map_err(failed)?;
                         let first_order_method =
                             gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                 active_rank,
