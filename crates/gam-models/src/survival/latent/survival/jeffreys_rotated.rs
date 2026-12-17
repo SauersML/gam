@@ -12,8 +12,8 @@
 //!
 //! from the primary lifts `F_{i,γ}` the dense all-axes builders already form. No `p × p` axis
 //! matrix is built, and no axis takes its own row pass. Without these hooks the trait default
-//! ran one full row pass per axis for the second derivative, and the Jeffreys drift spent about
-//! half of `tests_rho_domain_2902`'s fit there.
+//! ran one full row pass per axis for the second derivative, about half the time of a latent
+//! survival fit of 160 rows.
 
 use super::*;
 use ndarray::ArrayView2;
