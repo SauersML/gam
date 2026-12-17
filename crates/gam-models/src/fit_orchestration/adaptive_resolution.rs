@@ -884,6 +884,9 @@ fn open_term(
             .unwrap_or(0),
         _ => 0,
     };
+    let width = |resolution: &AdaptiveResolution| {
+        gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
+    };
     let limit = match (&current, &support) {
         (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
             // A knot adds a coefficient to the curve of every group of an `fs` smooth.
@@ -892,9 +895,6 @@ fn open_term(
             AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank / each)))
         }
         _ => support.clone(),
-    };
-    let width = |resolution: &AdaptiveResolution| {
-        gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
     };
     let alone = |size: &AdaptiveResolution| smooth_alone(result, basis, term_index, data, size);
     let larger = |size: &AdaptiveResolution| {
