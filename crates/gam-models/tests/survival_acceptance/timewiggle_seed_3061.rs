@@ -12,7 +12,6 @@ fn survival_marginal_slope_with_a_timewiggle_is_seeded_and_fits_3061() {
         survival_likelihood: Some("marginal-slope".to_string()),
         z_column: Some("z".to_string()),
         slope_formula: Some("1".to_string()),
-        time_num_internal_knots: 3,
         baseline_target: "weibull".to_string(),
         ..FitConfig::default()
     };

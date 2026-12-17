@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
+  to zero before the matrix was checked, so a row along that coefficient was predicted without any
+  uncertainty. The check now reads the matrix as it was saved.
 - **A binomial fit with a log link searches its smoothing parameters along the right slope.** Its
   linear predictor cannot be positive. Where the criterion integrates over a skewed direction of the
   coefficients, the end of that range moves with the smoothing parameters, and its slope left that
