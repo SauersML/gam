@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Event histories with very few events are fitted.** The search for hidden traits tries loadings far
+  beyond the data. Out there a rate can be too small for full precision, or the integral over the
+  trait can need a finer rule, and gam refused the whole fit for it: with 40 people, for instance,
+  where one kind of event happened once and another once or never. It now uses the finer rule, or
+  keeps the model without the trait and records that step as unresolved. Where nobody had any event,
+  it no longer searches for traits.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
