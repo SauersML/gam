@@ -33,8 +33,6 @@ pub struct ConeNormalizerInput {
     /// `∇F(β̂)`, the penalized inner objective's unprojected gradient at the mode (the KKT
     /// gradient `A_actᵀμ` plus the certified residual), in the objective's own (unscaled) units.
     pub gradient: Array1<f64>,
-    /// How that gradient moves with the outer coordinates.
-    pub gradient_motion: ConeGradientMotion,
     /// How the CONSTRAINT SYSTEM moves with the ψ coordinates, for a family whose rows are a
     /// function of one (gam#3171). `None` where the rows are fixed along every coordinate,
     /// which is every family whose cone is a statement about coefficients alone and the whole
@@ -82,20 +80,8 @@ pub trait ConeRowMotionSource: std::fmt::Debug + Send + Sync {
     ) -> Result<Option<crate::constrained_posterior::ConeRowMotion>, String>;
 }
 
-/// How the KKT gradient `g = ∇F(β̂(θ), θ)` moves along an outer coordinate (gam#2765).
-#[derive(Clone, Debug)]
-pub enum ConeGradientMotion {
-    /// No row is active, so the mode is stationary and `ġ = 0`.
-    Stationary,
-    /// An active face `Z`: `ġ = M_true β̂̇ + ∂_θ∇F`, with `M_true` the inner stationarity
-    /// Hessian in the operator's (scaled) units.
-    OnFace(Arc<Array2<f64>>),
-    /// Every direction is pinned, so `β̂̇ = 0` and `ġ = ∂_θ∇F`.
-    Pinned,
-}
-
-/// The constrained Laplace term `L = ½ln|M| + C` priced at one inner mode (gam#2765), with how
-/// the KKT gradient it reads moves along the outer coordinates.
+/// The constrained Laplace term `L = ½ln|M| + C` priced at one inner mode (gam#2765), with the
+/// face the mode sits on.
 ///
 /// [`crate::constrained_posterior::ConeLaplace`] prices `L` in the natural parameters of its
 /// constraint sites, so it never forms `M⁻¹`, `W` or `ln|M|` and its precision
@@ -109,13 +95,15 @@ pub enum ConeGradientMotion {
 pub struct ConeNormalizerTerm {
     /// `L` at this mode, with the state its outer derivatives contract.
     pub laplace: crate::constrained_posterior::ConeLaplace,
-    /// How `∇F(β̂)` moves along an outer coordinate.
-    pub gradient_motion: ConeGradientMotion,
+    /// What the term was priced from: its gradient gives the face's multipliers, and its row
+    /// motion moves the term and the mode (gam#3171).
+    pub input: Arc<ConeNormalizerInput>,
+    /// The face of the active rows, on which `∇F(β̂)` moves by `Mβ̂̇ + ∂_θ∇F`. `None` where no row
+    /// is active: the mode is then stationary, and the gradient stays zero.
+    pub face: Option<Arc<ActiveFace>>,
     /// The state a profiled scale's own motion moves, `None` at fixed dispersion where `φ̂` is
     /// not a function of the outer coordinates.
     pub profiled: Option<ProfiledConeScale>,
-    /// The constraint system's ψ motion, carried verbatim from the input (gam#3171).
-    pub constraint_motion: Option<Arc<dyn ConeRowMotionSource>>,
 }
 
 /// What a profiled Gaussian scale contributes to the constrained Laplace term's derivatives
@@ -168,7 +156,7 @@ impl ConeNormalizerTerm {
     /// calls it as it builds a solution and installs the returned precision as that solution's
     /// `hessian_op`; nothing else may form a second one.
     pub fn price(
-        input: &ConeNormalizerInput,
+        input: &Arc<ConeNormalizerInput>,
         beta: &Array1<f64>,
         precision: &Array2<f64>,
     ) -> Result<(Self, Array2<f64>), crate::constrained_posterior::ConeLaplaceRefusal> {
@@ -218,9 +206,9 @@ impl ConeNormalizerTerm {
         Ok((
             Self {
                 laplace,
-                gradient_motion: input.gradient_motion.clone(),
+                input: Arc::clone(input),
+                face: None,
                 profiled,
-                constraint_motion: input.constraint_motion.clone(),
             },
             lambda,
         ))

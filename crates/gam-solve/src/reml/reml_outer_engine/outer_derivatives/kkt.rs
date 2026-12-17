@@ -22,7 +22,8 @@ pub(crate) struct KktThetaCorrections {
 /// At fixed β̂ each coordinate `i` contributes a score derivative `r_i = ∂_θᵢ r`
 /// and a Hessian drift `A_i = ∂_θᵢ H|_β̂ − D_βH[K r_i]`:
 ///   * ρ coordinates: `r_i = a_i = λ_i S_i β̂`, `∂_θᵢ H|_β̂ = λ_i S_i`;
-///   * ψ/ext coordinates: `r_i = coord.g` (= score_ψ + S_ψ β̂), `∂_θᵢ H|_β̂ = B_i`.
+///   * ψ/ext coordinates: `r_i = coord.g` (= score_ψ + S_ψ β̂), `∂_θᵢ H|_β̂ = B_i`; active rows
+///     that move shift `r_i` ([`FaceMotion::shift_score`]).
 /// The family term is what the curvature of `F` along `q` adds at second order: the exact mode is
 /// `β̂ − q − ½K F‴[q, q]`, and `−½r_iᵀK F‴[q, q] = −½qᵀD_βH[K r_i]q`.
 /// Both are supplied uniformly by the caller through `score_derivs` and the

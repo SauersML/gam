@@ -6,6 +6,8 @@ use crate::estimate::outer_eval_capture::{
     RhoGradientParts, certificate_parts_capture_enabled, record_certificate_parts,
     record_rho_gradient_parts, rho_outer_audit_enabled,
 };
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// What the criterion's derivatives read of every outer coordinate `θ = (ρ, ψ)` at one inner mode,
@@ -16,11 +18,11 @@ pub(crate) struct OuterFirstOrder<'a> {
     /// `s·λ` ([`rho_curvature_lambda`]), the weight each penalty has in the criterion's operator.
     pub(crate) curvature_lambdas: &'a [f64],
     pub(crate) profiled: Option<&'a ProfiledGaussianScale>,
-    /// `∂F/∂θ|_β`.
+    /// `∂F/∂θ|_β`, and the multipliers' share where the mode's active rows move.
     pub(crate) cost_rates: Vec<f64>,
     /// `g = ∂∇F/∂θ|_β`.
     pub(crate) scores: Vec<Array1<f64>>,
-    /// `v = K g`, so `dβ̂/dθ = −v`.
+    /// `v = −dβ̂/dθ`, which is `K g` unless the active rows move ([`FaceMotion`]).
     ///
     /// `K` inverts the inner stationarity system on the whole coefficient space (or its active
     /// face), even where the criterion prices `log|H|` on the penalty's range: an intercept lies
@@ -30,6 +32,9 @@ pub(crate) struct OuterFirstOrder<'a> {
     /// `D_βH[dβ̂/dθ]`, `None` where the curvature does not depend on `β`.
     pub(crate) corrections: Vec<Option<DriftDerivResult>>,
     drifts: Vec<OnceLock<DriftDerivResult>>,
+    /// The mode's active rows, where a coordinate moves them.
+    pub(crate) face: Option<FaceMotion<'a>>,
+    pub(crate) face_pairs: OnceLock<Result<BTreeMap<(usize, usize), FacePair>, String>>,
 }
 
 /// `∂log|H|/∂θ` and `∂log|S|₊/∂θ` of one coordinate, zero for a determinant the criterion leaves
@@ -48,10 +53,13 @@ impl<'a> OuterFirstOrder<'a> {
         lambdas: &'a [f64],
         curvature_lambdas: &'a [f64],
         profiled: Option<&'a ProfiledGaussianScale>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RemlLamlError> {
         let PenaltyEnergies { rho_rates: mut cost_rates, mut scores } =
             PenaltyEnergies::new(lambdas, &solution.penalty_coords, &solution.beta)?;
-        cost_rates.extend(solution.ext_coords.iter().map(|coord| coord.a));
+        let face = FaceMotion::new(solution)?;
+        cost_rates.extend(solution.ext_coords.iter().enumerate().map(|(ext, coord)| {
+            coord.a + face.as_ref().map_or(0.0, |face| face.cost_rate(ext))
+        }));
         scores.extend(solution.ext_coords.iter().map(|coord| coord.g.clone()));
         let total = scores.len();
         let mut first = Self {
@@ -64,16 +72,30 @@ impl<'a> OuterFirstOrder<'a> {
             mode_responses: Vec::new(),
             corrections: Vec::new(),
             drifts: (0..total).map(|_| OnceLock::new()).collect(),
+            face,
+            face_pairs: OnceLock::new(),
         };
         if total > 0 {
             let mode_kernel = solution.mode_response_operator();
             let mut right = Array2::<f64>::zeros((mode_kernel.dim(), total));
             for (idx, mut column) in right.columns_mut().into_iter().enumerate() {
-                column.assign(&first.operator_score(idx));
+                let mut score = first.operator_score(idx);
+                if let (Some(face), Some(ext)) = (&first.face, idx.checked_sub(lambdas.len())) {
+                    face.shift_score(ext, &mut score);
+                }
+                column.assign(&score);
             }
             let responses = mode_kernel.solve_multi(&right);
             first.mode_responses =
                 responses.columns().into_iter().map(|column| column.to_owned()).collect();
+            if let Some(face) = &first.face {
+                let ext_responses = first.mode_responses[lambdas.len()..].iter_mut();
+                for (ext, response) in ext_responses.enumerate() {
+                    if let Some(normal) = face.normal(ext) {
+                        *response -= normal;
+                    }
+                }
+            }
             first.corrections = drift_corrections(solution, &first.mode_responses)?;
         }
         Ok(first)
@@ -86,6 +108,16 @@ impl<'a> OuterFirstOrder<'a> {
         } else {
             self.scores[idx].clone()
         }
+    }
+
+    /// The scores whose image under `K` is the mode's motion along its face.
+    pub(crate) fn face_scores(&self) -> Cow<'_, [Array1<f64>]> {
+        let Some(face) = &self.face else { return Cow::Borrowed(&self.scores) };
+        let mut scores = self.scores.clone();
+        for (ext, score) in scores[self.lambdas.len()..].iter_mut().enumerate() {
+            face.shift_score(ext, score);
+        }
+        Cow::Owned(scores)
     }
 
     /// Passes `D_β(∂ᵢM)[β̇ⱼ]` and `D_β(∂ⱼM)[β̇ᵢ]` to `visit`, each with how often it counts. They

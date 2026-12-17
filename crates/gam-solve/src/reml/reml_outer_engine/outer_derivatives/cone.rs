@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::constrained_posterior::{
-    ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
+    ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion,
 };
 
 /// One coordinate's motion of the term, which its pairs read again.
@@ -44,18 +44,14 @@ pub(crate) struct ConeDerivatives<'a> {
     pub(crate) gradient: Array1<f64>,
 }
 
-/// A pair of coordinates whose fixed-β second derivatives are known, with its second mode response
-/// `β̈ = K·rhs`.
+/// A pair of coordinates whose fixed-β second derivatives are known, with the right-hand side
+/// `Mβ̈ = rhs` of a free mode and the second mode response `β̈`.
 struct ConePair {
     i: usize,
     j: usize,
     fixed_beta: Option<HyperCoordPair>,
     rhs: Array1<f64>,
     second_response: Array1<f64>,
-}
-
-fn row_motion_refusal(reason: String) -> RemlLamlError {
-    RemlLamlError::ConeNormalizer(ConeLaplaceRefusal::RowMotion { reason })
 }
 
 impl<'a> ConeDerivatives<'a> {
@@ -85,14 +81,10 @@ impl<'a> ConeDerivatives<'a> {
         self.term.profiled.as_ref().zip(self.first.profiled)
     }
 
-    /// `ġ = M_true β̇ + ∂∇F|_β` in the term's units, zero while the mode is free.
+    /// `ġ = Mβ̇ + ∂∇F|_β` in the term's units, zero while the mode is free.
     fn gradient_rate(&self, mode_rate: &Array1<f64>, fixed_beta: Array1<f64>) -> Array1<f64> {
-        let rate = match &self.term.gradient_motion {
-            ConeGradientMotion::Stationary => Array1::zeros(mode_rate.len()),
-            ConeGradientMotion::OnFace(stationarity) => stationarity.dot(mode_rate) + fixed_beta,
-            ConeGradientMotion::Pinned => fixed_beta,
-        };
-        rate / self.first.solution.rho_curvature_scale
+        let Some(face) = &self.term.face else { return Array1::zeros(mode_rate.len()) };
+        (face.stationarity.dot(mode_rate) + fixed_beta) / self.first.solution.rho_curvature_scale
     }
 
     /// `apply` on every pair load, one column each.
@@ -123,7 +115,7 @@ impl<'a> ConeDerivatives<'a> {
         // Only a ψ coordinate can move the design the inequality rows are built on (gam#3171).
         let constraint_rate = match (
             idx.checked_sub(first.lambdas.len()),
-            self.term.constraint_motion.as_ref(),
+            self.term.input.constraint_motion.as_ref(),
         ) {
             (Some(ext), Some(source)) => source.first(ext).map_err(row_motion_refusal)?,
             _ => None,
@@ -219,7 +211,7 @@ impl<'a> ConeDerivatives<'a> {
             {
                 let (a, b) = (&self.coordinates[i], &self.coordinates[j]);
                 let (rate_i, rate_j) = (a.scale_rate, b.scale_rate);
-                let second_rate = 2.0 * self.data_fit_second_rate(pair, profile)
+                let second_rate = 2.0 * self.data_fit_second_rate(pair, profile)?
                     / profile.residual_dof;
                 let shift = second_rate - rate_i * rate_j;
                 precision_rate_on_loads = (precision_rate_on_loads
@@ -240,7 +232,7 @@ impl<'a> ConeDerivatives<'a> {
             let constraint_rate = match (
                 i.checked_sub(k),
                 j.checked_sub(k),
-                self.term.constraint_motion.as_ref(),
+                self.term.input.constraint_motion.as_ref(),
             ) {
                 (Some(ext_i), Some(ext_j), Some(source)) => {
                     source.second(ext_i, ext_j).map_err(row_motion_refusal)?
@@ -263,12 +255,11 @@ impl<'a> ConeDerivatives<'a> {
     }
 
     /// Every pair `i ≤ j`, with the fixed-β object the family supplies for all but the `ρρ` ones.
-    fn pairs(&self) -> Result<Vec<ConePair>, String> {
+    fn pairs(&self) -> Result<Vec<ConePair>, RemlLamlError> {
         let first = self.first;
         let solution = first.solution;
         let k = first.lambdas.len();
         let total = first.scores.len();
-        let mode_kernel = solution.mode_response_operator();
         let rhs_correction = solution.deriv_provider.mode_response_rhs_correction();
         let indices: Vec<(usize, usize)> =
             (0..total).flat_map(|i| (i..total).map(move |j| (i, j))).collect();
@@ -286,10 +277,10 @@ impl<'a> ConeDerivatives<'a> {
                 gam_problem::with_nested_parallel(|| pair_fn(moving, ext_j)).map(Some)
             })
             .collect::<Result<_, String>>()?;
-        indices
-            .into_iter()
-            .zip(fixed_beta)
-            .map(|((i, j), fixed_beta)| {
+        let right_hand_sides = indices
+            .iter()
+            .zip(&fixed_beta)
+            .map(|(&(i, j), fixed_beta)| {
                 let (v_i, v_j) = (&first.mode_responses[i], &first.mode_responses[j]);
                 let (ext_i, ext_j) = (i.checked_sub(k), j.checked_sub(k));
                 let mut rhs = first.drift(j).apply(v_i);
@@ -302,7 +293,7 @@ impl<'a> ConeDerivatives<'a> {
                         solution.ext_coords[ext].drift.scaled_add_apply(v_j.view(), 1.0, &mut rhs);
                     }
                 }
-                match &fixed_beta {
+                match fixed_beta {
                     Some(pair) => rhs -= &pair.g,
                     None if i == j => rhs -= &first.operator_score(i),
                     None => {}
@@ -310,10 +301,22 @@ impl<'a> ConeDerivatives<'a> {
                 if let Some(correction) = &rhs_correction {
                     rhs += &correction(ext_i, ext_j, v_i, v_j)?;
                 }
-                let second_response = mode_kernel.solve(&rhs);
-                Ok(ConePair { i, j, fixed_beta, rhs, second_response })
+                Ok(rhs)
             })
-            .collect()
+            .collect::<Result<Vec<_>, String>>()?;
+        let second_responses = first.second_responses(&indices, &right_hand_sides)?;
+        Ok(indices
+            .into_iter()
+            .zip(fixed_beta)
+            .zip(right_hand_sides.into_iter().zip(second_responses))
+            .map(|(((i, j), fixed_beta), (rhs, second_response))| ConePair {
+                i,
+                j,
+                fixed_beta,
+                rhs,
+                second_response,
+            })
+            .collect())
     }
 
     /// `∂²M|_β + D_β(∂ᵢM)[β̇ⱼ] + D_β(∂ⱼM)[β̇ᵢ]` on the pair loads.
@@ -334,7 +337,11 @@ impl<'a> ConeDerivatives<'a> {
     }
 
     /// The pair's entry of the criterion's data-fit Hessian, which is `½νℓᵢⱼ`.
-    fn data_fit_second_rate(&self, pair: &ConePair, profile: &ProfiledGaussianScale) -> f64 {
+    fn data_fit_second_rate(
+        &self,
+        pair: &ConePair,
+        profile: &ProfiledGaussianScale,
+    ) -> Result<f64, RemlLamlError> {
         let first = self.first;
         let fixed_beta = match &pair.fixed_beta {
             Some(fixed_beta) => fixed_beta.a,
@@ -342,10 +349,11 @@ impl<'a> ConeDerivatives<'a> {
             None => 0.0,
         };
         let response = first.scores[pair.i].dot(&first.mode_responses[pair.j]);
-        profile.data_fit_second_rate(
+        let face = first.face_pair(pair.i, pair.j)?.map_or(0.0, |face| face.cost_rate);
+        Ok(profile.data_fit_second_rate(
             first.cost_rates[pair.i],
             first.cost_rates[pair.j],
-            fixed_beta - response,
-        )
+            fixed_beta - response + face,
+        ))
     }
 }

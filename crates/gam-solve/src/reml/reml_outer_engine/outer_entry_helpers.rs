@@ -806,6 +806,7 @@ pub(crate) fn trace_hinv_cached_drift_cross(
 // without duplicating cost/gradient formulas.
 
 /// Authoritative coefficient geometry of a non-empty active constraint face.
+#[derive(Debug)]
 pub enum ActiveConstraintTangentGeometry {
     /// The active rows span coefficient space, so the mode is fully pinned.
     FullyPinned,
@@ -964,6 +965,7 @@ pub struct ParticularFaceSolution {
 /// solution of an underdetermined face is smallest, which is a separate
 /// projection the caller applies afterwards, and it must not be allowed to
 /// decide whether the face has a solution at all.
+#[derive(Debug)]
 pub struct ActiveConstraintFaceGeometry {
     rank: usize,
     tangent: ActiveConstraintTangentGeometry,
@@ -1061,15 +1063,36 @@ impl ActiveConstraintFaceGeometry {
         // factor the rank floor above uses, and — like it — scale-covariant
         // with no absolute floor, so a face stated in tiny units is not
         // declared inconsistent for being small.
-        let residual_tolerance = 100.0
-            * f64::EPSILON
-            * (rows.max(cols).max(1) as f64)
-            * ((rows as f64).sqrt() * delta_norm + rhs_norm);
+        let residual_tolerance =
+            self.rounding() * ((rows as f64).sqrt() * delta_norm + rhs_norm);
         Ok(ParticularFaceSolution {
             delta,
             residual_inf,
             residual_tolerance,
         })
+    }
+
+    /// The rounding of a solve on this face, relative to what enters it.
+    pub fn rounding(&self) -> f64 {
+        100.0 * f64::EPSILON * (self.normalized.nrows().max(self.normalized.ncols()) as f64)
+    }
+
+    /// The Euclidean length of one slack per ORIGINAL row, in scaled-slack units.
+    pub fn scaled_norm(&self, slack: &Array1<f64>) -> f64 {
+        let scaled = slack / &self.row_norms;
+        scaled.dot(&scaled).sqrt()
+    }
+
+    /// The multipliers `μ` of the ORIGINAL rows with `Aᵀμ = gradient`, up to the part of
+    /// `gradient` outside the row space. Dependent rows share it with the least norm in
+    /// scaled-slack units.
+    pub fn multipliers(&self, gradient: &Array1<f64>) -> Array1<f64> {
+        let mut multipliers = Array1::<f64>::zeros(self.normalized.nrows());
+        for mode in 0..self.rank {
+            let coefficient = self.right_transposed.row(mode).dot(gradient) / self.singular[mode];
+            multipliers.scaled_add(coefficient, &self.left.column(mode));
+        }
+        multipliers / &self.row_norms
     }
 }
 
@@ -1593,10 +1616,12 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
 /// Active geometry enters through the derivative of the constrained mode. With
 /// Z an orthonormal basis of null(A_act),
 ///
-/// d beta_hat / d theta = -Z (Z' M_true Z)^-1 Z' d g / d theta,
+/// d beta_hat / d theta = -Z (Z' M_true Z)^-1 Z' d g / d theta
 ///
-/// where M_true is the inner stationarity system (which may deliberately
-/// differ from the log-determinant operator; #2612). The borrowed solution
+/// while the active rows stay in place, where M_true is the inner stationarity
+/// system (which may deliberately differ from the log-determinant operator;
+/// #2612). Rows that move with theta take the mode with them ([`FaceMotion`]),
+/// for which the cone term gets the face. The borrowed solution
 /// therefore retains the solution's value/trace objects and installs only this
 /// tangent-restricted mode-response operator. Clearing active_constraints on
 /// it prevents recursion; the constraint's first-order effect is already
@@ -1626,41 +1651,26 @@ pub(crate) fn try_tangent_projected_evaluate(
         )));
     }
 
-    // The KKT gradient's motion the constrained Laplace term reads (gam#2765): on a face
-    // `ġ = M_true β̂̇ + ∂_θ∇F` with the same stationarity curvature the mode response solves.
-    let (constrained_mode_response, gradient_motion): (
-        Arc<dyn HessianFactorization>,
-        ConeGradientMotion,
-    ) = match active_constraint_tangent_geometry(&block.a)? {
-            ActiveConstraintTangentGeometry::FullyPinned => (
-                Arc::new(FaceModeResponse::pinned(p)),
-                ConeGradientMotion::Pinned,
-            ),
-            ActiveConstraintTangentGeometry::Tangent(z) => {
-                // Differentiate the stationarity system the inner solve
-                // actually used, not the operator that owns the Laplace
-                // log-determinant. The two differ under a Jeffreys completion
-                // (#2612).
-                let response_full = solution
-                    .mode_response_operator()
-                    .assemble_h_dense_for_tangent_projection()
-                    .map_err(|error| {
-                        format!(
-                            "active-constraint mode response needs a dense stationarity \
-                             curvature: {error}"
-                        )
-                    })?;
-                let response = FaceModeResponse::on_tangent(
-                    &z,
-                    &response_full,
-                    solution.rho_curvature_scale,
-                )?;
-                (
-                    Arc::new(response),
-                    ConeGradientMotion::OnFace(Arc::new(response_full)),
-                )
-            }
-        };
+    // Differentiate the stationarity system the inner solve actually used, not the operator that
+    // owns the Laplace log-determinant. The two differ under a Jeffreys completion (#2612).
+    let stationarity = solution
+        .mode_response_operator()
+        .assemble_h_dense_for_tangent_projection()
+        .map_err(|error| {
+            format!(
+                "active-constraint mode response needs a dense stationarity curvature: {error}"
+            )
+        })?;
+    let geometry = active_constraint_face_geometry(&block.a)?;
+    let constrained_mode_response: Arc<dyn HessianFactorization> = match geometry.tangent() {
+        ActiveConstraintTangentGeometry::FullyPinned => Arc::new(FaceModeResponse::pinned(p)),
+        ActiveConstraintTangentGeometry::Tangent(z) => Arc::new(FaceModeResponse::on_tangent(
+            z,
+            &stationarity,
+            solution.rho_curvature_scale,
+        )?),
+    };
+    let face = Arc::new(ActiveFace { geometry, sources: block.sources.clone(), stationarity });
 
     let constrained = InnerSolution {
         log_likelihood: solution.log_likelihood,
@@ -1693,17 +1703,9 @@ pub(crate) fn try_tangent_projected_evaluate(
         // Prevent recursive constrained-response installation. The operator
         // above already carries the active geometry.
         active_constraints: None,
-        // The term is already priced; only the motion of the KKT gradient it reads is a
-        // property of the active geometry resolved here (gam#2765).
+        // The term is already priced; its derivatives read the face resolved here (gam#2765).
         cone_normalizer: solution.cone_normalizer.as_ref().map(|term| {
-            Arc::new(ConeNormalizerTerm {
-                gradient_motion,
-                laplace: term.laplace.clone(),
-                profiled: term.profiled.clone(),
-                // The constraint rows' own psi motion belongs to the cone, not to the
-                // response geometry re-resolved here, so it rides unchanged (gam#3171).
-                constraint_motion: term.constraint_motion.clone(),
-            })
+            Arc::new(ConeNormalizerTerm { face: Some(face), ..(**term).clone() })
         }),
     };
     reml_laml_evaluate(&constrained, rho, mode, prior_cost_gradient).map(Some)
