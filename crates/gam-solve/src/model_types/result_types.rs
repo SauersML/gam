@@ -2253,9 +2253,9 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
-    /// The working linear model a standard fit's score tests read
-    /// (`gam_terms::inference::smooth_score_test`), in the frame of `beta`: a
-    /// saved fit keeps no rows to rebuild it from. `None` for a family that
+    /// The working linear model that the score tests of a standard fit read, and those of the
+    /// mean of a Gaussian location-scale fit (`gam_terms::inference::smooth_score_test`), in the
+    /// frame of `beta`: a saved fit keeps no rows to rebuild it from. `None` for a family that
     /// records none, whose tests read its stationarity instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_model: Option<WorkingModel>,

@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The p-values of terms in the mean of a fit with `noise_formula` are read from the mean alone.** The
+  test of a smooth read the observed curvature of the mean and the noise together. Without its
+  penalties that need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The
+  mean now has its own expected information, as the test of a group had before, and its error level is
+  estimated. With a link wiggle nothing changes.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
