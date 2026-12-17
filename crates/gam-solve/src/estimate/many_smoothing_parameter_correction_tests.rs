@@ -130,7 +130,8 @@ fn ten_smoothing_parameters_carry_the_rho_correction() {
         .smoothing_correction_first_order()
         .expect("first-order J V_ρ Jᵀ is retained at every rho dimension");
     let method = fit.smoothing_correction_method();
-    assert_eq!(method, Some(SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: TERMS }));
+    let averaged = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: TERMS, first_order: 0 };
+    assert_eq!(method, Some(averaged));
     let first_order_scale: f64 = first_order.iter().map(|v| v * v).sum::<f64>().sqrt();
     assert!(first_order_scale > 1e-3 * scale);
     for a in 0..p {

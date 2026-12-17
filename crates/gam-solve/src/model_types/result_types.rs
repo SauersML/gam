@@ -2478,8 +2478,8 @@ pub enum SmoothingCorrectionMethod {
         rho_dimension: usize,
     },
     /// The first-order correction with each parameter's own part exchanged for the average over it
-    /// ([`crate::strength_average`]).
-    AveragedOverStrengths { rho_dimension: usize },
+    /// ([`crate::strength_average`]). `first_order` of them have no average and keep their part.
+    AveragedOverStrengths { rho_dimension: usize, first_order: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.

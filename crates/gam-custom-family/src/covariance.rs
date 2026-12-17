@@ -2398,11 +2398,7 @@ pub(crate) fn smoothing_corrected(
     }
     .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {
-        Some(averaged) if count > 0 => (
-            own + &averaged,
-            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count },
-            Some(first_order),
-        ),
+        Some((averaged, method)) if count > 0 => (own + &averaged, method, Some(first_order)),
         _ => {
             let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                 active_rank: inverted.root.ncols(),

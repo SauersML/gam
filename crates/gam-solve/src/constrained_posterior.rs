@@ -100,6 +100,7 @@
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
+use crate::model_types::SmoothingCorrectionMethod;
 use crate::strength_average::Walls;
 use gam_problem::LinearInequalityConstraints;
 
@@ -922,17 +923,19 @@ impl ConstrainedPosteriorGeometry {
     pub fn averaged_correction(
         &self,
         conditional: &Array2<f64>,
-        average: impl Fn(Option<&Walls>) -> Result<Option<Array2<f64>>, String>,
-    ) -> Result<Option<Array2<f64>>, String> {
+        average: impl Fn(
+            Option<&Walls>,
+        ) -> Result<Option<(Array2<f64>, SmoothingCorrectionMethod)>, String>,
+    ) -> Result<Option<(Array2<f64>, SmoothingCorrectionMethod)>, String> {
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
         if out_of_reach(self) {
-            let Some(added) = average(None)? else {
+            let Some((added, method)) = average(None)? else {
                 return Ok(None);
             };
             let unmoved = Array1::zeros(conditional.nrows());
             let widened = self.smoothing_corrected(conditional, &added, &unmoved);
             if widened.is_ok_and(|(_, law)| out_of_reach(&law)) {
-                return Ok(Some(added));
+                return Ok(Some((added, method)));
             }
         }
         average(Some(&self.walls()?))

@@ -598,7 +598,7 @@ impl CoefficientCovariance {
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
     /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
-    /// the first-order correction, and so does one whose average misses its precision.
+    /// the first-order correction.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
     /// a constraint, the parameters of the constrained coefficients keep their part
@@ -636,11 +636,9 @@ impl CoefficientCovariance {
             None => average(None),
         }
         .map_err(failed)?;
-        if averaged.is_some() {
-            self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
-            self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
-                rho_dimension: fit.rho.len(),
-            });
+        if let Some((averaged, method)) = averaged {
+            self.first_order_correction = self.correction.replace(averaged);
+            self.correction_method = Some(method);
         }
         Ok(())
     }

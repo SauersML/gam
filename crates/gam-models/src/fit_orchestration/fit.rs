@@ -2852,12 +2852,7 @@ fn survival_unified_fit_result(
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
                         let corrected = match averaged {
-                            Some(averaged) => {
-                                let method = SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (averaged, (method, Some(first_order)))
-                            }
+                            Some((averaged, method)) => (averaged, (method, Some(first_order))),
                             None => {
                                 let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                     active_rank: inverted.root.ncols(),

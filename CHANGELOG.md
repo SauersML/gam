@@ -518,13 +518,15 @@
 
   **Not covered:** fits too large for a dense covariance keep the first-order correction, and so
   does what a fit learns besides its smoothing parameters, such as a length scale or the shape of
-  a link. A fit whose average misses its precision keeps it too instead of being refused. So do the
+  a link. A smoothing parameter keeps it where the data say nothing about the coefficients that it
+  restrains, or where the likelihood without its penalty has no maximum. So do the
   smoothing parameters of the coefficients under a constraint that posterior draws meet: a `shape=`, a
   `min=`, a `max=`, or the hazard of a survival model, which cannot be negative. The average is over
   fits without that constraint, and with it an interval could miss its own estimate. In a simulated
   fit with two competing risks 19 of 384 hazards lay above their own upper limit. The other terms of
-  such a fit keep their average. Where the intervals have only the first-order correction, the notes
-  of the summary say so.
+  such a fit keep their average. The notes of the summary say which
+  intervals have only the first-order correction, and for how many smoothing parameters. A fit whose
+  average misses its precision is refused with the reason.
 
   What the 95 % band covers now, in simulations of 150 rows with Gaussian noise at three levels,
   each 1.4 times the one before:
