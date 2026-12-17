@@ -435,7 +435,7 @@ const LINEAR_CASES: [LinearCase; 3] = [
 ];
 
 impl LinearCase {
-    fn fit(&self, rep: u64, slope: f64) -> (StandardFitResult, Array1<f64>) {
+    fn fit(&self, formula: &str, rep: u64, slope: f64) -> (StandardFitResult, Array1<f64>) {
         let mut rng = StdRng::seed_from_u64(0x35_73_0000 + 1_000_000 * self.index + rep);
         let rows: Vec<[f64; 3]> = (0..200)
             .map(|_| {
@@ -444,7 +444,7 @@ impl LinearCase {
             })
             .collect();
         let data = columns(["x1", "x2", "y"], &rows);
-        let fit = fit_standard("y ~ s(x1) + x2", &data, &config(self.family));
+        let fit = fit_standard(formula, &data, &config(self.family));
         (fit, rows.iter().map(|row| row[2]).collect())
     }
 
@@ -460,7 +460,7 @@ impl LinearCase {
     }
 
     fn p_value(&self, rep: u64, slope: f64) -> f64 {
-        self.row(&self.fit(rep, slope).0).1
+        self.row(&self.fit("y ~ s(x1) + x2", rep, slope).0).1
     }
 
     fn assert_uniform(&self) {
@@ -525,14 +525,15 @@ fn partial_t(x: &Array2<f64>, y: &Array1<f64>, tested: usize) -> (f64, f64) {
 }
 
 /// For a Gaussian response the score test of one slope is exactly the partial t
-/// test of the same regression without penalties.
+/// test of the same regression without penalties, beside a smooth with no more columns than the
+/// size it would start at: two free functions and the cube root of 200 rows.
 #[test]
 fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
     // Both are orthogonal projections of a design conditioned below 1e6.
     const TOLERANCE: f64 = 1e-8;
     init_parallelism();
     for (rep, slope) in (0..5).flat_map(|rep| [(rep, 0.0), (rep, 0.15)]) {
-        let (fit, y) = LINEAR_CASES[0].fit(rep, slope);
+        let (fit, y) = LINEAR_CASES[0].fit("y ~ s(x1, k=8) + x2", rep, slope);
         let (statistic, p) = LINEAR_CASES[0].row(&fit);
         let mut ranges = fit.design.linear_ranges.iter();
         let (_, range) = ranges.find(|(name, _)| name == "x2").expect("x2 columns");
