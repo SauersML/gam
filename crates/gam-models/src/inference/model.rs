@@ -92,7 +92,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 ///
 /// 52 stores the curvature that a constrained posterior was given across its bounds
 /// (`added_curvature`), and no boundary-mode approximation.
-pub const MODEL_PAYLOAD_VERSION: u32 = 52;
+///
+/// 53 stores which bounds hold the mode of a constrained fit.
+pub const MODEL_PAYLOAD_VERSION: u32 = 53;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

@@ -135,6 +135,7 @@ impl ActiveFace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constrained_posterior::ConstrainedPosteriorGeometry;
     use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
     use gam_terms::smooth::BlockwisePenalty;
     use ndarray::array;
@@ -185,8 +186,12 @@ mod tests {
     /// The mode of a bounded fit. Its published coefficients are the posterior mean, which lies
     /// inside every bound.
     fn mode(fit: &UnifiedFitResult) -> &Array1<f64> {
+        &posterior(fit).mode
+    }
+
+    fn posterior(fit: &UnifiedFitResult) -> &ConstrainedPosteriorGeometry {
         let geometry = fit.geometry.as_ref().expect("a fit with inference has a geometry");
-        &geometry.constrained_posterior.as_ref().expect("a bounded fit has its posterior").mode
+        geometry.constrained_posterior.as_ref().expect("a bounded fit has its posterior")
     }
 
     /// The fit of a line to 40 rows around one with this `slope`, whose error is 0.05. The slope
@@ -234,6 +239,10 @@ mod tests {
         for (slope, free) in [(0.25, true), (-0.15, false)] {
             let fit = |unit: f64| slope_fit(slope, unit).expect("a bounded fit");
             let (plain, large) = (fit(1.0), fit(1e8));
+            for (fit, unit) in [(&plain, 1.0), (&large, 1e8)] {
+                let bounds = posterior(fit).binding().1.len();
+                assert_eq!(bounds, usize::from(!free), "slope {slope} in units of {unit:e}");
+            }
             let edf = |fit: &UnifiedFitResult| fit.edf_total().expect("the fit publishes its EDF");
             assert_eq!(edf(&plain) > 1.5, free, "slope {slope}: EDF {}", edf(&plain));
             assert!(
