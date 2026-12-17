@@ -3237,16 +3237,7 @@ fn fit_bounded_term_collection_with_design(
             offset: offset.to_owned(),
             penalties: fit_penalties
                 .iter()
-                .map(|ps| match ps {
-                    PenaltySpec::Block {
-                        local, col_range, ..
-                    } => PenaltyMatrix::Blockwise {
-                        local: local.clone(),
-                        col_range: col_range.clone(),
-                        total_dim: design.design.ncols(),
-                    },
-                    PenaltySpec::Dense(m) => PenaltyMatrix::Dense(m.clone()),
-                })
+                .map(|spec| spec.to_penalty_matrix(design.design.ncols()))
                 .collect(),
             nullspace_dims: design.nullspace_dims.clone(),
             initial_log_lambdas,

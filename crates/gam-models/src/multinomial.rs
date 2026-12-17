@@ -1937,10 +1937,12 @@ fn scale_multinomial_formula_penalty(penalty: PenaltyMatrix, scale: f64) -> Pena
         },
         PenaltyMatrix::Blockwise {
             local,
+            factor,
             col_range,
             total_dim,
         } => PenaltyMatrix::Blockwise {
             local: local.mapv(|v| v * scale),
+            factor: factor.map(|factor| Arc::new(&*factor * scale.sqrt())),
             col_range,
             total_dim,
         },

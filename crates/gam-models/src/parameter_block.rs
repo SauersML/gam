@@ -1,4 +1,4 @@
-use crate::custom_family::{ParameterBlockSpec, PenaltyMatrix};
+use crate::custom_family::ParameterBlockSpec;
 use crate::model_types::PenaltySpec;
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::Array1;
@@ -86,23 +86,7 @@ impl ParameterBlockInput {
             name: name.to_string(),
             design: self.design,
             offset: self.offset,
-            penalties: {
-                self.penalties
-                    .into_iter()
-                    .map(|spec| match spec {
-                        PenaltySpec::Block {
-                            local, col_range, ..
-                        } => PenaltyMatrix::Blockwise {
-                            local,
-                            col_range,
-                            total_dim: p,
-                        },
-                        PenaltySpec::Dense(m) => {
-                            PenaltyMatrix::Dense(m)
-                        }
-                    })
-                    .collect()
-            },
+            penalties: self.penalties.iter().map(|spec| spec.to_penalty_matrix(p)).collect(),
             nullspace_dims: self.nullspace_dims,
             initial_log_lambdas,
             initial_beta: self.initial_beta,

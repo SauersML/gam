@@ -180,6 +180,7 @@ impl PenaltyNullBasis {
                 local,
                 col_range,
                 total_dim,
+                ..
             } => {
                 if col_range.end > *total_dim || col_range.len() != local.nrows() {
                     return Err(PenaltyNullBasisError::MalformedBlockwise {
@@ -413,6 +414,7 @@ fn block_width_declared_nullity(
             local,
             col_range,
             total_dim,
+            ..
         } => {
             if col_range.end > *total_dim || col_range.len() != local.nrows() {
                 return Err(PenaltyNullBasisError::MalformedBlockwise {
@@ -521,6 +523,7 @@ mod tests {
         let local = difference_penalty(4, 2);
         let blockwise = PenaltyMatrix::Blockwise {
             local,
+            factor: None,
             col_range: 2..6,
             total_dim: p,
         }
