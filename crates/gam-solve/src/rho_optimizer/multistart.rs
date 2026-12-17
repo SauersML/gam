@@ -1061,10 +1061,14 @@ impl OuterProblem {
                 crate::rho_optimizer::flat_tail::shows_level_coordinates(&cold.config(), rho_dim, best)
             });
         if let Some((winner, best)) = best {
+            let walked = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut below = cold.clone();
-            below.tails = TailWalk::From(Box::new(best.clone()));
+            below.tails = TailWalk::From {
+                winner: Box::new(best.clone()),
+                walked: Arc::clone(&walked),
+            };
             // The winner's payload stays on the ledger beside this run, as a finished seed's does.
-            let (mut walked, walked_lane) = Self::run_seed_problems(
+            let (mut lower, lower_lane) = Self::run_seed_problems(
                 governor,
                 &format!("{context}, walk from the multistart's winner"),
                 serial_available_bytes,
@@ -1073,10 +1077,18 @@ impl OuterProblem {
                 vec![below],
                 &|_, problem, lane| run_seed(winner, problem, lane),
             )?;
-            walked_lane.release_grant();
-            if walked.winner.is_some() {
-                outcome.outcomes[winner] = walked.outcomes.swap_remove(0);
-                outcome.payload = walked.payload;
+            lower_lane.release_grant();
+            if lower.winner.is_some() {
+                outcome.outcomes[winner] = lower.outcomes.swap_remove(0);
+                outcome.payload = lower.payload;
+            } else if !walked.load(Ordering::Acquire) {
+                let why = lower.outcomes[0].as_ref().err().map(ToString::to_string);
+                log::warn!(
+                    "[OUTER] {context}: the published smoothing parameters are a certified \
+                     optimum, but the criterion was not followed further along those that show no \
+                     minimum there: {}",
+                    why.unwrap_or_default(),
+                );
             }
         }
         // From here the payload is the caller's, as a lone search's state is.

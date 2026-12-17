@@ -1167,6 +1167,28 @@ fn a_multistart_follows_the_criterion_once_from_its_winner() {
     }
 }
 
+/// The run from the winner can fail before it walks. The winner is certified without it, and is
+/// published as its own search left it.
+#[test]
+fn a_winner_stands_when_the_run_from_it_fails() {
+    let (problem, levels) = problem_with_starts(0.0, &[4.0]);
+    let runs = AtomicUsize::new(0);
+    let outcome = problem
+        .run_certified_multistart(&levels, "no walk", 0, 1, |_, seed_problem, _| {
+            if runs.fetch_add(1, Ordering::SeqCst) == 2 {
+                let error = "planted: the run from the winner".to_string();
+                return (Err(EstimationError::RemlOptimizationFailed(error)), Vec::new());
+            }
+            run_fixture_seed(&seed_problem, 1.0, 6.0, std::time::Duration::ZERO)
+        })
+        .expect("multistart runs");
+    assert_eq!(runs.into_inner(), 3, "two seeds and one run from the winner");
+    let winner = outcome.winner.expect("a seed certifies");
+    let published = outcome.outcomes[winner].as_ref().expect("the winner certified");
+    assert!((published.rho()[0] - 6.0).abs() < 0.1, "published rho={}", published.rho()[0]);
+    assert!(!outcome.payload.is_empty(), "the payload is the winner's own");
+}
+
 /// A winner that shows a minimum in every coordinate costs no further run.
 #[test]
 fn a_winner_without_a_level_coordinate_is_not_followed() {

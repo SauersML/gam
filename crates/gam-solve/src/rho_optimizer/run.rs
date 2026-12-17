@@ -215,8 +215,12 @@ pub(crate) enum TailWalk {
     /// a level stretch around an end that loses to another one is not worth its evaluations.
     LeftToMultistart,
     /// This run, from the multistart's winner. It evaluates nothing at the winner, and searches
-    /// only where the walk finds a lower state ([`search_below_the_winner`]).
-    From(Box<OuterResult>),
+    /// only where the walk finds a lower state ([`search_below_the_winner`]). `walked` is set once
+    /// the walk is made, whatever it finds.
+    From {
+        winner: Box<OuterResult>,
+        walked: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 /// Configuration for the outer optimization runner.
@@ -3094,11 +3098,12 @@ fn search_below_the_winner(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     winner: &OuterResult,
+    walked: &std::sync::atomic::AtomicBool,
     context: &str,
 ) -> Result<OuterResult, EstimationError> {
-    let FlatTail::Falls { rho, .. } =
-        super::flat_tail::walk_tails(obj, config, context, winner, None)
-    else {
+    let walk = super::flat_tail::walk_tails(obj, config, context, winner, None);
+    walked.store(true, Ordering::Release);
+    let FlatTail::Falls { rho, .. } = walk else {
         return Err(EstimationError::RemlOptimizationFailed(format!(
             "{context}: the criterion falls from the multistart's winner along no level coordinate"
         )));
@@ -5939,8 +5944,8 @@ pub(crate) fn run_outer(
             .map_err(|error| outer_error_to_native(error, &perm))?;
         return Ok(outer_result_to_native(result, &perm));
     }
-    if let TailWalk::From(winner) = &config.tails {
-        return search_below_the_winner(obj, config, winner, context);
+    if let TailWalk::From { winner, walked } = &config.tails {
+        return search_below_the_winner(obj, config, winner, walked, context);
     }
     let mut result = run_outer_uncertified(obj, config, context)?;
     if obj.begin_exact_polish() {
@@ -6308,9 +6313,11 @@ fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfi
     if let Some(checkpoint) = config.carried_checkpoint.as_ref() {
         canonical.carried_checkpoint = Some(outer_result_to_native(checkpoint.clone(), &inverse));
     }
-    if let TailWalk::From(winner) = &config.tails {
-        let winner = outer_result_to_native(winner.as_ref().clone(), &inverse);
-        canonical.tails = TailWalk::From(Box::new(winner));
+    if let TailWalk::From { winner, walked } = &config.tails {
+        canonical.tails = TailWalk::From {
+            winner: Box::new(outer_result_to_native(winner.as_ref().clone(), &inverse)),
+            walked: Arc::clone(walked),
+        };
     }
     if let Some(bound) = config.initial_curvature.as_ref()
         && bound.hessian.nrows() == perm.len()
