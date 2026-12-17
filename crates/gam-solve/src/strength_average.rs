@@ -263,7 +263,7 @@ impl QuadraticFit<'_> {
                 *seen = 0.0;
             }
         });
-        if seen.iter().any(|&seen| seen < 0.0) || !(seen.sum() > 0.0) {
+        if seen.iter().any(|&seen| seen < 0.0) {
             return Ok(None);
         }
         let mut free = seen.clone();
@@ -272,6 +272,16 @@ impl QuadraticFit<'_> {
             free.scaled_add(self.strengths[other], &column_squares(&part));
         }
         free /= &held;
+        // `a` is the share of the curvature that is not the penalty's own. Where it is rounding, so
+        // is the pull, and the square of the one over the other is no part of the deviance.
+        for (seen, free) in seen.iter_mut().zip(&mut free) {
+            if *free <= accumulation_growth(p) {
+                (*seen, *free) = (0.0, 0.0);
+            }
+        }
+        if !(seen.sum() > 0.0) {
+            return Ok(None);
+        }
         let own = Directions { held, free };
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
 
