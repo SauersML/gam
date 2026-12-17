@@ -177,6 +177,14 @@ model = gamfit.fit(trial, "y ~ s(dose, shape=[monotone_increasing, concave])")
 surface. Shapes need a B-spline basis, so `cyclic`, `bs=cr`, `ti` and the radial
 smooths refuse them. A constrained term has no p-value.
 
+**Its intervals are too narrow where the curve is flat or has a corner.** In
+simulations of 39 kinds of data, the 95 % intervals covered the true curve less
+than 90 % of the time in 24, and 52 % at worst: a step with a yes/no response.
+Straight lines and gently bending curves were fine, with 91 to 96 %. If your curve
+may be flat somewhere, take the interval from the same model without `shape=`. It
+fell below 90 % in 10 of the 39 kinds, and to 81 % at worst. A better method is
+being tested ([#4633](https://github.com/SauersML/gam/issues/4633)).
+
 Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
 `noise_formula`, a survival response, a marginal slope, a transformation or a link
 wiggle refuses a constrained term.
