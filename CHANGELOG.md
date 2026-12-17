@@ -13,7 +13,6 @@
   time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
   in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
   every row do not change.
-
 - **A Gaussian fit takes its coefficients from the rows and no longer from `X'WX + S`.** That matrix
   is rounded at its largest entry. Where a smooth's length scale grows beyond the range of the data,
   its functions become nearly equal, and what the data say about their differences fell below the
