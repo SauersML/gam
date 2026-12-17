@@ -1149,13 +1149,13 @@ pub trait CustomFamily {
         false
     }
 
-    /// Whether the inner and outer solves carry the Jeffreys term `−Φ(β)` over the full span, with
-    /// its score and curvature.
+    /// Whether the inner and outer solves carry the Jeffreys term `−Φ(β)`, with its score and
+    /// curvature, on the directions that no penalty reaches ([`Self::jeffreys_span_basis`]).
     ///
     /// A family opts in when its likelihood can separate or leave directions unidentified, so that
-    /// the term bounds the coefficients there. Where the data determine every direction, the
-    /// conditioning gate takes the term to zero. The default is the flat-prior criterion, which has
-    /// no `Φ` in it (gam#1395).
+    /// the term bounds the coefficients there. It fades as the information in a direction grows and
+    /// is gone beyond some 160 observations. The default is the flat-prior criterion, which has no
+    /// `Φ` in it (gam#1395).
     fn joint_jeffreys_term_required(&self) -> bool {
         false
     }

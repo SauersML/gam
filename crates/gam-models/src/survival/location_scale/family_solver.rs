@@ -1076,10 +1076,9 @@ impl CustomFamily for SurvivalLocationScaleFamily {
     /// which rebuilds the per-row third-order survival jet (`row_nll_inputs` →
     /// `exact_row_kernel_rescaled`) and `build_dynamic_geometry` from scratch — so
     /// the same `O(n)` quantity build is recomputed `p` times per all-axes
-    /// object. The Jeffreys/Firth conditioning gate keeps this object live on
-    /// every armed inner-Newton cycle and outer Hessian eval (the
-    /// under-identified constant-scale time ridge of #1389 keeps it armed), so
-    /// the redundant rebuild is a real, repeated cost. Because
+    /// object. A fit with the Jeffreys term reads this object on every
+    /// inner-Newton cycle and outer Hessian evaluation, so the redundant
+    /// rebuild is a real, repeated cost. Because
     /// `has_explicit_joint_hessian()` is unconditionally true, the default's
     /// per-axis `…_with_specs` chain reduces EXACTLY to
     /// `exact_newton_joint_hessian_directional_derivative_rescaled_from_parts`

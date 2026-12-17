@@ -320,8 +320,8 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
     /// (`joint_jeffreys_term`'s `grad[k]`/`H_Φ` loop). The generic per-axis path
     /// asks for `Hdot[e_a]` `p` separate times; for a kernel the family
     /// reconstructs fresh per call (rigid Bernoulli marginal-slope) that rebuilds
-    /// the `O(n)` per-row tensor cache `p` times every cycle the Jeffreys gate
-    /// arms (gam#979). For a kernel whose pullback is a pure design-row Gram the
+    /// the `O(n)` per-row tensor cache `p` times every cycle the Jeffreys term
+    /// acts in (gam#979). For a kernel whose pullback is a pure design-row Gram the
     /// per-row third tensor is INDEPENDENT of the swept axis, so it is built once
     /// and each axis closed with chunked `Xᵀ diag(w) X`-style BLAS-3 GEMMs. The
     /// default declines this batched optimization, so the dispatcher runs the
@@ -2899,7 +2899,7 @@ mod gram_inner_contraction_tests {
     // `exact_newton_joint_hessian_directional_derivative` once per coefficient
     // axis, and that rigid branch rebuilt a whole `SurvivalMarginalSlopeRowKernel`
     // (cloning the family + designs and its per-row cache) on EVERY axis — a
-    // `p`-fold kernel rebuild paid every cycle the Jeffreys gate armed (#979).
+    // `p`-fold kernel rebuild paid every cycle with the Jeffreys term (#979).
     // The fix routes the all-axes sweep through
     // `row_kernel_directional_derivative_all_axes`, which takes the kernel by
     // reference (built ONCE) and either dispatches to the kernel's BLAS-3
