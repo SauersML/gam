@@ -592,39 +592,44 @@ pub(crate) fn install_reported_posterior_mean<F: CustomFamily + Clone + Send + S
 ///
 /// The determinant is taken over `range(M)`, not over `range(S_λ)`: the latter drops the
 /// likelihood curvature of the unpenalized trend, whose growth under shrinkage then drives λ to
-/// infinity (gh#752). The kernel is the pseudo-inverse `M⁺` from the same eigendecomposition.
+/// infinity (gh#752). The kernel is the pseudo-inverse `M⁺` from the same decomposition.
 /// `tr(M⁺ Ṁ)` is the exact derivative for every drift on a constant-rank stratum, including the
 /// drifts of ψ coordinates and of the GLM curvature that leave `range(S_λ)` (#901).
 ///
 /// `face_tangent` is an orthonormal basis `Z` of an active constraint face's tangent. The Laplace
 /// normalizer of a constrained mode integrates the face alone, so there value and kernel are those
-/// of `Zᵀ M Z` (gam#2894); with `Z = I` they are the full-space ones bit for bit. The kept rank is
-/// at least the penalty's rank on the same geometry, since `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
+/// of `Zᵀ M Z` (gam#2894); with `Z = I` they are the full-space ones bit for bit.
+///
+/// Where the factor of its parts proves `M` positive definite, every direction counts and value,
+/// error and kernel come from that factor (#3209). Elsewhere they come from the eigenpairs of the
+/// sum, of which at least the penalty's rank on the same geometry is kept, since
+/// `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
 pub(crate) fn projected_log_determinant(
-    precision: Array2<f64>,
+    precision: &PenalizedCurvature,
     penalty: &Array2<f64>,
     face_tangent: Option<&Array2<f64>>,
 ) -> Result<Option<(f64, PenaltySubspaceTrace)>, CustomFamilyError> {
-    let penalty_rank = |penalty: &Array2<f64>| {
-        penalty_rank_at_rounding_band(penalty)
-            .map_err(|error| CustomFamilyError::trial_point(format!("projected penalty: {error}")))
-    };
-    if precision.is_empty() {
+    if penalty.iter().all(|entry| *entry == 0.0) {
         return Ok(None);
     }
-    let full_rank = penalty_rank(penalty)?;
-    if full_rank == 0 {
-        return Ok(None);
-    }
-    let (precision, penalty_rank) = match face_tangent {
-        Some(z) => {
-            let mut face = z.t().dot(&precision).dot(z);
-            symmetrize_dense_in_place(&mut face);
-            (face, penalty_rank(&z.t().dot(penalty).dot(z))?)
-        }
-        None => (precision, full_rank),
+    let on_face = face_tangent.map(|z| precision.on_tangent(z));
+    let precision = on_face.as_ref().unwrap_or(precision);
+    let in_full_space = |basis: Array2<f64>| match face_tangent {
+        Some(z) => z.dot(&basis),
+        None => basis,
     };
+    if let Some((log_determinant, mut kernel)) = precision.resolved_kernel() {
+        kernel.u_s = in_full_space(kernel.u_s);
+        kernel.dropped_basis = in_full_space(kernel.dropped_basis);
+        return Ok(Some((log_determinant, kernel)));
+    }
+    let penalty_rank = match face_tangent {
+        Some(z) => penalty_rank_at_rounding_band(&z.t().dot(penalty).dot(z)),
+        None => penalty_rank_at_rounding_band(penalty),
+    }
+    .map_err(|error| CustomFamilyError::trial_point(format!("projected penalty: {error}")))?;
     let (eigenvalues, eigenvectors) = precision
+        .sum()
         .eigh(Side::Lower)
         .map_err(|error| format!("projected log-determinant: {error}"))?;
     let spectrum = eigenvalues.as_slice().expect("eigh returns contiguous eigenvalues");
@@ -637,13 +642,7 @@ pub(crate) fn projected_log_determinant(
     // The derivative of the kernel couples the eigenpairs it drops to the kept ones
     // (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
     let dropped: Vec<usize> = (0..spectrum.len()).filter(|index| !kept.contains(index)).collect();
-    let basis = |indices: &[usize]| {
-        let columns = eigenvectors.select(ndarray::Axis(1), indices);
-        match face_tangent {
-            Some(z) => z.dot(&columns),
-            None => columns,
-        }
-    };
+    let basis = |indices: &[usize]| in_full_space(eigenvectors.select(ndarray::Axis(1), indices));
     let kept_eigenvalues = eigenvalues.select(ndarray::Axis(0), &kept);
     Ok(Some((
         kept_eigenvalues.iter().map(|value| value.ln()).sum(),
@@ -654,6 +653,7 @@ pub(crate) fn projected_log_determinant(
             dropped_eigenvalues: eigenvalues.select(ndarray::Axis(0), &dropped),
             // The caller holds the operator whose log-determinant this one replaces.
             logdet_correction: 0.0,
+            logdet_error: None,
         },
     )))
 }

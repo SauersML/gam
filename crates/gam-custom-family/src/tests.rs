@@ -365,6 +365,12 @@ pub(crate) fn default_inner_cycle_budget_covers_large_scale_joint_newton_tail() 
     );
 }
 
+/// `H + S_λ` as its parts, for a diagonal `S_λ`.
+fn penalized(h: &Array2<f64>, penalty: &Array2<f64>) -> PenalizedCurvature {
+    assert_eq!(Array2::from_diag(&penalty.diag()), *penalty, "a diagonal penalty");
+    PenalizedCurvature::new(h.clone(), Array2::from_diag(&penalty.diag().mapv(f64::sqrt)))
+}
+
 #[test]
 pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative() {
     let penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
@@ -379,7 +385,7 @@ pub(crate) fn joint_penalty_subspace_trace_matches_projected_logdet_derivative()
     let drift = array![[0.7, -0.4, 0.0], [-0.4, 1.3, 0.0], [0.0, 0.0, 0.0]];
 
     let determinant = |h: Array2<f64>| {
-        projected_log_determinant(h + &penalty, &penalty, None)
+        projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
             .expect("projection builds")
             .expect("rank-deficient penalty still has an identified subspace")
     };
@@ -430,7 +436,8 @@ pub(crate) fn joint_penalty_subspace_refuses_an_indefinite_laplace_precision_330
         [0.0, 0.0, -5.577, 0.0],
         [0.0, 0.0, 0.0, 0.0]
     ];
-    let err = projected_log_determinant(h + &penalty, &penalty, None).expect_err("an indefinite Laplace precision has no Laplace criterion");
+    let err = projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
+        .expect_err("an indefinite Laplace precision has no Laplace criterion");
     assert!(
         err.is_trial_point_infeasible(),
         "a saddle at one trial point is rho-local, got {err}"
@@ -484,12 +491,53 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
             .len(),
         3
     );
-    let (logdet, kernel) = projected_log_determinant(precision.clone(), &penalty, None)
+    // That band is the rounding of the sum. The stiff curvature lies along a coefficient of its
+    // own, so the factor of the parts resolves all four directions and none is dropped.
+    let (logdet, kernel) = projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
         .expect("projection builds")
         .expect("a penalized precision has a kernel");
-    assert_eq!(kernel.u_s.ncols(), 3);
-    let expected = 1.0e17_f64.ln() + 1.0e3_f64.ln() + 0.5_f64.ln();
+    assert_eq!(kernel.u_s.ncols(), 4);
+    let expected = 1.0e17_f64.ln() + 1.0e3_f64.ln() + 0.5_f64.ln() + 0.25_f64.ln();
     assert_relative_eq!(logdet, expected, epsilon = 1e-10);
+    // A direction neither the data nor the penalty reach has no factor and is dropped.
+    let h = array![[2.0, 0.0, 2.0], [0.0, 3.0, 0.0], [2.0, 0.0, 2.0]];
+    let penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+    let (logdet, kernel) = projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
+        .expect("projection builds")
+        .expect("a penalized precision has a kernel");
+    assert_eq!((kernel.u_s.ncols(), kernel.dropped_basis.ncols()), (2, 1));
+    assert_relative_eq!(logdet, 2.0 * 4.0_f64.ln(), epsilon = 1e-13);
+}
+
+/// A penalty of strength `e³¹` along no axis leaves the projected determinant exact, in the full
+/// space and on a face: `|C + λvvᵀ| = 5 + 1.4·λ` for `C = [2 1; 1 3]` and `v = (0.6, 0.8)`. The
+/// sum loses 3e-3 of the soft direction there, which moved `log|H|` by as much (#3209).
+#[test]
+fn a_projected_log_determinant_is_exact_under_a_strong_penalty_3209() {
+    let strength = 31.0_f64.exp();
+    let determinant = 5.0 + 1.4 * strength;
+    let root = array![[0.6, 0.8]] * strength.sqrt();
+    let full = (PenalizedCurvature::new(array![[2.0, 1.0], [1.0, 3.0]], root.clone()), None);
+    let mut wide = Array2::zeros((1, 3));
+    wide.slice_mut(s![.., ..2]).assign(&root);
+    let pinned = array![[2.0, 1.0, 0.5], [1.0, 3.0, -0.5], [0.5, -0.5, -7.0]];
+    let tangent = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+    let face = (PenalizedCurvature::new(pinned, wide), Some(tangent));
+    for (parts, tangent) in [full, face] {
+        let penalty = parts.sum();
+        let (logdet, kernel) = projected_log_determinant(&parts, &penalty, tangent.as_ref())
+            .expect("projection builds")
+            .expect("a positive definite precision has a kernel");
+        let stated = kernel.determinant_forward_error(None).expect("the factor states its error");
+        let gap = (logdet - determinant.ln()).abs();
+        assert!(stated < 1e-12, "stated {stated:.3e}");
+        assert!(gap <= stated + 8.0 * f64::EPSILON * logdet, "off by {gap:.3e}, stated {stated:.3e}");
+        // `∂log|C + λvvᵀ|/∂C₁₁ = (3 + 0.64·λ)/|C + λvvᵀ|`.
+        let mut drift = Array2::zeros(penalty.dim());
+        drift[[0, 0]] = 1.0;
+        let exact = (3.0 + 0.64 * strength) / determinant;
+        assert_relative_eq!(kernel.trace_projected_logdet(&drift), exact, max_relative = 1e-12);
+    }
 }
 
 /// gam#2894 positive control for the face geometry. With the identity as the face
@@ -503,7 +551,7 @@ pub(crate) fn identity_face_tangent_reproduces_the_full_space_kernel_bit_for_bit
     let h = array![[4.0, 0.2, 7.0], [0.2, 9.0, -3.0], [7.0, -3.0, 30.0]];
     let hphi = array![[0.3, -0.1, 0.05], [-0.1, 0.2, 0.0], [0.05, 0.0, 0.4]];
     let parts = |tangent: Option<&Array2<f64>>| {
-        projected_log_determinant(&h + &penalty + &hphi, &penalty, tangent)
+        projected_log_determinant(&penalized(&(&h + &hphi), &penalty), &penalty, tangent)
             .expect("projection builds")
             .expect("a positive-definite precision has a kernel")
     };
@@ -532,7 +580,7 @@ pub(crate) fn face_tangent_kernel_prices_and_differentiates_the_face_determinant
         panic!("one active row cannot pin a three-coefficient face");
     };
     let try_parts = |h: &Array2<f64>, tangent: Option<&Array2<f64>>| {
-        projected_log_determinant(h + &penalty, &penalty, tangent)
+        projected_log_determinant(&penalized(h, &penalty), &penalty, tangent)
     };
     let parts = |h: &Array2<f64>, tangent: Option<&Array2<f64>>| {
         try_parts(h, tangent)

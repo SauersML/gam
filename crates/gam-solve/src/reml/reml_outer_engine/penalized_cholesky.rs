@@ -9,7 +9,7 @@
 
 use super::*;
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerCholeskyFactor, fast_ab, fast_abt, fast_ata, fast_atb, graded_basis,
+    FaerCholesky, FaerCholeskyFactor, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, graded_basis,
 };
 use gam_linalg::roundoff::{accumulation_band, accumulation_growth, basis_orthonormality_defect};
 use ndarray::Axis;
@@ -41,8 +41,36 @@ impl PenalizedCurvature {
         Self::new(curvature, self.root.clone())
     }
 
+    /// `Zᵀ(C + EᵀE)Z` for an orthonormal `Z`, as its parts.
+    pub fn on_tangent(&self, tangent: &Array2<f64>) -> Self {
+        Self::new(
+            fast_atb(tangent, &fast_ab(&self.curvature, tangent)),
+            fast_ab(&self.root, tangent),
+        )
+    }
+
     pub fn sum(&self) -> Array2<f64> {
         symmetric_mean(&(&self.curvature + &fast_ata(&self.root)))
+    }
+
+    /// `log|C + EᵀE|` and the kernel `(C + EᵀE)⁻¹` that differentiates it, from the factor of the
+    /// parts. `None` where the factor does not prove the sum positive definite.
+    ///
+    /// The kernel's eigenpairs are the left singular vectors of `D⁻¹QL⁻ᵀ` and its squared singular
+    /// values. Those of the sum would carry its rounding.
+    pub fn resolved_kernel(&self) -> Option<(f64, PenaltySubspaceTrace)> {
+        let factor = PenalizedCholeskyOperator::new(Arc::new(self.clone())).ok()?;
+        factor.softest_floor()?;
+        let (directions, singular, _) = factor.inverse_root.factor.svd(true, false).ok()?;
+        let kernel = PenaltySubspaceTrace {
+            u_s: directions?,
+            h_proj_inverse: Array2::from_diag(&singular.mapv(|value| value * value)),
+            dropped_basis: Array2::zeros((factor.dim(), 0)),
+            dropped_eigenvalues: Array1::zeros(0),
+            logdet_correction: 0.0,
+            logdet_error: factor.logdet_forward_error(),
+        };
+        Some((factor.logdet, kernel))
     }
 }
 
