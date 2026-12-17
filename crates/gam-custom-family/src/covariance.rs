@@ -2287,8 +2287,8 @@ impl OuterOptimum<'_> {
 ///
 /// Every strength is averaged over, with the others and `ψ` at their optimum
 /// ([`gam_solve::strength_average`]). A strength without an average, and `ψ`, keep their part of
-/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346). So does every strength of a fit
-/// whose draws meet a constraint
+/// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346). So do the strengths of
+/// constrained coefficients where a draw meets a constraint
 /// ([`gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::averaged_correction`]).
 ///
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
@@ -2304,7 +2304,7 @@ pub(crate) fn smoothing_corrected(
     CustomFamilyError,
 > {
     use gam_solve::model_types::{SmoothingCorrectionAbsence, SmoothingCorrectionMethod};
-    use gam_solve::strength_average::{NoiseVariance, QuadraticFit};
+    use gam_solve::strength_average::{NoiseVariance, QuadraticFit, Walls};
 
     let posterior = geometry.constrained_posterior.as_ref();
     let ambient = match posterior.map(|posterior| posterior.unconstrained_center()) {
@@ -2382,7 +2382,7 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let average = || {
+    let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
             response: &response,
@@ -2390,11 +2390,11 @@ pub(crate) fn smoothing_corrected(
             strengths: &strengths,
             noise: NoiseVariance::Known(1.0),
         }
-        .averaged_correction(&ambient, &rho_covariance)
+        .averaged_correction(&ambient, &rho_covariance, &slopes, walls)
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
-        None => average(),
+        None => average(None),
     }
     .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {
