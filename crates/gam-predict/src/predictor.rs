@@ -34,7 +34,7 @@ pub struct EtaPosterior<'a> {
     pub standard_error: Array1<f64>,
     pub covariance: &'a PredictionCovarianceBackend<'a>,
     /// The law of `η` in a constrained fit, of which `eta` and `standard_error` are the moments.
-    pub(crate) truncated: Option<TruncatedEta<'a>>,
+    pub(crate) truncated: Option<&'a TruncatedEta<'a>>,
 }
 
 impl EtaPosterior<'_> {
@@ -44,15 +44,16 @@ impl EtaPosterior<'_> {
         &self,
         read: impl Fn(&[(f64, f64)], f64) -> Result<T, EstimationError> + Sync,
     ) -> Result<Vec<T>, EstimationError> {
-        let curved = self.truncated.as_ref().filter(|truncated| truncated.curved);
+        let curved = self.truncated.filter(|truncated| truncated.curved);
         let Some(truncated) = curved else {
             return over_rows(self.eta.len(), |row| {
                 read(&[(self.eta[row], 1.0)], self.standard_error[row])
             });
         };
-        truncated.by_contrasts(self.input, self.eta, |contrasts, centre| {
+        truncated.by_contrasts(self.input, |contrasts, centre| {
             let mut laws = truncated
                 .law
+                .projection
                 .mixtures(contrasts)
                 .map_err(EstimationError::InvalidInput)?;
             for (law, centre) in laws.iter_mut().zip(centre) {
@@ -67,13 +68,20 @@ impl EtaPosterior<'_> {
     }
 }
 
+/// An inequality-truncated law of the active coefficients `θ`, and its mean.
+struct TruncatedLaw<'a> {
+    projection: ConstrainedProjectionLaw<'a>,
+    mean: Array1<f64>,
+}
+
 /// The law of `η̂ + g·(β − β̂)` with `β = T·θ + a` and `θ` inequality-truncated.
 pub(crate) struct TruncatedEta<'a> {
     predictor: &'a dyn Predictor,
-    law: &'a ConstrainedProjectionLaw<'a>,
+    law: &'a TruncatedLaw<'a>,
     gauge: &'a Gauge,
-    /// `β̂`.
+    /// `β̂`, and `η̂` at it.
     fitted: &'a Array1<f64>,
+    linear_predictor: &'a Array1<f64>,
     /// Whether the mean is a curved function of `η`. The two moments of `η` give those of a straight
     /// one.
     curved: bool,
@@ -84,9 +92,9 @@ impl TruncatedEta<'_> {
     fn by_contrasts<T>(
         &self,
         input: &PredictInput,
-        eta: &Array1<f64>,
         read: impl Fn(ArrayView2<'_, f64>, ArrayView1<'_, f64>) -> Result<Vec<T>, EstimationError>,
     ) -> Result<Vec<T>, EstimationError> {
+        let eta = self.linear_predictor;
         let rows = eta.len();
         let origin = &self.gauge.affine_shift - self.fitted;
         let chunk = prediction_chunk_rows(self.predictor.coefficients(), 1, rows);
@@ -98,6 +106,13 @@ impl TruncatedEta<'_> {
             found.extend(read(gradient.dot(&self.gauge.t_full).view(), centre.view())?);
         }
         Ok(found)
+    }
+
+    fn mean(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
+        let mean = self.by_contrasts(input, |contrasts, centre| {
+            Ok((contrasts.dot(&self.law.mean) + &centre).to_vec())
+        })?;
+        Ok(Array1::from(mean))
     }
 }
 
@@ -307,7 +322,8 @@ pub struct CredibleBand {
 pub struct PosteriorPrediction {
     pub eta: Array1<f64>,
     pub mean_plugin: Array1<f64>,
-    /// `E[μ]` under the conditional posterior, whatever bands are asked for.
+    /// `E[μ]` under the conditional posterior, whatever bands are asked for. In a constrained fit it
+    /// is that of the posterior behind the band, or without one behind the published covariance.
     pub mean: Array1<f64>,
     pub score_derivative: Option<ScoreDerivative>,
     /// `None` for a point that integrates no covariance.
@@ -326,8 +342,9 @@ pub struct Posterior<'a> {
     shift: Option<&'a Array1<f64>>,
     /// The point's covariance first and the bands' last, one entry when they are the same. In a
     /// constrained fit each has the inequality-truncated law of the active coefficients beside it.
-    covariances: Vec<(PredictionCovarianceBackend<'a>, Option<ConstrainedProjectionLaw<'a>>)>,
-    integrates: bool,
+    covariances: Vec<(PredictionCovarianceBackend<'a>, Option<TruncatedLaw<'a>>)>,
+    /// The covariance the point averages over, `None` where it averages over none.
+    point: Option<InferenceCovarianceMode>,
     bands: Option<Bands>,
 }
 
@@ -347,21 +364,33 @@ pub fn with_posterior<T>(
     let law = predictor.law();
     let (spec, width) = (&law.spec, predictor.coefficients());
     let label = format!("{} prediction", spec.name());
-    let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
     let conditional = InferenceCovarianceMode::Conditional;
     let constrained = fit
         .geometry
         .as_ref()
         .and_then(|geometry| geometry.constrained_posterior.as_ref());
+    // A posterior from the boundary-mode law is known by its two moments here.
+    let located = constrained.filter(|posterior| posterior.unconstrained_center().is_ok());
+    // The laws of a free fit share their centre. Constraints move the mean of a law with its
+    // covariance, so there the point is the mean of the law its band is read from.
+    let point = match (located, bands) {
+        (Some(_), Some(bands)) => Some(bands.covariance),
+        (Some(_), None) if fit.artifacts.covariance_declined.is_none() => {
+            Some(fit.published_covariance_mode())
+        }
+        _ => (located.is_some() || spec.has_curved_mean()).then_some(conditional),
+    };
     let mut covariances = Vec::new();
-    if integrates && bands.is_none_or(|bands| bands.covariance != conditional) {
-        let covariance = conditional_covariance(fit, width, &label)?;
-        // A posterior from the boundary-mode law is known by its two moments here.
-        let law = constrained
-            .filter(|posterior| posterior.unconstrained_center().is_ok())
-            .map(|_| fit.constrained_law(conditional))
-            .transpose()?;
+    if let Some(point) = point
+        && bands.is_none_or(|bands| bands.covariance != point)
+    {
+        let covariance = if point == conditional {
+            conditional_covariance(fit, width, &label)?
+        } else {
+            reported_covariance(fit, width, point, &label)?
+        };
+        let law = located.map(|_| fit.constrained_law(point)).transpose()?;
         covariances.push((covariance, law));
     }
     if let Some(bands) = bands {
@@ -378,7 +407,12 @@ pub fn with_posterior<T>(
         .map(|(covariance, law)| {
             let law = law
                 .as_ref()
-                .map(|(ambient, posterior)| ConstrainedProjectionLaw::new(ambient, posterior))
+                .map(|(ambient, posterior)| {
+                    Ok::<_, String>(TruncatedLaw {
+                        projection: ConstrainedProjectionLaw::new(ambient, posterior)?,
+                        mean: posterior.posterior_mean()?,
+                    })
+                })
                 .transpose()
                 .map_err(EstimationError::InvalidInput)?;
             Ok((covariance, law))
@@ -399,7 +433,7 @@ pub fn with_posterior<T>(
         law,
         shift,
         covariances,
-        integrates,
+        point,
         bands,
     }))
 }
@@ -428,32 +462,42 @@ impl Posterior<'_> {
             .iter()
             .map(|(covariance, _)| covariance)
             .collect();
+        let truncated = self.covariances.iter().map(|(_, law)| {
+            let (law, geometry) = law.as_ref().zip(self.fit.geometry.as_ref())?;
+            Some(TruncatedEta {
+                predictor: self.predictor,
+                law,
+                gauge: &geometry.coefficient_gauge,
+                fitted: &self.fit.beta,
+                linear_predictor: center,
+                curved: self.law.spec.has_curved_mean(),
+            })
+        });
+        let truncated = truncated
+            .map(|law| {
+                let mean = law.as_ref().map(|law| law.mean(input)).transpose()?;
+                Ok((law, mean))
+            })
+            .collect::<Result<Vec<_>, EstimationError>>()?;
         let mut posteriors: Vec<_> = rowwise_covariances(&covariances, eta.len(), |rows| {
             Ok([self.predictor.gradient(input, rows)?])
         })?
         .into_iter()
-        .zip(&self.covariances)
-        .map(|([[variance]], (covariance, law))| EtaPosterior {
+        .zip(covariances.iter().copied())
+        .zip(&truncated)
+        .map(|(([[variance]], covariance), (law, mean))| EtaPosterior {
             input,
-            eta: center,
+            eta: mean.as_ref().unwrap_or(center),
             standard_error: match (terms.extrapolation_variance, law) {
                 (Some(extra), None) => (variance + extra).mapv_into(f64::sqrt),
                 _ => variance.mapv_into(f64::sqrt),
             },
             covariance,
-            truncated: law.as_ref().zip(self.fit.geometry.as_ref()).map(|(law, geometry)| {
-                TruncatedEta {
-                    predictor: self.predictor,
-                    law,
-                    gauge: &geometry.coefficient_gauge,
-                    fitted: &self.fit.beta,
-                    curved: self.integrates,
-                }
-            }),
+            truncated: law.as_ref(),
         })
         .collect();
         let (mean, score_derivative) = match posteriors.first() {
-            Some(posterior) if self.integrates => {
+            Some(posterior) if self.point.is_some() => {
                 self.predictor.posterior_mean(posterior)?
             }
             _ => (mean_plugin.clone(), None),
@@ -469,9 +513,7 @@ impl Posterior<'_> {
             mean_plugin,
             mean,
             score_derivative,
-            point_covariance: self
-                .integrates
-                .then_some(InferenceCovarianceMode::Conditional),
+            point_covariance: self.point,
             credible,
             observation,
             eta,
@@ -501,7 +543,7 @@ impl Posterior<'_> {
             covariance,
             observation,
         } = bands.request;
-        let (eta_lower, eta_upper) = match &posterior.truncated {
+        let (eta_lower, eta_upper) = match posterior.truncated {
             Some(truncated) => {
                 // The law is a truncated normal at the fitted scale. Taken at the normal level of the
                 // fit's own multiplier, its ends are the free fit's wherever no bound is in reach.
@@ -509,9 +551,10 @@ impl Posterior<'_> {
                     IntervalReference::Normal => level,
                     estimated => 1.0 - 2.0 * normal_cdf(-estimated.central_multiplier(level)?),
                 };
-                let ends = truncated.by_contrasts(input, eta, |contrasts, centre| {
+                let ends = truncated.by_contrasts(input, |contrasts, centre| {
                     let intervals = truncated
                         .law
+                        .projection
                         .equal_tailed_intervals(contrasts, level)
                         .map_err(EstimationError::InvalidInput)?;
                     Ok(intervals
@@ -970,6 +1013,38 @@ mod tests {
             assert!((point.mean[row] - mean).abs() < 1e-3 * deviation, "{}", point.mean);
             assert!((band.standard_error[row] / deviation - 1.0).abs() < 5e-3);
             assert!((point.mean_plugin[row] / (slope * fit.beta[0]).exp() - 1.0).abs() < 1e-14);
+        }
+    }
+
+    /// With the correction `C = 3` on the wall the law is `|N(0, 4)|`, whose mean is twice that of the
+    /// conditional `|N(0, 1)|`. The point follows the law of its band, straight link or curved.
+    #[test]
+    fn a_constrained_point_is_the_mean_of_the_law_behind_its_band() {
+        let fit = corrected_half_normal_fit(3.0);
+        let corrected = BandRequest {
+            covariance: SmoothingCorrected,
+            ..BAND
+        };
+        for (bands, mode, spread) in [
+            (None, SmoothingCorrected, 2.0),
+            (Some(&corrected), SmoothingCorrected, 2.0),
+            (Some(&BAND), Conditional, 1.0_f64),
+        ] {
+            let of = |family: LikelihoodSpec| {
+                predict(array![[1.0]], &family, &fit, bands, RowTerms::default())
+                    .expect("a prediction")
+            };
+            let straight = of(LikelihoodSpec::gaussian_identity());
+            assert_eq!(straight.point_covariance, Some(mode));
+            assert_eq!(straight.eta[0], fit.beta[0]);
+            let expected = spread * std::f64::consts::FRAC_2_PI.sqrt();
+            assert!((straight.mean[0] - expected).abs() < 1e-12, "{}", straight.mean[0]);
+            // `E[e^{tβ}] = 2·e^{t²/2}·Φ(t)` for the half-normal of spread `t`.
+            let moment = |t: f64| 2.0 * (0.5 * t * t).exp() * normal_cdf(t);
+            let (expected, square) = (moment(spread), moment(2.0 * spread));
+            let deviation = (square - expected * expected).sqrt();
+            let curved = of(LikelihoodSpec::poisson_log()).mean[0];
+            assert!((curved - expected).abs() < 1e-3 * deviation, "{curved}, not {expected}");
         }
     }
 

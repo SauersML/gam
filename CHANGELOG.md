@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **An estimate held back by a constraint lies in its own interval.** Under `shape=` or a bounded
+  slope, `posterior_mean` was the mean of the posterior at the fitted smoothing parameters, while the
+  interval came from the wider one that also holds their uncertainty. Cut off at the same constraint,
+  the two have different means. On 400 rows that rise, a decreasing curve had the estimate 1.1145 and
+  the lower limit 1.1292. The estimate is now the mean of the posterior that its interval is read
+  from.
+
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.
