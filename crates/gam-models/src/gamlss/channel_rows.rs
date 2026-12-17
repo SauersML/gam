@@ -118,24 +118,37 @@ impl<'a> Channels<'a> {
         self.ranges.iter().map(|range| range.end).max().unwrap_or(0)
     }
 
+    /// Refuses a direction that is not as long as the coefficients the channels read.
+    fn reads(&self, coefficients: usize) -> Result<(), String> {
+        let total = self.coefficient_count();
+        if coefficients == total {
+            return Ok(());
+        }
+        Err(GamlssError::DimensionMismatch {
+            reason: format!("a direction has {coefficients} coefficients, the channels read {total}"),
+        }
+        .into())
+    }
+
     /// `X_c u` for every channel.
     fn along(&self, u: &Array1<f64>) -> Result<Vec<Array1<f64>>, String> {
-        if u.len() != self.coefficient_count() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "coefficient direction has {} entries, the channels read {}",
-                    u.len(),
-                    self.coefficient_count()
-                ),
-            }
-            .into());
-        }
+        self.reads(u.len())?;
         Ok(self
             .designs
             .iter()
             .zip(&self.ranges)
             .map(|(design, range)| fast_av(*design, &u.slice(s![range.clone()])))
             .collect())
+    }
+
+    /// `X_c u` for every channel, one column for each `u` of `directions`.
+    fn along_each(&self, directions: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String> {
+        let mut columns = Array2::<f64>::zeros((self.coefficient_count(), directions.len()));
+        for (mut column, u) in columns.columns_mut().into_iter().zip(directions) {
+            self.reads(u.len())?;
+            column.assign(u);
+        }
+        Ok(self.on_rows(&(0..self.designs[0].nrows()), &columns))
     }
 
     /// `X_c F` on `rows`, for every channel.
@@ -157,6 +170,19 @@ fn at<const K: usize>(values: &[impl Borrow<Array1<f64>>], row: usize) -> [f64; 
             let values: &Array1<f64> = values.borrow();
             values[row]
         })
+    })
+}
+
+/// One row of the channel values along direction `u` of [`Channels::along_each`].
+fn at_direction<const K: usize>(values: &[Array2<f64>], row: usize, u: usize) -> [f64; K] {
+    std::array::from_fn(|c| values.get(c).map_or(0.0, |values| values[[row, u]]))
+}
+
+/// The place of `direction` in `known`, where it is added if it is new.
+fn place<'a>(known: &mut Vec<&'a Array1<f64>>, direction: &'a Array1<f64>) -> usize {
+    known.iter().position(|&seen| seen == direction).unwrap_or_else(|| {
+        known.push(direction);
+        known.len() - 1
     })
 }
 
@@ -808,29 +834,43 @@ impl SharedChannels {
         })
     }
 
-    /// `D_u H`.
-    pub(crate) fn hessian_along<const K: usize, R: ChannelRow<K>>(
+    /// `D_u H` for every `u` of `directions`.
+    pub(crate) fn hessians_along<const K: usize, R: ChannelRow<K>>(
         &self,
-        u: &Array1<f64>,
+        directions: &[Array1<f64>],
         row_factor: Option<&Array1<f64>>,
         row: impl Fn(usize) -> Result<R, String> + Sync,
-    ) -> Result<RowCoeffOperator, String> {
-        let w = self.channels().along(u)?;
-        self.congruence::<K, R>(1, row_factor, |i| Ok(row(i)?.curvature_along(&at(&w, i))))
+    ) -> Result<Vec<RowCoeffOperator>, String> {
+        let moved = self.channels().along_each(&directions.iter().collect::<Vec<_>>())?;
+        let operator = |u: usize| {
+            self.congruence::<K, R>(1, row_factor, |i| {
+                Ok(row(i)?.curvature_along(&at_direction(&moved, i, u)))
+            })
+        };
+        (0..directions.len()).map(operator).collect()
     }
 
-    /// `D_v D_u H`.
-    pub(crate) fn hessian_along_both<const K: usize, R: ChannelRow<K>>(
+    /// `D_v D_u H` for every pair `(u, v)`. A direction that several pairs share is applied to the
+    /// rows once.
+    pub(crate) fn hessians_along_both<const K: usize, R: ChannelRow<K>>(
         &self,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
+        pairs: &[(Array1<f64>, Array1<f64>)],
         row_factor: Option<&Array1<f64>>,
         row: impl Fn(usize) -> Result<R, String> + Sync,
-    ) -> Result<RowCoeffOperator, String> {
-        let (along_u, along_v) = (self.channels().along(u)?, self.channels().along(v)?);
-        self.congruence::<K, R>(2, row_factor, |i| {
-            Ok(row(i)?.curvature_along_both(&at(&along_u, i), &at(&along_v, i)))
-        })
+    ) -> Result<Vec<RowCoeffOperator>, String> {
+        let mut directions = Vec::new();
+        let places: Vec<(usize, usize)> = pairs
+            .iter()
+            .map(|(u, v)| (place(&mut directions, u), place(&mut directions, v)))
+            .collect();
+        let moved = self.channels().along_each(&directions)?;
+        let operator = |(u, v): (usize, usize)| {
+            self.congruence::<K, R>(2, row_factor, |i| {
+                let (along_u, along_v) = (at_direction(&moved, i, u), at_direction(&moved, i, v));
+                Ok(row(i)?.curvature_along_both(&along_u, &along_v))
+            })
+        };
+        places.into_iter().map(operator).collect()
     }
 
     /// `tr(Fᵀ (D_u H + D_b D_a H) F)` for every pair `(a, b)` of columns of `directions`, where `u`
@@ -853,15 +893,7 @@ impl SharedChannels {
         let channels = self.channels();
         let total = channels.coefficient_count();
         for matrix in [factor, second_modes, directions] {
-            if matrix.nrows() != total {
-                return Err(GamlssError::DimensionMismatch {
-                    reason: format!(
-                        "traces of second corrections: {} coefficients, the channels read {total}",
-                        matrix.nrows()
-                    ),
-                }
-                .into());
-            }
+            channels.reads(matrix.nrows())?;
         }
         // The two slots that `G` fills supply at most one derivative in `q0` each.
         let counts = |order: i32| order <= 2;
