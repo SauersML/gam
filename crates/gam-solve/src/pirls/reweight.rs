@@ -1594,9 +1594,14 @@ where
                         // 7.9e-8 against a 4.6e-9 certificate. The refinement
                         // now steps on the active face, so the plateau hands
                         // over regardless of the active set.
-                        if numerical_plateau
-                            && exact_decrement_sq.is_some()
-                        {
+                        //
+                        // There is no decrement where the bare Hessian has no factor at
+                        // working precision. An undamped step that gains nothing the
+                        // objective resolves is then the last one worth taking: the next
+                        // solves the same system. A yes/no fit at its least penalties took
+                        // all 300 here.
+                        let undamped = loop_lambda <= MADSEN_DAMPING_FLOOR;
+                        if numerical_plateau && (undamped || exact_decrement_sq.is_some()) {
                             log::trace!(
                                 "[PIRLS] objective resolution exhausted at iter {iter}; \
                                  handing exact-decrement state to undamped refinement \
