@@ -5313,4 +5313,7 @@ pub(crate) struct BorrowedJointDerivProvider<'a> {
     /// to the per-pair `compute_d2h` dispatch and preserves the historical
     /// dispatch cost.
     pub(crate) compute_d2h_many: Option<&'a DriftSecondDerivManyFn<'a>>,
+    /// The motion of [`StationarityRemainder`], where the drifts above are of a curvature that
+    /// is not the inner objective's Hessian.
+    pub(crate) stationarity_motion: Option<ModeResponseRhsCorrectionFn>,
 }
