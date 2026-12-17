@@ -15,17 +15,35 @@
 //!    third and contracted fourth are central differences of its value,
 //!    gradient, Hessian and Hessian.
 
-use super::flex_jet::row_expansion::FlexRowPoint;
+use super::flex_row::FlexRowPoint;
 use super::*;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
-use crate::marginal_slope_shared::eval_coeff4_at;
 use crate::test_support::skewed_grid;
 use ndarray::array;
 
 const N: usize = 16;
 const ROWS: [usize; 3] = [2, 6, 11];
 
-fn deviation_runtime() -> DeviationRuntime {
+/// A link deviation with four continuous derivatives, as a survival fit builds it.
+fn link_runtime() -> DeviationRuntime {
+    let seed = array![-1.0, 0.0, 1.0];
+    build_link_deviation_block_from_knots_design_seed_and_weights(
+        &seed,
+        &seed,
+        &DeviationBlockConfig {
+            degree: 5,
+            num_internal_knots: 1,
+            penalty_order: 2,
+            penalty_orders: vec![1, 2, 3],
+            double_penalty: false,
+            monotonicity_eps: 1e-4,
+        },
+    )
+    .expect("build a link deviation runtime")
+    .runtime
+}
+
+fn warp_runtime() -> DeviationRuntime {
     build_score_warp_deviation_block_from_seed(
         &Array1::from(vec![-1.0, 0.0, 1.0]),
         &DeviationBlockConfig {
@@ -80,14 +98,13 @@ fn gaussian_flex_family() -> SurvivalMarginalSlopeFamily {
         entry_at_origin: Arc::new(Array1::from_elem(n, false)),
         marginal_design: DesignMatrix::from(marginal_design),
         slope_layout: DesignMatrix::from(slope_design).into(),
-        score_warp: Some(deviation_runtime()),
-        link_dev: Some(deviation_runtime()),
+        score_warp: Some(warp_runtime()),
+        link_dev: Some(link_runtime()),
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -167,8 +184,8 @@ fn assert_relatively_close(label: &str, analytic: f64, reference: f64, tolerance
 /// On a skewed law the Gaussian flex program's intercept misses the law's
 /// marginal identity by an amount the warp and the deviation move; the anchored
 /// program's intercept meets it for every coefficient vector. The identity is
-/// read at each node through the shared de-nested cell kernel, not through the
-/// node sum the anchored solve evaluates.
+/// read at each node from both deviations' design rows, not through the node sum
+/// the anchored solve evaluates.
 #[test]
 fn flex_blocks_cannot_move_the_anchor_on_a_declared_law_2948() {
     let gaussian = gaussian_flex_family();
@@ -184,19 +201,17 @@ fn flex_blocks_cannot_move_the_anchor_on_a_declared_law_2948() {
         let mut tail = 0.0;
         let mut density = 0.0;
         for (&u, &w) in law.nodes.iter().zip(&law.weights) {
-            let partials = shared_observed_denested_cell_partials(
-                u,
-                a,
-                g,
-                gaussian.score_warp.as_ref(),
-                Some(beta_h),
-                gaussian.link_dev.as_ref(),
-                Some(beta_w),
-                scale,
-            )
-            .expect("node partials");
-            let eta = eval_coeff4_at(&partials.coeff, u);
-            let chi = eval_coeff4_at(&partials.dc_da, u);
+            let read = |runtime: &Option<DeviationRuntime>, beta: &Array1<f64>, x: f64| {
+                let runtime = runtime.as_ref().expect("a deviation");
+                let x = array![x];
+                [runtime.design(&x), runtime.first_derivative_design(&x)]
+                    .map(|design| design.expect("a design row").row(0).dot(beta))
+            };
+            let argument = a + g * u;
+            let [warp, _] = read(&gaussian.score_warp, beta_h, u);
+            let [deviation, deviation_slope] = read(&gaussian.link_dev, beta_w, argument);
+            let eta = scale * (argument + g * warp + deviation);
+            let chi = scale * (1.0 + deviation_slope);
             tail += w * crate::probability::normal_cdf(if survival_side { -eta } else { eta });
             density += w * crate::probability::normal_pdf(eta) * chi;
         }
@@ -251,7 +266,7 @@ fn flex_blocks_cannot_move_the_anchor_on_a_declared_law_2948() {
         }
     }
     // The anchored solve certifies its log-tail residual at the resolution the
-    // solve itself enforces, read here through the independent node kernel.
+    // solve itself enforces, read here from the design rows.
     assert!(
         unresolved.is_empty(),
         "the anchored flex intercept must meet the declared law's marginal identity to its \
@@ -295,7 +310,7 @@ fn zero_deviation_anchored_flex_is_the_rigid_anchored_frame_2948() {
             beta_w: Some(&beta_w),
         };
         let flex_row =
-            flex.flex_row_derivatives_at::<2>(row, &primary, &point).expect("anchored flex row");
+            flex.flex_row_at(row, &primary, &point).expect("anchored flex row");
         let (flex_value, flex_gradient, flex_hessian) =
             (flex_row.value(), flex_row.gradient(), flex_row.hessian());
         let (rigid_value, rigid_gradient, rigid_hessian) = rigid
@@ -325,21 +340,17 @@ fn zero_deviation_anchored_flex_is_the_rigid_anchored_frame_2948() {
     }
 }
 
-/// Central differences of the anchored flex row in every primary: of the value
-/// for the gradient, of the gradient for the Hessian, of the Hessian along one
-/// direction for the contracted third, and a mixed second difference of the
-/// Hessian for the contracted fourth. Every stencil point re-solves both
-/// intercepts on the declared law.
-#[test]
-fn anchored_flex_row_matches_finite_differences_2948() {
-    let law = skewed_grid();
-    let family = anchored_on(&gaussian_flex_family(), &law);
-    let primary = flex_primary_slices(&family);
+/// Central differences of a flexible row in every primary: of the value for the gradient, of the
+/// gradient for the Hessian, of the Hessian along one direction for the contracted third, a mixed
+/// second difference of the Hessian for the contracted fourth, and of that along a direction for the
+/// fifth. Every stencil point solves both intercepts anew, on the family's own law.
+fn assert_row_matches_finite_differences(family: &SurvivalMarginalSlopeFamily) {
+    let primary = flex_primary_slices(family);
     let p = primary.total;
     let h_range = primary.h.clone().expect("warp primaries");
     let w_range = primary.w.clone().expect("deviation primaries");
-    let (beta_h, beta_w) = warp_and_deviation(&family, 1.0);
-    let states = block_states(&family, 0.25, &beta_h, &beta_w);
+    let (beta_h, beta_w) = warp_and_deviation(family, 1.0);
+    let states = block_states(family, 0.25, &beta_h, &beta_w);
     for row in ROWS {
         let q = family.row_dynamic_q_values(row, &states).expect("row q");
         let mut theta = Array1::<f64>::zeros(p);
@@ -378,7 +389,7 @@ fn anchored_flex_row_matches_finite_differences_2948() {
                 beta_w: Some(&bw),
             };
             let parts = family
-                .flex_row_derivatives_at::<2>(row, &primary, &point)
+                .flex_row_at(row, &primary, &point)
                 .expect("row gradient and Hessian");
             (parts.value(), parts.gradient(), parts.hessian())
         };
@@ -429,8 +440,32 @@ fn anchored_flex_row_matches_finite_differences_2948() {
         let displaced = |a: f64, b: f64| parts(&(&theta + &(&dir_u * a) + &(&dir_v * b))).2;
         let mixed = (displaced(s, s) - displaced(s, -s) - displaced(-s, s) + displaced(-s, -s))
             / (4.0 * s * s);
+        // The fifth order combined along a third direction, against the fourth moved along it.
+        let dir_w = Array1::from_iter((0..p).map(|c| 0.09 - 0.03 * (c % 4) as f64 + 0.01 * c as f64));
+        let row_at = |theta: &Array1<f64>| {
+            let (bh, bw) = coefficients(theta);
+            let point = FlexRowPoint {
+                q: [theta[primary.q0], theta[primary.q1], theta[primary.qd1]],
+                slope: theta[primary.g],
+                beta_h: Some(&bh),
+                beta_w: Some(&bw),
+            };
+            family.flex_row_at(row, &primary, &point).expect("a displaced row")
+        };
+        let mut fifth = Array2::<f64>::zeros((p, p));
+        for (axis, matrix) in row_at(&theta).fifth_axes(&dir_u, &dir_v).iter().enumerate() {
+            fifth.scaled_add(dir_w[axis], matrix);
+        }
+        let moved = |step: f64| row_at(&(&theta + &(&dir_w * step))).fourth(&dir_u, &dir_v);
+        let fourth_moved = (moved(t) - moved(-t)) / (2.0 * t);
         for a in 0..p {
             for b in 0..p {
+                assert_relatively_close(
+                    &format!("row {row} fifth[{a},{b}]"),
+                    fifth[[a, b]],
+                    fourth_moved[[a, b]],
+                    1e-4,
+                );
                 assert_relatively_close(
                     &format!("row {row} third[{a},{b}]"),
                     third[[a, b]],
@@ -446,6 +481,18 @@ fn anchored_flex_row_matches_finite_differences_2948() {
             }
         }
     }
+}
+
+#[test]
+fn anchored_flex_row_matches_finite_differences_2948() {
+    assert_row_matches_finite_differences(&anchored_on(&gaussian_flex_family(), &skewed_grid()));
+}
+
+/// The nodes of a Gaussian score are laid anew at every stencil point, and a link knot's crossing
+/// moves with the intercept and the slope. The derivatives hold them still.
+#[test]
+fn gaussian_flex_row_matches_finite_differences_979() {
+    assert_row_matches_finite_differences(&gaussian_flex_family());
 }
 
 /// gam#2926: the survival moving-law certificate scores every arm at the anchor the

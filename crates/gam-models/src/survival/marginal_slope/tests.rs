@@ -478,7 +478,6 @@ fn make_closed_form_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -980,6 +979,25 @@ fn test_deviation_runtime() -> DeviationRuntime {
     .runtime
 }
 
+/// A link deviation with four continuous derivatives, as a survival fit builds it.
+fn test_link_deviation_runtime() -> DeviationRuntime {
+    let seed = array![-1.0, 0.0, 1.0];
+    build_link_deviation_block_from_knots_design_seed_and_weights(
+        &seed,
+        &seed,
+        &DeviationBlockConfig {
+            degree: 5,
+            num_internal_knots: 1,
+            penalty_order: 2,
+            penalty_orders: vec![1, 2, 3],
+            double_penalty: false,
+            monotonicity_eps: 1e-4,
+        },
+    )
+    .expect("build test link deviation runtime")
+    .runtime
+}
+
 fn max_abs_diff_vec(lhs: &Array1<f64>, rhs: &Array1<f64>) -> f64 {
     lhs.iter()
         .zip(rhs.iter())
@@ -1069,7 +1087,6 @@ fn test_family(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -1327,7 +1344,7 @@ fn validate_spec_accepts_learned_gaussian_shift_sigma() {
 
 #[test]
 fn block_slices_handles_link_only_survival_flex_layout() {
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let family = test_family(None, Some(link_runtime.clone()));
     let block_states = vec![
         ParameterBlockState {
@@ -1406,7 +1423,6 @@ fn exact_flex_row_matches_rigid_closed_form_without_deviations() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -1759,7 +1775,6 @@ fn oracle_rigid_family(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -1861,7 +1876,7 @@ fn rigid_feature_program_scalar_pullback_matches_generic_and_witnesses_932() {
 #[test]
 fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
     let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let family = SurvivalMarginalSlopeFamily {
         jeffreys_armed: true,
         latent_law: None,
@@ -1889,7 +1904,6 @@ fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -1967,7 +1981,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
     use gam_math::jet_tower::{program_fourth_contracted, program_third_contracted};
 
     let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     // Several fixture rows: events + censored, distinct q-geometry, frailty off
     // (probit scale = 1; the rigid program and the flex path share the closed
     // form there) and a non-zero slope g so the c(g) coupling is live.
@@ -2038,7 +2052,6 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            taylor_layout: SharedTaylorLayout::default(),
         };
         // ZERO deviation coefficients: the flex calculus runs in full, but the
         // primary NLL reduces to the rigid closed form so the rigid Tower4 is the
@@ -2196,7 +2209,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
 #[test]
 fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
 
@@ -2237,7 +2250,6 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let primary = flex_primary_slices(&family);
     let p = primary.total;
@@ -2288,28 +2300,40 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
     fn wnorm_pdf(x: f64) -> f64 {
         (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
     }
-    // ── Like-for-like model representation: production's own denested cells ──
-    // Production does NOT Simpson-integrate the symbolic composed `index` over a
-    // uniform latent grid. It partitions z into cells at every score-warp knot and
-    // every link-knot crossing `z=(τ−a)/g`, and on each cell represents the index
-    // as the EXACT piecewise cubic `cell.eta(z)=c0+c1 z+c2 z²+c3 z³`. Because the
-    // deviation bases are piecewise-cubic, `cell.eta(z)` equals the symbolic
-    // `index(a,g,z)` pointwise — but a single uniform Simpson grid that straddles
-    // those interior breakpoints integrates a piecewise-cubic integrand with nodes
-    // off the breaks, leaving a ~4e-6 aliasing error in `d1` (the #979 value gap).
-    // The witness here re-derives production's SAME moment integral by an
-    // INDEPENDENT quadrature: composite Simpson applied PER production cell (so every
-    // breakpoint is an exact node, and each subinterval integrand is a smooth product
-    // of a single cubic with φ). Infinite tail cells are clamped to ±8 (φ decay).
-    //
-    // `index(a,g,z)` is retained above and used for the observed-node eta/χ, where a
-    // single cell covers z_row and the symbolic form coincides with `cell.eta`.
-    let denested_cells = |a: f64, g: f64, beta_h: &[f64], beta_w: &[f64]| {
-        let beta_h_arr = Array1::from(beta_h.to_vec());
-        let beta_w_arr = Array1::from(beta_w.to_vec());
-        family
-            .denested_partition_cells(a, g, Some(&beta_h_arr), Some(&beta_w_arr))
-            .expect("production denested partition cells")
+    // ── The witness' own cells ──
+    // Between the warp's knots and the crossings `z = (τ − a)/g` of the link's, the index is one
+    // polynomial in `z`, which Simpson's rule integrates to round-off. A cell reads both deviations'
+    // polynomials at its midpoint. The infinite tails end at ±8, where `φ` has decayed.
+    type Polynomial = crate::bms::deviation_runtime::LocalPolynomial<6>;
+    let cells = |a: f64, g: f64, beta_h: &[f64], beta_w: &[f64]| -> Vec<(f64, f64, Polynomial, Polynomial)> {
+        let mut edges = vec![-8.0, 8.0];
+        edges.extend(score_runtime.breakpoints());
+        edges.extend(link_runtime.breakpoints().iter().map(|knot| (knot - a) / g));
+        edges.retain(|z| (-8.0..=8.0).contains(z));
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        edges
+            .windows(2)
+            .map(|ends| {
+                let middle = 0.5 * (ends[0] + ends[1]);
+                let warp = score_runtime
+                    .local_polynomial_at(ArrayView1::from(beta_h), middle)
+                    .expect("the warp's polynomial");
+                let link = link_runtime
+                    .local_polynomial_at(ArrayView1::from(beta_w), a + g * middle)
+                    .expect("the deviation's polynomial");
+                (ends[0], ends[1], warp, link)
+            })
+            .collect()
+    };
+    let value = |p: &Polynomial, x: f64| {
+        p.coefficients.iter().rev().fold(0.0_f64, |sum, c| sum * (x - p.left) + c)
+    };
+    let slope = |p: &Polynomial, x: f64| {
+        (1..6).rev().fold(0.0_f64, |sum, k: usize| sum * (x - p.left) + k as f64 * p.coefficients[k])
+    };
+    let cell_index = |a: f64, g: f64, warp: &Polynomial, link: &Polynomial, z: f64| {
+        a + g * z + g * value(warp, z) + value(link, a + g * z)
     };
     // Composite Simpson of `f` over a single (possibly infinite) cell, clamped to
     // [-8, 8]; `sub` even subintervals so every cell is integrated to round-off for
@@ -2336,15 +2360,12 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         }
         acc * h / 3.0
     };
-    // Calibration F(a) = ∑cells ∫_cell Φ(−eta_cell(z)) φ(z) dz − Φ(−q), Simpson per
-    // production cell on its exact representation of the index.
+    // Calibration F(a) = ∑cells ∫_cell Φ(−η(z)) φ(z) dz − Φ(−q).
     let calibration = |a: f64, q: f64, g: f64, beta_h: &[f64], beta_w: &[f64]| -> f64 {
-        let cells = denested_cells(a, g, beta_h, beta_w);
         let mut acc = 0.0_f64;
-        for partition_cell in &cells {
-            let cell = partition_cell.cell;
-            acc += cell_simpson(cell.left, cell.right, 1024, &|z| {
-                wnorm_cdf(-cell.eta(z)) * wnorm_pdf(z)
+        for (left, right, warp, link) in &cells(a, g, beta_h, beta_w) {
+            acc += cell_simpson(*left, *right, 1024, &|z| {
+                wnorm_cdf(-cell_index(a, g, warp, link, z)) * wnorm_pdf(z)
             });
         }
         acc - wnorm_cdf(-q)
@@ -2371,27 +2392,13 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
             }
         }
         let a = a1;
-        // Density D = |∂F/∂a| = ∑cells ∫_cell φ(eta_cell(z))·(∂eta_cell/∂a)(z)·φ(z) dz,
-        // Simpson per production cell. On each cell `∂eta/∂a` is the EXACT cubic in z
-        // whose coefficients production derives from the same score/link spans via
-        // `denested_cell_coefficient_partials` (this equals `1 + linkdev'(a+g·z)` on
-        // the cell, but taken from production's own cell algebra so the witness
-        // re-derives production's density with no symbolic-vs-cell aliasing — the
-        // ~4e-6 `d1` value gap of #979). Integrating per cell puts every breakpoint on
-        // a Simpson node, so the single-cubic·φ integrand resolves to round-off.
-        let cells = denested_cells(a, g, beta_h, beta_w);
+        // Density D = |∂F/∂a| = ∑cells ∫_cell φ(η(z))·(1 + w′(a + g·z))·φ(z) dz.
         let mut acc = 0.0_f64;
-        for partition_cell in &cells {
-            let cell = partition_cell.cell;
-            let (dc_da, _) = exact_kernel::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                g,
-            );
-            acc += cell_simpson(cell.left, cell.right, 1024, &|z| {
-                let deta_da = dc_da[0] + dc_da[1] * z + dc_da[2] * z * z + dc_da[3] * z * z * z;
-                wnorm_pdf(cell.eta(z)) * deta_da * wnorm_pdf(z)
+        for (left, right, warp, link) in &cells(a, g, beta_h, beta_w) {
+            acc += cell_simpson(*left, *right, 1024, &|z| {
+                wnorm_pdf(cell_index(a, g, warp, link, z))
+                    * (1.0 + slope(link, a + g * z))
+                    * wnorm_pdf(z)
             });
         }
         let d = acc.abs();
@@ -2651,7 +2658,7 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
 #[test]
 fn link_flex_family_supports_second_order_exact_outer_path() {
     let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let family = SurvivalMarginalSlopeFamily {
         jeffreys_armed: true,
         latent_law: None,
@@ -2679,7 +2686,6 @@ fn link_flex_family_supports_second_order_exact_outer_path() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_blockspec(1),
@@ -2735,7 +2741,6 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = |slope: &Array1<f64>| {
         vec![
@@ -2818,7 +2823,6 @@ fn censored_rows_still_reject_invalid_time_derivative() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2891,7 +2895,6 @@ fn exact_newton_evaluation_propagates_invalid_rows() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -2965,7 +2968,6 @@ fn time_constraints_use_exact_derivative_guard_rows() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3046,7 +3048,6 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3114,7 +3115,6 @@ fn time_block_max_feasible_step_uses_synthesized_qd1_rows() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.4, 7.0],
@@ -3180,7 +3180,6 @@ fn coupled_qd1_guard_limits_time_step_before_post_update_projection() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.6, 0.6],
@@ -3259,7 +3258,6 @@ fn timewiggle_tail_step_is_clipped_before_it_can_flip_derivative() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![ParameterBlockState {
         beta: array![0.0, 0.5],
@@ -3327,7 +3325,6 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3401,7 +3398,6 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3479,7 +3475,6 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let spec = ParameterBlockSpec {
         name: "time_surface".to_string(),
@@ -3552,7 +3547,6 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let states = vec![
         ParameterBlockState {
@@ -3635,7 +3629,6 @@ fn mixed_blockwise_exact_newton_preserves_sparse_block_hessians() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -3754,7 +3747,6 @@ fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -3969,7 +3961,6 @@ fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -4237,7 +4228,7 @@ fn survival_flex_fifth_contraction_matches_differenced_fourth_2893() {
             .and_then(|composition| Ok(composition.row(row, 1)?.primary_jacobian().dot(&direction)))
             .expect("primary image of the direction");
         let axes = family
-            .flex_row_at_states::<5>(row, &states)
+            .flex_row_at_states(row, &states)
             .expect("fifth-order row")
             .fifth_axes(&u, &v);
         let mut analytic = Array2::<f64>::zeros((primary.total, primary.total));
@@ -4449,7 +4440,7 @@ fn flex_contraction_fixture_family(
     fixture: FlexContractionFixture,
 ) -> (SurvivalMarginalSlopeFamily, Vec<ParameterBlockState>) {
     let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let family = SurvivalMarginalSlopeFamily {
         jeffreys_armed: true,
         latent_law: None,
@@ -4477,7 +4468,6 @@ fn flex_contraction_fixture_family(
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
@@ -4701,7 +4691,6 @@ fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMargin
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -4766,7 +4755,7 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
 
     let make = |q0: f64, q1: f64, qd1: f64, g: f64| {
         let score_runtime = test_deviation_runtime();
-        let link_runtime = test_deviation_runtime();
+        let link_runtime = test_link_deviation_runtime();
         let family = SurvivalMarginalSlopeFamily {
             jeffreys_armed: true,
             latent_law: None,
@@ -4794,7 +4783,6 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            taylor_layout: SharedTaylorLayout::default(),
         };
         let sd = score_runtime.basis_dim();
         let ld = link_runtime.basis_dim();
@@ -6453,7 +6441,6 @@ fn make_timewiggle_test_family(
         time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
         time_wiggle_ncols: TIMEWIGGLE_TEST_NCOLS,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -7068,7 +7055,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
         new_intercept_warm_start_cache,
     };
     let score_runtime = test_deviation_runtime();
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
     let q0v = -8.5_f64;
@@ -7103,7 +7090,6 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: cache,
-            taylor_layout: SharedTaylorLayout::default(),
         }
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
@@ -7143,7 +7129,10 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     // The resolution is the solve's own.
     let log_target = crate::probability::normal_logcdf(q1v);
     let log_slope = rate_cold.abs();
-    let terms = score_runtime.breakpoints().len() + link_runtime.breakpoints().len() + 1;
+    let terms = cold
+        .flex_index(gv, Some(&beta_h), Some(&beta_w))
+        .expect("row index")
+        .summed_terms(CalibrationLaw::declared(law));
     let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, terms);
     let resolution = crate::latent_anchor::anchor_residual_resolution(a_cold, log_slope, rounding);
     let bound = 2.0 * resolution / log_slope;
@@ -7393,7 +7382,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         &link_seed,
         &link_seed,
         &DeviationBlockConfig {
-            degree: 3,
+            degree: 5,
             num_internal_knots: 3,
             penalty_order: 2,
             penalty_orders: vec![1, 2, 3],
@@ -7435,7 +7424,6 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let beta_h = Array1::from_iter((0..h_dim).map(|k| 0.04 * (k as f64 + 1.3).sin()));
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
