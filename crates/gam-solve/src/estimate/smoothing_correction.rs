@@ -475,7 +475,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance)
+    .averaged_correction(inverse, rho_covariance, &[])
     .map_err(failed)
 }
 

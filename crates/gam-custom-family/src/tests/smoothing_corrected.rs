@@ -50,8 +50,21 @@ impl Fixture {
         hessian: &Array2<f64>,
     ) -> Result<Result<SmoothingCorrected, SmoothingCorrectionAbsence>, CustomFamilyError> {
         let inverse = spd_covariance_from_precision(precision, "the fixture").expect("proper");
+        let mode = inverse.dot(&self.response);
+        self.corrected_at(mode, &free(precision), &inverse, psi_scores, hessian)
+    }
+
+    /// For the fit of `geometry` with its mode at `mode`, which reports the covariance `reported`.
+    fn corrected_at(
+        &self,
+        mode: Array1<f64>,
+        geometry: &FitGeometry,
+        reported: &Array2<f64>,
+        psi_scores: Option<&Array2<f64>>,
+        hessian: &Array2<f64>,
+    ) -> Result<Result<SmoothingCorrected, SmoothingCorrectionAbsence>, CustomFamilyError> {
         let likelihood = LikelihoodQuadratic {
-            mode: inverse.dot(&self.response),
+            mode,
             gram: self.gram.clone(),
             response: self.response.clone(),
         };
@@ -66,7 +79,7 @@ impl Fixture {
             gradient: &Array1::zeros(0),
             excluded: &self.excluded,
         };
-        smoothing_corrected(&free(precision), &inverse, Some(likelihood), &outer)
+        smoothing_corrected(geometry, reported, Some(likelihood), &outer)
     }
 
     fn averaged(&self, precision: &Array2<f64>, hessian: &Array2<f64>) -> SmoothingCorrected {
@@ -323,12 +336,12 @@ fn the_likelihood_at_a_free_mode_is_its_own_quadratic() {
     assert!((likelihood.response[0] - 3.0).abs() <= 1e-15, "{}", likelihood.response[0]);
 }
 
-/// Precision 2 and centre `center` on `β ≥ 0`, corrected by `C = (Σ·u)²·V_ψ` with `u = 1` and
-/// `V_ψ = 1/2`: beside the reported covariance, the pair the fit publishes.
-fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
+/// A fit of one coefficient `β ≥ 0` with this precision and centre: its mode, its geometry and
+/// the covariance it reports.
+fn nonnegative(precision: f64, center: f64) -> (Array1<f64>, FitGeometry, Array2<f64>) {
     let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
         .expect("one nonnegativity row");
-    let ambient = array![[0.5]];
+    let ambient = array![[precision.recip()]];
     let truncation =
         constrained_posterior_correction_from_covariance(&ambient, &array![center], &constraints)
             .expect("the truncation at the mode");
@@ -341,7 +354,51 @@ fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
     );
     let reported = posterior.covariance(&ambient).expect("the reported covariance");
     let geometry =
-        FitGeometry { constrained_posterior: Some(posterior), ..free(&array![[2.0]]) };
+        FitGeometry { constrained_posterior: Some(posterior), ..free(&array![[precision]]) };
+    (mode, geometry, reported)
+}
+
+/// A strength is averaged over fits without the constraint, so only a fit it leaves alone has
+/// that average. With data `G = 4` and `r` under a ridge of strength `e^ρ`, the bound is 30
+/// standard deviations away in the first fit. In the second, too smooth for its data, the average
+/// would bring it within three. The third is held by it, and its strength moves nothing there.
+#[test]
+fn a_strength_is_averaged_over_only_out_of_reach_of_the_constraints() {
+    let gram = 4.0;
+    for (response, rho, averaged) in [(60.0, -5.4_f64, true), (60.0, 0.3, false), (-3.0, 0.3, false)]
+    {
+        let fixture = Fixture {
+            specs: vec![block(vec![array![[1.0]]])],
+            per_block: vec![array![rho]],
+            outer_of: vec![Some(0)],
+            rho: array![rho],
+            gram: array![[gram]],
+            response: array![response],
+            excluded: Vec::new(),
+        };
+        let precision = gram + rho.exp();
+        let (mode, geometry, reported) = nonnegative(precision, response / precision);
+        let slope = rho.exp() * mode[0] / precision;
+        let corrected = fixture
+            .corrected_at(mode, &geometry, &reported, None, &array![[2.0]])
+            .expect("well formed")
+            .expect("a proper posterior is corrected");
+        let first_order = 0.5 * slope * slope;
+        if averaged {
+            assert!(corrected.correction[[0, 0]] > 5.0 * first_order, "{corrected:?}");
+        } else {
+            close(&corrected.correction, &array![[first_order]], 1e-13);
+        }
+        if response < 0.0 {
+            close(&corrected.covariance, &reported, 1e-13);
+        }
+    }
+}
+
+/// Precision 2 and centre `center` on `β ≥ 0`, corrected by `C = (Σ·u)²·V_ψ` with `u = 1` and
+/// `V_ψ = 1/2`: beside the reported covariance, the pair the fit publishes.
+fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
+    let (mode, geometry, reported) = nonnegative(2.0, center);
     let likelihood =
         LikelihoodQuadratic { mode, gram: array![[2.0]], response: array![2.0 * center] };
     let psi_scores = array![[1.0]];

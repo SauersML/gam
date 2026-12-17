@@ -2712,6 +2712,8 @@ fn survival_unified_fit_result(
     // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
+    // The strengths of the baseline keep the first-order correction where its cone is within
+    // reach, because the average knows no cone.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
     let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
@@ -2750,15 +2752,26 @@ fn survival_unified_fit_result(
                         let factor = ambient_conditional.dot(&u_mat).dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
+                        let constrained = constrained_posterior
+                            .as_ref()
+                            .map(|posterior| posterior.constrained_coefficients());
+                        let mut response = weighted_gram.dot(&beta) - &likelihood.gradient;
+                        if constrained.is_some() {
+                            response += &state.gradient;
+                        }
                         let averaged = gam_solve::strength_average::QuadraticFit {
                             gram: &weighted_gram,
-                            response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
+                            response: &response,
                             penalties: &survival_canonical_penalties(penalty_blocks, beta.len())
                                 .map_err(failed)?,
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .averaged_correction(&ambient_conditional, &inverted.inverse())
+                        .averaged_correction(
+                            &ambient_conditional,
+                            &inverted.inverse(),
+                            &constrained.unwrap_or_default(),
+                        )
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
                         let corrected = match averaged {

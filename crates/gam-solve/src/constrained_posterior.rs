@@ -773,6 +773,12 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
+    /// Whether a constraint acts on each coefficient.
+    pub fn constrained_coefficients(&self) -> Vec<bool> {
+        let acts_on = |column: ArrayView1<'_, f64>| column.iter().any(|entry| *entry != 0.0);
+        self.constraints.a.columns().into_iter().map(acts_on).collect()
+    }
+
     pub fn unconstrained_center(&self) -> Result<&Array1<f64>, String> {
         match &self.moment_status {
             ConstrainedPosteriorMomentStatus::Available => self

@@ -2288,6 +2288,8 @@ impl OuterOptimum<'_> {
 /// Every strength is averaged over, with the others and `ψ` at their optimum
 /// ([`gam_solve::strength_average`]). A strength without an average, and `ψ`, keep their part of
 /// the first-order correction `J·V_θ·Jᵀ`, `J = −Σ·∂_θ∇_βF` (#2346).
+/// Where the draws meet a constraint, or would under the averaged covariance, the strengths of
+/// constrained coefficients have none.
 ///
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
 /// covariance is not: that one is already truncated, and both the coefficients' response and the
@@ -2301,6 +2303,7 @@ pub(crate) fn smoothing_corrected(
     Result<SmoothingCorrected, gam_solve::model_types::SmoothingCorrectionAbsence>,
     CustomFamilyError,
 > {
+    use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
     use gam_solve::model_types::{SmoothingCorrectionAbsence, SmoothingCorrectionMethod};
     use gam_solve::strength_average::{NoiseVariance, QuadraticFit};
 
@@ -2380,15 +2383,38 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let averaged = QuadraticFit {
+    let response = match posterior {
+        Some(_) => geometry.penalized_hessian.as_array().dot(&mode),
+        None => response,
+    };
+    let quadratic = QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,
         strengths: &strengths,
         noise: NoiseVariance::Known(1.0),
-    }
-    .averaged_correction(&ambient, &rho_covariance)
-    .map_err(CustomFamilyError::trial_point)?;
+    };
+    let average = |constrained: &[bool]| {
+        quadratic
+            .averaged_correction(&ambient, &rho_covariance, constrained)
+            .map_err(CustomFamilyError::trial_point)
+    };
+    let out_of_reach = |law: &ConstrainedPosteriorGeometry| matches!(law.correction(), Ok(None));
+    let averaged = match posterior {
+        None => average(&[])?,
+        Some(posterior) => {
+            let free = if out_of_reach(posterior) { average(&[])? } else { None };
+            let free = free.filter(|averaged| {
+                posterior
+                    .smoothing_corrected(&ambient, averaged, &Array1::zeros(p))
+                    .is_ok_and(|(_, widened)| out_of_reach(&widened))
+            });
+            match free {
+                Some(free) => Some(free),
+                None => average(&posterior.constrained_coefficients())?,
+            }
+        }
+    };
     let (mut correction, method, first_order) = match averaged {
         Some(averaged) if count > 0 => (
             own + &averaged,
