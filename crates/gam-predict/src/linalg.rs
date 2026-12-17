@@ -4,7 +4,7 @@ use gam_problem::EstimationError;
 use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
 use gam_solve::constrained_posterior::ConstrainedPosteriorCorrection;
 use gam_solve::model_types::UnifiedFitResult;
-use ndarray::{Array1, Array2, Zip, s};
+use ndarray::{Array1, Array2, Axis, Zip, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::array::from_fn;
 use std::borrow::Cow;
@@ -22,6 +22,9 @@ pub struct PredictionCovarianceBackend<'a> {
 
 enum Operator<'a> {
     Dense(&'a Array2<f64>),
+    /// `R` with `R·Rᵀ` the covariance. A row's variance is then the sum of squares `|Rᵀx|²`, also
+    /// where nearly collinear columns make it a small difference of the covariance's entries.
+    Root(&'a Array2<f64>),
     Factorized {
         factor: Box<dyn FactorizedSystem>,
         dim: usize,
@@ -72,6 +75,11 @@ impl<'a> PredictionCovarianceBackend<'a> {
 
     pub fn from_dense(covariance: &'a Array2<f64>) -> Self {
         Self::of(Operator::Dense(covariance))
+    }
+
+    /// Of a covariance that a fit published, by its `root` where the fit has one.
+    pub(crate) fn published(covariance: &'a Array2<f64>, root: Option<&'a Array2<f64>>) -> Self {
+        Self::of(root.map_or(Operator::Dense(covariance), Operator::Root))
     }
 
     /// Factorize the penalized Hessian and multiply the resulting `H^{-1} rhs`
@@ -199,11 +207,10 @@ impl<'a> PredictionCovarianceBackend<'a> {
     /// frame through the coefficient gauge section `T` (#1561).
     pub fn with_gauge_lift(self, lift: &'a Array2<f64>) -> Result<Self, String> {
         match self.operator {
-            Operator::Dense(covariance) => Err(format!(
-                "a dense {}x{} prediction covariance is already on the saved coefficients; \
+            Operator::Dense(covariance) | Operator::Root(covariance) => Err(format!(
+                "a prediction covariance of {} coefficients is already on the saved coefficients; \
                  only a factorized active-coordinate precision takes a gauge lift",
-                covariance.nrows(),
-                covariance.ncols()
+                covariance.nrows()
             )),
             Operator::Factorized {
                 factor,
@@ -235,7 +242,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
     /// The number of coefficients it is the covariance of.
     pub fn nrows(&self) -> usize {
         match &self.operator {
-            Operator::Dense(covariance) => covariance.nrows(),
+            Operator::Dense(matrix) | Operator::Root(matrix) => matrix.nrows(),
             Operator::Factorized {
                 dim, gauge_lift, ..
             } => gauge_lift.as_ref().map_or(*dim, |lift| lift.nrows()),
@@ -260,6 +267,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
     fn apply_published(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
         match &self.operator {
             Operator::Dense(covariance) => Ok(covariance.dot(rhs)),
+            Operator::Root(root) => Ok(root.dot(&root.t().dot(rhs))),
             Operator::Factorized {
                 factor,
                 phi_scale,
@@ -362,6 +370,12 @@ pub fn rowwise_covariances<const D: usize>(
             covariances
                 .iter()
                 .map(|covariance| {
+                    if let (Operator::Root(root), None) = (&covariance.operator, covariance.change) {
+                        let seen = blocks.each_ref().map(|block| block.dot(*root));
+                        return Ok(from_fn(|a| {
+                            from_fn(|b| (&seen[a] * &seen[b]).sum_axis(Axis(1)))
+                        }));
+                    }
                     let applied = covariance
                         .apply_columns(&columns)
                         .map_err(EstimationError::InvalidInput)?;
@@ -492,6 +506,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two columns that differ by 1e-9 have a covariance of 1e18 along their difference. A row beside
+    /// them has a variance of one, which the entries of the covariance no longer hold.
+    #[test]
+    fn nearly_collinear_columns_keep_the_variance_of_a_row() {
+        let half = 0.5_f64.sqrt();
+        let root = array![[half, half * 1e9], [half, -half * 1e9]];
+        let covariance = root.dot(&root.t());
+        let row = array![[half, half]];
+        let backend = PredictionCovarianceBackend::published(&covariance, Some(&root));
+        let found = rowwise_covariances(&[&backend], 1, |_| Ok([row.clone()])).expect("a variance");
+        assert!((found[0][0][0][0] - 1.0).abs() <= 1e-12, "{}", found[0][0][0][0]);
+        assert!((row.dot(&covariance).dot(&row.t())[[0, 0]] - 1.0).abs() > 1e-3);
     }
 
     #[test]

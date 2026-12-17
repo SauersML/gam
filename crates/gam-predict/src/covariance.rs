@@ -83,7 +83,8 @@ pub(crate) fn conditional_covariance<'a>(
     if let Some(covariance) = fit.beta_covariance() {
         match validate_dense_prediction_covariance(covariance.view(), expected_dim, label) {
             Ok(()) => {
-                return Ok(PredictionCovarianceBackend::from_dense(covariance).nearest_normal(fit));
+                let root = fit.beta_covariance_root();
+                return Ok(PredictionCovarianceBackend::published(covariance, root).nearest_normal(fit));
             }
             Err(reason) => rejected = format!(" (rejected: {reason})"),
         }
@@ -146,7 +147,8 @@ pub fn reported_covariance<'a>(
     if let Some(covariance) = fit.beta_covariance_corrected() {
         validate_dense_prediction_covariance(covariance.view(), expected_dim, label)
             .map_err(EstimationError::InvalidInput)?;
-        return Ok(PredictionCovarianceBackend::from_dense(covariance).nearest_normal(fit));
+        let root = fit.beta_covariance_corrected_root();
+        return Ok(PredictionCovarianceBackend::published(covariance, root).nearest_normal(fit));
     }
     if let Some(backend) = smoothing_corrected_factorized_backend(fit, expected_dim, label)? {
         return Ok(backend.nearest_normal(fit));
