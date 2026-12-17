@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A survival prediction long before the first event is no longer refused as a rising curve.** The
+  fit keeps the baseline from falling. Where no such bound was near, the prediction ignored them and
+  averaged over a plain normal law. Far outside the data the average can hang on just the curves that
+  the fit excludes, and then the mean survival rose. The fit now keeps its bounds, and the prediction
+  stays inside them wherever its average reaches them. The refusal itself is as strict as before.
+
 <!--
 One line per change that a user can notice: what is different, not how it was done.
 Put it under Changed, Added or Fixed. Commit messages hold the rest.

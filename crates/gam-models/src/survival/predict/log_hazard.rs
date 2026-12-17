@@ -26,7 +26,8 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use super::surface::*;
 use super::*;
 use crate::coefficient_law::{
-    CoefficientLaw, FunctionalScale, Functionals, IntegratedRow, NODE_CHUNK_FUNCTIONALS,
+    CoefficientLaw, FarConstraints, FunctionalScale, Functionals, IntegratedRow,
+    NODE_CHUNK_FUNCTIONALS,
 };
 use gam_solve::quadrature::{
     QuadratureContext, lognormal_laplace_unit_log_term_shared, normal_expectation_nd_adaptive_result,
@@ -394,13 +395,32 @@ impl<'a> LogHazardModel<'a> {
         Ok(surfaces)
     }
 
-    /// The single-cause posterior moments under a normal `law`, every cell in closed form.
+    /// The covariance of each constraint of cause `cause` in `far` with `w`, as a part per time row
+    /// and a part per data row.
+    fn constraint_covariances(
+        &self,
+        cause: usize,
+        far: &FarConstraints,
+        chunk: &Chunk,
+    ) -> [Array2<f64>; 2] {
+        let block = &self.blocks[cause];
+        let split = block.start + self.time.width;
+        let time = self.reported.rows(&chunk.exit);
+        [
+            far.covariances.slice(s![.., block.start..split]).dot(&time.level.t()),
+            far.covariances.slice(s![.., split..block.end]).dot(&chunk.covariates.t()),
+        ]
+    }
+
+    /// The single-cause posterior moments under a normal `law`, every cell in closed form, and the
+    /// cells in which that is not the fit's posterior: the event density weights the law with
+    /// `e^w·S`, which brings a constraint within its reach there.
     fn closed_form_moments(
         &self,
         law: &CoefficientLaw,
         plugin: &SurvivalPredictResult,
         band_level: Option<f64>,
-    ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
+    ) -> Result<(SurvivalPosteriorMoments, Vec<[usize; 2]>), SurvivalPredictError> {
         let shape = plugin.survival.dim();
         let mut moments = SurvivalPosteriorMoments::zeros(shape.0, shape.1);
         moments.survival.fill(PosteriorMoment::point(1.0));
@@ -408,29 +428,42 @@ impl<'a> LogHazardModel<'a> {
         let z = band_level
             .map(|level| gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level))
             .transpose()?;
+        let far = law.far_constraints();
         let chunks = map_row_chunks(self.rows(), ROW_CHUNK, |rows| {
             let chunk = self.chunk(rows)?;
             let context = QuadratureContext::new();
             let laws = self.index_laws(0, law, &chunk);
+            let constraints =
+                far.as_ref().map(|far| (far, self.constraint_covariances(0, far, &chunk)));
             let mut out = Vec::with_capacity(laws.len());
             for row in 0..chunk.rows.len() {
                 let cells = self.reported.cells(chunk.rows.start + row);
                 for (column, cell) in cells.iter().enumerate() {
                     let Some(cell) = cell else { continue };
                     let index = &laws[[row, cell.column()]];
+                    let (density, pull) = index.event_density(&context);
+                    let reached = constraints.as_ref().is_some_and(|(far, [by_time, by_row])| {
+                        !far.stay_out_of_reach(|constraint| {
+                            pull * (by_time[[constraint, cell.of(row)]] + by_row[[constraint, row]])
+                        })
+                    });
                     out.push((
                         [row, column],
                         index.survival(&context)?,
-                        index.event_density(&context),
+                        (density, reached),
                         z.map(|z| index.survival_interval(z)),
                     ));
                 }
             }
             Ok(out)
         })?;
+        let mut reaching = Vec::new();
         for (start, cells) in chunks {
-            for ([row, column], survival, density, interval) in cells {
+            for ([row, column], survival, (density, reached), interval) in cells {
                 let cell = [start + row, column];
+                if reached {
+                    reaching.push(cell);
+                }
                 moments.survival[cell] = survival;
                 moments.density_mean[cell] = density;
                 if let (Some(band), Some(interval)) = (band.as_mut(), interval) {
@@ -439,7 +472,39 @@ impl<'a> LogHazardModel<'a> {
             }
         }
         moments.survival_band = band;
-        Ok(moments)
+        Ok((moments, reaching))
+    }
+
+    /// The single-cause posterior moments over the nodes of `law`, all of which the fit admits.
+    fn node_moments(
+        &self,
+        law: &CoefficientLaw,
+        plugin: &SurvivalPredictResult,
+        band_level: Option<f64>,
+    ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
+        integrate_family(
+            law,
+            plugin,
+            band_level,
+            false,
+            |rows| self.chunk(rows),
+            |chunk, nodes| {
+                Ok(self.node_tables(0, nodes, self.reported.rows(&chunk.exit), chunk))
+            },
+            |chunk, tables: &NodeTables, node, row, values| {
+                let cells = self.reported.cells(chunk.rows.start + row);
+                for (column, cell) in cells.iter().enumerate() {
+                    let (cumulative, hazard) = match cell.map(|cell| cell.of(row)) {
+                        None => (0.0, 0.0),
+                        Some(t) => tables.hazards(node, t, row),
+                    };
+                    let survival = (-cumulative).exp();
+                    values[2 * column] = survival;
+                    values[2 * column + 1] =
+                        if survival == 0.0 { 0.0 } else { survival * hazard };
+                }
+            },
+        )
     }
 
     /// `f` over groups of rows that share one incidence rule: `size` rows of a time grid at a
@@ -720,31 +785,22 @@ impl SurvivalFamily for LogHazardModel<'_> {
     ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
         let law = &coefficient_law(self.fit, mode)?;
         let mut moments = if law.is_normal() {
-            self.closed_form_moments(law, plugin, band_level)?
-        } else {
-            integrate_family(
-                law,
-                plugin,
-                band_level,
-                false,
-                |rows| self.chunk(rows),
-                |chunk, nodes| {
-                    Ok(self.node_tables(0, nodes, self.reported.rows(&chunk.exit), chunk))
-                },
-                |chunk, tables: &NodeTables, node, row, values| {
-                    let cells = self.reported.cells(chunk.rows.start + row);
-                    for (column, cell) in cells.iter().enumerate() {
-                        let (cumulative, hazard) = match cell.map(|cell| cell.of(row)) {
-                            None => (0.0, 0.0),
-                            Some(t) => tables.hazards(node, t, row),
-                        };
-                        let survival = (-cumulative).exp();
-                        values[2 * column] = survival;
-                        values[2 * column + 1] =
-                            if survival == 0.0 { 0.0 } else { survival * hazard };
+            let (mut moments, reaching) = self.closed_form_moments(law, plugin, band_level)?;
+            if !reaching.is_empty() {
+                let inside = self.node_moments(law, plugin, band_level)?;
+                for cell in reaching {
+                    moments.survival[cell] = inside.survival[cell];
+                    moments.density_mean[cell] = inside.density_mean[cell];
+                    if let (Some(band), Some(kept)) =
+                        (moments.survival_band.as_mut(), inside.survival_band.as_ref())
+                    {
+                        band[cell] = kept[cell];
                     }
-                },
-            )?
+                }
+            }
+            moments
+        } else {
+            self.node_moments(law, plugin, band_level)?
         };
         moments.eta = self.exit_moments(0, law)?;
         Ok(moments)
@@ -811,24 +867,28 @@ impl IndexLaw {
     /// `w'` given `w` has mean `rate + (covariance/variance)(w − mean)`, and by Stein's identity
     /// `E[(w − mean)·g(w)] = variance·E[g'(w)]` with `g' = g − e^{2w − e^w}`. Tilting the normal
     /// law by `e^{jw}` moves its mean by `j·variance`, so both expectations are Laplace transforms.
-    fn event_density(&self, context: &QuadratureContext) -> f64 {
+    ///
+    /// Beside it, `E[g'(w)]/E[g(w)]`: how far the weight `g` moves the mean of any coefficient, in
+    /// units of its covariance with `w`.
+    fn event_density(&self, context: &QuadratureContext) -> (f64, f64) {
         let sd = self.variance.sqrt();
-        let tilted = |power: f64| {
+        let log_tilted = |power: f64| {
             let log_survival = lognormal_laplace_unit_log_term_shared(
                 context,
                 self.mean + power * self.variance,
                 sd,
             )
             .0;
-            (power * self.mean + 0.5 * power * power * self.variance + log_survival).exp()
+            power * self.mean + 0.5 * power * power * self.variance + log_survival
         };
-        let first = tilted(1.0);
-        self.rate * first
+        let [first, second] = [1.0, 2.0].map(log_tilted);
+        let density = self.rate * first.exp()
             + if self.covariance == 0.0 {
                 0.0
             } else {
-                self.covariance * (first - tilted(2.0))
-            }
+                self.covariance * (first.exp() - second.exp())
+            };
+        (density, 1.0 - (second - first).exp())
     }
 
     /// `H = e^w` is lognormal.
@@ -1256,11 +1316,14 @@ mod tests {
                 expect(&|w| (survival(w) - mean_survival).powi(2)),
                 1e-3,
             );
+            let (density, pull) = law.event_density(&context);
+            let weight = |w: f64| w.exp() * survival(w);
+            close("E[f]", density, expect(&|w| slope(w) * weight(w)), 1e-9);
             close(
-                "E[f]",
-                law.event_density(&context),
-                expect(&|w| slope(w) * w.exp() * survival(w)),
-                1e-9,
+                "E[w·g]/E[g]",
+                mean + variance * pull,
+                expect(&|w| w * weight(w)) / expect(&weight),
+                1e-8,
             );
             let mean_hazard = expect(&|w| slope(w) * w.exp());
             let hazard = law.hazard();

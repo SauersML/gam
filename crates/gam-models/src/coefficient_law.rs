@@ -5,7 +5,7 @@
 //!
 //! | Law | When |
 //! |---|---|
-//! | `N(β̂, V)` | no inequality constraint is active |
+//! | `N(β̂, V)` | the fit has no inequality constraint, or none within the law's reach; a weight can still bring one there ([`FarConstraints`]) |
 //! | `N(β_unc, Σ)` truncated to the fit's cone | an active cone (gam#3575, gam#3038); the smoothing-corrected law widens `Σ` and keeps the slope at the mode (gam#3229) |
 //!
 //! [`CoefficientLaw::of_fit`] selects it, and [`CoefficientLaw::integrate`] sums functionals over
@@ -28,8 +28,8 @@ use rayon::iter::{
 };
 
 use crate::survival::location_scale::{
-    TruncatedCoefficientDraws, build_law_coefficient_draws, factorize_psd_covariance, leading_first,
-    replicate_standard_error,
+    FitCone, TruncatedCoefficientDraws, build_law_coefficient_draws, factorize_psd_covariance,
+    leading_first, replicate_standard_error,
 };
 use crate::survival::predict::PosteriorMoment;
 
@@ -64,11 +64,12 @@ pub(crate) const NODE_CHUNK_FUNCTIONALS: usize = 256;
 
 /// The shape of a [`CoefficientLaw`].
 enum Shape {
-    /// `center + factor·z`.
+    /// `center + factor·z`, inside the fit's constraints where it has any.
     Normal {
         center: Array1<f64>,
         factor: Array2<f64>,
         rule: ConstrainedPosteriorJointRule,
+        cone: Option<FitCone>,
     },
     Truncated(TruncatedCoefficientDraws),
 }
@@ -81,13 +82,18 @@ fn gaussian_rule(dimension: usize) -> Result<ConstrainedPosteriorJointRule, Stri
 }
 
 impl Shape {
-    fn normal(center: Array1<f64>, covariance: &Array2<f64>) -> Result<Self, String> {
+    fn normal(
+        center: Array1<f64>,
+        covariance: &Array2<f64>,
+        cone: Option<FitCone>,
+    ) -> Result<Self, String> {
         let factor = leading_first(factorize_psd_covariance(covariance, "coefficient covariance")?);
         let rule = gaussian_rule(factor.ncols())?;
         Ok(Self::Normal {
             center,
             factor,
             rule,
+            cone,
         })
     }
 
@@ -106,7 +112,13 @@ impl Shape {
     ) -> Result<Option<Array1<f64>>, String> {
         let tangent_view = ndarray::ArrayView1::from(tangent);
         match self {
-            Self::Normal { center, factor, .. } => Ok(Some(center + &factor.dot(&tangent_view))),
+            Self::Normal { center, factor, cone, .. } => {
+                let coefficients = center + &factor.dot(&tangent_view);
+                Ok(match cone {
+                    Some(cone) => cone.admit(coefficients),
+                    None => Some(coefficients),
+                })
+            }
             Self::Truncated(draws) => {
                 let coefficients = draws.coefficients(normal_coordinates, tangent)?;
                 Ok(draws.inside_cone(&coefficients).then_some(coefficients))
@@ -177,7 +189,7 @@ impl CoefficientLaw {
             .as_ref()
             .filter(|geometry| geometry.constrained_posterior.is_some());
         let shape = match constrained {
-            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
+            None => Shape::normal(mean.clone(), &covariance, None).map_err(invalid)?,
             Some(geometry) => {
                 let gauge = &geometry.coefficient_gauge;
                 let (ambient, law) = fit.constrained_law(mode)?;
@@ -185,7 +197,10 @@ impl CoefficientLaw {
                 mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
                 match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
                     Some(draws) => Shape::Truncated(draws),
-                    None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
+                    None => {
+                        let cone = FitCone::of(fit).map_err(invalid)?;
+                        Shape::normal(mean.clone(), &covariance, Some(cone)).map_err(invalid)?
+                    }
                 }
             }
         };
@@ -211,6 +226,27 @@ impl CoefficientLaw {
     /// has its exact low-dimensional Gaussian law.
     pub fn is_normal(&self) -> bool {
         matches!(self.shape, Shape::Normal { .. })
+    }
+
+    /// The fit's constraints, where this normal law does not reach them.
+    pub(crate) fn far_constraints(&self) -> Option<FarConstraints> {
+        let Shape::Normal { cone: Some(cone), .. } = &self.shape else {
+            return None;
+        };
+        let rows = cone.rows();
+        let covariances = rows.a.dot(&self.covariance);
+        let deviations: Vec<f64> = covariances
+            .outer_iter()
+            .zip(rows.a.outer_iter())
+            .map(|(covariance, row)| covariance.dot(&row).max(0.0).sqrt())
+            .collect();
+        // Nothing moves a law along a direction in which it has no spread.
+        let spread: Vec<usize> = (0..deviations.len()).filter(|&row| deviations[row] > 0.0).collect();
+        Some(FarConstraints {
+            distances: (rows.a.dot(&self.mean) - &rows.b).select(ndarray::Axis(0), &spread),
+            deviations: spread.iter().map(|&row| deviations[row]).collect(),
+            covariances: covariances.select(ndarray::Axis(0), &spread),
+        })
     }
 
     fn replicates(&self) -> usize {
@@ -423,6 +459,30 @@ impl CoefficientLaw {
             pass += 1;
         }
         Ok(states.into_iter().map(|state| state.out).collect())
+    }
+}
+
+/// The constraints that a normal law does not reach: their distances from its mean, and how far
+/// that is in standard deviations.
+///
+/// A closed form over the whole normal law is right where the law itself leaves them out of reach.
+/// The mean of a functional `g` of one projection `w` weights the law with `g`, though, and by
+/// Stein's identity `E[β·g] / E[g] = E[β] + Cov(β, w)·E[g′] / E[g]`. That can carry it to
+/// coefficients the fit excludes: `e^w` far outside the data does, where `w` is wide.
+pub(crate) struct FarConstraints {
+    distances: Array1<f64>,
+    deviations: Array1<f64>,
+    /// `AΣ`, one row a constraint.
+    pub(crate) covariances: Array2<f64>,
+}
+
+impl FarConstraints {
+    /// Whether they stay out of reach where a weight moves each one's distance by `moved`.
+    pub(crate) fn stay_out_of_reach(&self, moved: impl Fn(usize) -> f64) -> bool {
+        gam_solve::constrained_posterior::out_of_reach(
+            (0..self.distances.len())
+                .map(|row| (self.distances[row] + moved(row)) / self.deviations[row]),
+        )
     }
 }
 
@@ -719,7 +779,15 @@ mod tests {
     use ndarray::array;
 
     fn normal_law(mean: Array1<f64>, covariance: Array2<f64>) -> CoefficientLaw {
-        let shape = Shape::normal(mean.clone(), &covariance).expect("a normal law");
+        constrained_normal_law(mean, covariance, None)
+    }
+
+    fn constrained_normal_law(
+        mean: Array1<f64>,
+        covariance: Array2<f64>,
+        cone: Option<FitCone>,
+    ) -> CoefficientLaw {
+        let shape = Shape::normal(mean.clone(), &covariance, cone).expect("a normal law");
         CoefficientLaw {
             mean,
             covariance,
@@ -782,6 +850,71 @@ mod tests {
                 (attained - wanted).abs() <= 4.0 * RELATIVE_ACCURACY * (0.05_f64 * 0.95).sqrt(),
                 "band end {end} attains level {attained}, wanted {wanted}"
             );
+        }
+    }
+
+    /// `w = c + b·x` with a slope `b ≥ 0` five deviations from its bound, which the law does not
+    /// reach. At `x = −1` the closed form of `E[b·e^w]` is right. At `x = −30` the weight `e^w`
+    /// carries the law across the bound: the closed form is negative there, and the bound is found
+    /// within reach. The nodes stay inside it, so their mean is not.
+    #[test]
+    fn a_weight_that_reaches_a_far_bound_is_found_and_the_nodes_stay_inside() {
+        let (level_sd, slope_sd) = (0.1_f64, 0.2_f64);
+        let cone = LinearInequalityConstraints { a: array![[0.0, 1.0]], b: array![0.0] };
+        let law = constrained_normal_law(
+            array![0.0, 1.0],
+            array![[level_sd.powi(2), 0.0], [0.0, slope_sd.powi(2)]],
+            Some(FitCone::new(cone)),
+        );
+        let far = law.far_constraints().expect("the law keeps its constraint");
+        for (x, stays) in [(-1.0_f64, true), (-30.0, false)] {
+            let covariance = far.covariances[[0, 0]] + far.covariances[[0, 1]] * x;
+            assert!((covariance - slope_sd.powi(2) * x).abs() <= 1e-15);
+            assert_eq!(far.stay_out_of_reach(|_| covariance), stays, "x = {x}");
+            let variance = level_sd.powi(2) + (slope_sd * x).powi(2);
+            let closed = (1.0 + covariance) * (x + 0.5 * variance).exp();
+            assert_eq!(closed > 0.0, stays, "x = {x}");
+            // `c` integrates out, and `b` over a grid that starts at its bound.
+            let step = 1e-4;
+            let moment = |power: i32| {
+                (0..40_000)
+                    .map(|i| {
+                        let b = (f64::from(i) + 0.5) * step;
+                        let z = (b - 1.0) / slope_sd;
+                        let scale = f64::from(power) * level_sd;
+                        b.powi(power)
+                            * (f64::from(power) * b * x + 0.5 * scale * scale - 0.5 * z * z).exp()
+                    })
+                    .sum::<f64>()
+                    * step
+                    / (slope_sd * (2.0 * std::f64::consts::PI).sqrt())
+            };
+            let (exact, sd) = (moment(1), (moment(2) - moment(1).powi(2)).sqrt());
+            let row = law
+                .integrate(
+                    1,
+                    &Functionals {
+                        scales: vec![FunctionalScale::Unbounded],
+                        banded: Vec::new(),
+                        level: 0.9,
+                        sums: Vec::new(),
+                    },
+                    &|nodes| Ok(nodes.to_owned()),
+                    &|nodes, node, _, values| {
+                        values[0] = nodes[[node, 1]] * (nodes[[node, 0]] + nodes[[node, 1]] * x).exp();
+                    },
+                )
+                .expect("certified")
+                .remove(0);
+            let mean = row.moments[0].mean();
+            assert!(mean >= 0.0, "x = {x}: {mean:e}");
+            assert!(
+                (mean - exact).abs() <= 4.0 * RELATIVE_ACCURACY * sd,
+                "x = {x}: {mean:e} against {exact:e}, deviation {sd:e}"
+            );
+            if stays {
+                assert!((closed - exact).abs() <= 1e-3 * exact, "{closed:e} against {exact:e}");
+            }
         }
     }
 
