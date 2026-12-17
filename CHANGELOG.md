@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
+  every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
+  family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
+  covariance as it stands. With late entry the likelihood need not be concave; where the
+  smoothing parameters move the coefficients along negative curvature the score is absent, with that
+  reason, and the rest of the summary stays.
+
 - **Event histories with very few events are fitted.** The search for hidden traits tries loadings far
   beyond the data. Out there a rate can be too small for full precision, or the integral over the
   trait can need a finer rule, and gam refused the whole fit for it: with 40 people, for instance,
