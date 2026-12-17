@@ -11,7 +11,8 @@
 //! all until the span that resolves it. A function no row sees costs a size
 //! nothing: it adds `ρ` to `ln|G + λS|`, which the rank of `S` takes away again.
 
-use super::SmoothBasisSpec;
+use super::size_score::{Evidence, SizeScore};
+use super::{AdaptiveResolution, SmoothBasisSpec};
 use crate::basis::{
     BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BandedRows,
     BasisError, BsplineRows, OneDimensionalBoundary, automatic_knot_vector, refined_internal_knots,
@@ -44,10 +45,11 @@ impl WorkingData<'_> {
 }
 
 /// A size of a smooth's nested chain, at the strength its evidence is best at.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ScoredSize {
-    pub internal_knots: usize,
-    /// `ln λ` of the penalty `λ∫(f″)²`, not finite where no size has an evidence.
+    pub resolution: AdaptiveResolution,
+    /// `ln λ` of its penalty before the normalization, for a B-spline `λ∫(f″)²`. Not finite
+    /// where no size has an evidence.
     pub log_strength: f64,
     /// The log evidence it gives up against the size the smooth needs.
     pub loss: f64,
@@ -148,14 +150,16 @@ pub fn needed_internal_knots(
     let bar = bars.fold(f64::INFINITY, f64::min);
     let enough = |(best, _, met, _): &(Evidence, f64, bool, bool)| *met || best.value <= bar;
     let Some(needed) = scored.iter().position(enough) else {
-        let size = ScoredSize { internal_knots: sizes[0], log_strength: f64::NAN, loss: 0.0 };
+        let resolution = AdaptiveResolution::InternalKnots(sizes[0]);
+        let size = ScoredSize { resolution, log_strength: f64::NAN, loss: 0.0 };
         return Ok(Some(NeededSizes { sizes: vec![size], edf: 0.0, certified: false }));
     };
     let mut choices: Vec<ScoredSize> = Vec::new();
     for (&internal_knots, (best, ..)) in sizes.iter().zip(&scored[..=needed]) {
         let loss = (best.value - scored[needed].0.value).max(0.0);
         if choices.last().is_none_or(|smaller| loss < smaller.loss) {
-            choices.push(ScoredSize { internal_knots, log_strength: best.rho, loss });
+            let resolution = AdaptiveResolution::InternalKnots(internal_knots);
+            choices.push(ScoredSize { resolution, log_strength: best.rho, loss });
         }
     }
     Ok(Some(NeededSizes {
@@ -354,26 +358,6 @@ struct SizeModel {
     normalizer: f64,
 }
 
-/// The evidence of one size at one `ρ = ln λ`, with the quantities whose
-/// monotonicity in `ρ` bounds its slope between two points.
-#[derive(Clone, Copy)]
-struct Evidence {
-    rho: f64,
-    /// The negative log restricted likelihood, up to a constant all sizes
-    /// share.
-    value: f64,
-    /// `tr((G + λS)⁻¹λS)`, increasing in `ρ`.
-    penalized: f64,
-    /// The degrees of freedom of the curve, `tr((G + λS)⁻¹G)`.
-    free: f64,
-    /// `β̂ᵀSβ̂`, decreasing in `ρ`.
-    roughness: f64,
-    /// `φ`: fixed, or profiled and then increasing in `ρ`.
-    scale: f64,
-    /// The weighted squares the curve leaves, with those of its penalty.
-    misfit: f64,
-}
-
 impl SizeModel {
     /// `x` ascends.
     fn new(
@@ -455,8 +439,21 @@ impl SizeModel {
         })
     }
 
-    /// `None` where the working response leaves no scale to profile, or the rows
-    /// do not determine the straight line.
+}
+
+impl SizeScore for SizeModel {
+    fn range(&self) -> (f64, f64) {
+        self.domain
+    }
+
+    fn penalty_rank(&self) -> f64 {
+        (self.seen.rhs.len() - self.lines) as f64
+    }
+
+    fn observations(&self) -> f64 {
+        self.observations
+    }
+
     fn evidence(&self, rho: f64) -> Option<Evidence> {
         let (size, width) = (self.seen.rhs.len(), self.seen.width);
         let bent = size - self.lines;
@@ -505,62 +502,8 @@ impl SizeModel {
         })
     }
 
-    /// What a criterion of `n` rows resolves, `1/2n`.
-    fn resolution(&self) -> f64 {
-        0.5 / self.observations
-    }
-
-    /// The most by which rounding moves [`Evidence::penalized`] at `rho`.
     fn rounding(&self, rho: f64) -> f64 {
         (0.5 * (self.hidden - rho)).exp() + self.loose
-    }
-
-    /// The evidence at its least value over `ρ`, to within the resolution.
-    fn best_evidence(&self) -> Option<Evidence> {
-        self.search().map(|(points, best)| points[best])
-    }
-
-    /// The places [`Self::best_evidence`] looks at, and which of them is the best. The
-    /// monotone parts of the slope `½[λβ̂ᵀSβ̂/φ + tr((G + λS)⁻¹λS) − rank S]` bound
-    /// it on a cell from the cell's two ends, so a cell is dropped once it provably
-    /// holds nothing better and halved otherwise. The slope is at least `−½ rank S`,
-    /// so a cell narrower than twice the resolution over that rank is always dropped.
-    fn search(&self) -> Option<(Vec<Evidence>, usize)> {
-        let penalty_rank = (self.seen.rhs.len() - self.lines) as f64;
-        let slope = |lambda_at: &Evidence, curve_at: &Evidence, penalized: f64| {
-            0.5 * (lambda_at.rho.exp() * curve_at.roughness / curve_at.scale + penalized
-                - penalty_rank)
-        };
-        let mut points = vec![self.evidence(self.domain.0)?, self.evidence(self.domain.1)?];
-        let mut best = if points[1].value < points[0].value { 1 } else { 0 };
-        let mut cells = vec![(0, 1)];
-        while !cells.is_empty() {
-            let bar = points[best].value - self.resolution();
-            cells.retain(|&(left, right)| {
-                let (a, b) = (&points[left], &points[right]);
-                let width = b.rho - a.rho;
-                let least = (a.penalized - self.rounding(a.rho)).max(0.0);
-                let most = (b.penalized + self.rounding(b.rho)).min(penalty_rank);
-                let floor = (a.value + width * slope(a, b, least).min(0.0))
-                    .max(b.value - width * slope(b, a, most).max(0.0));
-                floor < bar
-            });
-            let middle = |&(left, right): &(usize, usize)| {
-                self.evidence(0.5 * (points[left].rho + points[right].rho))
-            };
-            let middles = cells.par_iter().map(middle).collect::<Option<Vec<Evidence>>>()?;
-            let mut halves = Vec::with_capacity(2 * cells.len());
-            for ((left, right), middle) in cells.into_iter().zip(middles) {
-                let at = points.len();
-                if middle.value < points[best].value {
-                    best = at;
-                }
-                points.push(middle);
-                halves.extend([(left, at), (at, right)]);
-            }
-            cells = halves;
-        }
-        Some((points, best))
     }
 }
 
@@ -597,12 +540,12 @@ mod tests {
     ) -> Option<usize> {
         let needed = needed_internal_knots(basis, values, limit, data).expect("a valid basis")?;
         let falls = |pair: &[ScoredSize]| {
-            pair[0].internal_knots < pair[1].internal_knots && pair[0].loss > pair[1].loss
+            pair[1].resolution.exceeds(&pair[0].resolution) && pair[0].loss > pair[1].loss
         };
         assert!(needed.sizes.windows(2).all(falls), "{needed:?}");
         let last = needed.sizes.last().expect("a chain has its first size");
         assert_eq!(last.loss, 0.0, "{needed:?}");
-        Some(last.internal_knots)
+        last.resolution.scalar()
     }
 
     /// Every kind of pair of ends.

@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A default cyclic smooth, thin plate, Duchon smooth or sphere finds its size without a refit at each
+  one.** Every larger size used to be a fit of its own, and the next one followed as long as the
+  criterion gained anything at all. The sizes are now scored from the fit in hand, as those of
+  B-splines were, and the model is refitted at the size that wins. A smooth whose ridge shapes the
+  curve too, such as the harmonic sphere, is still refitted at each size.
 - **A learned length scale can grow as long as the data want it.** The search for the length of a
   `matern()` smooth began at one of two short lengths and kept the limits that the smoothing
   strengths have there. At long lengths these limits are wrong, and the search stopped at them: on
