@@ -212,6 +212,22 @@ impl RowCoeffOperator {
         diag
     }
 
+    /// `X_c F` on `rows`, for every channel `c`.
+    fn projected_channels(
+        &self,
+        rows: std::ops::Range<usize>,
+        factor: &Array2<f64>,
+    ) -> Vec<Array2<f64>> {
+        self.channels
+            .iter()
+            .map(|ch| {
+                let start = self.block_offsets[ch.block];
+                let columns = factor.slice(s![start..start + self.block_widths[ch.block], ..]);
+                fast_ab(&ch.design.slice(s![rows.clone(), ..]), &columns)
+            })
+            .collect()
+    }
+
     pub(crate) fn projected_trace(&self, factor: &Array2<f64>) -> f64 {
         let grams = self.projected_pair_gram_table(factor);
         self.trace_from_pair_gram_table(grams.view())
@@ -261,15 +277,7 @@ impl RowCoeffOperator {
         let mut grams = Array2::<f64>::zeros((self.nrows, pair_count));
         let fill_chunk = |start: usize, mut out_chunk: ndarray::ArrayViewMut2<'_, f64>| {
             let end = (start + rows_per_chunk).min(self.nrows);
-            let rows = start..end;
-            let mut projected: Vec<Array2<f64>> = Vec::with_capacity(self.channels.len());
-            for ch in &self.channels {
-                let block_start = self.block_offsets[ch.block];
-                let width = self.block_widths[ch.block];
-                let design_chunk = ch.design.slice(s![rows.clone(), ..]);
-                let factor_block = factor.slice(s![block_start..block_start + width, ..]);
-                projected.push(fast_ab(&design_chunk, &factor_block));
-            }
+            let projected = self.projected_channels(start..end, factor);
             for (pair_idx, pair) in self.pair_coeffs.iter().enumerate() {
                 let u_a = &projected[pair.a];
                 let u_b = &projected[pair.b];
@@ -411,6 +419,44 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
             block += &contrib;
         }
         self.release_scratch(scratch);
+        out
+    }
+
+    /// All columns of `factor` share two products with each channel's design per row chunk.
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        assert_eq!(factor.nrows(), self.dim);
+        let columns = factor.ncols();
+        let mut out = Array2::<f64>::zeros((self.dim, columns));
+        let rows_per_chunk =
+            gamlss_projected_trace_chunk_rows(2 * columns, self.channels.len(), 0);
+        for start in (0..self.nrows).step_by(rows_per_chunk) {
+            let rows = start..(start + rows_per_chunk).min(self.nrows);
+            let projected = self.projected_channels(rows.clone(), factor);
+            let mut weighted =
+                vec![Array2::<f64>::zeros((rows.len(), columns)); self.channels.len()];
+            for pair in &self.pair_coeffs {
+                let coeff = pair.coeff.slice(s![rows.clone()]);
+                let both = [(pair.a, pair.b), (pair.b, pair.a)];
+                let orders = if pair.a == pair.b { &both[..1] } else { &both[..] };
+                for &(to, from) in orders {
+                    let from = projected[from].columns();
+                    for (image, from) in weighted[to].columns_mut().into_iter().zip(from) {
+                        ndarray::Zip::from(image)
+                            .and(from)
+                            .and(coeff)
+                            .for_each(|image, &from, &c| *image += c * from);
+                    }
+                }
+            }
+            for (ch, weighted) in self.channels.iter().zip(&weighted) {
+                let start = self.block_offsets[ch.block];
+                let mut block = out.slice_mut(s![start..start + self.block_widths[ch.block], ..]);
+                block += &gam_linalg::faer_ndarray::fast_atb(
+                    &ch.design.slice(s![rows.clone(), ..]),
+                    weighted,
+                );
+            }
+        }
         out
     }
 
@@ -1359,5 +1405,21 @@ mod to_dense_direct_1720_tests {
             max_abs <= 1e-9 * scale,
             "direct to_dense diverged from the basis-probe reference: max_abs={max_abs} scale={scale}"
         );
+    }
+
+    /// More rows than one chunk holds, so the shares of the chunks have to add up.
+    #[test]
+    fn the_product_with_a_matrix_is_the_product_with_each_column() {
+        let op = build_op(GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS + 57, 5, 4);
+        let factor = Array2::from_shape_fn((op.dim(), 3), |(i, j)| pseudo(i, j, 6));
+        let product = op.mul_mat(&factor);
+        assert_eq!(product.dim(), factor.dim());
+        for (image, column) in product.columns().into_iter().zip(factor.columns()) {
+            let expected = op.mul_vec(&column.to_owned());
+            let scale = expected.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
+            for (value, expected) in image.iter().zip(&expected) {
+                assert!((value - expected).abs() <= 1e-10 * scale, "{value} for {expected}");
+            }
+        }
     }
 }

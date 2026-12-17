@@ -1570,9 +1570,9 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     fn hessian_second_derivative_corrections_applied(
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-        x: &Array1<f64>,
-    ) -> Result<Vec<Option<Array1<f64>>>, String> {
-        self.0.hessian_second_derivative_corrections_applied(triples, x)
+        loads: &Array2<f64>,
+    ) -> Result<Vec<Option<Array2<f64>>>, String> {
+        self.0.hessian_second_derivative_corrections_applied(triples, loads)
     }
     fn hessian_second_derivative_correction_traces(
         &self,

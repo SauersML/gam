@@ -194,71 +194,96 @@ impl StationarityRemainder {
     }
 }
 
+/// `vectors` as the columns of one matrix with `dim` rows.
+fn as_columns<'v>(
+    dim: usize,
+    vectors: impl ExactSizeIterator<Item = &'v Array1<f64>>,
+) -> Array2<f64> {
+    let mut columns = Array2::<f64>::zeros((dim, vectors.len()));
+    for (mut column, vector) in columns.columns_mut().into_iter().zip(vectors) {
+        column.assign(vector);
+    }
+    columns
+}
+
 impl JointDerivProvider {
     /// The corrections `D_βH[u_kl] + D²_βH[v_l, v_k]` of
     /// [`HessianDerivativeProvider::hessian_second_derivative_correction_result`],
-    /// each applied to one vector `x`, from `1 + K` drifts instead of two per triple (`K` distinct `v_k`).
+    /// each applied to every load `x`, from `1 + K` drifts per load instead of two per triple
+    /// (`K` distinct `v_k`).
     ///
     /// `H` is the exact coefficient Hessian of one scalar objective
     /// (`ExactNewtonJointHessianWorkspace`), so `D_βH` and `D²_βH` are its third
     /// and fourth derivative tensors, symmetric in every slot:
     /// `D_βH[u]x = D_βH[x]u` and `D²_βH[v_l, v_k]x = D²_βH[x, v_k]v_l`. One drift
     /// `D_βH[x]` and one `D²_βH[x, v_k]` per distinct `v_k` then give every
-    /// triple, where the operator form costs a full row pass per triple for each
-    /// term. `None` when a drift is unavailable, so the caller forms the
-    /// operators exactly as before.
+    /// triple, each drift in one product with all the vectors it meets, where the
+    /// operator form costs a full row pass per triple for each term. `None` when a
+    /// drift is unavailable, so the caller forms the operators.
     fn symmetric_second_derivative_corrections_applied(
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-        x: &Array1<f64>,
-    ) -> Result<Option<Vec<Option<Array1<f64>>>>, CustomFamilyError> {
-        let Some(drift_at_x) = (self.compute_dh)(x)? else {
-            return Ok(None);
-        };
-        // Each triple's first response, by its index among the distinct ones.
-        let mut firsts: Vec<&Array1<f64>> = Vec::new();
-        let first_of: Vec<usize> = triples
-            .iter()
-            .map(|(v_k, _, _)| {
-                firsts.iter().position(|first| *first == v_k).unwrap_or_else(|| {
-                    firsts.push(v_k);
-                    firsts.len() - 1
-                })
-            })
-            .collect();
-        let second_drifts: Vec<Option<DriftDerivResult>> = match self.compute_d2h_many.as_ref() {
-            Some(many) => {
-                let pairs: Vec<(Array1<f64>, Array1<f64>)> =
-                    firsts.iter().map(|v_k| (x.clone(), (*v_k).clone())).collect();
-                many(&pairs)?
+        loads: &Array2<f64>,
+    ) -> Result<Option<Vec<Option<Array2<f64>>>>, CustomFamilyError> {
+        // The triples that share each distinct first response.
+        let mut firsts: Vec<(&Array1<f64>, Vec<usize>)> = Vec::new();
+        for (index, (v_k, _, _)) in triples.iter().enumerate() {
+            match firsts.iter_mut().find(|(first, _)| *first == v_k) {
+                Some((_, sharing)) => sharing.push(index),
+                None => firsts.push((v_k, vec![index])),
             }
-            None => {
-                use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-                firsts
-                    .par_iter()
-                    .map(|v_k| gam_problem::with_nested_parallel(|| (self.compute_d2h)(x, v_k)))
-                    .collect::<Result<_, CustomFamilyError>>()?
-            }
-        };
-        if second_drifts.len() != firsts.len() {
-            return Err(CustomFamilyError::trial_point(format!(
-                "second-derivative drifts: {} returned for {} directions",
-                second_drifts.len(),
-                firsts.len()
-            )));
         }
-        let Some(second_drifts) = second_drifts.into_iter().collect::<Option<Vec<_>>>() else {
-            return Ok(None);
-        };
-        Ok(Some(
-            triples
-                .iter()
-                .zip(&first_of)
-                .map(|((_, v_l, u_kl), &first)| {
-                    Some(drift_at_x.apply(u_kl) + second_drifts[first].apply(v_l))
-                })
-                .collect(),
-        ))
+        let dim = loads.nrows();
+        let second_modes = as_columns(dim, triples.iter().map(|(_, _, u_kl)| u_kl));
+        let seconds: Vec<Array2<f64>> = firsts
+            .iter()
+            .map(|(_, sharing)| as_columns(dim, sharing.iter().map(|&index| &triples[index].1)))
+            .collect();
+        let mut applied = vec![Array2::<f64>::zeros(loads.raw_dim()); triples.len()];
+        for (column, load) in loads.columns().into_iter().enumerate() {
+            let x = load.to_owned();
+            let Some(drift_at_x) = (self.compute_dh)(&x)? else {
+                return Ok(None);
+            };
+            let second_drifts: Vec<Option<DriftDerivResult>> = match self.compute_d2h_many.as_ref() {
+                Some(many) => {
+                    let pairs: Vec<(Array1<f64>, Array1<f64>)> =
+                        firsts.iter().map(|(v_k, _)| (x.clone(), (*v_k).clone())).collect();
+                    many(&pairs)?
+                }
+                None => {
+                    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+                    firsts
+                        .par_iter()
+                        .map(|(v_k, _)| {
+                            gam_problem::with_nested_parallel(|| (self.compute_d2h)(&x, v_k))
+                        })
+                        .collect::<Result<_, CustomFamilyError>>()?
+                }
+            };
+            if second_drifts.len() != firsts.len() {
+                return Err(CustomFamilyError::trial_point(format!(
+                    "second-derivative drifts: {} returned for {} directions",
+                    second_drifts.len(),
+                    firsts.len()
+                )));
+            }
+            let Some(second_drifts) = second_drifts.into_iter().collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
+            let along_modes = drift_at_x.apply_to_columns(&second_modes);
+            for (image, share) in applied.iter_mut().zip(along_modes.columns()) {
+                image.column_mut(column).assign(&share);
+            }
+            for ((drift, (_, sharing)), seconds) in second_drifts.iter().zip(&firsts).zip(&seconds) {
+                let along_seconds = drift.apply_to_columns(seconds);
+                for (&index, share) in sharing.iter().zip(along_seconds.columns()) {
+                    let mut image = applied[index].column_mut(column);
+                    image += &share;
+                }
+            }
+        }
+        Ok(Some(applied.into_iter().map(Some).collect()))
     }
 }
 
@@ -380,19 +405,17 @@ impl HessianDerivativeProvider for JointDerivProvider {
     fn hessian_second_derivative_corrections_applied(
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-        x: &Array1<f64>,
-    ) -> Result<Vec<Option<Array1<f64>>>, String> {
+        loads: &Array2<f64>,
+    ) -> Result<Vec<Option<Array2<f64>>>, String> {
         // The derivatives of a curvature that is no objective's Hessian are not symmetric.
-        if self.stationarity.is_some() {
-            return formed_second_derivative_corrections_applied(self, triples, x);
-        }
-        match self
-            .symmetric_second_derivative_corrections_applied(triples, x)
-            .map_err(|error| error.to_string())?
+        if self.stationarity.is_none()
+            && let Some(applied) = self
+                .symmetric_second_derivative_corrections_applied(triples, loads)
+                .map_err(|error| error.to_string())?
         {
-            Some(applied) => Ok(applied),
-            None => formed_second_derivative_corrections_applied(self, triples, x),
+            return Ok(applied);
         }
+        formed_second_derivative_corrections_applied(self, triples, loads)
     }
 
     fn hessian_second_derivative_correction_traces(
@@ -581,16 +604,16 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
     fn hessian_second_derivative_corrections_applied(
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-        x: &Array1<f64>,
-    ) -> Result<Vec<Option<Array1<f64>>>, String> {
+        loads: &Array2<f64>,
+    ) -> Result<Vec<Option<Array2<f64>>>, String> {
         let inner = self
             .inner
-            .hessian_second_derivative_corrections_applied(triples, x)?;
+            .hessian_second_derivative_corrections_applied(triples, loads)?;
         Ok(inner
             .into_iter()
             .zip(self.jeffreys.second_order(triples)?)
             .map(|(inner, drift)| {
-                let applied = drift.dot(x);
+                let applied = gam_linalg::faer_ndarray::fast_ab(&drift, loads);
                 Some(match inner {
                     Some(inner) => inner + &applied,
                     None => applied,
@@ -928,11 +951,11 @@ mod jeffreys_drift_composition_tests {
             .expect("the composed correction evaluates")
             .expect("the drift contributes");
         assert_eq!(correction, expected);
-        let x = array![0.5, -2.0];
+        let loads = array![[0.5, 1.0], [-2.0, 0.25]];
         let applied = provider
-            .hessian_second_derivative_corrections_applied(&[(v_k, v_l, u_kl)], &x)
+            .hessian_second_derivative_corrections_applied(&[(v_k, v_l, u_kl)], &loads)
             .expect("the applied correction evaluates");
-        assert_eq!(applied, vec![Some(expected.dot(&x))]);
+        assert_eq!(applied, vec![Some(expected.dot(&loads))]);
     }
 
     /// gam#2894: a criterion priced on the complete Jeffreys curvature adds the completion's drift
@@ -1060,7 +1083,7 @@ mod jeffreys_drift_composition_tests {
 #[cfg(test)]
 mod applied_second_corrections_tests {
     //! #4564: the cone term's outer Hessian reads each pair's second-order
-    //! correction only against one vector, and the joint providers form those
+    //! correction only against a few loads `x`, and the joint providers form those
     //! products from `D_βH[x]` and one `D²_βH[x, v_k]` per direction by the
     //! symmetry of an exact Hessian's derivatives. Here `H` is the Hessian of
     //! `f(β) = Σ_i w_i·g(a_iᵀβ)` with `g''' = sinh`, `g'''' = cosh`, so
@@ -1144,26 +1167,30 @@ mod applied_second_corrections_tests {
                 ));
             }
         }
-        let x = vector(999);
+        let loads = as_columns(P, [vector(999), vector(998)].iter());
 
         let (formed_first, formed_second) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let formed = formed_second_derivative_corrections_applied(
             &provider(Arc::clone(&formed_first), Arc::clone(&formed_second)),
             &triples,
-            &x,
+            &loads,
         )
         .expect("formed corrections");
-        // Premise: the formed route prices two drifts per triple.
+        // The formed route prices two drifts per triple, however many loads there are.
         assert_eq!(formed_first.load(Ordering::Relaxed), triples.len());
         assert_eq!(formed_second.load(Ordering::Relaxed), triples.len());
 
         let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let applied = provider(Arc::clone(&first), Arc::clone(&second))
-            .hessian_second_derivative_corrections_applied(&triples, &x)
+            .hessian_second_derivative_corrections_applied(&triples, &loads)
             .expect("applied corrections");
-        assert_eq!(first.load(Ordering::Relaxed), 1, "one D_βH[x]");
-        assert_eq!(second.load(Ordering::Relaxed), directions, "one D²_βH[x, v_k] per direction");
+        assert_eq!(first.load(Ordering::Relaxed), loads.ncols(), "one D_βH[x] per load");
+        assert_eq!(
+            second.load(Ordering::Relaxed),
+            loads.ncols() * directions,
+            "one D²_βH[x, v_k] per load and direction"
+        );
 
         // Both routes sum the same products of exact inputs in different orders: each entry is
         // a dot product over P of row sums over ROWS of products of `a_iᵀ·` (2P operations each),
@@ -1175,12 +1202,16 @@ mod applied_second_corrections_tests {
         let abs_a = a.mapv(f64::abs);
         let growth = 2.0 * gam_linalg::roundoff::accumulation_growth(ROWS + 3 * P + 8);
         assert_eq!(applied.len(), formed.len());
-        for (index, ((fast, slow), (v_k, v_l, u_kl))) in
-            applied.iter().zip(&formed).zip(&triples).enumerate()
-        {
-            let (fast, slow) = (fast.as_ref().expect("fast"), slow.as_ref().expect("formed"));
+        let compared = applied.iter().zip(&formed).zip(&triples).enumerate().flat_map(
+            |(index, ((fast, slow), triple))| {
+                let (fast, slow) = (fast.as_ref().expect("fast"), slow.as_ref().expect("formed"));
+                let columns = fast.columns().into_iter().zip(slow.columns()).zip(loads.columns());
+                columns.map(move |((fast, slow), x)| (index, fast, slow, x, triple))
+            },
+        );
+        for (index, fast, slow, x, (v_k, v_l, u_kl)) in compared {
             let reach = |v: &Array1<f64>| abs_a.dot(&v.mapv(f64::abs));
-            let (ru, rk, rl, rx) = (reach(u_kl), reach(v_k), reach(v_l), reach(&x));
+            let (ru, rk, rl, rx) = (reach(u_kl), reach(v_k), reach(v_l), reach(&x.to_owned()));
             let weights = Array1::from_shape_fn(ROWS, |i| {
                 w[i].abs() * rx[i] * (t[i].sinh().abs() * ru[i] + t[i].cosh() * rk[i] * rl[i])
             });
