@@ -238,6 +238,13 @@ mod tests {
                 edf(&large),
                 edf(&plain)
             );
+            let criterion = |fit: &UnifiedFitResult| fit.reml_score().expect("the criterion");
+            assert!(
+                (criterion(&large) - criterion(&plain)).abs() < 1e-6,
+                "slope {slope}: criterion {} in large units, {} in plain ones",
+                criterion(&large),
+                criterion(&plain)
+            );
             let error = |fit: &UnifiedFitResult| {
                 fit.beta_standard_errors_corrected().expect("corrected standard errors")[1]
             };
