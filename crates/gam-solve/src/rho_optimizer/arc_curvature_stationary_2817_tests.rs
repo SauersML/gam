@@ -1574,6 +1574,38 @@ fn a_crawl_the_evaluations_band_resolves_is_never_stalled_3018() {
     assert!(stopped.is_some_and(|exit| !exit.claim.converged()));
 }
 
+/// Steps kept short of the full one go on while they earn their share of what it promises, even
+/// where the criterion resolves none of them alone.
+///
+/// Every value is known to `1e-3`, so a difference of two to `2e-3`. At a slope of `0.1` and a
+/// curvature of one the full step promises `5e-3`. Steps of `1e-3` are a fifth of that, and three
+/// of them together are resolved: the run used to stop at the second, as stuck. The control buys
+/// `4e-4` a step, less than a tenth of the promise, and stops there.
+#[test]
+fn steps_that_earn_their_share_of_the_full_step_are_not_a_stall() {
+    let charge = crate::estimate::outer_eval_capture::InnerResidualCharge {
+        energy: 1.0e-3,
+        source: crate::estimate::outer_eval_capture::InnerResidualSource::InnerGradient,
+    };
+    let descent = |step: f64| -> Vec<(f64, Array1<f64>)> {
+        (0..4 * SECOND_STALL_2817)
+            .map(|index| (COST_2817 - step * index as f64, array![0.1]))
+            .collect()
+    };
+    let (earning, _) = drive_arc_crawl_3018(descent(1.0e-3), Some(charge));
+    assert_eq!(earning.len(), 4 * SECOND_STALL_2817, "{earning:?}");
+    assert!(earning.iter().all(|outcome| outcome.is_ok()), "{earning:?}");
+
+    let (idle, stopped) = drive_arc_crawl_3018(descent(4.0e-4), Some(charge));
+    assert_eq!(idle.len(), SECOND_STALL_2817, "{idle:?}");
+    assert_eq!(
+        idle.last().expect("ran").clone().err().as_deref(),
+        Some(ARC_UNPROGRESSING_STALL_SENTINEL),
+        "{idle:?}"
+    );
+    assert!(stopped.is_some_and(|exit| !exit.claim.converged()));
+}
+
 /// gam#3287: an evaluation that publishes no band carries the error its value's
 /// own arithmetic gives it, `γ₁|V| ≈ 1.1e-13` at `|V| = 1e3`, not the criterion's
 /// resolution. Charging `τ` to every unbanded value read a search still

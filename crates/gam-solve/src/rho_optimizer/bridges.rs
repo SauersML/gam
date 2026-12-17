@@ -177,6 +177,19 @@ pub(crate) const ARC_CURVATURE_STATIONARY_SENTINEL: &str = "OUTER_ARC_CURVATURE_
 /// [`OuterOperatorBridge::unprogressing_stop`] instead.
 pub(crate) const ARC_UNPROGRESSING_STALL_SENTINEL: &str = "OUTER_ARC_UNPROGRESSING_STALL";
 
+/// What the certificate's own test, applied to a point ARC has just accepted, says about going on.
+enum StationaryTest {
+    /// The certificate accepts the point, so the run stops there.
+    Stop(ObjectiveEvalError),
+    /// It refuses the point for the decrease the full Newton step still promises, which is more
+    /// than the criterion's resolution.
+    Promises(f64),
+}
+
+/// The least share of the full step's promise a stalled step has to buy for the search to go on:
+/// the share of its own model's promise at which ARC accepts a step at all.
+const LEAST_SHARE_OF_A_PROMISE: f64 = 0.1;
+
 /// Verdict produced by folding one accepted outer iterate into
 /// [`CostStallGuard::observe`].
 #[derive(Debug)]
@@ -1858,7 +1871,7 @@ impl OuterSecondOrderBridge<'_> {
         // stops the run the first time it certifies. The curvature-resolvability
         // rung is held until the criterion stops moving at that rung's own
         // resolution `τ`: this step did not resolvably buy more than `τ`.
-        let verdict = self.curvature_stationary_exit(
+        let promised = match self.curvature_stationary_exit(
             x,
             cost,
             gradient,
@@ -1867,14 +1880,25 @@ impl OuterSecondOrderBridge<'_> {
             evidence.as_ref(),
             step_decrease,
             step_resolution,
-        );
-        if verdict.is_some() {
-            return verdict;
-        }
+        ) {
+            Some(StationaryTest::Stop(stop)) => return Some(stop),
+            Some(StationaryTest::Promises(decrease)) => Some(decrease),
+            None => None,
+        };
         // Neither test accepted the point, so continuing needs evidence that
         // continuing buys something. Without it the run stops at its incumbent
         // rather than spending stalls until an iteration count runs out (#2817).
-        if stalled && let Some(stop) = self.unprogressing_stall_exit() {
+        //
+        // A stall judges one step, and the cubic term may have kept that step short of the
+        // full one. Where the full step promises more than the criterion's resolution, a
+        // step that bought its share of the promise is such evidence: a few of them
+        // together are resolved, though none is alone.
+        let short_of_the_full_step =
+            promised.is_some_and(|promised| step_decrease >= LEAST_SHARE_OF_A_PROMISE * promised);
+        if stalled
+            && !short_of_the_full_step
+            && let Some(stop) = self.unprogressing_stall_exit()
+        {
             return Some(stop);
         }
         // #2349: a stuck search goes on with cold inner solves, as on the
@@ -1980,7 +2004,7 @@ impl OuterSecondOrderBridge<'_> {
         evidence: Option<&crate::estimate::outer_eval_capture::CertificateEvidence>,
         step_decrease: f64,
         step_resolution: f64,
-    ) -> Option<ObjectiveEvalError> {
+    ) -> Option<StationaryTest> {
         let tau_stat = self.curvature_stationary_resolution?;
         // The resolution at this point's own value (#3286): at a route that
         // declares no size, its arithmetic resolution, never zero.
@@ -2045,7 +2069,12 @@ impl OuterSecondOrderBridge<'_> {
                          refuses |Pg|={projected_norm:.3e} against bound {bound:.3e}, as the \
                          certificate would (#2954)"
                     );
-                    return None;
+                    return match verdict {
+                        opt::DecrementVerdict::DecrementAboveTolerance(evidence) => {
+                            Some(StationaryTest::Promises(0.5 * evidence.lambda_sq))
+                        }
+                        _ => None,
+                    };
                 }
                 format!("Newton-decrement verdict {verdict:?} (bound {bound:.3e})")
             }
@@ -2064,8 +2093,11 @@ impl OuterSecondOrderBridge<'_> {
                     &projected,
                     super::run::criterion_curvature_resolution(resolution),
                 )?;
-                if !decrement.is_finite() || decrement > resolution {
+                if !decrement.is_finite() {
                     return None;
+                }
+                if decrement > resolution {
+                    return Some(StationaryTest::Promises(decrement));
                 }
                 format!(
                     "Newton ½gᵀH⁻¹g={decrement:.3e} ≤ criterion resolution τ={resolution:.3e} \
@@ -2104,9 +2136,9 @@ impl OuterSecondOrderBridge<'_> {
                 wall_refusals: guard.wall_refusals(),
             });
         }
-        Some(ObjectiveEvalError::fatal(
+        Some(StationaryTest::Stop(ObjectiveEvalError::fatal(
             ARC_CURVATURE_STATIONARY_SENTINEL.to_string(),
-        ))
+        )))
     }
 
     /// The terminal certificate's adjudication of a strict-saddle verdict, run
