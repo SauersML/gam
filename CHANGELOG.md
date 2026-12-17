@@ -83,7 +83,7 @@ posterior diagnostic.
 - With few events, `predict` returns the posterior mean it promises, and its predictions add up to the right number of events. In 69 simulated smooth fits with at most 5 events it was off from the exact posterior mean by more than 20% in 44 fits before and in 6 now; the median difference fell from 26% to 0.4%.
 - The limits of that: predictions do not come closer to the true risk of a single person. With 1 to 5 events a single fit can still differ from the exact posterior mean by up to a factor of 4. At five expected events the 95% intervals cover the true risk in 90% of the rows, before in 93%.
 - Under a curved link, predictions and their intervals use the spread that the posterior itself has. The curvature at the fitted coefficients gives a far wider one where the data say little, as for a group without events. `Model.design_matrix` returns these covariances; those of the summary have not changed.
-- Under a log link, a row that the data hardly determine has no posterior mean. `predict` gives NaN for it and warns; `mean_plugin` is still there ([#4648](https://github.com/SauersML/gam/issues/4648)).
+- Under a log link, a row whose variance is too large for a number has no posterior mean. `predict` gives NaN for it and warns; `mean_plugin` is still there ([#4648](https://github.com/SauersML/gam/issues/4648)).
 - Transformation-normal models predict the posterior mean, and place their knots at quantiles of the response.
 - A learned link never falls. It is fitted together with the coefficients.
 - Survival, marginal-slope, location-scale and multinomial fits have one solver instead of two. Where the coefficients have several optima it takes the lowest one, so coefficients and smoothing can differ from 0.1.277.

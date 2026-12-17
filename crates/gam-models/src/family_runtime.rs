@@ -73,6 +73,12 @@ impl ResolvedFamilyStrategy {
             && !matches!(self.spec.response, ResponseFamily::Binomial)
     }
 
+    /// Whether the variance of the mean over `N(eta, se_eta²)` is not a finite number. Only the
+    /// exponential of a normal gets there, whose variance grows as `e^{2(eta + se_eta²)}`.
+    pub fn variance_overflows(&self, eta: f64, se_eta: f64) -> bool {
+        self.has_lognormal_mean() && !lognormal_meanvariance(eta, se_eta).1.is_finite()
+    }
+
     pub fn posterior_mean(
         &self,
         quadctx: &QuadratureContext,
