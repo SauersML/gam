@@ -2255,6 +2255,12 @@ pub struct FitArtifacts {
     /// [`CoefficientModeSelection::NotRecorded`], which claims nothing.
     #[serde(default)]
     pub coefficient_mode_selection: CoefficientModeSelection,
+    /// `tr(G·C)`, with `C` the first-order smoothing correction, where the criterion reads another
+    /// likelihood curvature `G` than `H − S(λ)`
+    /// (`CustomFamily::criterion_curvature_family`, gam#2748). The corrected degrees of freedom
+    /// need a `G` that is never negative, and the observed curvature of a learned link can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion_correction_trace: Option<f64>,
     /// The working linear model a standard fit's score tests read
     /// (`gam_terms::inference::smooth_score_test`), in the frame of `beta`: a
     /// saved fit keeps no rows to rebuild it from. `None` for a family that
@@ -2409,6 +2415,7 @@ impl std::fmt::Debug for FitArtifacts {
                 &self.coefficient_mode_selection,
             )
             .field("jeffreys_arming_evidence", &self.jeffreys_arming_evidence)
+            .field("criterion_correction_trace", &self.criterion_correction_trace)
             .field(
                 "improper_penalty_null_posterior",
                 &self.improper_penalty_null_posterior,
@@ -2650,9 +2657,9 @@ pub struct FitInference {
     ///
     /// A blockwise custom-family fit publishes its likelihood curvature `H − S(λ)` here, the
     /// observed information of an arbitrary likelihood, which is PSD only at a likelihood
-    /// maximum. Such a fit has no scalar covariance scale, so the corrected-EDF correction
-    /// never reads it; the smooth score test refuses a term whose score covariance it leaves
-    /// indefinite.
+    /// maximum. The smooth score test refuses a term whose score covariance it leaves indefinite.
+    /// The corrected-EDF correction of a fit whose criterion reads another curvature takes that
+    /// one ([`FitArtifacts::criterion_correction_trace`]).
     pub weighted_gram: Option<Array2<f64>>,
     /// The penalized Hessian's identified coefficient subspace at the fitted
     /// smoothing parameters (#2901 V22): its rank, the directions no observation
