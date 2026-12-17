@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A default cyclic smooth, thin plate, Duchon smooth or sphere finds its size without a refit at each
+  one.** Every larger size used to be a fit of its own, and the next one followed as long as the
+  criterion gained anything at all. The sizes are now scored from the fit in hand, as those of
+  B-splines were, and the model is refitted at the size that wins. A smooth whose ridge shapes the
+  curve too, such as the harmonic sphere, is still refitted at each size.
 - **A convex smooth with many functions is no longer refused at the start.** `s(x, k=40,
   shape=convex)` failed on 4 of 20 simulated samples of 400 rows with "EP stopped contracting after 3
   sweeps". The iteration behind the evidence of a constrained fit had tried a shortcut, found no way
