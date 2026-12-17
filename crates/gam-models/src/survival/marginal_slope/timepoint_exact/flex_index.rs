@@ -278,15 +278,15 @@ impl FlexIndex<'_> {
         Ok([log_tail, by_a, by_aa, by_b])
     }
 
-    /// `T`'s derivatives over `T` ([`Self::log_tail`]) at the fixed intercept `a`, in the
-    /// coefficients of the score warp, then of the link deviation.
+    /// `T`'s derivatives over `T` at the fixed intercept `a`, in the coefficients of the score warp,
+    /// then of the link deviation. `log_tail` is `ln T` there ([`Self::log_tail`]).
     pub(crate) fn log_tail_by_coefficients(
         &self,
         law: CalibrationLaw<'_>,
         a: f64,
         sign: f64,
+        log_tail: f64,
     ) -> Result<Array1<f64>, String> {
-        let [log_tail, ..] = self.log_tail(law, a, sign)?;
         let width = |deviation: Option<Deviation<'_>>| deviation.map_or(0, |(d, _)| d.basis_dim());
         let mut sums = Array1::zeros(width(self.warp) + width(self.link));
         self.for_each_piece(law, a, sign, |piece| {

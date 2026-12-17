@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A marginal-slope model with a score warp or link deviation predicts every row.** Under a normal
+  latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
+  its uncertainty was refused. Such rows are now computed like all others.
+
 - **A default `s(x)` starts with at most 11 functions, however many rows there are.** Its first size
   grew with the cube root of the rows, to 61 functions at 200,000, and a model with 20 smooths was
   fitted with 1,201 columns although most curves need far fewer. Every larger size is still compared

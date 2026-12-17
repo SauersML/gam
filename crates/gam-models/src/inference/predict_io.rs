@@ -1444,8 +1444,7 @@ impl BernoulliMarginalSlopePredictor {
         Ok(grid.as_ref().map(AnchorGridOwned::from_grid))
     }
 
-    /// What a score warp or a link deviation reads of the rows of `input`: their scores and, under
-    /// a local latent law, their conditioning.
+    /// What a score warp or a link deviation reads of the rows of `input`.
     pub(crate) fn flexible_rows(&self, input: &PredictInput) -> Result<FlexibleRows, EstimationError> {
         let score = self.prediction_latent_z(input)?;
         let laws = (0..score.len())
