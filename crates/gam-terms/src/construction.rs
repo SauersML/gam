@@ -465,7 +465,12 @@ impl CanonicalPenalty {
 
     /// A full-width penalty from a `rank x p` root, without its eigenvalues.
     pub fn from_dense_root(root: Array2<f64>, p: usize) -> Self {
-        Self::from_block_root(root, 0..p, p, 0, Vec::new())
+        Self::from_root_on(root, 0..p, p)
+    }
+
+    /// [`Self::from_dense_root`] of a root on the columns `col_range` of `p`.
+    pub fn from_root_on(root: Array2<f64>, col_range: std::ops::Range<usize>, p: usize) -> Self {
+        Self::from_block_root(root, col_range, p, 0, Vec::new())
     }
 
     /// Embed the block-local root into a full-width `rank × total_dim` matrix.
@@ -2355,7 +2360,7 @@ mod tests {
     /// A penalty whose `rank × (end - start)` root acts on columns `start..end`.
     fn block_penalty(root: Array2<f64>, start: usize, p: usize) -> CanonicalPenalty {
         let columns = start..start + root.ncols();
-        CanonicalPenalty::from_block_root(root, columns, p, 0, Vec::new())
+        CanonicalPenalty::from_root_on(root, columns, p)
     }
 
     fn difference_root(block_dim: usize, stencil: &[f64]) -> Array2<f64> {

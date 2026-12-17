@@ -355,6 +355,36 @@ impl PenaltyUnitSpectra {
     }
 }
 
+/// Where the rank of a sum of penalties on the same columns is read.
+#[derive(Clone, Copy)]
+enum RankRule<'a> {
+    /// On the balanced sum, as the reparameterization's split reads it, once for all λ if there
+    /// are spectra to keep it in.
+    Balanced(Option<&'a PenaltyUnitSpectra>),
+    /// On the roots: one penalty has as many directions as its root has rows, and a sum at least
+    /// as many as each of its penalties.
+    Roots,
+}
+
+impl RankRule<'_> {
+    fn rank(
+        self,
+        scope: RankScope,
+        penalties: &[gam_terms::construction::CanonicalPenalty],
+        active: Vec<usize>,
+        balanced: impl FnOnce() -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        match self {
+            Self::Balanced(Some(spectra)) => spectra.structural_rank(scope, active, balanced),
+            Self::Balanced(None) => balanced(),
+            Self::Roots => {
+                let most = active.iter().map(|&k| penalties[k].root.nrows()).max().unwrap_or(0);
+                Ok(if active.len() > 1 { balanced()?.max(most) } else { most })
+            }
+        }
+    }
+}
+
 /// Result of a penalty pseudo-logdet computation.
 ///
 /// Holds the eigendecomposition and precomputed W-factor so that derivative
@@ -460,7 +490,17 @@ impl PenaltyPseudologdet {
         lambdas: &[f64],
         p_total: usize,
     ) -> Result<Self, String> {
-        Self::from_penalties_with_spectra(penalties, lambdas, p_total, None)
+        Self::from_penalties_at_rank(penalties, lambdas, p_total, RankRule::Balanced(None))
+    }
+
+    /// [`Self::from_penalties`] of penalties whose objective is read off their roots: the rank is
+    /// that of the roots, so no direction the objective charges is missing here.
+    pub fn from_penalty_roots(
+        penalties: &[gam_terms::construction::CanonicalPenalty],
+        lambdas: &[f64],
+        p_total: usize,
+    ) -> Result<Self, String> {
+        Self::from_penalties_at_rank(penalties, lambdas, p_total, RankRule::Roots)
     }
 
     /// [`Self::from_penalties`] over the penalty list `spectra` was built
@@ -472,14 +512,15 @@ impl PenaltyPseudologdet {
         lambdas: &[f64],
         p_total: usize,
     ) -> Result<Self, String> {
-        Self::from_penalties_with_spectra(&spectra.penalties, lambdas, p_total, Some(spectra))
+        let rank = RankRule::Balanced(Some(spectra));
+        Self::from_penalties_at_rank(&spectra.penalties, lambdas, p_total, rank)
     }
 
-    fn from_penalties_with_spectra(
+    fn from_penalties_at_rank(
         penalties: &[gam_terms::construction::CanonicalPenalty],
         lambdas: &[f64],
         p_total: usize,
-        spectra: Option<&PenaltyUnitSpectra>,
+        rank: RankRule<'_>,
     ) -> Result<Self, String> {
         if penalties.is_empty() {
             return Ok(Self {
@@ -498,7 +539,7 @@ impl PenaltyPseudologdet {
 
         if disjoint {
             // Block-factored path: assemble and eigendecompose per-block.
-            Self::from_penalties_block_factored(penalties, lambdas, p_total, spectra)
+            Self::from_penalties_block_factored(penalties, lambdas, p_total, rank)
         } else {
             // Fallback: assemble full p×p combined penalty.
             let mut s_total = Array2::<f64>::zeros((p_total, p_total));
@@ -509,14 +550,12 @@ impl PenaltyPseudologdet {
             }
             let compute_rank =
                 || structural_rank_from_canonical_penalties(penalties, lambdas, p_total);
-            let structural_rank = match spectra {
-                Some(spectra) => spectra.structural_rank(
-                    RankScope::Whole,
-                    active_components(0..penalties.len(), lambdas),
-                    compute_rank,
-                )?,
-                None => compute_rank()?,
-            };
+            let structural_rank = rank.rank(
+                RankScope::Whole,
+                penalties,
+                active_components(0..penalties.len(), lambdas),
+                compute_rank,
+            )?;
             // #2299/#2316-adjacent: the hinted split must see the spectrum at
             // ROOT scale (stacked scaled square roots), not the assembled
             // matrix's squared conditioning — see
@@ -548,7 +587,7 @@ impl PenaltyPseudologdet {
         penalties: &[gam_terms::construction::CanonicalPenalty],
         lambdas: &[f64],
         p_total: usize,
-        spectra: Option<&PenaltyUnitSpectra>,
+        rank: RankRule<'_>,
     ) -> Result<Self, String> {
         use ndarray::s;
 
@@ -627,17 +666,15 @@ impl PenaltyPseudologdet {
                     bd.end - bd.start,
                 )
             };
-            let structural_rank = match spectra {
-                Some(spectra) => spectra.structural_rank(
-                    RankScope::Block {
-                        start: bd.start,
-                        end: bd.end,
-                    },
-                    active_components(bd.parts.iter().map(|&(k, _)| k), lambdas),
-                    compute_rank,
-                )?,
-                None => compute_rank()?,
-            };
+            let structural_rank = rank.rank(
+                RankScope::Block {
+                    start: bd.start,
+                    end: bd.end,
+                },
+                penalties,
+                active_components(bd.parts.iter().map(|&(k, _)| k), lambdas),
+                compute_rank,
+            )?;
             // Root-scale spectrum for the hinted split (see
             // `eigensystem_from_scaled_roots`): the assembled block's eigh
             // cannot resolve a structurally-positive mode once the block's λ
@@ -829,10 +866,7 @@ impl PenaltyPseudologdet {
         // unit penalty, and a barely-penalized real mode keeps its coercivity.
         // This mirrors `from_penalties_block_factored` (which already thresholds
         // block-local from `CanonicalPenalty` col-ranges); here we recover the
-        // same block structure from the dense components' union support, so the
-        // custom-family/multinomial value (joint_newton) and gradient
-        // (`rho_derivatives` via `compute_block_penalty_logdet_derivs`) paths —
-        // both routed through `from_components` — agree by construction.
+        // same block structure from the dense components' union support.
         //
         // The per-block factorization keeps the COMPONENTS, not just the
         // block's assembled slice: `log|S_λ|₊` is summed over blocks, so a
@@ -1720,6 +1754,21 @@ impl PenaltyPseudologdet {
         };
 
         Self::rho_derivatives_from_reduced(&y_k, lambdas)
+    }
+
+    /// `log|S|₊` with its derivatives in the log strengths of the penalties it was built from.
+    pub fn log_strength_derivatives(
+        &self,
+        penalties: &[gam_terms::construction::CanonicalPenalty],
+        lambdas: &[f64],
+    ) -> super::reml_outer_engine::PenaltyLogdetDerivs {
+        let (first, second) = self.rho_derivatives_from_penalties(penalties, lambdas);
+        super::reml_outer_engine::PenaltyLogdetDerivs {
+            value: self.value,
+            value_error: self.value_error,
+            first,
+            second: Some(second),
+        }
     }
 
     /// Block-local variant of `rho_derivatives()` that consumes canonical
