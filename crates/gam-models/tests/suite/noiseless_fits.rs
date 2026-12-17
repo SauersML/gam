@@ -170,3 +170,37 @@ fn a_curve_against_its_fixed_ends_does_not_grow_the_basis_for_ever() {
     let half = relative_error(&half, &headers, &rows).expect("a fit of half the size");
     assert!(error <= 1.0e-3 && half > 1.0e-3, "{columns} columns miss {error:e}, half {half:e}");
 }
+
+/// A line is best fitted with a kernel as long as the search allows, far from the length it starts
+/// at. The weakest smoothing that the data still decide moves by several e-folds on the way. The
+/// search stopped where that limit had been at its start, at a length of 5 and a criterion 11 to 140
+/// above the ones of longer kernels.
+#[test]
+fn a_learned_length_scale_is_no_worse_than_a_given_one() {
+    let mut failures = Vec::new();
+    for noise in [0.0, 1.0e-3, 1.0e-2, 1.0e-1] {
+        let rows: Vec<Vec<f64>> = (0..200)
+            .map(|i| {
+                let x = 2.0 * f64::from(i) / 199.0;
+                vec![x, 0.5 + 1.25 * x + noise * (f64::from(i * 7919 % 101) / 50.0 - 1.0)]
+            })
+            .collect();
+        let criterion = |formula: &str| {
+            let (result, _) = fit_of(formula, &["x", "y"], &rows)?;
+            Ok::<f64, String>(result.fit.reml_score().expect("a criterion"))
+        };
+        let given = [1.0, 3.0, 5.0, 7.0, 10.0, 20.0, 40.0, 80.0, 160.0].map(|length: f64| {
+            let value = criterion(&format!("y ~ matern(x, length_scale={length})"));
+            println!("noise {noise}, length {length}: {value:?}");
+            value.unwrap_or(f64::INFINITY)
+        });
+        let best = given.into_iter().fold(f64::INFINITY, f64::min);
+        match criterion("y ~ matern(x)") {
+            // Half a unit is a likelihood ratio that no data tell apart.
+            Ok(learned) if learned <= best + 0.5 => println!("noise {noise}, learned: {learned}"),
+            Ok(learned) => failures.push(format!("noise {noise}: learned {learned}, given {best}")),
+            Err(refusal) => failures.push(format!("noise {noise}: {refusal}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
