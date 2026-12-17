@@ -69,7 +69,7 @@ def build_info() -> dict[str, Any]:
     return extension_status()
 
 
-_PUBLIC_CLASSES: dict[str, Callable[[Any], LoadedModel]] = {
+_PUBLIC_CLASSES: dict[str, Callable[[Any], Any]] = {
     "_FittedModel": Model,
     "_MultinomialModel": MultinomialModel,
     "_ResponseGeometryModel": ResponseGeometryModel,
@@ -77,8 +77,8 @@ _PUBLIC_CLASSES: dict[str, Callable[[Any], LoadedModel]] = {
 }
 
 
-def _public(native: Any) -> LoadedModel:
-    """The model of the public API around a compiled one."""
+def _public(native: Any) -> Any:
+    """The model of the public API around a compiled one; callers name what can come."""
     return _PUBLIC_CLASSES[type(native).__name__](native)
 
 
@@ -326,7 +326,7 @@ def fit(
         caller="fit",
     )
 
-    if response_columns is not None:
+    if response_geometry is not None and response_columns is not None:
         rows, payload["training_table_kind"] = normalize_table(data)
         native = rust_module().fit_response_geometry_table(
             rows,
@@ -339,7 +339,7 @@ def fit(
         emit_inference_warnings(native.inference_notes)
         return ResponseGeometryModel(native)
     rows, payload["training_table_kind"] = fit_table(data, formula, payload)
-    model = _public(
+    model: Model | MultinomialModel = _public(
         rust_module().fit_table(
             rows,
             formula,
@@ -402,7 +402,8 @@ def loads(model_bytes: bytes) -> LoadedModel:
     """
     if isinstance(model_bytes, str):
         raise TypeError("loads takes the bytes of a saved model; load takes the path of its file")
-    return _public(rust_module().open_saved_model(bytes(model_bytes)))
+    model: LoadedModel = _public(rust_module().open_saved_model(bytes(model_bytes)))
+    return model
 
 
 def validate_formula(

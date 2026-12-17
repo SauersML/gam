@@ -7,10 +7,15 @@ use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_models::inference::predict_input::build_predict_input_for_model;
 use gam_models::inference::saved_summary::saved_model_summary;
-use gam_predict::{InferenceCovarianceMode, PredictOptions, predict_table};
+use gam_predict::{
+    FittedModelPredictExt, InferenceCovarianceMode, PredictOptions, predict_table,
+};
+use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::collections::HashMap;
 
 const ROWS: usize = 500;
 const SAMPLES: usize = 100;
