@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A smooth fits when one `x` lies far from the rest.** With 299 points between 0 and 1 and one at 100,
+  `s(x)` was refused with "no stationary optimum" in 7 of 30 data sets. Between the point and the
+  rest only the penalty holds the curve, and the smoothing criterion dropped such a direction as soon
+  as its curvature came near rounding error, so it jumped there. It is now computed from the square
+  root of the matrix, which still resolves that direction. Default additive fits that were refused
+  because their "identified rank ... is not certified constant" had the same cause.
+
 - **A multinomial smooth fit of completely separated classes returns a fit.** In 3 of 5 folds of the
   penguin data the three species separate completely and the fit was refused with "no stationary
   optimum". The smoothing criterion has no lower bound on such data, so the search ends without an

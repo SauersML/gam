@@ -23,3 +23,4 @@ mod bspline_values_and_derivatives;
 mod duchon_penalties;
 mod tensor_terms;
 mod scaled_axes;
+mod one_distant_point_is_fitted;
