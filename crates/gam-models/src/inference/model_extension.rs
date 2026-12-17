@@ -622,8 +622,15 @@ fn insert_coefficient_into_saved_fit(
     if let Some(cov) = fit.covariance_conditional.as_mut() {
         *cov = insert_symmetric_array2(cov, index, variance)?;
     }
-    // The new level has no rows, so the working model holds nothing on it.
-    if let Some(working) = fit.artifacts.working_model.as_mut() {
+    // The new level has no rows, so the working model holds nothing on it. One of the first
+    // predictor alone knows no level of another.
+    if let Some(working) = fit.artifacts.working_model.as_mut()
+        && working.first_predictor.as_ref().is_none_or(|first| index <= first.gram.nrows())
+    {
+        if let Some(first) = working.first_predictor.as_mut() {
+            first.gram = insert_symmetric_array2(&first.gram, index, 0.0)?;
+            first.penalized = insert_symmetric_array2(&first.penalized, index, precision_diag)?;
+        }
         working.moment = insert_array1(&working.moment, index, 0.0);
         working.gradient = insert_array1(&working.gradient, index, 0.0);
         if let Some(gram) = working.score_gram.as_mut() {

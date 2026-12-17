@@ -10,7 +10,6 @@ instead of committing them here.
 bench/gha_results/
   reference-quality/    quality_results.tsv, quality_results.jsonl, quality-aggregate.txt
   benchmark/            results.nightly.json
-  large-scale/          per-method result JSON + the aggregate summary
   rust-test-suite/      MASTER_FAILURES.md
   python-contracts/     JUnit inventory
   fuzz/                 fuzz findings
@@ -50,7 +49,5 @@ Written by `.github/actions/publish-gha-results`, invoked with `if: always()`.
 These files are overwritten by the next run of their workflow. Commits land as
 `results(<name>): run <id> (<status>) [skip ci]`.
 
-The `[skip ci]` is load-bearing — these commits push to `main`, and without it
-the push-triggered workflows would re-run and publish again indefinitely.
-`cross-check.yml` and `wheel-nightly.yml` additionally carry a `paths-ignore`
-for this directory.
+The `[skip ci]` is load-bearing — these commits push to `main`, and a workflow
+that ran on every push and published would start itself again indefinitely.
