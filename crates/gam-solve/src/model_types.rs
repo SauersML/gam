@@ -37,6 +37,9 @@ pub use gam_problem::Dispersion;
 pub struct ActiveLinearConstraintBlock {
     /// `k_active x p` matrix of active constraint rows.
     pub a: Array2<f64>,
+    /// Each active row's place among all constraint rows, those of every block one after the
+    /// other. `None` where no outer coordinate moves the rows.
+    pub sources: Option<Vec<usize>>,
 }
 
 /// Subspace represented by a stored KKT residual.

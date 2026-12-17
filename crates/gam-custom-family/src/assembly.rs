@@ -772,7 +772,6 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
             rows,
             bounds,
             gradient: inner.gradient.clone(),
-            gradient_motion: gam_solve::estimate::reml::reml_outer_engine::ConeGradientMotion::Stationary,
             constraint_motion: Some(Arc::new(CustomFamilyConeRowMotion {
                 family: family.clone(),
                 specs: specs.to_vec(),

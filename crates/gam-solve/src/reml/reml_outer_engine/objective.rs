@@ -161,7 +161,7 @@ pub(crate) fn reml_laml_evaluate(
             let log_strengths: Vec<bool> = (0..total).map(|idx| idx < k).collect();
             Some(compute_kkt_residual_theta_corrections(
                 mode_kernel,
-                &first.scores,
+                &first.face_scores(),
                 |idx, v| first.drift(idx).apply(v),
                 residual,
                 with_hessian,
@@ -302,10 +302,15 @@ fn grade_inner_mode(
     if let Some(unresolved) = mode_kernel.unresolved_tangent() {
         let energies =
             PenaltyEnergies::new(curvature_lambdas, &solution.penalty_coords, &solution.beta)?;
-        let mut pulls =
-            energies.scores.iter().chain(solution.ext_coords.iter().map(|coord| &coord.g));
+        let mut pulls = energies.scores;
+        pulls.extend(solution.ext_coords.iter().map(|coord| coord.g.clone()));
+        if let Some(face) = FaceMotion::new(solution)? {
+            for (ext, pull) in pulls[curvature_lambdas.len()..].iter_mut().enumerate() {
+                face.shift_score(ext, pull);
+            }
+        }
         if let Some(fold) =
-            pulls.find_map(|pull| unresolved.exposed_by(pull, &mode_kernel.solve(pull)))
+            pulls.iter().find_map(|pull| unresolved.exposed_by(pull, &mode_kernel.solve(pull)))
         {
             return refuse(fold);
         }

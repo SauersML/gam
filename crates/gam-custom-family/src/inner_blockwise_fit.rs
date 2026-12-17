@@ -26,6 +26,7 @@ fn tight_face(
     }
     Ok(Some(ActiveLinearConstraintBlock {
         a: constraints.gather_rows(&rows)?.a,
+        sources: Some(rows),
     }))
 }
 
@@ -45,6 +46,26 @@ mod accepted_face_tests {
         );
         let face = tight_face(&constraints, &Array1::zeros(2)).expect("canonical face");
         assert_eq!(face.expect("two walls meet here").a, array![[1.0, 0.0], [0.0, 1.0]]);
+    }
+
+    /// The face numbers its rows through every constrained block, the order in which the
+    /// constrained Laplace term stacks them. A row taken for another block's would move with it.
+    #[test]
+    fn active_rows_are_numbered_through_every_constrained_block() {
+        let block = |a: Array2<f64>, b: Array1<f64>| {
+            Some(ConstraintSet::Dense(LinearInequalityConstraints { a, b }))
+        };
+        let blocks = [
+            block(array![[1.0], [2.0]], array![-1.0, -1.0]),
+            None,
+            block(array![[3.0, 0.0], [0.0, 4.0], [5.0, 6.0]], array![-1.0, -1.0, 0.0]),
+        ];
+        let joint = assemble_joint_linear_constraints(&blocks, &[(0, 1), (1, 3), (3, 5)], 5)
+            .expect("joint rows")
+            .expect("two constrained blocks");
+        let face = tight_face(&joint, &Array1::zeros(5)).expect("face").expect("one tight row");
+        assert_eq!(face.sources, Some(vec![4]));
+        assert_eq!(face.a, array![[0.0, 0.0, 0.0, 5.0, 6.0]]);
     }
 }
 

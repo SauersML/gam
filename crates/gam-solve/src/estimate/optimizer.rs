@@ -525,6 +525,7 @@ pub(crate) fn optimize_external_design_with_specs(
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
             posterior_center,
+            covariance_roots: covariance.roots,
             ..Default::default()
         },
         outer_cost_evals: usize::try_from(
