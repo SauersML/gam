@@ -21,8 +21,7 @@ pub use columns::{
 pub(crate) use columns::{check_smooths, no_positive_weight_error, resolve_continuous_column};
 pub(crate) use family::code_two_level_label_response;
 pub use family::{
-    FamilyNuisanceOverrides, is_multinomial_family_name, resolve_family, response_column_kind,
-    scalar_family_from_name,
+    is_multinomial_family_name, resolve_family, response_column_kind, scalar_family_from_name,
 };
 pub use survival_time::{PreparedSurvivalTimeStack, prepare_survival_time_stack};
 pub use validation::is_binary_response;
