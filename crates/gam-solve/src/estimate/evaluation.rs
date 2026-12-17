@@ -125,7 +125,7 @@ pub(super) fn with_external_reml_state<X, R>(
 where
     X: Into<DesignMatrix>,
 {
-    let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
+    let mut specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let x = x.into();
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
         crate::bail_invalid_estim!("{}", message);
@@ -133,6 +133,7 @@ where
 
     let p = x.ncols();
     validate_penalty_specs(&specs, p, context)?;
+    let conditioning = ParametricColumnConditioning::for_fit(&x, &mut specs);
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
         &opts.fit.nullspace_dims,
@@ -149,7 +150,6 @@ where
 
     let (mut cfg, _) = resolved_external_config(opts)?;
 
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &specs);
     let x_fit = conditioning.apply_to_design(&x);
 
     // Decide the binomial prior before any inner solve, as the fitting entry
