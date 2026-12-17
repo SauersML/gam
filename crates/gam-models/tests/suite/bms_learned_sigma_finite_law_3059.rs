@@ -11,33 +11,23 @@
 //! own intercept (`"0 + x"`) leaves σ identified and fits.
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(f64::MIN_POSITIVE);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
+use gam_test_support::rng::TestRng;
 
 /// The issue's reproducer: a standardised Gamma(2, 1) score (skewness √2).
 fn skewed_score_dataset() -> gam_data::EncodedDataset {
     let headers = ["y", "z", "x"].iter().map(|s| s.to_string()).collect();
-    let mut state = 0x3059u64;
+    let mut rng = TestRng::new(0x3059);
     let rows = (0..3000)
         .map(|_| {
-            let x = next_gauss(&mut state);
-            let u1 = next_unit(&mut state).max(f64::MIN_POSITIVE);
-            let u2 = next_unit(&mut state).max(f64::MIN_POSITIVE);
+            let x = rng.normal();
+            let u1 = rng.unit();
+            let u2 = rng.unit();
             let z = (-u1.ln() - u2.ln() - 2.0) / std::f64::consts::SQRT_2;
-            let y = u8::from(next_unit(&mut state) < normal_cdf(-0.3 + 0.5 * x + z));
+            let y = u8::from(rng.unit() < normal_cdf(-0.3 + 0.5 * x + z));
             StringRecord::from(vec![
                 y.to_string(),
                 format!("{z:.17e}"),

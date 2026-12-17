@@ -20,25 +20,8 @@
 #![cfg(test)]
 
 use super::empirical_measure_sensitivity::build_empirical_z_grid_with_alpha;
+use gam_test_support::rng::TestRng;
 use ndarray::{Array1, Array2};
-
-fn splitmix(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-fn unit(state: &mut u64) -> f64 {
-    ((splitmix(state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-
-fn gauss(state: &mut u64) -> f64 {
-    let u1 = unit(state);
-    let u2 = unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
 
 /// The latent laws of the gam#3452 receipt: a Gaussian control and the
 /// scale mixture (`σ² = 0.5286` w.p. 0.9, `5.243` w.p. 0.1, `κ₄ = 9`).
@@ -49,12 +32,12 @@ enum Law {
 }
 
 impl Law {
-    fn draw(self, state: &mut u64) -> f64 {
+    fn draw(self, rng: &mut TestRng) -> f64 {
         match self {
-            Law::Gaussian => gauss(state),
+            Law::Gaussian => rng.normal(),
             Law::ScaleMixture => {
-                let variance: f64 = if unit(state) < 0.9 { 0.5286 } else { 5.243 };
-                variance.sqrt() * gauss(state)
+                let variance: f64 = if rng.unit() < 0.9 { 0.5286 } else { 5.243 };
+                variance.sqrt() * rng.normal()
             }
         }
     }
@@ -63,9 +46,9 @@ impl Law {
 /// One sample of `n` rows with weights in `[0.5, 1.5)` and every seventh row
 /// carrying zero weight, so the influence's weighting and its filter are both on
 /// the path.
-fn sample(law: Law, n: usize, state: &mut u64) -> (Array1<f64>, Array1<f64>) {
-    let zeta = Array1::from_shape_fn(n, |_| law.draw(state));
-    let weights = Array1::from_shape_fn(n, |i| if i % 7 == 3 { 0.0 } else { 0.5 + unit(state) });
+fn sample(law: Law, n: usize, rng: &mut TestRng) -> (Array1<f64>, Array1<f64>) {
+    let zeta = Array1::from_shape_fn(n, |_| law.draw(rng));
+    let weights = Array1::from_shape_fn(n, |i| if i % 7 == 3 { 0.0 } else { 0.5 + rng.unit() });
     (zeta, weights)
 }
 
@@ -86,8 +69,8 @@ fn functional(nodes: &[f64], v: &Array2<f64>) -> f64 {
 
 #[test]
 fn grid_sampling_influence_is_centered_and_zero_on_zero_weight_rows_3452() {
-    let mut state = 0x3452_0000_0000_0001;
-    let (zeta, weights) = sample(Law::ScaleMixture, 1_500, &mut state);
+    let mut rng = TestRng::new(0x3452_0000_0000_0001);
+    let (zeta, weights) = sample(Law::ScaleMixture, 1_500, &mut rng);
     let build = build_empirical_z_grid_with_alpha(zeta.view(), weights.view(), GRID_SIZE, "test")
         .expect("grid builds");
     assert_eq!(build.grid.nodes.len(), GRID_SIZE);
@@ -126,8 +109,8 @@ fn grid_sampling_influence_is_a_location_scale_invariant_3452() {
     // The standardized nodes do not move under ζ → a + bζ (b > 0), so neither
     // may their sampling influence: the quantile breaks, the trimmed means and
     // `sd` all rescale together and `M` absorbs the shift.
-    let mut state = 0x3452_0000_0000_0002;
-    let (zeta, weights) = sample(Law::ScaleMixture, 1_200, &mut state);
+    let mut rng = TestRng::new(0x3452_0000_0000_0002);
+    let (zeta, weights) = sample(Law::ScaleMixture, 1_200, &mut rng);
     let v = adjoint();
     let base = build_empirical_z_grid_with_alpha(zeta.view(), weights.view(), GRID_SIZE, "test")
         .expect("grid builds")
@@ -152,11 +135,11 @@ fn grid_sampling_influence_is_a_location_scale_invariant_3452() {
 /// influence's `Σ_i IF_i²`.
 fn monte_carlo(law: Law, n: usize, replicates: usize, seed: u64) -> (f64, f64) {
     let v = adjoint();
-    let mut state = seed;
+    let mut rng = TestRng::new(seed);
     let mut values = Vec::with_capacity(replicates);
     let mut predicted = 0.0;
     for _ in 0..replicates {
-        let (zeta, weights) = sample(law, n, &mut state);
+        let (zeta, weights) = sample(law, n, &mut rng);
         let build = build_empirical_z_grid_with_alpha(zeta.view(), weights.view(), GRID_SIZE, "mc")
             .expect("grid builds");
         assert_eq!(build.grid.nodes.len(), GRID_SIZE);

@@ -129,9 +129,9 @@ def torus(theta: np.ndarray, phi: np.ndarray) -> np.ndarray:
 
 CIRCLE = (0.0, 2 * PI)
 UNIT = (0.0, 1.0)
-CYCLIC = f"cyclic(x, k=12, period_start=0, period_end={2 * PI!r})"
-CYLINDER = "te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=8)"
-TORUS = "te(x, z, boundary=['periodic','periodic'], period=[2*pi, 2*pi], k=9)"
+CYCLIC = f"cyclic(x, k=12, origin=0, period={2 * PI!r})"
+CYLINDER = "te(x, z, period=[2*pi, None], k=8)"
+TORUS = "te(x, z, period=[2*pi, 2*pi], k=9)"
 KNOTS = ", knots = list(x = c(0, 2 * pi))"
 KNOTS_2D = ", knots = list(x = c(0, 2 * pi), z = c(0, 2 * pi))"
 
@@ -165,8 +165,8 @@ CASES = [
     Case("concurvity", two_smooths, 0.2, 400, "y ~ s(x, bs='cr', k=10) + s(z, bs='cr', k=10)", mgcv("y ~ s(x, bs = 'cr', k = 10) + s(z, bs = 'cr', k = 10)"), 0.15, (UNIT, UNIT), concurvity=0.8),
     Case("concurvity_default_basis", two_smooths, 0.2, 400, "y ~ s(x) + s(z)", mgcv("y ~ s(x) + s(z)"), 0.15, (UNIT, UNIT), concurvity=0.8),
     Case("smooth_plus_tensor", smooth_and_surface, 0.1, 500, "y ~ s(x) + te(z, w, k=6)", mgcv("y ~ s(x) + te(z, w, k = 6)"), 0.08, (UNIT, UNIT, UNIT), 4),
-    Case("cylinder_frequency_4", fast_cylinder(4), 0.1, 576, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=12)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(12, 12))", more=KNOTS), 0.08, (CIRCLE, UNIT), 4),
-    Case("cylinder_frequency_8", fast_cylinder(8), 0.1, 1296, "y ~ te(x, z, boundary=['periodic','clamped'], period=[2*pi, None], k=20)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(20, 20))", more=KNOTS), 0.08, (CIRCLE, UNIT), 2),
+    Case("cylinder_frequency_4", fast_cylinder(4), 0.1, 576, "y ~ te(x, z, period=[2*pi, None], k=12)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(12, 12))", more=KNOTS), 0.08, (CIRCLE, UNIT), 4),
+    Case("cylinder_frequency_8", fast_cylinder(8), 0.1, 1296, "y ~ te(x, z, period=[2*pi, None], k=20)", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(20, 20))", more=KNOTS), 0.08, (CIRCLE, UNIT), 2),
     Case("cylinder", cylinder, 0.1, 300, f"y ~ {CYLINDER}", mgcv("y ~ te(x, z, bs = c('cc', 'ps'), k = c(8, 8))", more=KNOTS), 0.1, (CIRCLE, UNIT)),
     Case("torus", torus, 0.1, 400, f"y ~ {TORUS}", mgcv("y ~ te(x, z, bs = c('cc', 'cc'), k = c(9, 9))", more=KNOTS_2D), 0.12, (CIRCLE, CIRCLE)),
 ]
@@ -193,10 +193,10 @@ class Real:
 
 REAL = [
     Real("lidar_pspline", "lidar.csv", "logratio", "s(range, bs='ps', k=15)", "s(range, bs = 'ps', k = 15)", 0.55),
-    Real("nottem_cyclic", "nottem_monthly_temp.csv", "temp", "cyclic(month, k=8, period_start=1, period_end=13)", "s(month, bs = 'cc', k = 8)", 0.85),
+    Real("nottem_cyclic", "nottem_monthly_temp.csv", "temp", "cyclic(month, k=8, origin=1, period=12)", "s(month, bs = 'cc', k = 8)", 0.85),
     Real("quakes_thin_plate", "quakes.csv", "mag", "s(long, lat, bs='tps', k=30) + s(depth)", "s(long, lat, bs = 'tp', k = 30) + s(depth)", 0.0),
     Real("quakes_matern", "quakes.csv", "mag", "matern(long, lat, nu=2.5, k=60)", "s(long, lat, bs = 'gp', k = 60, m = 4)", 0.0),
-    Real("zenith_cylinder", "solar_zenith_angle.csv", "sza", "te(doy, tst, boundary=['periodic','clamped'], period=[365.0, None], k=8)", "te(doy, tst, bs = c('cc', 'ps'), k = c(8, 8))", 0.97),
+    Real("zenith_cylinder", "solar_zenith_angle.csv", "sza", "te(doy, tst, period=[365.0, None], k=8)", "te(doy, tst, bs = c('cc', 'ps'), k = c(8, 8))", 0.97),
     Real("sleepstudy_factor_smooth", "sleepstudy.csv", "Reaction", "s(Days, Subject, bs='fs', k=8)", "s(Days, Subject, bs = 'fs', k = 8)", 0.55),
 ]
 REAL_KNOTS = {"nottem_cyclic": ", knots = list(month = c(1, 13))", "zenith_cylinder": ", knots = list(doy = c(0, 365))"}

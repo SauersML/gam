@@ -1,13 +1,12 @@
 mod cgroup_memory;
+pub mod fingerprint;
 pub mod host_memory_pool;
 
 pub mod loop_progress;
 pub mod parallel;
-pub mod process_monitor;
 pub mod resource;
 pub mod span;
 pub mod test_support;
-pub mod warm_start;
 
 /// The message carried by a panic payload, for the two payload shapes
 /// `std::panic!` / `unwrap` / `expect` actually produce (`&'static str` and

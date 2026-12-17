@@ -619,53 +619,6 @@ pub(crate) fn parse_covariance_mode_arg(raw: &str) -> Result<InferenceCovariance
     raw.parse()
 }
 
-pub(crate) struct CliFirthValidation<'a> {
-    pub(crate) enabled: bool,
-    pub(crate) family: LikelihoodSpec,
-    pub(crate) predict_noise: bool,
-    pub(crate) is_survival: bool,
-    pub(crate) link_choice: Option<&'a LinkChoice>,
-}
-
-pub(crate) fn validate_cli_firth_configuration(
-    ctx: CliFirthValidation<'_>,
-) -> Result<(), CliError> {
-    if !ctx.enabled {
-        return Ok(());
-    }
-
-    if ctx.is_survival {
-        return Err(CliError::IncompatibleConfig {
-            reason: "--firth is not supported for survival models".to_string(),
-        });
-    }
-    if ctx.predict_noise {
-        return Err(CliError::IncompatibleConfig {
-            reason: "--firth is not supported with --predict-noise location-scale fitting"
-                .to_string(),
-        });
-    }
-    if ctx.family.supports_firth() {
-        return Ok(());
-    }
-
-    if ctx
-        .link_choice
-        .is_some_and(|choice| matches!(choice.mode, LinkMode::Flexible))
-    {
-        return Err(CliError::IncompatibleConfig {
-            reason: "--firth with flexible(...) currently requires logit base link".to_string(),
-        });
-    }
-
-    Err(CliError::IncompatibleConfig {
-        reason: format!(
-            "--firth currently requires a Binomial inverse link with a Fisher-weight jet; resolved family is {}",
-            ctx.family.pretty_name()
-        ),
-    })
-}
-
 pub(crate) fn parse_positive_usize_cli(raw: &str) -> Result<usize, String> {
     let value = raw
         .parse::<usize>()

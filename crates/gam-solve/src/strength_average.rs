@@ -43,6 +43,10 @@ use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, Axis, s};
 
+/// What intervals lack without an average.
+pub const FIRST_ORDER_ONLY: &str = "The intervals have only the first-order correction for the \
+    smoothing parameters. It leaves out every smoothing parameter at its limit, so they may be too narrow.";
+
 /// The largest error of an averaged mean, in its standard deviations, and of a variance, relative.
 const RESOLUTION: f64 = 1e-4;
 
@@ -136,11 +140,7 @@ impl QuadraticFit<'_> {
         match self.smoothing_correction(inverse, rho_covariance) {
             Ok(correction) => Ok(Some(correction)),
             Err(missed @ LineError::Unresolved { .. }) => {
-                log::warn!(
-                    "The intervals have only the first-order correction for the smoothing \
-                     parameters. It leaves out every smoothing parameter at its limit, so they may be \
-                     too narrow. The reason: {missed}"
-                );
+                log::warn!("{FIRST_ORDER_ONLY} The reason: {missed}");
                 Ok(None)
             }
             Err(failed) => Err(failed.to_string()),

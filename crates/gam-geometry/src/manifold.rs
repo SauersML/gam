@@ -209,129 +209,6 @@ pub trait RiemannianManifold: Send + Sync {
         Ok(vec.to_owned())
     }
 
-    /// Riemannian gradient of a scalar `f` raised from its **ambient Euclidean
-    /// differential** `e` — the vector `∂f/∂x` in ambient coordinates that an
-    /// objective returns from its `value_gradient`.
-    ///
-    /// The Riemannian gradient is the Riesz representative of the differential
-    /// under the manifold metric `g`: the unique tangent vector `v` satisfying
-    ///
-    /// ```text
-    ///   g_x(v, ξ) = Df_x[ξ] = ⟨e, ξ⟩   for every tangent ξ.
-    /// ```
-    ///
-    /// Orthogonally projecting `e` onto the tangent space ([`Self::project_tangent`])
-    /// produces `v` **only** for the embedded/identity metric. For a genuine
-    /// Riemannian metric (affine-invariant SPD, canonical Stiefel, …) the
-    /// differential must be *raised through the metric* — projecting alone gives
-    /// the wrong direction and the wrong slope, so any model linear term or
-    /// Armijo slope built from it is not even first-order accurate (issue #955).
-    ///
-    /// The default raises `e` in a tangent basis `B = tangent_basis(x)` against
-    /// the metric, applied to the basis columns by [`Self::metric_product`]:
-    ///
-    /// ```text
-    ///   v = B (Bᵀ G B)⁻¹ Bᵀ e.
-    /// ```
-    ///
-    /// This is the Riesz representative for ANY basis `B` of `T_xM` (proof: for
-    /// `ξ = B c`, `g_x(v, ξ) = eᵀ B (Bᵀ G B)⁻¹ (Bᵀ G B) c = eᵀ B c = ⟨e, ξ⟩`),
-    /// and it collapses to the orthogonal tangent projection `B Bᵀ e` exactly
-    /// when `B` is metric-orthonormal / the metric is the embedded one. It is the
-    /// mathematically correct fallback, so a future non-identity-metric manifold
-    /// is never silently first-order wrong.
-    ///
-    /// Manifolds whose tangent projection already coincides with this (every
-    /// *embedded* manifold carrying the induced metric — Euclidean, Sphere,
-    /// Circle, Torus, Grassmann) override with the O(m) `project_tangent`;
-    /// manifolds with a slick closed form (SPD: `P·sym(E)·P`; Stiefel:
-    /// `E − Y Eᵀ Y`) override with that, avoiding the `m × d` basis and its `d`
-    /// metric products.
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let m = self.ambient_dim();
-        check_len("riemannian_gradient point", point.len(), m)?;
-        check_len(
-            "riemannian_gradient euclidean_grad",
-            euclidean_grad.len(),
-            m,
-        )?;
-        let b = self.tangent_basis(point)?; // m × d
-        let d = b.ncols();
-        if d == 0 {
-            // A zero-dimensional tangent space (no degrees of freedom): the only
-            // tangent vector is 0.
-            return Ok(Array1::<f64>::zeros(m));
-        }
-        // Bᵀ e (length d) and the Gram matrix Bᵀ G B (d × d), whose column j is
-        // Bᵀ (G b_j): one metric product per basis column, never the m × m metric.
-        let bte = b.t().dot(&euclidean_grad.to_owned());
-        let mut btgb = Array2::<f64>::zeros((d, d));
-        for j in 0..d {
-            let gb_j = self.metric_product(point, b.column(j))?;
-            check_len("riemannian_gradient metric product", gb_j.len(), m)?;
-            btgb.column_mut(j).assign(&b.t().dot(&gb_j));
-        }
-        // Solve (BᵀGB) c = Bᵀ e for the basis coordinates of v, then v = B c.
-        let c = inverse(&btgb)?.dot(&bte);
-        Ok(b.dot(&c))
-    }
-
-    fn retract(
-        &self,
-        point: ArrayView1<'_, f64>,
-        tangent_vec: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.exp_map(point, tangent_vec)
-    }
-
-    /// Whether [`retract`](Self::retract) is at least a SECOND-ORDER retraction,
-    /// i.e. `D²(f∘R_x)(0) = Hess f(x)` for all `f`, so the trust-region quadratic
-    /// model built from the Riemannian Hessian is a valid second-order model of
-    /// `f` along the retraction (issue #956).
-    ///
-    /// Manifolds whose `retract` is the exponential map or another second-order
-    /// retraction return `true` (the default — the default `retract` *is*
-    /// `exp_map`, which is second-order). A manifold exposing only a FIRST-ORDER
-    /// retraction (e.g. the Grassmann QR retraction `qf(Y + Δ)`, whose
-    /// acceleration at `0` is not normal to the manifold) must override this to
-    /// `false`: the linear model term `Df_x[η]` is retraction-independent and
-    /// stays correct, but the Riemannian-Hessian quadratic term is *not* the
-    /// second derivative of `f∘R_x` and would corrupt the predicted-vs-actual
-    /// reduction ratio `ρ` and hence the trust-region radius control. The trust
-    /// region falls back to the first-order-correct Cauchy model in that case.
-    fn retraction_is_second_order(&self) -> bool {
-        true
-    }
-
-    /// The Riemannian Hessian applied to a tangent `ξ`, from an objective's ambient
-    /// Euclidean derivatives: its gradient `e = ∇f(x)` and its Hessian product
-    /// `∇²f(x)[ξ]`. On an embedded submanifold this is the tangent part of the Euclidean
-    /// product plus the embedding's Weingarten term, which depends on `e`; a trust region
-    /// that scores its quadratic model along a second-order retraction needs exactly this.
-    ///
-    /// The default refuses: a manifold declares the closed form it has rather than
-    /// letting an objective pass a Euclidean product off as the Riemannian one.
-    fn riemannian_hessian(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        euclidean_hessian_product: ArrayView1<'_, f64>,
-        tangent: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        let m = self.ambient_dim();
-        check_len("riemannian_hessian point", point.len(), m)?;
-        check_len("riemannian_hessian euclidean_grad", euclidean_grad.len(), m)?;
-        check_len("riemannian_hessian euclidean_hessian_product", euclidean_hessian_product.len(), m)?;
-        check_len("riemannian_hessian tangent", tangent.len(), m)?;
-        Err(GeometryError::Unsupported(
-            "riemannian_hessian: this manifold declares no Riemannian Hessian from Euclidean derivatives",
-        ))
-    }
-
     /// Vector–Jacobian product of the ambient map `exp_p(v)`.
     ///
     /// Given a cotangent `grad_output` w.r.t. the ambient output of
@@ -790,81 +667,6 @@ pub(crate) fn tangent_basis_metric_orthonormal<M: RiemannianManifold + ?Sized>(
     pivoted_projected_standard_basis(m, point, n, k, true)
 }
 
-/// Thin/compact Gram–Schmidt QR factorization `A = Q·R` for an `n×k` input
-/// (`n ≥ k`). The returned `Q` is `n×k` with **orthonormal columns**
-/// (`QᵀQ = I`) and `R` is `k×k` upper-triangular.
-///
-/// On a rank-deficient column (residual ≈ 0 after orthogonalizing against the
-/// previously accepted columns) the diagonal `R[j, j]` is set to 0 and a
-/// *fallback* unit column is synthesized so the column count stays `k` and `Q`
-/// remains a valid orthonormal frame. The fallback is a standard axis `e_a`
-/// Gram–Schmidted against ALL previously accepted columns and renormalized; if
-/// that residual also vanishes (the axis lies in the accepted span) the next
-/// axis is tried, until an axis with a nonzero orthogonal residual is found.
-/// Simply planting `e_j` (the old behavior) breaks orthonormality — e.g. two
-/// identical columns `(1,1)/√2` would yield a fallback `e₂` with
-/// `q₁·q₂ = 1/√2 ≠ 0`.
-pub(crate) fn qr_thin(a: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
-    let n = a.nrows();
-    let k = a.ncols();
-    let mut q = Array2::<f64>::zeros((n, k));
-    let mut r = Array2::<f64>::zeros((k, k));
-    for j in 0..k {
-        let mut v = a.column(j).to_owned();
-        // `j` projections (an `n`-term inner product and `n` subtractions each)
-        // and the residual's `n`-term norm round at most by this growth factor
-        // times the column's own norm; a residual inside it is the column lying
-        // in the span of the accepted columns.
-        let rounding = gam_linalg::roundoff::accumulation_growth(n * (2 * j + 1));
-        let column_band = rounding * norm(v.view());
-        for i in 0..j {
-            let qi = q.column(i);
-            let rij = dot(qi, v.view());
-            r[[i, j]] = rij;
-            for row in 0..n {
-                v[row] -= rij * q[[row, i]];
-            }
-        }
-        let nrm = norm(v.view());
-        if nrm > column_band {
-            r[[j, j]] = nrm;
-            for row in 0..n {
-                q[[row, j]] = v[row] / nrm;
-            }
-        } else {
-            // Rank-deficient column: `R[j, j] = 0`. Synthesize a fallback unit
-            // column orthogonal to ALL accepted columns 0..j by Gram–Schmidting
-            // a standard axis against them; try successive axes until one has a
-            // nonzero orthogonal residual (always succeeds for j < n since the
-            // accepted columns span a j-dimensional subspace of ℝⁿ, leaving an
-            // (n−j)-dimensional orthogonal complement that at least one axis
-            // touches).
-            r[[j, j]] = 0.0;
-            for axis in 0..n {
-                let mut f = Array1::<f64>::zeros(n);
-                f[axis] = 1.0;
-                for i in 0..j {
-                    let qi = q.column(i);
-                    let proj = dot(qi, f.view());
-                    for row in 0..n {
-                        f[row] -= proj * q[[row, i]];
-                    }
-                }
-                let fnrm = norm(f.view());
-                // The same `j` projections of a unit axis: the growth factor
-                // alone is the band.
-                if fnrm > rounding {
-                    for row in 0..n {
-                        q[[row, j]] = f[row] / fnrm;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    (q, r)
-}
-
 pub(crate) fn inverse(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     let n = a.nrows();
     if n != a.ncols() {
@@ -944,40 +746,52 @@ pub(crate) fn symmetric_eigen(a: &Array2<f64>) -> GeometryResult<(Array1<f64>, A
         .map_err(|_| GeometryError::Singular("symmetric eigendecomposition failed"))
 }
 
+/// `V·diag(d)·Vᵀ`.
+pub(crate) fn spectral_reconstruct(evecs: &Array2<f64>, diagonal: &Array1<f64>) -> Array2<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
+    fast_abt(&fast_ab(evecs, &Array2::from_diag(diagonal)), evecs)
+}
+
+/// Pull a symmetric cotangent back through the derivative of a matrix function at
+/// `A = V·diag(λ)·Vᵀ`. The Daleckii–Krein map `H ↦ V (Φ ∘ (Vᵀ H V)) Vᵀ` is its own adjoint
+/// in the Frobenius pairing, because the divided differences `Φ` are symmetric.
+pub(crate) fn spectral_pullback(
+    evecs: &Array2<f64>,
+    evals: &Array1<f64>,
+    divided_difference: impl Fn(f64, f64) -> f64,
+    cotangent: &Array2<f64>,
+) -> Array2<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
+    let mut inner = fast_ab(&fast_atb(evecs, cotangent), evecs);
+    for ((i, j), value) in inner.indexed_iter_mut() {
+        *value *= divided_difference(evals[i], evals[j]);
+    }
+    fast_abt(&fast_ab(evecs, &inner), evecs)
+}
+
+/// `f(A)` for a symmetric `A` whose eigenvalues must be positive.
 pub(crate) fn spectral_map_spd(
     a: &Array2<f64>,
     f: impl Fn(f64) -> GeometryResult<f64>,
 ) -> GeometryResult<Array2<f64>> {
-    let (evals, evecs) = symmetric_eigen(a)?;
-    let n = a.nrows();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        if evals[i] <= 0.0 || !evals[i].is_finite() {
+    spectral_map_symmetric(a, |value| {
+        if value <= 0.0 || !value.is_finite() {
             return Err(GeometryError::InvalidPoint(
                 "SPD eigenvalue is not positive",
             ));
         }
-        diag[[i, i]] = f(evals[i])?;
-    }
-    // Reconstruction V·f(Λ)·Vᵀ: two dense n×n products GPU-dispatched via
-    // fast_ab/fast_abt for large ambient dimension.
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
+        f(value)
+    })
 }
 
+/// `f(A)` for a symmetric `A`.
 pub(crate) fn spectral_map_symmetric(
     a: &Array2<f64>,
     f: impl Fn(f64) -> GeometryResult<f64>,
 ) -> GeometryResult<Array2<f64>> {
     let (evals, evecs) = symmetric_eigen(a)?;
-    let n = a.nrows();
-    let mut diag = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        diag[[i, i]] = f(evals[i])?;
-    }
-    // Reconstruction V·f(Λ)·Vᵀ, GPU-dispatched via fast_ab/fast_abt.
-    use gam_linalg::faer_ndarray::{fast_ab, fast_abt};
-    Ok(fast_abt(&fast_ab(&evecs, &diag), &evecs))
+    let mapped = evals.iter().map(|&value| f(value)).collect::<GeometryResult<_>>()?;
+    Ok(spectral_reconstruct(&evecs, &mapped))
 }
 
 /// Dense matrix exponential `exp(A)` via scaling-and-squaring with a truncated
@@ -1359,74 +1173,6 @@ mod cholesky_tests {
         match cholesky_spd(&indef) {
             Err(GeometryError::InvalidPoint(_)) => {}
             other => panic!("expected non-PD rejection of indefinite matrix, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod qr_thin_tests {
-    use super::qr_thin;
-    use ndarray::Array2;
-
-    /// Two identical columns make the second residual vanish; the fallback axis
-    /// must be Gram–Schmidted against the first accepted column so `QᵀQ = I`.
-    /// The old behavior planted `e₂` directly, giving `q₁·q₂ = 1/√2`.
-    #[test]
-    fn qr_thin_duplicated_columns_orthonormal() {
-        let mut a = Array2::<f64>::zeros((2, 2));
-        // Both columns = (1, 1).
-        a[[0, 0]] = 1.0;
-        a[[1, 0]] = 1.0;
-        a[[0, 1]] = 1.0;
-        a[[1, 1]] = 1.0;
-        let (q, r) = qr_thin(&a);
-        // Deficient second column ⇒ R[1,1] = 0.
-        assert!(
-            r[[1, 1]].abs() <= 1.0e-14,
-            "deficient column must set R[1,1]=0"
-        );
-        let gram = q.t().dot(&q);
-        for i in 0..2 {
-            for j in 0..2 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-12,
-                    "QᵀQ != I at ({i},{j}): got {}",
-                    gram[[i, j]]
-                );
-            }
-        }
-    }
-
-    /// A full-rank input still gives `QᵀQ = I` and reconstructs `A = QR`.
-    #[test]
-    fn qr_thin_full_rank_reconstructs() {
-        let mut a = Array2::<f64>::zeros((3, 2));
-        a[[0, 0]] = 1.0;
-        a[[1, 0]] = 1.0;
-        a[[2, 0]] = 0.0;
-        a[[0, 1]] = 1.0;
-        a[[1, 1]] = 0.0;
-        a[[2, 1]] = 1.0;
-        let (q, r) = qr_thin(&a);
-        let gram = q.t().dot(&q);
-        for i in 0..2 {
-            for j in 0..2 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-12,
-                    "QᵀQ != I at ({i},{j})"
-                );
-            }
-        }
-        let recon = q.dot(&r);
-        for i in 0..3 {
-            for j in 0..2 {
-                assert!(
-                    (recon[[i, j]] - a[[i, j]]).abs() <= 1.0e-12,
-                    "QR != A at ({i},{j})"
-                );
-            }
         }
     }
 }

@@ -4,7 +4,7 @@
 //! penalty block.
 //!
 //! The penalty-only basis test
-//! (`basis_matern_double_penalty_log_kappa_derivative_fd`) checks only
+//! (`basis_matern_log_kappa_penalty_derivative_fd`) checks only
 //! `∂(penalty matrices)/∂log_κ`. The full profiled REML objective
 //!   V(κ) = data-fit(deviance) + ½log|H+Sλ| − ½log|Sλ|₊ + penalty-quad
 //! also depends on κ through the Matérn DESIGN columns (and hence the deviance
@@ -22,7 +22,7 @@
 //!
 //! The generic outer runner exposes an opt-in structured finite-difference
 //! record at its real bounded seed. This test fits an ordinary Gaussian 2-D
-//! surface with a single `matern(x1, x2)` smooth (default double-penalty), then
+//! surface with a single `matern(x1, x2)` smooth, then
 //! asserts that the typed Matérn log-κ component matches the finite difference
 //! of the full criterion.
 //!

@@ -1,408 +1,186 @@
-//! Canonical observation-replicate capability for persisted models.
-//!
-//! Saved-model consumers must not rediscover a family allowlist at their API
-//! boundary.  This module asks the persisted model for its actual prediction
-//! class, reconstructs the fitted response distribution through the canonical
-//! predictor/noise channels, and returns a typed unsupported error only for a
-//! model class that genuinely has no scalar-row observation sampler.
+//! The distribution of a fresh response at a table's rows: what `gam generate` and gamfit's
+//! `Model.sample_replicates` draw from. It is the fitted law at the plug-in coefficients.
 
-use std::collections::HashMap;
-
+use crate::FittedModelPredictExt;
+use crate::table::{
+    PredictOptions, Prediction, RowInputs, chunk_rows, in_row_chunks, predict_table,
+};
+use gam_data::EncodedDataset;
+use gam_models::fit_orchestration::resolve_weight_column;
 use gam_models::inference::generative::{
     GenerativeSpec, NoiseModel, family_noise_parameter, generativespec_from_predict,
 };
-use gam_models::inference::model::{FittedEstimator, FittedFamily, FittedModel, PredictModelClass};
+use gam_models::inference::model::{FittedEstimator, FittedModel, PredictModelClass};
+use gam_models::inference::predict_io::PredictResult;
+use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    InferenceCovarianceMode, SurvivalPredictEstimand, SurvivalPredictRequest,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
-    resolve_saved_survival_time_columns,
+    require_saved_survival_likelihood_mode, resolve_saved_survival_time_columns, saved_fit_result,
 };
-use ndarray::{Array1, Array2, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView2, Axis, s};
+use std::collections::HashMap;
 
-use crate::FittedModelPredictExt;
-use crate::input::{build_predict_input_for_model, build_transformation_normal_quantile_grid};
-
-/// Borrowed row inputs for saved-model observation generation.
-pub struct SavedGenerativeInput<'a> {
-    pub data: ArrayView2<'a, f64>,
-    pub col_map: &'a HashMap<String, usize>,
-    pub training_headers: Option<&'a Vec<String>>,
-    pub offset: &'a Array1<f64>,
-    pub offset_noise: &'a Array1<f64>,
-    pub noise_offset_supplied: bool,
-    /// `None` for an unweighted saved model. A weighted saved model requires
-    /// the exact requested-row values from its persisted weight column.
-    pub prior_weights: Option<&'a Array1<f64>>,
-}
-
-/// Typed failures from [`generative_spec_for_saved_model`].
-#[derive(Debug)]
-pub enum SavedGenerativeError {
-    /// The persisted response family has no scalar-row observation sampler.
-    UnsupportedSampler {
-        model_class: PredictModelClass,
-        family: String,
-    },
-    /// Persistence omitted state that the fitted generative law requires.
-    MissingSavedState {
-        model_class: PredictModelClass,
-        reason: String,
-    },
-    /// New rows do not provide a value required by the fitted observation law.
-    MissingRequiredInput { reason: String },
-    /// Persisted state and the requested rows disagree structurally.
-    InvalidState { reason: String },
-    /// The canonical predictor or noise capability rejected the requested rows.
-    Evaluation { reason: String },
-}
-
-impl std::fmt::Display for SavedGenerativeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedSampler {
-                model_class,
-                family,
-            } => write!(
-                f,
-                "{} family {family:?} defines no observation-replicate sampler",
-                model_class.name(),
-            ),
-            Self::MissingSavedState {
-                model_class,
-                reason,
-            } => write!(
-                f,
-                "{} observation-replicate state is missing: {reason}",
-                model_class.name(),
-            ),
-            Self::MissingRequiredInput { reason } => {
-                write!(f, "observation-replicate input is missing: {reason}")
-            }
-            Self::InvalidState { reason } => {
-                write!(f, "invalid saved observation-replicate state: {reason}")
-            }
-            Self::Evaluation { reason } => {
-                write!(f, "observation-replicate evaluation failed: {reason}")
-            }
+/// The law of a fresh response at every row of `table`, encoded against the model's schema.
+///
+/// A survival response is the event code of the row's own window: 0 for no event by its exit time,
+/// `k` for cause `k`, given that it was event-free at its entry time.
+pub fn generative_spec_for_saved_model(
+    model: &FittedModel,
+    table: &EncodedDataset,
+) -> Result<GenerativeSpec, String> {
+    let class = model.predict_model_class();
+    // An expectile target names asymmetric least-squares surfaces, not a law of the response.
+    if !matches!(model.estimator(), FittedEstimator::Likelihood) {
+        return Err(format!(
+            "{} family {:?} defines no observation-replicate sampler",
+            class.name(),
+            model.family
+        ));
+    }
+    let col_map = &table.column_map();
+    let missing = |channel: &str| format!("the saved {} model has no {channel}", class.name());
+    match class {
+        PredictModelClass::Survival => window_law(model, table, col_map),
+        PredictModelClass::TransformationNormal => {
+            let grid = RowInputs::new(model, table, col_map, &PredictOptions::default())?
+                .transformation_normal_law(model, 0..table.values.nrows())?;
+            Ok(GenerativeSpec {
+                mean: grid.conditional_mean,
+                noise: NoiseModel::TransformationNormalQuantile { table: grid.table },
+            })
+        }
+        PredictModelClass::GaussianLocationScale => {
+            let (mean, sigma) = plugin_law(model, table, col_map)?;
+            let sigma = sigma.ok_or_else(|| missing("noise scale"))?;
+            Ok(GenerativeSpec {
+                mean,
+                noise: NoiseModel::Gaussian { sigma },
+            })
+        }
+        PredictModelClass::DispersionLocationScale => {
+            let (mean, dispersion) = plugin_law(model, table, col_map)?;
+            let dispersion = dispersion.ok_or_else(|| missing("dispersion"))?;
+            let noise =
+                NoiseModel::from_likelihood_with_per_row_dispersion(&model.likelihood(), dispersion)
+                    .map_err(|error| error.to_string())?;
+            Ok(GenerativeSpec { mean, noise })
+        }
+        PredictModelClass::Standard
+        | PredictModelClass::BinomialLocationScale
+        | PredictModelClass::BernoulliMarginalSlope => {
+            pooled_scale_law(model, table, col_map, class)
         }
     }
 }
 
-impl std::error::Error for SavedGenerativeError {}
-
-fn validated_prior_weights<'a>(
+/// The law of a class whose rows share one scale, which a prior weight divides.
+fn pooled_scale_law(
     model: &FittedModel,
-    n_rows: usize,
-    prior_weights: Option<&'a Array1<f64>>,
-) -> Result<Option<&'a Array1<f64>>, SavedGenerativeError> {
-    match (model.payload().weight_column.as_deref(), prior_weights) {
-        (Some(column), None) => Err(SavedGenerativeError::MissingRequiredInput {
-            reason: format!(
-                "saved weighted model requires row-weight column {column:?}; unit-weight \
-                 substitution would change its fitted observation law"
-            ),
-        }),
-        (None, Some(_)) => Err(SavedGenerativeError::InvalidState {
-            reason: "row weights were supplied for a model whose saved fit is unweighted"
-                .to_string(),
-        }),
-        (_, Some(weights)) if weights.len() != n_rows => Err(SavedGenerativeError::InvalidState {
-            reason: format!(
-                "row-weight length {} does not match prediction row count {n_rows}",
-                weights.len(),
-            ),
-        }),
-        (_, weights) => Ok(weights),
-    }
-}
-
-fn plugin_survival_request<'a>(
-    model: &'a FittedModel,
-    data: ArrayView2<'a, f64>,
-    col_map: &'a HashMap<String, usize>,
-    training_headers: Option<&'a Vec<String>>,
-    offset: &'a Array1<f64>,
-    offset_noise: &'a Array1<f64>,
-    time_grid: Option<&'a [f64]>,
-) -> SurvivalPredictRequest<'a> {
-    SurvivalPredictRequest {
-        model,
-        data,
-        col_map,
-        training_headers,
-        primary_offset: offset,
-        noise_offset: offset_noise,
-        time_grid,
-        with_uncertainty: false,
-        estimand: SurvivalPredictEstimand::Plugin,
-    }
-}
-
-fn survival_entry_times(
-    model: &FittedModel,
-    data: ArrayView2<'_, f64>,
+    table: &EncodedDataset,
     col_map: &HashMap<String, usize>,
-) -> Result<Array1<f64>, SavedGenerativeError> {
-    let columns = resolve_saved_survival_time_columns(model, col_map).map_err(|reason| {
-        SavedGenerativeError::MissingRequiredInput {
-            reason: format!("survival window columns: {reason}"),
+    class: PredictModelClass,
+) -> Result<GenerativeSpec, String> {
+    let weights = model
+        .weight_column
+        .as_deref()
+        .map(|column| resolve_weight_column(table, col_map, Some(column)))
+        .transpose()?;
+    let likelihood = model.likelihood();
+    let cascade = model.saved_residual_cascade().map_err(String::from)?;
+    let (mean, scale, trial_weights) = match cascade {
+        Some((_, cascade)) => {
+            let prediction = predict_table(model, table, &PredictOptions::default())?;
+            let mean = prediction.column("mean_plugin");
+            let mean = mean.ok_or("a residual cascade publishes no plug-in mean")?.to_vec();
+            (Array1::from_vec(mean), Some(cascade.sigma2.sqrt()), false)
         }
-    })?;
-    let mut entry = Array1::<f64>::zeros(data.nrows());
-    for row in 0..data.nrows() {
-        let value = columns.row_entry_time(data, row);
-        if !(value.is_finite() && value >= 0.0) {
-            return Err(SavedGenerativeError::MissingRequiredInput {
-                reason: format!(
-                    "survival entry time at row {row} must be finite and non-negative, got {value}"
-                ),
-            });
-        }
-        entry[row] = value;
-    }
-    Ok(entry)
-}
-
-fn entry_surface_chunk_rows(total_rows: usize, live_surfaces_per_cell: usize) -> usize {
-    if total_rows == 0 {
-        return 1;
-    }
-    let target_bytes =
-        gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes;
-    let bytes_per_cell = std::mem::size_of::<f64>().saturating_mul(live_surfaces_per_cell.max(1));
-    let max_cells = target_bytes / bytes_per_cell;
-    max_cells.isqrt().max(1).min(total_rows)
-}
-
-fn conditional_window_survival(
-    survival_entry: f64,
-    survival_exit: f64,
-    row: usize,
-) -> Result<f64, SavedGenerativeError> {
-    if !(survival_entry.is_finite()
-        && survival_exit.is_finite()
-        && survival_entry > 0.0
-        && survival_exit >= 0.0)
-    {
-        return Err(SavedGenerativeError::Evaluation {
-            reason: format!(
-                "survival window row {row} produced invalid endpoint probabilities: entry={survival_entry}, exit={survival_exit}"
-            ),
-        });
-    }
-    let tolerance = 128.0 * f64::EPSILON * survival_entry.max(1.0);
-    if survival_exit > survival_entry + tolerance {
-        return Err(SavedGenerativeError::Evaluation {
-            reason: format!(
-                "survival window row {row} is non-monotone: S(exit)={survival_exit} exceeds S(entry)={survival_entry}"
-            ),
-        });
-    }
-    Ok((survival_exit / survival_entry).min(1.0))
-}
-
-fn single_cause_window_spec(
-    model: &FittedModel,
-    request: &SavedGenerativeInput<'_>,
-) -> Result<GenerativeSpec, SavedGenerativeError> {
-    let exit = predict_survival(
-        plugin_survival_request(
-            model,
-            request.data.view(),
-            request.col_map,
-            request.training_headers,
-            request.offset,
-            request.offset_noise,
-            None,
-        ),
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .map_err(|error| SavedGenerativeError::Evaluation {
-        reason: format!("saved survival exit probability: {error}"),
-    })?;
-    let n = request.data.nrows();
-    if exit.survival.shape() != [n, 1] {
-        return Err(SavedGenerativeError::InvalidState {
-            reason: format!(
-                "saved survival exit surface has shape {:?}, expected ({n}, 1)",
-                exit.survival.shape()
-            ),
-        });
-    }
-    let entry_times = survival_entry_times(model, request.data.view(), request.col_map)?;
-    let mut entry_survival = Array1::<f64>::zeros(n);
-    // `predict_survival` owns hazard, survival, and cumulative-hazard squares
-    // simultaneously. Budget the full live return, not only the one surface we
-    // retain the diagonal from.
-    let chunk_rows = entry_surface_chunk_rows(n, 3);
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        let grid = entry_times.slice(s![start..end]).to_vec();
-        let offset = request.offset.slice(s![start..end]).to_owned();
-        let offset_noise = request.offset_noise.slice(s![start..end]).to_owned();
-        let chunk = predict_survival(
-            plugin_survival_request(
-                model,
-                request.data.slice(s![start..end, ..]),
-                request.col_map,
-                request.training_headers,
-                &offset,
-                &offset_noise,
-                Some(&grid),
-            ),
-            SurvivalPredictionCovarianceMode::Conditional,
-        )
-        .map_err(|error| SavedGenerativeError::Evaluation {
-            reason: format!("saved survival entry probability rows {start}..{end}: {error}"),
-        })?;
-        if chunk.survival.shape() != [end - start, end - start] {
-            return Err(SavedGenerativeError::InvalidState {
-                reason: format!(
-                    "saved survival entry surface rows {start}..{end} has shape {:?}, expected ({}, {})",
-                    chunk.survival.shape(),
-                    end - start,
-                    end - start
-                ),
-            });
-        }
-        for local_row in 0..end - start {
-            entry_survival[start + local_row] = chunk.survival[[local_row, local_row]];
-        }
-    }
-    let mut event_probability = Array1::<f64>::zeros(n);
-    for row in 0..n {
-        event_probability[row] =
-            1.0 - conditional_window_survival(entry_survival[row], exit.survival[[row, 0]], row)?;
-    }
-    Ok(GenerativeSpec {
-        mean: event_probability,
-        noise: NoiseModel::Bernoulli,
-    })
-}
-
-fn competing_risks_window_spec(
-    model: &FittedModel,
-    request: &SavedGenerativeInput<'_>,
-) -> Result<GenerativeSpec, SavedGenerativeError> {
-    let exit = predict_competing_risks_survival(
-        plugin_survival_request(
-            model,
-            request.data.view(),
-            request.col_map,
-            request.training_headers,
-            request.offset,
-            request.offset_noise,
-            None,
-        ),
-        SurvivalPredictionCovarianceMode::Conditional,
-    )
-    .map_err(|error| SavedGenerativeError::Evaluation {
-        reason: format!("saved competing-risk exit probabilities: {error}"),
-    })?;
-    let n = request.data.nrows();
-    let causes = exit.cif.len();
-    if causes < 2 || exit.overall_survival.shape() != [n, 1] {
-        return Err(SavedGenerativeError::InvalidState {
-            reason: format!(
-                "saved competing-risk exit law has causes={causes}, overall-survival shape {:?}",
-                exit.overall_survival.shape()
-            ),
-        });
-    }
-    let entry_times = survival_entry_times(model, request.data.view(), request.col_map)?;
-    let mut entry_survival = Array1::<f64>::zeros(n);
-    let mut entry_cif = (0..causes)
-        .map(|_| Array1::<f64>::zeros(n))
-        .collect::<Vec<_>>();
-    // Each cause returns hazard, survival, cumulative hazard, and CIF, plus one
-    // overall-survival square. Account for all live matrices in the chunk
-    // policy; counting a single f64 surface underestimates peak memory by
-    // roughly 4K+1.
-    let live_surfaces = causes.saturating_mul(4).saturating_add(1);
-    let chunk_rows = entry_surface_chunk_rows(n, live_surfaces);
-    for start in (0..n).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(n);
-        let grid = entry_times.slice(s![start..end]).to_vec();
-        let offset = request.offset.slice(s![start..end]).to_owned();
-        let offset_noise = request.offset_noise.slice(s![start..end]).to_owned();
-        let chunk = predict_competing_risks_survival(
-            plugin_survival_request(
-                model,
-                request.data.slice(s![start..end, ..]),
-                request.col_map,
-                request.training_headers,
-                &offset,
-                &offset_noise,
-                Some(&grid),
-            ),
-            SurvivalPredictionCovarianceMode::Conditional,
-        )
-        .map_err(|error| SavedGenerativeError::Evaluation {
-            reason: format!(
-                "saved competing-risk entry probabilities rows {start}..{end}: {error}"
-            ),
-        })?;
-        if chunk.cif.len() != causes || chunk.overall_survival.shape() != [end - start, end - start]
-        {
-            return Err(SavedGenerativeError::InvalidState {
-                reason: format!(
-                    "saved competing-risk entry law rows {start}..{end} has causes={}, overall-survival shape {:?}",
-                    chunk.cif.len(),
-                    chunk.overall_survival.shape()
-                ),
-            });
-        }
-        for local_row in 0..end - start {
-            entry_survival[start + local_row] = chunk.overall_survival[[local_row, local_row]];
-            for cause in 0..causes {
-                entry_cif[cause][start + local_row] = chunk.cif[cause][[local_row, local_row]];
-            }
-        }
-    }
-
-    let labels = Array1::from_iter((0..=causes).map(|code| code as f64));
-    let mut probabilities = Array2::<f64>::zeros((n, causes + 1));
-    let mut mean = Array1::<f64>::zeros(n);
-    for row in 0..n {
-        let survival =
-            conditional_window_survival(entry_survival[row], exit.overall_survival[[row, 0]], row)?;
-        probabilities[[row, 0]] = survival;
-        let event_probability = 1.0 - survival;
-        let mut increments = vec![0.0_f64; causes];
-        let mut increment_sum = 0.0_f64;
-        for cause in 0..causes {
-            let increment = exit.cif[cause][[row, 0]] - entry_cif[cause][row];
-            let tolerance = 128.0 * f64::EPSILON;
-            if !increment.is_finite() || increment < -tolerance {
-                return Err(SavedGenerativeError::Evaluation {
-                    reason: format!(
-                        "competing-risk row {row}, cause {} has invalid CIF window increment {increment}",
-                        cause + 1
-                    ),
-                });
-            }
-            increments[cause] = increment.max(0.0);
-            increment_sum += increments[cause];
-        }
-        if event_probability > 0.0 && !(increment_sum.is_finite() && increment_sum > 0.0) {
-            return Err(SavedGenerativeError::Evaluation {
-                reason: format!(
-                    "competing-risk row {row} has event probability {event_probability} but no positive cause incidence increment"
-                ),
-            });
-        }
-        for cause in 0..causes {
-            let probability = if event_probability == 0.0 {
-                0.0
-            } else {
-                event_probability * increments[cause] / increment_sum
+        None => {
+            let fit = saved_fit_result(model)?;
+            let scale = match class {
+                PredictModelClass::Standard => family_noise_parameter(
+                    fit.likelihood_scale,
+                    fit.standard_deviation,
+                    &likelihood,
+                )
+                .map_err(|error| error.to_string())?,
+                _ => None,
             };
-            probabilities[[row, cause + 1]] = probability;
-            mean[row] += labels[cause + 1] * probability;
+            let (mean, _) = plugin_law(model, table, col_map)?;
+            (mean, scale, fit.artifacts.binomial_trial_counts)
         }
-    }
-    Ok(GenerativeSpec {
+    };
+    let prediction = PredictResult {
+        eta: mean.clone(),
         mean,
+    };
+    generativespec_from_predict(prediction, likelihood, scale, weights.as_ref(), trial_weights)
+        .map_err(|error| error.to_string())
+}
+
+/// Each row's plug-in mean, and its fitted scale where the class has one.
+fn plugin_law(
+    model: &FittedModel,
+    table: &EncodedDataset,
+    col_map: &HashMap<String, usize>,
+) -> Result<(Array1<f64>, Option<Array1<f64>>), String> {
+    let predictor = model.predictor()?;
+    let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
+    let chunk = chunk_rows(saved_fit_result(model)?.beta.len());
+    let law = in_row_chunks(table.values.nrows(), chunk, |rows| {
+        let input = inputs.of(rows)?;
+        let mean = predictor
+            .predict_plugin_response(&input)
+            .map_err(|error| error.to_string())?
+            .mean;
+        let scale = predictor
+            .fitted_scale()
+            .map(|scale| scale.family_scale(&input))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        Ok(columns([Some(mean), scale].into_iter().flatten()))
+    })?;
+    let mut columns = law.columns.into_iter().map(|(_, values)| Array1::from_vec(values));
+    let mean = columns.next().ok_or("the plug-in law of a table has no mean")?;
+    Ok((mean, columns.next()))
+}
+
+/// Unnamed columns of a row chunk.
+fn columns(values: impl Iterator<Item = Array1<f64>>) -> Prediction {
+    Prediction {
+        columns: values.map(|column| (String::new(), column.to_vec())).collect(),
+        ..Prediction::default()
+    }
+}
+
+fn window_law(
+    model: &FittedModel,
+    table: &EncodedDataset,
+    col_map: &HashMap<String, usize>,
+) -> Result<GenerativeSpec, String> {
+    let (offset, noise_offset) = PredictOptions::default().offsets(model, table, col_map)?;
+    let rows = table.values.nrows();
+    let law = in_row_chunks(rows, chunk_rows(saved_fit_result(model)?.beta.len()), |rows| {
+        let window = Windows {
+            model,
+            col_map,
+            data: table.values.slice(s![rows.clone(), ..]),
+            offset: offset.slice(s![rows.clone()]).to_owned(),
+            noise_offset: noise_offset.slice(s![rows]).to_owned(),
+        };
+        Ok(columns(window.code_probabilities()?.into_iter()))
+    })?;
+    let codes = law.columns.len();
+    let probabilities = Array2::from_shape_fn((rows, codes), |(row, code)| law.columns[code].1[row]);
+    if codes == 2 {
+        return Ok(GenerativeSpec {
+            mean: probabilities.column(1).to_owned(),
+            noise: NoiseModel::Bernoulli,
+        });
+    }
+    let labels = Array1::from_iter((0..codes).map(|code| code as f64));
+    Ok(GenerativeSpec {
+        mean: probabilities.dot(&labels),
         noise: NoiseModel::Categorical {
             probabilities,
             labels,
@@ -410,248 +188,164 @@ fn competing_risks_window_spec(
     })
 }
 
-fn survival_window_generative_spec(
-    model: &FittedModel,
-    request: &SavedGenerativeInput<'_>,
-) -> Result<GenerativeSpec, SavedGenerativeError> {
-    match &model.payload().family_state {
-        FittedFamily::LatentSurvival { .. } | FittedFamily::LatentBinary { .. } => {
-            let result = predict_latent_window_survival(plugin_survival_request(
-                model,
-                request.data.view(),
-                request.col_map,
-                request.training_headers,
-                request.offset,
-                request.offset_noise,
-                None,
-            ))
-            .map_err(|error| SavedGenerativeError::Evaluation {
-                reason: format!("saved latent window probability: {error}"),
-            })?;
-            let event_probability = result.window_survival.mapv(|survival| 1.0 - survival);
-            Ok(GenerativeSpec {
-                mean: event_probability,
-                noise: NoiseModel::Bernoulli,
-            })
+/// Rows of a survival model, each with its own follow-up window.
+struct Windows<'a> {
+    model: &'a FittedModel,
+    col_map: &'a HashMap<String, usize>,
+    data: ArrayView2<'a, f64>,
+    offset: Array1<f64>,
+    noise_offset: Array1<f64>,
+}
+
+impl Windows<'_> {
+    fn request(&self) -> SurvivalPredictRequest<'_> {
+        SurvivalPredictRequest {
+            model: self.model,
+            data: self.data,
+            col_map: self.col_map,
+            training_headers: self.model.training_headers.as_ref(),
+            primary_offset: &self.offset,
+            noise_offset: &self.noise_offset,
+            time_grid: None,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
         }
-        FittedFamily::Survival { .. } if model.payload().survival_cause_count.unwrap_or(1) > 1 => {
-            competing_risks_window_spec(model, request)
+    }
+
+    /// The survival of every row to its exit time, then the incidence of each cause by then where
+    /// the model has several.
+    fn occupancy(&self) -> Result<Vec<Array1<f64>>, String> {
+        let conditional = InferenceCovarianceMode::Conditional;
+        let of_exit = |surface: &Array2<f64>| surface.column(0).to_owned();
+        if self.model.survival_cause_count.is_some_and(|causes| causes > 1) {
+            let law = predict_competing_risks_survival(self.request(), conditional)?;
+            return Ok(std::iter::once(&law.overall_survival).chain(&law.cif).map(of_exit).collect());
         }
-        FittedFamily::Survival { .. } => single_cause_window_spec(model, request),
-        family => Err(SavedGenerativeError::InvalidState {
-            reason: format!("survival model class carries non-survival fitted family {family:?}"),
-        }),
+        Ok(vec![of_exit(&predict_survival(self.request(), conditional)?.survival)])
+    }
+
+    /// The probability of each event code, one column per code.
+    fn code_probabilities(&self) -> Result<Vec<Array1<f64>>, String> {
+        let likelihood = require_saved_survival_likelihood_mode(self.model)?;
+        if matches!(
+            likelihood,
+            SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary
+        ) {
+            let survival = predict_latent_window_survival(self.request())?.window_survival;
+            let event = survival.mapv(|survival| 1.0 - survival);
+            return Ok(vec![survival, event]);
+        }
+        let at_exit = self.occupancy()?;
+        // Every row is event-free at the time origin, so only a later entry conditions its window.
+        let times = resolve_saved_survival_time_columns(self.model, self.col_map)?;
+        let entry = |row: usize| times.row_entry_time(self.data, row);
+        let late: Vec<usize> = (0..self.data.nrows()).filter(|&row| entry(row) > 0.0).collect();
+        let mut at_entry: Vec<Array1<f64>> =
+            at_exit.iter().map(|column| Array1::zeros(column.len())).collect();
+        at_entry[0].fill(1.0);
+        if !late.is_empty() {
+            let mut data = self.data.select(Axis(0), &late);
+            for (mut values, &row) in data.outer_iter_mut().zip(&late) {
+                values[times.exit_col] = entry(row);
+            }
+            if let Some(column) = times.entry_col {
+                data.column_mut(column).fill(0.0);
+            }
+            let earlier = Windows {
+                model: self.model,
+                col_map: self.col_map,
+                data: data.view(),
+                offset: self.offset.select(Axis(0), &late),
+                noise_offset: self.noise_offset.select(Axis(0), &late),
+            };
+            for (column, values) in at_entry.iter_mut().zip(earlier.occupancy()?) {
+                for (&row, value) in late.iter().zip(values) {
+                    column[row] = value;
+                }
+            }
+        }
+        let mut codes = vec![Array1::zeros(self.data.nrows()); at_exit.len().max(2)];
+        for row in 0..self.data.nrows() {
+            let of_row = |columns: &[Array1<f64>]| -> Vec<f64> {
+                columns.iter().map(|column| column[row]).collect()
+            };
+            let window = window_code_probabilities(&of_row(&at_entry), &of_row(&at_exit))
+                .map_err(|error| format!("the follow-up window of row {row}: {error}"))?;
+            for (column, probability) in codes.iter_mut().zip(window) {
+                column[row] = probability;
+            }
+        }
+        Ok(codes)
     }
 }
 
-/// Reconstruct the fitted observation distribution at new rows.
-///
-/// This is the sole saved-model capability dispatch for both the CLI generate
-/// command and Python `Model.sample_replicates`.  It never refits,
-/// substitutes unit weights, or keeps a second response-family allowlist at an
-/// API boundary.
-pub fn generative_spec_for_saved_model(
-    model: &FittedModel,
-    request: SavedGenerativeInput<'_>,
-) -> Result<GenerativeSpec, SavedGenerativeError> {
-    let SavedGenerativeInput {
-        data,
-        col_map,
-        training_headers,
-        offset,
-        offset_noise,
-        noise_offset_supplied,
-        prior_weights,
-    } = request;
-    // An expectile target (one level or a joint set) names asymmetric
-    // least-squares surfaces, not an observation law to sample.
-    if !matches!(model.estimator(), FittedEstimator::Likelihood) {
-        return Err(SavedGenerativeError::UnsupportedSampler {
-            model_class: model.predict_model_class(),
-            family: model.payload().family.clone(),
-        });
+/// The probability of each event code over a window, from the occupancies `[S]` or `[S, F₁, …, F_K]`
+/// at its two ends. The event probability `1 − S(exit)/S(entry)` is shared among several causes in
+/// proportion to the incidence each gained.
+fn window_code_probabilities(entry: &[f64], exit: &[f64]) -> Result<Vec<f64>, String> {
+    let survived = exit[0] / entry[0];
+    let rounding = 128.0 * f64::EPSILON;
+    if !(entry[0] > 0.0 && survived >= 0.0 && survived <= 1.0 + rounding) {
+        return Err(format!(
+            "survival is {} at its entry and {} at its exit",
+            entry[0], exit[0]
+        ));
     }
-
-    let model_class = model.predict_model_class();
-    let weights = validated_prior_weights(model, data.nrows(), prior_weights)?;
-    let predictor_response = || {
-        let input = build_predict_input_for_model(
-            model,
-            data.view(),
-            col_map,
-            training_headers,
-            offset,
-            offset_noise,
-            noise_offset_supplied,
-        )
-        .map_err(|reason| SavedGenerativeError::Evaluation {
-            reason: format!("prediction input: {reason}"),
-        })?;
-        let predictor =
-            model
-                .predictor()
-                .map_err(|reason| SavedGenerativeError::MissingSavedState {
-                    model_class,
-                    reason: format!("canonical predictor could not be reconstructed: {reason}"),
-                })?;
-        let prediction = predictor.predict_plugin_response(&input).map_err(|error| {
-            SavedGenerativeError::Evaluation {
-                reason: format!("plug-in response prediction: {error}"),
-            }
-        })?;
-        Ok::<_, SavedGenerativeError>((input, predictor, prediction))
-    };
-
-    match model_class {
-        PredictModelClass::GaussianLocationScale => {
-            let (input, predictor, prediction) = predictor_response()?;
-            let sigma = predictor
-                .predict_noise_scale(&input)
-                .map_err(|error| SavedGenerativeError::Evaluation {
-                    reason: format!("Gaussian location-scale noise prediction: {error}"),
-                })?
-                .ok_or_else(|| SavedGenerativeError::MissingSavedState {
-                    model_class,
-                    reason: "canonical predictor defines no Gaussian sigma channel".to_string(),
-                })?;
-            if sigma.len() != prediction.mean.len() {
-                return Err(SavedGenerativeError::InvalidState {
-                    reason: format!(
-                        "Gaussian location-scale sigma length {} does not match mean length {}",
-                        sigma.len(),
-                        prediction.mean.len(),
-                    ),
-                });
-            }
-            Ok(GenerativeSpec {
-                mean: prediction.mean,
-                noise: NoiseModel::Gaussian { sigma },
-            })
-        }
-        PredictModelClass::DispersionLocationScale => {
-            let (input, predictor, prediction) = predictor_response()?;
-            let dispersion = predictor
-                .predict_dispersion_scale(&input)
-                .map_err(|error| SavedGenerativeError::Evaluation {
-                    reason: format!("dispersion location-scale noise prediction: {error}"),
-                })?
-                .ok_or_else(|| SavedGenerativeError::MissingSavedState {
-                    model_class,
-                    reason: "canonical predictor defines no per-row dispersion channel".to_string(),
-                })?;
-            let noise = NoiseModel::from_likelihood_with_per_row_dispersion(
-                &model.likelihood(),
-                dispersion,
-            )
-            .map_err(|error| SavedGenerativeError::InvalidState {
-                reason: format!("dispersion location-scale observation law: {error}"),
-            })?;
-            Ok(GenerativeSpec {
-                mean: prediction.mean,
-                noise,
-            })
-        }
-        PredictModelClass::Standard => {
-            let (_, _, prediction) = predictor_response()?;
-            let fit = model
-                .fit_result
-                .as_ref()
-                .or_else(|| model.unified())
-                .ok_or_else(|| SavedGenerativeError::MissingSavedState {
-                    model_class,
-                    reason: "fitted dispersion metadata is absent".to_string(),
-                })?;
-            let likelihood = model.likelihood();
-            let parameter =
-                family_noise_parameter(fit.likelihood_scale, fit.standard_deviation, &likelihood)
-                    .map_err(|error| SavedGenerativeError::InvalidState {
-                    reason: format!("fitted family noise parameter: {error}"),
-                })?;
-            generativespec_from_predict(
-                prediction,
-                likelihood,
-                parameter,
-                weights,
-                fit.artifacts.binomial_trial_counts,
-            )
-            .map_err(|error| SavedGenerativeError::InvalidState {
-                reason: format!("fitted observation law: {error}"),
-            })
-        }
-        PredictModelClass::BinomialLocationScale | PredictModelClass::BernoulliMarginalSlope => {
-            let (_, _, prediction) = predictor_response()?;
-            let noise =
-                NoiseModel::from_likelihood(&model.likelihood(), prediction.mean.len(), None)
-                    .map_err(|error| SavedGenerativeError::InvalidState {
-                        reason: format!("fitted Bernoulli observation law: {error}"),
-                    })?;
-            Ok(GenerativeSpec {
-                mean: prediction.mean,
-                noise,
-            })
-        }
-        PredictModelClass::TransformationNormal => {
-            let grid = build_transformation_normal_quantile_grid(
-                model,
-                data,
-                col_map,
-                training_headers,
-                offset,
-            )
-            .map_err(|reason| SavedGenerativeError::Evaluation {
-                reason: format!("transformation-normal quantile grid: {reason}"),
-            })?;
-            Ok(GenerativeSpec {
-                mean: grid.conditional_mean,
-                noise: NoiseModel::TransformationNormalQuantile { table: grid.table },
-            })
-        }
-        PredictModelClass::Survival => survival_window_generative_spec(
-            model,
-            &SavedGenerativeInput {
-                data,
-                col_map,
-                training_headers,
-                offset,
-                offset_noise,
-                noise_offset_supplied,
-                prior_weights,
-            },
-        ),
+    let survived = survived.min(1.0);
+    let event = 1.0 - survived;
+    if exit.len() == 1 {
+        return Ok(vec![survived, event]);
     }
+    let gained: Vec<f64> =
+        exit[1..].iter().zip(&entry[1..]).map(|(exit, entry)| (exit - entry).max(0.0)).collect();
+    let total: f64 = gained.iter().sum();
+    if event > 0.0 && !(total > 0.0 && total.is_finite()) {
+        return Err(format!("an event has probability {event} and no cause gained incidence"));
+    }
+    let share = |gain: &f64| if event > 0.0 { event * (gain / total) } else { 0.0 };
+    Ok(std::iter::once(survived).chain(gained.iter().map(share)).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_models::inference::model::{
-        FittedModel, FittedModelPayload,
-    };
-    use ndarray::Array2;
+    use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+    use gam_models::inference::model::{FittedFamily, FittedModelPayload};
+    use gam_models::inference::model_payload_builders::assemble_residual_cascade_payload;
+    use gam_solve::residual_cascade::fit_residual_cascade;
+    use ndarray::array;
+    use rand::{SeedableRng, rngs::StdRng};
+    use rand_distr::{Distribution, StandardNormal};
+    use std::f64::consts::TAU;
 
-    #[test]
-    fn event_window_probability_is_the_conditional_survival_ratio() {
-        let conditional = conditional_window_survival(0.8, 0.2, 0).unwrap();
-        assert_eq!(conditional.to_bits(), 0.25_f64.to_bits());
-        let event_probability = 1.0 - conditional;
-        assert_eq!(event_probability.to_bits(), 0.75_f64.to_bits());
+    fn table(names: &[&str], values: Array2<f64>) -> EncodedDataset {
+        let column = |name: &&str| SchemaColumn {
+            name: name.to_string(),
+            kind: ColumnKindTag::Continuous,
+            levels: vec![],
+        };
+        EncodedDataset {
+            headers: names.iter().map(|name| name.to_string()).collect(),
+            values,
+            schema: DataSchema {
+                columns: names.iter().map(column).collect(),
+            },
+            column_kinds: vec![ColumnKindTag::Continuous; names.len()],
+        }
     }
 
     #[test]
-    fn event_window_probability_rejects_nonmonotone_or_depleted_entry_mass() {
-        assert!(conditional_window_survival(0.4, 0.5, 3).is_err());
-        assert!(conditional_window_survival(0.0, 0.0, 4).is_err());
-    }
-
-    #[test]
-    fn entry_surface_chunk_budget_counts_every_live_matrix() {
-        let surfaces = 9;
-        let rows = entry_surface_chunk_rows(usize::MAX, surfaces);
-        let live_bytes = rows * rows * surfaces * std::mem::size_of::<f64>();
-        assert!(
-            live_bytes
-                <= gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes
-        );
+    fn a_window_conditions_on_survival_to_its_entry() {
+        assert_eq!(window_code_probabilities(&[0.8], &[0.2]).unwrap(), vec![0.25, 0.75]);
+        // Deep in the tail `1 - S` has no digits left, and the window still does.
+        let tail = window_code_probabilities(&[1e-20], &[2.5e-21]).unwrap();
+        assert!((tail[1] - 0.75).abs() < 1e-15);
+        let causes = window_code_probabilities(&[0.8, 0.1, 0.1], &[0.4, 0.4, 0.2]).unwrap();
+        for (actual, expected) in causes.iter().zip([0.5, 0.375, 0.125]) {
+            assert!((actual - expected).abs() < 1e-15);
+        }
+        assert!(window_code_probabilities(&[0.4], &[0.5]).is_err());
+        assert!(window_code_probabilities(&[0.0], &[0.0]).is_err());
     }
 
     #[test]
@@ -669,29 +363,60 @@ mod tests {
         );
         payload.estimator = FittedEstimator::Expectile { tau: 0.9 };
         let model = FittedModel::from_payload(payload);
-        let data = Array2::<f64>::zeros((1, 0));
-        let columns = HashMap::new();
-        let zero = Array1::<f64>::zeros(1);
-        let error = generative_spec_for_saved_model(
-            &model,
-            SavedGenerativeInput {
-                data: data.view(),
-                col_map: &columns,
-                training_headers: None,
-                offset: &zero,
-                offset_noise: &zero,
-                noise_offset_supplied: false,
-                prior_weights: None,
-            },
-        )
-        .expect_err("an expectile estimator alone does not define an observation sampler");
-        assert!(matches!(
-            error,
-            SavedGenerativeError::UnsupportedSampler {
-                family,
-                model_class: PredictModelClass::Standard,
-            } if family == "expectile(0.9)"
-        ));
+        let error = generative_spec_for_saved_model(&model, &table(&[], Array2::zeros((1, 0))))
+            .expect_err("an expectile estimator alone does not define an observation sampler");
+        assert!(error.contains("expectile(0.9)") && error.contains("no observation-replicate"));
     }
 
+    /// A weighted residual cascade draws around the surface it publishes, each row with its own
+    /// weight's share of the noise.
+    #[test]
+    fn a_weighted_cascade_draws_with_each_rows_own_scale() {
+        let mut rng = StdRng::seed_from_u64(0x1032);
+        // The additive recurrence that spreads points evenly over the unit square.
+        let values = Array2::from_shape_vec(
+            (800, 4),
+            (0..800)
+                .flat_map(|row| {
+                    let [x, z] = [0.754_877_666_2, 0.569_840_291_0]
+                        .map(|step: f64| (0.5 + step * f64::from(row)).fract());
+                    let w = if row % 2 == 0 { 1.0 } else { 9.0 };
+                    let noise: f64 = StandardNormal.sample(&mut rng);
+                    let y = (TAU * x).sin() * (TAU * z).sin() + 0.1 * noise / f64::sqrt(w);
+                    [x, z, w, y]
+                })
+                .collect(),
+        )
+        .expect("four columns");
+        let [x, z, w, y] = [0, 1, 2, 3].map(|column| values.column(column).to_vec());
+        let fit = fit_residual_cascade(&[&x, &z], &y, &w, &[1.0, 1.0], 2.0).expect("fit");
+        let data = table(&["x", "z", "w", "y"], values);
+        let mut payload = assemble_residual_cascade_payload(
+            "y ~ duchon(x, z)".to_string(),
+            vec!["x".to_string(), "z".to_string()],
+            &fit,
+            data.schema.clone(),
+            data.headers.clone(),
+            data.feature_ranges(),
+        );
+        payload.weight_column = Some("w".to_string());
+        let model = FittedModel::from_payload(payload);
+
+        let rows = table(&["x", "z", "w"], array![[0.3, 0.6, 1.0], [0.3, 0.6, 9.0]]);
+        let spec = generative_spec_for_saved_model(&model, &rows).expect("the cascade's law");
+        let mean = fit.predict(&[0.3, 0.6]).expect("the fitted surface").0;
+        let NoiseModel::Gaussian { sigma } = spec.noise else {
+            panic!("a Gaussian cascade has Gaussian noise");
+        };
+        for (found, wanted) in [
+            (spec.mean[0], mean),
+            (spec.mean[1], mean),
+            (sigma[0], fit.sigma2.sqrt()),
+            (sigma[1], fit.sigma2.sqrt() / 3.0),
+        ] {
+            assert!((found - wanted).abs() <= 1e-10 * wanted.abs(), "{found} against {wanted}");
+        }
+        let unweighted = table(&["x", "z"], array![[0.3, 0.6]]);
+        assert!(generative_spec_for_saved_model(&model, &unweighted).is_err());
+    }
 }

@@ -314,7 +314,10 @@ pub(crate) fn assemble_custom_family_fit_result(
             let smoothing_corrected =
                 smoothing_corrected.map(|corrected| crate::covariance::SmoothingCorrected {
                     correction: canonical.gauge.lift_covariance(&corrected.correction),
-                    first_order: canonical.gauge.lift_covariance(&corrected.first_order),
+                    first_order: corrected
+                        .first_order
+                        .as_ref()
+                        .map(|first_order| canonical.gauge.lift_covariance(first_order)),
                     covariance: canonical.gauge.lift_covariance(&corrected.covariance),
                     ..corrected
                 });
@@ -771,11 +774,11 @@ fn stacked_block_design_gram(specs: &[ParameterBlockSpec]) -> Option<Array2<f64>
 /// (the warp basis is evaluated at the current index), transformation models
 /// with an `I`-spline cone, constrained PIRLS, locscale with a nonlinear warp —
 /// `argmin ℓ_p(·, ρ)` can be a set of disconnected modes. Without a selection rule,
-/// `θ̂` is a functional of the solver's trajectory and of the persistent cache,
+/// `θ̂` is a functional of the solver's trajectory and of the start it was given,
 /// so `V` is not a function, and three things follow that this codebase has been
 /// treating as separate defects:
 ///
-/// * the same data and model fit differently depending on cache state (#2363);
+/// * the same data and model fit differently depending on the start (#2363);
 /// * the envelope identity `dV/dρ = ∂ℓ_p/∂ρ|_θ̂` holds only along a branch that
 ///   is continuous in ρ, so evaluations that land on different branches produce
 ///   a gradient describing one branch and a value sequence walking another —
@@ -2359,71 +2362,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
 
     let label_layout = penalty_label_layout_with_joint(specs, penalty_counts.clone(), joint_specs)?;
-    let mut rho0 = label_layout.initial_rho.clone();
-    // One warm-start source per fit: a `warm_start_from` point (gam#3002) replaces
-    // the persistent store's records and artifacts.
-    let (persistent_warm_start_cache, mut persistent_warm_start) = if options.warm_start.is_some() {
-        (None, None)
-    } else {
-        load_persistent_custom_family_warm_start::<F>(family, specs, options, rho0.len())?
-    };
-    // The cross-fit `FitArtifact` transfer (consume/capture below) reuses
-    // per-block β/ρ from a structurally-matching prior fit under a descriptor
-    // key that deliberately EXCLUDES the response. Per the
-    // `persistent_warm_start_fingerprint` contract, reusing β across fits is
-    // only admissible for families that opt into persistent warm-starts by
-    // providing a likelihood-data fingerprint (which is exactly what makes
-    // `persistent_warm_start_cache` `Some`). A family that opts out refuses a
-    // configured store above (gam#3002), so with no store it cold-starts and
-    // repeat fits of the same model are
-    // bit-reproducible: without this gate a second structurally-identical fit
-    // warm-starts off the first and settles on a different point within the
-    // inner solve's flat-basin tolerance (gam#1607 cluster 4 — the location-
-    // scale engine-vs-reference exact-replay parity), and successive process
-    // runs drift as each seeds off the previous run's on-disk artifact.
-    // Cross-fit warm start: when the exact response-keyed inner cache MISSES
-    // (a new fold / row population / reduced width), fall back to the
-    // descriptor-indexed FitArtifact store and transfer BOTH the smoothing
-    // parameters ρ AND a function-space-projected starting β from a
-    // structurally-matching prior fit. The parent stores RAW β; we least-
-    // squares project it onto this fold's reduced subspace via the new gauge
-    // lift `T_b`, so the transfer survives a differing reduced width (the LOSO
-    // p=37 vs p=35 case that the exact-key path skips with "cached inner beta
-    // length mismatch"). This is exactness-preserving — a warm (ρ, β) only sets
-    // the inner Newton / outer REML starting iterate, which still runs to its
-    // KKT/REML certificate — and behavior-neutral on a cold store (no parent ⇒
-    // rho0 + cold β unchanged). Any anomaly degrades that block (or the whole
-    // transfer) to cold.
-    if persistent_warm_start.is_none() && !rho0.is_empty() {
-        if let Some(cache) = persistent_warm_start_cache.as_ref() {
-            if let Some(warm) = consume_fit_artifact::<F>(
-                &cache.store,
-                specs,
-                &canonical.gauge,
-                &label_layout.physical_to_outer,
-                &rho0,
-            ) {
-                let beta_widths_ok = warm.block_beta.len() == specs.len()
-                    && warm
-                        .block_beta
-                        .iter()
-                        .zip(specs.iter())
-                        .all(|(beta, spec)| beta.len() == spec.design.ncols());
-                if warm.rho.len() == rho0.len()
-                    && warm.rho.iter().all(|v| v.is_finite())
-                    && beta_widths_ok
-                {
-                    rho0 = warm.rho.clone();
-                    // Route the projected β through the same inner warm-start
-                    // channel the exact-key path uses (`CustomOuterState::new`):
-                    // the inner solve's cold-start path copies per-block β where
-                    // the reduced width matches and ignores it otherwise.
-                    persistent_warm_start = Some(warm);
-                }
-            }
-        }
-    }
-
+    let rho0 = label_layout.initial_rho.clone();
     if rho0.is_empty() {
         let physical_rho0 = expand_labeled_log_lambdas(&rho0, &label_layout)?;
         let per_block = split_labeled_log_lambdas(&rho0, &label_layout)?;
@@ -2432,7 +2371,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             specs,
             &per_block,
             options,
-            persistent_warm_start.as_ref(),
+            None,
         )
         .map_err(|mut refusal| {
             refusal.map_descending_ray_direction(&|reduced| {
@@ -2440,15 +2379,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             });
             refusal
         })?;
-        let warm_start = constrained_warm_start_from_inner(&rho0, &inner);
-        // An unconverged solve never seeds a later fit (#2902).
-        if inner.converged {
-            store_persistent_custom_family_warm_start(
-                persistent_warm_start_cache.as_ref(),
-                specs,
-                &warm_start,
-            );
-        }
         if !inner.converged {
             // The terminal verdict travels typed, as the fixed-log-lambda route
             // returns it (#1561): the Jeffreys arming lifecycle reads its terminal
@@ -2522,23 +2452,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             context: "fit_custom_family no-smoothing penalized objective",
             reason: reason.to_string(),
         })?;
-        // Cross-fit FitArtifact capture (Phase 0/1): persist the converged
-        // raw-β + ρ under the descriptor-indexed keyspace so a later fold
-        // can warm-start its ρ. Best-effort; never affects this fit. Gated on
-        // the same opt-in as the consume side (gam#1607) so opt-out families
-        // publish nothing and stay bit-reproducible across repeat fits/runs.
-        if let Some(cache) = persistent_warm_start_cache.as_ref() {
-            capture_fit_artifact::<F>(
-                &cache.store,
-                specs,
-                &canonical.gauge,
-                &warm_start.block_beta,
-                &warm_start.rho,
-                &label_layout.physical_to_outer,
-                penalized_objective,
-                true,
-            );
-        }
         install_reported_posterior_mean(
             family,
             specs,
@@ -2712,8 +2625,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // whole fit does not make `V(ρ)` well defined, it only denies the caller the
     // answer that the pre-#2366 seed would have produced. Measured on the
     // penguins stride-4 armed refit, that asymmetry was the entire user-visible
-    // failure — a `FIT FAILED after 8.9s` where the seed the caller had already
-    // certified was sitting in `persistent_warm_start`.
+    // failure — a `FIT FAILED after 8.9s` where the caller's own seed was already
+    // certified.
     //
     // What a decline costs is real and is logged rather than hidden: the mode is
     // then selected by the caller's coefficients, so `θ̂` is a functional of the
@@ -2802,15 +2715,12 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 log::debug!(
                     "[OUTER] #2661 anchored continuation declined with typed refusal: {refusal}"
                 );
-                (
-                    persistent_warm_start.clone(),
-                    declined_continuation_selection(&refusal),
-                )
+                (None, declined_continuation_selection(&refusal))
             }
         }
     } else {
         (
-            persistent_warm_start.clone(),
+            None,
             gam_solve::model_types::CoefficientModeSelection::UniqueMode,
         )
     };
@@ -2827,7 +2737,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // objective (`evaluate_on_branch`). A family whose inner objective has one mode needs none.
     let fixed_starts = fixed_mode_starts(
         family,
-        [canonical_seed.clone(), persistent_warm_start.clone()],
+        [canonical_seed.clone(), None],
     );
     let problem = OuterProblem::new(n_rho)
         .with_stuck_stall_cold_reeval_signal(
@@ -2907,41 +2817,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     // The search enters from the one start `rho0`: the caller's pinned ρ, the
     // validated warm ρ, or the derived cold start. No seed lattice is ranked
     // in front of it; the certified outer search owns every move from there.
-    let warm_start_present = persistent_warm_start.is_some();
-    // A low-level caller-keyed session wins. Otherwise derive the outer stream
-    // from the same explicit store and structural key used by the block record
-    // and cross-fit artifact owners.
-    // One warm-start source per fit: a warm start replaces the opportunistic
-    // outer cache.
-    let cache_session = if options.warm_start.is_some() {
-        None
-    } else {
-        options.cache_session.clone().or_else(|| {
-            persistent_warm_start_cache.as_ref().and_then(|cache| {
-                gam_solve::persistent_warm_start::open_outer_session(&cache.store, &cache.key)
-            })
-        })
-    };
-    let outer_cache_attached = cache_session.is_some();
-    let problem = if let Some(session) = cache_session {
-        let key_hex = session.key().to_hex();
-        log::debug!(
-            "[CACHE] attach key={}.. family-tag={} backend=outer-strategy mirrors={}",
-            &key_hex[..8.min(key_hex.len())],
-            std::any::type_name::<F>()
-                .rsplit("::")
-                .next()
-                .unwrap_or("?"),
-            options.cache_mirror_sessions.len(),
-        );
-        let mut p = problem.with_cache_session(session);
-        if !options.cache_mirror_sessions.is_empty() {
-            p = p.with_cache_mirror_sessions(options.cache_mirror_sessions.clone());
-        }
-        p
-    } else {
-        problem
-    };
     // The one warm-start rule (gam#3002, `OuterProblem::with_warm_start`): on the
     // parent's inputs the point resumes the search that certified it, and every
     // other search runs cold; on other inputs it can only join the independent
@@ -3112,10 +2987,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                         gam_problem::HessianValue::Dense(hessian) => {
                             hessian.iter().all(|v| v.is_finite())
                         }
-                        gam_problem::HessianValue::Operator(op) => {
-                            !request_hessian || op.dim() == rho.len()
-                        }
-                        gam_problem::HessianValue::Unavailable => !request_hessian,
+                        _ => !request_hessian,
                     } =>
             {
                 let warm_start = eval.warm_start.clone();
@@ -3124,11 +2996,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     outer.record_cold_mode(rho, warm_start.clone());
                 }
                 outer.record_first_order_mode(warm_start.clone());
-                store_persistent_custom_family_warm_start(
-                    persistent_warm_start_cache.as_ref(),
-                    specs,
-                    &warm_start,
-                );
                 outer.last_error = None;
                 outer.last_criterion_rank = eval.criterion_rank;
                 outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
@@ -3404,12 +3271,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
 
     // A family that declares starts beside the fit's own searches each one in its
     // own run, in parallel, and keeps the best certified (gnomon#2359), when it runs
-    // each search on its own member. A warm start or a cached outer session already
-    // names the search's start, so those fits run the one search from it.
+    // each search on its own member.
     let independent_search = family.independent_outer_search().filter(|search| {
         !search.additional_outer_start_levels().is_empty()
-            && !warm_start_present
-            && !outer_cache_attached
     });
     let (outer_result, mut outer_state) = if let Some(search) = independent_search {
         // The family predicts one search's working set with its caches at the
@@ -3493,13 +3357,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 .as_ref()
                 .map(|warm| warm.rho.to_vec())
                 .unwrap_or_else(|| rho0.to_vec());
-            if let Some(warm) = outer_state.warm_cache.as_ref() {
-                store_persistent_custom_family_warm_start(
-                    persistent_warm_start_cache.as_ref(),
-                    specs,
-                    warm,
-                );
-            }
             return Err(CustomFamilyError::OuterSmoothingFailed {
                 reason: format!(
                     "outer smoothing optimization failed certified-fit validation after exhausting strategy fallbacks: \
@@ -3541,10 +3398,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let mode = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let CustomFamilyOwnedMode {
         objective: penalized_objective,
-        rho: mode_rho,
         hyper_values: mode_hyper_values,
         mut inner,
-        psi_scores: _,
+        ..
     } = mode;
     if !mode_hyper_values.is_empty() {
         return Err(CustomFamilyError::Optimization {
@@ -3580,12 +3436,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         final_options.joint_penalties = Some(std::sync::Arc::new(bundle));
     }
 
-    let final_warm_start = constrained_warm_start_from_inner(&mode_rho, &inner);
-    store_persistent_custom_family_warm_start(
-        persistent_warm_start_cache.as_ref(),
-        specs,
-        &final_warm_start,
-    );
     audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
 
     // Consume the exact returned-beta authority retained by the inner solve.
@@ -3628,23 +3478,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         improper_penalty_null_posterior,
         likelihood,
     } = posterior;
-    // Cross-fit FitArtifact capture (Phase 0/1) for the converged smoothing
-    // fit: persist the descriptor-indexed raw-β + ρ so a later fold transfers
-    // ρ. Best-effort; never affects this fit's result. Gated on the same opt-in
-    // as the consume side (gam#1607) so opt-out families publish nothing and
-    // stay bit-reproducible across repeat fits/runs.
-    if let Some(cache) = persistent_warm_start_cache.as_ref() {
-        capture_fit_artifact::<F>(
-            &cache.store,
-            specs,
-            &canonical.gauge,
-            &final_warm_start.block_beta,
-            &final_warm_start.rho,
-            &label_layout.physical_to_outer,
-            penalized_objective,
-            true,
-        );
-    }
     let rho_star_physical = expand_labeled_log_lambdas(&rho_star, &label_layout)?;
     let physical_lambdas = exact_lambdas_from_log_strengths(
         &rho_star_physical,

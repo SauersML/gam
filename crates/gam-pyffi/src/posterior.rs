@@ -3,12 +3,9 @@
 use crate::errors::detach_py_result;
 use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
-use gam::data::EncodedDataset;
 use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::prediction_model_class_label;
-use gam::inference::model::FittedModel;
 use gam::sample::NutsConfig;
-use gam_predict::posterior_bands;
 use ndarray::{Array2, ArrayView2};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -84,10 +81,10 @@ fn posterior_predict_table<'py>(
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
-    let (eta, mean) = detach_py_result(py, "posterior_predict_table", move || {
-        posterior_predict_impl(&model, dataset, samples)
+    let draws = detach_py_result(py, "posterior_predict_table", move || {
+        gam_predict::predict_posterior_draws(&model, &dataset, samples.view())
     })?;
-    Ok((eta.into_pyarray(py), mean.into_pyarray(py)))
+    Ok((draws.eta.into_pyarray(py), draws.mean.into_pyarray(py)))
 }
 
 #[pyfunction]
@@ -101,12 +98,10 @@ fn posterior_predict_bands_table(
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
-    posterior_bands_to_py(
-        py,
-        "posterior_predict_bands_table",
-        move || posterior_predict_impl(&model, dataset, samples),
-        level,
-    )
+    let bands = detach_py_result(py, "posterior_predict_bands_table", move || {
+        gam_predict::predict_posterior_draw_bands(&model, &dataset, samples.view(), level)
+    })?;
+    draw_bands_to_py(py, bands)
 }
 
 #[pyfunction]
@@ -118,46 +113,19 @@ fn posterior_draw_bands(
 ) -> PyResult<Py<PyDict>> {
     let eta = owned_row_major_f64(eta.as_array());
     let mean = owned_row_major_f64(mean.as_array());
-    posterior_bands_to_py(py, "posterior_draw_bands", move || Ok((eta, mean)), level)
-}
-
-/// The linear predictor and the mean of each row (columns) under each draw (rows).
-fn posterior_predict_impl(
-    model: &FittedModel,
-    dataset: EncodedDataset,
-    samples: Array2<f64>,
-) -> Result<(Array2<f64>, Array2<f64>), String> {
-    let matrices = gam_predict::predict_posterior_draws(
-        model,
-        dataset.values.view(),
-        &dataset.column_map(),
-        model.training_headers.as_ref(),
-        samples.view(),
-    )
-    .map_err(|error| error.to_string())?
-    .into_matrices();
-    Ok((matrices.eta, matrices.mean))
-}
-
-/// The posterior mean and credible band of each row's draws, on the link and the
-/// response scale. The names are those of `Model.predict`: one estimand, one name.
-fn posterior_bands_to_py(
-    py: Python<'_>,
-    context: &'static str,
-    draws: impl FnOnce() -> Result<(Array2<f64>, Array2<f64>), String> + Send + 'static,
-    level: f64,
-) -> PyResult<Py<PyDict>> {
-    let bands = detach_py_result(py, context, move || {
-        let (eta, mean) = draws()?;
-        posterior_bands::draw_bands_from_matrices(eta.view(), mean.view(), level)
+    let bands = detach_py_result(py, "posterior_draw_bands", move || {
+        gam_predict::draw_bands(eta.view(), mean.view(), level)
     })?;
+    draw_bands_to_py(py, bands)
+}
+
+/// The posterior mean and credible band of each row's draws, on the link and the response scale.
+/// The names are those of `Model.predict`: one estimand, one name.
+fn draw_bands_to_py(py: Python<'_>, bands: gam_predict::Prediction) -> PyResult<Py<PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("linear_predictor", bands.0.into_pyarray(py))?;
-    out.set_item("linear_predictor_lower", bands.1.into_pyarray(py))?;
-    out.set_item("linear_predictor_upper", bands.2.into_pyarray(py))?;
-    out.set_item("posterior_mean", bands.3.into_pyarray(py))?;
-    out.set_item("posterior_mean_lower", bands.4.into_pyarray(py))?;
-    out.set_item("posterior_mean_upper", bands.5.into_pyarray(py))?;
+    for (name, values) in bands.columns {
+        out.set_item(name, values.into_pyarray(py))?;
+    }
     Ok(out.unbind())
 }
 

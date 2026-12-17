@@ -36,14 +36,12 @@ mod n_block_realization_refusal_2953_tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.7),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: Some(vec![0.0, 0.0]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
         };
         let (meanspec, noisespec) = (spec("mean"), spec("noise"));

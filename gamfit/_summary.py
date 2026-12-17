@@ -38,9 +38,11 @@ class Summary:
     log_likelihood : float or None
         Log-likelihood of the fit.
     reml_score : float or None
-        REML or LAML criterion at the optimum, normalized so that fits can be compared.
-    raw_reml_score, null_space_logdet, null_dim : float or None
-        The criterion before that normalization, and the two terms of the normalization.
+        REML or LAML criterion at the optimum, normalized so that fits can be compared. A fit
+        with constraints has none; ``reml_score_unavailable`` gives the reason.
+    raw_reml_score, null_dim : float or None
+        The criterion before that normalization, and the number of coefficients that no
+        penalty shrinks.
     edf_total : float or None
         Effective degrees of freedom of the whole model.
     edf_corrected : float or None
@@ -66,12 +68,11 @@ class Summary:
         ``"t"`` when the scale is estimated, ``"z"`` when it is known.
     smooth_terms : list of dict
         Smooths and group effects: ``name``, ``edf``, ``ref_df``, ``lambdas``, and ``chi_sq`` and
-        ``p_value`` of a score test that the term is zero. Without a test both are ``None`` and
+        ``p_value`` of a test that the term is zero. Without a test both are ``None`` and
         ``p_value_unavailable`` gives the reason. ``edf_rank_bound`` is there when ``edf`` could
         not be certified to lie between 0 and the rank of the penalty. Marginal-slope models
         add ``predictor``, ``"marginal"`` or ``"slope"``. ``docs/pvalues.md`` describes the
-        test; :meth:`gamfit.Model.smooth_significance` has a more accurate one that needs the
-        training data.
+        test and where it is less exact.
     curvature_estimands : list of dict
         For each ``curv(...)`` smooth: ``name``, ``term_idx``, the estimate ``kappa_hat`` and its
         ``geometry``, the sign in words. :meth:`gamfit.Model.curvature` adds an interval and a
@@ -126,7 +127,6 @@ class Summary:
     reml_score: float | None
     raw_reml_score: float | None
     reml_score_unavailable: str | None
-    null_space_logdet: float | None
     null_dim: float | None
     edf_total: float | None
     aic_conditional: float | None

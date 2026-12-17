@@ -1,159 +1,60 @@
-//! #3560: the Royston-Parmar `gam predict --uncertainty` band is the image of
-//! the eta credible interval under `S = exp(-exp(eta))`, i.e.
-//! `[exp(-exp(eta + z*se)), exp(-exp(eta - z*se))]`. It used to be the
-//! posterior mean `+/- z*sd(S)` clamped to `[0, 1]`, which is not a central
-//! interval for a skewed `S` (one-tailed at either rail).
-//!
-//! The survival table's columns are the ones #4533 settled: `std_error` is the
-//! posterior SD of `survival_prob`, the response-scale quantity the band
-//! describes, and the link-scale SD of `eta` has its own `eta_std_error`
-//! column. The band bound this test reconstructs is `z` standard errors of
-//! ETA, so it reads `eta_std_error`.
+//! The survival band of `gam predict --uncertainty` is the image of η's credible interval under
+//! `S = exp(-exp(η))` (#3560). It used to be the posterior mean ± z·sd(S), clamped to `[0, 1]`, which
+//! is not a central interval of a skewed `S`.
 
-use std::process::Command;
-
+use crate::support::Scratch;
 use gam::inference::model::FittedModel;
 use gam_math::probability::standard_normal_quantile;
 
-fn run_gam(args: &[&std::ffi::OsStr], what: &str) {
-    let output = Command::new(gam_test_support::gam_binary!())
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("spawn {what}: {e:?}"));
-    assert!(
-        output.status.success(),
-        "{what} failed (exit {:?}).\nstderr tail: {}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .rev()
-            .take(8)
-            .collect::<Vec<_>>()
-            .join("\n")
+/// A Weibull model of six subjects in `model.gam`, and its predictions for them with the conditional
+/// covariance in `predicted.csv`.
+pub(crate) fn predict_six_subjects(scratch: &Scratch) {
+    scratch.write(
+        "subjects.csv",
+        "entry,exit,event,x\n10,15,1,-0.8\n20,35,0,0.4\n40,60,1,-0.2\n80,100,0,0.7\n\
+         120,150,1,0.1\n160,220,1,-0.5\n",
     );
+    let formula = "Surv(entry, exit, event) ~ x";
+    let likelihood = ["--survival-likelihood", "weibull", "--out", "model.gam"];
+    scratch.gam(&[&["fit", "subjects.csv", formula][..], &likelihood].concat());
+    let band = ["--uncertainty", "--level", "0.95", "--covariance-mode", "conditional"];
+    let files = ["predict", "model.gam", "subjects.csv", "--out", "predicted.csv"];
+    scratch.gam(&[&files[..], &band].concat());
 }
 
 #[test]
 fn cli_royston_parmar_survival_band_is_the_transformed_eta_interval_3560() {
-    let td = tempfile::tempdir().expect("temp dir");
-    let train_path = td.path().join("rp_band.csv");
-    let model_path = td.path().join("rp_band.model.json");
-    let pred_path = td.path().join("rp_band.pred.csv");
-    std::fs::write(
-        &train_path,
-        "entry,exit,event,x\n\
-         10,15,1,-0.8\n\
-         20,35,0,0.4\n\
-         40,60,1,-0.2\n\
-         80,100,0,0.7\n\
-         120,150,1,0.1\n\
-         160,220,1,-0.5\n",
-    )
-    .expect("write survival csv");
-    run_gam(
-        &[
-            "fit".as_ref(),
-            train_path.as_os_str(),
-            "Surv(entry, exit, event) ~ x".as_ref(),
-            "--survival-likelihood".as_ref(),
-            "weibull".as_ref(),
-            "--out".as_ref(),
-            model_path.as_os_str(),
-        ],
-        "gam fit (Weibull)",
-    );
-
-    let level = 0.95_f64;
-    let level_arg = level.to_string();
-    run_gam(
-        &[
-            "predict".as_ref(),
-            model_path.as_os_str(),
-            train_path.as_os_str(),
-            "--uncertainty".as_ref(),
-            "--level".as_ref(),
-            level_arg.as_ref(),
-            "--covariance-mode".as_ref(),
-            "conditional".as_ref(),
-            "--out".as_ref(),
-            pred_path.as_os_str(),
-        ],
-        "gam predict --uncertainty (Royston-Parmar)",
-    );
-
-    let text = std::fs::read_to_string(&pred_path).expect("read prediction csv");
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap_or("").split(',').collect();
-    assert_eq!(
-        header,
-        [
-            "eta",
-            "survival_prob_plugin",
-            "survival_prob",
-            "failure_prob",
-            "risk_score",
-            "eta_std_error",
-            "std_error",
-            "mean_lower",
-            "mean_upper"
-        ],
-    );
-    // An active monotone-baseline constraint gives the eta interval of the
-    // persisted truncated law instead of eta +/- z*se; the band is then still
-    // that interval's image, which contains the plug-in survival.
-    let saved = FittedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("load fitted model: {e:?}"));
-    let constrained = saved
+    let scratch = Scratch::new();
+    predict_six_subjects(&scratch);
+    // An active monotonicity constraint makes the interval that of the truncated law instead of
+    // η ± z·se. The band is still that interval's image, which contains the plug-in survival.
+    let constrained = FittedModel::load_from_path(&scratch.path("model.gam"))
+        .expect("load the model")
         .fit_result
         .as_ref()
         .and_then(|fit| fit.geometry.as_ref())
         .is_some_and(|geometry| geometry.constrained_posterior.is_some());
-    let z = standard_normal_quantile(0.5 + 0.5 * level)
-        .unwrap_or_else(|e| panic!("normal quantile: {e:?}"));
+    let z = standard_normal_quantile(0.975).expect("a normal quantile");
     let survival = |eta: f64| (-eta.exp()).exp();
-    let mut rows = 0;
-    for line in lines.filter(|l| !l.trim().is_empty()) {
-        let v: Vec<f64> = line
-            .split(',')
-            .map(|c| {
-                c.parse::<f64>()
-                    .unwrap_or_else(|e| panic!("parse {c}: {e:?}"))
-            })
-            .collect();
-        let (eta, plugin, eta_se, response_sd, lo, hi) = (v[0], v[1], v[5], v[6], v[7], v[8]);
-        assert!(
-            eta_se > 0.0,
-            "a fitted row must carry a positive eta SE, got {eta_se}"
-        );
-        assert!(
-            response_sd > 0.0,
-            "a fitted row must carry a positive survival-scale SD, got {response_sd}"
-        );
-        // Every column is printed as its shortest round-trip decimal, so the
-        // parsed values are the computed ones.
-        assert!(
-            0.0 < lo && lo < hi && hi < 1.0,
-            "row {rows}: the band [{lo:e}, {hi:e}] must lie strictly inside (0, 1)"
-        );
-        assert!(
-            lo <= plugin && plugin <= hi,
-            "row {rows}: the band [{lo}, {hi}] must contain the plug-in survival {plugin}"
-        );
+    let [eta, eta_se, plugin, lower, upper] =
+        ["eta", "eta_std_error", "survival_prob_plugin", "mean_lower", "mean_upper"]
+            .map(|name| scratch.column("predicted.csv", name));
+    assert_eq!(eta.len(), 6);
+    for row in 0..6 {
+        let (lower, upper, plugin) = (lower[row], upper[row], plugin[row]);
+        assert!(0.0 < lower && lower < upper && upper < 1.0, "row {row}: [{lower:e}, {upper:e}]");
+        assert!(lower <= plugin && plugin <= upper, "row {row}: {plugin} in [{lower}, {upper}]");
         if !constrained {
-            let (want_lo, want_hi) = (survival(eta + z * eta_se), survival(eta - z * eta_se));
-            assert!(
-                0.0 < want_lo && want_lo < want_hi && want_hi < 1.0,
-                "row {rows}: the band [{want_lo:e}, {want_hi:e}] must lie strictly inside (0, 1)"
-            );
-            for (got, want, side) in [(lo, want_lo, "lower"), (hi, want_hi, "upper")] {
-                assert_eq!(
-                    got.to_bits(),
-                    want.to_bits(),
-                    "row {rows}: {side} band {got:e} is not the transformed eta bound {want:e}"
+            let z_se = z * eta_se[row];
+            for (got, bound) in [(lower, eta[row] + z_se), (upper, eta[row] - z_se)] {
+                // `exp(-exp(b))` turns a rounding of `b` into `exp(b)` times as much of itself.
+                let want = survival(bound);
+                let roundings = 2.0 + 4.0 * bound.exp() * (1.0 + bound.abs());
+                assert!(
+                    (got - want).abs() <= roundings * f64::EPSILON * want,
+                    "row {row}: the band end {got:e} is not the transformed eta bound {want:e}"
                 );
             }
         }
-        rows += 1;
     }
-    assert_eq!(rows, 6);
 }

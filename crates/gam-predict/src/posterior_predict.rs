@@ -1,1112 +1,507 @@
-//! Posterior-draw prediction for saved, non-survival models.
-//!
-//! This module is the coefficient-draw analogue of the point-prediction
-//! dispatch in this crate.  It deliberately delegates every row evaluation to
-//! the same model-specific kernel used by [`PredictableModel`]: posterior
-//! prediction changes the coefficient vector, not the definition of a model's
-//! linear predictor or response transform.
+//! Posterior draws of a saved model's prediction. Each draw takes the place of the fitted
+//! coefficients in the model's own predictor, so a draw at the fitted coefficients is the plug-in
+//! prediction. A survival model predicts surfaces instead, whose bands come with them.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use gam_models::inference::model::{FittedModel, PredictModelClass, SavedLinkWiggleRuntime};
-use gam_problem::{BlockRole, EstimationError};
+use gam_data::EncodedDataset;
+use gam_math::quantile::quantile_from_sorted;
+use gam_models::inference::model::{FittedModel, PredictModelClass};
+use gam_models::survival::predict::saved_fit_result;
+use gam_problem::{BlockRole, Gauge};
+use gam_runtime::resource::{ResourcePolicy, rows_for_target_bytes};
 use gam_solve::model_types::{FitGeometry, UnifiedFitResult};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+use gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+use ndarray::{Array2, ArrayView1, ArrayView2, Axis, s};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
+};
 
-use crate::binomial_location_scale::BinomialLocationScalePredictor;
-use crate::dispersion_location_scale::DispersionLocationScalePredictor;
-use crate::gaussian_location_scale::GaussianLocationScalePredictor;
-use crate::input::{build_predict_input_for_model, build_transformation_normal_quantile_grid};
-use crate::standard::StandardPredictor;
-use crate::{FittedModelPredictExt, PredictInput, PredictResult, PredictableModel};
+use crate::FittedModelPredictExt;
+use crate::table::{PredictOptions, Prediction, RowInputs};
 
-/// The two posterior-draw surfaces shared by every non-survival model class.
-///
-/// Rows index posterior draws and columns index prediction rows.  `eta` is the
-/// model class's canonical primary predictor (for example the standardized
-/// threshold-scale index for a binomial location-scale model), while `mean` is
-/// its response-scale point prediction for the same draw.
+/// One row per posterior draw and one column per table row: the model class's linear predictor and
+/// its response mean. A transformation-normal model has only the response-scale mean, in both.
 #[derive(Clone, Debug)]
 pub struct PosteriorDrawMatrices {
     pub eta: Array2<f64>,
     pub mean: Array2<f64>,
 }
 
-impl PosteriorDrawMatrices {
-
-    #[inline]
-    pub fn n_rows(&self) -> usize {
-        self.eta.ncols()
-    }
-}
-
-/// Typed posterior-draw prediction for every non-survival model class.
+/// Predicts every row of `table`, encoded against the model's schema, at every coefficient draw.
 ///
-/// Keeping the model class in the type prevents a transformation-normal draw
-/// surface, whose `eta` is its response-scale conditional mean, from being
-/// accidentally interpreted as a standard GLM link-scale matrix.  Callers
-/// that only need the common matrices can use [`Self::matrices`].
-#[derive(Clone, Debug)]
-pub enum PosteriorDrawPrediction {
-    Standard(PosteriorDrawMatrices),
-    GaussianLocationScale(PosteriorDrawMatrices),
-    BinomialLocationScale(PosteriorDrawMatrices),
-    DispersionLocationScale(PosteriorDrawMatrices),
-    BernoulliMarginalSlope(PosteriorDrawMatrices),
-    TransformationNormal(PosteriorDrawMatrices),
-}
-
-impl PosteriorDrawPrediction {
-    #[inline]
-    pub const fn model_class(&self) -> PredictModelClass {
-        match self {
-            Self::Standard(_) => PredictModelClass::Standard,
-            Self::GaussianLocationScale(_) => PredictModelClass::GaussianLocationScale,
-            Self::BinomialLocationScale(_) => PredictModelClass::BinomialLocationScale,
-            Self::DispersionLocationScale(_) => PredictModelClass::DispersionLocationScale,
-            Self::BernoulliMarginalSlope(_) => PredictModelClass::BernoulliMarginalSlope,
-            Self::TransformationNormal(_) => PredictModelClass::TransformationNormal,
-        }
-    }
-
-    #[inline]
-    pub fn matrices(&self) -> &PosteriorDrawMatrices {
-        match self {
-            Self::Standard(matrices)
-            | Self::GaussianLocationScale(matrices)
-            | Self::BinomialLocationScale(matrices)
-            | Self::DispersionLocationScale(matrices)
-            | Self::BernoulliMarginalSlope(matrices)
-            | Self::TransformationNormal(matrices) => matrices,
-        }
-    }
-
-    #[inline]
-    pub fn into_matrices(self) -> PosteriorDrawMatrices {
-        match self {
-            Self::Standard(matrices)
-            | Self::GaussianLocationScale(matrices)
-            | Self::BinomialLocationScale(matrices)
-            | Self::DispersionLocationScale(matrices)
-            | Self::BernoulliMarginalSlope(matrices)
-            | Self::TransformationNormal(matrices) => matrices,
-        }
-    }
-}
-
-/// Typed failures from [`predict_posterior_draws`].
-#[derive(Debug)]
-pub enum PosteriorPredictError {
-    EmptyDraws,
-    SurvivalNotImplemented,
-    MissingColumn {
-        channel: &'static str,
-        column: String,
-    },
-    ColumnOutOfBounds {
-        channel: &'static str,
-        column: String,
-        index: usize,
-        ncols: usize,
-    },
-    NonFiniteInput {
-        channel: &'static str,
-        row: usize,
-        value: f64,
-    },
-    NonFiniteDraw {
-        draw: usize,
-        coefficient: usize,
-        value: f64,
-    },
-    DrawOutsideCoefficientGauge {
-        draw: usize,
-        coefficient: usize,
-        residual: f64,
-        tolerance: f64,
-    },
-    InfeasibleDraw {
-        draw: usize,
-        constraint: usize,
-        violation: f64,
-        tolerance: f64,
-    },
-    CoefficientCount {
-        model_class: PredictModelClass,
-        expected: usize,
-        actual: usize,
-    },
-    MissingModelState {
-        model_class: PredictModelClass,
-        reason: String,
-    },
-    InconsistentModelState {
-        model_class: PredictModelClass,
-        reason: String,
-    },
-    InputAssembly {
-        model_class: PredictModelClass,
-        reason: String,
-    },
-    DrawEvaluation {
-        model_class: PredictModelClass,
-        draw: usize,
-        source: EstimationError,
-    },
-}
-
-impl std::fmt::Display for PosteriorPredictError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyDraws => f.write_str("posterior prediction requires at least one draw"),
-            Self::SurvivalNotImplemented => f.write_str(
-                "survival posterior prediction is handled by the survival prediction module",
-            ),
-            Self::MissingColumn { channel, column } => {
-                write!(
-                    f,
-                    "posterior prediction {channel} column {column:?} is missing"
-                )
-            }
-            Self::ColumnOutOfBounds {
-                channel,
-                column,
-                index,
-                ncols,
-            } => write!(
-                f,
-                "posterior prediction {channel} column {column:?} resolves to index {index}, \
-                 outside the {ncols}-column numeric input",
-            ),
-            Self::NonFiniteInput {
-                channel,
-                row,
-                value,
-            } => write!(
-                f,
-                "posterior prediction {channel} is non-finite at row {row}: {value}",
-            ),
-            Self::NonFiniteDraw {
-                draw,
-                coefficient,
-                value,
-            } => write!(
-                f,
-                "posterior draw {draw} coefficient {coefficient} is non-finite: {value}",
-            ),
-            Self::DrawOutsideCoefficientGauge {
-                draw,
-                coefficient,
-                residual,
-                tolerance,
-            } => write!(
-                f,
-                "posterior draw {draw} is outside the fitted coefficient gauge at raw coefficient \
-                 {coefficient}: reconstruction residual {residual:.3e} exceeds the \
-                 floating-point certificate {tolerance:.3e}",
-            ),
-            Self::InfeasibleDraw {
-                draw,
-                constraint,
-                violation,
-                tolerance,
-            } => write!(
-                f,
-                "posterior draw {draw} violates fitted inequality row {constraint}: scaled \
-                 violation {violation:.3e} exceeds {tolerance:.3e}",
-            ),
-            Self::CoefficientCount {
-                model_class,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "posterior prediction coefficient count mismatch for {}: expected {expected}, \
-                 got {actual}; draws must come from this fitted model",
-                model_class.name(),
-            ),
-            Self::MissingModelState {
-                model_class,
-                reason,
-            } => write!(
-                f,
-                "{} posterior prediction is missing fitted state: {reason}",
-                model_class.name(),
-            ),
-            Self::InconsistentModelState {
-                model_class,
-                reason,
-            } => write!(
-                f,
-                "{} posterior prediction found inconsistent fitted state: {reason}",
-                model_class.name(),
-            ),
-            Self::InputAssembly {
-                model_class,
-                reason,
-            } => write!(
-                f,
-                "failed to assemble {} posterior-prediction input: {reason}",
-                model_class.name(),
-            ),
-            Self::DrawEvaluation {
-                model_class,
-                draw,
-                source,
-            } => write!(
-                f,
-                "{} posterior prediction failed for draw {draw}: {source}",
-                model_class.name(),
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PosteriorPredictError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DrawEvaluation { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
-
-fn fitted_state_error(
-    model_class: PredictModelClass,
-    reason: impl Into<String>,
-) -> PosteriorPredictError {
-    PosteriorPredictError::MissingModelState {
-        model_class,
-        reason: reason.into(),
-    }
-}
-
-fn inconsistent_state_error(
-    model_class: PredictModelClass,
-    reason: impl Into<String>,
-) -> PosteriorPredictError {
-    PosteriorPredictError::InconsistentModelState {
-        model_class,
-        reason: reason.into(),
-    }
-}
-
-fn validate_draw_values(draws: ArrayView2<'_, f64>) -> Result<(), PosteriorPredictError> {
-    if draws.nrows() == 0 {
-        return Err(PosteriorPredictError::EmptyDraws);
-    }
-    for ((draw, coefficient), &value) in draws.indexed_iter() {
-        if !value.is_finite() {
-            return Err(PosteriorPredictError::NonFiniteDraw {
-                draw,
-                coefficient,
-                value,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_saved_constraint_feasibility(
+/// `draws` holds one draw per row in the fit's coefficient order, the order the sampler returns.
+pub fn predict_posterior_draws(
     model: &FittedModel,
+    table: &EncodedDataset,
     draws: ArrayView2<'_, f64>,
-) -> Result<(), PosteriorPredictError> {
-    let model_class = model.predict_model_class();
-    let Some(fit) = model.fit_result.as_ref() else {
-        return Ok(());
-    };
-    // #2536: the geometry check below keys on `constrained_posterior`, so a fit
-    // that certified a cone without persisting one passed VACUOUSLY. That state
-    // is reachable and is not a malformed artifact: `gam-custom-family`'s
-    // covariance assembly returns `constrained_posterior: None` for a genuinely
-    // CONSTRAINED fit whose ambient precision is not positive definite (#2442's
-    // typed decline), and records that a consumer cannot tell that apart from an
-    // unconstrained fit. Draws for such a fit reach here and were admitted
-    // without any cone being applied.
-    //
-    // A monotone link-wiggle block does not need the persisted identity to be
-    // checked. Its cone is `A = I`, `b = 0`
-    // (`monotone_wiggle_nonnegative_constraints`) for every class that carries
-    // one, fixed by the block's role rather than read off the fit, so it is
-    // enforced from the block layout directly. This is the DECLARATION-keyed
-    // shape `laplace_fallback_route` uses on the sampling side, applied to the
-    // consumer that takes draws it did not produce.
-    if let Some(range) = block_range(fit, BlockRole::LinkWiggle) {
-        validate_link_wiggle_cone(model_class, range, draws)?;
-    }
-    let Some(geometry) = fit.geometry.as_ref() else {
-        return Ok(());
-    };
-    validate_constraint_geometry(model_class, geometry, draws)
+) -> Result<PosteriorDrawMatrices, String> {
+    DrawReplay::new(model, table, &table.column_map(), draws)?.rows(0..table.values.nrows())
 }
 
-/// Enforce the monotone link-wiggle cone `β_w ≥ 0` on supplied draws (#2536).
-///
-/// The wiggle block's coefficients multiply I-spline bases whose non-negative
-/// combinations are exactly the monotone warps; a negative coefficient is a
-/// non-monotone warp the fitted model cannot produce, so predicting from it
-/// reports a curve outside the model. Both the law and the band are the fit's
-/// own: the same `Aβ ≥ b` residual and the same
-/// `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL` that [`validate_constraint_geometry`]
-/// applies to a persisted cone, reported through the same `InfeasibleDraw`
-/// error, so the two routes cannot diverge on what "feasible" means.
-///
-/// `range` is the caller's `BlockRole::LinkWiggle` block range — the same range
-/// every draw-evaluation arm in this module slices to fill the wiggle runtime.
-fn validate_link_wiggle_cone(
-    model_class: PredictModelClass,
-    range: Range<usize>,
+/// [`draw_bands`] of [`predict_posterior_draws`], in memory that does not grow with the rows of
+/// `table`.
+pub fn predict_posterior_draw_bands(
+    model: &FittedModel,
+    table: &EncodedDataset,
     draws: ArrayView2<'_, f64>,
-) -> Result<(), PosteriorPredictError> {
-    if range.end > draws.ncols() {
-        return Err(inconsistent_state_error(
-            model_class,
-            format!(
-                "the fitted monotone link-wiggle coefficient block spans {}..{}, but the supplied \
-                 draws carry only {} coefficients, so the cone `β_w ≥ 0` the fit certified cannot \
-                 be checked against them",
-                range.start,
-                range.end,
-                draws.ncols(),
-            ),
+    level: f64,
+) -> Result<Prediction, String> {
+    let col_map = table.column_map();
+    let mut replay = DrawReplay::new(model, table, &col_map, draws)?;
+    let (count, width) = draws.dim();
+    let block = rayon::current_num_threads()
+        * rows_for_target_bytes(
+            ResourcePolicy::default_library().row_chunk_target_bytes,
+            2 * count + width,
+        );
+    let rows = table.values.nrows();
+    let mut bands = |start: usize| {
+        let draws = replay.rows(start..(start + block).min(rows))?;
+        draw_bands(draws.eta.view(), draws.mean.view(), level)
+    };
+    let mut whole = bands(0)?;
+    for start in (block..rows).step_by(block) {
+        whole.extend(bands(start)?)?;
+    }
+    Ok(whole)
+}
+
+/// The posterior mean and equal-tailed credible band of every column of two draw matrices, under
+/// the names `Model.predict` gives them (gam#2785).
+pub fn draw_bands(
+    eta: ArrayView2<'_, f64>,
+    mean: ArrayView2<'_, f64>,
+    level: f64,
+) -> Result<Prediction, String> {
+    if !(level > 0.0 && level < 1.0) {
+        return Err(format!("interval level must lie in (0, 1); got {level}"));
+    }
+    if eta.nrows() == 0 {
+        return Err("posterior bands unavailable: zero draws".to_string());
+    }
+    if eta.dim() != mean.dim() {
+        return Err(format!(
+            "posterior draw matrix shape mismatch: eta is {:?}, mean is {:?}",
+            eta.dim(),
+            mean.dim()
         ));
     }
-    let tolerance = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-    for (draw, row) in draws.rows().into_iter().enumerate() {
-        for coefficient in range.clone() {
-            let violation = (-row[coefficient]).max(0.0);
-            if violation > tolerance {
-                return Err(PosteriorPredictError::InfeasibleDraw {
-                    draw,
-                    constraint: coefficient - range.start,
-                    violation,
-                    tolerance,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_constraint_geometry(
-    model_class: PredictModelClass,
-    geometry: &FitGeometry,
-    draws: ArrayView2<'_, f64>,
-) -> Result<(), PosteriorPredictError> {
-    let Some(posterior) = geometry.constrained_posterior.as_ref() else {
-        return Ok(());
-    };
-    geometry
-        .validate_numeric_finiteness()
-        .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?;
-    let gauge = &geometry.coefficient_gauge;
-    validate_coefficient_count(model_class, gauge.raw_total(), draws)?;
-
-    // User-facing draws are in the saved/raw frame β = Tθ + a, while the
-    // persisted cone lives in the active θ frame. Recover θ through the unique
-    // least-squares inverse of the injective gauge. A strict SPD factorization
-    // of TᵀT refuses a malformed/rank-deficient gauge; no pseudoinverse, ridge,
-    // or guessed identity is allowed.
-    let active = if gauge.is_identity() {
-        draws.to_owned()
-    } else {
-        let mut centered = draws.to_owned();
-        for mut draw in centered.rows_mut() {
-            draw -= &gauge.affine_shift;
-        }
-        let gram = gauge.t_full.t().dot(&gauge.t_full);
-        // A GEMM Gram: each entry accumulates `t_full.nrows()` products.
-        let factor = gam_linalg::utils::certified_spd_factorize(
-            &gram,
-            gam_linalg::roundoff::SymmetricAssembly::PsdAccumulation {
-                depth: gauge.t_full.nrows(),
-            },
-            "posterior prediction coefficient-gauge inverse",
-        )
-        .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?;
-        let rhs = gauge.t_full.t().dot(&centered.t());
-        let (active_by_draw, _) = factor
-            .solve_matrix(&rhs)
-            .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?;
-        let active = active_by_draw.reversed_axes();
-
-        // Solving the normal equations is only a coordinate candidate. Certify
-        // that every supplied raw draw actually belongs to the affine section
-        // by lifting it back and comparing in raw space. The band is an
-        // operation-count-scaled f64 roundoff envelope, not model slack.
-        let mut reconstructed = active.dot(&gauge.t_full.t());
-        for mut draw in reconstructed.rows_mut() {
-            draw += &gauge.affine_shift;
-        }
-        let operation_count =
-            64.0 * (gauge.raw_total() + gauge.reduced_total() + 1) as f64 * f64::EPSILON;
-        for ((draw, coefficient), &actual) in draws.indexed_iter() {
-            let rebuilt = reconstructed[[draw, coefficient]];
-            let residual = (rebuilt - actual).abs();
-            let tolerance = operation_count
-                * actual
-                    .abs()
-                    .max(rebuilt.abs())
-                    .max(gauge.affine_shift[coefficient].abs())
-                    .max(1.0);
-            if residual > tolerance {
-                return Err(PosteriorPredictError::DrawOutsideCoefficientGauge {
-                    draw,
-                    coefficient,
-                    residual,
-                    tolerance,
-                });
-            }
-        }
-        active
-    };
-
-    let constraints = posterior
-        .constraints
-        .canonicalized()
-        .map_err(|reason| inconsistent_state_error(model_class, reason))?;
-    let tolerance = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-    for (draw, theta) in active.rows().into_iter().enumerate() {
-        for constraint in 0..constraints.a.nrows() {
-            let slack = constraints.a.row(constraint).dot(&theta) - constraints.b[constraint];
-            let violation = (-slack).max(0.0);
-            if violation > tolerance {
-                return Err(PosteriorPredictError::InfeasibleDraw {
-                    draw,
-                    constraint,
-                    violation,
-                    tolerance,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_coefficient_count(
-    model_class: PredictModelClass,
-    expected: usize,
-    draws: ArrayView2<'_, f64>,
-) -> Result<(), PosteriorPredictError> {
-    if draws.ncols() != expected {
-        return Err(PosteriorPredictError::CoefficientCount {
-            model_class,
-            expected,
-            actual: draws.ncols(),
-        });
-    }
-    Ok(())
-}
-
-fn resolve_offset(
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    column: Option<&str>,
-    channel: &'static str,
-) -> Result<Array1<f64>, PosteriorPredictError> {
-    let Some(column) = column else {
-        return Ok(Array1::zeros(data.nrows()));
-    };
-    let index =
-        col_map
-            .get(column)
-            .copied()
-            .ok_or_else(|| PosteriorPredictError::MissingColumn {
-                channel,
-                column: column.to_string(),
-            })?;
-    if index >= data.ncols() {
-        return Err(PosteriorPredictError::ColumnOutOfBounds {
-            channel,
-            column: column.to_string(),
-            index,
-            ncols: data.ncols(),
-        });
-    }
-    let offset = data.column(index).to_owned();
-    if let Some((row, &value)) = offset
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(PosteriorPredictError::NonFiniteInput {
-            channel,
-            row,
-            value,
-        });
-    }
-    Ok(offset)
-}
-
-fn build_non_survival_input(
-    model: &FittedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-) -> Result<PredictInput, PosteriorPredictError> {
-    let model_class = model.predict_model_class();
-    let offset = resolve_offset(data, col_map, model.offset_column.as_deref(), "offset")?;
-    let offset_noise = resolve_offset(
-        data,
-        col_map,
-        model.noise_offset_column.as_deref(),
-        "noise offset",
-    )?;
-    build_predict_input_for_model(
-        model,
-        data,
-        col_map,
-        training_headers,
-        &offset,
-        &offset_noise,
-        model.noise_offset_column.is_some(),
-    )
-    .map_err(|reason| PosteriorPredictError::InputAssembly {
-        model_class,
-        reason,
+    let [linear, linear_lower, linear_upper] =
+        column_bands(eta, level, "linear-predictor", f64::is_finite)?;
+    // An exponential response may overflow to +∞, which still orders with the finite draws.
+    let [mean, lower, upper] =
+        column_bands(mean, level, "response", |value| value > f64::NEG_INFINITY)?;
+    Ok(Prediction {
+        columns: [
+            ("linear_predictor", linear),
+            ("linear_predictor_lower", linear_lower),
+            ("linear_predictor_upper", linear_upper),
+            ("posterior_mean", mean),
+            ("posterior_mean_lower", lower),
+            ("posterior_mean_upper", upper),
+        ]
+        .into_iter()
+        .map(|(name, values)| (name.to_string(), values))
+        .collect(),
+        ..Prediction::default()
     })
 }
 
-fn validate_flattened_fit(
-    fit: &UnifiedFitResult,
-    model_class: PredictModelClass,
-) -> Result<(), PosteriorPredictError> {
-    let block_len: usize = fit.blocks.iter().map(|block| block.beta.len()).sum();
-    if block_len != fit.beta.len() {
-        return Err(inconsistent_state_error(
-            model_class,
-            format!(
-                "concatenated coefficient vector has length {}, but coefficient blocks total {block_len}",
-                fit.beta.len(),
-            ),
-        ));
-    }
-    let mut cursor = 0usize;
-    for (index, block) in fit.blocks.iter().enumerate() {
-        let end = cursor + block.beta.len();
-        if fit.beta.slice(s![cursor..end]) != block.beta.view() {
-            return Err(inconsistent_state_error(
-                model_class,
-                format!(
-                    "coefficient block {index} ({:?}) does not match the same range in the joint coefficient vector",
-                    block.role,
-                ),
-            ));
-        }
-        cursor = end;
-    }
-    Ok(())
+/// Mean, lower and upper end of every column of `draws`.
+fn column_bands(
+    draws: ArrayView2<'_, f64>,
+    level: f64,
+    scale: &str,
+    ordered: impl Fn(f64) -> bool + Sync,
+) -> Result<[Vec<f64>; 3], String> {
+    let tail = (1.0 - level) / 2.0;
+    let bands = (0..draws.ncols())
+        .into_par_iter()
+        .map(|row| {
+            let mut column = draws.column(row).to_vec();
+            if let Some(draw) = column.iter().position(|&value| !ordered(value)) {
+                return Err(format!(
+                    "posterior {scale} draw is invalid at draw {draw}, row {row}: {}",
+                    column[draw]
+                ));
+            }
+            let mean = column.iter().sum::<f64>() / column.len() as f64;
+            column.sort_unstable_by(f64::total_cmp);
+            Ok([
+                mean,
+                quantile_from_sorted(&column, tail),
+                quantile_from_sorted(&column, 1.0 - tail),
+            ])
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok([0, 1, 2].map(|end| bands.iter().map(|band| band[end]).collect()))
 }
 
-fn block_range(fit: &UnifiedFitResult, role: BlockRole) -> Option<Range<usize>> {
-    let mut start = 0usize;
+/// A model whose coefficients are replaced by one draw after another.
+struct DrawReplay<'a> {
+    inputs: RowInputs<'a>,
+    draws: ArrayView2<'a, f64>,
+    /// One copy of the model per worker.
+    replicas: Vec<FittedModel>,
+}
+
+impl<'a> DrawReplay<'a> {
+    fn new(
+        model: &'a FittedModel,
+        table: &'a EncodedDataset,
+        col_map: &'a HashMap<String, usize>,
+        draws: ArrayView2<'a, f64>,
+    ) -> Result<Self, String> {
+        let fit = saved_fit_result(model)?;
+        if draws.nrows() == 0 {
+            return Err("posterior prediction needs at least one draw".to_string());
+        }
+        if draws.ncols() != fit.beta.len() {
+            return Err(format!(
+                "a draw of this {} model has {} coefficients, got {}; draws must come from the \
+                 fitted model",
+                model.predict_model_class().name(),
+                fit.beta.len(),
+                draws.ncols()
+            ));
+        }
+        if let Some(((draw, coefficient), value)) =
+            draws.indexed_iter().find(|(_, value)| !value.is_finite())
+        {
+            return Err(format!(
+                "posterior draw {draw} coefficient {coefficient} is non-finite: {value}"
+            ));
+        }
+        require_feasible(model, fit, draws)?;
+        let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
+        // The predictor is rebuilt for every draw from the coefficient blocks alone, so a replica
+        // drops the matrices of the fit, and the penalty record that `model` is checked against here.
+        if model.predict_model_class() != PredictModelClass::TransformationNormal {
+            model.predictor()?;
+        }
+        let mut replica = model.clone();
+        replica.linkwiggle_penalty_metadata = None;
+        if let Some(fit) = replica.fit_result.as_mut() {
+            fit.covariance_conditional = None;
+            fit.covariance_corrected = None;
+            fit.inference = None;
+            fit.geometry = None;
+        }
+        Ok(Self {
+            inputs,
+            draws,
+            replicas: vec![replica; rayon::current_num_threads().min(draws.nrows())],
+        })
+    }
+
+    /// The draws of the table's rows `rows`.
+    fn rows(&mut self, rows: Range<usize>) -> Result<PosteriorDrawMatrices, String> {
+        let shape = (self.draws.nrows(), rows.len());
+        let mut eta = Array2::<f64>::zeros(shape);
+        let mut mean = Array2::<f64>::zeros(shape);
+        let inputs = &self.inputs;
+        // A transformation-normal input is the predicted law itself, so it is built per draw.
+        let shared = match self.replicas[0].predict_model_class() {
+            PredictModelClass::TransformationNormal => None,
+            _ => Some(inputs.of(rows.clone())?),
+        };
+        let share = self.draws.nrows().div_ceil(self.replicas.len());
+        self.replicas
+            .par_iter_mut()
+            .zip(self.draws.axis_chunks_iter(Axis(0), share).into_par_iter())
+            .zip(eta.axis_chunks_iter_mut(Axis(0), share).into_par_iter())
+            .zip(mean.axis_chunks_iter_mut(Axis(0), share).into_par_iter())
+            .try_for_each(|(((replica, draws), mut eta), mut mean)| {
+                for ((draw, mut eta), mut mean) in draws
+                    .outer_iter()
+                    .zip(eta.outer_iter_mut())
+                    .zip(mean.outer_iter_mut())
+                {
+                    if let Some(fit) = replica.fit_result.as_mut() {
+                        set_coefficients(fit, draw);
+                    }
+                    match &shared {
+                        Some(input) => {
+                            let prediction = replica
+                                .predictor()?
+                                .predict_plugin_response(input)
+                                .map_err(|error| error.to_string())?;
+                            eta.assign(&prediction.eta);
+                            mean.assign(&prediction.mean);
+                        }
+                        None => {
+                            let law = inputs.transformation_normal_law(replica, rows.clone())?;
+                            eta.assign(&law.conditional_mean);
+                            mean.assign(&law.conditional_mean);
+                        }
+                    }
+                }
+                Ok::<(), String>(())
+            })
+            .map_err(|error| format!("posterior prediction failed: {error}"))?;
+        Ok(PosteriorDrawMatrices { eta, mean })
+    }
+}
+
+fn set_coefficients(fit: &mut UnifiedFitResult, draw: ArrayView1<'_, f64>) {
+    fit.beta.assign(&draw);
+    let mut start = 0;
+    for block in &mut fit.blocks {
+        let end = start + block.beta.len();
+        block.beta.assign(&draw.slice(s![start..end]));
+        start = end;
+    }
+}
+
+/// Refuses a draw outside the fitted cone, whose curve the model cannot produce. That a learned link
+/// never falls is part of the model, so it holds for a fit that kept no constrained posterior too
+/// (gam#2536).
+fn require_feasible(
+    model: &FittedModel,
+    fit: &UnifiedFitResult,
+    draws: ArrayView2<'_, f64>,
+) -> Result<(), String> {
+    let mut start = 0;
     for block in &fit.blocks {
         let end = start + block.beta.len();
-        if block.role == role {
-            return Some(start..end);
+        if block.role == BlockRole::LinkWiggle {
+            let link = model
+                .saved_link_wiggle()
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the fit has a link block, but the model saved no link".to_string())?;
+            let cone = link.never_falling().map_err(|error| error.to_string())?.canonicalized()?;
+            let slack = draws.slice(s![.., start..end]).dot(&cone.a.t()) - &cone.b;
+            require_nonnegative(slack.view(), ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)?;
         }
         start = end;
     }
-    None
+    fit.geometry
+        .as_ref()
+        .map_or(Ok(()), |geometry| require_inside_fitted_cone(geometry, draws))
 }
 
-fn preferred_block_range(
-    fit: &UnifiedFitResult,
-    roles: &[BlockRole],
-    model_class: PredictModelClass,
-    label: &'static str,
-) -> Result<Range<usize>, PosteriorPredictError> {
-    roles
-        .iter()
-        .find_map(|&role| block_range(fit, role))
-        .ok_or_else(|| {
-            fitted_state_error(
-                model_class,
-                format!("missing {label} coefficient block (accepted roles: {roles:?})"),
-            )
-        })
+fn require_inside_fitted_cone(
+    geometry: &FitGeometry,
+    draws: ArrayView2<'_, f64>,
+) -> Result<(), String> {
+    let Some(posterior) = geometry.constrained_posterior.as_ref() else {
+        return Ok(());
+    };
+    let constraints = posterior.constraints.canonicalized()?;
+    let active = active_coordinates(&geometry.coefficient_gauge, draws)?;
+    let slack = active.dot(&constraints.a.t()) - &constraints.b;
+    require_nonnegative(slack.view(), posterior.feasibility_tolerance())
 }
 
-fn required_block_range(
-    fit: &UnifiedFitResult,
-    role: BlockRole,
-    model_class: PredictModelClass,
-    label: &'static str,
-) -> Result<Range<usize>, PosteriorPredictError> {
-    block_range(fit, role).ok_or_else(|| {
-        fitted_state_error(
-            model_class,
-            format!("missing {label} coefficient block with role {role:?}"),
-        )
-    })
-}
-
-fn validate_runtime_width(
-    runtime: Option<&SavedLinkWiggleRuntime>,
-    range: Option<&Range<usize>>,
-    model_class: PredictModelClass,
-) -> Result<(), PosteriorPredictError> {
-    match (runtime, range) {
-        (None, None) => Ok(()),
-        (Some(runtime), Some(range)) if runtime.beta.len() == range.len() => Ok(()),
-        (Some(runtime), Some(range)) => Err(inconsistent_state_error(
-            model_class,
-            format!(
-                "saved link-wiggle runtime has {} coefficients, but the fitted LinkWiggle block has {}",
-                runtime.beta.len(),
-                range.len(),
-            ),
-        )),
-        (Some(_), None) => Err(fitted_state_error(
-            model_class,
-            "saved link-wiggle runtime has no fitted LinkWiggle coefficient block",
-        )),
-        (None, Some(_)) => Err(inconsistent_state_error(
-            model_class,
-            "fitted LinkWiggle coefficient block has no saved prediction runtime",
-        )),
-    }
-}
-
-fn assign_runtime_beta(
-    runtime: &mut SavedLinkWiggleRuntime,
-    draw: ArrayView1<'_, f64>,
-    range: &Range<usize>,
-) {
-    for (coefficient, &value) in runtime
-        .beta
-        .iter_mut()
-        .zip(draw.slice(s![range.start..range.end]).iter())
+/// Refuses a constraint slack below the fit's own feasibility tolerance.
+fn require_nonnegative(slack: ArrayView2<'_, f64>, tolerance: f64) -> Result<(), String> {
+    match slack
+        .indexed_iter()
+        .find(|(_, slack)| **slack < -tolerance)
     {
-        *coefficient = value;
+        Some(((draw, constraint), slack)) => Err(format!(
+            "posterior draw {draw} violates fitted inequality row {constraint} by {:.3e}, more \
+             than the fit's tolerance {tolerance:.3e}",
+            -slack
+        )),
+        None => Ok(()),
     }
 }
 
-fn evaluate_draw_matrices<F>(
-    draws: ArrayView2<'_, f64>,
-    n_rows: usize,
-    model_class: PredictModelClass,
-    mut evaluate: F,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError>
-where
-    F: FnMut(ArrayView1<'_, f64>) -> Result<PredictResult, EstimationError>,
-{
-    let mut eta = Array2::<f64>::zeros((draws.nrows(), n_rows));
-    let mut mean = Array2::<f64>::zeros((draws.nrows(), n_rows));
-    for (draw_index, draw) in draws.rows().into_iter().enumerate() {
-        let prediction =
-            evaluate(draw).map_err(|source| PosteriorPredictError::DrawEvaluation {
-                model_class,
-                draw: draw_index,
-                source,
-            })?;
-        if prediction.eta.len() != n_rows || prediction.mean.len() != n_rows {
-            return Err(inconsistent_state_error(
-                model_class,
-                format!(
-                    "draw {draw_index} produced eta/mean lengths {}/{}, expected {n_rows}",
-                    prediction.eta.len(),
-                    prediction.mean.len(),
-                ),
+/// The active coordinates `θ` of draws `β = Tθ + a`, which must lie in that affine section.
+fn active_coordinates(gauge: &Gauge, draws: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
+    if gauge.is_identity() {
+        return Ok(draws.to_owned());
+    }
+    let gram = gauge.t_full.t().dot(&gauge.t_full);
+    let (active, _) = gam_linalg::utils::certified_spd_factorize(
+        &gram,
+        gam_linalg::roundoff::SymmetricAssembly::PsdAccumulation {
+            depth: gauge.t_full.nrows(),
+        },
+        "posterior prediction coefficient-gauge inverse",
+    )
+    .and_then(|factor| {
+        factor.solve_matrix(&gauge.t_full.t().dot(&(&draws - &gauge.affine_shift).t()))
+    })
+    .map_err(|error| error.to_string())?;
+    let active = active.reversed_axes();
+    let lifted = active.dot(&gauge.t_full.t()) + &gauge.affine_shift;
+    // Lifting back costs `raw + reduced` operations per entry.
+    let roundoff = 64.0 * (gauge.raw_total() + gauge.reduced_total() + 1) as f64 * f64::EPSILON;
+    for ((draw, coefficient), &value) in draws.indexed_iter() {
+        let back = lifted[[draw, coefficient]];
+        let size = value.abs().max(back.abs()).max(gauge.affine_shift[coefficient].abs());
+        if (back - value).abs() > roundoff * size.max(1.0) {
+            return Err(format!(
+                "posterior draw {draw} is outside the fitted coefficient gauge at coefficient \
+                 {coefficient}: {value} against {back}"
             ));
         }
-        eta.row_mut(draw_index).assign(&prediction.eta);
-        mean.row_mut(draw_index).assign(&prediction.mean);
     }
-    Ok(PosteriorDrawMatrices { eta, mean })
-}
-
-fn standard_draws(
-    model: &FittedModel,
-    input: &PredictInput,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError> {
-    let model_class = PredictModelClass::Standard;
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| fitted_state_error(model_class, "missing canonical fit_result"))?;
-    validate_flattened_fit(fit, model_class)?;
-    validate_coefficient_count(model_class, fit.beta.len(), draws)?;
-    let mut link_wiggle = model
-        .saved_prediction_runtime()
-        .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?
-        .link_wiggle;
-    let (main_range, wiggle_range) = match link_wiggle.as_ref() {
-        Some(_) => {
-            let main = required_block_range(fit, BlockRole::Mean, model_class, "mean")?;
-            let wiggle =
-                required_block_range(fit, BlockRole::LinkWiggle, model_class, "link-wiggle")?;
-            validate_runtime_width(link_wiggle.as_ref(), Some(&wiggle), model_class)?;
-            (main, Some(wiggle))
-        }
-        None => (0..fit.beta.len(), None),
-    };
-    let mut predictor = StandardPredictor {
-        beta: fit
-            .beta
-            .slice(s![main_range.start..main_range.end])
-            .to_owned(),
-        family: model.likelihood(),
-        link_kind: model
-            .resolved_inverse_link()
-            .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?,
-        covariance: None,
-        link_wiggle: link_wiggle.take(),
-    };
-    evaluate_draw_matrices(draws, input.design.nrows(), model_class, |draw| {
-        predictor
-            .beta
-            .assign(&draw.slice(s![main_range.start..main_range.end]));
-        if let (Some(runtime), Some(range)) =
-            (predictor.link_wiggle.as_mut(), wiggle_range.as_ref())
-        {
-            assign_runtime_beta(runtime, draw, range);
-        }
-        predictor.predict_plugin_response(input)
-    })
-}
-
-fn gaussian_location_scale_draws(
-    model: &FittedModel,
-    input: &PredictInput,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError> {
-    let model_class = PredictModelClass::GaussianLocationScale;
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| fitted_state_error(model_class, "missing canonical fit_result"))?;
-    validate_flattened_fit(fit, model_class)?;
-    validate_coefficient_count(model_class, fit.beta.len(), draws)?;
-    let mean_range = preferred_block_range(
-        fit,
-        &[BlockRole::Location, BlockRole::Mean],
-        model_class,
-        "location/mean",
-    )?;
-    let scale_range = required_block_range(fit, BlockRole::Scale, model_class, "scale")?;
-    let mut link_wiggle = model
-        .saved_prediction_runtime()
-        .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?
-        .link_wiggle;
-    let wiggle_range = block_range(fit, BlockRole::LinkWiggle);
-    validate_runtime_width(link_wiggle.as_ref(), wiggle_range.as_ref(), model_class)?;
-    let sigma_floor =
-        gam_models::inference::model::gaussian_location_scale_saved_sigma_floor(model.payload())
-            .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?;
-    let response_scale =
-        gam_models::inference::model::gaussian_location_scale_saved_response_scale(model.payload())
-            .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?;
-    let mut predictor = GaussianLocationScalePredictor {
-        beta_mu: fit
-            .beta
-            .slice(s![mean_range.start..mean_range.end])
-            .to_owned(),
-        beta_noise: fit
-            .beta
-            .slice(s![scale_range.start..scale_range.end])
-            .to_owned(),
-        sigma_floor,
-        response_scale,
-        covariance: None,
-        link_wiggle: link_wiggle.take(),
-    };
-    evaluate_draw_matrices(draws, input.design.nrows(), model_class, |draw| {
-        predictor
-            .beta_mu
-            .assign(&draw.slice(s![mean_range.start..mean_range.end]));
-        predictor
-            .beta_noise
-            .assign(&draw.slice(s![scale_range.start..scale_range.end]));
-        if let (Some(runtime), Some(range)) =
-            (predictor.link_wiggle.as_mut(), wiggle_range.as_ref())
-        {
-            assign_runtime_beta(runtime, draw, range);
-        }
-        predictor.predict_plugin_response(input)
-    })
-}
-
-fn binomial_location_scale_draws(
-    model: &FittedModel,
-    input: &PredictInput,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError> {
-    let model_class = PredictModelClass::BinomialLocationScale;
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| fitted_state_error(model_class, "missing canonical fit_result"))?;
-    validate_flattened_fit(fit, model_class)?;
-    validate_coefficient_count(model_class, fit.beta.len(), draws)?;
-    let threshold_range = preferred_block_range(
-        fit,
-        &[BlockRole::Threshold, BlockRole::Location, BlockRole::Mean],
-        model_class,
-        "threshold/location",
-    )?;
-    let scale_range = required_block_range(fit, BlockRole::Scale, model_class, "scale")?;
-    let mut link_wiggle = model
-        .saved_prediction_runtime()
-        .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?
-        .link_wiggle;
-    let wiggle_range = block_range(fit, BlockRole::LinkWiggle);
-    validate_runtime_width(link_wiggle.as_ref(), wiggle_range.as_ref(), model_class)?;
-    let inverse_link = model
-        .resolved_inverse_link()
-        .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?
-        .ok_or_else(|| fitted_state_error(model_class, "missing resolved inverse link"))?;
-    let mut predictor = BinomialLocationScalePredictor {
-        beta_threshold: fit
-            .beta
-            .slice(s![threshold_range.start..threshold_range.end])
-            .to_owned(),
-        beta_noise: fit
-            .beta
-            .slice(s![scale_range.start..scale_range.end])
-            .to_owned(),
-        covariance: None,
-        inverse_link,
-        link_wiggle: link_wiggle.take(),
-    };
-    evaluate_draw_matrices(draws, input.design.nrows(), model_class, |draw| {
-        predictor
-            .beta_threshold
-            .assign(&draw.slice(s![threshold_range.start..threshold_range.end]));
-        predictor
-            .beta_noise
-            .assign(&draw.slice(s![scale_range.start..scale_range.end]));
-        if let (Some(runtime), Some(range)) =
-            (predictor.link_wiggle.as_mut(), wiggle_range.as_ref())
-        {
-            assign_runtime_beta(runtime, draw, range);
-        }
-        predictor.predict_plugin_response(input)
-    })
-}
-
-fn dispersion_location_scale_draws(
-    model: &FittedModel,
-    input: &PredictInput,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError> {
-    let model_class = PredictModelClass::DispersionLocationScale;
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| fitted_state_error(model_class, "missing canonical fit_result"))?;
-    validate_flattened_fit(fit, model_class)?;
-    validate_coefficient_count(model_class, fit.beta.len(), draws)?;
-    let mean_range = preferred_block_range(
-        fit,
-        &[BlockRole::Location, BlockRole::Mean],
-        model_class,
-        "location/mean",
-    )?;
-    let scale_range = required_block_range(fit, BlockRole::Scale, model_class, "scale")?;
-    let mut predictor = DispersionLocationScalePredictor {
-        beta_mu: fit
-            .beta
-            .slice(s![mean_range.start..mean_range.end])
-            .to_owned(),
-        beta_noise: fit
-            .beta
-            .slice(s![scale_range.start..scale_range.end])
-            .to_owned(),
-        likelihood: model.likelihood(),
-        inverse_link: model
-            .resolved_inverse_link()
-            .map_err(|error| inconsistent_state_error(model_class, error.to_string()))?,
-        covariance: None,
-    };
-    evaluate_draw_matrices(draws, input.design.nrows(), model_class, |draw| {
-        predictor
-            .beta_mu
-            .assign(&draw.slice(s![mean_range.start..mean_range.end]));
-        predictor
-            .beta_noise
-            .assign(&draw.slice(s![scale_range.start..scale_range.end]));
-        predictor.predict_plugin_response(input)
-    })
-}
-
-fn bernoulli_marginal_slope_draws(
-    model: &FittedModel,
-    input: &PredictInput,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError> {
-    let model_class = PredictModelClass::BernoulliMarginalSlope;
-    let predictor = model
-        .bernoulli_marginal_slope_predictor()
-        .map_err(|reason| fitted_state_error(model_class, reason))?;
-    validate_coefficient_count(model_class, predictor.theta_len(), draws)?;
-    let mut theta = Array1::<f64>::zeros(predictor.theta_len());
-    evaluate_draw_matrices(draws, input.design.nrows(), model_class, |draw| {
-        theta.assign(&draw);
-        let eta = predictor.final_eta_from_theta(input, &theta)?;
-        let mean = predictor.mean_from_eta(&eta)?;
-        Ok(PredictResult { eta, mean })
-    })
-}
-
-fn assign_fit_theta(
-    fit: &mut UnifiedFitResult,
-    draw: ArrayView1<'_, f64>,
-    model_class: PredictModelClass,
-) -> Result<(), PosteriorPredictError> {
-    if fit.beta.len() != draw.len() {
-        return Err(inconsistent_state_error(
-            model_class,
-            format!(
-                "redundant fitted representation has {} coefficients, expected {}",
-                fit.beta.len(),
-                draw.len(),
-            ),
-        ));
-    }
-    fit.beta.assign(&draw);
-    let mut cursor = 0usize;
-    for block in &mut fit.blocks {
-        let end = cursor + block.beta.len();
-        if end > draw.len() {
-            return Err(inconsistent_state_error(
-                model_class,
-                "coefficient blocks extend past the joint coefficient vector",
-            ));
-        }
-        block.beta.assign(&draw.slice(s![cursor..end]));
-        cursor = end;
-    }
-    if cursor != draw.len() {
-        return Err(inconsistent_state_error(
-            model_class,
-            format!(
-                "coefficient blocks consume {cursor} entries, but the joint draw has {}",
-                draw.len(),
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn transformation_normal_draws(
-    model: &FittedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, PosteriorPredictError> {
-    let model_class = PredictModelClass::TransformationNormal;
-    let fit = model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| fitted_state_error(model_class, "missing canonical fit_result"))?;
-    validate_flattened_fit(fit, model_class)?;
-    validate_coefficient_count(model_class, fit.beta.len(), draws)?;
-    let offset = resolve_offset(data, col_map, model.offset_column.as_deref(), "offset")?;
-    let mut draw_model = model.clone();
-    let mut eta = Array2::<f64>::zeros((draws.nrows(), data.nrows()));
-    let mut mean = Array2::<f64>::zeros((draws.nrows(), data.nrows()));
-    for (draw_index, draw) in draws.rows().into_iter().enumerate() {
-        let draw_fit = draw_model.fit_result.as_mut().ok_or_else(|| {
-            fitted_state_error(model_class, "mutable model clone lost canonical fit_result")
-        })?;
-        assign_fit_theta(draw_fit, draw, model_class)?;
-        let grid = build_transformation_normal_quantile_grid(
-            &draw_model,
-            data,
-            col_map,
-            training_headers,
-            &offset,
-        )
-        .map_err(|reason| PosteriorPredictError::DrawEvaluation {
-            model_class,
-            draw: draw_index,
-            source: EstimationError::InvalidInput(reason),
-        })?;
-        if grid.conditional_mean.len() != data.nrows() {
-            return Err(inconsistent_state_error(
-                model_class,
-                format!(
-                    "draw {draw_index} produced {} conditional means, expected {}",
-                    grid.conditional_mean.len(),
-                    data.nrows(),
-                ),
-            ));
-        }
-        eta.row_mut(draw_index).assign(&grid.conditional_mean);
-        mean.row_mut(draw_index).assign(&grid.conditional_mean);
-    }
-    Ok(PosteriorDrawMatrices { eta, mean })
-}
-
-/// Evaluate posterior coefficient draws on new numeric data.
-///
-/// `draws` must use the fitted model's canonical concatenated coefficient
-/// order (the same order returned by the core posterior sampler).  The result
-/// has shape `(n_draws, data.nrows())`.  Offsets are resolved from the saved
-/// model's named offset columns in `col_map`, exactly as in point prediction.
-///
-/// Survival is intentionally outside this API: its prediction target is a
-/// typed curve/surface rather than one eta/mean pair per input row and is
-/// implemented in the survival prediction module.
-pub fn predict_posterior_draws(
-    model: &FittedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawPrediction, PosteriorPredictError> {
-    validate_draw_values(draws)?;
-    validate_saved_constraint_feasibility(model, draws)?;
-    match model.predict_model_class() {
-        PredictModelClass::Standard => {
-            let input = build_non_survival_input(model, data, col_map, training_headers)?;
-            standard_draws(model, &input, draws).map(PosteriorDrawPrediction::Standard)
-        }
-        PredictModelClass::GaussianLocationScale => {
-            let input = build_non_survival_input(model, data, col_map, training_headers)?;
-            gaussian_location_scale_draws(model, &input, draws)
-                .map(PosteriorDrawPrediction::GaussianLocationScale)
-        }
-        PredictModelClass::BinomialLocationScale => {
-            let input = build_non_survival_input(model, data, col_map, training_headers)?;
-            binomial_location_scale_draws(model, &input, draws)
-                .map(PosteriorDrawPrediction::BinomialLocationScale)
-        }
-        PredictModelClass::DispersionLocationScale => {
-            let input = build_non_survival_input(model, data, col_map, training_headers)?;
-            dispersion_location_scale_draws(model, &input, draws)
-                .map(PosteriorDrawPrediction::DispersionLocationScale)
-        }
-        PredictModelClass::BernoulliMarginalSlope => {
-            let input = build_non_survival_input(model, data, col_map, training_headers)?;
-            bernoulli_marginal_slope_draws(model, &input, draws)
-                .map(PosteriorDrawPrediction::BernoulliMarginalSlope)
-        }
-        PredictModelClass::TransformationNormal => {
-            transformation_normal_draws(model, data, col_map, training_headers, draws)
-                .map(PosteriorDrawPrediction::TransformationNormal)
-        }
-        PredictModelClass::Survival => Err(PosteriorPredictError::SurvivalNotImplemented),
-    }
+    Ok(active)
 }
 
 #[cfg(test)]
 mod tests {
-    use gam_linalg::matrix::DesignMatrix;
+    use super::*;
+    use crate::table::predict_table;
+    use crate::test_support::init_parallelism;
+    use gam_data::encode_recordswith_inferred_schema;
+    use gam_models::fit_orchestration::FitConfig;
+    use gam_models::inference::model_payload_builders::fit_formula_to_payload;
     use gam_problem::LinearInequalityConstraints;
     use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
-    use gam_problem::LikelihoodSpec;
-    use ndarray::array;
+    use gam_terms::basis::BasisOptions;
+    use ndarray::{Array1, array};
 
-    use super::*;
+    fn table(rows: usize, response: impl Fn(f64, usize) -> f64) -> EncodedDataset {
+        let records = (0..rows)
+            .map(|row| {
+                let x = row as f64 / (rows - 1) as f64;
+                csv::StringRecord::from(vec![
+                    format!("{}", response(x, row)),
+                    format!("{x}"),
+                    format!("{}", 0.3 * x),
+                ])
+            })
+            .collect();
+        let headers = ["y", "x", "o"].map(str::to_string).to_vec();
+        encode_recordswith_inferred_schema(headers, records).expect("table")
+    }
 
-    fn constrained_test_geometry() -> FitGeometry {
-        FitGeometry {
-            coefficient_gauge: gam_problem::Gauge::from_block_transform_with_shift(
+    fn fitted(table: &EncodedDataset, config: &FitConfig) -> FittedModel {
+        let payload = fit_formula_to_payload("y ~ s(x, k=6)".to_string(), table, config)
+            .expect("fit");
+        FittedModel::from_payload(payload)
+    }
+
+    /// The draws' own prediction must be the point prediction's, offset included, and the bands of
+    /// a table read in blocks must be the bands of its whole draw matrices.
+    #[test]
+    fn a_draw_is_predicted_as_the_fit_is_and_bands_do_not_depend_on_the_blocks() {
+        init_parallelism();
+        let noisy = table(80, |x, row| (4.0 * x).sin() + 0.2 * (1.7 * row as f64).cos());
+        let counts = table(80, |x, row| (3.0 * x).exp().floor() + (row % 3) as f64);
+        let cases = [
+            (&counts, FitConfig {
+                family: Some("poisson".to_string()),
+                offset_column: Some("o".to_string()),
+                ..FitConfig::default()
+            }),
+            (&noisy, FitConfig {
+                family: Some("gaussian".to_string()),
+                noise_formula: Some("s(x, k=4)".to_string()),
+                ..FitConfig::default()
+            }),
+            (&noisy, FitConfig {
+                family: Some("transformation-normal".to_string()),
+                ..FitConfig::default()
+            }),
+        ];
+        for (table, config) in cases {
+            let model = fitted(table, &config);
+            let class = model.predict_model_class().name();
+            let mode = saved_fit_result(&model).expect("fit").beta.clone();
+            let draws = Array2::from_shape_fn((3, mode.len()), |(draw, coefficient)| {
+                mode[coefficient] * (1.0 + 1.0e-3 * draw as f64)
+            });
+            let replayed = predict_posterior_draws(&model, table, draws.view()).expect("draws");
+            let point = predict_table(&model, table, &PredictOptions::default()).expect("point");
+            let plugin = point.column("mean_plugin").expect("plug-in mean");
+            for (row, (&draw, &point)) in replayed.mean.row(0).iter().zip(plugin).enumerate() {
+                assert!((draw - point).abs() <= 1.0e-12 * point.abs().max(1.0), "{class} {row}");
+            }
+            assert!(replayed.mean.row(1) != replayed.mean.row(0), "{class}: the draw is not read");
+
+            let whole = draw_bands(replayed.eta.view(), replayed.mean.view(), 0.9).expect("bands");
+            let col_map = table.column_map();
+            let mut replay =
+                DrawReplay::new(&model, table, &col_map, draws.view()).expect("replay");
+            let mut parts = Prediction::default();
+            for (start, end) in [(0, 33), (33, 34), (34, 80)] {
+                let part = replay.rows(start..end).expect("block");
+                let part = draw_bands(part.eta.view(), part.mean.view(), 0.9).expect("bands");
+                match start {
+                    0 => parts = part,
+                    _ => parts.extend(part).expect("same columns"),
+                }
+            }
+            for ((name, whole), (_, parts)) in whole.columns.iter().zip(&parts.columns) {
+                for (row, (whole, part)) in whole.iter().zip(parts).enumerate() {
+                    assert!((whole - part).abs() <= 1.0e-12 * whole.abs().max(1.0),
+                        "{class} {name} row {row}: {whole} against {part}");
+                }
+            }
+            assert_eq!(
+                predict_posterior_draw_bands(&model, table, draws.view(), 0.9).expect("bands"),
+                whole,
+                "{class}"
+            );
+
+            let short = draws.slice(s![.., 1..]);
+            let error = predict_posterior_draws(&model, table, short).expect_err("short draws");
+            assert!(error.contains("draws must come from the fitted model"), "{error}");
+        }
+    }
+
+    /// gam#4630: a learned link may have negative coefficients, and every draw reads it at its own
+    /// index. Only a draw whose link would fall is refused.
+    #[test]
+    fn a_learned_link_is_read_at_each_draws_own_index() {
+        init_parallelism();
+        let table = table(120, |x, row| {
+            f64::from(4.0 * x - 2.0 + 1.5 * (2.3 * row as f64).sin() > 0.0)
+        });
+        let config = FitConfig {
+            family: Some("binomial".to_string()),
+            link: Some("flexible(logit)".to_string()),
+            ..FitConfig::default()
+        };
+        let payload =
+            fit_formula_to_payload("y ~ x".to_string(), &table, &config).expect("flexible fit");
+        let model = FittedModel::from_payload(payload);
+        let fit = saved_fit_result(&model).expect("fit");
+        let link = model.saved_link_wiggle().expect("a saved link").expect("a learned link");
+        let cone = link.never_falling().expect("rows").canonicalized().expect("unit rows");
+        let room = cone.b.iter().fold(f64::INFINITY, |room, &bound| room.min(-bound));
+        assert!(room > 0.0, "the uncorrected link is not inside its own cone");
+        let (index_width, width) = (fit.blocks[0].beta.len(), link.beta.len());
+        // Half as long as the way to the nearest wall, with both signs.
+        let bend = Array1::from_shape_fn(width, |column| {
+            [-0.5, 0.5][column % 2] * room / (width as f64).sqrt()
+        });
+        let mut draws = Array2::<f64>::zeros((4, fit.beta.len()));
+        for (draw, mut row) in draws.outer_iter_mut().enumerate() {
+            let stretch = [1.0, 1.4][draw / 2];
+            row.slice_mut(s![..index_width]).assign(&(&fit.blocks[0].beta * stretch));
+            if draw % 2 == 1 {
+                row.slice_mut(s![index_width..]).assign(&bend);
+            }
+        }
+        let eta = predict_posterior_draws(&model, &table, draws.view()).expect("draws").eta;
+        for draw in [0, 2] {
+            let index = eta.row(draw).to_owned();
+            let basis = link.constrained_basis(&index, BasisOptions::value()).expect("a basis");
+            let wanted = &index + &basis.dot(&bend);
+            assert!(wanted != index, "the correction changes nothing, so the test shows nothing");
+            for (row, (found, wanted)) in eta.row(draw + 1).iter().zip(&wanted).enumerate() {
+                let error = (found - wanted).abs();
+                assert!(error <= 1.0e-12 * wanted.abs().max(1.0), "draw {draw} row {row}: {error:.3e}");
+            }
+        }
+        let falling = &cone.a.row(0) * (4.0 * cone.b[0]);
+        draws.slice_mut(s![3, index_width..]).assign(&falling);
+        let error = predict_posterior_draws(&model, &table, draws.view()).expect_err("a falling link");
+        assert!(error.contains("violates fitted inequality row 0"), "{error}");
+    }
+
+    #[test]
+    fn a_draw_outside_the_fitted_cone_or_gauge_is_refused() {
+        let geometry = FitGeometry {
+            coefficient_gauge: Gauge::from_block_transform_with_shift(
                 array![[1.0, 0.0], [0.0, 2.0], [1.0, -1.0]],
                 array![0.5, -1.0, 3.0],
             ),
@@ -1121,199 +516,54 @@ mod tests {
                 None,
             )),
             working: None,
+        };
+        let refusal = |draw: Array2<f64>| {
+            require_inside_fitted_cone(&geometry, draw.view()).expect_err("refused draw")
+        };
+        require_inside_fitted_cone(&geometry, array![[1.5, 3.0, 2.0]].view())
+            .expect("θ = (1, 2) is in the gauge and the cone");
+        let outside_cone = refusal(array![[0.25, 3.0, 0.75]]);
+        assert!(outside_cone.contains("inequality row 0"), "{outside_cone}");
+        let outside_gauge = refusal(array![[1.5, 3.0, 2.01]]);
+        assert!(outside_gauge.contains("coefficient gauge"), "{outside_gauge}");
+    }
+
+    /// gam#2536: a coordinate at its wall within the fit's own tolerance is a converged active
+    /// coordinate, and one beyond it is a warp that is not monotone.
+    #[test]
+    fn a_negative_monotone_coefficient_is_refused_beyond_the_fits_tolerance() {
+        let check = |last: f64| require_nonnegative(array![[0.0, 2.0], [0.75, last]].view(), 1e-8);
+        check(-0.5e-8).expect("feasible draws");
+        let error = check(-0.25)
+            .expect_err("a negative warp coefficient");
+        assert!(error.contains("draw 1") && error.contains("row 1"), "{error}");
+    }
+
+    #[test]
+    fn bands_summarize_both_matrices_without_relating_them() {
+        let eta = array![[-2.0, 4.0], [0.0, 2.0], [3.0, -1.0]];
+        // Not a transform of `eta`, as for a location-scale model.
+        let mean = array![[10.0, 1.0], [14.0, 8.0], [30.0, 3.0]];
+        let bands = draw_bands(eta.view(), mean.view(), 0.5).expect("bands");
+        assert_eq!(bands.column("linear_predictor"), Some(&[1.0 / 3.0, 5.0 / 3.0][..]));
+        assert_eq!(bands.column("posterior_mean"), Some(&[18.0, 4.0][..]));
+        assert_eq!(bands.column("posterior_mean_lower"), Some(&[12.0, 2.0][..]));
+        assert_eq!(bands.column("posterior_mean_upper"), Some(&[22.0, 5.5][..]));
+        assert!(draw_bands(eta.view(), mean.slice(s![.., ..1]), 0.5).is_err());
+    }
+
+    #[test]
+    fn an_overflowed_response_draw_is_kept_and_an_unordered_one_refused() {
+        let finite = array![[0.0], [1.0]];
+        let overflowed = array![[1.0], [f64::INFINITY]];
+        let bands = draw_bands(finite.view(), overflowed.view(), 0.5).expect("bands");
+        for name in ["posterior_mean", "posterior_mean_lower", "posterior_mean_upper"] {
+            assert_eq!(bands.column(name), Some(&[f64::INFINITY][..]), "{name}");
+        }
+        assert!(draw_bands(overflowed.view(), finite.view(), 0.5).is_err());
+        for invalid in [f64::NEG_INFINITY, f64::NAN] {
+            let response = array![[1.0], [invalid]];
+            assert!(draw_bands(finite.view(), response.view(), 0.5).is_err());
         }
     }
-
-    #[test]
-    fn posterior_prediction_rejects_draws_outside_the_saved_cone_or_gauge() {
-        let geometry = constrained_test_geometry();
-        validate_constraint_geometry(
-            PredictModelClass::Standard,
-            &geometry,
-            array![[1.5, 3.0, 2.0]].view(),
-        )
-        .expect("theta=[1,2] is in the affine gauge and nonnegative cone");
-
-        let infeasible = validate_constraint_geometry(
-            PredictModelClass::Standard,
-            &geometry,
-            array![[0.25, 3.0, 0.75]].view(),
-        )
-        .expect_err("theta=[-0.25,2] violates the first cone row");
-        assert!(matches!(
-            infeasible,
-            PosteriorPredictError::InfeasibleDraw {
-                draw: 0,
-                constraint: 0,
-                ..
-            }
-        ));
-
-        let outside = validate_constraint_geometry(
-            PredictModelClass::Standard,
-            &geometry,
-            array![[1.5, 3.0, 2.01]].view(),
-        )
-        .expect_err("the perturbed raw point is outside beta=T theta+a");
-        assert!(matches!(
-            outside,
-            PosteriorPredictError::DrawOutsideCoefficientGauge { draw: 0, .. }
-        ));
-    }
-
-    /// #2536: a monotone link-wiggle block's cone `β_w ≥ 0` is structural, so it
-    /// is enforced on supplied draws whether or not the fit persisted a
-    /// `constrained_posterior`. Before this the whole feasibility gate returned
-    /// early on `constrained_posterior: None` — which #2442's typed decline
-    /// produces for a genuinely constrained fit — and admitted negative wiggle
-    /// coefficients, i.e. non-monotone warps, as feasible.
-    #[test]
-    fn the_monotone_wiggle_cone_is_enforced_without_a_persisted_posterior() {
-        // Coefficients 1..3 are the wiggle block; coefficient 0 is a mean
-        // coefficient and is unconstrained, which is what keeps the check from
-        // being a blanket non-negativity rule on the whole draw.
-        let feasible = array![[-5.0, 0.0, 2.0], [-1.0, 0.75, 0.0]];
-        validate_link_wiggle_cone(
-            PredictModelClass::GaussianLocationScale,
-            1..3,
-            feasible.view(),
-        )
-        .expect("non-negative wiggle coefficients are inside the cone the fit certified");
-
-        let infeasible = array![[-5.0, 0.0, 2.0], [-1.0, 0.75, -0.25]];
-        let error = validate_link_wiggle_cone(
-            PredictModelClass::GaussianLocationScale,
-            1..3,
-            infeasible.view(),
-        )
-        .expect_err("a negative wiggle coefficient is a non-monotone warp");
-        match error {
-            PosteriorPredictError::InfeasibleDraw {
-                draw,
-                constraint,
-                violation,
-                ..
-            } => {
-                assert_eq!(draw, 1, "the refusal must name the offending draw");
-                assert_eq!(
-                    constraint, 1,
-                    "the constraint index is the coefficient's position WITHIN the wiggle \
-                     block, matching the `A = I` cone row it violates"
-                );
-                assert!((violation - 0.25).abs() < 1.0e-12, "violation {violation}");
-            }
-            other => panic!("expected an InfeasibleDraw refusal, got {other:?}"),
-        }
-
-        // The band is the fit's own primal-feasibility tolerance, not a fresh
-        // constant: a draw inside it is a converged active coordinate, not a
-        // violation.
-        let rounding = 0.5 * gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-        let at_the_wall = array![[0.0, -rounding, 1.0]];
-        validate_link_wiggle_cone(
-            PredictModelClass::GaussianLocationScale,
-            1..3,
-            at_the_wall.view(),
-        )
-        .expect("a coordinate at its wall within the active-set band is feasible");
-
-        // A draw narrower than the block cannot be checked against the cone, and
-        // silently skipping it is the vacuous pass this gate exists to remove.
-        let narrow = array![[0.0, 1.0]];
-        let short = validate_link_wiggle_cone(
-            PredictModelClass::GaussianLocationScale,
-            1..3,
-            narrow.view(),
-        )
-        .expect_err("draws that do not span the wiggle block cannot be certified");
-        assert!(matches!(
-            short,
-            PosteriorPredictError::InconsistentModelState { .. }
-        ));
-    }
-
-    #[test]
-    fn one_standard_mode_draw_equals_canonical_point_prediction() {
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0, -0.5], [1.0, 2.0]]),
-            offset: array![0.25, -0.75],
-            design_noise: None,
-            offset_noise: None,
-            auxiliary_scalar: None,
-            auxiliary_matrix: None,
-        };
-        let mode = array![0.4, -0.2];
-        let point_predictor = StandardPredictor {
-            beta: mode.clone(),
-            family: LikelihoodSpec::poisson_log(),
-            link_kind: None,
-            covariance: None,
-            link_wiggle: None,
-        };
-        let expected = point_predictor
-            .predict_plugin_response(&input)
-            .expect("canonical point prediction");
-        let mut draw_predictor = StandardPredictor {
-            beta: mode.clone(),
-            family: LikelihoodSpec::poisson_log(),
-            link_kind: None,
-            covariance: None,
-            link_wiggle: None,
-        };
-        let draws = mode.insert_axis(ndarray::Axis(0));
-        let actual = evaluate_draw_matrices(
-            draws.view(),
-            input.design.nrows(),
-            PredictModelClass::Standard,
-            |draw| {
-                draw_predictor.beta.assign(&draw);
-                draw_predictor.predict_plugin_response(&input)
-            },
-        )
-        .expect("posterior draw prediction");
-        assert_eq!(actual.eta.row(0), expected.eta.view());
-        assert_eq!(actual.mean.row(0), expected.mean.view());
-    }
-
-    #[test]
-    fn named_offsets_are_resolved_without_copying_other_columns() {
-        let data = array![[3.0, 10.0], [-2.0, 20.0]];
-        let columns = HashMap::from([("exposure".to_string(), 0usize)]);
-        let offset = resolve_offset(data.view(), &columns, Some("exposure"), "offset")
-            .expect("named offset");
-        assert_eq!(offset, array![3.0, -2.0]);
-    }
-
-    #[test]
-    fn non_finite_draw_is_a_typed_error() {
-        let draws = array![[0.0, f64::NAN]];
-        assert!(matches!(
-            validate_draw_values(draws.view()),
-            Err(PosteriorPredictError::NonFiniteDraw {
-                draw: 0,
-                coefficient: 1,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn gaussian_draw_replay_requires_saved_response_scale() {
-        let input = PredictInput {
-            design: DesignMatrix::from(array![[1.0]]), offset: array![0.0],
-            design_noise: Some(DesignMatrix::from(array![[1.0]])), offset_noise: None,
-            auxiliary_scalar: None, auxiliary_matrix: None,
-        };
-        let draws = array![[2.0, 0.0]];
-        let missing = crate::tests::saved_gaussian_predictor_fixture(None);
-        let reason = match gaussian_location_scale_draws(&missing, &input, draws.view()) {
-            Ok(_) => panic!("draw replay must not invent a unit response scale"),
-            Err(error) => error.to_string(),
-        };
-        assert!(reason.contains("response standardization scale"), "{reason}");
-        let valid = crate::tests::saved_gaussian_predictor_fixture(Some(3.0));
-        gaussian_location_scale_draws(&valid, &input, draws.view())
-            .expect("draw replay with the fitted response scale");
-    }
-
 }

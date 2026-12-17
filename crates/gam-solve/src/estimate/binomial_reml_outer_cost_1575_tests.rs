@@ -136,7 +136,6 @@ fn build_fixture_n(n: usize, k: usize) -> (Array2<f64>, Array1<f64>, Vec<Blockwi
 
 fn logit_options() -> FitOptions {
     FitOptions {
-        compute_inference: true,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2; N_SMOOTH],
@@ -345,19 +344,12 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1e-7,
-        nullspace_dims: vec![2; N_SMOOTH],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-7,
+            nullspace_dims: vec![2; N_SMOOTH],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -365,7 +357,7 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
     let x_dm: DesignMatrix = x.clone().into();
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         p,
         "binomial_logit_first_outer_line_search_ladder_1575",
     )
@@ -385,7 +377,7 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
         None,
     )
     .expect("the outer REML state builds on the #1575 fixture");
-    state.set_rho_prior(ext.rho_prior.clone());
+    state.set_rho_prior(ext.fit.rho_prior.clone());
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.sas_state().copied(),
@@ -525,19 +517,12 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1e-7,
-        nullspace_dims: vec![2; N_SMOOTH],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-7,
+            nullspace_dims: vec![2; N_SMOOTH],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -545,7 +530,7 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
     let x_dm: DesignMatrix = x.clone().into();
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         p,
         "binomial_logit_outer_objective_is_a_function_of_rho_1575",
     )
@@ -565,7 +550,7 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
         None,
     )
     .expect("the outer REML state builds on the #1575 fixture");
-    state.set_rho_prior(ext.rho_prior.clone());
+    state.set_rho_prior(ext.fit.rho_prior.clone());
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.sas_state().copied(),
@@ -693,19 +678,12 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1e-7,
-        nullspace_dims: vec![2; N_SMOOTH],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-7,
+            nullspace_dims: vec![2; N_SMOOTH],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -713,7 +691,7 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
     let x_dm: DesignMatrix = x.clone().into();
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         p,
         "binomial_logit_inner_solve_refusal_is_carried_state_1575",
     )
@@ -733,7 +711,7 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
         None,
     )
     .expect("the outer REML state builds on the #1575 fixture");
-    state.set_rho_prior(ext.rho_prior.clone());
+    state.set_rho_prior(ext.fit.rho_prior.clone());
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.sas_state().copied(),
@@ -785,7 +763,7 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
             Ok(eval) => format!("{:.12e}", eval.cost),
             Err(err) => format!("ERR {err}"),
         };
-        let stateful_inner = describe(state.obtain_eval_bundle(&trial).map(|b| b.pirls_result));
+        let stateful_inner = describe(state.obtain_eval_bundle(&trial).map(|b| Arc::clone(&b.pirls_result)));
         if stateful_inner.starts_with("REFUSED") {
             stateful_refusals += 1;
         }
@@ -916,19 +894,12 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1e-7,
-        nullspace_dims: vec![2; N_SMOOTH],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-7,
+            nullspace_dims: vec![2; N_SMOOTH],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -936,7 +907,7 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
     let x_dm: DesignMatrix = x.clone().into();
     let (canonical, dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         p,
         "binomial_logit_inner_refusal_names_its_carried_datum_1575",
     )
@@ -1189,7 +1160,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
         )
         .expect("a zero step certifies the fitted rank");
         assert_eq!(zero_radius, 0.0);
-        assert_eq!(at_zero_step.rank, spectrum.rank());
         let penalty_norm = {
             use gam_linalg::faer_ndarray::FaerEigh;
             let mut total_penalty = Array2::<f64>::zeros(hessian.dim());
@@ -1266,6 +1236,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
         )
         .expect("a step the search domain confines to ρ̂ certifies the fitted rank");
         assert_eq!(confined_radius, 0.0);
-        assert_eq!(confined.rank, at_zero_step.rank);
+        assert_eq!(confined.smallest_identified, at_zero_step.smallest_identified);
     }
 }

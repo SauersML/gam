@@ -32,9 +32,8 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CholeskyGuard {
     /// Read the matrix as-is: no up-front scan of the input entries, and a pivot
-    /// is rejected unless the accumulated diagonal value is `> 0.0`. That is the
-    /// device kernel's own test (`!(diag > 0.0)` in `arrow_schur_nvrtc`), so a
-    /// `NaN` accumulator is refused here exactly as it is on the device. Every
+    /// is rejected unless the accumulated diagonal value is `> 0.0`, so a `NaN`
+    /// accumulator is refused. Every
     /// non-finite lower-triangle entry reaches some pivot as `NaN` or `-inf`, so
     /// none of them can yield a factor; only a `+inf` diagonal is admitted.
     NonnegativePivot,

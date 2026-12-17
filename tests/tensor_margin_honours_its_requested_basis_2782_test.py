@@ -1,7 +1,6 @@
 """#2782 regression, approached through the margin's realized function space.
 
-``tests/bug_hunt_tensor_degree_and_penalty_order_are_inert_on_default_margins_test.py``
-pins the symptom -- ``te(x, z, k=5, degree=1)`` came back bit-identical to
+The symptom was that ``te(x, z, k=5, degree=1)`` came back bit-identical to
 ``te(x, z, k=5)``.  "The fit changed" is necessary but not sufficient: an
 implementation could satisfy it by perturbing the margin in any way at all.
 
@@ -150,7 +149,7 @@ def test_explicit_knot_placement_is_not_collapsed_onto_unset() -> None:
         ("degree=[1,2,3]", "3 entries"),
         ("penalty_order=[1,2,3]", "3 entries"),
         ("degree=[1,banana]", "banana"),
-        ("bc=['periodic','natural','free']", "3 entries"),
+        ("bc=natural", "no end conditions"),
     ],
 )
 def test_malformed_per_margin_requests_are_refused(option: str, expected: str) -> None:
@@ -158,17 +157,3 @@ def test_malformed_per_margin_requests_are_refused(option: str, expected: str) -
     with pytest.raises(gamfit.errors.GamfitError) as excinfo:
         _fit(f"y ~ te(x, z, k=5, {option})")
     assert expected in str(excinfo.value), f"got: {excinfo.value}"
-
-
-def test_scalar_boundary_token_reaches_every_margin() -> None:
-    """`bc='periodic'` used to be dropped by a length guard, silently building
-    an APERIODIC tensor. It now broadcasts, so it needs a period like any other
-    periodic margin -- and is refused, loudly, when none is given."""
-    with pytest.raises(gamfit.errors.GamfitError) as excinfo:
-        _fit("y ~ te(x, z, k=5, bc='periodic')")
-    assert "periodic" in str(excinfo.value)
-
-    # ...and a scalar non-periodic token stays a legitimate no-op.
-    assert _signature("y ~ te(x, z, k=5, bc='natural')") == _signature(
-        "y ~ te(x, z, k=5)"
-    )

@@ -10,8 +10,9 @@
 //! 4.24e-1 and 1.12e-1 across a step of 9e-4 in ρ, and the fit refused with
 //! `NOT STATIONARY` at |g| = 4.8e-2.
 
+use crate::common::config;
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 
 /// `sklearn.datasets.make_blobs(n_samples=21, random_state=0)`, the response
 /// binarised as `y == min(y) -> 0, else 1`: the fixture #3113 was reported on.
@@ -52,12 +53,9 @@ fn blobs_dataset() -> gam::data::EncodedDataset {
 fn latched_block_correction_binomial_blobs_fit_converges_3113() {
     init_parallelism();
     let data = blobs_dataset();
-    let config = FitConfig {
-        family: Some("binomial-logit".to_string()),
-        ..FitConfig::default()
-    };
     let formula = "y ~ x0 + x1";
-    let fit = gam::fit_from_formula(formula, &data, &config).unwrap_or_else(|error| {
+    let fit = gam::fit_from_formula(formula, &data, &config("binomial"))
+        .unwrap_or_else(|error| {
         panic!(
             "#3113: `{formula}` must fit. A block re-selected by |gamma| ranking at every rho \
              swaps a whole direction's contribution to Delta_b in and out of the criterion, and \

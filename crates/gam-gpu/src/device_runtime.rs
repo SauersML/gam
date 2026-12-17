@@ -10,12 +10,12 @@ use super::device::GpuDeviceInfo;
 #[cfg(target_os = "linux")]
 use super::driver::{CudarcLibrary, require_cudarc_library};
 use super::gpu_error::GpuError;
-use super::policy::GpuDispatchPolicy;
 #[cfg(target_os = "linux")]
 use cudarc::driver::{CudaContext, result, sys};
 
+#[cfg(target_os = "linux")]
 #[path = "runtime_diagnostics.rs"]
-pub(crate) mod diagnostics;
+mod diagnostics;
 
 #[derive(Clone, Debug)]
 #[must_use]
@@ -25,11 +25,8 @@ pub struct GpuRuntime {
     pub device: GpuDeviceInfo,
     /// All usable CUDA devices discovered at probe time, ordered by score.
     pub devices: Vec<GpuDeviceInfo>,
-    pub policy: GpuDispatchPolicy,
     pub memory_budget_bytes: usize,
 }
-
-static CPU_REASON: OnceLock<String> = OnceLock::new();
 
 /// A genuine reason CUDA cannot exist on this host. These states are distinct
 /// from [`GpuError`]: absence is an expected hardware/platform fact under
@@ -77,10 +74,7 @@ impl GpuRuntime {
     pub fn probe() -> Result<GpuAvailability, GpuError> {
         #[cfg(not(target_os = "linux"))]
         {
-            let reason = "CUDA support not compiled into this build";
-            Self::record_cpu_reason(reason);
-            diagnostics::log_cuda_disabled(reason);
-            return Ok(GpuAvailability::Absent(GpuAbsence::UnsupportedPlatform));
+            Ok(GpuAvailability::Absent(GpuAbsence::UnsupportedPlatform))
         }
 
         #[cfg(target_os = "linux")]
@@ -108,9 +102,6 @@ impl GpuRuntime {
         match driver {
             Ok(()) => probe_loaded_driver(),
             Err(GpuError::DriverLibraryUnavailable { reason }) => {
-                Self::record_cpu_reason(reason.clone());
-                log::debug!("[GPU] CUDA acceleration disabled: {reason}");
-                diagnostics::log_cuda_disabled(&reason);
                 Ok(GpuAvailability::Absent(GpuAbsence::DriverUnavailable { reason }))
             }
             Err(error) => Err(error),
@@ -134,9 +125,6 @@ impl GpuRuntime {
             return Ok(None);
         };
         let reason = describe(&error);
-        Self::record_cpu_reason(reason.clone());
-        log::debug!("[GPU] CUDA acceleration disabled: {reason}");
-        diagnostics::log_cuda_disabled(&reason);
         match error {
             GpuError::DriverLibraryUnavailable { .. } => {
                 Ok(Some(GpuAbsence::RuntimeLibraryUnavailable { reason }))
@@ -163,9 +151,6 @@ impl GpuRuntime {
         match crate::driver::preload_cuda_driver() {
             Ok(()) => {}
             Err(GpuError::DriverLibraryUnavailable { reason }) => {
-                Self::record_cpu_reason(reason.clone());
-                log::debug!("[GPU] CUDA acceleration disabled: {reason}");
-                diagnostics::log_cuda_disabled(&reason);
                 return Ok(GpuAvailability::Absent(GpuAbsence::DriverUnavailable { reason }));
             }
             Err(error) => return Err(error),
@@ -218,10 +203,6 @@ impl GpuRuntime {
                 // Auto falls back to CPU, Required still refuses with the
                 // same diagnosis. Anything else stays a probe fault.
                 if let Some(absence) = absence_from_driver_init_error(&error) {
-                    let reason = absence.to_string();
-                    Self::record_cpu_reason(reason.clone());
-                    log::debug!("[GPU] CUDA acceleration disabled: {reason}");
-                    diagnostics::log_cuda_disabled(&reason);
                     return Ok(GpuAvailability::Absent(absence));
                 }
                 return Err(GpuError::DriverCallFailed {
@@ -229,14 +210,6 @@ impl GpuRuntime {
                 });
             }
         };
-        if device_count <= 0 {
-            let reason = "CUDA driver reported no devices";
-            Self::record_cpu_reason(reason);
-            diagnostics::log_cuda_disabled(reason);
-            return Ok(GpuAvailability::Absent(GpuAbsence::NoDevice {
-                reason: reason.to_string(),
-            }));
-        }
 
         let mut devices = Vec::new();
         for ordinal in
@@ -256,22 +229,18 @@ impl GpuRuntime {
 
         devices.sort_by(|a, b| b.score().total_cmp(&a.score()));
         let Some(device) = devices.first().cloned() else {
-            Self::record_cpu_reason("CUDA driver reported no usable devices");
-            diagnostics::log_cuda_disabled("CUDA driver reported no usable devices");
             return Ok(GpuAvailability::Absent(GpuAbsence::NoDevice {
-                reason: "CUDA driver reported no usable devices".to_string(),
+                reason: "CUDA driver reported no devices".to_string(),
             }));
         };
 
-        let policy = crate::calibration::calibrated_policy_for_device(&device);
         let memory_budget_bytes = device.memory_budget_bytes();
-        diagnostics::log_cuda_enabled(&device, &policy);
+        diagnostics::log_cuda_enabled(&device);
         diagnostics::log_cuda_pool(&devices);
 
         Ok(GpuAvailability::Available(Self {
             device,
             devices,
-            policy,
             memory_budget_bytes,
         }))
     }
@@ -281,27 +250,28 @@ impl GpuRuntime {
         static RUNTIME: OnceLock<Result<GpuAvailability, GpuError>> = OnceLock::new();
         let cached = RUNTIME.get_or_init(|| {
             let outcome = Self::probe();
-            if let Err(error) = &outcome {
-                let reason = error.to_string();
-                Self::record_cpu_reason(reason.clone());
-                diagnostics::log_cuda_disabled(&reason);
-            }
-            // Install the dense-GEMM dispatch hook exactly when a usable
-            // device was probed. Without this, `gam_linalg::faer_ndarray::fast_ab`
-            // (and the `fast_atb`/`fast_av`/`xt_diag_x` family) never sees a
-            // dispatcher — `gpu_dispatch()` stays `None` — so every dense
-            // product in the engine silently runs on the CPU even when the
-            // V100 is present and the workload clears the policy flop floor.
-            // The hook is a first-write-wins `OnceLock` keyed only on the
-            // presence of a runtime; registering it here, inside the same
-            // `get_or_init` that decides the runtime, guarantees it is
-            // installed before any `fast_ab` caller can observe an available
-            // runtime. The policy gate inside each `try_*` still decides
-            // CPU-vs-GPU per call, so small products are unaffected.
-            if matches!(&outcome, Ok(GpuAvailability::Available(_))) {
-                gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
-                    super::linalg_dispatch::CudaGemmDispatch,
-                ));
+            match &outcome {
+                // Install the dense-GEMM dispatch hook exactly when a usable
+                // device was probed. Without this, `gam_linalg::faer_ndarray::fast_ab`
+                // (and the `fast_atb`/`fast_av`/`xt_diag_x` family) never sees a
+                // dispatcher — `gpu_dispatch()` stays `None` — so every dense
+                // product in the engine silently runs on the CPU even when the
+                // V100 is present and the workload clears the policy flop floor.
+                // The hook is a first-write-wins `OnceLock` keyed only on the
+                // presence of a runtime; registering it here, inside the same
+                // `get_or_init` that decides the runtime, guarantees it is
+                // installed before any `fast_ab` caller can observe an available
+                // runtime. The policy gate inside each `try_*` still decides
+                // CPU-vs-GPU per call, so small products are unaffected.
+                Ok(GpuAvailability::Available(_)) => {
+                    gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
+                        super::linalg_dispatch::CudaGemmDispatch,
+                    ));
+                }
+                Ok(GpuAvailability::Absent(reason)) => {
+                    log::debug!("[GPU] CUDA acceleration disabled: {reason}");
+                }
+                Err(error) => log::debug!("[GPU] CUDA acceleration disabled: {error}"),
             }
             outcome
         });
@@ -345,29 +315,8 @@ impl GpuRuntime {
     }
 
     #[must_use]
-    pub fn policy(&self) -> &GpuDispatchPolicy {
-        &self.policy
-    }
-
-    #[must_use]
     pub fn selected_device(&self) -> &GpuDeviceInfo {
         &self.device
-    }
-
-    #[must_use]
-    pub(crate) fn cpu_reason() -> Option<&'static str> {
-        CPU_REASON.get().map(String::as_str)
-    }
-
-    fn record_cpu_reason(reason: impl Into<String>) {
-        // First reason wins: the earliest fallback is the one that explains the
-        // rest. A later reason is dropped deliberately, and visibly.
-        if let Err(dropped) = CPU_REASON.set(reason.into()) {
-            log::trace!(
-                "CPU fallback reason already recorded as {:?}; keeping it and dropping '{dropped}'",
-                CPU_REASON.get().map(String::as_str)
-            );
-        }
     }
 }
 
@@ -764,7 +713,6 @@ mod policy_resolution_contract_tests {
             memory_budget_bytes: device.memory_budget_bytes(),
             devices: vec![device.clone()],
             device,
-            policy: GpuDispatchPolicy::default(),
         };
         assert_eq!(runtime.memory_budget_bytes, 0);
         for policy in [GpuPolicy::Auto, GpuPolicy::Required] {
@@ -915,7 +863,7 @@ mod device_query_failure_tests {
         ATTRIBUTES
             .iter()
             .find(|(candidate, _)| *candidate == kind)
-            .unwrap()
+            .expect("a listed attribute")
             .1
     }
 

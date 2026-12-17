@@ -15,7 +15,7 @@ use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
 /// A fitted candidate and its evidence in nats; the lowest score wins.
 pub struct RankedTopology {
     pub name: String,
-    /// The `reml_score` of the model's summary.
+    /// The model's criterion, normalized over its penalty null space.
     pub score: f64,
     pub model: FittedModel,
 }
@@ -54,7 +54,8 @@ pub struct TopologySelection {
 }
 
 /// `response ~ s(<columns>, bs=auto)` over the columns of `dataset` that neither the
-/// response nor `config` (weights, offset, ...) reads.
+/// response nor `config` (weights, offset, ...) reads, by the rule the automatic `.` term
+/// follows ([`fit_required_columns`]).
 pub(crate) fn auto_topology_formula(
     dataset: &EncodedDataset,
     response: &str,
@@ -80,7 +81,14 @@ pub(crate) fn auto_topology_formula(
     formula_text(response, &format!("s({}, bs=auto)", features.join(", ")))
 }
 
-fn comparable_score(model: &FittedModel) -> Result<f64, String> {
+/// The candidates share the formula's constraints, so their scores rank them even where the
+/// summary publishes none for the comparison with other models.
+pub(crate) fn comparable_score(model: &FittedModel) -> Result<f64, String> {
+    if let Some(fit) = model.unified()
+        && let Some(score) = fit.normalized_reml_score()?
+    {
+        return Ok(score);
+    }
     let summary = saved_model_summary(model).map_err(|error| error.to_string())?;
     summary.reml_score.ok_or_else(|| {
         let reason = summary.reml_score_unavailable.unwrap_or("no reason recorded");

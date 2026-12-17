@@ -14,5 +14,5 @@ data = pd.DataFrame({"x": x, "share": rng.beta(20 * mean, 20 * (1 - mean))})
 model = gamfit.fit(data, "share ~ s(x)", family="beta")
 
 print(model.summary())
-print(model.basis_check(data))
+print(model.summary().basis_checks)
 print(model.predict(pd.DataFrame({"x": [0.25, 0.75]}), interval=0.95).T)

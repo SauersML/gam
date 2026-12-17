@@ -949,14 +949,8 @@ fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
         name: format!("dummy_{idx}"),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((1, cols)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(Array1::zeros(cols)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -2980,14 +2974,7 @@ fn time_constraints_use_exact_derivative_guard_rows() {
             [0.0, 0.0]
         ])),
         offset: Array1::zeros(2),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // `block_linear_constraints` expresses its rows in the coefficient basis of
     // block `block_idx`, so it needs that block's state to check the width.
@@ -3067,14 +3054,7 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
 
     // Same parallel-array precondition as above: block 0 must carry state.
@@ -3355,14 +3335,7 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
             1.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let err = family
         .post_update_block_beta(
@@ -3436,14 +3409,7 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let current = array![0.4, 7.0];
     // qd1 at current = 1.0·0.4 + 0.0·7.0 + 1e-6 ≈ 0.4 (feasible)
@@ -3519,14 +3485,7 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         name: "time_surface".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[0.0]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     // current qd1 = -1.0 + 1e-6 < guard → infeasible.
     let err = family
@@ -6007,13 +5966,10 @@ fn survival_jeffreys_contracted_trace_hessian_matches_fd_of_trace() {
 /// completion it replaces, at the issue's repro scale (`matern(...,
 /// centers≈20)` ⇒ `p_marginal = p_slope = 20`, total `p = 41`).
 ///
-/// This is the mechanism behind the #979 rescope: the exact Firth/Jeffreys
-/// second-order completion is gated on
-/// `joint_jeffreys_information_contracted_trace_hessian_available()`. Before the
-/// hook that gate was `false` and the completion NEVER ran (the inner Newton
-/// under-modelled curvature near a Firth-active mode ⇒ the near-separation
-/// crawl / 2400 s large_scale timeouts). The completion could not simply be
-/// switched on with the generic pairwise fallback because that costs
+/// This is the mechanism behind the #979 rescope: before the hook the exact
+/// Firth/Jeffreys second-order completion never ran at this size (the inner
+/// Newton under-modelled curvature near a Firth-active mode ⇒ the near-separation
+/// crawl / 2400 s large_scale timeouts), because the generic pairwise fallback costs
 /// `p(p+1)/2` full-data row-streamed second-directional Hessian passes
 /// (`O(n·p⁴)`) — "hundreds of passes" at production p, far too slow to run every
 /// endgame cycle. The hook produces the identical completion in ONE `O(n·p²)`
@@ -7581,101 +7537,4 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
          bound={:.3e}",
         left_slope_est + right_slope_est
     );
-}
-
-/// #3697: a persistent warm-start key hit returns the cached mode,
-/// log-likelihood, penalty and log-determinants without re-evaluating them, so
-/// every field that changes the likelihood must move the family fingerprint.
-/// Each variant below differs from the base family in exactly one field that
-/// the fingerprint used to skip; all of them used to share the base key.
-#[test]
-fn warm_start_fingerprint_moves_with_every_likelihood_field_3697() {
-    let n = 12;
-    let base = make_closed_form_test_family(n);
-    let specs = [ParameterBlockSpec {
-        name: "time".to_string(),
-        design: DesignMatrix::from(Array2::zeros((n, 1))),
-        offset: Array1::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: Some(Array1::zeros(1)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }];
-    let options = BlockwiseFitOptions::default();
-    let key = |family: &SurvivalMarginalSlopeFamily| {
-        family
-            .persistent_warm_start_fingerprint(&specs, &options)
-            .expect("a family whose designs hash has a warm-start key")
-    };
-    let column = |value: f64| DesignMatrix::from(Array2::from_elem((n, 1), value));
-    let law = {
-        let grid = crate::test_support::skewed_grid();
-        let grid = crate::bms::EmpiricalZGrid::new(
-            grid.nodes.clone(),
-            grid.weights.clone(),
-            "gam#3697 warm-start key law",
-        )
-        .expect("a valid law");
-        Arc::new(
-            SurvivalLatentLaw::from_kind(
-                &crate::bms::LatentMeasureKind::GlobalEmpirical { grid },
-                n,
-            )
-            .expect("materialise the law")
-            .expect("an empirical law is a law"),
-        )
-    };
-
-    let base_key = key(&base);
-    assert_eq!(key(&base.clone()), base_key, "the key is a pure function of the family");
-
-    let mut variants: Vec<(&str, SurvivalMarginalSlopeFamily)> = Vec::new();
-    let mut vary = |label, edit: &dyn Fn(&mut SurvivalMarginalSlopeFamily)| {
-        let mut family = base.clone();
-        edit(&mut family);
-        variants.push((label, family));
-    };
-    vary("entry_at_origin", &|f| {
-        let mut at_origin = Array1::from_elem(n, false);
-        at_origin[0] = true;
-        f.entry_at_origin = Arc::new(at_origin);
-    });
-    vary("score_covariance", &|f| {
-        f.score_covariance = ScoreCovarianceField::pooled(
-            MarginalSlopeCovariance::diagonal(array![2.0]).unwrap(),
-        );
-    });
-    vary("design_entry", &|f| f.design_entry = column(1.0));
-    vary("design_exit", &|f| f.design_exit = column(1.0));
-    vary("design_derivative_exit", &|f| f.design_derivative_exit = column(1.0));
-    vary("marginal_design ones", &|f| f.marginal_design = column(1.0));
-    vary("marginal_design twos", &|f| f.marginal_design = column(2.0));
-    vary("slope_layout", &|f| f.slope_layout = column(1.0).into());
-    vary("time_linear_constraints", &|f| {
-        f.time_linear_constraints = Some(LinearInequalityConstraints {
-            a: array![[1.0]],
-            b: array![0.0],
-        });
-    });
-    vary("time_wiggle_knots", &|f| f.time_wiggle_knots = Some(array![0.0, 1.0]));
-    vary("time_wiggle_degree", &|f| f.time_wiggle_degree = Some(3));
-    vary("time_wiggle_ncols", &|f| f.time_wiggle_ncols = 2);
-    vary("jeffreys_armed", &|f| f.jeffreys_armed = !f.jeffreys_armed);
-    vary("latent_law", &|f| f.latent_law = Some(Arc::clone(&law)));
-
-    let mut seen = vec![("base", base_key)];
-    for (label, family) in &variants {
-        let variant_key = key(family);
-        for (other, other_key) in &seen {
-            assert_ne!(
-                &variant_key, other_key,
-                "changing {label} left the warm-start key equal to that of {other}"
-            );
-        }
-        seen.push((*label, variant_key));
-    }
 }

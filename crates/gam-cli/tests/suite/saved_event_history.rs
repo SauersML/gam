@@ -56,5 +56,5 @@ fn a_saved_event_history_model_forecasts_in_another_process_what_it_did_in_its_o
 
     std::fs::write(path("other.json"), "{\"kind\": \"gam\", \"version\": 1, \"model\": {}}").expect("write another kind");
     let refused = gam(&[&["forecast-events", "--events", &path("events.csv"), "--model", &path("other.json")][..], &window].concat());
-    assert_eq!(refused.status.code(), Some(ErrorCategory::Data.exit_code()));
+    assert_eq!(refused.status.code(), Some(i32::from(ErrorCategory::Data.exit_code())));
 }

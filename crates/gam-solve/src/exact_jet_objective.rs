@@ -9,7 +9,7 @@
 //! so the step geometry, the stationarity certificate and the refusal of an
 //! unconverged iterate all come from `opt`.
 
-use ndarray::{Array1, Array2};
+use ndarray::Array1;
 use opt::{
     Bounds, FallbackPolicy, FirstOrderObjective, FirstOrderSample, GradientTolerance,
     MaxIterations, NewtonTrustRegion, NewtonTrustRegionError, ObjectiveEvalError,
@@ -106,16 +106,6 @@ where
 {
     fn eval_hessian(&mut self, x: &Array1<f64>) -> Result<SecondOrderSample, ObjectiveEvalError> {
         self.sample(x)
-    }
-}
-
-/// The exact jet `(value, gradient, Hessian)` as a [`SecondOrderSample`].
-pub fn exact_jet(value: f64, gradient: Array1<f64>, hessian: Array2<f64>) -> SecondOrderSample {
-    SecondOrderSample {
-        value,
-        gradient,
-        hessian: Some(hessian),
-        decrement_bands: None,
     }
 }
 
