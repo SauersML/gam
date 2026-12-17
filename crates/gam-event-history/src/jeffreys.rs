@@ -54,7 +54,7 @@ impl EventHistoryFamily {
             }
             bounded.slice_mut(s![block.clone(), block]).assign(&sum);
         }
-        let open = jeffreys_subspace_from_penalty(bounded.view())?.columns.ncols();
+        let open = jeffreys_subspace_from_penalty(bounded.view())?.ncols();
         self.bounded = (open > 0).then(|| Arc::new(bounded));
         Ok(self)
     }

@@ -326,8 +326,7 @@ fn improper_penalty_null_posterior(
         gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(
             penalty.view(),
         )
-        .map_err(CustomFamilyError::trial_point)?
-        .columns;
+        .map_err(CustomFamilyError::trial_point)?;
     if unreached.ncols() == 0 {
         return Ok(None);
     }
@@ -344,7 +343,7 @@ fn improper_penalty_null_posterior(
         gam_problem::jeffreys_arming::JeffreysArmingEvidence::ImproperPenaltyNullPosterior {
             unreached_dim: unreached.ncols(),
             information_min,
-            information_floor: plan.floor(),
+            information_floor: plan.numerical_zero(),
         },
     ))
 }

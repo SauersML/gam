@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use super::*;
+use gam_solve::estimate::reml::jeffreys_subspace::{JeffreysHphiDriftBase, JointJeffreysPlan};
 use gam_terms::basis::initializewiggle_knots_from_seed;
 
 /// The binomial location-scale family's block working sets carry each row's score and
@@ -660,8 +661,7 @@ pub(crate) fn binomial_location_scale_expected_info_derivatives_match_finite_dif
         .design
         .as_dense_ref()
         .expect("log-sigma dense design");
-    // gam#1020: the expected-information override must disarm the
-    // observed-Hessian pre-check `jeffreys_term_skippable`.
+    // gam#1020: the prior reads the expected information, not the observed Hessian.
     assert!(!family.joint_jeffreys_information_matches_observed_hessian());
     let beta_t = Array1::from_iter((0..x_t.ncols()).map(|j| 0.12 - 0.03 * j as f64));
     let beta_ls = Array1::from_iter((0..x_ls.ncols()).map(|j| -0.08 + 0.02 * j as f64));
@@ -899,7 +899,7 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
 /// stays bounded (and ultimately decreases), while Φ on the observed
 /// information grows past it — the exact sign that the expected-information
 /// hook removes the gam#979 saturation reward. Both Φ are evaluated through
-/// the SAME `joint_jeffreys_term` value path on the FULL identifiable span
+/// the same [`JointJeffreysPlan`] value on the full identifiable span
 /// (`Z_J = I`), differing only in the information matrix consumed.
 #[test]
 pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
@@ -928,14 +928,9 @@ pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
     // Φ on a supplied information matrix at threshold β_t (log-σ fixed at 0,
     // so σ = 1 and q = -β_t scans the probit argument across saturation).
     let phi_on = |info: &Array2<f64>| -> f64 {
-        let (phi, _grad, _hphi) =
-            gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_term(
-                info.view(),
-                z.view(),
-                |_: &Array1<f64>| Ok(None),
-            )
-            .expect("jeffreys term value");
-        phi
+        JointJeffreysPlan::prepare(info.view(), z.view())
+            .expect("the information's spectrum")
+            .value()
     };
     let states_at = |beta_t: f64| -> Vec<ParameterBlockState> {
         let bt = Array1::from_elem(x_t.ncols(), beta_t);
@@ -954,7 +949,14 @@ pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
 
     // Sweep the threshold into deep probit saturation.
     let betas = [1.0_f64, 2.0, 3.0, 4.0, 6.0, 8.0];
-    let mut phi_obs = Vec::with_capacity(betas.len());
+    let most_informed = |info: &Array2<f64>| -> f64 {
+        JointJeffreysPlan::prepare(info.view(), z.view())
+            .expect("the information's spectrum")
+            .information_extrema()
+            .1
+    };
+    let mut most_obs = Vec::with_capacity(betas.len());
+    let mut most_exp = Vec::with_capacity(betas.len());
     let mut phi_exp = Vec::with_capacity(betas.len());
     for &b in betas.iter() {
         let states = states_at(b);
@@ -966,7 +968,8 @@ pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
             .joint_jeffreys_information_with_specs(&states, &specs)
             .expect("expected information")
             .expect("expected information available");
-        phi_obs.push(phi_on(&obs));
+        most_obs.push(most_informed(&obs));
+        most_exp.push(most_informed(&exp));
         phi_exp.push(phi_on(&exp));
     }
 
@@ -983,17 +986,13 @@ pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
         betas
     );
 
-    // (2) The observed-information Jeffreys term, in contrast, GROWS into
-    // saturation and overtakes the expected one — the genuine valley the
-    // layer-5 hook exists to remove. This makes the test a real
-    // discriminator: it fails if the family silently reverts to observed
-    // information.
-    let obs_last = *phi_obs.last().expect("nonempty");
+    // (2) The observed information grows into saturation while the expected one decays: that
+    // growth is the reward the expected-information hook removes. The prior is bounded above, so
+    // it shows in the information and no longer in its value.
     assert!(
-        obs_last > exp_last + 0.5,
-        "observed-info Jeffreys Φ did not exhibit the saturation valley the \
-             expected-info hook removes: Φ_obs_last={obs_last:.6} vs Φ_exp_last={exp_last:.6} \
-             (Φ_obs sweep {phi_obs:?}, Φ_exp sweep {phi_exp:?})"
+        most_obs.last() > most_obs.first() && most_exp.last() < most_exp.first(),
+        "the two informations must part under saturation: largest observed eigenvalue \
+             {most_obs:?}, largest expected {most_exp:?}"
     );
 }
 
@@ -1167,54 +1166,42 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
             .joint_jeffreys_information_with_specs(block_states, &specs)
             .expect("expected info")
             .expect("expected info present");
-        let (_phi, _grad, hphi) =
-            gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_term(
-                info.view(),
-                z.view(),
-                |axis: &Array1<f64>| {
-                    family.joint_jeffreys_information_directional_derivative_with_specs(
-                        block_states,
-                        &specs,
-                        axis,
-                    )
-                },
+        let axes = family
+            .joint_jeffreys_information_directional_derivative_all_axes_with_specs(
+                block_states,
+                &specs,
             )
-            .expect("hphi term");
-        hphi
+            .expect("information derivatives")
+            .expect("information derivatives present");
+        let plan = JointJeffreysPlan::prepare(info.view(), z.view())
+            .expect("the information's spectrum");
+        let rows = gam_problem::custom_family::jeffreys_rotated_axis_rows(
+            &axes,
+            plan.ambient_eigenbasis().view(),
+        )
+        .expect("rotated information derivatives");
+        let curvature =
+            plan.term_from_rotated_rows(&rows).expect("the term's derivatives").curvature;
+        (plan, rows, curvature)
     };
     let eps = 1e-5;
-    let h_plus = hphi_at(&perturb(eps));
-    let h_minus = hphi_at(&perturb(-eps));
+    let (_, _, h_plus) = hphi_at(&perturb(eps));
+    let (_, _, h_minus) = hphi_at(&perturb(-eps));
     let fd = (&h_plus - &h_minus) / (2.0 * eps);
-    let info = family
-        .joint_jeffreys_information_with_specs(&states, &specs)
-        .expect("expected info")
-        .expect("expected info present");
-    // Mode-response drift `D_β H_Φ[δ]` via the production-level perturbation core
-    // (the `joint_jeffreys_hphi_directional_derivative` oracle is a thin wrapper
-    // over this: `Hdot[δ]` once, then the perturbation derivative). Calling the
-    // core directly keeps the oracle private to its own `#[cfg(test)]` module.
-    let pert_h = family
+    let (plan, rows, _) = hphi_at(&states);
+    let base = JeffreysHphiDriftBase::new(&plan, rows).expect("the drift base");
+    let moved = family
         .joint_jeffreys_information_directional_derivative_with_specs(&states, &specs, &direction)
         .expect("Hdot[delta]")
         .expect("Hdot[delta] present");
-    let analytic =
-        gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_hphi_perturbation_derivative(
-            info.view(),
-            z.view(),
-            |axis: &Array1<f64>| {
-                family.joint_jeffreys_information_directional_derivative_with_specs(
-                    &states, &specs, axis,
-                )
-            },
-            &pert_h,
-            |axis: &Array1<f64>| {
-                family.joint_jeffreys_information_second_directional_derivative_with_specs(
-                    &states, &specs, &direction, axis,
-                )
-            },
+    let moved_axes = family
+        .joint_jeffreys_information_second_directional_all_axes_with_specs(
+            &states, &specs, &direction,
         )
-        .expect("hphi drift");
+        .expect("H2dot[delta, .]")
+        .expect("H2dot[delta, .] present");
+    let moved_axes = base.rotate_axes(&moved_axes).expect("rotated second derivatives");
+    let analytic = base.curvature_drift(&moved, &moved_axes).expect("hphi drift");
     assert_close_matrix(&analytic, &fd, 1e-7, "expected H_phi drift");
 }
 

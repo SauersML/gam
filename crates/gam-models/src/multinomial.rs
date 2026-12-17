@@ -144,34 +144,22 @@ fn multinomial_formula_separation_evidence(block_states: &[ParameterBlockState])
 /// Finiteness is not an identification certificate: a tiny smoothing floor can
 /// keep every logit finite while the likelihood contributes less than one
 /// observation-equivalent of curvature along a separating direction. The
-/// Jeffreys objective already owns the canonical absolute/relative conditioning
-/// gate for precisely that geometry. Preparing its plan here makes the
-/// conditional-refit decision use the same reduced spectrum, smooth gate, and
-/// coefficient gauge as the term that will bound the refit. Passing the fit's
+/// Jeffreys objective already decomposes the information for precisely that
+/// geometry. Preparing its plan here makes the conditional-refit decision use
+/// the same reduced spectrum and coefficient gauge as the term that will bound
+/// the refit. Passing the fit's
 /// saved gauge is essential: an aliased raw column is not separation evidence,
 /// because it is absent from the active statistical model.
 ///
 /// # Why `H + S_λ` and not `H` (#2612)
 ///
-/// The gate's absolute arm saturates at `λ_min < 1`, i.e. when the
-/// worst-determined direction holds less than **one observation-equivalent** of
-/// curvature, and its own derivation says why that is the right scale: such a
-/// direction "is, by construction, not identified by the data and is the regime
-/// Firth exists to stabilise". It also states the premise that makes it
-/// conservative — "it never fires on a genuinely well-conditioned large-`n` fit,
-/// whose `λ_min = O(n) ≫ 1`".
-///
-/// (The predicate this call site consults is `JointJeffreysPlan::is_active`,
-/// which is `gate_weight != 0`, and the weight is a C¹ ramp reaching exactly
-/// zero only at `CONDITIONING_GATE_ABSOLUTE_CLEAR = 16`. So the arming boundary
-/// is sixteen observation-equivalents, not one — measured: an `n = 3000, k = 5`
-/// fit at `λ_min = 1.989` still armed, at weight `≈ 0.988`. That ramp is a
-/// continuity device for an always-on term — a binary gate makes `Φ(ρ)` jump,
-/// which is the #787 regression — so it stays; what changes is which matrix it
-/// is asked about.)
+/// The verdict is `λ_min < 1`: the worst-determined direction holds less than
+/// **one observation-equivalent** of curvature, so the data do not identify it.
+/// The premise that makes it conservative is that a well-conditioned large-`n`
+/// fit has `λ_min = O(n) ≫ 1`.
 ///
 /// That premise is false for **every penalized smooth basis**, and this call site
-/// used to hand the gate the bare Fisher information `H`. A `k`-dimensional
+/// used to hand it the bare Fisher information `H`. A `k`-dimensional
 /// spline basis has high-frequency directions the data barely resolve — that is
 /// the entire reason they are penalized — so `λ_min(H)` sits well below one
 /// observation-equivalent on ordinary, well-behaved, nowhere-separating data.
@@ -181,15 +169,13 @@ fn multinomial_formula_separation_evidence(block_states: &[ParameterBlockState])
 ///
 /// ```text
 ///   lambda_min = 4.051e-1   lambda_max = 1.575e2   ratio = 2.572e-3
-///   Jeffreys gate weight = 1   =>  "separation evidence"  =>  Firth/Jeffreys refit
+///   =>  "separation evidence"  =>  Firth/Jeffreys refit
 /// ```
 ///
-/// The relative arm is nowhere near firing (`2.6e-3` against a `1e-6` clear
-/// knot); the verdict is the absolute arm reading a *penalized* direction as if
-/// nothing were holding it. So the "#715 arm ONLY on separation evidence" design
+/// The verdict reads a *penalized* direction as if nothing were holding it. So the "#715 arm ONLY on separation evidence" design
 /// was unconditional in practice on any multinomial GAM carrying a smooth.
 ///
-/// The distinction the gate has to make is exactly the one #715 derives: a
+/// The distinction the verdict has to make is exactly the one #715 derives: a
 /// direction `v` is beyond `λ`'s reach only when `S v = 0`, because
 /// `(H + S_λ)v = Hv + λSv`. Where `Sv ≠ 0` the smoothing parameter supplies the
 /// missing curvature and the direction is identified — by the prior the model
@@ -219,10 +205,8 @@ fn multinomial_formula_separation_evidence(block_states: &[ParameterBlockState])
 /// stronger prior there is not stabilisation; it is a different model.
 ///
 /// That distinction is not cosmetic, because the term this certificate arms does
-/// not act only on the direction that armed it. `jeffreys_antiderivative`
-/// saturates at `Λ = CONDITIONING_GATE_ABSOLUTE_CLEAR = 16` observation-
-/// equivalents: below `Λ` a direction earns the full `1/λ` prior push, above it
-/// essentially none. The full-span choice was justified by "the Jeffreys score is
+/// not act only on the direction that armed it. Below a few observation-
+/// equivalents a direction earns the full `1/λ` prior push, far above them none. The full-span choice was justified by "the Jeffreys score is
 /// `O(1)` against the data's `O(n)` Fisher information, so on a data-identified
 /// direction its only effect is the `O(1/n)` Firth bias correction". **On a
 /// quasi-separated multinomial the data's information is not `O(n)` in ANY
@@ -254,8 +238,7 @@ fn multinomial_formula_separation_evidence(block_states: &[ParameterBlockState])
 /// completion, and the right long-run answer) — the term's information would then
 /// depend explicitly on `ρ`, and the outer hypergradient carries no explicit-`ρ`
 /// channel for it, so the analytic gradient would silently stop matching its own
-/// value; that is a larger change than this issue can verify. Widening the gate's
-/// knots (they are derived, and they are not what is wrong). Reading the
+/// value; that is a larger change than this issue can verify. Reading the
 /// deficient subspace of `H + S_λ` itself (it moves with `β` and `ρ`, so the
 /// Jeffreys derivative tower would no longer be differentiating a fixed span).
 fn multinomial_formula_penalized_separation_evidence(
@@ -333,22 +316,14 @@ fn multinomial_formula_penalized_separation_evidence(
         penalized.view(),
         unreached_span.view(),
     )?;
-    // The DECISION, not the contribution: `is_under_identified` is the gate's
-    // derived predicate at one observation-equivalent, while `is_active` is
-    // `weight != 0` and therefore boundaries on the ramp's far knot at sixteen.
-    // Measured: the synthetic softmax-drawn fixture lands at
-    // `λ_min(H + S_λ) = 5.508` — five and a half observations' worth of
-    // curvature in the worst direction, comfortably identified by the
-    // constant's own derivation — and `is_active` still says yes, at weight
-    // `0.783`, because the ramp has not finished tapering. Choosing an
-    // estimand on the support of a smoothing device is the same category error
-    // as choosing one on a cost cap.
+    // The decision, not the contribution: `is_under_identified` asks for one
+    // observation-equivalent, while `is_active` says yes wherever the fading prior is
+    // above rounding. The synthetic softmax-drawn fixture lands at
+    // `λ_min(H + S_λ) = 5.508`, comfortably identified, and the term is still active.
     let (unreached_min, unreached_max) = plan.information_extrema();
     log::debug!(
         "multinomial separation certificate: on the unreached subspace H+S_lambda lies in \
-         [{unreached_min:e}, {unreached_max:e}], gate weight {:e}, under_identified={}, \
-         singular={}",
-        plan.conditioning_gate_weight(),
+         [{unreached_min:e}, {unreached_max:e}], under_identified={}, singular={}",
         plan.is_under_identified(),
         plan.reduced_information_is_singular(),
     );
@@ -372,8 +347,8 @@ fn multinomial_formula_penalized_separation_evidence(
     // observation-equivalents is proper in name: the mode exists, and nothing
     // else about it does. The mass-defect identity refuses rather than lying,
     // which is the right behaviour and also the proof — the estimand this path
-    // publishes cannot be computed there. So the criterion stays the gate's own
-    // derived one, at ONE observation-equivalent, and what #2612 changes is
+    // publishes cannot be computed there. So the criterion stays
+    // at ONE observation-equivalent, and what #2612 changes is
     // WHERE it is asked (the directions no lambda reaches) and where the term it
     // arms is allowed to act (the same subspace).
     if !plan.is_under_identified() {
@@ -487,13 +462,11 @@ fn multinomial_formula_penalized_separation_evidence(
             "no smoothing parameter reaches {}/{} identifiable direction(s), and on that \
              subspace the penalized curvature H+S_lambda is under-identified at the certified \
              mode: lambda_min={lambda_min:e}, lambda_max={lambda_max:e}, \
-             lambda_min/lambda_max={relative:e}, Jeffreys gate weight={:e}; the armed term acts \
-             on the {} direction(s) the model fails to bound at the selected lambda \
+             lambda_min/lambda_max={relative:e}; the armed term acts on the {} direction(s) the model fails to bound at the selected lambda \
              (whole identifiable span: H+S_lambda in [{span_min:e}, {span_max:e}], likelihood \
              alone in [{data_min:e}, {data_max:e}])",
             unreached.ncols(),
             reduced_penalty.nrows(),
-            plan.conditioning_gate_weight(),
             measured.ncols(),
         ),
         measured_span,
@@ -3946,8 +3919,8 @@ mod formula_fit_tests {
     /// #2612: the certificate must judge the curvature the FIT HAS, not the
     /// curvature the likelihood alone supplies.
     ///
-    /// The absolute conditioning gate fires when the worst-determined direction
-    /// holds less than one observation-equivalent (`λ_min < 1`). A penalized
+    /// The verdict asks whether the worst-determined direction holds less than
+    /// one observation-equivalent (`λ_min < 1`). A penalized
     /// direction routinely sits there — that is *why* it is penalized — so a
     /// certificate reading the bare Fisher information `H` calls every penalized
     /// smooth "separated". The discriminator: hold the data, the mode and the

@@ -1,11 +1,9 @@
-//! The Jeffreys-prior contribution to the joint objective: subspace construction,
-//! skippability gating, conditioning-gate weights, the value/term assembly and the
-//! second-order completion.
+//! The Jeffreys prior in the joint objective: its span, its value and its derivatives in the
+//! coefficients.
 
 use super::*;
 use gam_solve::estimate::reml::jeffreys_subspace::{
-    JointJeffreysHessianMotion, JointJeffreysPlan, JointJeffreysTerm,
-    jeffreys_subspace_from_penalty,
+    JointJeffreysPlan, JointJeffreysTerm, jeffreys_subspace_from_penalty,
 };
 
 pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, usize)> {
@@ -24,8 +22,8 @@ pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, us
 /// Both are constant in `β` and `ρ`, so every derivative of `Φ` holds `Z_J` fixed (gam#2612).
 ///
 /// For every other family the span is the whole space and not `ker(S)`: a near-separation can
-/// lie along a penalized direction. The term limits itself, since its score is `O(1)` against
-/// the data's `O(n)` information, and the conditioning gate decides whether it acts at all.
+/// lie along a penalized direction. The prior limits itself: it vanishes wherever the data have
+/// more than a few observations' information.
 pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     family: &F,
     total_p: usize,
@@ -34,9 +32,7 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     let basis = if let Some(measured) = family.jeffreys_span_basis().map_err(refuse)? {
         measured
     } else if let Some(penalty) = family.jeffreys_span_aggregate_penalty().map_err(refuse)? {
-        jeffreys_subspace_from_penalty(penalty.view())
-            .map_err(refuse)?
-            .columns
+        jeffreys_subspace_from_penalty(penalty.view()).map_err(refuse)?
     } else {
         Array2::eye(total_p)
     };
@@ -114,7 +110,7 @@ impl JeffreysInformation {
         Ok(Self { matrix, plan, strength: family.joint_jeffreys_term_strength() })
     }
 
-    /// Whether the conditioning gate lets the term act here.
+    /// Whether the data leave some direction to the prior here.
     pub(crate) fn is_active(&self) -> bool {
         self.plan.is_active()
     }
@@ -126,17 +122,16 @@ impl JeffreysInformation {
         }
     }
 
-    /// `None` where the gate holds the term at zero. `workspace` is the full-data workspace at
+    /// `None` where the term is zero to rounding. `workspace` is the full-data workspace at
     /// `states`, whose rows it may read.
     pub(crate) fn term<F: CustomFamily + Clone + Send + Sync + 'static>(
         &self,
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        basis: &Array2<f64>,
         workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     ) -> Result<Option<JeffreysTerm>, CustomFamilyError> {
-        let &Self { ref matrix, ref plan, strength } = self;
+        let &Self { ref plan, strength, .. } = self;
         if !plan.is_active() {
             return Ok(None);
         }
@@ -147,126 +142,61 @@ impl JeffreysInformation {
             plan.ambient_eigenbasis().view(),
             workspace,
         )?;
-        let motion = if plan.hessian_motion_active() {
-            Some(plan.hessian_motion_from_rotated_rows(&rows)?)
-        } else {
-            None
-        };
-        let completion = jeffreys_completion_on_plan(
-            family,
-            states,
-            specs,
-            matrix,
-            basis,
-            plan,
-            motion.as_ref(),
-        )?;
+        let completion = jeffreys_completion(family, states, specs, plan)?;
         let term = plan.term_from_rotated_rows(&rows)?.scaled(strength);
         Ok(Some(JeffreysTerm { plan: plan.clone(), strength, rows, term, completion }))
     }
 }
 
-/// The completion of an active term, from the spectrum its value gates and floors on.
+/// The part of `−∇²Φ` that reads the information's second derivatives, from the spectrum of the
+/// value.
 ///
-/// `−½·G·⟨Z_J K Z_Jᵀ, H''⟩` is the whole second-directional remainder of `−∇²Φ` only while the
-/// conditioning gate is saturated and no eigenvalue feels the relative floor move. Elsewhere
-/// `Φ = G·U` also carries `∇G⊗∇U + ∇U⊗∇G + U·∇²G` and the floor's own motion, which `motion`
-/// holds (gam#1082).
-///
-/// A family with the fused contracted-trace hook supplies it in one pass. Otherwise the
-/// identical second-directional form is assembled: one pass per span direction when the
-/// information is the observed Hessian, one per coefficient pair otherwise. Every consumer
-/// (returned-mode certification, the inner Newton endgame, the outer mode response) reads the
-/// Hessian of one objective, so no route may omit a term (#3444).
-pub(crate) fn jeffreys_completion_on_plan<F: CustomFamily + Clone + Send + Sync + 'static>(
+/// A family with the fused contracted-trace hook supplies it in one pass. Otherwise it is
+/// assembled: one pass per open direction when the information is the observed Hessian, one per
+/// coefficient pair otherwise. Every consumer (returned-mode certification, the inner Newton
+/// endgame, the outer mode response) reads the Hessian of one objective, so no route may omit a
+/// term (#3444).
+pub(crate) fn jeffreys_completion<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
-    information: &Array2<f64>,
-    basis: &Array2<f64>,
     plan: &JointJeffreysPlan,
-    motion: Option<&JointJeffreysHessianMotion>,
 ) -> Result<Array2<f64>, CustomFamilyError> {
-    let p = information.nrows();
-    let gate_weight = plan.conditioning_gate_weight();
-    let trace_weight = plan.contracted_trace_weight();
-    // The contracted hook is linear in its weight and the completion keeps the
-    // hook's `−½·G` convention, so the motion's H''-linear part rides in the same
-    // single pass as `(2/G)·extra_trace_weight`.
-    let hook_weight = match motion {
-        Some(motion) => {
-            let mut weight = trace_weight.clone();
-            weight.scaled_add(2.0 / gate_weight, &motion.extra_trace_weight);
-            weight
-        }
-        None => trace_weight,
-    };
-    let mut completion = match family.joint_jeffreys_information_contracted_trace_hessian_with_specs(
+    let contracted = family.joint_jeffreys_information_contracted_trace_hessian_with_specs(
         states,
         specs,
-        &hook_weight,
-    )? {
-        Some(mut contracted) => {
+        &plan.contracted_trace_weight(),
+    )?;
+    let completion = match contracted {
+        Some(contracted) => {
+            let p = plan.ambient_eigenbasis().nrows();
             if contracted.dim() != (p, p) {
                 return Err(CustomFamilyError::trial_point(format!(
                     "the contracted trace Hessian has shape {:?}, expected ({p}, {p})",
                     contracted.dim()
                 )));
             }
-            contracted.mapv_inplace(|value| -0.5 * gate_weight * value);
-            if let Some(motion) = motion {
-                contracted -= &motion.remainder;
-            }
-            contracted
+            Some(contracted * -0.5)
         }
         None => {
-            let second_direction = |u: &Array1<f64>, v: &Array1<f64>| {
+            let second = |u: &Array1<f64>, v: &Array1<f64>| {
                 family.joint_jeffreys_information_second_directional_derivative_with_specs(
                     states, specs, u, v,
                 )
             };
-            let assembled = if family.joint_jeffreys_information_matches_observed_hessian() {
-                // The observed Hessian's fourth derivative is fully symmetric, so one pass per
-                // span direction replaces one per coefficient pair (#2893).
-                gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_observed_hessian_completion(
-                    information.view(),
-                    basis.view(),
-                    second_direction,
-                    motion,
-                )?
+            if family.joint_jeffreys_information_matches_observed_hessian() {
+                plan.observed_hessian_completion(second)?
             } else {
-                match motion {
-                    Some(motion) => {
-                        gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion_with_motion(
-                            information.view(),
-                            basis.view(),
-                            second_direction,
-                            motion,
-                        )?
-                    }
-                    None => {
-                        gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
-                            information.view(),
-                            basis.view(),
-                            second_direction,
-                        )?
-                    }
-                }
-            };
-            // An active term whose completion cannot be formed has no Hessian: solving its
-            // mode response or certifying its mode on `M_DD` would read another objective.
-            assembled.ok_or_else(|| {
-                CustomFamilyError::trial_point(
-                    "active Jeffreys term requires exact second directional information \
-                     derivatives for its second-order completion"
-                        .to_string(),
-                )
-            })?
+                plan.pairwise_completion(second)?
+            }
         }
     };
-    let strength = family.joint_jeffreys_term_strength();
-    if strength != 1.0 {
-        completion *= strength;
-    }
-    Ok(completion)
+    // Without it the term has no Hessian: solving its mode response or certifying its mode on
+    // `H_Φ` alone would read another objective.
+    let completion = completion.ok_or_else(|| {
+        CustomFamilyError::trial_point(
+            "the active Jeffreys term requires the information's exact second derivatives",
+        )
+    })?;
+    Ok(completion * family.joint_jeffreys_term_strength())
 }

@@ -1273,12 +1273,9 @@ impl CustomFamily for BinomialLocationScaleFamily {
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         // The Jeffreys information above is the EXPECTED Fisher information,
-        // not the observed Hessian: observed-Hessian conditioning certificates
-        // (`jeffreys_term_skippable`) must not gate the
-        // expected-information term off — for probit-class likelihoods the
-        // observed information grows on saturated misclassified rows exactly
-        // where the expected information collapses and the gate must arm
-        // (gam#1020).
+        // not the observed Hessian: for probit-class likelihoods the observed
+        // information grows on saturated misclassified rows exactly where the
+        // expected information collapses and the prior must act (gam#1020).
         false
     }
 
