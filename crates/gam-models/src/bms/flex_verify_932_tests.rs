@@ -44,7 +44,7 @@ fn vruntime() -> DeviationRuntime {
     let knots = Array1::from_iter(
         (0..n_knots).map(|i| -2.45_f64 + 5.0_f64 * (i as f64) / ((n_knots - 1) as f64)),
     );
-    DeviationRuntime::try_new(knots, 0.0, 3).expect("deviation runtime")
+    DeviationRuntime::try_new(knots, 3, 0.0, 3).expect("deviation runtime")
 }
 
 fn vfixture(is_score_warp: bool, amplitude: f64) -> VFixture {
@@ -697,7 +697,7 @@ fn row_gradient_is_continuous_where_a_calibration_node_crosses_the_link_support_
     // not fall with ε.
     let clamped_knots =
         gam_terms::basis::initializewiggle_knots_from_seed(seed.view(), 3, 2).expect("knots");
-    let clamped = DeviationRuntime::try_new(clamped_knots, 0.0, 3).expect("clamped runtime");
+    let clamped = DeviationRuntime::try_new(clamped_knots, 3, 0.0, 3).expect("clamped runtime");
     let (wide, narrow) = gradient_gap_across_the_right_end(clamped);
     eprintln!("[3011] clamped link: gradient gap {wide:.3e} at eps=1e-5, {narrow:.3e} at eps=1e-8");
     assert!(

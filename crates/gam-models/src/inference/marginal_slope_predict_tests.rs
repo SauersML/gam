@@ -16,6 +16,7 @@
 use crate::bms::gradient_paths::empirical_intercept;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
 use crate::inference::model::{SavedCompiledFlexBlock, SavedLatentZNormalization};
+use crate::inference::model_payload_builders::serialize_anchored_deviation_runtime;
 use crate::inference::predict_io::{
     BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
 };
@@ -23,38 +24,6 @@ use crate::probability::normal_cdf;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::InverseLink;
 use ndarray::{Array1, Array2, array};
-
-fn saved_runtime_from_deviation_runtime(
-    runtime: &crate::bms::DeviationRuntime,
-) -> SavedCompiledFlexBlock {
-    SavedCompiledFlexBlock {
-        kernel: crate::cubic_cell_kernel::ANCHORED_DEVIATION_KERNEL.to_string(),
-        breakpoints: runtime.breakpoints().to_vec(),
-        basis_dim: runtime.basis_dim(),
-        span_c0: runtime
-            .span_c0()
-            .outer_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        span_c1: runtime
-            .span_c1()
-            .outer_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        span_c2: runtime
-            .span_c2()
-            .outer_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        span_c3: runtime
-            .span_c3()
-            .outer_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        anchor_correction: None,
-        anchor_components: Vec::new(),
-    }
-}
 
 #[test]
 fn a_saved_deviation_block_with_an_unknown_kernel_or_a_short_row_is_refused() {
@@ -68,7 +37,8 @@ fn a_saved_deviation_block_with_an_unknown_kernel_or_a_short_row_is_refused() {
         },
     )
     .expect("production score-warp runtime");
-    let production_runtime = saved_runtime_from_deviation_runtime(&prepared.runtime);
+    let production_runtime = serialize_anchored_deviation_runtime(&prepared.runtime)
+        .expect("a cubic deviation is saved");
     let unknown_kernel = SavedCompiledFlexBlock {
         kernel: "OldQuadrature".to_string(),
         ..production_runtime.clone()
@@ -76,16 +46,18 @@ fn a_saved_deviation_block_with_an_unknown_kernel_or_a_short_row_is_refused() {
     let err = unknown_kernel.validate_exact_replay_contract().unwrap_err();
     assert!(err.to_string().contains("DenestedCubicTransport"));
 
-    let err = crate::bms::build_score_warp_deviation_block_from_seed(
+    let quintic = crate::bms::build_score_warp_deviation_block_from_seed(
         &seed,
         &crate::bms::DeviationBlockConfig {
-            degree: 2,
+            degree: 5,
             num_internal_knots: 3,
             ..Default::default()
         },
     )
-    .expect_err("non-cubic deviation runtimes should be rejected");
-    assert!(err.contains("degree must be 3"));
+    .expect("a deviation of degree five");
+    let err = serialize_anchored_deviation_runtime(&quintic.runtime)
+        .expect_err("the saved format holds cubics");
+    assert!(err.contains("degree 5"), "{err}");
 
     let mut structurally_invalid = production_runtime.clone();
     structurally_invalid.span_c0[0].pop();
@@ -112,7 +84,8 @@ fn saved_anchored_deviation_runtime_design_with_anchor_rows_applies_residual() {
         },
     )
     .expect("build saved anchored deviation runtime");
-    let mut runtime = saved_runtime_from_deviation_runtime(&prepared.runtime);
+    let mut runtime = serialize_anchored_deviation_runtime(&prepared.runtime)
+        .expect("a cubic deviation is saved");
 
     // Inject a non-trivial anchor residual: d = 3 anchor cols,
     // M = arbitrary 3 × basis_dim matrix, identity rotation.

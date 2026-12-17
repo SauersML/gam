@@ -553,18 +553,12 @@ pub(super) fn build_deviation_block_from_knots_and_design_seed(
     cfg: &DeviationBlockConfig,
     ends: WarpKnotEnds,
 ) -> Result<DeviationPrepared, String> {
-    if cfg.degree != 3 {
-        return Err(format!(
-            "structural deviation runtime is cubic; degree must be 3, got {}",
-            cfg.degree
-        ));
-    }
     let penalty_orders = resolve_deviation_operator_orders(cfg)?;
     // A saved model replays its frozen span tables, not these knots, so either
     // end convention replays exactly.
     let knots = match ends {
         // The seed range's spans, continued by `degree` spans past each end, so
-        // every ramp settles C2 outside the range the data occupy.
+        // every ramp settles smoothly outside the range the data occupy.
         WarpKnotEnds::Simple => gam_terms::basis::monotone_warp_knots_from_seed(
             knot_seed.view(),
             cfg.degree,
@@ -584,7 +578,12 @@ pub(super) fn build_deviation_block_from_knots_and_design_seed(
         "deviation block requires at least one positive function-penalty derivative order"
             .to_string()
     })?;
-    let runtime = DeviationRuntime::try_new(knots, cfg.monotonicity_eps, max_penalty_order)?;
+    let runtime = DeviationRuntime::try_new(
+        knots,
+        cfg.degree,
+        cfg.monotonicity_eps,
+        max_penalty_order,
+    )?;
     let design = runtime.design(design_seed)?;
     let p = design.ncols();
     if p == 0 {

@@ -132,13 +132,12 @@ pub(crate) fn integrate_polynomial_product(left: &[f64], right: &[f64], width: f
 /// monotone anchored deviation basis.
 ///
 /// Raw coefficients are monotone I-spline ramp coefficients
-/// ([`ispline_ramp_basis_dense`]). The deviation derivative `w'(x)` is a
-/// quadratic B-spline combination, so `w(x)` is a cubic I-spline combination,
-/// constant outside the union of the ramps' supports and `C2` at every simple
-/// knot. On a warp (simple-ended) knot vector that makes `w` one `C2` function
-/// on all of `ℝ`, the two support ends included: `w'` and `w''` fall to zero
-/// there as they do on the flat tail. A clamped vector's end knots have
-/// multiplicity four, where `w'`, `w''` and `w'''` all jump, so a clamped
+/// ([`ispline_ramp_basis_dense`]). At degree `d` the deviation derivative `w'(x)` is a
+/// B-spline combination of degree `d − 1`, so `w(x)` is an I-spline combination of degree `d`,
+/// constant outside the union of the ramps' supports and `C^{d−1}` at every simple
+/// knot. On a warp (simple-ended) knot vector that makes `w` one `C^{d−1}` function
+/// on all of `ℝ`, the two support ends included. A clamped vector's end knots have
+/// multiplicity `d + 1`, where every derivative jumps, so a clamped
 /// deviation is only `C0` at its support ends. That is admissible only for a
 /// deviation evaluated at fixed arguments (the score warp, at the data's `z`);
 /// a deviation whose argument moves with β (the link deviation, at `a + b·z`)
@@ -148,19 +147,17 @@ pub(crate) fn integrate_polynomial_product(left: &[f64], right: &[f64], width: f
 /// monotonicity.
 ///
 /// Monotonicity of the full transform `x + w(x)` is enforced by lower bounds
-/// on each span's quadratic Bernstein controls for `w'(x)`.
+/// on each span's Bernstein controls for `w'(x)`.
 #[derive(Clone, Debug)]
 pub struct DeviationRuntime {
-    pub(crate) degree: usize,
-    pub(crate) value_span_degree: usize,
-    pub(crate) basis_dim: usize,
-    pub(crate) monotonicity_eps: f64,
-    pub(crate) endpoint_points: Array1<f64>,
-    pub(crate) span_c0: Array2<f64>,
-    pub(crate) span_c1: Array2<f64>,
-    pub(crate) span_c2: Array2<f64>,
-    pub(crate) span_c3: Array2<f64>,
-    pub(crate) monotonicity_constraint_rows: Array2<f64>,
+    basis_dim: usize,
+    monotonicity_eps: f64,
+    endpoint_points: Array1<f64>,
+    /// `span_coefficients[m][[s, k]]` is the coefficient of `(x − left_s)^m` of basis function `k`
+    /// on span `s`, for `m` from zero to the degree.
+    span_coefficients: Vec<Array2<f64>>,
+    /// The Bernstein controls of `w'`, one row each ([`derivative_controls`]).
+    monotonicity_constraint_rows: Array2<f64>,
     /// Deviation basis values at the rightmost breakpoint (1 × basis_dim).
     /// Used for constant-tail continuation outside support: the deviation
     /// saturates at this value for all z > right endpoint.
@@ -175,103 +172,81 @@ pub struct DeviationRuntime {
     pub(crate) anchor_rows_at_training: Option<Array2<f64>>,
 }
 
-/// Build the integrated derivative penalty matrix `P` on the *raw* I-spline
-/// coefficients (before any null-space transform), where
-/// `P_{ij} = ∫ b_i^(k)(x) b_j^(k)(x) dx` integrated piecewise over the knot
-/// support. The null space of `P` is the function-space null space of the
-/// k-th-derivative penalty: polynomials of degree < k. For k = 1 this is
-/// {constants}; for k = 2 it is {constants, linears}; for k = 3 it is
-/// {constants, linears, quadratics}. Dropping these directions from the
-/// basis at construction time is what gives the link-deviation block
+/// `Σ_m coefficients[m]·(x − left)^m`: a deviation, or one of its basis functions, on the span from
+/// `left` to `right`. Coefficients above the deviation's degree are zero.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalPolynomial<const N: usize> {
+    pub(crate) left: f64,
+    pub(crate) right: f64,
+    pub(crate) coefficients: [f64; N],
+}
+
+impl From<LocalPolynomial<4>> for exact_kernel::LocalSpanCubic {
+    fn from(local: LocalPolynomial<4>) -> Self {
+        let LocalPolynomial { left, right, coefficients: [c0, c1, c2, c3] } = local;
+        Self { left, right, c0, c1, c2, c3 }
+    }
+}
+
+/// The rows of the span tables that hold at a value, by power. A power without a row is zero for
+/// every basis function.
+struct SpanRows<'a, const N: usize> {
+    left: f64,
+    right: f64,
+    powers: [Option<ArrayView1<'a, f64>>; N],
+}
+
+impl<const N: usize> SpanRows<'_, N> {
+    fn read(&self, entry: impl Fn(&ArrayView1<'_, f64>) -> f64) -> LocalPolynomial<N> {
+        LocalPolynomial {
+            left: self.left,
+            right: self.right,
+            coefficients: self.powers.each_ref().map(|row| row.as_ref().map_or(0.0, &entry)),
+        }
+    }
+}
+
+/// `power·(power − 1)⋯`, `order` factors: what `t^power` carries in its `order`-th derivative.
+fn falling_factorial(power: usize, order: usize) -> f64 {
+    (power + 1 - order..=power).map(|factor| factor as f64).product()
+}
+
+/// The coefficients in `t = x − left` of the `order`-th derivative of one basis function on one
+/// span, none where the order exceeds the degree.
+fn span_derivative(tables: &[Array2<f64>], span: usize, basis: usize, order: usize) -> Vec<f64> {
+    (order..tables.len())
+        .map(|power| falling_factorial(power, order) * tables[power][[span, basis]])
+        .collect()
+}
+
+/// `P_{ij} = ∫ b_i^(k)(x) b_j^(k)(x) dx` over the support of the basis in `tables`. Its null space
+/// are the polynomials of degree `< k` that the basis represents. Dropping these directions
+/// at construction time is what gives the link-deviation block
 /// β-independent identifiability (the location block's intercept and any
 /// unpenalized location-linear absorb constants/linears in η; β_dev contains
 /// only the wiggle).
-///
-/// Mirrors `integrated_derivative_penalty_with_nullity` but operates on the
-/// raw cubic span coefficients, so it can be evaluated *before* the basis
-/// transform `Z` is constructed (which is what we need to compute `Z`
-/// itself).
-pub(crate) fn raw_integrated_derivative_penalty(
-    endpoint_points: &Array1<f64>,
-    raw_span_c0: &Array2<f64>,
-    raw_span_c1: &Array2<f64>,
-    raw_span_c2: &Array2<f64>,
-    raw_span_c3: &Array2<f64>,
-    derivative_order: usize,
-) -> Result<Array2<f64>, String> {
-    let raw_dim = raw_span_c0.ncols();
-    let n_spans = endpoint_points.len().saturating_sub(1);
-    if raw_span_c1.ncols() != raw_dim
-        || raw_span_c2.ncols() != raw_dim
-        || raw_span_c3.ncols() != raw_dim
-    {
-        return Err("raw smoothness penalty: span coefficient column dimensions disagree".into());
-    }
-    let mut penalty = Array2::<f64>::zeros((raw_dim, raw_dim));
-    for span_idx in 0..n_spans {
-        let left = endpoint_points[span_idx];
-        let right = endpoint_points[span_idx + 1];
-        let width = right - left;
-        if !width.is_finite() || width <= 0.0 {
-            return Err(format!(
-                "raw smoothness penalty span {span_idx} has invalid width {width}"
-            ));
-        }
-        for i in 0..raw_dim {
-            let ci = raw_span_derivative_polynomial_coefficients(
-                span_idx,
-                i,
-                derivative_order,
-                raw_span_c0,
-                raw_span_c1,
-                raw_span_c2,
-                raw_span_c3,
-            );
-            for j in i..raw_dim {
-                let cj = raw_span_derivative_polynomial_coefficients(
-                    span_idx,
-                    j,
-                    derivative_order,
-                    raw_span_c0,
-                    raw_span_c1,
-                    raw_span_c2,
-                    raw_span_c3,
-                );
-                let contribution = integrate_polynomial_product(&ci, &cj, width);
-                penalty[[i, j]] += contribution;
+fn integrated_derivative_penalty(
+    endpoints: &Array1<f64>,
+    tables: &[Array2<f64>],
+    order: usize,
+) -> Array2<f64> {
+    let basis_dim = tables[0].ncols();
+    let mut penalty = Array2::<f64>::zeros((basis_dim, basis_dim));
+    for span in 0..endpoints.len() - 1 {
+        let width = endpoints[span + 1] - endpoints[span];
+        let derivatives: Vec<Vec<f64>> =
+            (0..basis_dim).map(|basis| span_derivative(tables, span, basis, order)).collect();
+        for (i, left) in derivatives.iter().enumerate() {
+            for (j, right) in derivatives.iter().enumerate().skip(i) {
+                let share = integrate_polynomial_product(left, right, width);
+                penalty[[i, j]] += share;
                 if i != j {
-                    penalty[[j, i]] += contribution;
+                    penalty[[j, i]] += share;
                 }
             }
         }
     }
-    Ok(penalty)
-}
-
-/// Per-span polynomial coefficients of the `derivative_order`-th derivative
-/// of raw basis function `basis_idx` on its parametric coordinate `t`. Mirrors
-/// `DeviationRuntime::span_derivative_polynomial_coefficients` but on raw
-/// coefficients so it's callable before `Z` exists.
-pub(crate) fn raw_span_derivative_polynomial_coefficients(
-    span_idx: usize,
-    basis_idx: usize,
-    derivative_order: usize,
-    raw_span_c0: &Array2<f64>,
-    raw_span_c1: &Array2<f64>,
-    raw_span_c2: &Array2<f64>,
-    raw_span_c3: &Array2<f64>,
-) -> Vec<f64> {
-    let c0 = raw_span_c0[[span_idx, basis_idx]];
-    let c1 = raw_span_c1[[span_idx, basis_idx]];
-    let c2 = raw_span_c2[[span_idx, basis_idx]];
-    let c3 = raw_span_c3[[span_idx, basis_idx]];
-    match derivative_order {
-        0 => vec![c0, c1, c2, c3],
-        1 => vec![c1, 2.0 * c2, 3.0 * c3],
-        2 => vec![2.0 * c2, 6.0 * c3],
-        3 => vec![6.0 * c3],
-        _ => Vec::new(),
-    }
+    penalty
 }
 
 /// Compute `Z` = orthonormal columns spanning the orthogonal complement of
@@ -329,52 +304,34 @@ pub(crate) fn smoothness_nullspace_orthogonal_complement(
     Ok(z)
 }
 
-pub(crate) fn build_quadratic_derivative_bernstein_constraints(
-    endpoint_points: &Array1<f64>,
-    span_c1: &Array2<f64>,
-    span_c2: &Array2<f64>,
-    span_c3: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let n_spans = endpoint_points.len().saturating_sub(1);
-    let basis_dim = span_c1.ncols();
-    let mut rows = Array2::<f64>::zeros((3 * n_spans, basis_dim));
-    for span_idx in 0..n_spans {
-        let width = endpoint_points[span_idx + 1] - endpoint_points[span_idx];
-        if !width.is_finite() || width <= 0.0 {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "DeviationRuntime monotonicity span {span_idx} has invalid width {width}"
-                ),
+/// The Bernstein controls of every basis function's derivative, as many per span as the degree.
+///
+/// On a span of width `h` the derivative `Σ_j p_j t^j` of degree `n` has the controls
+/// `b_k = Σ_{j≤k} C(k, j)/C(n, j)·p_j·h^j`. The Bernstein polynomials are not negative and
+/// sum to one, so `b_k ≥ ε − 1` for all `k` certifies `1 + w' ≥ ε` on the span, by linear rows.
+/// The first and last control are the derivative at the span's ends.
+fn derivative_controls(endpoints: &Array1<f64>, tables: &[Array2<f64>]) -> Array2<f64> {
+    let (degree, spans) = (tables.len() - 1, endpoints.len() - 1);
+    let mut rows = Array2::<f64>::zeros((degree * spans, tables[0].ncols()));
+    for span in 0..spans {
+        let width = endpoints[span + 1] - endpoints[span];
+        for basis in 0..rows.ncols() {
+            let powers = span_derivative(tables, span, basis, 1);
+            for control in 0..degree {
+                let (mut value, mut weight) = (powers[0], 1.0);
+                for (power, coefficient) in powers.iter().enumerate().take(control + 1).skip(1) {
+                    weight *= (control + 1 - power) as f64 / (degree - power) as f64 * width;
+                    value += weight * coefficient;
+                }
+                rows[[degree * span + control, basis]] = value;
             }
-            .into());
-        }
-        let left_row = 3 * span_idx;
-        let mid_row = left_row + 1;
-        let right_row = left_row + 2;
-        for basis_idx in 0..basis_dim {
-            let c1 = span_c1[[span_idx, basis_idx]];
-            let c2 = span_c2[[span_idx, basis_idx]];
-            let c3 = span_c3[[span_idx, basis_idx]];
-            // For w(t)=c0+c1*t+c2*t^2+c3*t^3 on t in [0,h],
-            // w'(t)=c1+2*c2*t+3*c3*t^2. In quadratic Bernstein form over
-            // s=t/h, the controls are:
-            //   b0 = c1
-            //   b1 = c1 + c2*h
-            //   b2 = c1 + 2*c2*h + 3*c3*h^2
-            // Since Bernstein basis functions are non-negative and sum to 1,
-            // b_k >= eps-1 is a linear certificate for x + w(x) monotonicity.
-            // `exact_monotonicity_min_slack` below still checks the true
-            // quadratic minimum, including the interior vertex.
-            rows[[left_row, basis_idx]] = c1;
-            rows[[mid_row, basis_idx]] = c1 + c2 * width;
-            rows[[right_row, basis_idx]] = c1 + 2.0 * c2 * width + 3.0 * c3 * width * width;
         }
     }
-    Ok(rows)
+    rows
 }
 
 impl DeviationRuntime {
-    /// Rehydrate the exact post-compilation cubic tables carried by a saved
+    /// Rehydrate the exact post-compilation tables carried by a saved
     /// model for likelihood replay.
     ///
     /// This is deliberately not a spline constructor: rebuilding a runtime
@@ -384,12 +341,9 @@ impl DeviationRuntime {
     /// span coefficients and anchor map byte-for-byte.  The caller is
     /// responsible for validating the saved schema marker before entering
     /// this constructor.
-    pub(crate) fn from_exact_cubic_tables(
+    pub(crate) fn from_saved_tables(
         breakpoints: Array1<f64>,
-        span_c0: Array2<f64>,
-        span_c1: Array2<f64>,
-        span_c2: Array2<f64>,
-        span_c3: Array2<f64>,
+        span_coefficients: Vec<Array2<f64>>,
         installed_flex_block: Option<InstalledFlexBlock>,
         anchor_rows_at_training: Option<Array2<f64>>,
     ) -> Result<Self, String> {
@@ -402,61 +356,48 @@ impl DeviationRuntime {
             "saved deviation replay breakpoints",
         )?;
         let n_spans = breakpoints.len() - 1;
-        let basis_dim = span_c0.ncols();
-        if basis_dim == 0 {
+        let basis_dim = span_coefficients.first().map_or(0, Array2::ncols);
+        if basis_dim == 0 || span_coefficients.len() < 2 {
             return Err(DeviationRuntimeError::DimensionMismatch {
-                reason: "saved deviation replay requires at least one basis column".to_string(),
+                reason: "saved deviation replay requires a basis column and a derivative"
+                    .to_string(),
             }
             .into());
         }
-        let expected = (n_spans, basis_dim);
-        for (label, coefficients) in [
-            ("c0", &span_c0),
-            ("c1", &span_c1),
-            ("c2", &span_c2),
-            ("c3", &span_c3),
-        ] {
-            if coefficients.dim() != expected {
+        for (power, table) in span_coefficients.iter().enumerate() {
+            if table.dim() != (n_spans, basis_dim) {
                 return Err(DeviationRuntimeError::DimensionMismatch {
                     reason: format!(
-                        "saved deviation replay {label} table is {}x{}; expected {}x{}",
-                        coefficients.nrows(),
-                        coefficients.ncols(),
-                        expected.0,
-                        expected.1,
+                        "saved deviation replay table {power} is {}x{}; expected \
+                         {n_spans}x{basis_dim}",
+                        table.nrows(),
+                        table.ncols(),
                     ),
                 }
                 .into());
             }
-            if let Some(((row, column), value)) = coefficients
-                .indexed_iter()
-                .find(|(_, value)| !value.is_finite())
+            if let Some(((row, column), value)) =
+                table.indexed_iter().find(|(_, value)| !value.is_finite())
             {
                 return Err(DeviationRuntimeError::InvalidInput {
                     reason: format!(
-                        "saved deviation replay {label}[{row},{column}] is non-finite ({value})"
+                        "saved deviation replay table {power} [{row},{column}] is non-finite \
+                         ({value})"
                     ),
                 }
                 .into());
             }
         }
 
-        let final_span = n_spans - 1;
-        let width = breakpoints[n_spans] - breakpoints[final_span];
-        let mut right_boundary_value_row = Array1::<f64>::zeros(basis_dim);
-        for basis in 0..basis_dim {
-            right_boundary_value_row[basis] = span_c0[[final_span, basis]]
-                + width
-                    * (span_c1[[final_span, basis]]
-                        + width
-                            * (span_c2[[final_span, basis]]
-                                + width * span_c3[[final_span, basis]]));
-        }
-        if let Some((basis, value)) = right_boundary_value_row
+        let width = breakpoints[n_spans] - breakpoints[n_spans - 1];
+        let right_boundary_value_row = span_coefficients
             .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
+            .rev()
+            .fold(Array1::<f64>::zeros(basis_dim), |sum, table| {
+                sum * width + &table.row(n_spans - 1)
+            });
+        if let Some((basis, value)) =
+            right_boundary_value_row.iter().enumerate().find(|(_, value)| !value.is_finite())
         {
             return Err(DeviationRuntimeError::InvalidInput {
                 reason: format!(
@@ -465,13 +406,7 @@ impl DeviationRuntime {
             }
             .into());
         }
-        let monotonicity_constraint_rows = build_quadratic_derivative_bernstein_constraints(
-            &breakpoints,
-            &span_c1,
-            &span_c2,
-            &span_c3,
-        )?;
-
+        let monotonicity_constraint_rows = derivative_controls(&breakpoints, &span_coefficients);
         match (&installed_flex_block, &anchor_rows_at_training) {
             (Some(installed), Some(rows)) => {
                 if rows.ncols() != installed.anchor_correction.nrows() {
@@ -517,18 +452,13 @@ impl DeviationRuntime {
         }
 
         Ok(Self {
-            degree: 2,
-            value_span_degree: 3,
             basis_dim,
             // The persisted tables are already the fitted constrained
             // function.  Replay never re-solves feasibility, so there is no
             // configuration-space epsilon to reconstruct here.
             monotonicity_eps: 0.0,
             endpoint_points: breakpoints,
-            span_c0,
-            span_c1,
-            span_c2,
-            span_c3,
+            span_coefficients,
             monotonicity_constraint_rows,
             right_boundary_value_row,
             installed_flex_block,
@@ -537,7 +467,7 @@ impl DeviationRuntime {
     }
 
     /// Construct the link-deviation runtime with a smoothness-null-space-drop
-    /// basis transform. `max_penalty_derivative_order` is the highest
+    /// basis transform, of the given `degree`. `max_penalty_derivative_order` is the highest
     /// derivative order of any penalty that will subsequently be applied to
     /// this block (computed by the caller from its `DeviationBlockConfig`).
     /// The returned basis structurally excludes polynomials of degree
@@ -552,14 +482,7 @@ impl DeviationRuntime {
     /// near-singular joint Hessians (σ_min ≈ ridge_floor).
     pub(crate) fn try_new(
         knots: Array1<f64>,
-        monotonicity_eps: f64,
-        max_penalty_derivative_order: usize,
-    ) -> Result<Self, String> {
-        Self::try_new_with_smoothness_drop(knots, monotonicity_eps, max_penalty_derivative_order)
-    }
-
-    pub(super) fn try_new_with_smoothness_drop(
-        knots: Array1<f64>,
+        degree: usize,
         monotonicity_eps: f64,
         max_penalty_derivative_order: usize,
     ) -> Result<Self, String> {
@@ -571,9 +494,17 @@ impl DeviationRuntime {
             }
             .into());
         }
+        // An order-0 (mass) penalty alone has no null space and would not require any drop.
+        if !(1..=degree).contains(&max_penalty_derivative_order) || degree < 2 {
+            return Err(format!(
+                "DeviationRuntime needs a degree of at least two and a highest penalty derivative \
+                 order between one and the degree, got degree {degree} and order \
+                 {max_penalty_derivative_order}"
+            ));
+        }
 
         // The spans are the union of the ramps' supports, `[t₁, t_{len−2}]`: ramp
-        // `c` rises on `[t_{c+1}, t_{c+4}]`, so outside that hull every column is
+        // `c` rises on `[t_{c+1}, t_{c+1+degree}]`, so outside that hull every column is
         // exactly flat and the constant tails below represent it. On a clamped
         // vector the hull is the whole knot range.
         let knot_slice = knots.as_slice().ok_or_else(|| {
@@ -603,123 +534,54 @@ impl DeviationRuntime {
             }
             .into());
         }
-        let n_spans = endpoint_points.len() - 1;
-        for span_idx in 0..n_spans {
-            let left = endpoint_points[span_idx];
-            let right = endpoint_points[span_idx + 1];
-            let width = right - left;
-            if !width.is_finite() || width <= 0.0 {
-                return Err(DeviationRuntimeError::InvalidInput {
-                    reason: format!(
-                        "DeviationRuntime requires strictly increasing span endpoints at span {span_idx}: left={left}, right={right}"
-                    ),
-                }
-                .into());
-            }
-        }
-        let span_lefts = Array1::from_iter((0..n_spans).map(|idx| endpoint_points[idx]));
-        let span_midpoints = Array1::from_iter(
-            (0..n_spans).map(|idx| 0.5 * (endpoint_points[idx] + endpoint_points[idx + 1])),
-        );
-        let right_endpoint = Array1::from_vec(vec![endpoint_points[n_spans]]);
-        let internal_degree = 2usize;
         // The ramp evaluator reads each column as the one function it is on all
         // of ℝ for any knot vector, and reproduces the clamped convention there,
         // so a clamped runtime's tables are unchanged.
-        let raw_span_c0 =
-            ispline_ramp_basis_dense(span_lefts.view(), knots.view(), internal_degree, 0)
-                .map_err(|e| {
-                    String::from(DeviationRuntimeError::NumericalFailure {
-                        reason: format!("DeviationRuntime cubic I-spline values failed: {e}"),
+        let ramps = |points: Array1<f64>, order: usize| {
+            ispline_ramp_basis_dense(points.view(), knots.view(), degree - 1, order).map_err(|e| {
+                String::from(DeviationRuntimeError::NumericalFailure {
+                    reason: format!("DeviationRuntime I-spline derivative {order} failed: {e}"),
+                })
+            })
+        };
+        let n_spans = endpoint_points.len() - 1;
+        let raw_span_coefficients = (0..=degree)
+            .map(|power| {
+                // The highest derivative is constant on a span and jumps at its ends, so it is
+                // read inside.
+                let points = if power < degree {
+                    endpoint_points.slice(ndarray::s![..n_spans]).to_owned()
+                } else {
+                    Array1::from_shape_fn(n_spans, |span| {
+                        0.5 * (endpoint_points[span] + endpoint_points[span + 1])
                     })
-                })?;
-        let raw_span_c1 =
-            ispline_ramp_basis_dense(span_lefts.view(), knots.view(), internal_degree, 1)
-                .map_err(|e| {
-                    String::from(DeviationRuntimeError::NumericalFailure {
-                        reason: format!(
-                            "DeviationRuntime cubic I-spline first derivatives failed: {e}"
-                        ),
-                    })
-                })?;
-        let raw_span_c2 =
-            ispline_ramp_basis_dense(span_lefts.view(), knots.view(), internal_degree, 2)
-                .map_err(|e| {
-                    String::from(DeviationRuntimeError::NumericalFailure {
-                        reason: format!(
-                            "DeviationRuntime cubic I-spline second derivatives failed: {e}"
-                        ),
-                    })
-                })?
-                .mapv(|value| 0.5 * value);
-        let raw_span_c3 =
-            ispline_ramp_basis_dense(span_midpoints.view(), knots.view(), internal_degree, 3)
-                .map_err(|e| {
-                    String::from(DeviationRuntimeError::NumericalFailure {
-                        reason: format!(
-                            "DeviationRuntime cubic I-spline third derivatives failed: {e}"
-                        ),
-                    })
-                })?
-                .mapv(|value| value / 6.0);
-        let raw_right_boundary_values =
-            ispline_ramp_basis_dense(right_endpoint.view(), knots.view(), internal_degree, 0)
-                .map_err(|e| {
-                    String::from(DeviationRuntimeError::NumericalFailure {
-                        reason: format!(
-                            "DeviationRuntime cubic I-spline right boundary failed: {e}"
-                        ),
-                    })
-                })?;
-        let raw_right_boundary_value_row = raw_right_boundary_values.row(0).to_owned();
-
-        if max_penalty_derivative_order == 0 {
-            return Err(
-                "DeviationRuntime requires max_penalty_derivative_order >= 1 so the basis can \
-                 drop the corresponding smoothness null space; an order-0 (mass) penalty alone \
-                 has no null space and would not require any drop"
-                    .to_string(),
-            );
-        }
-        if max_penalty_derivative_order > 3 {
-            return Err(format!(
-                "DeviationRuntime cubic basis supports derivative orders up to 3; got max \
-                 penalty derivative order {max_penalty_derivative_order}"
-            ));
-        }
-        let raw_smoothness_penalty = raw_integrated_derivative_penalty(
+                };
+                Ok(ramps(points, power)? / falling_factorial(power, power))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let raw_right_boundary_value_row =
+            ramps(Array1::from_elem(1, endpoint_points[n_spans]), 0)?.row(0).to_owned();
+        let raw_smoothness_penalty = integrated_derivative_penalty(
             &endpoint_points,
-            &raw_span_c0,
-            &raw_span_c1,
-            &raw_span_c2,
-            &raw_span_c3,
+            &raw_span_coefficients,
             max_penalty_derivative_order,
-        )?;
+        );
         let coefficient_transform =
             smoothness_nullspace_orthogonal_complement(&raw_smoothness_penalty)?;
         let basis_dim = coefficient_transform.ncols();
-        let span_c0 = fast_ab(&raw_span_c0, &coefficient_transform);
-        let span_c1 = fast_ab(&raw_span_c1, &coefficient_transform);
-        let span_c2 = fast_ab(&raw_span_c2, &coefficient_transform);
-        let span_c3 = fast_ab(&raw_span_c3, &coefficient_transform);
+        let span_coefficients: Vec<_> = raw_span_coefficients
+            .iter()
+            .map(|table| fast_ab(table, &coefficient_transform))
+            .collect();
         let right_boundary_value_row = raw_right_boundary_value_row.dot(&coefficient_transform);
-        let monotonicity_constraint_rows = build_quadratic_derivative_bernstein_constraints(
-            &endpoint_points,
-            &span_c1,
-            &span_c2,
-            &span_c3,
-        )?;
+        let monotonicity_constraint_rows =
+            derivative_controls(&endpoint_points, &span_coefficients);
 
         Ok(Self {
-            degree: 3,
-            value_span_degree: 3,
             basis_dim,
             monotonicity_eps,
             endpoint_points,
-            span_c0,
-            span_c1,
-            span_c2,
-            span_c3,
+            span_coefficients,
             monotonicity_constraint_rows,
             right_boundary_value_row,
             installed_flex_block: None,
@@ -733,7 +595,7 @@ impl DeviationRuntime {
     // single-flex-block configurations. When two flex blocks of η_pilot are
     // simultaneously active (score-warp + linkwiggle), each is individually
     // orthogonal to constants, but their column spans still overlap inside
-    // the orthogonal complement of constants — both are cubic I-spline bases
+    // the orthogonal complement of constants — both are I-spline bases
     // of the same scalar argument. The overlap manifests as a near-null
     // direction in the joint penalized Hessian: a linear combination of
     // β_score_warp and β_link_dev that produces zero net η-contribution at
@@ -741,7 +603,7 @@ impl DeviationRuntime {
     // norm, so Newton steps along that direction blow up.
     //
     // Compose an external column transform `T` (shape `basis_dim × new_dim`)
-    // into the cubic span tables and monotonicity constraints. After this
+    // into the span tables and monotonicity constraints. After this
     // call every `design(...)`-style method returns matrices in the new
     // `new_dim`-column parameterisation: `runtime.design(values) ==
     // old_runtime.design(values) · T`. Penalties built later via
@@ -782,10 +644,9 @@ impl DeviationRuntime {
             }
             .into());
         }
-        self.span_c0 = fast_ab(&self.span_c0, right_selector);
-        self.span_c1 = fast_ab(&self.span_c1, right_selector);
-        self.span_c2 = fast_ab(&self.span_c2, right_selector);
-        self.span_c3 = fast_ab(&self.span_c3, right_selector);
+        for table in &mut self.span_coefficients {
+            *table = fast_ab(table, right_selector);
+        }
         // `right_boundary_value_row` is a 1-D row vector of length basis_dim;
         // right-multiplying by V (basis_dim × new_dim) gives the new row.
         self.right_boundary_value_row = self.right_boundary_value_row.dot(right_selector);
@@ -872,10 +733,6 @@ impl DeviationRuntime {
 
     // ── public field accessors ──
 
-    pub fn degree(&self) -> usize {
-        self.degree
-    }
-
     pub fn basis_dim(&self) -> usize {
         self.basis_dim
     }
@@ -884,20 +741,20 @@ impl DeviationRuntime {
         self.monotonicity_eps
     }
 
-    pub fn span_c0(&self) -> &Array2<f64> {
-        &self.span_c0
+    /// The degree of `w` on a span.
+    pub(crate) fn degree(&self) -> usize {
+        self.span_coefficients.len() - 1
     }
 
-    pub fn span_c1(&self) -> &Array2<f64> {
-        &self.span_c1
-    }
-
-    pub fn span_c2(&self) -> &Array2<f64> {
-        &self.span_c2
-    }
-
-    pub fn span_c3(&self) -> &Array2<f64> {
-        &self.span_c3
+    /// The tables of the four powers of a cubic deviation, refused at another degree.
+    pub(crate) fn cubic_tables(&self) -> Result<[&Array2<f64>; 4], String> {
+        let [c0, c1, c2, c3] = self.span_coefficients.as_slice() else {
+            return Err(DeviationRuntimeError::DimensionMismatch {
+                reason: format!("a cubic is read from a deviation of degree {}", self.degree()),
+            }
+            .into());
+        };
+        Ok([c0, c1, c2, c3])
     }
 
     // ── design evaluation ──
@@ -920,7 +777,7 @@ impl DeviationRuntime {
         Ok::<(), _>(())
     }
 
-    /// Raw cubic-span polynomial design evaluation, without any
+    /// Raw span polynomial design evaluation, without any
     /// anchor-residual subtraction. Internal — callers that need the
     /// residualised design must go through `design()` (which asserts no
     /// residual) or `design_with_anchor_rows()`.
@@ -942,7 +799,7 @@ impl DeviationRuntime {
             }
             if value < left_ep {
                 if derivative_order == 0 {
-                    out.row_mut(row_idx).assign(&self.span_c0.row(0));
+                    out.row_mut(row_idx).assign(&self.span_coefficients[0].row(0));
                 }
                 continue;
             }
@@ -956,26 +813,15 @@ impl DeviationRuntime {
             let span_idx = self.left_biased_span_index_for(value)?;
             let left = self.endpoint_points[span_idx];
             let t = value - left;
-            for basis_idx in 0..self.basis_dim {
-                let c0 = self.span_c0[[span_idx, basis_idx]];
-                let c1 = self.span_c1[[span_idx, basis_idx]];
-                let c2 = self.span_c2[[span_idx, basis_idx]];
-                let c3 = self.span_c3[[span_idx, basis_idx]];
-                out[[row_idx, basis_idx]] = match derivative_order {
-                    0 => c0 + c1 * t + c2 * t * t + c3 * t * t * t,
-                    1 => c1 + 2.0 * c2 * t + 3.0 * c3 * t * t,
-                    2 => 2.0 * c2 + 6.0 * c3 * t,
-                    3 => 6.0 * c3,
-                    4 => 0.0,
-                    other => {
-                        return Err(DeviationRuntimeError::InvalidInput {
-                            reason: format!(
-                                "deviation runtime only supports derivative orders up to 4, got {other}"
-                            ),
-                        }
-                        .into());
-                    }
-                };
+            let mut row = out.row_mut(row_idx);
+            for (power, table) in self.span_coefficients.iter().enumerate().rev() {
+                if power < derivative_order {
+                    break;
+                }
+                let factor = falling_factorial(power, derivative_order);
+                row.zip_mut_with(&table.row(span_idx), |sum, coefficient| {
+                    *sum = *sum * t + factor * coefficient;
+                });
             }
         }
         Ok(out)
@@ -1003,42 +849,21 @@ impl DeviationRuntime {
         &self,
         derivative_order: usize,
     ) -> Result<(Array2<f64>, usize), String> {
-        if derivative_order > self.value_span_degree {
+        let degree = self.degree();
+        if derivative_order > degree {
             return Err(DeviationRuntimeError::InvalidInput {
                 reason: format!(
-                    "deviation penalty derivative order {derivative_order} exceeds value-basis degree {}",
-                    self.value_span_degree
+                    "deviation penalty derivative order {derivative_order} exceeds the basis \
+                     degree {degree}"
                 ),
             }
             .into());
         }
-        let mut penalty = Array2::<f64>::zeros((self.basis_dim, self.basis_dim));
-        for span_idx in 0..self.span_count() {
-            let (left, right) = self.span_interval(span_idx)?;
-            let width = right - left;
-            if !width.is_finite() || width <= 0.0 {
-                return Err(DeviationRuntimeError::InvalidInput {
-                    reason: format!("deviation penalty span {span_idx} has invalid width {width}"),
-                }
-                .into());
-            }
-            for i in 0..self.basis_dim {
-                let ci =
-                    self.span_derivative_polynomial_coefficients(span_idx, i, derivative_order)?;
-                for j in i..self.basis_dim {
-                    let cj = self.span_derivative_polynomial_coefficients(
-                        span_idx,
-                        j,
-                        derivative_order,
-                    )?;
-                    let contribution = integrate_polynomial_product(&ci, &cj, width);
-                    penalty[[i, j]] += contribution;
-                    if i != j {
-                        penalty[[j, i]] += contribution;
-                    }
-                }
-            }
-        }
+        let penalty = integrated_derivative_penalty(
+            &self.endpoint_points,
+            &self.span_coefficients,
+            derivative_order,
+        );
         let (evals, _) = penalty.eigh(faer::Side::Lower).map_err(|e| {
             String::from(DeviationRuntimeError::NumericalFailure {
                 reason: format!("deviation integrated penalty eigendecomposition failed: {e}"),
@@ -1107,66 +932,88 @@ impl DeviationRuntime {
         )
     }
 
-    pub(super) fn span_derivative_polynomial_coefficients(
-        &self,
-        span_idx: usize,
-        basis_idx: usize,
-        derivative_order: usize,
-    ) -> Result<Vec<f64>, String> {
-        if span_idx >= self.span_count() {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "deviation span index {} out of range for {} spans",
-                    span_idx,
-                    self.span_count()
-                ),
-            }
-            .into());
+    // ── local polynomials ──
+
+    fn check_basis_index(&self, basis_idx: usize) -> Result<(), String> {
+        if basis_idx < self.basis_dim {
+            return Ok(());
         }
-        if basis_idx >= self.basis_dim {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "deviation basis index {} out of range for {} coefficients",
-                    basis_idx, self.basis_dim
-                ),
-            }
-            .into());
+        Err(DeviationRuntimeError::InvalidInput {
+            reason: format!(
+                "deviation basis index {basis_idx} out of range for {} coefficients",
+                self.basis_dim
+            ),
         }
-        let c0 = self.span_c0[[span_idx, basis_idx]];
-        let c1 = self.span_c1[[span_idx, basis_idx]];
-        let c2 = self.span_c2[[span_idx, basis_idx]];
-        let c3 = self.span_c3[[span_idx, basis_idx]];
-        match derivative_order {
-            0 => Ok(vec![c0, c1, c2, c3]),
-            1 => Ok(vec![c1, 2.0 * c2, 3.0 * c3]),
-            2 => Ok(vec![2.0 * c2, 6.0 * c3]),
-            3 => Ok(vec![6.0 * c3]),
-            other => Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "deviation polynomial coefficients only support derivative orders up to 3, got {other}"
-                ),
-            }
-            .into()),
-        }
+        .into())
     }
 
-    // ── cubic Taylor extraction ──
+    /// The tables' rows on span `span_idx`, refused where `N` coefficients don't hold the degree.
+    fn rows_on_span<const N: usize>(&self, span_idx: usize) -> Result<SpanRows<'_, N>, String> {
+        if self.degree() >= N {
+            return Err(DeviationRuntimeError::DimensionMismatch {
+                reason: format!(
+                    "a polynomial of {N} coefficients is read from a deviation of degree {}",
+                    self.degree()
+                ),
+            }
+            .into());
+        }
+        let (left, right) = self.span_interval(span_idx)?;
+        let powers = std::array::from_fn(|power| {
+            self.span_coefficients.get(power).map(|table| table.row(span_idx))
+        });
+        Ok(SpanRows { left, right, powers })
+    }
+
+    /// The tables' rows that hold at `value`. Strictly outside the knot support that is the row of
+    /// the saturated tail values alone. An interior breakpoint uses the left span, so span-local
+    /// highest derivatives match derivative designs.
+    fn rows_at<const N: usize>(&self, value: f64) -> Result<SpanRows<'_, N>, String> {
+        let (left_ep, right_ep) = self.support_interval()?;
+        let (left, saturated) = if value < left_ep {
+            (left_ep, self.span_coefficients[0].row(0))
+        } else if value > right_ep {
+            (right_ep, self.right_boundary_value_row.view())
+        } else {
+            return self.rows_on_span(self.left_biased_span_index_for(value)?);
+        };
+        let powers = std::array::from_fn(|power| (power == 0).then_some(saturated));
+        Ok(SpanRows { left, right: left + 1.0, powers })
+    }
+
+    /// The deviation's own polynomial at `value`.
+    pub(crate) fn local_polynomial_at<const N: usize>(
+        &self,
+        beta: ArrayView1<'_, f64>,
+        value: f64,
+    ) -> Result<LocalPolynomial<N>, String> {
+        self.validate_beta_shape(beta, "deviation local polynomial")?;
+        Ok(self.rows_at(value)?.read(|row| row.dot(&beta)))
+    }
+
+    /// Every basis function that is not zero around `value`, with its polynomial there.
+    pub(crate) fn for_each_basis_polynomial_at<const N: usize>(
+        &self,
+        value: f64,
+        mut visit: impl FnMut(usize, LocalPolynomial<N>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let rows = self.rows_at(value)?;
+        for basis_idx in 0..self.basis_dim {
+            let local = rows.read(|row| row[basis_idx]);
+            if local.coefficients.iter().any(|&coefficient| coefficient != 0.0) {
+                visit(basis_idx, local)?;
+            }
+        }
+        Ok(())
+    }
 
     pub(crate) fn local_cubic_on_span(
         &self,
         beta: ArrayView1<'_, f64>,
         span_idx: usize,
     ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        self.validate_beta_shape(beta.view(), "deviation local cubic coefficients")?;
-        let (left, right) = self.span_interval(span_idx)?;
-        Ok(exact_kernel::LocalSpanCubic {
-            left,
-            right,
-            c0: self.span_c0.row(span_idx).dot(&beta),
-            c1: self.span_c1.row(span_idx).dot(&beta),
-            c2: self.span_c2.row(span_idx).dot(&beta),
-            c3: self.span_c3.row(span_idx).dot(&beta),
-        })
+        self.validate_beta_shape(beta, "deviation local cubic coefficients")?;
+        Ok(self.rows_on_span::<4>(span_idx)?.read(|row| row.dot(&beta)).into())
     }
 
     pub fn basis_span_cubic(
@@ -1174,158 +1021,37 @@ impl DeviationRuntime {
         span_idx: usize,
         basis_idx: usize,
     ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        if basis_idx >= self.basis_dim {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "deviation basis index {} out of range for {} coefficients",
-                    basis_idx, self.basis_dim
-                ),
-            }
-            .into());
-        }
-        let (left, right) = self.span_interval(span_idx)?;
-        Ok(exact_kernel::LocalSpanCubic {
-            left,
-            right,
-            c0: self.span_c0[[span_idx, basis_idx]],
-            c1: self.span_c1[[span_idx, basis_idx]],
-            c2: self.span_c2[[span_idx, basis_idx]],
-            c3: self.span_c3[[span_idx, basis_idx]],
-        })
+        self.check_basis_index(basis_idx)?;
+        Ok(self.rows_on_span::<4>(span_idx)?.read(|row| row[basis_idx]).into())
     }
 
-    /// Return the correct per-basis `LocalSpanCubic` for any evaluation
-    /// point. Strictly outside the knot support, returns a constant cubic
-    /// (c1=c2=c3=0) at the saturated tail value. Interior breakpoints use the
-    /// left span so span-local third derivatives match derivative designs.
+    /// One basis function's cubic at `value`.
     pub fn basis_cubic_at(
         &self,
         basis_idx: usize,
         value: f64,
     ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        if basis_idx >= self.basis_dim {
-            return Err(DeviationRuntimeError::InvalidInput {
-                reason: format!(
-                    "deviation basis index {} out of range for {} coefficients",
-                    basis_idx, self.basis_dim
-                ),
-            }
-            .into());
-        }
-        let (left_ep, right_ep) = self.support_interval()?;
-        if value < left_ep {
-            return Ok(exact_kernel::LocalSpanCubic {
-                left: left_ep,
-                right: left_ep + 1.0,
-                c0: self.span_c0[[0, basis_idx]],
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        if value > right_ep {
-            return Ok(exact_kernel::LocalSpanCubic {
-                left: right_ep,
-                right: right_ep + 1.0,
-                c0: self.right_boundary_value_row[basis_idx],
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        let span_idx = self.left_biased_span_index_for(value)?;
-        self.basis_span_cubic(span_idx, basis_idx)
+        self.check_basis_index(basis_idx)?;
+        Ok(self.rows_at::<4>(value)?.read(|row| row[basis_idx]).into())
     }
 
+    /// [`Self::for_each_basis_polynomial_at`] for a cubic deviation.
     pub(crate) fn for_each_basis_cubic_at<F>(&self, value: f64, mut visit: F) -> Result<(), String>
     where
         F: FnMut(usize, exact_kernel::LocalSpanCubic) -> Result<(), String>,
     {
-        let (left_ep, right_ep) = self.support_interval()?;
-        if value < left_ep {
-            for basis_idx in 0..self.basis_dim {
-                visit(
-                    basis_idx,
-                    exact_kernel::LocalSpanCubic {
-                        left: left_ep,
-                        right: left_ep + 1.0,
-                        c0: self.span_c0[[0, basis_idx]],
-                        c1: 0.0,
-                        c2: 0.0,
-                        c3: 0.0,
-                    },
-                )?;
-            }
-            return Ok(());
-        }
-        if value > right_ep {
-            for basis_idx in 0..self.basis_dim {
-                visit(
-                    basis_idx,
-                    exact_kernel::LocalSpanCubic {
-                        left: right_ep,
-                        right: right_ep + 1.0,
-                        c0: self.right_boundary_value_row[basis_idx],
-                        c1: 0.0,
-                        c2: 0.0,
-                        c3: 0.0,
-                    },
-                )?;
-            }
-            return Ok(());
-        }
-
-        let span_idx = self.left_biased_span_index_for(value)?;
-        let (left, right) = self.span_interval(span_idx)?;
-        for basis_idx in 0..self.basis_dim {
-            visit(
-                basis_idx,
-                exact_kernel::LocalSpanCubic {
-                    left,
-                    right,
-                    c0: self.span_c0[[span_idx, basis_idx]],
-                    c1: self.span_c1[[span_idx, basis_idx]],
-                    c2: self.span_c2[[span_idx, basis_idx]],
-                    c3: self.span_c3[[span_idx, basis_idx]],
-                },
-            )?;
-        }
-        Ok(())
+        self.for_each_basis_polynomial_at::<4>(value, |basis_idx, local| {
+            visit(basis_idx, local.into())
+        })
     }
 
-    /// Return the correct composite `LocalSpanCubic` for any evaluation
-    /// point. Strictly outside the knot support, returns a constant cubic
-    /// (c1=c2=c3=0) at the saturated tail value. Interior breakpoints use the
-    /// left span so span-local third derivatives match derivative designs.
+    /// The deviation's own cubic at `value`.
     pub(crate) fn local_cubic_at(
         &self,
         beta: ArrayView1<'_, f64>,
         value: f64,
     ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        self.validate_beta_shape(beta.view(), "deviation local cubic")?;
-        let (left_ep, right_ep) = self.support_interval()?;
-        if value < left_ep {
-            return Ok(exact_kernel::LocalSpanCubic {
-                left: left_ep,
-                right: left_ep + 1.0,
-                c0: self.left_tail_value(beta.view()),
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        if value > right_ep {
-            return Ok(exact_kernel::LocalSpanCubic {
-                left: right_ep,
-                right: right_ep + 1.0,
-                c0: self.right_tail_value(beta.view()),
-                c1: 0.0,
-                c2: 0.0,
-                c3: 0.0,
-            });
-        }
-        let span_idx = self.left_biased_span_index_for(value)?;
-        self.local_cubic_on_span(beta, span_idx)
+        self.local_polynomial_at::<4>(beta, value).map(Into::into)
     }
 
     // ── tail value helpers ──
@@ -1333,7 +1059,7 @@ impl DeviationRuntime {
     /// Left-tail constant: deviation value at the leftmost breakpoint.
     /// For anchored I-spline bases this is the anchor value (typically 0).
     pub(super) fn left_tail_value(&self, beta: ArrayView1<'_, f64>) -> f64 {
-        self.span_c0.row(0).dot(&beta)
+        self.span_coefficients[0].row(0).dot(&beta)
     }
 
     /// Right-tail constant: deviation value at the rightmost breakpoint.
@@ -1354,117 +1080,31 @@ impl DeviationRuntime {
         }
     }
 
-    /// Minimum over the spans of the exact derivative slack `1 + w′(t) − eps`,
-    /// each divided by its span's largest control-row norm.
-    ///
-    /// The constrained QP enforces each span's three quadratic Bernstein controls
-    /// `a_k·β ≥ eps − 1` (`structural_monotonicity_constraints`) only to
-    /// `PRIMAL_FEASIBILITY_TOL` on the scaled slack `(a_k·β − b_k)/‖a_k‖`. The
-    /// slack at a span endpoint is that endpoint control's raw slack, and by the
-    /// convex-hull property the interior minimum is at least the smallest
-    /// control's, so on this scale every β the QP accepts has slack at least
-    /// `−PRIMAL_FEASIBILITY_TOL`. A span whose rows are all zero has a slack that
-    /// does not depend on β and is taken as computed.
-    pub(crate) fn exact_monotonicity_min_slack(&self, beta: &Array1<f64>) -> Result<f64, String> {
-        if beta.len() != self.basis_dim {
-            return Err(DeviationRuntimeError::DimensionMismatch {
-                reason: format!(
-                    "deviation monotonicity length mismatch: got {}, expected {}",
-                    beta.len(),
-                    self.basis_dim
-                ),
-            }
-            .into());
-        }
-        if beta.iter().any(|value| !value.is_finite()) {
-            let bad = beta
-                .iter()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite())
-                .map(|(idx, value)| format!("deviation coefficient {idx} is non-finite ({value})"))
-                .unwrap_or_else(|| "deviation coefficient is non-finite".to_string());
-            return Err(DeviationRuntimeError::InvalidInput { reason: bad }.into());
-        }
-
-        let rows = &self.monotonicity_constraint_rows;
-        if rows.nrows() != 3 * self.span_count() || rows.ncols() != self.basis_dim {
-            return Err(DeviationRuntimeError::DimensionMismatch {
-                reason: format!(
-                    "deviation monotonicity rows are {}x{}, expected {}x{} (three Bernstein \
-                     controls per span)",
-                    rows.nrows(),
-                    rows.ncols(),
-                    3 * self.span_count(),
-                    self.basis_dim
-                ),
-            }
-            .into());
-        }
-        let mut min_slack = f64::INFINITY;
-        for span_idx in 0..self.span_count() {
-            let left = self.endpoint_points[span_idx];
-            let right = self.endpoint_points[span_idx + 1];
-            let width = right - left;
-            if !width.is_finite() || width <= 0.0 {
-                continue;
-            }
-            let c1 = self.span_c1.row(span_idx).dot(beta);
-            let c2 = self.span_c2.row(span_idx).dot(beta);
-            let c3 = self.span_c3.row(span_idx).dot(beta);
-            let d1_left = c1;
-            let d1_right = c1 + 2.0 * c2 * width + 3.0 * c3 * width * width;
-            let d2_left = 2.0 * c2;
-            let d3 = 6.0 * c3;
-            let left_slack = 1.0 + d1_left - self.monotonicity_eps;
-            let right_slack = 1.0 + d1_right - self.monotonicity_eps;
-            let mut span_slack = left_slack.min(right_slack);
-
-            if d3 > 0.0 {
-                let t_star = -d2_left / d3;
-                if t_star > 0.0 && t_star < width {
-                    let interior = 1.0 + d1_left + d2_left * t_star + 0.5 * d3 * t_star * t_star
-                        - self.monotonicity_eps;
-                    span_slack = span_slack.min(interior);
-                }
-            }
-            let row_scale = (3 * span_idx..3 * span_idx + 3)
-                .map(|row| rows.row(row).dot(&rows.row(row)).sqrt())
-                .fold(0.0_f64, f64::max);
-            min_slack = min_slack.min(if row_scale > 0.0 {
-                span_slack / row_scale
-            } else {
-                span_slack
-            });
-        }
-        if min_slack.is_finite() {
-            Ok(min_slack)
-        } else {
-            Err(DeviationRuntimeError::NumericalFailure {
-                reason: "deviation monotonicity slack computation produced no active spans"
-                    .to_string(),
-            }
-            .into())
-        }
-    }
-
+    /// Whether `beta` meets every row of [`Self::structural_monotonicity_constraints`] to the
+    /// tolerance the constrained solve enforces them to.
     pub(crate) fn monotonicity_feasible(
         &self,
         beta: &Array1<f64>,
         context: &str,
     ) -> Result<(), String> {
-        let slack = self.exact_monotonicity_min_slack(beta)?;
-        if slack >= -gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-            Ok(())
-        } else {
-            let (left, right) = self.support_interval()?;
-            Err(DeviationRuntimeError::NumericalFailure {
-                reason: format!(
-                    "{context} violates exact monotonicity on [{left:.6}, {right:.6}] (minimum scaled derivative slack {slack:.3e}, eps={:.3e})",
-                    self.monotonicity_eps
-                ),
-            }
-            .into())
+        self.validate_beta_shape(beta.view(), context)?;
+        let rows = self.structural_monotonicity_constraints();
+        let (violation, row) = gam_solve::pirls::ConstraintSet::from(rows)
+            .max_scaled_violation(beta.view())
+            .map_err(|error| format!("{context} monotonicity: {error}"))?;
+        let tolerance = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+        let Some(row) = row.filter(|_| violation > tolerance) else {
+            return Ok(());
+        };
+        let (left, right) = self.span_interval(row / self.degree())?;
+        Err(DeviationRuntimeError::NumericalFailure {
+            reason: format!(
+                "{context} violates monotonicity on [{left:.6}, {right:.6}] (scaled violation \
+                 {violation:.3e}, eps={:.3e})",
+                self.monotonicity_eps
+            ),
         }
+        .into())
     }
 }
 
@@ -1480,5 +1120,139 @@ mod breakpoint_tests {
         let knots = [0.0, 0.0, 0.25, 0.25, near, 1.0, 1.0];
         let breakpoints = breakpoints_from_knots(&knots, "test").unwrap();
         assert_eq!(breakpoints, vec![0.0, 0.25, near, 1.0]);
+    }
+}
+
+#[cfg(test)]
+mod degree_tests {
+    use super::*;
+
+    fn runtime(degree: usize) -> DeviationRuntime {
+        let knots = gam_terms::basis::monotone_warp_knots(-2.0, 1.0, degree, 2).expect("knots");
+        DeviationRuntime::try_new(knots, degree, 0.0, degree).expect("runtime")
+    }
+
+    /// At degree `d` a deviation on simple knots has `d − 1` continuous derivatives on the whole
+    /// line. The next one is a step: a link deviation's enters the row Hessian of a survival
+    /// event at order three (gam#4592).
+    #[test]
+    fn the_degree_sets_the_smoothness_at_every_breakpoint_4592() {
+        for degree in [3, 5] {
+            let runtime = runtime(degree);
+            let step = 1e-9;
+            for (index, &knot) in runtime.breakpoints().iter().enumerate() {
+                let sides = Array1::from(vec![knot - step, knot + step]);
+                for order in 0..=degree {
+                    let sides = runtime
+                        .evaluate_span_polynomial_design_raw(&sides, order)
+                        .expect("derivative");
+                    let jump = (&sides.row(1) - &sides.row(0))
+                        .iter()
+                        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                    // Next to a jump of order one, a continuous derivative moves by its slope.
+                    assert_eq!(
+                        jump > 1e-3,
+                        order == degree,
+                        "degree {degree}, breakpoint {index}, order {order}: jump {jump:.3e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The controls bound the derivative from below, meet it at both ends of a span, and mean the
+    /// same function: `Σ_k b_k·C(n, k)·s^k·(1 − s)^{n−k}` is `w'`.
+    #[test]
+    fn the_controls_are_the_derivative_in_bernstein_form() {
+        for degree in [3, 5] {
+            let runtime = runtime(degree);
+            let beta = Array1::from_shape_fn(runtime.basis_dim(), |k| (1.0 + k as f64).sin());
+            let controls = runtime.monotonicity_constraint_rows.dot(&beta);
+            for span in 0..runtime.span_count() {
+                let (left, right) = runtime.span_interval(span).expect("span");
+                let own = controls.slice(ndarray::s![degree * span..degree * (span + 1)]);
+                for s in [0.0, 0.3, 0.5, 0.9, 1.0] {
+                    let mut binomial = 1.0_f64;
+                    let mut expected = 0.0_f64;
+                    for (k, control) in own.iter().enumerate() {
+                        let rest = (degree - 1 - k) as i32;
+                        let share = f64::powi(s, k as i32) * f64::powi(1.0 - s, rest);
+                        expected += binomial * control * share;
+                        binomial *= (degree - 1 - k) as f64 / (k + 1) as f64;
+                    }
+                    let actual: f64 = (0..runtime.basis_dim())
+                        .map(|basis| {
+                            let t = s * (right - left);
+                            let tables = &runtime.span_coefficients;
+                            let powers = span_derivative(tables, span, basis, 1);
+                            beta[basis] * powers.iter().rev().fold(0.0_f64, |sum, c| sum * t + c)
+                        })
+                        .sum();
+                    assert!(
+                        (actual - expected).abs() <= 1e-12,
+                        "degree {degree}, span {span} at {s}: {actual} against {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The local polynomials are the design: past both ends, inside, and at a breakpoint. A reader
+    /// with too few coefficients is refused.
+    #[test]
+    fn the_local_polynomials_sum_to_the_design_at_any_degree() {
+        for degree in [3, 5] {
+            let runtime = runtime(degree);
+            let beta = Array1::from_shape_fn(runtime.basis_dim(), |k| (1.0 + k as f64).sin());
+            let (first, last) = runtime.support_interval().expect("support");
+            let values = Array1::from(vec![first - 3.0, first, first + 0.4, -1.0, 0.7, last + 2.0]);
+            let expected = runtime.design(&values).expect("design").dot(&beta);
+            for (&value, expected) in values.iter().zip(expected) {
+                let at = |local: &LocalPolynomial<6>| {
+                    let t = value - local.left;
+                    local.coefficients.iter().rev().fold(0.0_f64, |sum, c| sum * t + c)
+                };
+                let own = runtime.local_polynomial_at(beta.view(), value).expect("polynomial");
+                let mut sum = 0.0;
+                runtime
+                    .for_each_basis_polynomial_at(value, |basis, local| {
+                        sum += beta[basis] * at(&local);
+                        Ok(())
+                    })
+                    .expect("basis polynomials");
+                assert!((at(&own) - expected).abs() <= 1e-12, "degree {degree} at {value}");
+                assert!((sum - expected).abs() <= 1e-12, "degree {degree} at {value}");
+            }
+            assert_eq!(runtime.local_cubic_at(beta.view(), 0.0).is_ok(), degree == 3);
+            assert_eq!(runtime.cubic_tables().is_ok(), degree == 3);
+        }
+    }
+
+    /// `∫(w^(k))²` by the tables against the sum over a fine midpoint grid of the design.
+    #[test]
+    fn a_penalty_is_the_integral_of_the_squared_derivative_at_any_degree() {
+        for degree in [3, 5] {
+            let runtime = runtime(degree);
+            let beta = Array1::from_shape_fn(runtime.basis_dim(), |k| (2.0 + k as f64).cos());
+            let (first, last) = runtime.support_interval().expect("support");
+            let nodes = 40_000;
+            let width = (last - first) / nodes as f64;
+            let grid = Array1::from_shape_fn(nodes, |i| first + (i as f64 + 0.5) * width);
+            for order in 0..=degree {
+                let (penalty, _) =
+                    runtime.integrated_derivative_penalty_with_nullity(order).expect("penalty");
+                let exact = beta.dot(&penalty.dot(&beta));
+                let curve = runtime
+                    .evaluate_span_polynomial_design_raw(&grid, order)
+                    .expect("derivative")
+                    .dot(&beta);
+                let sum = curve.dot(&curve) * width;
+                assert!(exact > 0.0, "degree {degree}, order {order}");
+                assert!(
+                    (exact - sum).abs() <= 1e-3 * exact,
+                    "degree {degree}, order {order}: {exact} against {sum}"
+                );
+            }
+        }
     }
 }

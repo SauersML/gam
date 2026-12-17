@@ -59,7 +59,14 @@ const FAMILY_TRANSFORMATION_NORMAL: &str = "transformation-normal";
 /// This is the single source of truth for that conversion; the CLI and FFI
 /// payload builders both route through it so the serialized flex contract
 /// cannot diverge between the two save paths.
-pub(crate) fn serialize_anchored_deviation_runtime(runtime: &DeviationRuntime) -> SavedCompiledFlexBlock {
+///
+/// The saved format holds cubics; a deviation of another degree is refused.
+pub(crate) fn serialize_anchored_deviation_runtime(
+    runtime: &DeviationRuntime,
+) -> Result<SavedCompiledFlexBlock, String> {
+    let [span_c0, span_c1, span_c2, span_c3] = runtime
+        .cubic_tables()?
+        .map(|table| table.outer_iter().map(|row| row.to_vec()).collect::<Vec<_>>());
     let mut anchor_correction: Option<Vec<Vec<f64>>> = None;
     let mut anchor_components: Vec<SavedAnchorComponent> = Vec::new();
     if let Some(installed) = runtime.installed_flex_block() {
@@ -87,37 +94,17 @@ pub(crate) fn serialize_anchored_deviation_runtime(runtime: &DeviationRuntime) -
             });
         }
     }
-    SavedCompiledFlexBlock {
+    Ok(SavedCompiledFlexBlock {
         kernel: ANCHORED_DEVIATION_KERNEL.to_string(),
         breakpoints: runtime.breakpoints().to_vec(),
         basis_dim: runtime.basis_dim(),
-        span_c0: runtime
-            .span_c0()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        span_c1: runtime
-            .span_c1()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        span_c2: runtime
-            .span_c2()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        span_c3: runtime
-            .span_c3()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
+        span_c0,
+        span_c1,
+        span_c2,
+        span_c3,
         anchor_correction,
         anchor_components,
-    }
+    })
 }
 
 /// Source-specific metadata that the CLI and FFI populate differently but that
@@ -634,8 +621,10 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.link = Some(base_link);
     payload.resolved_termspec = Some(resolved_marginalspec);
     payload.resolved_slopespecs = vec![resolved_slopespec];
-    payload.score_warp_runtime = score_warp_runtime.map(serialize_anchored_deviation_runtime);
-    payload.link_deviation_runtime = link_dev_runtime.map(serialize_anchored_deviation_runtime);
+    payload.score_warp_runtime =
+        score_warp_runtime.map(serialize_anchored_deviation_runtime).transpose()?;
+    payload.link_deviation_runtime =
+        link_dev_runtime.map(serialize_anchored_deviation_runtime).transpose()?;
     payload.residual_repair = residual_repair;
     source.apply_to(&mut payload);
     Ok(payload)
@@ -972,10 +961,12 @@ pub fn assemble_survival_marginal_slope_payload(
     }
     payload.score_warp_runtime = inputs
         .score_warp_runtime
-        .map(serialize_anchored_deviation_runtime);
+        .map(serialize_anchored_deviation_runtime)
+        .transpose()?;
     payload.link_deviation_runtime = inputs
         .link_dev_runtime
-        .map(serialize_anchored_deviation_runtime);
+        .map(serialize_anchored_deviation_runtime)
+        .transpose()?;
     payload.survival_marginal_slope_score_covariance = Some(
         inputs
             .score_covariance
