@@ -54,6 +54,7 @@ impl Fixture {
             mode: inverse.dot(&self.response),
             gram: self.gram.clone(),
             response: self.response.clone(),
+            criterion_gram: None,
         };
         let outer = OuterOptimum {
             specs: &self.specs,
@@ -340,8 +341,12 @@ fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
     let reported = posterior.covariance(&ambient).expect("the reported covariance");
     let geometry =
         FitGeometry { constrained_posterior: Some(posterior), ..free(&array![[2.0]]) };
-    let likelihood =
-        LikelihoodQuadratic { mode, gram: array![[2.0]], response: array![2.0 * center] };
+    let likelihood = LikelihoodQuadratic {
+        mode,
+        gram: array![[2.0]],
+        response: array![2.0 * center],
+        criterion_gram: None,
+    };
     let psi_scores = array![[1.0]];
     let outer = OuterOptimum {
         specs: &[],
@@ -427,7 +432,7 @@ fn constrained_ridge(center: f64, strength: f64) -> SmoothingCorrected {
         gradient: &Array1::zeros(0),
         excluded: &[],
     };
-    let likelihood = LikelihoodQuadratic { mode, gram, response };
+    let likelihood = LikelihoodQuadratic { mode, gram, response, criterion_gram: None };
     smoothing_corrected(&geometry, &reported, likelihood, &outer)
         .expect("well formed")
         .expect("a proper posterior is corrected")
