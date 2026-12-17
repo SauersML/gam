@@ -176,7 +176,6 @@ pub(crate) fn build_custom_family_inner_assembly<'dp>(
         // describe different criteria at every Firth-active mode.
         firth: firth_value.map(ExactJeffreysTerm::value_only),
         nullspace_dim: None,
-        barrier_config: None,
         ext_coords,
         // Display boundary (gam#2689): `InnerAssembly` is a gam-solve struct
         // whose hyper-pair callbacks are declared over `Result<_, String>`, so
@@ -198,212 +197,6 @@ pub(crate) fn build_custom_family_inner_assembly<'dp>(
     };
 
     Ok((evaluator, ext_dim, joint_log_lambdas))
-}
-
-pub(crate) struct FirstOrderTraceSkipOperator {
-    pub(crate) inner: Arc<dyn HessianFactorization>,
-    pub(crate) remaining_first_order_traces: AtomicUsize,
-}
-
-impl FirstOrderTraceSkipOperator {
-    pub(crate) fn new(inner: Arc<dyn HessianFactorization>, skip_count: usize) -> Self {
-        Self {
-            inner,
-            remaining_first_order_traces: AtomicUsize::new(skip_count),
-        }
-    }
-
-    pub(crate) fn first_order_skip_active(&self) -> bool {
-        self.remaining_first_order_traces.load(Ordering::Acquire) > 0
-    }
-
-    pub(crate) fn consume_first_order_trace(&self) -> bool {
-        let mut current = self.remaining_first_order_traces.load(Ordering::Acquire);
-        while current > 0 {
-            match self.remaining_first_order_traces.compare_exchange(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
-        false
-    }
-}
-
-impl HessianFactorization for FirstOrderTraceSkipOperator {
-    fn logdet(&self) -> f64 {
-        self.inner.logdet()
-    }
-
-    /// The inner backend's: `logdet` is the inner backend's, so its forward
-    /// error is too (#3321).
-    fn logdet_forward_error(&self) -> Option<f64> {
-        self.inner.logdet_forward_error()
-    }
-
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        self.inner.trace_hinv_product(a)
-    }
-
-    fn as_exact_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        if self.first_order_skip_active() {
-            None
-        } else {
-            self.inner.as_exact_dense_spectral()
-        }
-    }
-
-    /// Always the inner backend's: the skip list serves traces, and the span is what the
-    /// forwarded `solve` divides by (gam#2765).
-    fn inverted_span(&self) -> Option<gam_solve::estimate::reml::reml_outer_engine::InvertedSpan> {
-        self.inner.inverted_span()
-    }
-
-    /// Always the inner backend's, skip list or not (gam#979).
-    ///
-    /// This wrapper exists to serve a precomputed list of FIRST-ORDER TRACES,
-    /// and `as_exact_dense_spectral` above is gated because the eigenbasis
-    /// batch route computes traces and would walk straight past that list. A
-    /// dense stationarity curvature computes no trace and cannot bypass
-    /// anything: its one consumer is `try_tangent_projected_evaluate`, which
-    /// needs `Z' M Z` for the mode response at an ACTIVE-CONSTRAINT iterate.
-    ///
-    /// Refusing it there does not fall back to something slower — it refuses
-    /// the whole trial point as infeasible. On the large-scale CTN
-    /// preprocessor the cone constraints are active at nearly every trial
-    /// point, so the outer κ search burned entire BFGS restarts on probes
-    /// declined for a capability the backend underneath this wrapper has.
-    fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
-        self.inner.assemble_h_dense_for_tangent_projection()
-    }
-
-    fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        self.inner.trace_hinv_operator(op)
-    }
-
-    fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        self.inner.solve(rhs)
-    }
-
-    fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        self.inner.solve_multi(rhs)
-    }
-
-    fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        self.inner.trace_hinv_product_cross(a, b)
-    }
-
-    fn trace_hinv_matrix_operator_cross(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner.trace_hinv_matrix_operator_cross(matrix, op)
-    }
-
-    fn trace_hinv_operator_cross(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner.trace_hinv_operator_cross(left, right)
-    }
-
-    fn trace_logdet_gradient(&self, a: &Array2<f64>) -> f64 {
-        if self.consume_first_order_trace() {
-            0.0
-        } else {
-            self.inner.trace_logdet_gradient(a)
-        }
-    }
-
-    fn xt_logdet_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
-        self.inner.xt_logdet_kernel_x_diagonal(x)
-    }
-
-    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        if self.consume_first_order_trace() {
-            0.0
-        } else {
-            self.inner.trace_logdet_operator(op)
-        }
-    }
-
-    fn trace_logdet_h_k(
-        &self,
-        a_k: &Array2<f64>,
-        third_deriv_correction: Option<&Array2<f64>>,
-    ) -> f64 {
-        if self.consume_first_order_trace() {
-            0.0
-        } else {
-            self.inner.trace_logdet_h_k(a_k, third_deriv_correction)
-        }
-    }
-
-    fn trace_logdet_block_local(
-        &self,
-        block: &Array2<f64>,
-        scale: f64,
-        start: usize,
-        end: usize,
-    ) -> f64 {
-        if self.consume_first_order_trace() {
-            0.0
-        } else {
-            self.inner
-                .trace_logdet_block_local(block, scale, start, end)
-        }
-    }
-
-    fn trace_logdet_hessian_cross(&self, h_i: &Array2<f64>, h_j: &Array2<f64>) -> f64 {
-        self.inner.trace_logdet_hessian_cross(h_i, h_j)
-    }
-
-    fn trace_logdet_hessian_cross_matrix_operator(
-        &self,
-        h_i: &Array2<f64>,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner
-            .trace_logdet_hessian_cross_matrix_operator(h_i, h_j)
-    }
-
-    fn trace_logdet_hessian_cross_operator(
-        &self,
-        h_i: &dyn HyperOperator,
-        h_j: &dyn HyperOperator,
-    ) -> f64 {
-        self.inner.trace_logdet_hessian_cross_operator(h_i, h_j)
-    }
-
-    fn active_rank(&self) -> usize {
-        self.inner.active_rank()
-    }
-
-    fn dim(&self) -> usize {
-        self.inner.dim()
-    }
-
-    fn is_dense(&self) -> bool {
-        self.inner.is_dense()
-    }
-
-    fn logdet_traces_match_hinv_kernel(&self) -> bool {
-        self.inner.logdet_traces_match_hinv_kernel()
-    }
-
-    fn as_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        if self.first_order_skip_active() {
-            None
-        } else {
-            self.inner.as_dense_spectral()
-        }
-    }
 }
 
 /// Build an `InnerSolution` from joint Hessian data and call the unified evaluator.
@@ -431,7 +224,6 @@ pub(crate) fn unified_joint_cost_gradient(
     deriv_provider: Box<dyn HessianDerivativeProvider + '_>,
     eval_mode: EvalMode,
     ext_bundle: Option<ExtCoordBundle>,
-    first_order_trace_skip: Option<Array1<f64>>,
     // Gated Tier-B Jeffreys value `Φ(β̂)`, folded into the LAML cost
     // (`cost −= Φ`) so the outer criterion matches the Φ-augmented inner
     // objective (gam#979). `None` when the term is unavailable/gated to zero.
@@ -447,16 +239,6 @@ pub(crate) fn unified_joint_cost_gradient(
     ),
     CustomFamilyError,
 > {
-    let trace_skip = first_order_trace_skip
-        .as_ref()
-        .map(|v| v.len() as i64)
-        .unwrap_or(-1);
-    let hessian_op: Arc<dyn HessianFactorization> = match first_order_trace_skip.as_ref() {
-        Some(trace_values) if !trace_values.is_empty() => Arc::new(
-            FirstOrderTraceSkipOperator::new(hessian_op, trace_values.len()),
-        ),
-        _ => hessian_op,
-    };
     let (evaluator, ext_dim, joint_log_lambdas) = build_custom_family_inner_assembly(
         inner,
         specs,
@@ -492,21 +274,8 @@ pub(crate) fn unified_joint_cost_gradient(
     let rho_slice = rho_with_joint
         .as_slice()
         .ok_or_else(|| "outer rho vector must be contiguous".to_string())?;
-    let first_order_trace_correction = first_order_trace_skip.map(|trace_values| {
-        // Append zero corrections for the joint coords so the correction vector
-        // aligns with the extended penalty-coordinate / rho length.
-        let mut gradient_correction = trace_values.mapv(|trace| 0.5 * trace);
-        if n_joint > 0 {
-            let mut extended = Array1::<f64>::zeros(gradient_correction.len() + n_joint);
-            extended
-                .slice_mut(ndarray::s![..gradient_correction.len()])
-                .assign(&gradient_correction);
-            gradient_correction = extended;
-        }
-        (0.0, gradient_correction, None)
-    });
     let mut result = evaluator
-        .evaluate(rho_slice, eval_mode, first_order_trace_correction)
+        .evaluate(rho_slice, eval_mode, None)
         .map_err(|error| unified_evaluation_error(error, eval_mode, "evaluation"))?;
 
     let cost = result.cost;
@@ -521,7 +290,7 @@ pub(crate) fn unified_joint_cost_gradient(
         .gradient_for_mode(eval_mode, rho.len() + n_joint + ext_dim)
         .map_err(|reason| CustomFamilyError::TrialPointRefused { reason })?;
     log::trace!(
-        "[UNIFIED-GRAD] mode={eval_mode:?} present={gradient_present} trace_skip={trace_skip} \
+        "[UNIFIED-GRAD] mode={eval_mode:?} present={gradient_present} \
          |g|={:.6e} len={} n_joint={n_joint} rho_len={} ext={ext_dim}",
         gradient.iter().map(|g| g * g).sum::<f64>().sqrt(),
         gradient.len(),
@@ -694,11 +463,10 @@ pub(crate) fn unified_joint_efs_eval(
 /// Same-matrix assembled-operator reuse for the custom-family outer driver.
 ///
 /// The outer Hessian operator the cost-side `hop.logdet()` and the gradient
-/// traces consume is `BlockCoupledOperator::from_joint_hessian_with_mode(J, mode)`
-/// for the assembled, symmetrized `J = H_unpen + S_λ + S_joint + scale·H_Φ`. Its
-/// expensive part is the dense factorization and the spectral caches built
-/// lazily inside `BlockCoupledOperator` the first time a logdet/trace method is
-/// touched. BFGS issues a `Value` eval immediately followed by a
+/// traces consume is `factor_joint_hessian(J, mode)` for the assembled,
+/// symmetrized `J = H_unpen + S_λ + S_joint + scale·H_Φ`. Its expensive part is
+/// the dense factorization and the spectral caches built lazily inside it the
+/// first time a logdet/trace method is touched. BFGS issues a `Value` eval immediately followed by a
 /// `ValueAndGradient` eval at the SAME ρ (and the line search re-probes ρ), so
 /// without reuse the same operator is refactorized 2–4× per fit.
 ///
@@ -765,7 +533,7 @@ fn assembled_operator_cache() -> &'static Mutex<AssembledOperatorCache> {
 
 /// The outer Hessian operator for the assembled, symmetrized joint matrix `J`:
 /// the cached operator when an earlier evaluation built one from exactly this
-/// `(J, mode)`, a fresh `BlockCoupledOperator` otherwise. See
+/// `(J, mode)`, a fresh factorization otherwise. See
 /// [`AssembledOperatorCache`].
 pub(crate) fn assembled_joint_operator(
     matrix: Array2<f64>,
@@ -779,11 +547,7 @@ pub(crate) fn assembled_joint_operator(
         log::trace!("[OUTER hessian-route] reusing cached assembled operator (same matrix)");
         return Ok(cached);
     }
-    let operator: Arc<dyn HessianFactorization> = Arc::new(
-        BlockCoupledOperator::from_joint_hessian_with_mode(&matrix, mode).map_err(|e| {
-            CustomFamilyError::trial_point(format!("BlockCoupledOperator from joint Hessian: {e}"))
-        })?,
-    );
+    let operator = factor_joint_hessian(&matrix, mode).map_err(CustomFamilyError::trial_point)?;
     if let Ok(mut cache) = assembled_operator_cache().lock() {
         cache.insert(AssembledOperatorEntry {
             mode,
@@ -891,8 +655,6 @@ pub(crate) fn joint_outer_evaluate(
     // row kernels (gam#2922), paired with the owned closures above.
     owned_second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
     ext_bundle: Option<ExtCoordBundle>,
-    first_order_trace_skip: Option<Array1<f64>>,
-    batched_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
     // Universal under-identification robustness (always armed when the family can
     // expose an exact joint Hessian). The
     // outer REML logdet AND its trace derivatives must run on the same
@@ -1154,7 +916,6 @@ pub(crate) fn joint_outer_evaluate(
                 compute_d2h: owned_d2h,
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: owned_second_correction_traces,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
                 stationarity_motion,
             })
         } else {
@@ -1163,7 +924,6 @@ pub(crate) fn joint_outer_evaluate(
                 compute_dh_many,
                 compute_d2h,
                 compute_d2h_many,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
                 stationarity_motion,
             })
         };
@@ -1254,17 +1014,17 @@ pub(crate) fn joint_outer_evaluate(
         if let Some(hphi) = jeffreys_for_operator {
             j_for_traces.scaled_add(rho_curvature_scale, hphi);
         }
-        // gam#1395/#1854: `BlockCoupledOperator::from_joint_hessian_with_mode`
-        // eigendecomposes via `eigh(Side::Lower)`, which reads ONLY the lower
-        // triangle and assumes the input is already symmetric. The assembled
-        // `H_unpen + S_λ + scale·H_Φ` is symmetric in exact arithmetic, but
-        // reduction-order f.p. noise desyncs mirror entries — and on the
-        // multinomial Firth/Jeffreys path the divided-difference `H_Φ` (plus
-        // its second-order completion) carries an `O(1e10)` curvature scale in
-        // the near-separation regime, so that asymmetry is large enough that
-        // reading the raw lower triangle yields a materially different spectrum
-        // (and logdet) than the symmetrized matrix. Symmetrize so the operator
-        // realizes the penalized joint Hessian its logdet is meant to price.
+        // gam#1395/#1854: `factor_joint_hessian` eigendecomposes via
+        // `eigh(Side::Lower)`, which reads ONLY the lower triangle and assumes the
+        // input is already symmetric. The assembled `H_unpen + S_λ + scale·H_Φ` is
+        // symmetric in exact arithmetic, but reduction-order f.p. noise desyncs
+        // mirror entries — and on the multinomial Firth/Jeffreys path the
+        // divided-difference `H_Φ` (plus its second-order completion) carries an
+        // `O(1e10)` curvature scale in the near-separation regime, so that
+        // asymmetry is large enough that reading the raw lower triangle yields a
+        // materially different spectrum (and logdet) than the symmetrized matrix.
+        // Symmetrize so the operator realizes the penalized joint Hessian its
+        // logdet is meant to price.
         symmetrize_dense_in_place(&mut j_for_traces);
         assembled_joint_operator(j_for_traces, pseudo_logdet_mode)
     };
@@ -1376,7 +1136,6 @@ pub(crate) fn joint_outer_evaluate(
             .as_ref()
             .map(|bundle| bundle.coords.len())
             .unwrap_or(0);
-    let has_penalty_subspace_trace = penalty_subspace_trace.is_some();
     // A projected criterion that yields no kernel keeps rank zero (#2765).
     let criterion_rank = projected_criterion.then(|| {
         penalty_subspace_trace
@@ -1384,21 +1143,6 @@ pub(crate) fn joint_outer_evaluate(
             .map_or(0, |kernel| kernel.h_proj_inverse.nrows())
     });
 
-    // Option C: when the caller already has the batched first-order
-    // logdet traces, let the unified VGH path keep all mode-response,
-    // second-order, and Hessian work, but short-circuit only the
-    // soon-discarded first-order trace calls. The projected-subspace
-    // trace path is left untouched because the Hessian shares that
-    // kernel and it is not routed through HessianFactorization trace methods.
-    // Bind the gating flag before `penalty_subspace_trace` is consumed by
-    // the call below so the trace-skip choice does not depend on a moved
-    // value (was: `if penalty_subspace_trace.is_none()` evaluated AFTER
-    // the trace had already been forwarded to `unified_joint_cost_gradient`).
-    let first_order_trace_skip = if penalty_subspace_trace.is_none() {
-        first_order_trace_skip
-    } else {
-        None
-    };
     // The ψ coordinates' fixed-β inner-gradient scores `g_j = ∂_{ψ_j} ∇_β F`,
     // read BEFORE the bundle is rescaled by `rho_curvature_scale`: the
     // unified evaluator sees `c·g_j` against `c·H`, while the reported
@@ -1448,17 +1192,6 @@ pub(crate) fn joint_outer_evaluate(
             provider_box,
             eval_mode,
             ext_bundle.map(|bundle| bundle.scaled(rho_curvature_scale)),
-            // Option C: when the caller already has the batched first-order
-            // logdet traces, let the unified VGH path keep all mode-response,
-            // second-order, and Hessian work, but short-circuit only the
-            // soon-discarded first-order trace calls. The projected-subspace
-            // trace path is left untouched because the Hessian shares that
-            // kernel and it is not routed through HessianFactorization trace methods.
-            if has_penalty_subspace_trace {
-                None
-            } else {
-                first_order_trace_skip
-            },
             robust_jeffreys_phi,
         )?;
     if !objective.is_finite() {
@@ -1490,35 +1223,21 @@ pub(crate) fn joint_outer_evaluate(
             ),
         });
     }
-    match &outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => {
-            if hessian.iter().any(|value| !value.is_finite()) {
-                return Err(CustomFamilyError::NumericalFailure {
-                    reason: "joint outer evaluation produced a non-finite Hessian".to_string(),
-                });
-            }
-            if hessian.nrows() != expected_theta_dim || hessian.ncols() != expected_theta_dim {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "joint outer evaluation returned Hessian shape {}x{}, expected {}x{}",
-                        hessian.nrows(),
-                        hessian.ncols(),
-                        expected_theta_dim,
-                        expected_theta_dim
-                    ),
-                });
-            }
+    if let gam_problem::HessianValue::Dense(hessian) = &outer_hessian {
+        if hessian.iter().any(|value| !value.is_finite()) {
+            return Err(CustomFamilyError::NumericalFailure {
+                reason: "joint outer evaluation produced a non-finite Hessian".to_string(),
+            });
         }
-        gam_problem::HessianValue::Operator(op) => {
-            if op.dim() != expected_theta_dim {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "joint outer evaluation returned operator Hessian dim {}, expected {}",
-                    op.dim(),
-                    expected_theta_dim
-                )));
-            }
+        if hessian.dim() != (expected_theta_dim, expected_theta_dim) {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "joint outer evaluation returned Hessian shape {:?}, expected {expected_theta_dim} \
+                     coordinates",
+                    hessian.dim()
+                ),
+            });
         }
-        gam_problem::HessianValue::Unavailable => {}
     }
 
     let warm = ConstrainedWarmStart {
@@ -1564,7 +1283,6 @@ pub(crate) fn joint_outer_evaluate_efs(
     hessian_logdet_correction: f64,
     include_logdet_h: bool,
     include_logdet_s: bool,
-    project_hessian_logdet: bool,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
@@ -1602,7 +1320,6 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_d2h: owned_d2h,
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: None,
-                family_outer_hessian_operator: None,
                 stationarity_motion: None,
             })
         } else {
@@ -1611,7 +1328,6 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_dh_many,
                 compute_d2h,
                 compute_d2h_many,
-                family_outer_hessian_operator: None,
                 stationarity_motion: None,
             })
         };
@@ -1662,16 +1378,13 @@ pub(crate) fn joint_outer_evaluate_efs(
         if let Some(joint) = scaled_joint_penalty.as_ref() {
             j_for_traces += joint;
         }
-        Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(&j_for_traces, pseudo_logdet_mode)
-                .map_err(|e| CustomFamilyError::trial_point(format!("BlockCoupledOperator from joint Hessian: {e}")))?,
-        )
+        factor_joint_hessian(&j_for_traces, pseudo_logdet_mode)
+            .map_err(CustomFamilyError::trial_point)?
     };
 
     // One object, as above (#2765): the corrected value rides on the kernel that
     // differentiates it.
-    let penalty_subspace_trace = if project_hessian_logdet
-        && include_logdet_h
+    let penalty_subspace_trace = if include_logdet_h
         && include_logdet_s
         && pseudo_logdet_mode == PseudoLogdetMode::Smooth
     {
@@ -1824,7 +1537,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                 hessian_logdet_correction,
                 include_logdet_h,
                 include_logdet_s,
-                family.use_projected_penalty_logdet(),
                 options,
                 rho_prior.clone(),
                 family.pseudo_logdet_mode(),
@@ -2092,7 +1804,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                 0.0,
                 include_logdet_h,
                 include_logdet_s,
-                family.use_projected_penalty_logdet(),
                 options,
                 rho_prior.clone(),
                 family.pseudo_logdet_mode(),
@@ -2688,42 +2399,6 @@ impl InnerObjectiveState {
         }
     }
 
-    /// Whether the solve held a direction. Its mode is no start for another run.
-    pub(crate) fn holds_a_direction(&self) -> bool {
-        self.held.is_some()
-    }
-
-    /// Round-trip form for the on-disk warm-start record. A persisted mode is
-    /// only reusable if the state it was solved at travels with it, so both
-    /// smoothing halves are serialized rather than re-derived from the record's
-    /// ρ (which carries no block/joint split).
-    ///
-    /// `τ` is deliberately NOT part of this pair: it reaches the persisted
-    /// record through the cache KEY
-    /// (`persistent_custom_family_key`), so a record that loads at all was
-    /// written by a family with the identical strength, and `from_parts` takes
-    /// that strength from the loading family. Serializing it as well would give
-    /// the same fact two homes that could disagree.
-    pub(crate) fn to_parts(&self) -> (Vec<Vec<f64>>, Vec<f64>) {
-        (
-            self.block.iter().map(|b| b.to_vec()).collect(),
-            self.joint.clone(),
-        )
-    }
-
-    pub(crate) fn from_parts<F: CustomFamily + ?Sized>(
-        family: &F,
-        block: Vec<Vec<f64>>,
-        joint: Vec<f64>,
-    ) -> Self {
-        Self {
-            block: block.into_iter().map(Array1::from_vec).collect(),
-            joint,
-            held: None,
-            jeffreys_strength: family.joint_jeffreys_term_strength(),
-        }
-    }
-
     /// The augmentation strength this state was recorded at. Read by the reuse
     /// gate's own diagnostics so a refusal can say WHICH half of the state
     /// differed.
@@ -2881,76 +2556,10 @@ pub(crate) struct CachedInnerMode {
 }
 
 #[cfg(test)]
-mod first_order_trace_skip_tests {
-    use super::{Arc, DenseSpectralOperator, FirstOrderTraceSkipOperator, HessianFactorization};
-    use ndarray::array;
-
-    /// gam#979: the trace-skip wrapper must not refuse a capability its inner
-    /// backend has. `assemble_h_dense_for_tangent_projection` has one
-    /// consumer — the active-constraint mode response — and its refusal is not
-    /// a slow path but a REFUSED TRIAL POINT, which is what made the CTN
-    /// preprocessor's outer search spend whole restarts on infeasible probes.
-    ///
-    /// The skip list itself still has to work, and `as_exact_dense_spectral`
-    /// still has to be gated: that route batches traces in the eigenbasis and
-    /// would walk past the list this wrapper is serving.
-    #[test]
-    fn the_trace_skip_still_hands_back_the_dense_stationarity_curvature_979() {
-        let hessian = array![[4.0, 1.0], [1.0, 3.0]];
-        let inner: Arc<dyn HessianFactorization> =
-            Arc::new(DenseSpectralOperator::from_symmetric(&hessian).expect("SPD fixture"));
-        let want = inner
-            .assemble_h_dense_for_tangent_projection()
-            .expect("the inner backend assembles its own stationarity curvature");
-        // `DenseSpectralOperator` reconstructs `H` from its eigendecomposition,
-        // so the round trip is exact only to accumulation order.
-        for row in 0..hessian.nrows() {
-            for column in 0..hessian.ncols() {
-                let (got, expected) = (want[[row, column]], hessian[[row, column]]);
-                assert!(
-                    (got - expected).abs() <= 1.0e-12 * expected.abs().max(1.0),
-                    "the fixture's own curvature is what comes back: [{row}, {column}] \
-                     = {got:.17e} against {expected:.17e}"
-                );
-            }
-        }
-
-        let skipping = FirstOrderTraceSkipOperator::new(Arc::clone(&inner), 2);
-        assert!(
-            skipping.first_order_skip_active(),
-            "the fixture must start with the skip list live, or the gate below is vacuous"
-        );
-        let got = skipping
-            .assemble_h_dense_for_tangent_projection()
-            .expect("a live skip list must not refuse the inner backend's curvature");
-        assert_eq!(got, want);
-
-        assert!(
-            skipping.as_exact_dense_spectral().is_none(),
-            "the eigenbasis batch route stays closed while the skip list is live"
-        );
-        assert!(skipping.consume_first_order_trace());
-        assert!(skipping.consume_first_order_trace());
-        assert!(!skipping.consume_first_order_trace());
-        assert!(!skipping.first_order_skip_active());
-        assert!(
-            skipping.as_exact_dense_spectral().is_some(),
-            "with the list exhausted the eigenbasis route reopens"
-        );
-        assert_eq!(
-            skipping
-                .assemble_h_dense_for_tangent_projection()
-                .expect("still available once the list is exhausted"),
-            want
-        );
-    }
-}
-
-#[cfg(test)]
 mod assembled_operator_cache_tests {
     use super::{
-        AssembledOperatorCache, AssembledOperatorEntry, BlockCoupledOperator, HessianFactorization,
-        PseudoLogdetMode, assembled_joint_operator,
+        AssembledOperatorCache, AssembledOperatorEntry, PseudoLogdetMode,
+        assembled_joint_operator, factor_joint_hessian,
     };
     use ndarray::array;
     use std::sync::Arc;
@@ -2973,7 +2582,7 @@ mod assembled_operator_cache_tests {
             let second = assembled_joint_operator(coupled.clone(), mode).expect("coupled");
             let again = assembled_joint_operator(uncoupled.clone(), mode).expect("uncoupled again");
             let fresh = |matrix| {
-                BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode)
+                factor_joint_hessian(matrix, mode)
                     .expect("fresh build")
                     .logdet()
             };
@@ -2992,13 +2601,8 @@ mod assembled_operator_cache_tests {
     #[test]
     fn the_cache_key_is_the_exact_matrix_and_mode_3641() {
         let matrix = array![[3.0, 0.5], [0.5, 1.0]];
-        let operator: Arc<dyn HessianFactorization> = Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(
-                &matrix,
-                PseudoLogdetMode::HardPseudo,
-            )
-            .expect("build"),
-        );
+        let operator =
+            factor_joint_hessian(&matrix, PseudoLogdetMode::HardPseudo).expect("build");
         let mut cache = AssembledOperatorCache {
             entries: Vec::with_capacity(AssembledOperatorCache::CAPACITY),
         };
@@ -3017,13 +2621,8 @@ mod assembled_operator_cache_tests {
         perturbed[[1, 0]] = f64::from_bits(perturbed[[1, 0]].to_bits() + 1);
         assert!(cache.get(&perturbed, PseudoLogdetMode::HardPseudo).is_none());
         let mut signed_zero = array![[3.0, 0.0], [0.0, 1.0]];
-        let zero_operator: Arc<dyn HessianFactorization> = Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(
-                &signed_zero,
-                PseudoLogdetMode::HardPseudo,
-            )
-            .expect("build"),
-        );
+        let zero_operator =
+            factor_joint_hessian(&signed_zero, PseudoLogdetMode::HardPseudo).expect("build");
         cache.insert(AssembledOperatorEntry {
             mode: PseudoLogdetMode::HardPseudo,
             matrix: signed_zero.clone(),

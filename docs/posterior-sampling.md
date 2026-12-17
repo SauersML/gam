@@ -35,8 +35,8 @@ draws.mean                                         # draws x rows, response scal
 posterior.plot_trace()
 ```
 
-`posterior.predict` works for ordinary models. For survival, marginal-slope and
-learned-link models use `model.predict`.
+`posterior.predict` works for every model but a survival model, whose curves and
+their bands come from `model.predict`.
 
 ## Simulated responses
 

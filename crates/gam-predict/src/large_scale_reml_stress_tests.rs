@@ -31,8 +31,8 @@ use gam_models::fit_orchestration::drivers::{
     fit_term_collection_forspec, fit_term_collectionwith_spatial_length_scale_optimization,
 };
 use crate::{
-    InferenceCovarianceMode, IntervalReference, PosteriorMeanOptions, PredictInput,
-    PredictPosteriorMeanResult, PredictableModel, StandardPredictor,
+    BandRequest, InferenceCovarianceMode, IntervalReference, PosteriorPrediction, RowTerms,
+    predict_gam_posterior,
 };
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use faer::Side;
@@ -258,7 +258,6 @@ fn duchon_aniso_pc_spec(name: &str, pc_dim: usize, k_centers: usize) -> TermColl
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -373,35 +372,21 @@ fn gaussian_identity_posterior(
     fit: &UnifiedFitResult,
     offset: ArrayView1<'_, f64>,
     confidence_level: Option<f64>,
-) -> PredictPosteriorMeanResult {
-    let predictor = StandardPredictor {
-        beta: fit.beta.clone(),
-        family: gaussian_identity_likelihood(),
-        link_kind: None,
-        covariance: fit.covariance_conditional.clone(),
-        link_wiggle: None,
-    };
-    let input = PredictInput {
-        design: design.to_owned().into(),
-        offset: offset.to_owned(),
-        design_noise: None,
-        offset_noise: None,
-        auxiliary_scalar: None,
-        auxiliary_matrix: None,
-    };
-    predictor
-        .predict_posterior_mean(
-            &input,
-            fit,
-            &PosteriorMeanOptions {
-                confidence_level,
-                covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-                include_observation_interval: false,
-                extrapolation_variance: None,
-                observation_prior_weights: None,
-            },
-        )
-        .expect("production Gaussian posterior prediction")
+) -> PosteriorPrediction {
+    let bands = confidence_level.map(|level| BandRequest {
+        level,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
+    });
+    predict_gam_posterior(
+        design.to_owned(),
+        offset,
+        &gaussian_identity_likelihood(),
+        fit,
+        bands.as_ref(),
+        RowTerms::default(),
+    )
+    .expect("production Gaussian posterior prediction")
 }
 
 fn gaussian_identity_posterior_mean_interval(
@@ -410,19 +395,8 @@ fn gaussian_identity_posterior_mean_interval(
     offset: ArrayView1<'_, f64>,
 ) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
     let prediction = gaussian_identity_posterior(design, fit, offset, Some(NOMINAL_COVERAGE));
-    assert_eq!(
-        prediction.uncertainty_covariance_source,
-        Some(InferenceCovarianceMode::SmoothingCorrected)
-    );
-    (
-        prediction.mean,
-        prediction
-            .mean_lower
-            .expect("posterior credible lower bound"),
-        prediction
-            .mean_upper
-            .expect("posterior credible upper bound"),
-    )
+    let band = prediction.credible.expect("a credible band");
+    (prediction.mean, band.lower, band.upper)
 }
 
 // ─── Main stress test ───────────────────────────────────────────────────

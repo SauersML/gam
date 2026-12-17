@@ -16,6 +16,9 @@ name = "gam_pyffi"
 # were silently never exercised by CI.
 crate-type = ["cdylib", "rlib"]
 
+[lints]
+workspace = true
+
 [dependencies]
 gam = { path = "../.." }
 gam-build-identity = { path = "../gam-build-identity" }

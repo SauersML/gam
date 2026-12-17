@@ -476,8 +476,9 @@ pub(crate) fn resolvability_domain_from_design(
     design: &DesignMatrix,
     penalties: &[CanonicalPenalty],
 ) -> Result<(Array1<f64>, Array1<f64>), String> {
-    resolvability_domain_and_limit_faces_from_design(weights, design, penalties)
-        .map(|domain| (domain.lower, domain.upper))
+    let curvature = PenaltyRangeGrams::from_design(weights, design, penalties)?;
+    let domain = resolvability_domain_and_limit_faces(Some(&curvature), penalties);
+    Ok((domain.lower, domain.upper))
 }
 
 /// The #2812 resolvability domain with the kind of each of its faces (#2954).
@@ -626,34 +627,85 @@ fn range_grams(
         .collect())
 }
 
-pub(crate) fn resolvability_domain_and_limit_faces_from_design(
-    weights: ArrayView1<'_, f64>,
-    design: &DesignMatrix,
-    penalties: &[CanonicalPenalty],
-) -> Result<ResolvabilityDomain, String> {
-    let n = design.nrows();
-    let p = design.ncols();
-    if weights.len() != n {
-        return Err(format!(
-            "ρ-domain Gram: {} weights for a design with {n} rows",
-            weights.len()
-        ));
-    }
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for penalty in penalties {
-        let range = &penalty.col_range;
-        if range.start < range.end && range.end <= p && !ranges.contains(range) {
-            ranges.push(range.clone());
+/// The data curvature `X_rᵀWX_r` on each distinct column range `r` the
+/// penalties sit on. The λ search reads both its domain and its start from this
+/// one object, so the rows are walked once for the two.
+pub(crate) struct PenaltyRangeGrams {
+    ranges: Vec<std::ops::Range<usize>>,
+    grams: Vec<RangeGram>,
+}
+
+impl PenaltyRangeGrams {
+    fn distinct_ranges(penalties: &[CanonicalPenalty], p: usize) -> Vec<std::ops::Range<usize>> {
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for penalty in penalties {
+            let range = &penalty.col_range;
+            if range.start < range.end && range.end <= p && !ranges.contains(range) {
+                ranges.push(range.clone());
+            }
         }
+        ranges
     }
-    let grams = range_grams(weights, design, &ranges)?;
+
+    /// One pass over the rows of `design` at row weights `weights`.
+    pub(crate) fn from_design(
+        weights: ArrayView1<'_, f64>,
+        design: &DesignMatrix,
+        penalties: &[CanonicalPenalty],
+    ) -> Result<Self, String> {
+        if weights.len() != design.nrows() {
+            return Err(format!(
+                "ρ-domain Gram: {} weights for a design with {} rows",
+                weights.len(),
+                design.nrows()
+            ));
+        }
+        let ranges = Self::distinct_ranges(penalties, design.ncols());
+        let grams = range_grams(weights, design, &ranges)?;
+        Ok(Self { ranges, grams })
+    }
+
+    /// The same blocks read from a `XᵀWX` the caller already holds.
+    pub(crate) fn from_gram(gram: &Array2<f64>, penalties: &[CanonicalPenalty]) -> Self {
+        let ranges = Self::distinct_ranges(penalties, gram.nrows());
+        let grams = ranges
+            .iter()
+            .map(|range| {
+                let block = gram.slice(s![range.clone(), range.clone()]);
+                match exact_diagonal(&block) {
+                    Some(diagonal) => RangeGram::Diagonal(diagonal),
+                    None => RangeGram::Dense(block.to_owned()),
+                }
+            })
+            .collect();
+        Self { ranges, grams }
+    }
+
+    fn get(&self, range: &std::ops::Range<usize>) -> Option<&RangeGram> {
+        let index = self.ranges.iter().position(|held| held == range)?;
+        self.grams.get(index)
+    }
+
+    /// `diag(X_rᵀWX_r)`, or `None` for a range no penalty sits on.
+    pub(crate) fn diagonal(&self, range: &std::ops::Range<usize>) -> Option<Array1<f64>> {
+        self.get(range).map(|gram| match gram {
+            RangeGram::Dense(gram) => gram.diag().to_owned(),
+            RangeGram::Diagonal(diagonal) => diagonal.clone(),
+        })
+    }
+}
+
+pub(crate) fn resolvability_domain_and_limit_faces(
+    curvature: Option<&PenaltyRangeGrams>,
+    penalties: &[CanonicalPenalty],
+) -> ResolvabilityDomain {
     let (box_lo, box_hi) = coordinate_domain(None, None);
     let mut lower = Array1::<f64>::from_elem(penalties.len(), box_lo);
     let mut upper = Array1::<f64>::from_elem(penalties.len(), box_hi);
     let mut lower_is_limit = vec![false; penalties.len()];
     let mut upper_is_limit = vec![false; penalties.len()];
     for (k, penalty) in penalties.iter().enumerate() {
-        let Some(index) = ranges.iter().position(|range| *range == penalty.col_range) else {
+        let Some(gram) = curvature.and_then(|held| held.get(&penalty.col_range)) else {
             continue;
         };
         let companions = shared_columns_companions(
@@ -665,7 +717,7 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             penalty.local.dim(),
         );
         let resolvability =
-            shared_columns_resolvability(&grams[index], &penalty.local, companions.as_ref());
+            shared_columns_resolvability(gram, &penalty.local, companions.as_ref());
         if let Some(interval) = resolvability.interval {
             let (lo, hi) = coordinate_domain(Some(interval), None);
             lower[k] = lo;
@@ -673,7 +725,7 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             // λ → ∞ is the null-space fit whatever the data. λ → 0 is a limit
             // only where the unpenalized fit exists: the term's own data must
             // identify its penalized range.
-            let columns = grams[index].dim();
+            let columns = gram.dim();
             let identified = resolvability
                 .own_gammas
                 .as_deref()
@@ -682,12 +734,12 @@ pub(crate) fn resolvability_domain_and_limit_faces_from_design(
             upper_is_limit[k] = hi == interval.1;
         }
     }
-    Ok(ResolvabilityDomain {
+    ResolvabilityDomain {
         lower,
         upper,
         lower_is_limit,
         upper_is_limit,
-    })
+    }
 }
 
 #[cfg(test)]

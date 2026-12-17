@@ -1077,17 +1077,16 @@ pub fn blockwise_fit_from_parts(
     if let Some(corrected) = smoothing_corrected.as_ref() {
         require_standard_errors("corrected covariance V_c", &corrected.covariance)?;
     }
-    let (correction, first_order, corrected_cov) = match smoothing_corrected {
+    let (correction, smoothing_correction_first_order, corrected_cov) = match smoothing_corrected
+    {
         Some(corrected) => (
             Some((corrected.correction, corrected.method)),
-            Some((corrected.first_order, corrected.method_first_order)),
+            corrected.first_order,
             Some(corrected.covariance),
         ),
         None => (None, None, None),
     };
     let (smoothing_correction, smoothing_correction_method) = correction.unzip();
-    let (smoothing_correction_first_order, smoothing_correction_method_first_order) =
-        first_order.unzip();
     // The likelihood curvature `H − S(λ)` beside `H`, so the smooth score test
     // can read the score's covariance off the fit as it does on the standard
     // lane. It is stored in `H`'s own frame. Under a gauge `β = Tθ + a` that
@@ -1106,13 +1105,11 @@ pub fn blockwise_fit_from_parts(
         penalty_block_trace: penalty_trace,
         edf_rank_bound: rank_bound,
         edf_total,
-        smoothing_correction_first_order,
-        smoothing_correction_method_first_order,
         smoothing_correction,
         smoothing_correction_method,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: geom.penalized_hessian.clone(),
-        reparam_qs: None,
         dispersion: gam_solve::model_types::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -1120,7 +1117,6 @@ pub fn blockwise_fit_from_parts(
         coefficient_influence: None,
         weighted_gram,
         identified_subspace: None,
-        working_residual: None,
     });
 
     gam_solve::model_types::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
@@ -1693,17 +1689,10 @@ impl CustomOuterState {
         specs: &[ParameterBlockSpec],
         beta: &Array1<f64>,
     ) -> Result<gam_solve::rho_optimizer::SeedOutcome, EstimationError> {
-        // A seed β whose length disagrees with this fit's per-block
-        // coefficient widths is NOT an error: the outer warm-start cache
-        // looks up a *row-relaxed* prefix (`cache_seed_key`), so two folds
-        // of the same model share an ρ-dim and transfer ρ, but their
-        // realized basis ranks — hence the flattened inner β length — are
-        // row-population dependent and legitimately differ across folds
-        // (the LOSO p=37-vs-p=85 case). Cross-length β transfer is the job
-        // of the gauge-projected `FitArtifact` channel, which re-expresses
-        // the parent's raw β into this fold's reduced subspace. Here we
-        // simply decline the incompatible β and let the (already-installed)
-        // ρ seed stand — a ρ-only resume, never a full cold start.
+        // A seed β whose length disagrees with this fit's per-block coefficient
+        // widths is not an error: the realized basis ranks depend on the rows, so
+        // a prior fit's β may have another length. Decline it and let the
+        // already-installed ρ seed stand.
         let expected = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
         if beta.len() != expected {
             return Ok(gam_solve::rho_optimizer::SeedOutcome::Incompatible);
@@ -1875,10 +1864,6 @@ pub(crate) fn outer_eval_result_into_joint_hyper_owned_result(
     }
 }
 
-pub(crate) struct OwnedDenseHessianOperator {
-    pub(crate) matrix: Array2<f64>,
-}
-
 #[cfg(test)]
 mod test_support {
     use std::sync::Arc;
@@ -1920,13 +1905,8 @@ mod edf_trace_admission_2901_tests {
             design: DesignMatrix::from(Array2::<f64>::zeros((2, 2))),
             offset: Array1::zeros(2),
             penalties: vec![PenaltyMatrix::Dense(array![[4.0, 0.0], [0.0, 4.0]])],
-            nullspace_dims: vec![],
             initial_log_lambdas: array![0.0],
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         }];
         let lambdas = array![1.0];
         let (edf_total, _, _, penalty_trace, rank_bound) = custom_family_blockwise_edf(

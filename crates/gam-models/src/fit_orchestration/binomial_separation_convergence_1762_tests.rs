@@ -8,14 +8,10 @@
 //! majority of points, corrupting the outer REML curvature so every
 //! cost-stall escape failed. The reported symptom was ~117 s at n=3200 and a
 //! NON-CONVERGED status where mgcv finishes in ~0.08 s and converges.
-//!
-//! The top-level `gam` crate cannot build in this environment (a `build.rs`
-//! author tripwire), so the issue's `fit_from_formula` path is exercised here
-//! in `gam-models`, which builds standalone.
 
 #![cfg(test)]
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -55,7 +51,7 @@ fn assert_near_separation_converges(n: usize, slope: f64, seed: u64) {
     };
 
     let t0 = std::time::Instant::now();
-    let result = fit_from_formula("y ~ smooth(x)", &ds, &cfg)
+    let result = fit_from_formula("y ~ s(x)", &ds, &cfg)
         .expect("near-separated binomial fit must not error");
     let elapsed = t0.elapsed();
 

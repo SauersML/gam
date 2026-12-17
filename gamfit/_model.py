@@ -495,136 +495,6 @@ class Model:
         )
         return terms
 
-    def smooth_significance(self, data: Any) -> list[dict[str, Any]]:
-        """The likelihood-ratio test of each penalized smooth, from the training ``data``.
-
-        Each smooth is compared with a refit that holds it at zero and every other smoothing
-        parameter at its fitted value. There is one dict per smooth, in the order of the terms,
-        always with the same keys. It has one of
-
-        - ``p_value``;
-        - ``p_value_upper_bound``, when the p-value is too small to be told from zero;
-        - ``unavailable_reason``, a fixed label, with ``unavailable_message``. All other numbers
-          are then ``None``. A smooth with ``shape=`` has the reason ``"shape_constrained"``:
-          its null is the tip of a cone, where no reference law is calibrated.
-
-        The other keys are the parts of the test: the statistic ``statistic_lr`` and its
-        Bartlett-corrected form ``statistic_corrected`` (divided by ``bartlett_factor``), the null
-        law (``reference_*`` and its mean ``ref_df``), and the p-values before and after each
-        correction. The page "P-values" of the documentation explains them.
-        """
-        rows, _ = self._table(data)
-        terms: list[dict[str, Any]] = rust_module().smooth_significance(
-            self._prediction_model, rows
-        )
-        return terms
-
-    def basis_check(self, data: Any) -> list[dict[str, Any]]:
-        r"""Per-smooth basis-adequacy report: is each smooth's basis big enough?
-
-        A converged, ``certified`` fit says nothing about whether the basis it
-        was given can represent the function it was asked to model. Both a
-        smooth whose basis spans the truth and a smooth that cannot reach it
-        reach a stationary REML point, certify, and report a per-term EDF that
-        is some fraction of the term's column count. What separates them is
-        whether the **residuals still carry structure in that smooth's own
-        covariates**.
-
-        For each smooth term this returns
-
-        * ``basis_dim`` — the realized coefficient width :math:`k'`;
-        * ``nullspace_dim`` — the dimension of the term's **joint** penalty null
-          space, i.e. the directions no penalty on it touches at all, so
-          ``basis_dim − nullspace_dim`` is the penalizable capacity. It is ``0``
-          for every *double-penalized* smooth, which includes the whole radial
-          family;
-        * ``edf`` — the term's effective degrees of freedom, carried here beside
-          the two above because the three only mean anything together. A
-          ``d``-dimensional radial smooth carries an RKHS curvature penalty plus
-          a complementary trend ridge on its ``d + 1``-column polynomial block;
-          that block is only weakly penalized, so it carries most of the term's
-          EDF and makes ``edf`` read near-saturated on a fit whose problem is the
-          *span* of its basis rather than its rank. That reading is exactly what
-          ``p_value`` replaces;
-        * ``enrichment_dim`` / ``enrichment_rank`` — the width of the
-          higher-resolution alternative the residuals were tested against, and
-          how many of its directions survived projecting the fitted design out.
-          The rank is the test's reference degrees of freedom and a direct
-          measure of how much genuinely new resolution the alternative carried;
-        * ``statistic`` / ``p_value`` — the penalized score (Rao) lack-of-fit
-          test. Small ``p_value`` ⇒ there is signal in this smooth's covariates
-          that its realized basis cannot represent;
-        * ``provenance`` — ``"radial_enrichment"`` when a test ran, else the
-          NAME of the evidence that was missing (``"no_continuous_covariates"``,
-          ``"enrichment_budget_below_realized_width"``, ``"no_irls_row_state"``,
-          ``"design_gram_unavailable"``, ``"null_fit_unavailable"``,
-          ``"conditional_reference_unavailable"``, ...). ``p_value`` is present
-          exactly when a test ran, so "adequate" and "not measured" are never
-          confusable.
-
-        Method
-        ------
-        The alternative is a Duchon kernel at data-driven centers over the
-        term's standardized covariates, orthogonalized against the fitted design
-        in the fit's own IRLS weight metric. The statistic is
-        :math:`T = U^{\top} V^{-} U / \hat\varphi` with
-        :math:`U = \tilde Z^{\top} s` and :math:`V = \tilde Z^{\top} W \tilde Z`,
-        referred to :math:`\chi^2_r` (known dispersion) or, with the scale
-        estimated on :math:`\nu` residual degrees of freedom, as the
-        added-variable :math:`(T/r)(\nu - r)/(\nu - T)` to :math:`F(r, \nu - r)`.
-
-        For a canonical binomial (logit) or Poisson (log) fit that reference is
-        only first order, and at small ``n`` its error is not small (a
-        conservative test is as miscalibrated as an anti-conservative one).
-        There the score is instead evaluated at the unpenalized null MLE on the
-        test's rows and referred to its law CONDITIONAL on the sufficient
-        statistic :math:`X^{\top}(w \circ y)`, which removes the nuisance
-        :math:`\beta` exactly: the score's conditional mean and covariance are
-        corrected to :math:`O(1/n)` and its fourth cumulant matched by a scaled
-        :math:`c\,\chi^2_{r/c}`. Where that expansion leaves its range of
-        validity (high-leverage rows at an extreme fitted mean) the row reports
-        ``"conditional_reference_unavailable"`` rather than a number.
-
-        The projection is **orthogonal in the weight metric**, not the fit's
-        penalized :math:`H^{-1}`. That is deliberate and it is what the test
-        means: a penalized fit is biased, and its shrinkage bias lives entirely
-        inside the span of the fitted design, so projecting it out makes the
-        statistic blind to "λ is large" and sensitive only to structure the
-        design *cannot represent at all*. Asking whether a direction the basis
-        HAS is being over-shrunk is a smoothing-parameter question and this
-        report deliberately declines to answer it.
-
-        What it does not claim
-        ----------------------
-        :math:`\hat\lambda` is held at its fitted value and the alternative is
-        fixed, so the test is conditional on both — exactly as the
-        :meth:`summary` Wald column is conditional on :math:`\hat\lambda`. A
-        rejection says there is signal outside the term's column span; it does
-        not say how much of *your* estimand that signal moves. Refit with a
-        larger basis for the flagged term and compare.
-
-        Relationship to :attr:`Summary.basis_checks`
-        -------------------------------------------
-        :meth:`summary` reports what the FIT measured and persisted, with no
-        data and no work. This method **recomputes** it, which requires refitting
-        at the model's frozen spec first: the score is a function of converged
-        IRLS row state (weights, working response, linear predictor) that a saved
-        model does not carry. Use it for models saved before this check existed,
-        or to run the check against rows other than the training ones. It is as
-        expensive as a refit, exactly like :meth:`smooth_significance`.
-
-        Returns an empty list when the model has no smooth terms.
-
-        Examples
-        --------
-        >>> [(row["name"], row["p_value"]) for row in model.basis_check(train)]
-        [('duchon(pc1, ..., centers=24)', 9.0e-16)]
-        """
-        rows, _ = self._table(data)
-        raw = rust_module().basis_adequacy_json(self._prediction_model, rows)
-        payload = json.loads(raw)
-        return list(payload.get("basis_checks", []))
-
     def debiased_functional(
         self,
         data: Any,
@@ -697,9 +567,15 @@ class Model:
             deriv_var,
         )
 
-    def report(self, path: str | Path | None = None) -> str:
-        """Generate a standalone HTML report of the fitted model."""
-        html = rust_module().report_html(self._prediction_model)
+    def report(self, path: str | Path | None = None, *, data: Any = None) -> str:
+        """Standalone HTML report of the fitted model, as ``gam report`` writes it.
+
+        With labelled rows ``data`` (usually the training table) the report adds
+        residual diagnostics, leave-one-out influence, calibration, and the fitted
+        smooths. Returns the HTML, or the path it was written to.
+        """
+        table = None if data is None else self._table(data)[0]
+        html = rust_module().report_html(self._prediction_model, table)
         if path is None:
             return str(html)
         Path(path).write_text(html, encoding="utf-8")
@@ -729,11 +605,8 @@ class Model:
         """Materialize posterior-predictive replicate responses at ``data``.
 
         Each of the ``n_draws`` rows is a fresh synthetic response vector drawn
-        from the fitted predictive distribution. The saved model's canonical
-        generative capability supplies both its response-scale predictor and
-        observation law; this includes fitted
-        location/dispersion-scale or transformation-normal families without a
-        second Python family allowlist.
+        from the fitted predictive distribution, for every model class that has
+        one: ``gam generate`` draws from the same law.
         This is the *observation* replicate path (distinct from :meth:`sample`,
         which draws the *parameter* posterior) and is the engine for
         posterior-predictive checks, synthetic-data generation, and

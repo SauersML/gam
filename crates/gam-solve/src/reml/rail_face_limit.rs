@@ -147,6 +147,13 @@ impl RemlState<'_> {
                     .to_string(),
             });
         }
+        if self.block_correction_latched() {
+            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
+                reason: "the criterion carries the block quadrature correction, whose lambda -> \
+                         infinity limit and slope this closed form does not model"
+                    .to_string(),
+            });
+        }
         self.laml_rail_face_limit_via_limit_fit(&design, rho, face)
     }
 
@@ -346,13 +353,6 @@ impl RemlState<'_> {
                     "the lambda=infinity limit fit did not converge: {:?}",
                     limit_fit.status
                 ),
-            });
-        }
-        if limit_fit.derivatives_unsupported {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "this family does not expose the third-derivative curvature array the \
-                         LAML form's drift term needs"
-                    .to_string(),
             });
         }
         // Both honest labels are inside the form. `ObservedExact` is the
@@ -1554,6 +1554,9 @@ mod rail_face_limit_tests {
         let offset = Array1::<f64>::zeros(y.len());
         let config = binomial_config(false);
         let state = binomial_state(&y, &weights, &x, &offset, &config);
+        // The closed form is the limit of the Laplace criterion, which a search prices until
+        // it decides on the block correction at its optimum.
+        state.defer_block_correction_admission();
 
         let rho_0 = 9.0_f64;
         let rho = Array1::from(vec![rho_0]);
@@ -1733,6 +1736,23 @@ mod rail_face_limit_tests {
                 "the decline must name the armed Jeffreys term: {reason}"
             ),
             other => panic!("a Firth-armed criterion is outside the LAML form, got {other:?}"),
+        }
+
+        // The same binomial fit without Firth has a closed form until its
+        // criterion latches the block quadrature correction.
+        let config_q = binomial_config(false);
+        let state_q = binomial_state(&yb, &wb, &xb, &offset_b, &config_q);
+        let outcome = || state_q.rail_face_limit(&rho_b, &[0]).expect("a gate, not an error");
+        assert!(!matches!(outcome(), RailFaceLimitOutcome::OutsideClosedForm { .. }));
+        state_q
+            .block_correction_admission
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        match outcome() {
+            RailFaceLimitOutcome::OutsideClosedForm { reason } => assert!(
+                reason.contains("block quadrature"),
+                "the decline must name the correction: {reason}"
+            ),
+            other => panic!("a corrected criterion is outside the LAML form, got {other:?}"),
         }
     }
 

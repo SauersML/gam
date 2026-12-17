@@ -269,10 +269,6 @@ impl HessianDerivativeProvider for BorrowedJointDerivProvider<'_> {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.family_outer_hessian_operator.clone()
-    }
 }
 
 /// `C = M_stationarity − M_criterion` of a family with a
@@ -400,7 +396,6 @@ pub(crate) struct OwnedJointDerivProvider {
     /// The second-order corrections' logdet traces from the workspace's row
     /// kernels (gam#2922), for the drifts `compute_dh` and `compute_d2h` form.
     pub(crate) second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
-    pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
     /// The motion of [`StationarityRemainder`], where the drifts above are of a curvature that
     /// is not the inner objective's Hessian.
     pub(crate) stationarity_motion: Option<ModeResponseRhsCorrectionFn>,
@@ -560,24 +555,6 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        // Display boundary: `OuterHessianDerivativeKernel::Callback` (gam-solve)
-        // is declared over `Result<_, String>`, so the adapters render the typed
-        // error explicitly instead of leaning on a blanket `From` (gam#2689).
-        let first = Arc::clone(&self.compute_dh);
-        let second = Arc::clone(&self.compute_d2h);
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |v: &Array1<f64>| first(v).map_err(|error| error.to_string())),
-            second: Arc::new(move |v: &Array1<f64>, u: &Array1<f64>| {
-                second(v, u).map_err(|error| error.to_string())
-            }),
-        })
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.family_outer_hessian_operator.clone()
-    }
 }
 
 /// BATCHED Jeffreys-`H_Φ` mode-response drift over MANY directions at once.
@@ -694,9 +671,7 @@ impl JeffreysHphiDriftBatchFn {
 /// LAML gradient omitted `H_Φ`'s ρ-dependence (through β̂): the objective folds
 /// `H_Φ` into `½ log|H + S_λ + H_Φ|`, so its exact gradient
 ///   `½ tr[(H+S_λ+H_Φ)⁻¹ (∂_ρ S_λ + D_β H_L[v_k] + D_β H_Φ[v_k])]`
-/// MUST include the `D_β H_Φ[v_k]` term. It is the exact analogue of the Tier-A
-/// `FirthAwareGlmDerivatives` (`unified.rs`) `−D(Hφ)[B_k]` first-order term, and
-/// of `BarrierDerivativeProvider`'s additive-correction composition pattern.
+/// MUST include the `D_β H_Φ[v_k]` term.
 ///
 /// SIGN. The trait passes `v_k = H⁻¹(A_kβ̂)`; the mode response is `δβ = −v_k`.
 /// We negate before invoking the drift closure, so `corr = + D_β H_Φ[δβ]` is
@@ -1039,43 +1014,6 @@ impl HessianDerivativeProvider for JeffreysHphiAwareJointDerivatives<'_> {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        let OuterHessianDerivativeKernel::Callback { first, second } =
-            self.inner.outer_hessian_derivative_kernel()?
-        else {
-            return None;
-        };
-        let drift_first = self.drift.clone();
-        let drift_second = self.drift.clone();
-        let p = self.p;
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |direction| {
-                let inner = first(direction)?;
-                let mut drift = drift_first.criterion_first(std::slice::from_ref(direction))
-                    .map_err(|error| error.to_string())?;
-                if drift.len() != 1 {
-                    return Err("Jeffreys first callback batch length mismatch".to_string());
-                }
-                Ok(compose_drift(inner, drift.pop().flatten(), p))
-            }),
-            second: Arc::new(move |u, v| {
-                let inner = second(u, v)?;
-                let mut drift = drift_second.criterion_second(&[(u.clone(), v.clone())])
-                    .map_err(|error| error.to_string())?;
-                if drift.len() != 1 {
-                    return Err("Jeffreys second callback batch length mismatch".to_string());
-                }
-                Ok(compose_drift(inner, drift.pop(), p))
-            }),
-        })
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        // The family operator knows only its own curvature. The unified
-        // callback above composes the active Jeffreys term into the exact Hv.
-        None
-    }
 }
 
 /// Optional bundle of extended (ψ) hyperparameter coordinate data to attach
@@ -1105,12 +1043,9 @@ pub(crate) struct ExtCoordBundle {
         Box<dyn Fn(usize, usize) -> Result<HyperCoordPair, CustomFamilyError> + Send + Sync>,
     >,
     pub(crate) drift_fn: Option<FixedDriftDerivFn>,
-    /// Direction-contracted ψψ second-order hook (#740). When `Some`, the
-    /// outer-Hessian operator builder skips the `K²` per-pair ψψ assembly
-    /// (`ext_ext_fn`) and applies this once per matvec. `ext_ext_fn` is still
-    /// kept as the documented fallback for the dense `compute_outer_hessian`
-    /// path and for outer evaluations that do not build the matrix-free
-    /// operator.
+    /// Direction-contracted ψψ second-order hook (#740): one row pass per ψ axis
+    /// in place of `ext_ext_fn`'s pass per pair. `ext_ext_fn` answers where it
+    /// declines.
     pub(crate) contracted_psi_fn: Option<ContractedPsiSecondOrderFn>,
 }
 
@@ -1165,15 +1100,6 @@ pub(crate) fn scale_hypercoord(mut coord: HyperCoord, scale: f64) -> HyperCoord 
         return coord;
     }
     coord.g *= scale;
-    if let Some(firth_g) = coord.firth_g.as_mut() {
-        *firth_g *= scale;
-    }
-    if let Some(tk_eta_fixed) = coord.tk_eta_fixed.as_mut() {
-        *tk_eta_fixed *= scale;
-    }
-    if let Some(tk_x_fixed) = coord.tk_x_fixed.as_mut() {
-        *tk_x_fixed *= scale;
-    }
     coord.drift = scale_hypercoord_drift(coord.drift, scale);
     coord
 }
@@ -1623,7 +1549,6 @@ mod applied_second_corrections_tests {
             }),
             compute_d2h_many: None,
             second_correction_traces: None,
-            family_outer_hessian_operator: None,
             stationarity_motion: None,
         }
     }

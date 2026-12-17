@@ -8,18 +8,6 @@ pub enum LinalgError {
     )]
     HessianNotPositiveDefinite { min_eigenvalue: f64 },
 
-    /// A factorization lost rank exactly at one coordinate, with the pivot the
-    /// factorization read there. The caller decides whether the operator it
-    /// handed in carried a penalty (#4468).
-    #[error(
-        "The {context} factor is singular at coordinate {index}: its pivot is {pivot:.3e}."
-    )]
-    SingularFactorPivot {
-        context: &'static str,
-        index: usize,
-        pivot: f64,
-    },
-
     /// A pivot test failed on an operator the caller declares PENALIZED, so a
     /// heavier penalty can make the same factorization succeed (#4468).
     #[error(
@@ -57,15 +45,6 @@ mod tests {
     /// no producer computes (#4468).
     #[test]
     fn each_factorization_failure_names_what_failed() {
-        let pivot = LinalgError::SingularFactorPivot {
-            context: "sparse exact Cholesky",
-            index: 7,
-            pivot: 0.0,
-        };
-        let text = pivot.to_string();
-        assert!(text.contains("coordinate 7"), "{text}");
-        assert!(text.contains("sparse exact Cholesky"), "{text}");
-
         let penalized = LinalgError::PenalizedPivotUnresolvedAtRho {
             context: "sparse exact penalized Cholesky",
         };

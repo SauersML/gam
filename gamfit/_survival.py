@@ -50,10 +50,8 @@ class CompetingRisksPrediction:
     cumulative_hazard_upper: Any | None
     cif: Any
     cif_se: Any | None
-    # Under an interval request the cumulative incidence carries no band: its
-    # law depends on every cause's whole curve and no central interval is
-    # derived for it, so the Rust core publishes the reason instead.
-    cif_band_refusal: str | None
+    cif_lower: Any | None
+    cif_upper: Any | None
     overall_survival: Any
     overall_survival_se: Any | None
     overall_survival_lower: Any | None

@@ -15,6 +15,9 @@
 //! in `s/m`, with the moment expansion of `g⁻¹` about `m`
 //! (`1/m + s²/m³ + 3s⁴/m⁵ + …` for the inverse link). Every routine returns
 //! the value and its first three derivatives in `m`.
+//!
+//! Near the pole neither is the mean of a law on `η > 0`, whose mass is less than one
+//! there. [`crate::half_line_normal`] builds that law's moments from them.
 
 use std::f64::consts::{FRAC_2_SQRT_PI, FRAC_PI_2, SQRT_2};
 use std::sync::OnceLock;
@@ -37,15 +40,9 @@ const DAWSON_SERIES_MAX: f64 = 0.2;
 /// cancellation in `F' = 1 − 2xF` as `x` grows.
 const DAWSON_ASYMPTOTIC_MIN: f64 = 7.0;
 
-/// Dawson's integral `F(x) = e^{-x²} ∫₀ˣ e^{t²} dt` and its derivatives
-/// `[F, F', F'', F''']`.
-pub fn dawson_jet(x: f64) -> [f64; 4] {
-    dawson_jet_n::<4>(x)
-}
-
-/// Dawson's integral and its first `N − 1` derivatives, `N ≤ 5`. Below
-/// [`DAWSON_ASYMPTOTIC_MIN`] the derivatives follow from `F' = 1 − 2xF` and
-/// `F^{(j+1)} = −2j·F^{(j−1)} − 2x·F^{(j)}`.
+/// Dawson's integral `F(x) = e^{-x²} ∫₀ˣ e^{t²} dt` and its first `N − 1` derivatives,
+/// `N ≤ 5`. Below [`DAWSON_ASYMPTOTIC_MIN`] the derivatives follow from `F' = 1 − 2xF`
+/// and `F^{(j+1)} = −2j·F^{(j−1)} − 2x·F^{(j)}`.
 fn dawson_jet_n<const N: usize>(x: f64) -> [f64; N] {
     if x.is_nan() {
         return [f64::NAN; N];
@@ -177,7 +174,7 @@ fn reciprocal_moment_series<const N: usize>(m: f64, r: f64) -> [f64; N] {
 
 /// The principal-value mean `PV E[1/η]`, `η ~ N(m, s²)`, and its first three
 /// `m`-derivatives. At `s = 0` this is the plug-in `1/m` and its derivatives.
-pub fn principal_value_inverse_normal_jet(m: f64, s: f64) -> [f64; 4] {
+pub(crate) fn principal_value_inverse_normal_jet(m: f64, s: f64) -> [f64; 4] {
     principal_value_inverse_normal_jet_n::<4>(m, s)
 }
 
@@ -227,7 +224,7 @@ fn principal_value_inverse_normal_jet_n<const N: usize>(m: f64, s: f64) -> [f64;
 ///
 /// The branches all evaluate this one function:
 /// - `σ ≤ 0`: the principal value, through the series and Dawson branches of
-///   [`principal_value_inverse_normal_jet`] at `s = √−σ`;
+///   `principal_value_inverse_normal_jet` at `s = √−σ`;
 /// - `σ > 0` with `μ ≥ DAWSON_ASYMPTOTIC_MIN·√(2σ)`: the same series with the
 ///   alternating ratio `−σ/μ²`, where the log-normal-CDF form would cancel;
 /// - `σ > 0` otherwise: `J = √(2π/σ)·e^{z²/2}·Φ(z)` with `z = −μ/√σ`.
@@ -282,13 +279,13 @@ pub fn half_line_gaussian_log_jet(mu: f64, sigma: f64) -> Option<[f64; 5]> {
 /// Half-width, in standard deviations, of the window outside which the
 /// Gaussian kernel `e^{-v²/2}` is dropped: `e^{-L²/2} = ε²`, so even after the
 /// cubic Hermite weight the discarded tail is far below double precision.
-fn gaussian_window_half_width() -> f64 {
+pub(crate) fn gaussian_window_half_width() -> f64 {
     (-4.0 * f64::EPSILON.ln()).sqrt()
 }
 
 /// Gauss–Legendre rule for the window `v ∈ [−L, L]` when the singularity of
 /// `(m + s v)^{-1/2}` lies at least `L` beyond it.
-fn window_rule() -> &'static (Vec<f64>, Vec<f64>) {
+pub(crate) fn window_rule() -> &'static (Vec<f64>, Vec<f64>) {
     static RULE: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
     RULE.get_or_init(|| gauss_legendre(128))
 }
@@ -313,7 +310,7 @@ fn panel_rule() -> &'static (Vec<f64>, Vec<f64>) {
 ///   `x = s t²` gives `J = s^{-1/2} G(u)`, `G(u) = √(2/π) ∫₀^∞ e^{-(t²−u)²/2} dt`,
 ///   with a smooth integrand, and `G^{(j)}(u) = √(2/π) ∫₀^∞ He_j(v) e^{-v²/2} dt`
 ///   for `v = t² − u`. The `t` range is split at the peak `t = √u`.
-pub fn positive_part_inverse_sqrt_normal_jet(m: f64, s: f64) -> [f64; 4] {
+pub(crate) fn positive_part_inverse_sqrt_normal_jet(m: f64, s: f64) -> [f64; 4] {
     if s == 0.0 {
         if m < 0.0 {
             return [0.0; 4];
@@ -418,19 +415,19 @@ mod tests {
             (50.0, 0.010002001201201684),
         ];
         for (x, want) in reference {
-            assert_close(&format!("F({x})"), dawson_jet(x)[0], want, 4e-15);
-            assert_close(&format!("F(-{x})"), -dawson_jet(-x)[0], want, 4e-15);
+            assert_close(&format!("F({x})"), dawson_jet_n::<4>(x)[0], want, 4e-15);
+            assert_close(&format!("F(-{x})"), -dawson_jet_n::<4>(-x)[0], want, 4e-15);
         }
-        assert_eq!(dawson_jet(0.0)[0], 0.0);
-        assert_eq!(dawson_jet(0.0)[1], 1.0);
+        assert_eq!(dawson_jet_n::<4>(0.0)[0], 0.0);
+        assert_eq!(dawson_jet_n::<4>(0.0)[1], 1.0);
     }
 
     /// The branches meet continuously, derivatives included.
     #[test]
     fn dawson_branches_agree_at_their_boundaries() {
         for boundary in [DAWSON_SERIES_MAX, DAWSON_ASYMPTOTIC_MIN] {
-            let below = dawson_jet(boundary * (1.0 - 1e-15));
-            let above = dawson_jet(boundary);
+            let below = dawson_jet_n::<4>(boundary * (1.0 - 1e-15));
+            let above = dawson_jet_n::<4>(boundary);
             for j in 0..4 {
                 assert_close(&format!("F^({j}) at {boundary}"), below[j], above[j], 1e-10);
             }

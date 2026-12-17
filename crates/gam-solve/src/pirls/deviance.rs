@@ -544,8 +544,8 @@ fn beta_log_normalizer_from_log_shapes(log_a: f64, log_b: f64, log_phi: f64) -> 
 /// then measured its 1e-12 non-increase guard against that noise, refused
 /// steps that cut the gradient 500-fold, and every beta fit whose precision
 /// refresh reached a large φ was refused at assembly as
-/// `StalledAtValidMinimum` (measured on both `beta_regression_reml_nonfinite`
-/// fixtures at φ ≈ 2.8e5 and 1.5e5).
+/// `StalledAtValidMinimum` (measured at φ ≈ 2.8e5 and 1.5e5 on the two samples of
+/// `a_rising_proportion_is_not_two_separated_classes_499`).
 ///
 /// Writing `δ = a − a_s` (so `b − b_s = −δ`), `lnΓ(a) − lnΓ(a_s)` in Stirling
 /// form is `δ·ln a_s + (a − ½)·ln1p(δ/a_s) − δ + C(a) − C(a_s)`; the same for
@@ -780,15 +780,14 @@ pub fn deviance_eta_row_with_log_measure_scale(
     )
 }
 
-/// Whether the family's rows are defined only on `η > 0`. A row of zero prior
-/// weight is outside this rule: the oracle returns zeros for it before any domain
-/// check.
-pub fn linear_predictor_positive_domain(
+/// The `η` the family's rows are defined on. A row of zero prior weight is
+/// outside this rule: the oracle returns zeros for it before any domain check.
+pub fn linear_predictor_domain(
     likelihood: &GlmLikelihoodSpec,
     inverse_link: &InverseLink,
-) -> bool {
+) -> gam_problem::EtaFeasibility {
     EdmCell::classify(&likelihood.spec.response, inverse_link)
-        .is_some_and(|cell| cell.feasibility == gam_problem::EtaFeasibility::Positive)
+        .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
 /// [`deviance_eta_row_with_log_measure_scale`] on a row measure formed once.

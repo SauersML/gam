@@ -3343,7 +3343,6 @@ fn guard_sample(
     }
 }
 
-
 #[test]
 fn finite_cost_stall_refuses_to_certify_strict_saddle_incumbent_2357() {
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
@@ -5815,58 +5814,48 @@ fn active_set_search_box_never_redefines_the_model_kkt_face_2514() {
     );
 }
 
+/// The audit objective's exact slope, reported at every point whatever face the
+/// point sits on: which faces make it infeasible descent is the search's verdict.
+const RAIL_SLOPE: f64 = -4.0;
+
 #[derive(Clone, Copy, Debug)]
-struct ModelUpperMaskAuditCall {
+struct RailSlopeAuditCall {
     order: OuterEvalOrder,
     theta: f64,
-    active_model_upper: bool,
-    derivative: f64,
 }
 
 #[derive(Default)]
-struct ModelUpperMaskAudit {
-    calls: Vec<ModelUpperMaskAuditCall>,
+struct RailSlopeAudit {
+    calls: Vec<RailSlopeAuditCall>,
 }
 
-fn model_upper_mask_audit_cost(
-    state: &mut ModelUpperMaskAudit,
+fn rail_slope_audit_cost(
+    state: &mut RailSlopeAudit,
     theta: &Array1<f64>,
 ) -> Result<f64, EstimationError> {
-    // A value-only cost call carries no mask decision, so it must produce
+    // A value-only cost call carries no derivative, so it must produce
     // exactly the scalar the ordered evaluator's value-only lane produces and
     // record nothing. Routing through that lane (which returns before touching
     // `state.calls`) is what keeps the two from drifting apart.
-    Ok(model_upper_mask_audit_ordered_eval(state, theta, OuterEvalOrder::Value)?.cost)
+    Ok(rail_slope_audit_ordered_eval(state, theta, OuterEvalOrder::Value)?.cost)
 }
 
-fn model_upper_mask_audit_ordered_eval(
-    state: &mut ModelUpperMaskAudit,
+fn rail_slope_audit_ordered_eval(
+    state: &mut RailSlopeAudit,
     theta: &Array1<f64>,
     order: OuterEvalOrder,
 ) -> Result<OuterEval, EstimationError> {
-    let cost = -theta[0];
+    let cost = RAIL_SLOPE * theta[0];
     if order == OuterEvalOrder::Value {
         return Ok(OuterEval::value_only(cost, theta.len(), None));
     }
-    let active_model_upper =
-        crate::estimate::reml::reml_outer_engine::active_upper_rho_mask(
-            theta
-                .as_slice()
-                .expect("the one-coordinate audit point must be contiguous"),
-        )[0];
-    // Isolate the KKT-residual/IFT derivative channel controlled by the mask.
-    // The underlying analytic derivative is nonzero; only a genuine active
-    // MODEL upper face may freeze its mode response.
-    let derivative = if active_model_upper { 0.0 } else { -4.0 };
-    state.calls.push(ModelUpperMaskAuditCall {
+    state.calls.push(RailSlopeAuditCall {
         order,
         theta: theta[0],
-        active_model_upper,
-        derivative,
     });
     Ok(OuterEval {
         cost,
-        gradient: array![derivative],
+        gradient: array![RAIL_SLOPE],
         hessian: match order {
             OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
             OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => {
@@ -5877,26 +5866,15 @@ fn model_upper_mask_audit_ordered_eval(
     })
 }
 
-fn model_upper_mask_audit_eager_eval(
-    state: &mut ModelUpperMaskAudit,
+fn rail_slope_audit_eager_eval(
+    state: &mut RailSlopeAudit,
     theta: &Array1<f64>,
 ) -> Result<OuterEval, EstimationError> {
-    model_upper_mask_audit_ordered_eval(
+    rail_slope_audit_ordered_eval(
         state,
         theta,
         OuterEvalOrder::ValueGradientHessian,
     )
-}
-
-fn record_other_model_upper_bound(upper: f64) {
-    let other_model = OuterConfig {
-        model_domain_bounds: Some((array![-10.0], array![upper])),
-        ..OuterConfig::default()
-    };
-    let other_model_bounds = outer_model_domain_bounds_template(&other_model, 1);
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &other_model_bounds.1,
-    );
 }
 
 #[test]
@@ -5907,14 +5885,14 @@ fn lower_model_rail_singleton_search_preserves_derivative_in_screening_and_mint_
         .with_bounds(array![-5.0], array![5.0])
         .with_initial_rho(array![-5.0]);
     let mut objective = problem.build_objective_with_eval_order(
-        ModelUpperMaskAudit::default(),
-        model_upper_mask_audit_cost,
-        model_upper_mask_audit_eager_eval,
-        model_upper_mask_audit_ordered_eval,
-        None::<fn(&mut ModelUpperMaskAudit)>,
+        RailSlopeAudit::default(),
+        rail_slope_audit_cost,
+        rail_slope_audit_eager_eval,
+        rail_slope_audit_ordered_eval,
+        None::<fn(&mut RailSlopeAudit)>,
         None::<
             fn(
-                &mut ModelUpperMaskAudit,
+                &mut RailSlopeAudit,
                 &Array1<f64>,
             ) -> Result<EfsEval, EstimationError>,
         >,
@@ -5961,18 +5939,11 @@ fn lower_model_rail_singleton_search_preserves_derivative_in_screening_and_mint_
         objective.state.calls.iter().any(|call| {
             call.order == OuterEvalOrder::ValueAndGradient
                 && call.theta.to_bits() == (-5.0_f64).to_bits()
-                && !call.active_model_upper
-                && call.derivative.to_bits() == (-4.0_f64).to_bits()
         }),
-        "real candidate screening must retain the lower-rail inward derivative: {:?}",
+        "candidate screening must differentiate at the lower rail: {:?}",
         objective.state.calls,
     );
 
-    // Simulate unrelated model-domain state left on this worker thread. Mint
-    // owns its model and must reinstall upper=+5 before its derivative eval;
-    // if it merely inherits this legitimate prior model's upper=-5, the lower
-    // rail is again misclassified as an active upper face.
-    record_other_model_upper_bound(-5.0);
     let calls_before_mint = objective.state.calls.len();
     certify_outer_optimality_with_fidelity(
         &mut objective,
@@ -6002,30 +5973,27 @@ fn lower_model_rail_singleton_search_preserves_derivative_in_screening_and_mint_
         mint_calls.iter().any(|call| {
             call.order == OuterEvalOrder::ValueGradientHessian
                 && call.theta.to_bits() == (-5.0_f64).to_bits()
-                && !call.active_model_upper
-                && call.derivative.to_bits() == (-4.0_f64).to_bits()
         }),
-        "terminal mint must reinstall the current model upper face and retain \
-         the same inward derivative seen by screening: {mint_calls:?}",
+        "terminal mint must differentiate at the lower rail: {mint_calls:?}",
     );
 }
 
 #[test]
-fn model_upper_rail_masks_derivative_in_screening_and_mint_2514() {
+fn model_upper_rail_projects_the_true_slope_in_screening_and_mint_2514() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Dense)
         .with_bounds(array![-5.0], array![5.0])
         .with_initial_rho(array![5.0]);
     let mut objective = problem.build_objective_with_eval_order(
-        ModelUpperMaskAudit::default(),
-        model_upper_mask_audit_cost,
-        model_upper_mask_audit_eager_eval,
-        model_upper_mask_audit_ordered_eval,
-        None::<fn(&mut ModelUpperMaskAudit)>,
+        RailSlopeAudit::default(),
+        rail_slope_audit_cost,
+        rail_slope_audit_eager_eval,
+        rail_slope_audit_ordered_eval,
+        None::<fn(&mut RailSlopeAudit)>,
         None::<
             fn(
-                &mut ModelUpperMaskAudit,
+                &mut RailSlopeAudit,
                 &Array1<f64>,
             ) -> Result<EfsEval, EstimationError>,
         >,
@@ -6047,7 +6015,7 @@ fn model_upper_rail_masks_derivative_in_screening_and_mint_2514() {
     {
         PlanRunOutcome::Converged(result) => result,
         PlanRunOutcome::Exhausted(_) => {
-            panic!("a derivative frozen on the genuine model upper face must screen")
+            panic!("outward descent at the genuine model upper face must screen")
         }
         PlanRunOutcome::FirstOrderFallbackRequested(request) => {
             panic!(
@@ -6072,17 +6040,11 @@ fn model_upper_rail_masks_derivative_in_screening_and_mint_2514() {
         objective.state.calls.iter().any(|call| {
             call.order == OuterEvalOrder::ValueAndGradient
                 && call.theta.to_bits() == 5.0_f64.to_bits()
-                && call.active_model_upper
-                && call.derivative.to_bits() == 0.0_f64.to_bits()
         }),
-        "screening must still mask a derivative on the genuine model upper face: {:?}",
+        "candidate screening must differentiate at the upper rail: {:?}",
         objective.state.calls,
     );
 
-    // The inverse stale-state discriminator: a prior model with upper=+10
-    // would leave theta=+5 interior. Terminal mint must reinstall this model's
-    // upper=+5 and preserve the legitimate active-upper mask.
-    record_other_model_upper_bound(10.0);
     let calls_before_mint = objective.state.calls.len();
     let certificate = certify_outer_optimality_with_fidelity(
         &mut objective,
@@ -6091,22 +6053,17 @@ fn model_upper_rail_masks_derivative_in_screening_and_mint_2514() {
         &mut result,
         CertificationFidelity::Mint,
     )
-    .expect("terminal mint must retain the genuine model-upper mask");
+    .expect("terminal mint must project the slope off the model upper face");
     assert!(certificate.certifies());
-    assert_eq!(
-        certificate.stationarity.raw_norm().to_bits(),
-        0.0_f64.to_bits()
-    );
+    assert_eq!(certificate.stationarity.raw_norm(), RAIL_SLOPE.abs());
+    assert_eq!(certificate.stationarity.projected_norm(), 0.0);
     let mint_calls = &objective.state.calls[calls_before_mint..];
     assert!(
         mint_calls.iter().any(|call| {
             call.order == OuterEvalOrder::ValueGradientHessian
                 && call.theta.to_bits() == 5.0_f64.to_bits()
-                && call.active_model_upper
-                && call.derivative.to_bits() == 0.0_f64.to_bits()
         }),
-        "terminal mint must reinstall the current model upper face before its \
-         order-four derivative evaluation: {mint_calls:?}",
+        "terminal mint must differentiate at the upper rail: {mint_calls:?}",
     );
 }
 
@@ -6506,13 +6463,11 @@ fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
     // so the verdict cannot turn on how close the step happened to land.
     const OFFSET: f64 = 0.5;
     const SCALE: f64 = 1.0e6;
-    let (_d, session) = tmp_cache_session("nonconverged-arc-cache");
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Either)
         .with_initial_rho(array![5.0])
-        .with_max_iter(1)
-        .with_cache_session(Arc::clone(&session));
+        .with_max_iter(1);
     let mut obj = problem.build_objective(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(SCALE * (theta[0] - OFFSET).powi(4)),
@@ -6560,27 +6515,10 @@ mod run_plan_dominated_plateau_2953_tests;
 #[path = "run_plan_ladder_continuation_2980_tests.rs"]
 mod run_plan_ladder_continuation_2980_tests;
 
-fn tmp_cache_session(label: &str) -> (tempfile::TempDir, Arc<CacheSession>) {
-    let dir = tempfile::tempdir().expect("the test environment provides a writable temp dir");
-    let store = gam_runtime::warm_start::WarmStartStore::open(
-        dir.path().to_path_buf(),
-        gam_runtime::warm_start::StoreOptions {
-            size_budget_bytes: 1024 * 1024,
-            ttl: std::time::Duration::from_secs(60),
-        },
-    )
-    .expect("a fresh temp dir opens as an empty warm-start store");
-    let mut fp = gam_runtime::warm_start::Fingerprinter::new();
-    fp.absorb_str(b"outer-test", label);
-    let key = fp.finalize();
-    (dir, Arc::new(CacheSession::open(store, key)))
-}
-
-// The warm-start cache lane: checkpointing objective, iterate payload
-// round-trips, cached-beta binding/seeding, cache-entry classification, and
-// cached-rho resume. Split out for the source-file length budget.
-#[path = "run_plan_warm_start_cache_tests.rs"]
-mod run_plan_warm_start_cache_tests;
+// Warm starts: which start the prior mode and curvature bind to, and when they are
+// installed.
+#[path = "run_plan_warm_start_tests.rs"]
+mod run_plan_warm_start_tests;
 
 // #2334 terminal-coefficient-mode reset, and the #2357/#2155 interior and
 // railed strict-saddle escape. Split out for the source-file length budget.

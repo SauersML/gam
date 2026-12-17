@@ -68,8 +68,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.target.outputs.sha }}
-          # The root build.rs compares SPEC.md with the parent commit.
-          fetch-depth: 2
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Verify the commissioned tree
         shell: bash

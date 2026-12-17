@@ -43,6 +43,9 @@
 
 #![warn(missing_docs)]
 
+mod model;
+pub use model::Model;
+
 /// Joint latent event histories, reference populations, and forecasting.
 pub use gam_event_history as event_history;
 
@@ -80,15 +83,6 @@ pub fn init_parallelism() {
         gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
             crate::gpu::linalg_dispatch::CudaGemmDispatch,
         ));
-        // Register the deterministic block-local higher-order LAML corrector
-        // into its neutral problem-tier contract. It uses paired Gauss-Hermite
-        // rules, not sampled draws: its value, analytic rho derivative, and
-        // numerical error certificate are all deterministic functions of the fit.
-        drop(
-            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-            )),
-        );
     });
 }
 
@@ -119,10 +113,9 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 #[cfg(test)]
-mod hook_tests {
-    /// Without the hooks a fit has another criterion than the program's.
+mod gpu_dispatch_tests {
     #[test]
-    fn a_fit_registers_the_hooks() {
+    fn a_fit_registers_the_gpu_dispatch() {
         let rows = (0..20)
             .map(|i| csv::StringRecord::from(vec![i.to_string(), (i * i % 7).to_string()]))
             .collect();
@@ -131,7 +124,6 @@ mod hook_tests {
         let fit = crate::fit_from_formula("y ~ x", &data, &crate::FitConfig::default());
         assert!(fit.is_ok());
         assert!(gam_linalg::gpu_hook::gpu_dispatch().is_some());
-        assert!(gam_problem::laplace_sampler_contract::laplace_marginal_corrector().is_some());
     }
 }
 
@@ -146,7 +138,7 @@ pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.
 pub use gam_predict as predict;
 pub use gam_problem::types;
-pub use gam_runtime::{parallel, resource, warm_start};
+pub use gam_runtime::{parallel, resource};
 pub use gam_solve::{model_types, psis};
 /// Estimation: PIRLS, REML/LAML and the outer optimizer, plus the formula-level
 /// fit orchestration that sits above them.
@@ -166,14 +158,13 @@ pub use gam_data as data;
 pub use gam_data::{encode_recordswith_inferred_schema, load_csvwith_inferred_schema};
 pub use gam_linalg::{faer_ndarray, matrix, utils};
 pub use gam_problem::{
-    ErrorCategory, FailureCategory, InverseLink, SeparableCellMeasure, StandardLink,
+    ErrorCategory, FailureCategory, InverseLink, StandardLink,
     TerminalInnerModeEvidence, checked_exp_log_strength, checked_log_strength,
 };
 pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};
 pub use geometry::{
     CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
-    RiemannianManifold, RiemannianObjective, RiemannianTrustRegion, SpdManifold, SphereManifold,
-    StiefelManifold, TorusManifold,
+    RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
 };
 pub use inference::hmc_io as hmc;
 pub use inference::{generative, model_comparison, probability, quadrature, sample};
@@ -186,17 +177,11 @@ pub use terms::{basis, construction, term_builder};
 pub mod smooth {
     pub use crate::terms::smooth::*;
     pub use gam_models::fit_orchestration::drivers::{
-        CurvatureInference, FittedTermCollectionWithSpec, SmoothLrCorrection, SmoothLrPValue,
-        SmoothLrProfiledScale, SmoothLrReferenceDf, SmoothLrReferenceSource, SmoothLrSelection,
-        SmoothLrSelectionDecline, SmoothLrUnavailable, SmoothTermLrInference, SmoothTermLrReport,
-        SmoothTermLrUnavailable, SpatialLengthScaleOptimizationTiming,
+        CurvatureInference, FittedTermCollectionWithSpec, SpatialLengthScaleOptimizationTiming,
         build_term_collection_designs_and_freeze_joint, build_term_collection_designs_joint,
         curvature_inference_forspec, fit_term_collection_forspec,
-        fit_term_collection_with_coefficient_groups,
-        fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
-        fit_term_collection_with_penalty_block_gamma_priors,
-        fit_term_collectionwith_spatial_length_scale_optimization, get_constant_curvature_kappa,
-        smooth_term_lr_inference_forspec, smooth_term_lr_unavailable_forspec,
+        fit_term_collectionwith_spatial_length_scale_optimization,
+        get_constant_curvature_kappa,
     };
 }
 
@@ -207,6 +192,6 @@ pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
     FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
     StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
-    SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
-    materialize, residual_cascade_fast_path, residual_cascade_structural_signature, resolve_family,
+    SurvivalTransformationFitResult, WorkflowError, materialize, residual_cascade_fast_path,
+    residual_cascade_structural_signature, resolve_family,
 };

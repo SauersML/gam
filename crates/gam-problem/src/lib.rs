@@ -33,13 +33,11 @@ pub mod finite_validation;
 pub mod fisher_rao;
 pub mod gauge;
 pub mod identifiability_audit;
-pub mod indexed_response;
 pub mod jeffreys_arming;
 pub mod joint_penalty;
 mod linear_constraints;
 pub mod log_strength;
 pub mod model_spec;
-pub mod monotone_root_error;
 pub mod outer_subsample;
 pub mod penalty_coordinate;
 pub mod penalty_matrix;
@@ -50,11 +48,8 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
 pub mod saved_model;
-pub mod schedule;
-// JSON-representation contracts for numeric payloads: `serde_extended_real`
-// gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
-// OTHER non-finite float structurally, naming its path (#2601).
-pub mod serde_extended_real;
+// JSON has no non-finite float: `serde_finite` refuses each one structurally,
+// naming its path (#2601).
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
 #[cfg(test)]
@@ -84,7 +79,6 @@ pub use block_spec::{
     ParameterBlockState,
 };
 pub use constraint_set::{
-    ConstraintRowId,
     ConstraintSet,
     ContractFeasibleStep,
     ContractFeasibleStepError,
@@ -115,13 +109,6 @@ pub use dispersion_cov::{
 pub use estimation_error::{
     DominanceRefusalKind,
     EstimationError,
-    FixedLambdaCheckpoint,
-    FixedLambdaResidualKind,
-    FixedLambdaSolverStage,
-    FixedLambdaStallReason,
-    FixedLambdaStationarityEvidence,
-    NegbinRootDisplacementGap,
-    NegbinThetaRootDisplacement,
     StationarityRung,
     StationarityStandard,
 };
@@ -148,7 +135,6 @@ pub use identifiability_audit::{
     DroppedColumn,
     IdentifiabilityAudit,
 };
-pub use indexed_response::{IndexedResponseError, SeparableCellMeasure};
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
@@ -168,7 +154,6 @@ pub use log_strength::{
     validate_log_strength,
     validate_log_strengths,
 };
-pub use monotone_root_error::MonotoneRootError;
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };
@@ -194,7 +179,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     DeclaredHessianForm,
@@ -229,6 +213,37 @@ struct NonDowncastableHyperOperator;
 
 static NON_DOWNCASTABLE_HYPER_OPERATOR: NonDowncastableHyperOperator = NonDowncastableHyperOperator;
 
+/// `B · F` one column at a time, in parallel unless already inside a parallel region.
+pub fn mul_mat_by_columns<O: HyperOperator + ?Sized>(
+    operator: &O,
+    factor: &Array2<f64>,
+) -> Array2<f64> {
+    let p = factor.nrows();
+    let k = factor.ncols();
+    let mut out = Array2::<f64>::zeros((p, k));
+    if !gam_runtime::parallel::at_top_level() {
+        for col in 0..k {
+            let bv = out.column_mut(col);
+            operator.mul_vec_into(factor.column(col), bv);
+        }
+        return out;
+    }
+    let cols: Vec<Array1<f64>> = gam_runtime::parallel::fan_out(|| {
+        (0..k)
+            .into_par_iter()
+            .map(|col| {
+                let mut bv = Array1::<f64>::zeros(p);
+                operator.mul_vec_into(factor.column(col), bv.view_mut());
+                bv
+            })
+            .collect()
+    });
+    for (col, bv) in cols.into_iter().enumerate() {
+        out.column_mut(col).assign(&bv);
+    }
+    out
+}
+
 pub trait HyperOperator: Send + Sync {
     /// Operator dimension `p` such that `B · v` consumes a `p`-vector and
     /// produces a `p`-vector.
@@ -254,33 +269,9 @@ pub trait HyperOperator: Send + Sync {
         out.assign(&self.mul_vec_view(v));
     }
 
-    /// Compute B · F where F is (p × k). Default dispatches per-column in
-    /// parallel unless already inside a parallel region.
+    /// Compute B · F where F is (p × k).
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
-        let p = factor.nrows();
-        let k = factor.ncols();
-        let mut out = Array2::<f64>::zeros((p, k));
-        if !gam_runtime::parallel::at_top_level() {
-            for col in 0..k {
-                let bv = out.column_mut(col);
-                self.mul_vec_into(factor.column(col), bv);
-            }
-            return out;
-        }
-        let cols: Vec<Array1<f64>> = gam_runtime::parallel::fan_out(|| {
-            (0..k)
-                .into_par_iter()
-                .map(|col| {
-                    let mut bv = Array1::<f64>::zeros(p);
-                    self.mul_vec_into(factor.column(col), bv.view_mut());
-                    bv
-                })
-                .collect()
-        });
-        for (col, bv) in cols.into_iter().enumerate() {
-            out.column_mut(col).assign(&bv);
-        }
-        out
+        mul_mat_by_columns(self, factor)
     }
 
     /// Compute `trace(F^T B F)` for a `(p x k)` factor matrix `F`.
@@ -293,18 +284,6 @@ pub trait HyperOperator: Send + Sync {
             .sum()
     }
 
-    /// Optional stable identity for this operator's action `B`. When `Some`,
-    /// the default cached trace / projected-matrix paths memoize the `B · F`
-    /// product in the shared [`ProjectedFactorCache`] under a
-    /// `(design_id, factor)` key, so repeated projections of the same factor
-    /// against the same operator within one outer iteration build `B · F`
-    /// once. `None` (the default) disables that reuse: an operator with no
-    /// design factor stable across calls cannot key the cache without risking
-    /// a stale `B · F`, so it recomputes every time.
-    fn projection_design_id(&self) -> Option<usize> {
-        None
-    }
-
     fn trace_projected_factor_cached(
         &self,
         factor: &Array2<f64>,
@@ -314,18 +293,7 @@ pub trait HyperOperator: Send + Sync {
         // verify the cache object carries a positive-size allocation before
         // delegating to the exact path.
         assert!(std::mem::size_of_val(factor_cache) > 0);
-        match self.projection_design_id() {
-            Some(design_id) => {
-                let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-                let projected = factor_cache.get_or_insert_with(key, || self.mul_mat(factor));
-                factor
-                    .iter()
-                    .zip(projected.iter())
-                    .map(|(&f, &bf)| f * bf)
-                    .sum()
-            }
-            None => self.trace_projected_factor(factor),
-        }
+        self.trace_projected_factor(factor)
     }
 
     /// Compute the exact projected matrix `F^T B F`.
@@ -342,14 +310,7 @@ pub trait HyperOperator: Send + Sync {
         factor_cache: &ProjectedFactorCache,
     ) -> Array2<f64> {
         assert!(std::mem::size_of_val(factor_cache) > 0);
-        match self.projection_design_id() {
-            Some(design_id) => {
-                let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-                let projected = factor_cache.get_or_insert_with(key, || self.mul_mat(factor));
-                gam_linalg::faer_ndarray::fast_atb(factor, projected.as_ref())
-            }
-            None => self.projected_matrix(factor),
-        }
+        self.projected_matrix(factor)
     }
 
     /// Fill columns `[start, start + out.ncols())` of `B` into `out`.
@@ -393,11 +354,6 @@ pub trait HyperOperator: Send + Sync {
         let mut bv = Array1::<f64>::zeros(v.len());
         self.mul_vec_into(v, bv.view_mut());
         u.dot(&bv)
-    }
-
-    /// Whether `bilinear_view` is implemented as a direct scalar contraction.
-    fn has_fast_bilinear_view(&self) -> bool {
-        false
     }
 
     /// Full dense materialization.
@@ -869,9 +825,6 @@ pub struct HyperCoord {
     pub ld_s: f64,
     pub b_depends_on_beta: bool,
     pub is_penalty_like: bool,
-    pub firth_g: Option<Array1<f64>>,
-    pub tk_eta_fixed: Option<Array1<f64>>,
-    pub tk_x_fixed: Option<Array2<f64>>,
 }
 
 #[derive(Clone)]

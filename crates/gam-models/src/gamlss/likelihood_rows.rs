@@ -180,17 +180,6 @@ impl<const K: usize, F: ChannelRowFamily<K>> WiggleHessianWorkspace<K, F> {
 impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
     for WiggleHessianWorkspace<K, F>
 {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     /// A family that answers its joint gradient analytically never builds the
     /// working sets that would carry the score of the certified mode to the
     /// constrained posterior, so the workspace hands it over (#2474).

@@ -49,7 +49,6 @@ fn run_well(
     fallback: FallbackPolicy,
     label: &str,
 ) -> (Result<OuterResult, EstimationError>, Vec<(OuterEvalOrder, f64)>) {
-    let (_cache_dir, session) = tmp_cache_session(label);
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Dense)
@@ -58,8 +57,7 @@ fn run_well(
         .with_bounds(array![-6.0], array![6.0])
         .with_initial_rho(array![START])
         .with_problem_size(N_OBS, 1)
-        .with_max_iter(max_iter)
-        .with_cache_session(session);
+        .with_max_iter(max_iter);
     let log: EvaluationLog = Arc::new(Mutex::new(Vec::new()));
     let eval = |rho: &Array1<f64>, order: OuterEvalOrder| OuterEval {
         cost: well_value(rho[0]),

@@ -2164,9 +2164,7 @@ mod row_covariance_cache_tests {
             initial_log_lambdas: Array1::zeros(1),
             initial_beta: Some(beta.clone()),
             gauge_priority: priority,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
+            ..ParameterBlockSpec::defaults()
         };
         let specs = vec![
             dense_block("marginal_surface", &family.marginal_design, &states[0].beta, 150),

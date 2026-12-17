@@ -48,6 +48,7 @@
 //! Truth values are printed for context; the pass criteria are the four
 //! identities above.
 
+use gam::data::EncodedDataset;
 use gam::generative::sampleobservation_seeded_replicates;
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -55,10 +56,9 @@ use gam::predict::input::build_predict_input_for_model;
 use gam::predict::input::{
     build_transformation_normal_observed_scores, build_transformation_normal_quantile_grid,
 };
-use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
 use gam::predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions, SavedGenerativeInput,
-    generative_spec_for_saved_model,
+    InferenceCovarianceMode, PredictOptions, generative_spec_for_saved_model, predict_table,
+    predict_transformation_normal,
 };
 use gam::probability::{normal_cdf, standard_normal_quantile};
 use gam::test_support::synthetic::SplitMixNormalRng;
@@ -74,6 +74,7 @@ const N: usize = 256;
 /// The fitted model plus what a caller needs to drive its replay paths.
 struct Fixture {
     model: FittedModel,
+    table: EncodedDataset,
     col_map: HashMap<String, usize>,
     y: Vec<f64>,
 }
@@ -107,7 +108,12 @@ fn fit_lognormal_ctn(unit: f64) -> Fixture {
         "the fixture must produce a transformation-normal model"
     );
     let col_map = dataset.column_map();
-    Fixture { model, col_map, y }
+    Fixture {
+        model,
+        table: dataset,
+        col_map,
+        y,
+    }
 }
 
 impl Fixture {
@@ -359,19 +365,12 @@ fn ctn_inverse_transform_draws_have_no_atoms_at_the_support_2600() {
     let n_rows = 64usize;
     let frame = fixture.frame(n_rows);
     let zero = Array1::<f64>::zeros(n_rows);
-    let spec = generative_spec_for_saved_model(
-        &fixture.model,
-        SavedGenerativeInput {
-            data: frame.view(),
-            col_map: &fixture.col_map,
-            training_headers: fixture.model.training_headers.as_ref(),
-            offset: &zero,
-            offset_noise: &zero,
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .expect("a saved CTN model exposes its inverse-transform sampler");
+    let rows = EncodedDataset {
+        values: frame.clone(),
+        ..fixture.table.clone()
+    };
+    let spec = generative_spec_for_saved_model(&fixture.model, &rows)
+        .expect("a saved CTN model exposes its inverse-transform sampler");
 
     let grid = build_transformation_normal_quantile_grid(
         &fixture.model,
@@ -449,37 +448,14 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
         false,
     )
     .expect("CTN predict input");
-    let predictor = fixture
-        .model
-        .predictor()
-        .expect("a saved CTN model exposes a predictor");
 
     let mut previous: Option<(f64, f64)> = None;
     for &level in &[0.95_f64, 0.9995, 0.999_999] {
-        let result = predictor
-            .predict_posterior_mean(
-                &input,
-                fixture
-                    .model
-                    .unified()
-                    .expect("a saved CTN model carries a unified fit"),
-                &PosteriorMeanOptions {
-                    confidence_level: Some(level),
-                    covariance_mode: InferenceCovarianceMode::Conditional,
-                    include_observation_interval: true,
-                    extrapolation_variance: None,
-                    observation_prior_weights: None,
-                },
-            )
-            .expect("posterior-mean prediction with an observation band");
-        let lower = result
-            .observation_lower
-            .as_ref()
-            .expect("CTN reports a response-scale observation band")[0];
-        let upper = result
-            .observation_upper
-            .as_ref()
-            .expect("CTN reports a response-scale observation band")[0];
+        let band = predict_transformation_normal(&input, Some(level))
+            .expect("a prediction with an observation band")
+            .observation
+            .expect("CTN reports a response-scale observation band");
+        let (lower, upper) = (band.lower[0], band.upper[0]);
         // The band limits are posterior-predictive quantiles, the plug-in quantiles at
         // the level `z·√(1 + s²)`, so the transform the production score path reports
         // sits at or past `±Φ⁻¹((1+level)/2)`: coefficient uncertainty only widens a
@@ -533,34 +509,23 @@ fn ctn_prediction_publishes_the_posterior_mean_and_the_observation_band() {
         false,
     )
     .expect("CTN predict input");
-    let predictor = fixture.model.predictor().expect("a CTN predictor");
-    let publish = |interval: Option<f64>, observation_interval: bool| {
-        resolve_prediction_request(
-            &*predictor,
-            &input,
-            fixture.model.unified().expect("a saved CTN fit"),
-            fixture.model.prediction_uses_posterior_mean(),
-            &PredictionRequest {
-                interval,
-                covariance_mode: InferenceCovarianceMode::Conditional,
-                observation_interval,
-                observation_prior_weights: None,
-                extrapolation_variance: None,
-            },
-        )
+    let table = EncodedDataset { values: fixture.frame(rows), ..fixture.table.clone() };
+    let publish = |level: Option<f64>, observation_interval: bool| {
+        let options = PredictOptions { level, observation_interval, ..PredictOptions::default() };
+        predict_table(&fixture.model, &table, &options)
     };
     let correction = input.auxiliary_scalar.as_ref().expect("the posterior-mean correction");
     assert!(correction.iter().all(|value| *value != 0.0), "nothing to tell apart: {correction}");
 
     let point = publish(None, false).expect("the point");
-    let mean = point.posterior_mean.expect("a posterior mean");
-    assert_eq!(point.mean_plugin, input.offset);
-    assert_eq!(mean, &input.offset + correction);
+    let mean = point.column("mean").expect("a posterior mean");
+    assert_eq!(point.column("mean_plugin"), input.offset.as_slice());
+    assert_eq!(Some(mean), (&input.offset + correction).as_slice());
 
     let band = publish(Some(0.95), true).expect("the point with its observation band");
-    assert_eq!(band.posterior_mean.as_ref(), Some(&mean), "an interval moved the point");
-    let lower = band.observation_lower.expect("a lower limit");
-    let upper = band.observation_upper.expect("an upper limit");
+    assert_eq!(band.column("mean"), Some(mean), "an interval moved the point");
+    let lower = band.column("observation_lower").expect("a lower limit");
+    let upper = band.column("observation_upper").expect("an upper limit");
     for row in 0..rows {
         assert!(
             lower[row].is_finite() && lower[row] < mean[row] && mean[row] < upper[row],
@@ -571,10 +536,9 @@ fn ctn_prediction_publishes_the_posterior_mean_and_the_observation_band() {
         );
     }
     assert!(upper.iter().all(|value| value.is_finite()));
-    assert_eq!(band.uncertainty_covariance_source, Some(InferenceCovarianceMode::Conditional));
+    assert_eq!(band.uncertainty_covariance, Some(InferenceCovarianceMode::Conditional));
     // The spread of the mean is not known. It is left out, not reported as zero.
-    assert!(band.posterior_mean_standard_error.is_none() && band.posterior_mean_lower.is_none());
-    assert!(band.linear_predictor_standard_error.is_none());
+    assert!(band.column("std_error").is_none() && band.column("mean_lower").is_none());
 
     let refusal = publish(Some(0.95), false).err().expect("no band of the mean").to_string();
     assert!(refusal.contains("no interval for the mean"), "{refusal}");

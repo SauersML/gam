@@ -27,7 +27,7 @@ fn fit_of(
     let design = build_term_collection_design(data.values.view(), &result.resolvedspec)
         .expect("rebuild the design")
         .design;
-    println!(
+    eprintln!(
         "{formula}: EDF {:?}, {} outer iterations, lambdas {:?}",
         result.fit.edf_total(),
         result.fit.outer_iterations,
@@ -45,7 +45,7 @@ fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>
 /// The error of [`missed_share`] that the fit of `formula` makes.
 fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<f64, String> {
     let error = missed_share(&fitted(formula, headers, rows)?, rows);
-    println!("{formula}: relative error {error:.3e}");
+    eprintln!("{formula}: relative error {error:.3e}");
     Ok(error)
 }
 
@@ -101,9 +101,12 @@ fn a_response_without_noise_is_fitted() {
     ];
     let mut failures = Vec::new();
     for (formula, headers, rows) in cases {
+        // The criterion takes a residual below 1e-4 of the spread for exact. Only this Matérn smooth
+        // cannot follow its response so closely: its basis has no plane.
+        let limit = if formula == "y ~ matern(x, z)" { 3.0e-3 } else { 1.0e-4 };
         match relative_error(formula, headers, rows) {
-            Ok(error) if error < 0.05 => {}
-            Ok(error) => failures.push(format!("{formula}: relative error {error:.3e}")),
+            Ok(error) if error < limit => {}
+            Ok(error) => failures.push(format!("{formula}: relative error {error:.3e}, limit {limit:e}")),
             Err(refusal) => failures.push(format!("{formula}: {refusal}")),
         }
     }

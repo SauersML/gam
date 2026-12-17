@@ -969,7 +969,7 @@ pub fn row_kernel_gradient<const K: usize>(
 /// adjoint action adds into coordinate `j`, in absolute value, so cancellation
 /// inside a row does not hide its rounding. The gradient's reduction folds each
 /// `ARROW_ROW_CHUNK` tile sequentially, adding up to `K` products per row into a
-/// coordinate, and then combines the tile partials in tile order, so its sequential
+/// coordinate, and then combines the tile partials in a fixed tree, so its sequential
 /// depth is at most `K · min(rows, ARROW_ROW_CHUNK) + tiles`.
 pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),

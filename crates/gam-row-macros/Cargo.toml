@@ -19,5 +19,5 @@ syn = { version = "3.0.3", features = ["full"] }
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 gam-math = { path = "../gam-math" }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
