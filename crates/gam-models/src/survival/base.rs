@@ -187,6 +187,17 @@ pub struct PenaltyBlocks {
     pub blocks: Vec<PenaltyBlock>,
 }
 
+impl PenaltyBlock {
+    /// `S·b` for this block's part of `beta`, each entry summed in twice the precision.
+    ///
+    /// A strong penalty holds the curve near the null space of `S`. There the terms of `λSb` are
+    /// far larger than their sum. Rounded one by one, they moved the objective by more than the
+    /// last Newton steps lower it, so the solve refused those steps and ended short of its mode.
+    fn times(&self, beta: &Array1<f64>) -> Array1<f64> {
+        fast_av(&self.matrix.as_standard_layout(), &beta.slice(ndarray::s![self.range.clone()]))
+    }
+}
+
 impl PenaltyBlocks {
     pub fn new(blocks: Vec<PenaltyBlock>) -> Self {
         Self { blocks }
@@ -198,10 +209,8 @@ impl PenaltyBlocks {
             if block.lambda == 0.0 {
                 continue;
             }
-            let b = beta.slice(ndarray::s![block.range.clone()]);
-            let g = block.matrix.dot(&b);
             let mut dst = grad.slice_mut(ndarray::s![block.range.clone()]);
-            dst += &(block.lambda * g);
+            dst += &(block.lambda * block.times(beta));
         }
         grad
     }
@@ -219,7 +228,7 @@ impl PenaltyBlocks {
                 continue;
             }
             let b = beta.slice(ndarray::s![block.range.clone()]);
-            value += 0.5 * block.lambda * b.dot(&block.matrix.dot(&b));
+            value += 0.5 * block.lambda * b.dot(&block.times(beta));
         }
         value
     }
@@ -4786,6 +4795,38 @@ mod tests {
             monotonicity,
             spec,
         )
+    }
+
+    /// The penalty on second differences of an almost straight curve, against its exact value in
+    /// whole numbers.
+    #[test]
+    fn a_strong_penalty_on_an_almost_straight_curve_keeps_its_digits() {
+        let differences = Array2::from_shape_fn((6, 8), |(i, j)| match j.wrapping_sub(i) {
+            0 | 2 => 1.0,
+            1 => -2.0,
+            _ => 0.0,
+        });
+        let (strength, unit) = (1e8, 2.0_f64.powi(-52));
+        let third = (1_i128 << 50) / 3;
+        let bumps: [i128; 8] = [3, -5, 2, 7, -1, 4, -6, 5];
+        let whole: Vec<i128> = (0..).zip(bumps).map(|(j, bump)| j * third + (bump << 20)).collect();
+        let bends: Vec<i128> = whole.windows(3).map(|at| at[0] - 2 * at[1] + at[2]).collect();
+        let penalties = PenaltyBlocks::new(vec![PenaltyBlock {
+            matrix: differences.t().dot(&differences),
+            lambda: strength,
+            range: 0..8,
+            nullspace_dim: 2,
+        }]);
+        let beta: Array1<f64> = whole.iter().map(|&value| value as f64 * unit).collect();
+
+        let energy = 0.5 * strength * unit * unit * bends.iter().map(|bend| bend * bend).sum::<i128>() as f64;
+        let found = penalties.deviance(&beta);
+        assert!((found / energy - 1.0).abs() < 1e-6, "energy {found:e}, exactly {energy:e}");
+        for (j, found) in penalties.gradient(&beta).into_iter().enumerate() {
+            let exact: i128 = (0..6).map(|i| differences[[i, j]] as i128 * bends[i]).sum();
+            let exact = strength * unit * exact as f64;
+            assert!((found / exact - 1.0).abs() < 1e-12, "slope {j}: {found:e}, exactly {exact:e}");
+        }
     }
 
     #[test]
