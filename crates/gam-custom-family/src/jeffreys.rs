@@ -13,28 +13,27 @@ pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, us
         .collect()
 }
 
-/// The orthonormal basis `Z_J` of the directions the Jeffreys term may act on, or `None`
-/// where there are none.
+/// A basis `Z_J` of the directions the Jeffreys prior acts on, or `None` where there are none:
+/// those that no smoothing strength reaches. A penalized direction has a proper prior already,
+/// whose strength the outer search chooses.
 ///
 /// A family that measured the directions it fails to bound states them
 /// ([`CustomFamily::jeffreys_span_basis`]). One whose smoothing rides on joint penalties states
 /// their sum, and the span is its kernel ([`CustomFamily::jeffreys_span_aggregate_penalty`]).
-/// Both are constant in `β` and `ρ`, so every derivative of `Φ` holds `Z_J` fixed (gam#2612).
-///
-/// For every other family the span is the whole space and not `ker(S)`: a near-separation can
-/// lie along a penalized direction. The prior limits itself: it vanishes wherever the data have
-/// more than a few observations' information.
+/// Every other one has the kernels of its blocks' penalties ([`unpenalized_directions`]). All are
+/// constant in `β` and `ρ`, so every derivative of `Φ` holds `Z_J` fixed (gam#2612).
 pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     family: &F,
-    total_p: usize,
+    specs: &[ParameterBlockSpec],
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     let refuse = |reason: String| CustomFamilyError::DimensionMismatch { reason };
+    let total_p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
     let basis = if let Some(measured) = family.jeffreys_span_basis().map_err(refuse)? {
         measured
     } else if let Some(penalty) = family.jeffreys_span_aggregate_penalty().map_err(refuse)? {
         jeffreys_subspace_from_penalty(penalty.view()).map_err(refuse)?
     } else {
-        Array2::eye(total_p)
+        unpenalized_directions(specs).map_err(refuse)?
     };
     if basis.nrows() != total_p {
         return Err(refuse(format!(
@@ -43,6 +42,62 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
         )));
     }
     Ok((basis.ncols() > 0).then_some(basis))
+}
+
+/// `ker(S_b)` of every block `b`, with `Zᵀ·(X_bᵀX_b/n_b)·Z = I`.
+///
+/// A unit step along such a direction moves the block's predictor by one in root mean square over
+/// its `n_b` rows, so the information on it counts observations, in whatever units the covariates
+/// are. With a smooth whose kernel is a fixed set of functions of the data the span does not move
+/// with the smooth's own hyperparameters either. A direction the design does not move carries no
+/// predictor and is left out.
+pub(crate) fn unpenalized_directions(specs: &[ParameterBlockSpec]) -> Result<Array2<f64>, String> {
+    let ranges = block_param_ranges(specs);
+    let total_p = ranges.last().map_or(0, |range| range.1);
+    let mut columns: Vec<Array1<f64>> = Vec::new();
+    for (spec, &(start, end)) in specs.iter().zip(&ranges) {
+        let mut penalty = Array2::<f64>::zeros((end - start, end - start));
+        for part in &spec.penalties {
+            // Each at unit size, so that no penalty is rounded away beside another.
+            let part = part.as_dense_cow();
+            let size = part.iter().map(|value| value * value).sum::<f64>().sqrt();
+            if size > 0.0 {
+                penalty.scaled_add(1.0 / size, &*part);
+            }
+        }
+        let mut kernel = jeffreys_subspace_from_penalty(penalty.view())?;
+        let rows = spec.design.nrows();
+        let mut moved = Array2::<f64>::zeros((rows, kernel.ncols()));
+        for (mut direction, mut image) in kernel.columns_mut().into_iter().zip(moved.columns_mut()) {
+            spec.design.apply_view_into(direction.view(), image.view_mut());
+            // Units first: the Gram matrix below then holds correlations.
+            let size = (image.dot(&image) / rows as f64).sqrt();
+            if size > 0.0 {
+                image /= size;
+                direction /= size;
+            }
+        }
+        if kernel.ncols() == 0 || rows == 0 {
+            continue;
+        }
+        let gram = moved.t().dot(&moved) / rows as f64;
+        let (sizes, rotation) = gram
+            .eigh(faer::Side::Lower)
+            .map_err(|error| format!("the Gram matrix of the unpenalized directions: {error}"))?;
+        let largest = sizes.iter().fold(0.0_f64, |largest, &size| largest.max(size));
+        // The rule by which a penalty's eigenvalue counts as zero.
+        let zero = 100.0 * sizes.len() as f64 * f64::EPSILON * largest;
+        for (&size, axis) in sizes.iter().zip(rotation.columns()).filter(|(size, _)| **size > zero) {
+            let mut column = Array1::zeros(total_p);
+            column.slice_mut(s![start..end]).assign(&(kernel.dot(&axis) / size.sqrt()));
+            columns.push(column);
+        }
+    }
+    let mut basis = Array2::zeros((total_p, columns.len()));
+    for (mut target, column) in basis.columns_mut().into_iter().zip(&columns) {
+        target.assign(column);
+    }
+    Ok(basis)
 }
 
 /// `strength · Φ` at one coefficient vector, and the rounding one evaluation of it carries
@@ -199,4 +254,41 @@ pub(crate) fn jeffreys_completion<F: CustomFamily + Clone + Send + Sync + 'stati
         )
     })?;
     Ok(completion * family.joint_jeffreys_term_strength())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gam_problem::test_support::spec_from_dense;
+    use ndarray::array;
+
+    /// The span is each block's own kernel, whatever the units of its columns, and it leaves out
+    /// what the design does not move.
+    #[test]
+    fn the_span_counts_observations_in_any_unit() {
+        let rows = 50;
+        let x = |row: usize| row as f64 / rows as f64 - 0.4;
+        for unit in [1e-9, 1.0, 1e7] {
+            let smooth = Array2::from_shape_fn((rows, 3), |(row, column)| match column {
+                0 => 1.0,
+                1 => unit * x(row),
+                _ => (9.0 * x(row)).sin(),
+            });
+            let bent = ParameterBlockSpec {
+                penalties: vec![PenaltyMatrix::Dense(Array2::from_diag(&array![0.0, 0.0, 3.0]))],
+                ..spec_from_dense("bent", smooth.clone())
+            };
+            let still = spec_from_dense(
+                "still",
+                Array2::from_shape_fn((rows, 2), |(row, column)| x(row) * column as f64),
+            );
+            let span = unpenalized_directions(&[bent, still]).expect("span");
+            assert_eq!(span.dim(), (5, 3));
+            let predictors = smooth.dot(&span.slice(s![..3, ..2]));
+            let gram = predictors.t().dot(&predictors) / rows as f64;
+            let error = (gram - Array2::<f64>::eye(2)).iter().fold(0.0_f64, |e, v| e.max(v.abs()));
+            assert!(error < 1e-10, "unit {unit}: {error}");
+            assert!(span.row(2).iter().chain(span.row(3)).all(|value| value.abs() < 1e-12));
+        }
+    }
 }

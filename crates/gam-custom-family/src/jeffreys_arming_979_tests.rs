@@ -43,6 +43,11 @@ impl JeffreysArming for ArmableQuarticFamily {
 }
 
 impl CustomFamily for ArmableQuarticFamily {
+    /// The fixture's blocks are penalized, and the prior is what the test reads.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Array2::eye(1)))
+    }
+
     fn joint_jeffreys_term_required(&self) -> bool {
         self.armed
     }
@@ -336,6 +341,11 @@ impl CoupledQuarticPairFamily {
 }
 
 impl CustomFamily for CoupledQuarticPairFamily {
+    /// The fixture's blocks are penalized, and the prior is what the test reads.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Array2::eye(2)))
+    }
+
     fn joint_jeffreys_term_required(&self) -> bool {
         true
     }

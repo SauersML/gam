@@ -2270,7 +2270,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         .expect("subsampled terms")
         .expect("subsampled terms present");
 
-    let z = build_joint_jeffreys_subspace(&family, information.nrows())
+    let z = build_joint_jeffreys_subspace(&family, &specs)
         .expect("Jeffreys span")
         .expect("Jeffreys span present");
     let phi = |h: &Array2<f64>| {
@@ -5815,6 +5815,11 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
     }
 
     impl CustomFamily for ActiveJeffreysQuadraticFamily {
+        /// The fixture's one block is penalized, and the prior is what the test reads.
+        fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+            Ok(Some(Array2::eye(1)))
+        }
+
         fn joint_jeffreys_term_required(&self) -> bool {
             true
         }
@@ -6582,6 +6587,11 @@ impl JeffreysCompletionOuterDerivatives for MovingCompletionFamily {
 }
 
 impl CustomFamily for MovingCompletionFamily {
+    /// The fixture's one block is penalized, and the prior is what the test reads.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Array2::eye(2)))
+    }
+
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         DefaultDiagonalExactHookFamily.evaluate(block_states)
     }
@@ -6860,6 +6870,11 @@ impl JeffreysCompletionOuterDerivatives for MovingCompletionWithoutThirdFamily {
 }
 
 impl CustomFamily for MovingCompletionWithoutThirdFamily {
+    /// The fixture's one block is penalized, and the prior is what the test reads.
+    fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Array2::eye(2)))
+    }
+
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         MovingCompletionFamily.evaluate(block_states)
     }

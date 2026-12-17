@@ -1013,7 +1013,7 @@ mod required_covariance_tests {
     fn terminal_covariance_includes_exact_jeffreys_completion_2612() {
         let spec = ParameterBlockSpec {
             initial_beta: Some(array![0.0]),
-            ..spec_from_dense("completion-only-jeffreys", Array2::zeros((1, 1)))
+            ..spec_from_dense("completion-only-jeffreys", array![[1.0]])
         };
         let options =
             BlockwiseFitOptions { compute_covariance: true, ..BlockwiseFitOptions::default() };
@@ -1023,17 +1023,26 @@ mod required_covariance_tests {
                 .expect("the coefficient solve");
         let posterior = compute_joint_posterior(&family, &[spec], &mode, &options)
         .expect("completion-augmented posterior");
-        assert_eq!(
-            posterior.geometry.penalized_hessian.as_array(),
-            &array![[5.0]],
-            "terminal geometry must expose H + H_Phi + H_completion"
+        // `H = 1`, `H_Φ = 0`, and the completion is `−½·K·(−4)`.
+        let weight = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
+            array![[0.5]].view(),
+            array![[1.0]].view(),
+        )
+        .expect("the information's spectrum")
+        .contracted_trace_weight()[[0, 0]];
+        let precision = 1.0 + 2.0 * weight;
+        assert!(weight > 1.0, "the prior acts at half an observation");
+        let published = posterior.geometry.penalized_hessian.as_array()[[0, 0]];
+        assert!(
+            (published - precision).abs() <= 1.0e-12,
+            "terminal geometry must expose H + H_Phi + H_completion: {published} vs {precision}"
         );
         let covariance = posterior
             .covariance_conditional
             .expect("requested covariance");
         assert!(
-            (covariance[[0, 0]] - 0.2).abs() <= 1.0e-12,
-            "inverse true precision should be 1/5, got {}",
+            (covariance[[0, 0]] - 1.0 / precision).abs() <= 1.0e-12,
+            "the covariance must invert the true precision {precision}, got {}",
             covariance[[0, 0]]
         );
     }
