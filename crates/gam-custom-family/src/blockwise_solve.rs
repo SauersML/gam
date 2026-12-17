@@ -1109,7 +1109,8 @@ pub(crate) fn assemble_active_constraint_block(
         return None;
     }
     let mut active_per_block: Vec<(usize, &[usize], &ConstraintSet)> = Vec::new();
-    let mut total_active = 0usize;
+    let mut sources = Vec::new();
+    let mut rows_before = 0usize;
     for (b, (range, (constraints_opt, active_opt))) in ranges
         .iter()
         .zip(block_constraints.iter().zip(block_active_sets.iter()))
@@ -1118,6 +1119,8 @@ pub(crate) fn assemble_active_constraint_block(
         let Some(constraints) = constraints_opt else {
             continue;
         };
+        let first_row = rows_before;
+        rows_before += constraints.nrows();
         let Some(active) = active_opt else {
             continue;
         };
@@ -1130,13 +1133,13 @@ pub(crate) fn assemble_active_constraint_block(
         if !active.iter().all(|&r| r < constraints.nrows()) {
             return None;
         }
-        total_active += active.len();
+        sources.extend(active.iter().map(|&row| first_row + row));
         active_per_block.push((b, active.as_slice(), constraints));
     }
-    if total_active == 0 {
+    if sources.is_empty() {
         return None;
     }
-    let mut a = ndarray::Array2::<f64>::zeros((total_active, total_p));
+    let mut a = ndarray::Array2::<f64>::zeros((sources.len(), total_p));
     let mut out_row = 0usize;
     for (b_idx, active, constraints) in active_per_block {
         let (start, end) = ranges[b_idx];
@@ -1149,7 +1152,7 @@ pub(crate) fn assemble_active_constraint_block(
             out_row += 1;
         }
     }
-    Some(ActiveLinearConstraintBlock { a })
+    Some(ActiveLinearConstraintBlock { a, sources: Some(sources) })
 }
 
 pub(crate) struct SimpleLowerBounds {

@@ -567,7 +567,7 @@ impl<'a> RemlState<'a> {
                 &pirls_result.likelihood,
                 &self.runtime_inverse_link(),
                 self.weights,
-            )?
+            )? + self.scale_log_normalizer(&pirls_result.likelihood)?
         };
 
         Ok(DerivativeContext {
@@ -704,10 +704,6 @@ impl<'a> RemlState<'a> {
                 rows: Self::rows_in_original_basis(pirls_result, &lin.a),
                 bounds: lin.b.clone(),
                 gradient: Self::vector_in_original_basis(pirls_result, gradient),
-                // The active geometry is resolved once, by the unified evaluator, which installs
-                // the tangent-projected mode response and the matching `ġ = M_true β̂̇ + ∂_θ∇F`
-                // from the same `Z`. Publishing a motion here would be a second reading of it.
-                gradient_motion: super::reml_outer_engine::ConeGradientMotion::Stationary,
                 // On the standard route `A` and `b` are the fit's own
                 // `PirlsResult::linear_constraints_transformed`, fixed for the fit, so no outer
                 // coordinate moves them (gam#3171).
@@ -896,6 +892,7 @@ impl<'a> RemlState<'a> {
                 Some(std::sync::Arc::new(
                     crate::model_types::ActiveLinearConstraintBlock {
                         a: Self::rows_in_original_basis(pirls_result, &face.a_active),
+                        sources: None,
                     },
                 ))
             }),

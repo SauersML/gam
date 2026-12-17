@@ -1167,7 +1167,7 @@ pub(crate) fn native_coordinates(order: Option<&[usize]>, canonical: &[usize]) -
 
 /// Reorder a canonical-layout ρ vector back into native order:
 /// `out[perm[c]] = canonical[c]`.
-fn permute_to_native(canonical: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
+pub(crate) fn permute_to_native(canonical: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
     let mut out = Array1::zeros(canonical.len());
     for (c, &i) in perm.iter().enumerate() {
         out[i] = canonical[c];

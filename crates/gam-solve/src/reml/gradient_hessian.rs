@@ -521,6 +521,26 @@ impl<'a> RemlState<'a> {
             .sum::<f64>()
     }
 
+    /// [`crate::pirls::scale_log_normalizer`] of these rows, which only the scale moves.
+    pub(crate) fn scale_log_normalizer(
+        &self,
+        likelihood: &GlmLikelihoodSpec,
+    ) -> Result<f64, EstimationError> {
+        let scale = crate::pirls::eta_log_measure_scale(likelihood)?.to_bits();
+        let kept = || {
+            self.scale_log_normalizer_cache
+                .lock()
+                .expect("nothing panics while it holds this lock")
+        };
+        let last = *kept();
+        if let Some((_, value)) = last.filter(|&(at, _)| at == scale) {
+            return Ok(value);
+        }
+        let value = crate::pirls::scale_log_normalizer(self.y, likelihood, self.weights)?;
+        *kept() = Some((scale, value));
+        Ok(value)
+    }
+
     /// Number of observations that participate in the likelihood after
     /// zero-weight rows are dropped.
     ///
@@ -984,6 +1004,7 @@ impl<'a> RemlState<'a> {
             flat_glm_first_step_gram: RwLock::new(None),
             gaussian_weight_log_sum_half_cache: std::sync::OnceLock::new(),
             gaussian_dp_floor_scale_cache: std::sync::OnceLock::new(),
+            scale_log_normalizer_cache: std::sync::Mutex::new(None),
             positive_weight_observation_count_cache: std::sync::OnceLock::new(),
             rho_weight_anchor_cache: std::sync::OnceLock::new(),
             data_root_cache: Default::default(),
