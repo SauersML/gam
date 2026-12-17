@@ -628,10 +628,10 @@ impl AnchorRootCache {
 /// lowering, and each derivative of a higher order — asks for the root of bitwise
 /// the same equation, so the row's slot answers without evaluating the residual. On
 /// a global law, rows asking the same equation — every row entering at the time
-/// origin shares its entry index — find one row's root in the cross-row table. An equation no slot holds is solved from
-/// [`AnchorRootCache::seed`], which depends only on the law and `(q, b)`
-/// (gam#2983): seeded from a slot that other rows and threads publish into, the
-/// root would depend on the order they ran in.
+/// origin shares its entry index — find one row's root in the cross-row table. An
+/// equation no slot holds is solved from [`AnchorRootCache::seed`], which depends
+/// only on the law and `(q, b)` (gam#2983): seeded from a slot that other rows and
+/// threads publish into, the root would depend on the order they ran in.
 pub(crate) fn solve_anchor_in_slot(
     q: f64,
     observed_slope: f64,
@@ -3774,12 +3774,13 @@ mod anchor_tests {
         );
     }
 
-    /// On a global law the charts answer every equation of an ordinary fit without a
-    /// solve: the root to its own resolution and the table to the bits a solved one
-    /// keeps, a lower order's the leading part of a higher one's. The answer is the
-    /// same bits whatever order the equations came in, and in a search that starts
-    /// over. Outside the lattice the equation is solved, from a start that a step or two
-    /// of the solve ends (gam#2928, gam#2983).
+    /// On a global law a chart answers an equation or starts its solve: the root to its
+    /// own resolution and the table to the bits a solved one keeps, a lower order's the
+    /// leading part of a higher one's. On a Gauss–Hermite law the charts answer every
+    /// equation of an ordinary fit; on the two-peaked one their bound declines most of
+    /// them. The answer is the same bits whatever order the equations came in, and in a
+    /// search that starts over. A solve ends within two evaluations, inside the lattice
+    /// and outside (gam#2928, gam#2983).
     #[test]
     fn charts_answer_a_global_law_and_the_anchor_is_a_function_of_its_equation_2928() {
         let (nodes, weights) = gauss_hermite_probabilists(41).expect("grid");
@@ -3789,14 +3790,18 @@ mod anchor_tests {
                 equations.push((-4.0 + 0.1343 * f64::from(i), -1.5 + 0.0751 * f64::from(j)));
             }
         }
-        for grid in [skewed_grid(), AnchorGridOwned::new(nodes, weights)] {
+        for (grid, answers_all) in
+            [(skewed_grid(), false), (AnchorGridOwned::new(nodes, weights), true)]
+        {
             let cache = AnchorRootCache::new(1, 1, true);
             let table = |cache: &AnchorRootCache, (q, b): (f64, f64)| {
                 let context = AnchorRowContext { grid: grid.view(), roots: Some(cache) };
                 anchor_taylor_in_slot(q, b, context, 0, 0).expect("table")
             };
             let forward: Vec<_> = equations.iter().map(|&at| table(&cache, at)).collect();
-            assert_eq!(cache.counts(), AnchorSolveCounts::default(), "a chart left an equation to a solve");
+            let ordinary = cache.counts();
+            assert!(ordinary.cold_evaluations <= 2 * ordinary.cold_solves, "{ordinary}");
+            assert_eq!(ordinary == AnchorSolveCounts::default(), answers_all, "{ordinary}");
             let context = AnchorRowContext { grid: grid.view(), roots: Some(&cache) };
             for (&(q, b), charted) in equations.iter().zip(&forward) {
                 let solved = AnchorTaylor::solve(q, b, grid.view()).expect("solve");
@@ -3828,6 +3833,7 @@ mod anchor_tests {
             let far: Vec<_> = (0..400)
                 .map(|n| (8.5 + 0.011 * f64::from(n), -4.2 - 0.007 * f64::from(n)))
                 .collect();
+            let before = cache.counts();
             for &at in &far {
                 let root = table(&cache, at).root();
                 let exact = solve_anchor_root(at.0, at.1, grid.view()).expect("solve");
@@ -3836,9 +3842,9 @@ mod anchor_tests {
                     "{at:?}: {root:?} against {exact:?}"
                 );
             }
-            let counts = cache.counts();
-            assert_eq!(counts.cold_solves, 400);
-            assert!(counts.cold_evaluations <= 2 * counts.cold_solves, "{counts}");
+            let after = cache.counts();
+            assert_eq!(after.cold_solves - before.cold_solves, 400);
+            assert!(after.cold_evaluations - before.cold_evaluations <= 800, "{before}, then {after}");
             for &at in far.iter().rev() {
                 assert_eq!(table(&reversed, at), table(&cache, at), "the reverse order, at {at:?}");
             }
