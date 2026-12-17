@@ -557,6 +557,7 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
         link_kind: InverseLink::Standard(StandardLink::Logit),
         warp: CentredWarp::new(&knots, degree).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        straight: false,
     };
     let basis = family.wiggle_design(eta.view()).expect("wiggle basis");
     let beta_w = Array1::from_iter((0..basis.ncols()).map(|j| 0.015 * (j as f64 + 1.0)));
@@ -1288,6 +1289,7 @@ pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
         link_kind: InverseLink::Standard(StandardLink::Logit),
         warp: CentredWarp::new(&knots, 3).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        straight: false,
     };
     let specs = vec![
         ParameterBlockSpec {

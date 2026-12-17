@@ -347,6 +347,7 @@ fn curvature_without_drift() -> JointDerivProvider {
         compute_d2h: Arc::new(|_: &Array1<f64>, _: &Array1<f64>| Ok(None)),
         compute_d2h_many: None,
         second_correction_traces: None,
+        stationarity: None,
     }
 }
 
@@ -605,6 +606,7 @@ fn quadratic_outer(
         &options,
         gam_problem::RhoPrior::Flat,
         pseudo_logdet_mode,
+        None,
         None,
         None,
     )

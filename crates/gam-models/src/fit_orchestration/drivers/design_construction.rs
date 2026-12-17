@@ -164,7 +164,11 @@ fn fit_term_collection_on_realized_design(
         )?,
         design: design.clone(),
     };
-    enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
+    // The solver's tolerance is absolute in its own coefficient unit, which only the
+    // posterior carries. A fit for the evidence alone has none and is never returned.
+    if !base_fit_opts.evidence_only {
+        enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
+    }
     Ok(fitted)
 }
 

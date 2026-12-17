@@ -2247,6 +2247,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         link_kind,
         warp: CentredWarp::new(&wiggle_knots, wiggle_degree)?,
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        straight: false,
     };
     let pilot_log_lambdas =
         fitted_log_lambdas(&pilot_fit.lambdas, "binomial mean-wiggle pilot lambda")?;

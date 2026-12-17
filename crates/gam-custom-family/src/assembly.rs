@@ -228,11 +228,18 @@ pub(crate) fn joint_outer_evaluate(
     ext_bundle: Option<ExtCoordBundle>,
     jeffreys: Option<JeffreysCriterion>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    if drifts.stationarity.is_some() && jeffreys.is_some() {
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "a criterion with a curvature of its own takes no Jeffreys term, which sets \
+                     the mode response's operator too"
+                .to_string(),
+        });
+    }
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
     let ranges = block_param_ranges(specs);
     let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
-    let with_jeffreys = |curvature: Option<&Array2<f64>>| {
+    let with = |curvature: Option<&Array2<f64>>| {
         let mut matrix = precision.clone();
         if let Some(curvature) = curvature {
             // The factorization reads one triangle, and near separation the two of `H_Φ`
@@ -246,10 +253,14 @@ pub(crate) fn joint_outer_evaluate(
         factor_joint_hessian(&matrix, pseudo_logdet_mode).map_err(CustomFamilyError::trial_point)
     };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
-    let hessian_op = factor(with_jeffreys(curvature))?;
+    let hessian_op = factor(with(curvature))?;
+    // A criterion with a curvature of its own leaves the same gap to the inner solve's.
+    let remainder = drifts.stationarity.as_ref().map(|remainder| &remainder.curvature);
     let mode_response_op = jeffreys
         .as_ref()
-        .map(|jeffreys| factor(with_jeffreys(Some(&jeffreys.complete))))
+        .map(|jeffreys| &jeffreys.complete)
+        .or(remainder)
+        .map(|beyond| factor(with(Some(beyond))))
         .transpose()?;
 
     let projected = criterion_is_projected(inner, pseudo_logdet_mode);
@@ -258,7 +269,7 @@ pub(crate) fn joint_outer_evaluate(
             Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
             _ => curvature,
         };
-        projected_kernel(inner, with_jeffreys(priced), &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, with(priced), &penalty, hessian_op.as_ref())?
     } else {
         None
     };

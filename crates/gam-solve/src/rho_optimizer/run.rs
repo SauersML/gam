@@ -205,6 +205,24 @@ fn statistical_resolution_over(n_eff: f64) -> Option<f64> {
     (n_eff.is_finite() && n_eff > 0.0).then(|| 0.5 / n_eff)
 }
 
+/// Who follows the criterion from a certified point along the coordinates that show no minimum
+/// ([`flat_tail`](super::flat_tail)).
+#[derive(Clone, Debug)]
+pub(crate) enum TailWalk {
+    /// The search itself, from every point it certifies.
+    Own,
+    /// The multistart this search is one seed of, once it has compared the seeds' certified ends:
+    /// a level stretch around an end that loses to another one is not worth its evaluations.
+    LeftToMultistart,
+    /// This run, from the multistart's winner. It evaluates nothing at the winner, and searches
+    /// only where the walk finds a lower state ([`search_below_the_winner`]). `walked` is set once
+    /// the walk is made, whatever it finds.
+    From {
+        winner: Box<OuterResult>,
+        walked: Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
 /// Configuration for the outer optimization runner.
 #[derive(Clone, Debug)]
 pub(crate) struct OuterConfig {
@@ -319,6 +337,7 @@ pub(crate) struct OuterConfig {
     pub(crate) require_measured_psd: bool,
     /// See [`OuterProblem::with_preliminary`].
     pub(crate) preliminary: bool,
+    pub(crate) tails: TailWalk,
     /// A strict saddle was CERTIFIED earlier in this solve, so every later run
     /// searches on the declared analytic Hessian (#2939).
     ///
@@ -367,6 +386,7 @@ impl Default for OuterConfig {
             tolerance: 1e-5,
             require_measured_psd: false,
             preliminary: false,
+            tails: TailWalk::Own,
             max_iter: UNBOUNDED_OUTER_ITERATIONS,
             model_domain_bounds: None,
             model_domain_limit_faces: None,
@@ -414,6 +434,8 @@ pub struct OuterProblem {
     tolerance: f64,
     require_measured_psd: bool,
     preliminary: bool,
+    /// Set by a multistart on the runs it makes.
+    tails: TailWalk,
     max_iter: usize,
     bounds: Option<(Array1<f64>, Array1<f64>)>,
     limit_faces: Option<(Vec<bool>, Vec<bool>)>,
@@ -458,6 +480,7 @@ impl OuterProblem {
             tolerance: 1e-5,
             require_measured_psd: false,
             preliminary: false,
+            tails: TailWalk::Own,
             max_iter: UNBOUNDED_OUTER_ITERATIONS,
             bounds: None,
             limit_faces: None,
@@ -738,6 +761,7 @@ impl OuterProblem {
             tolerance: self.tolerance,
             require_measured_psd: self.require_measured_psd,
             preliminary: self.preliminary,
+            tails: self.tails.clone(),
             max_iter: self.max_iter,
             model_domain_bounds: self.bounds.clone(),
             model_domain_limit_faces: self.limit_faces.clone(),
@@ -3030,14 +3054,14 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
 /// Follow the criterion from a certified point along the coordinates that show no minimum
 /// ([`flat_tail`](super::flat_tail)). `Some` where it falls: the lower state as a reseed, and
 /// the refusal that names it. Otherwise the objective holds the certified point again. The
-/// certified point of a preliminary search is taken as it is.
+/// certified point of a preliminary search is taken as it is, and so is a multistart seed's.
 fn fall_from_certified_point(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<Option<(EstimationError, CertifyReseed)>, EstimationError> {
-    if config.preliminary {
+    if config.preliminary || matches!(config.tails, TailWalk::LeftToMultistart) {
         return Ok(None);
     }
     match super::flat_tail::walk_tails(obj, config, context, result, None) {
@@ -3065,6 +3089,52 @@ fn fall_from_certified_point(
         }
     }
 }
+
+/// Walk from a multistart's certified `winner` ([`TailWalk::From`]), and search from the lower
+/// state the walk finds. The error says that nothing lower was certified, so the winner stands:
+/// it is certified without this run.
+///
+/// The objective is a new one. If the winner's search had switched to cold inner solves (#2349),
+/// this run does not know, and may miss a fall that a cold solve would show.
+fn search_below_the_winner(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    winner: &OuterResult,
+    walked: &std::sync::atomic::AtomicBool,
+    context: &str,
+) -> Result<OuterResult, EstimationError> {
+    let walk = super::flat_tail::walk_tails(obj, config, context, winner, None);
+    walked.store(true, Ordering::Release);
+    let FlatTail::Falls { rho, .. } = walk else {
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "{context}: the criterion falls from the multistart's winner along no level coordinate"
+        )));
+    };
+    let lower = OuterConfig {
+        initial_rho: Some(rho),
+        heuristic_log_lambdas: None,
+        tails: TailWalk::Own,
+        ..config.clone()
+    };
+    obj.reset();
+    let refusal = match run_outer(obj, &lower, context) {
+        Ok(mut found) if found.final_value < winner.final_value => {
+            found.iterations = found.iterations.saturating_add(winner.iterations);
+            return Ok(found);
+        }
+        Ok(found) => EstimationError::RemlOptimizationFailed(format!(
+            "{context}: the search from the lower state certified {:.9e}, above the winner's {:.9e}",
+            found.final_value, winner.final_value
+        )),
+        Err(refusal) => refusal,
+    };
+    log::warn!("[OUTER] {context}: {NOTHING_LOWER_CERTIFIED}");
+    Err(refusal)
+}
+
+/// A walk found a lower state, and the search from it certified nothing below the published point.
+const NOTHING_LOWER_CERTIFIED: &str = "the criterion is lower at other smoothing parameters than \
+     at the published ones, but no lower optimum could be certified";
 
 /// Evaluate the certified point again after probes elsewhere, and record that evaluation as
 /// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
@@ -5893,6 +5963,9 @@ pub(crate) fn run_outer(
             .map_err(|error| outer_error_to_native(error, &perm))?;
         return Ok(outer_result_to_native(result, &perm));
     }
+    if let TailWalk::From { winner, walked } = &config.tails {
+        return search_below_the_winner(obj, config, winner, walked, context);
+    }
     let mut result = run_outer_uncertified(obj, config, context)?;
     if obj.begin_exact_polish() {
         // A sampled outer-derivative pilot is an optimization stage, never a
@@ -6165,10 +6238,7 @@ pub(crate) fn run_outer(
     let certificate = match stands.filter(|stands| !lower(stands)) {
         None => outcome?,
         Some(stands) => {
-            log::warn!(
-                "[OUTER] {context}: the criterion is lower at other smoothing parameters than at \
-                 the published ones, but no lower optimum could be certified"
-            );
+            log::warn!("[OUTER] {context}: {NOTHING_LOWER_CERTIFIED}");
             if let Err(refusal) = outcome {
                 log::debug!("[OUTER] {context}: the search from the lower state ended: {refusal}");
             }
@@ -6253,14 +6323,20 @@ fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfi
         }
         canonical.warm_start_outer_hessian = Some(hc);
     }
-    // A carried checkpoint is in native order. Mapping a result to native order under the
-    // inverse permutation maps it to canonical order.
+    // A carried checkpoint and a multistart's winner are in native order. Mapping a result to
+    // native order under the inverse permutation maps it to canonical order.
+    let mut inverse = vec![0usize; perm.len()];
+    for (c, &i) in perm.iter().enumerate() {
+        inverse[i] = c;
+    }
     if let Some(checkpoint) = config.carried_checkpoint.as_ref() {
-        let mut inverse = vec![0usize; perm.len()];
-        for (c, &i) in perm.iter().enumerate() {
-            inverse[i] = c;
-        }
         canonical.carried_checkpoint = Some(outer_result_to_native(checkpoint.clone(), &inverse));
+    }
+    if let TailWalk::From { winner, walked } = &config.tails {
+        canonical.tails = TailWalk::From {
+            winner: Box::new(outer_result_to_native(winner.as_ref().clone(), &inverse)),
+            walked: Arc::clone(walked),
+        };
     }
     if let Some(bound) = config.initial_curvature.as_ref()
         && bound.hessian.nrows() == perm.len()
