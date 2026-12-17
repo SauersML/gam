@@ -118,6 +118,15 @@ def synthetic_data() -> pd.DataFrame:
     })
 
 
+def soil_data() -> pd.DataFrame:
+    """Compositions along ``x``, for the example with a response on the simplex."""
+    rng = np.random.default_rng(20260917)
+    x = np.linspace(0.1, 4.0, 120)
+    sand = 0.2 + 0.08 * np.sin(x) + rng.normal(0.0, 0.01, x.size)
+    silt = 0.3 + 0.08 * np.cos(x) + rng.normal(0.0, 0.01, x.size)
+    return pd.DataFrame({"x": x, "sand": sand, "silt": silt, "clay": 1.0 - sand - silt})
+
+
 @pytest.fixture(scope="session")
 def cli_inputs():
     """The rows and the saved model behind the files the CLI examples name."""
@@ -151,6 +160,7 @@ def test_cli_documentation_example(path, line, code, tmp_path, cli_inputs):
     frame, model = cli_inputs
     for name in ("train.csv", "new.csv"):
         frame.to_csv(tmp_path / name, index=False)
+    soil_data().to_csv(tmp_path / "soil.csv", index=False)
     model.save(tmp_path / "model.gam")
     env = os.environ.copy()
     env["PATH"] = f"{_cli_binary().parent}{os.pathsep}{env.get('PATH', '')}"

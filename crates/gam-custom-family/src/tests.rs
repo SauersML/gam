@@ -5617,7 +5617,8 @@ impl CustomFamily for OneBlockGaussianFamily {
 /// One coefficient under `β ≥ lower`, whose likelihood `2 ln x − x` with
 /// `x = β − lower` exists only strictly inside that set. It refuses any β on or
 /// below the bound, as the latent survival family refuses a non-positive hazard
-/// derivative. Every β the solver evaluates is recorded.
+/// derivative, and its update hook refuses one below it, as the survival
+/// marginal-slope family's does. Every β the solver evaluates is recorded.
 #[derive(Clone)]
 struct OneBlockBarrierDomainFamily {
     lower: f64,
@@ -5648,6 +5649,20 @@ impl CustomFamily for OneBlockBarrierDomainFamily {
                 hessian: SymmetricMatrix::Dense(array![[2.0 / (x * x)]]),
             }],
         })
+    }
+
+    fn post_update_block_beta(
+        &self,
+        block_states: &[ParameterBlockState],
+        block_idx: usize,
+        block_spec: &ParameterBlockSpec,
+        beta: Array1<f64>,
+    ) -> Result<Array1<f64>, String> {
+        assert_eq!(beta.len(), block_states[block_idx].beta.len(), "{}", block_spec.name);
+        if beta[0] < self.lower {
+            return Err(format!("proposed beta {} is below {}", beta[0], self.lower));
+        }
+        Ok(beta)
     }
 
     fn block_linear_constraints(

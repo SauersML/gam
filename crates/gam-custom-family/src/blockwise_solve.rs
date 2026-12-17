@@ -1565,7 +1565,7 @@ impl ParameterBlockUpdater for DiagonalBlockUpdater<'_> {
                         Some(ctx.s_lambda),
                         ctx.options.ridge_floor,
                     )
-                    .map_err(|_| "block solve failed after ridge retries".to_string())?;
+                    .map_err(|error| format!("block solve failed: {error}"))?;
                 Ok(BlockUpdateResult {
                     beta_new_raw: beta,
                     active_set: None,
