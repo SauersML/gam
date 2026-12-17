@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit is no longer refused by a decrease its criterion does not deliver.** At the end of the search
+  gam asks how far the criterion could still fall by the quadratic model of its slope and curvature,
+  and takes that step. Where the criterion did not fall along it, gam meant to go back to the test of
+  the slope alone, but kept the bound of the model it had just set aside, which no such point can
+  meet. Fits with many smooths, some of them close to their fully smoothed limit, were refused as
+  "not stationary" with slopes around 1e-5. The test of the slope now decides, with its bound unchanged.
+
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
   the scale of the largest penalty, so with penalties of very different size it could drop
