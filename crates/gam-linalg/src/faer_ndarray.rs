@@ -2138,6 +2138,29 @@ fn rrqr_nullspace_basis_inner<S: Data<Elem = f64>>(
     Ok((z, rank))
 }
 
+/// `Qᵀ` and `Qᵀ·Eᵀ` for an orthogonal `Q` in which the rows of `E` lie along the leading
+/// coordinates, the longest first (the column-pivoted QR of `Eᵀ`).
+///
+/// `Qᵀ·Eᵀ` is exactly zero past its staircase. `EᵀE + C` rounds at `ε·‖E‖²` in every direction;
+/// in these coordinates it does so only along those that the long rows reach.
+pub fn graded_basis(rows: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
+    let (count, width) = rows.dim();
+    let mut turned = Array2::<f64>::zeros((width, count));
+    if rows.iter().all(|value| *value == 0.0) {
+        return (Array2::eye(width), turned);
+    }
+    let columns = rows.t();
+    let qr = ColumnPivotedQr::new(FaerArrayView::new(&columns).as_ref());
+    let mut turn = Mat::<f64>::from_fn(width, width, |i, j| if i == j { 1.0 } else { 0.0 });
+    apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turn.as_mut());
+    for (column, &row) in qr.forward.iter().enumerate() {
+        for line in 0..qr.r.nrows().min(column + 1) {
+            turned[[line, row]] = qr.r[(line, column)];
+        }
+    }
+    (mat_to_array(turn.as_ref()), turned)
+}
+
 /// Result of a column-pivoted QR with rank detection and column permutation.
 ///
 /// `A · P = Q · R` where the permutation `P` is exposed as the forward index

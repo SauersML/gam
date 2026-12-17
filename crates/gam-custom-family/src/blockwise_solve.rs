@@ -649,6 +649,33 @@ impl BlockPenaltyRoots {
         &self.s_lambdas
     }
 
+    /// `E` with `EᵀE` the Hessian of [`Self::value`] times `scale`, over the coefficients of all
+    /// blocks at `ranges`: a row `√(scale·λ)·r` for each row `r` of each root, and a held
+    /// direction's own.
+    pub(crate) fn stacked_root(
+        &self,
+        ranges: &[(usize, usize)],
+        total: usize,
+        scale: f64,
+    ) -> Array2<f64> {
+        let rows = self.terms.iter().map(|term| term.root.nrows()).sum::<usize>();
+        let mut stacked = Array2::<f64>::zeros((rows + usize::from(self.held.is_some()), total));
+        let mut row = 0;
+        for term in &self.terms {
+            let start = term.block.map_or(0, |block| ranges[block].0);
+            let columns = start + term.columns.start..start + term.columns.end;
+            let end = row + term.root.nrows();
+            stacked
+                .slice_mut(ndarray::s![row..end, columns])
+                .assign(&(term.root.as_ref() * (scale * term.lambda).sqrt()));
+            row = end;
+        }
+        if let Some(held) = &self.held {
+            stacked.row_mut(row).assign(&(&held.direction * (scale * held.strength).sqrt()));
+        }
+        stacked
+    }
+
     /// Block `b`'s terms, in the order of its penalties.
     pub(crate) fn block_terms(&self, b: usize) -> impl Iterator<Item = &PenaltyRootTerm> {
         self.terms.iter().filter(move |term| term.block == Some(b))

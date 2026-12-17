@@ -213,6 +213,11 @@ impl ConeNormalizerTerm {
             lambda,
         ))
     }
+
+    /// `Λ − M` in the objective's own units.
+    pub(crate) fn added_precision(&self) -> Array2<f64> {
+        self.laplace.added_precision() * self.input.profiled_scale.unwrap_or(1.0)
+    }
 }
 
 /// A pair callback that evaluates each fixed-β pair object once per solution: every object is a

@@ -419,6 +419,11 @@ pub(super) struct ConvergedSites<'a> {
 }
 
 impl LiftedPosterior {
+    /// What the lift adds to the precision.
+    pub(super) fn added_precision(&self) -> Array2<f64> {
+        self.lift.added_precision()
+    }
+
     /// What the derivatives read, with the error the lift leaves in `L`.
     pub(super) fn new(lift: NormalLift, sites: &ConvergedSites<'_>) -> (Self, f64) {
         let n = lift.sources.len();

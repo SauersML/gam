@@ -12,7 +12,8 @@ use super::reml_outer_engine::{
     EvalMode, FixedDriftDerivFn, GaussianDerivatives, HessianDerivativeProvider,
     HessianFactorization, HyperCoord, HyperCoordPairFn, HyperCoordPairResult, InnerSolution,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
-    RemlLamlResult, SharedFixedDriftDerivFn, factor_joint_hessian, memoized_pair_fn,
+    RemlLamlResult, SharedFixedDriftDerivFn, factor_joint_hessian, factor_penalized_curvature,
+    memoized_pair_fn,
     reml_laml_evaluate,
 };
 use crate::model_types::ProjectedKktResidual;
@@ -193,14 +194,21 @@ impl<'dp> InnerAssembly<'dp> {
         // and no regularization. The LLT's error does not move with the units of a coefficient. An
         // eigensolver's `p·ε·‖Λ‖₂·Σ1/σᵢ` does: where the smoothing strengths run apart it passed
         // the criterion's statistical resolution, and the search stopped short of the optimum
-        // (gam#4567).
-        let installed = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
-            .map_err(|error| {
-                RemlLamlError::Failed(format!(
-                    "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
-                     definite operator: {error} (gam#2765)"
-                ))
-            })?;
+        // (gam#4567). Where `M` came as its parts, `Λ` stays in parts too, and the rounding of a
+        // strong penalty stays out of it (gam#3209).
+        let mode = PseudoLogdetMode::PositiveDefinite;
+        let installed = match self.hessian_op.penalized_parts() {
+            Some(parts) => {
+                factor_penalized_curvature(parts.with_added(scale, &term.added_precision()), mode)
+            }
+            None => factor_joint_hessian(&lambda, mode),
+        }
+        .map_err(|error| {
+            RemlLamlError::Failed(format!(
+                "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
+                 definite operator: {error} (gam#2765)"
+            ))
+        })?;
         let displaced = std::mem::replace(&mut self.hessian_op, installed);
         if self.mode_response_op.is_none() {
             self.mode_response_op = Some(displaced);

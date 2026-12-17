@@ -3223,7 +3223,7 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
 
 /// gam#1854: the multinomial Firth/Jeffreys separation fallback assembles the outer
 /// joint Hessian `H_unpen + S_λ + scale·H_Φ` and realizes its `0.5·log|H|` Laplace
-/// term through `factor_joint_hessian` →
+/// term through `factor_penalized_curvature` →
 /// `DenseSpectralOperator::from_symmetric_with_mode` → `eigh(Side::Lower)`. That
 /// eigensolver reads ONLY the lower triangle and ASSUMES the input is symmetric.
 ///
@@ -3232,13 +3232,11 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
 /// floating-point noise desyncs the assembled matrix's mirror entries by an amount
 /// that is *large in absolute terms*. Reading the raw lower triangle then yields a
 /// materially different spectrum — and logdet — than the symmetrized matrix, which
-/// is why `joint_outer_evaluate` symmetrizes the assembled joint Hessian in place
-/// before factoring it.
+/// is why `PenalizedCurvature` takes the mean of the two triangles.
 ///
-/// This test pins both halves at the operator boundary: on the symmetrized input the
-/// `factor_joint_hessian` route IS the dense spectral operator (bit-identical logdet),
-/// while the raw asymmetric matrix shifts the logdet by the closed-form `ln 4` of the
-/// fixture below.
+/// This test pins both halves at the operator boundary: from the raw matrix the route prices
+/// the symmetrized one, while the eigensolver on the raw matrix shifts the logdet by the
+/// closed-form `ln 4` of the fixture below.
 #[test]
 fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
     let mode = PseudoLogdetMode::Smooth;
@@ -3263,22 +3261,25 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
         "reference logdet must be finite: {reference_logdet}"
     );
 
-    // Assembly route: `factor_joint_hessian` on the SAME symmetrized matrix.
-    let assembled = factor_joint_hessian(&symmetric, mode)
-        .expect("factorization of the symmetrized joint Hessian");
-    assert_eq!(
-        assembled.logdet().to_bits(),
-        reference_logdet.to_bits(),
-        "on a symmetric input the assembly route must realize the dense spectral \
-         operator's logdet exactly: assembled={:.9e} reference={reference_logdet:.9e}",
-        assembled.logdet()
-    );
+    // Assembly route: the RAW matrix, whose triangles it averages.
+    let assembled = factor_penalized_curvature(
+        PenalizedCurvature::new(raw.clone(), Array2::zeros((0, 3))),
+        mode,
+    )
+    .expect("factorization of the joint Hessian");
+    let error = |operator: &dyn HessianFactorization| {
+        operator.logdet_forward_error().expect("a positive definite spectrum states its error")
+    };
+    let gap = (assembled.logdet() - reference_logdet).abs();
+    let bar = error(assembled.as_ref()) + error(&reference);
+    assert!(gap <= bar, "the route prices another matrix: off by {gap:.3e}, stated {bar:.3e}");
+    assert!(bar < 1e-3, "the stated errors {bar:.3e} would hide the shift below");
 
     // Load-bearing check: the symmetrized off-diagonal pair is 1e5, so the leading
     // 2×2 determinant is `5e10 − 1e10`; the lower triangle alone reads 2e5 and gives
     // `5e10 − 4e10`. Skipping the symmetrization therefore moves the logdet by
     // `ln 4`, an O(1) shift that factorization roundoff cannot produce.
-    let unsymmetrized = factor_joint_hessian(&raw, mode)
+    let unsymmetrized = DenseSpectralOperator::from_symmetric_with_mode(&raw, mode)
         .expect("factorization of the raw asymmetric joint Hessian");
     let unsymmetrized_logdet = unsymmetrized.logdet();
     let shift = reference_logdet - unsymmetrized_logdet;
