@@ -664,12 +664,9 @@
 
 - **A default `te(x, z)` is refitted with a larger basis only when the fit in hand gives a reason.** A
   surface whose first basis was already large enough used to be fitted up to four more times, each
-  time with more columns, and then kept its first fit. A margin is now split only when the residuals
-  follow the columns this would add. Whether a larger basis is kept is decided by the refit's
-  criterion, as before. Where a split of either margin is better, the one with the better criterion
-  is taken, not the first. A `te(x, z)` can therefore end with a smaller basis than before, and its
-  fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
-  3,000 rows, with no larger error against the truth.
+  time with more columns, and then kept its first fit. A larger basis is now tried only when the
+  residuals follow the columns it would add, at a p-value below 0.3. Whether it is kept is decided by
+  the refit's criterion, as before. A `te(x, z)` can therefore end with another basis than before.
 
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
@@ -1168,10 +1165,10 @@
   whose name sorts first. In one Poisson data set renaming the levels moved a prediction by 0.8
   standard deviations of the response.
 
-- **A default tensor smooth grows only along the covariates that need it.** `te(x, z)` used to
-  double the knots of all covariates at once, which multiplies its coefficients by four each time.
-  Each covariate is now refined alone first, and all of them together only when none helps alone
-  and the residuals still show structure.
+- **A default tensor smooth can grow along one covariate only.** `te(x, z)` used to double the knots
+  of all covariates at once, which multiplies its coefficients by four each time. Where that is
+  better, each covariate is now also refined alone, and this smaller basis is taken unless the
+  larger one is worth its extra coefficients.
 
 - **A population effect beside random curves has the right standard error.** In
   `y ~ x + s(x, g, bs="re")` and `y ~ s(x) + fs(x, g)` the average of the groups' lines or curves
