@@ -2796,9 +2796,9 @@ fn bounded_log_dispersion_domain(
     }
     let least = unexplained.dot(&unexplained).max(rounding);
     Ok(Some(gam_problem::custom_family::OuterParameterDomain {
-        start: array![start],
-        lower: array![(rounding / rows).ln()],
-        upper: array![upper],
+        start: ndarray::array![start],
+        lower: ndarray::array![(rounding / rows).ln()],
+        upper: ndarray::array![upper],
         lower_is_limit: vec![true],
         log_curvature: (-upper, -(least / rows).ln()),
     }))

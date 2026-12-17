@@ -22,6 +22,7 @@
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::flex_row::FOURTH_DEGREE;
+use super::hessian_paths::BlockSlices;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2, ArrayView2, s};
 use std::ops::Range;

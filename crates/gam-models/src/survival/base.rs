@@ -3306,8 +3306,7 @@ impl WorkingModelSurvival {
         use gam_problem::PseudoLogdetMode;
         use gam_solve::estimate::reml::assembly::InnerAssembly;
         use gam_solve::estimate::reml::reml_outer_engine::{
-            ConeGradientMotion, ConeNormalizerInput, DenseSpectralOperator, DispersionHandling,
-            HessianFactorization,
+            ConeNormalizerInput, DenseSpectralOperator, DispersionHandling, HessianFactorization,
         };
         use gam_solve::estimate::reml::reparameterized_inner::{
             RawInnerReparamContext, assemble_reparameterized_inner,
@@ -3600,8 +3599,6 @@ impl WorkingModelSurvival {
                     rows: inequalities.a.dot(&reparam_inner.qs),
                     bounds: inequalities.b.clone(),
                     gradient: reparam_inner.qs.t().dot(&state.gradient),
-                    // The evaluator reads the motion off the binding face.
-                    gradient_motion: ConeGradientMotion::Stationary,
                     constraint_motion: None,
                     profiled_scale: None,
                 })
