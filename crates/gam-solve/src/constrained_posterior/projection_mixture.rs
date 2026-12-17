@@ -31,7 +31,7 @@ const LINE_NODES: usize = 1 << 12;
 
 /// `Σ_k w_k·N(m_k, s²)`.
 pub struct NormalMixture {
-    /// `(m_k, w_k)`, the weights positive with sum one.
+    /// `(m_k, w_k)`, with sum one. A weight is never negative, but can round to zero.
     pub components: Vec<(f64, f64)>,
     /// `s`.
     pub standard_deviation: f64,
