@@ -15,7 +15,7 @@ use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_competing_risks_survival, predict_latent_window_survival, predict_survival,
 };
-use gam::inference::model::{FittedModel, PredictModelClass};
+use gam::inference::model::{FittedFamily, FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::{
     assemble_residual_cascade_payload, fit_formula_to_payload,
 };
@@ -223,8 +223,10 @@ fn survival_marginal_slope() {
     round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
 }
 
-/// The fits are slow in their rows.
-fn latent_round_trips(likelihood: &str) {
+/// A latent-binary model is saved with the layout of a latent survival model under another family,
+/// so both documents are read back from one latent survival fit. The fit is slow in its rows.
+#[test]
+fn latent_survival_and_latent_binary() {
     let data = table_of(40);
     let config = FitConfig {
         baseline_target: "weibull".to_string(),
@@ -233,25 +235,18 @@ fn latent_round_trips(likelihood: &str) {
             scale: FrailtyScale::Fixed { sigma: 0.5 },
             loading: HazardLoading::Full,
         },
-        ..survival(likelihood)
+        ..survival("latent")
     };
-    let payload = fit_formula_to_payload("Surv(entry, exit, event) ~ x".to_string(), &data, &config)
+    let latent = fit_formula_to_payload("Surv(entry, exit, event) ~ x".to_string(), &data, &config)
         .expect("fit");
-    let model = FittedModel::from_payload(payload);
-    assert_eq!(model.survival_likelihood(), Some(likelihood));
-    model_round_trips(model, PredictModelClass::Survival, &data);
-}
-
-#[test]
-fn latent_survival() {
-    latent_round_trips("latent");
-}
-
-/// This fit once never ended: its outer slope left out how the baseline's shape moves the
-/// monotonicity bound, and its inner solve repeated one cycle without moving.
-#[test]
-fn latent_binary() {
-    latent_round_trips("latent-binary");
+    let mut binary = latent.clone();
+    binary.family_state = FittedFamily::LatentBinary { frailty: config.frailty.clone() };
+    binary.family = "latent-binary".to_string();
+    for (payload, likelihood) in [(latent, "latent"), (binary, "latent-binary")] {
+        let model = FittedModel::from_payload(payload);
+        assert_eq!(model.survival_likelihood(), Some(likelihood));
+        model_round_trips(model, PredictModelClass::Survival, &data);
+    }
 }
 
 /// A formula reaches this estimator only past the size a dense design fits in. It refines a
