@@ -112,7 +112,7 @@ fn a_column_that_repeats_another_moves_the_criterion_by_a_constant() {
     repeated.penalties = fixture
         .penalties
         .iter()
-        .map(|own| CanonicalPenalty::from_root_on(own.root.clone(), own.col_range.clone(), p + 1))
+        .map(|own| CanonicalPenalty::from_root_on(own.root.to_owned(), own.col_range.clone(), p + 1))
         .collect();
     for rho in rho_points() {
         let [plain, more] = [&fixture, &repeated].map(|fixture| {

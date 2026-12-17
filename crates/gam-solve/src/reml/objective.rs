@@ -1007,7 +1007,7 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
+        use super::reml_outer_engine::DenseSpectralOperator;
 
         let pirls_result = bundle.pirls_result.as_ref();
 
