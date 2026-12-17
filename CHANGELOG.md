@@ -1535,8 +1535,8 @@
     returns both covariances of that normal; those of the summary stay as they were.
   - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
     90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
-  - A logit or probit model predicts every row, however little is known about it. Under a log or
-    cloglog link one or two events may say too little for a mean, and such rows are NaN. One such model
+  - A logit or probit model predicts every row, however little is known about it. Under a log
+    link one or two events may say too little for a mean, and such rows are NaN. One such model
     had predicted 7e37 events.
   - Fits with inequality constraints or with the Firth penalty still average around the fitted
     coefficients. Saved models have to be fitted again.
