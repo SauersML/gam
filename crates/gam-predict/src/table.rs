@@ -24,7 +24,7 @@ use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
     require_saved_survival_likelihood_mode, saved_fit_result,
 };
-use gam_problem::{EtaFeasibility, LinkFunction};
+use gam_problem::LinkFunction;
 use gam_solve::model_types::{PosteriorCenter, UnifiedFitResult};
 use gam_solve::residual_cascade::ResidualCascadeFit;
 use ndarray::{Array1, s};
@@ -118,7 +118,7 @@ impl Prediction {
                 "{missing} of {rows} rows {} no posterior mean: the training data say so little about \
                  them that the linear predictor has a posterior standard deviation above {}",
                 if missing == 1 { "has" } else { "have" },
-                PosteriorCenter::widest_averaged(EtaFeasibility::Unrestricted)
+                PosteriorCenter::WIDEST
             ));
         }
         self

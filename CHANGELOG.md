@@ -1468,7 +1468,8 @@
   coefficients, `linear_predictor_plugin` and `mean_plugin` do not change.
   - Single predictions do not come closer to the true risk. In the same fits the 95% bands cover it in
     90% of the rows, where they covered it in 93%, and the log loss rises by 0.003.
-  - With one or two events the data may say too little for a mean: a linear predictor with a posterior
+  - A logit or probit model predicts every row, however little is known about it. Under a log or
+    cloglog link one or two events may say too little for a mean: a linear predictor with a posterior
     standard deviation above 8 would be known to no better than a factor of 3000 either way. Where
     every row is like that, the prediction refuses and names the events, as in "no posterior mean can
     be computed from 1 event in 50 rows". One such model had predicted 7e37 events. The fit itself

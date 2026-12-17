@@ -1,8 +1,8 @@
 //! Under a canonical link the averaged predictions of the training rows add up to the events that were
 //! seen, as the plug-in ones do. Averaged over a normal at the mode of a skewed posterior they
-//! came to half as many again with five events, and to 1e37 with one. A row whose predictor is hardly
-//! known is refused alone; a fit in which every row is like that is refused, and the refusal names
-//! the events.
+//! came to half as many again with five events, and to 1e37 with one. A probability has a mean however
+//! little is known about it. Under a log link a row whose predictor is hardly known is refused alone;
+//! a fit in which every row is like that is refused, and the refusal names the events.
 
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_linalg::matrix::DesignMatrix;
@@ -116,10 +116,10 @@ fn a_fit_of_one_or_two_events_adds_up_or_is_refused() {
     assert!(unfitted < 4, "no Poisson fit is left");
 }
 
-/// One row far outside the data has a predictor of standard deviation 40. It has no mean and no
-/// band, and every other row keeps its own.
+/// One row far outside the data has a predictor of standard deviation 40. Its probability has a mean
+/// and a band; its rate has neither, and every other row keeps its own.
 #[test]
-fn a_row_that_is_hardly_known_is_refused_alone() {
+fn a_row_that_is_hardly_known_does_not_touch_the_others() {
     for family in ["binomial", "poisson"] {
         let model = fitted(family, 300, &[40, 130, 170, 220, 285]).expect("a fit");
         let known = predicted(&model).expect("every row has a mean");
@@ -133,7 +133,9 @@ fn a_row_that_is_hardly_known_is_refused_alone() {
         assert!((band.eta_standard_error[far] / 40.0 - 1.0).abs() < 1e-8, "{family}");
         assert!(found.mean_plugin[far].is_finite(), "{family}");
         for values in [&found.mean, &band.standard_error, &band.lower, &band.upper] {
-            assert!(values[far].is_nan(), "{family}: {}", values[far]);
+            let value = values[far];
+            let known = (0.0..=1.0).contains(&value);
+            assert!(if family == "binomial" { known } else { value.is_nan() }, "{family}: {value}");
         }
         for (values, wanted) in [
             (&found.mean, &known.mean),

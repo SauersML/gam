@@ -2036,18 +2036,25 @@ pub enum PosteriorCenter {
 }
 
 impl PosteriorCenter {
-    /// The largest posterior standard deviation of a linear predictor whose mean is averaged, in the
-    /// predictor's own units: a mean known to no better than a factor `e⁸ ≈ 3000` either way is not
-    /// known. It bounds no error of the averages below it. The centre is not sought along such a
-    /// predictor, so a row that is wider has no posterior mean, whatever the others have. Beside a
-    /// wall at zero the predictor is measured in the response's units and its law ends at the wall,
-    /// so there every width is averaged.
-    pub fn widest_averaged(feasibility: gam_problem::EtaFeasibility) -> f64 {
-        match feasibility {
-            gam_problem::EtaFeasibility::Unrestricted => 8.0,
-            gam_problem::EtaFeasibility::Positive | gam_problem::EtaFeasibility::Negative => {
-                f64::INFINITY
-            }
+    /// The largest posterior standard deviation of a linear predictor whose mean is averaged under a
+    /// link with a limit, in the predictor's own units: a mean known to no better than a factor
+    /// `e⁸ ≈ 3000` either way is not known. It bounds no error of the averages below it. The centre
+    /// is not sought along a wider predictor, so such a row has no posterior mean, whatever the
+    /// others have.
+    pub const WIDEST: f64 = 8.0;
+
+    /// [`Self::WIDEST`], or infinity where every width is averaged. A logistic or a probit mean is a
+    /// probability whose score grows no faster than the predictor, so a normal law of any width has
+    /// a centre near the posterior's. Beside a wall at zero the predictor is measured in the
+    /// response's units and its law ends at the wall.
+    pub fn widest_averaged(family: &gam_problem::LikelihoodSpec) -> f64 {
+        use gam_problem::{EtaFeasibility, InverseLink, StandardLink};
+        let probability =
+            matches!(family.link, InverseLink::Standard(StandardLink::Logit | StandardLink::Probit));
+        if probability || family.eta_feasibility() != EtaFeasibility::Unrestricted {
+            f64::INFINITY
+        } else {
+            Self::WIDEST
         }
     }
 }

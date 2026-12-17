@@ -353,7 +353,7 @@ pub fn with_posterior<T>(
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
     let widest = if shift.is_some() {
-        PosteriorCenter::widest_averaged(spec.eta_feasibility())
+        PosteriorCenter::widest_averaged(spec)
     } else {
         f64::INFINITY
     };

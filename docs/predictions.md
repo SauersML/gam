@@ -62,13 +62,16 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 [Marginal-slope](marginal-slope.md) models name the prediction `mean`, and
 multinomial models return one column per class.
 
-Under a link such as logit or log, a row the training data say almost nothing about has no
-posterior mean, for example a row of a group without a single event. Its prediction and
-its interval are NaN, `mean_plugin` is still given, and gamfit warns with the number of
-such rows. The other rows are not affected. A mean counts as unknown when the linear
-predictor of its row has a posterior standard deviation above 8. That limit promises no
-accuracy for the rows below it. If every training row is like that, `predict` refuses and
-names the number of events.
+Under a logit or probit link every row has a prediction, also a row of a group without a
+single event. Such a prediction is an approximation: read it together with its standard
+error.
+
+Under another curved link, such as log or cloglog, a row the training data say almost
+nothing about has no posterior mean. Its prediction and its interval are NaN,
+`mean_plugin` is still given, and gamfit warns with the number of such rows. The other
+rows are not affected. A mean counts as unknown when the linear predictor of its row has a
+posterior standard deviation above 8. That limit promises no accuracy for the rows below
+it. If every training row is like that, `predict` refuses and names the number of events.
 
 `return_type="dict"` (or `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`) sets the
 type of the table. `id_column="patient"` copies an identifier into it.
