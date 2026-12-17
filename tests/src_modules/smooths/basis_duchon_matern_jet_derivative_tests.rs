@@ -96,10 +96,18 @@ fn duchon_radial_jets_have_their_limits_at_a_center() {
     let smooth = kernel(4);
     assert_near(smooth.jets(0.0).t, smooth.jets(0.85e-4).t, 1e-2, "t");
     let smoother = kernel(5);
-    let sixth = duchon_phi_rrrrrr_collision(0.85, 2, 5, 4, &smoother.coefficients());
+    let coefficients = smoother.coefficients();
+    let sixth = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
+        0.85,
+        2,
+        5,
+        4,
+        &coefficients,
+        3,
+    );
     let jets = smoother.jets(0.0);
     assert!(jets.t_r.abs() < 1e-12, "t' is {}", jets.t_r);
-    assert!((jets.t_rr - sixth.expect("the limit") / 15.0).abs() < 1e-12, "t'' is {}", jets.t_rr);
+    assert!((jets.t_rr - sixth.expect("the limit").0 / 15.0).abs() < 1e-12, "t'' is {}", jets.t_rr);
     let (_, first, second) = kernel(3).triplet(0.0);
     let limit = duchonphi_rr_collision_psi_triplet(0.85, 2, 3, 4, &kernel(3).coefficients());
     assert!(first.abs() < 1e-12, "φ' is {first}");
@@ -403,8 +411,7 @@ fn given_contrasts_are_centered() {
     }
 }
 
-/// In even dimensions the terms with `r^{2j}` have logarithms that cancel. The differences
-/// stay out of the range where the kernel itself is made from these derivatives (#2315).
+/// In even dimensions the terms with `r^{2j}` have logarithms that cancel (#2315).
 #[test]
 fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
     for (d, p, s, j, h, limit) in [
@@ -418,8 +425,7 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
         let (pure, logarithm) =
             super::duchon_psi_derivatives::duchon_polyharmonic_block_taylor_r2j(d / 2 + j, d, j);
         assert!(pure == 0.0 && logarithm != 0.0 && coefficients.a[d / 2 + j] != 0.0);
-        assert!(0.5 * h > super::duchon_kernel_math::DUCHON_COLLISION_TAYLOR_REL);
-        let got = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision(
+        let got = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
             1.0,
             p,
             s,
@@ -427,7 +433,8 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
             &coefficients,
             j,
         )
-        .expect("a derivative");
+        .expect("a derivative")
+        .0;
         let center = kernel.value(0.0);
         let expected = if j == 1 {
             2.0 * (kernel.value(h) - center) / (h * h)
