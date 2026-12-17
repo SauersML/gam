@@ -9,12 +9,12 @@ use crate::bms::{
     LatentMeasureKind,
 };
 use crate::fit_orchestration::FitFailure;
-use crate::fit_orchestration::drivers::{
-    joint_rho_resolvability_domain, penalized_block_rho_domain,
-};
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::latent_law_compression::{CompressedLaw, DesignPoint};
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
+use gam_solve::estimate::rho_domain::{
+    coordinate_domain, penalty_range_gammas_from_gram, resolvability_interval,
+};
 
 /// The scores' axis in the fit and the law the kernel reads them on.
 pub(super) struct FitLatentLaw {
@@ -1076,12 +1076,28 @@ fn require_identified_frailty(
     Err(SurvivalMarginalSlopeError::UnsupportedConfiguration { reason }.into())
 }
 
-/// The start, lower and upper bound of every smoothing parameter, in block order.
+/// The start, lower and upper bound of one smoothing parameter.
 ///
-/// Each search starts in the middle of its range: there the penalty balances the design in the
-/// geometric middle of the directions it acts on, however the block's columns are scaled or mixed.
-/// A ratio of mean diagonals depends on both, and it starts a ridge on few directions several
-/// e-folds too strong, because it averages the ridge over every column of its block (gam#979).
+/// `gamma_j` is the design's curvature per unit of penalty in the `j`-th direction the penalty acts
+/// on. A strength frees the directions with a larger `gamma_j` and holds the others, so the search
+/// starts at the median: half of the directions are free, however the block's columns are scaled or
+/// mixed. A start that holds them all lies on a plateau of the criterion: its gradient there is
+/// zero and the search never frees the term (gam#979).
+pub(super) fn strength_start_and_domain(gram: &Array2<f64>, penalty: &Array2<f64>) -> [f64; 3] {
+    let mut gammas = penalty_range_gammas_from_gram(gram, penalty).unwrap_or_default();
+    gammas.retain(|&gamma| gamma > 0.0);
+    gammas.sort_by(f64::total_cmp);
+    let (lower, upper) = coordinate_domain(resolvability_interval(&gammas), None);
+    let count = gammas.len();
+    let start = if count == 0 {
+        0.5 * (lower + upper)
+    } else {
+        0.5 * (gammas[(count - 1) / 2].ln() + gammas[count / 2].ln())
+    };
+    [start.clamp(lower, upper), lower, upper]
+}
+
+/// [`strength_start_and_domain`] of every smoothing parameter, in block order.
 ///
 /// The time penalties act on the design's base columns and, with a time wiggle, on
 /// the warp's Jacobian at the baseline predictor, not on the zero placeholder tail,
@@ -1092,28 +1108,34 @@ fn rho_start_and_domain(
     slope_design: &TermCollectionDesign,
     extra: &ExtraBlocks,
 ) -> Result<[Array1<f64>; 3], FitFailure> {
+    let mut coordinates = Vec::new();
+    let gram_of = |design: &DesignMatrix| {
+        let dense = design.to_dense();
+        dense.t().dot(&dense)
+    };
     let acting_exit = time_block_acting_exit_design(
         &spec.time_block.design_exit,
         spec.time_block.offset_exit.view(),
         spec.timewiggle_block.as_ref(),
     )
     .map_err(FitFailure::input)?;
-    let (mut lower, mut upper) =
-        penalized_block_rho_domain(&acting_exit, spec.time_block.penalties.iter());
+    let time_gram = gram_of(&acting_exit);
+    for penalty in &spec.time_block.penalties {
+        coordinates.push(strength_start_and_domain(&time_gram, penalty));
+    }
     for surface in [marginal_design, slope_design] {
-        let (lo, hi) = joint_rho_resolvability_domain(
-            &surface.design,
-            &surface.penalties,
-            surface.penalties.len(),
-        );
-        lower.extend(lo.iter().copied());
-        upper.extend(hi.iter().copied());
+        let gram = gram_of(&surface.design);
+        for penalty in &surface.penalties {
+            let columns = penalty.col_range.clone();
+            let gram = gram.slice(s![columns.clone(), columns]).to_owned();
+            coordinates.push(strength_start_and_domain(&gram, &penalty.local));
+        }
     }
     for (design, penalties) in &extra.penalized_designs() {
-        let (lo, hi) = penalized_block_rho_domain(design, penalties.iter());
-        lower.extend(lo);
-        upper.extend(hi);
+        let gram = gram_of(design);
+        for penalty in penalties {
+            coordinates.push(strength_start_and_domain(&gram, penalty));
+        }
     }
-    let start = lower.iter().zip(&upper).map(|(lo, hi)| 0.5 * (lo + hi)).collect();
-    Ok([start, lower, upper].map(Array1::from_vec))
+    Ok([0, 1, 2].map(|k| coordinates.iter().map(|coordinate| coordinate[k]).collect()))
 }
