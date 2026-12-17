@@ -43,18 +43,30 @@ impl WorkingData<'_> {
     }
 }
 
-/// The size a smooth needs, and the strength its evidence is best at.
+/// A size of a smooth's nested chain, at the strength its evidence is best at.
 #[derive(Clone, Copy, Debug)]
-pub struct NeededSize {
+pub struct ScoredSize {
     pub internal_knots: usize,
     /// `ln λ` of the penalty `λ∫(f″)²`, not finite where no size has an evidence.
     pub log_strength: f64,
+    /// The log evidence it gives up against the size the smooth needs.
+    pub loss: f64,
+}
+
+/// The sizes of a smooth up to the one it needs.
+#[derive(Clone, Debug)]
+pub struct NeededSizes {
+    /// From the size the basis has to the one it needs, without those that give up no
+    /// less than a smaller one: the losses fall, and the last one is zero.
+    pub sizes: Vec<ScoredSize>,
+    /// The degrees of freedom of the curve at the size the basis has.
+    pub edf: f64,
     /// Whether the data or the evidence of the sizes decide it. They do not where
     /// rounding moves that evidence by a whole degree of freedom.
     pub certified: bool,
 }
 
-/// The internal knots `basis` needs for `data`, at least those it has: the
+/// The sizes of `basis` for `data`, from the one it has to the one it needs: the
 /// smallest size of its nested chain, up to `limit`, that meets the data
 /// ([`WorkingData::is_met_by`]) or whose evidence no other size betters by more
 /// than its criterion resolves.
@@ -69,7 +81,7 @@ pub fn needed_internal_knots(
     values: ArrayView2<'_, f64>,
     limit: usize,
     data: &WorkingData<'_>,
-) -> Result<Option<NeededSize>, BasisError> {
+) -> Result<Option<NeededSizes>, BasisError> {
     if let SmoothBasisSpec::ByVariable { inner, by_col, by } = basis {
         // `w(z − bf)² = wb²(z/b − f)²`. The rows with `b = 0` keep their place in
         // the covariate, where they help to lay the knots.
@@ -135,13 +147,21 @@ pub fn needed_internal_knots(
     let bars = scored.iter().map(|(best, resolution, ..)| best.value + resolution);
     let bar = bars.fold(f64::INFINITY, f64::min);
     let enough = |(best, _, met, _): &(Evidence, f64, bool, bool)| *met || best.value <= bar;
-    Ok(Some(match scored.iter().position(enough) {
-        Some(at) => NeededSize {
-            internal_knots: sizes[at],
-            log_strength: scored[at].0.rho,
-            certified: scored[at].2 || (all_compared && scored[at].3),
-        },
-        None => NeededSize { internal_knots: sizes[0], log_strength: f64::NAN, certified: false },
+    let Some(needed) = scored.iter().position(enough) else {
+        let size = ScoredSize { internal_knots: sizes[0], log_strength: f64::NAN, loss: 0.0 };
+        return Ok(Some(NeededSizes { sizes: vec![size], edf: 0.0, certified: false }));
+    };
+    let mut choices: Vec<ScoredSize> = Vec::new();
+    for (&internal_knots, (best, ..)) in sizes.iter().zip(&scored[..=needed]) {
+        let loss = (best.value - scored[needed].0.value).max(0.0);
+        if choices.last().is_none_or(|smaller| loss < smaller.loss) {
+            choices.push(ScoredSize { internal_knots, log_strength: best.rho, loss });
+        }
+    }
+    Ok(Some(NeededSizes {
+        sizes: choices,
+        edf: scored[0].0.free,
+        certified: scored[needed].2 || (all_compared && scored[needed].3),
     }))
 }
 
@@ -344,6 +364,8 @@ struct Evidence {
     value: f64,
     /// `tr((G + λS)⁻¹λS)`, increasing in `ρ`.
     penalized: f64,
+    /// The degrees of freedom of the curve, `tr((G + λS)⁻¹G)`.
+    free: f64,
     /// `β̂ᵀSβ̂`, decreasing in `ρ`.
     roughness: f64,
     /// `φ`: fixed, or profiled and then increasing in `ρ`.
@@ -466,10 +488,12 @@ impl SizeModel {
         if !value.is_finite() {
             return None;
         }
+        let penalized = rho.exp() * stacked.squares_through_inverse(&self.bending, bent);
         Some(Evidence {
             rho,
             value,
-            penalized: rho.exp() * stacked.squares_through_inverse(&self.bending, bent),
+            penalized,
+            free: size as f64 - penalized,
             roughness: (0..bent)
                 .map(|row| {
                     let bend = self.bending.row(row).iter().zip(&beta[row..]);
@@ -562,6 +586,23 @@ mod tests {
     fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
         SizeModel::new(x, data, &knots(x, size), DEGREE, &Ends::new(Default::default()))
             .expect("valid knots")
+    }
+
+    /// The size `basis` needs, after a look at the losses on the way to it.
+    fn needed_size(
+        basis: &SmoothBasisSpec,
+        values: ArrayView2<'_, f64>,
+        limit: usize,
+        data: &WorkingData<'_>,
+    ) -> Option<usize> {
+        let needed = needed_internal_knots(basis, values, limit, data).expect("a valid basis")?;
+        let falls = |pair: &[ScoredSize]| {
+            pair[0].internal_knots < pair[1].internal_knots && pair[0].loss > pair[1].loss
+        };
+        assert!(needed.sizes.windows(2).all(falls), "{needed:?}");
+        let last = needed.sizes.last().expect("a chain has its first size");
+        assert_eq!(last.loss, 0.0, "{needed:?}");
+        Some(last.internal_knots)
     }
 
     /// Every kind of pair of ends.
@@ -796,9 +837,8 @@ mod tests {
         let (response, weights) = (x.mapv(|x| (40.0 * x).sin()), Array1::ones(x.len()));
         let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
         let values = x.view().insert_axis(Axis(1));
-        let needed = needed_internal_knots(&uniform_basis(), values, 350, &data);
-        let needed = needed.expect("a valid basis");
-        assert!(needed.is_some_and(|needed| [39, 79].contains(&needed.internal_knots)), "{needed:?}");
+        let needed = needed_size(&uniform_basis(), values, 350, &data);
+        assert!(needed.is_some_and(|needed| [39, 79].contains(&needed)), "{needed:?}");
     }
 
     /// 200 cycles over the range in noise of a third of their power: no size below
@@ -816,10 +856,8 @@ mod tests {
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
             let values = x.view().insert_axis(Axis(1));
-            let needed = needed_internal_knots(&uniform_basis(), values, 700, &data);
-            let needed = needed.expect("a valid basis");
-            let enough = needed.is_some_and(|needed| needed.internal_knots >= 400);
-            assert!(enough, "range {range}: {needed:?}");
+            let needed = needed_size(&uniform_basis(), values, 700, &data);
+            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
         }
     }
 
@@ -847,8 +885,7 @@ mod tests {
             let response = Array1::from_shape_fn(x.len(), |i| truth(i) + noise(i));
             let data =
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
-            let needed = needed_internal_knots(&basis, values.view(), 700, &data);
-            needed.expect("a valid basis").map(|needed| needed.internal_knots)
+            needed_size(&basis, values.view(), 700, &data)
         };
         let level = |value: f64| ByVariableSpec::Level {
             value_bits: value.to_bits(),

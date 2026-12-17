@@ -39,7 +39,8 @@ fn rigid_intercept_slots_answer_repeats_and_solve_moved_iterates_afresh_2926() {
         .expect("materialise the law")
         .expect("an empirical law has root slots");
     let context = law.row_context(2, &grid.nodes).expect("the law's own grid");
-    let (q, b) = (0.7, 1.1);
+    // Slopes past the law's charts, which answer without a slot (gam#2928).
+    let (q, b) = (0.7, 5.1);
 
     let cold = anchor_derivatives_in_slot(q, b, context, 2, 0)
         .expect("cold solve")
@@ -51,7 +52,7 @@ fn rigid_intercept_slots_answer_repeats_and_solve_moved_iterates_afresh_2926() {
         .alpha;
     assert_eq!(repeat.to_bits(), cold.to_bits());
 
-    let (moved_q, moved_b) = (0.74, 1.06);
+    let (moved_q, moved_b) = (0.74, 5.06);
     let moved = anchor_derivatives_in_slot(moved_q, moved_b, context, 2, 0)
         .expect("moved solve")
         .alpha;
