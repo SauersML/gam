@@ -18,6 +18,7 @@
 use super::flex_jet::row_expansion::FlexRowPoint;
 use super::*;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
+use crate::marginal_slope_shared::eval_coeff4_at;
 use crate::test_support::skewed_grid;
 use ndarray::array;
 
