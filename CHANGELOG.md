@@ -24,7 +24,10 @@
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.
   The sizes are now scored on the rows of the fit in hand, as beside any other link. Only a smooth
-  that needs a larger size leads to another fit.
+  that needs a larger size leads to another fit. Each fit also needs fewer passes over the rows. A
+  simulated table with 20,000 rows and two smooths takes 26 s instead of 47 in 0.1.277, with the same
+  error. One with a faster wave takes 66 s instead of 144, with about a third of the error (four
+  threads).
 
 - **A survival prediction long before the first event no longer fails on its accuracy.** There the
   baseline is a straight line in log time, and nearly all of the uncertainty comes from the rare
