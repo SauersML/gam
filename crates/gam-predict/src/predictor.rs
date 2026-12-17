@@ -207,6 +207,18 @@ pub(crate) fn law_mean(
     Ok(Array1::from(mean))
 }
 
+/// The mean, variance and mean complement of a mixture, from each component's weight and its own
+/// three. The weights sum to one, and any of them may have rounded to zero.
+fn mixture_moments(components: &[(f64, (f64, f64, f64))]) -> (f64, f64, f64) {
+    let average = |of: &dyn Fn(&(f64, f64, f64)) -> f64| -> f64 {
+        components.iter().map(|(weight, moments)| weight * of(moments)).sum()
+    };
+    let mean = average(&|&(mean, _, _)| mean);
+    // The mean of the components' own variances and the variance of their means.
+    let variance = average(&|&(its_mean, variance, _)| variance + (its_mean - mean).powi(2));
+    (mean, variance, average(&|&(_, _, complement)| complement))
+}
+
 /// The moments of `g⁻¹(η)` over every row's posterior of `η`.
 pub(crate) fn law_moments(
     law: &ResolvedFamilyStrategy,
@@ -230,17 +242,11 @@ pub(crate) fn law_moments(
         if let &[(eta, _)] = components {
             return normal(eta, error);
         }
-        // The variance is the mean of the components' own and the variance of their means.
-        let (mut mass, mut mean, mut variance, mut complement) = (0.0, 0.0, 0.0, 0.0);
-        for &(eta, weight) in components {
-            let (its_mean, its_variance, its_complement) = normal(eta, error)?;
-            mass += weight;
-            let deviation = its_mean - mean;
-            mean += deviation * weight / mass;
-            variance += weight * (its_variance + deviation * (its_mean - mean));
-            complement += weight * its_complement;
-        }
-        Ok((mean, variance, complement))
+        let moments = components
+            .iter()
+            .map(|&(eta, weight)| Ok((weight, normal(eta, error)?)))
+            .collect::<Result<Vec<_>, EstimationError>>()?;
+        Ok(mixture_moments(&moments))
     })?;
     Ok(MeanMoments {
         mean: rows.iter().map(|row| row.0).collect(),
@@ -784,6 +790,19 @@ mod tests {
     /// The point is `E[g⁻¹(η)]` beside the linear predictor at the fitted coefficients (gam#1602). No
     /// band moves it, a saved fit reproduces it, and a fit that withheld its covariance integrates
     /// its Hessian for the point and refuses the band (gam#2985).
+    #[test]
+    fn a_component_without_weight_leaves_the_mixture_as_it_is() {
+        let parts = [(0.25, (0.2, 0.01, 0.8)), (0.75, (0.6, 0.03, 0.4))];
+        let (mean, variance, complement) = mixture_moments(&parts);
+        assert!((mean - 0.5).abs() < 1e-15 && (complement - 0.5).abs() < 1e-15);
+        assert!((variance - (0.025 + 0.1875 * 0.4_f64.powi(2))).abs() < 1e-15, "{variance}");
+        for at in 0..=2 {
+            let mut with = parts.to_vec();
+            with.insert(at, (0.0, (0.9, 0.05, 0.1)));
+            assert_eq!(mixture_moments(&with), (mean, variance, complement));
+        }
+    }
+
     #[test]
     fn a_curved_link_integrates_the_conditional_posterior() {
         let beta = array![0.4, -0.3];

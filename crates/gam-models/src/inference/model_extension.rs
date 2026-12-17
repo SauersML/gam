@@ -825,6 +825,7 @@ mod unseen_level_prior_scale_tests {
                 covariance_declined: None,
                 jeffreys_arming_evidence: None,
                 improper_penalty_null_posterior: None,
+                criterion_correction_trace: None,
                 outer_warm_start: None,
                 null_deviance: None,
                 binomial_trial_counts: false,
