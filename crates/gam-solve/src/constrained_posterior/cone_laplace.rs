@@ -2460,62 +2460,6 @@ mod tests {
         }
     }
 
-    /// Two rows that hold a mode against an indefinite curvature: the moments the posterior computes
-    /// from the raised precision are those of its law, integrated over the quadrant.
-    #[test]
-    fn two_rows_that_hold_a_mode_have_the_moments_of_their_law_4638() {
-        let multipliers = array![2.0, 3.0];
-        let own = array![[-0.2, 0.5], [0.5, 0.3]];
-        let units = |m: &Array2<f64>, power: i32| {
-            Array2::from_shape_fn((2, 2), |(i, j)| m[[i, j]] * (multipliers[i] * multipliers[j]).powi(power))
-        };
-        let (rows, zero) = (Array2::<f64>::eye(2), Array1::<f64>::zeros(2));
-        let raised = raised_precision(&rows, &zero, &zero, &multipliers, &units(&own, 1))
-            .expect("the multipliers hold both rows")
-            .expect("the curvature is indefinite")
-            .precision;
-        let determinant = raised[[0, 0]] * raised[[1, 1]] - raised[[0, 1]].powi(2);
-        let covariance = array![[raised[[1, 1]], -raised[[0, 1]]], [-raised[[0, 1]], raised[[0, 0]]]] / determinant;
-        let center = -covariance.dot(&multipliers);
-        let constraints = gam_problem::LinearInequalityConstraints::new(rows, zero).expect("two bounds");
-        let correction = crate::constrained_posterior::constrained_posterior_correction_from_covariance(
-            &covariance,
-            &center,
-            &constraints,
-        )
-        .expect("the moments exist")
-        .expect("both rows bind");
-        let mean = &correction.posterior_mean(&center) * &multipliers;
-        let spread = units(&correction.truncated_covariance_psd(&covariance, &constraints).expect("a covariance"), 1);
-
-        let x = units(&raised, -1);
-        let (steps, end) = (800_usize, 40.0);
-        let weight = |k: usize| if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
-        let (mut mass, mut first, mut second) = (0.0, [0.0; 2], [[0.0; 2]; 2]);
-        for i in 0..=steps {
-            for j in 0..=steps {
-                let e = [end * i as f64 / steps as f64, end * j as f64 / steps as f64];
-                let quadratic = x[[0, 0]] * e[0] * e[0] + 2.0 * x[[0, 1]] * e[0] * e[1] + x[[1, 1]] * e[1] * e[1];
-                let density = weight(i) * weight(j) * (-e[0] - e[1] - 0.5 * quadratic).exp();
-                mass += density;
-                for a in 0..2 {
-                    first[a] += density * e[a];
-                    for b in 0..2 {
-                        second[a][b] += density * e[a] * e[b];
-                    }
-                }
-            }
-        }
-        for a in 0..2 {
-            let exact = first[a] / mass;
-            assert!((mean[a] / exact - 1.0).abs() <= 5e-3, "mean {a}: {} against {exact}", mean[a]);
-            for b in 0..2 {
-                let exact = second[a][b] / mass - first[a] * first[b] / (mass * mass);
-                assert!((spread[[a, b]] - exact).abs() <= 1e-2, "covariance {a}{b}: {} against {exact}", spread[[a, b]]);
-            }
-        }
-    }
-
     #[test]
     fn negative_curvature_on_the_face_is_refused_by_name_2765() {
         let m = array![[1.0, 0.0], [0.0, -0.1]];

@@ -160,6 +160,8 @@ pub use cone_normalizer::{
     ConePairMotion, OrthantLogMass,
 };
 mod cone_laplace;
+#[cfg(test)]
+mod held_by_multipliers_tests;
 mod normal_lift;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
