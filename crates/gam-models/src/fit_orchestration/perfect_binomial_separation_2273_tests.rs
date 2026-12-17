@@ -7,7 +7,7 @@
 //! `x∈[10,·]`, step 0.1), reproducing down to n=6 with the default `y ~ x`
 //! formula. Before the two landed fixes, the fit hard-failed with NO model
 //! at n∈{6,10,20,30,40,100,150} (and a *different* failure signature —
-//! `hessian_psd=NO` — at every n tried for `y ~ smooth(x)`), while n∈{60,80,
+//! `hessian_psd=NO` — at every n tried for `y ~ s(x)`), while n∈{60,80,
 //! 400} happened to converge: a non-monotonic pass/fail-by-n pattern that was
 //! itself the tell that this was a fragile-outer-search bug, not a genuine
 //! capacity/identifiability boundary (see the issue's root-cause comments).
@@ -27,13 +27,13 @@
 //!      matches the certificate's bound by construction — this is what fixes
 //!      the *non*-Firth path's premature 1-outer-iteration give-up.
 //!
-//! They were not enough, and the issue was reopened. The `smooth(x)` and
+//! They were not enough, and the issue was reopened. The `s(x)` and
 //! non-logit arms needed four more, each a separate defect:
 //!   3. `detect_logit_instability` turned a converged, finite, well-penalized
 //!      logit fit into `PirlsStatus::Unstable` whenever its fitted η separated
 //!      the classes — which on separable data is what the CORRECT fit does. The
 //!      criterion was `+∞` over the whole region containing its own optimum, so
-//!      `y ~ smooth(x)` could not be fitted at any `n`. Under a penalty that
+//!      `y ~ s(x)` could not be fitted at any `n`. Under a penalty that
 //!      covers the separating direction the penalized objective is coercive, so
 //!      `β̂(λ)` is finite and unique even under exact separation; the saturation
 //!      heuristics are gone from the penalized branch and the genuinely unbounded
@@ -69,7 +69,7 @@
 //! enforces rather than a claim in a filename.
 #![cfg(test)]
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -183,7 +183,7 @@ fn exact_separation_linear_n_sweep_mints_2273() {
     }
 }
 
-/// The `smooth(x)` variant the issue reports failing at every n tried
+/// The `s(x)` variant the issue reports failing at every n tried
 /// (40/60/80/100) with a *different* signature (`hessian_psd=NO`, a
 /// genuinely indefinite outer REML Hessian rather than a gradient-tolerance
 /// miss) — a separate code path from the linear-term sweep above, so it gets
@@ -191,7 +191,7 @@ fn exact_separation_linear_n_sweep_mints_2273() {
 #[test]
 fn exact_separation_smooth_n_sweep_mints_2273() {
     for &n in &[40usize, 60, 80, 100] {
-        assert_exact_separation_mints(n, "y ~ smooth(x)", false);
+        assert_exact_separation_mints(n, "y ~ s(x)", false);
     }
 }
 

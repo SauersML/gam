@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 // Data structs: plain data only, no gam library types.
-// main.rs is responsible for all model/fit computation and populating these.
+// `gam_predict::model_report` computes every value.
 
 pub struct ReportInput {
     pub model_path: String,
@@ -35,13 +35,9 @@ pub struct ReportInput {
     /// outer loop measured it (`None` for cache-hit / gradient-free exits).
     pub outer_gradient_norm: Option<f64>,
     /// First-order optimality certificate (#934), when the fit recorded one.
-    /// Plain data so report.rs stays free of gam library types; main.rs maps
+    /// Plain data so this crate stays free of gam library types; the caller maps
     /// the fit's `OuterCriterionCertificate` into this row.
     pub criterion_certificate: Option<CriterionCertificateRow>,
-    /// Optional smoothing-forensics rows (#1892). These are diagnostic-only
-    /// snapshots aligned to fitted terms/blocks and expose the quantities that
-    /// distinguish over-smoothing mechanisms without changing any fit math.
-    pub smoothing_forensics: Vec<SmoothingForensicsRow>,
     /// None when the canonical fit retained no total effective degrees of freedom.
     pub edf_total: Option<f64>,
     pub r_squared: Option<f64>,
@@ -81,26 +77,10 @@ pub struct BasisCheckRow {
 }
 
 pub struct EdfBlockRow {
-    pub index: usize,
+    pub role: String,
     pub edf: f64,
-    pub role: Option<String>,
-}
-
-/// One row of the on-demand smoothing-forensics report (#1892).
-///
-/// All fields are plain renderer data. Paths are recorded as the sequence the
-/// fitting layer can prove it used; saved models often only retain the final
-/// value, in which case the path is a one-element vector rather than an
-/// invented history. EDF is split into the value consumed by the model/report
-/// criterion and the assembly/influence side when both channels are available.
-pub struct SmoothingForensicsRow {
-    pub term: String,
-    pub lambda_path: Vec<f64>,
-    pub sigma2_path: Vec<f64>,
-    pub edf_criterion: Option<f64>,
-    pub edf_assembly: Option<f64>,
-    pub double_penalty_range: Option<f64>,
-    pub double_penalty_null_space: Option<f64>,
+    /// The fitted smoothing parameters of the block's penalties.
+    pub lambdas: Vec<f64>,
 }
 
 /// First-order optimality evidence carried into a rendered report.
@@ -257,9 +237,7 @@ pub struct AnisotropicScalesRow {
 /// physical λ̂_ℓ per scale and the implied continuous order
 /// ŝ = −½ · (least-squares slope of ln λ̂_ℓ on ln ε_ℓ). `per_scale` empty
 /// means the term carries a single fused jet-energy penalty, so only the
-/// band and the spec's order are shown. main.rs computes everything
-/// (`measure_jet_implied_order` derives ŝ); this row stays plain data like
-/// the rest of the file.
+/// band and the spec's order are shown.
 pub struct MeasureJetSpectrumRow {
     pub term_name: String,
     pub eps_min: f64,
@@ -283,8 +261,7 @@ pub struct DiagnosticsInput {
 }
 
 /// Residuals whose null distribution is standard normal under a correct
-/// model (randomized-quantile / deviance, per family). main.rs computes the
-/// definition; this struct is plain plotting data. `values` is aligned with
+/// model (randomized-quantile / deviance, per family). `values` is aligned with
 /// `DiagnosticsInput::y_observed`; `sorted` and `theoretical_quantiles` are
 /// the Q-Q pairing at the same plotting positions.
 pub struct ResidualDiagnostics {
@@ -657,39 +634,27 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
         format!("<p class=\"muted\">{n_coef} parameters</p>\n{coef_table}")
     };
 
-    // EDF blocks
-    let has_roles = input.edf_blocks.iter().any(|b| b.role.is_some());
     let edf_rows = input
         .edf_blocks
         .iter()
-        .map(|b| {
-            if has_roles {
-                let role_label = b.role.as_deref().unwrap_or("\u{2014}");
-                format!(
-                    "<tr><td class=\"mono\">{}</td><td>{}</td><td class=\"num\">{:.4}</td></tr>",
-                    b.index,
-                    esc(role_label),
-                    b.edf
-                )
-            } else {
-                format!(
-                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{:.4}</td></tr>",
-                    b.index, b.edf
-                )
-            }
+        .enumerate()
+        .map(|(index, block)| {
+            let lambdas: Vec<_> = block.lambdas.iter().copied().map(format_significant).collect();
+            format!(
+                "<tr><td class=\"mono\">{index}</td><td>{}</td><td class=\"num\">{:.4}</td>\
+                 <td class=\"mono\">{}</td></tr>",
+                esc(&block.role),
+                block.edf,
+                lambdas.join(", ")
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let edf_header = if has_roles {
-        "<thead><tr><th>Block</th><th>Role</th><th>EDF</th></tr></thead>"
-    } else {
-        "<thead><tr><th>Block</th><th>EDF</th></tr></thead>"
-    };
     let edf_section = format!(
         "<section class=\"card\" id=\"sec-edf\">\n\
-         <h2>EDF by Penalty Block</h2>\n\
+         <h2>EDF by Coefficient Block</h2>\n\
          <div class=\"table-wrap\"><table>\n\
-         {edf_header}\n\
+         <thead><tr><th>Block</th><th>Role</th><th>EDF</th><th>Smoothing parameters</th></tr></thead>\n\
          <tbody>{edf_rows}</tbody>\n\
          </table></div>\n\
          </section>"
@@ -833,55 +798,6 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
             "<section class=\"card\" id=\"sec-mjet-spectrum\">\n\
              <h2>Measure-Jet Scale Spectrum</h2>\n\
              {lines}\n</section>"
-        )
-    };
-
-    // Smoothing forensics (#1892): compact, numeric rows used to distinguish
-    // dispersion→λ feedback, criterion/assembly EDF drift, double-penalty
-    // null-space shrinkage, and seed-screening failures. Empty means the saved
-    // fit did not retain enough diagnostic state; non-empty rows are rendered
-    // verbatim without re-deriving fit quantities in the renderer.
-    let smoothing_forensics_section = if input.smoothing_forensics.is_empty() {
-        String::new()
-    } else {
-        let fmt_path = |values: &[f64]| {
-            if values.is_empty() {
-                "—".to_string()
-            } else {
-                values
-                    .iter()
-                    .map(|value| format_significant(*value))
-                    .collect::<Vec<_>>()
-                    .join(" → ")
-            }
-        };
-        let fmt_opt = |value: Option<f64>| value.map(format_significant).unwrap_or_else(|| "—".to_string());
-        let rows = input
-            .smoothing_forensics
-            .iter()
-            .map(|row| {
-                format!(
-                    "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td>\
-                     <td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                     <td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-                    esc(&row.term),
-                    esc(&fmt_path(&row.lambda_path)),
-                    esc(&fmt_path(&row.sigma2_path)),
-                    fmt_opt(row.edf_criterion),
-                    fmt_opt(row.edf_assembly),
-                    fmt_opt(row.double_penalty_range),
-                    fmt_opt(row.double_penalty_null_space),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<section class=\"card\" id=\"sec-smoothing-forensics\">\n\
-             <h2>Smoothing Forensics</h2>\n\
-             <p class=\"muted\">Diagnostic-only state for over-smoothing investigations: λ and σ² paths, criterion-vs-assembly EDF, and double-penalty split.</p>\n\
-             <div class=\"table-wrap\"><table>\n\
-             <thead><tr><th>Term</th><th>λ path</th><th>σ² path</th><th>EDF criterion</th><th>EDF assembly</th><th>Range penalty</th><th>Null-space penalty</th></tr></thead>\n\
-             <tbody>{rows}</tbody>\n</table></div>\n</section>"
         )
     };
 
@@ -1076,9 +992,6 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
     if !input.measure_jet_spectra.is_empty() {
         nav_items.push(("sec-mjet-spectrum", "Measure-Jet"));
     }
-    if !input.smoothing_forensics.is_empty() {
-        nav_items.push(("sec-smoothing-forensics", "Forensics"));
-    }
     if !input.basis_checks.is_empty() {
         nav_items.push(("sec-basis-adequacy", "Basis Adequacy"));
     }
@@ -1251,7 +1164,6 @@ details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
 {continuous_section}
 {aniso_section}
 {measure_jet_section}
-{smoothing_forensics_section}
 {basis_check_section}
 {diagnostics_section}
 {smooth_section}
@@ -1275,7 +1187,6 @@ details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
         continuous_section = continuous_section,
         aniso_section = aniso_section,
         measure_jet_section = measure_jet_section,
-        smoothing_forensics_section = smoothing_forensics_section,
         basis_check_section = basis_check_section,
         diagnostics_section = diagnostics_section,
         smooth_section = smooth_section,
@@ -1582,7 +1493,6 @@ mod tests {
             convergence_status: "Converged".to_string(),
             outer_gradient_norm: None,
             criterion_certificate: None,
-            smoothing_forensics: vec![],
             edf_total: Some(3.2),
             r_squared: Some(0.85),
             coefficients: vec![CoefficientRow {
@@ -1591,9 +1501,9 @@ mod tests {
                 std_error: Some(0.05),
             }],
             edf_blocks: vec![EdfBlockRow {
-                index: 0,
+                role: "mean".to_string(),
                 edf: 3.2,
-                role: None,
+                lambdas: vec![0.1, 20.0],
             }],
             continuous_order: vec![],
             anisotropic_scales: vec![],
@@ -1770,22 +1680,11 @@ mod tests {
     }
 
     #[test]
-    fn render_html_includes_smoothing_forensics_when_present() {
-        let mut input = minimal_input("y ~ s(x)");
-        input.smoothing_forensics = vec![SmoothingForensicsRow {
-            term: "s(x)".to_string(),
-            lambda_path: vec![0.1, 0.2],
-            sigma2_path: vec![1.5],
-            edf_criterion: Some(3.0),
-            edf_assembly: Some(3.1),
-            double_penalty_range: Some(2.0),
-            double_penalty_null_space: Some(1.0),
-        }];
-        let html = render_html(&input).unwrap();
-        assert!(html.contains("Smoothing Forensics"));
-        assert!(html.contains("0.1 → 0.2"));
+    fn a_block_shows_its_role_and_every_smoothing_parameter() {
+        let html = render_html(&minimal_input("y ~ s(x)")).unwrap();
+        assert!(html.contains("<td>mean</td><td class=\"num\">3.2000</td>"), "{html}");
+        assert!(html.contains("<td class=\"mono\">0.1, 20</td>"), "{html}");
     }
-
 
     #[test]
     fn significant_notation_uses_the_rounded_decimal_exponent() {

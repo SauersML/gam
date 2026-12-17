@@ -40,7 +40,6 @@ const NOISE_SD: f64 = 0.05;
 
 fn high_edf_options() -> FitOptions {
     FitOptions {
-        compute_inference: true,
         max_iter: 200,
         tol: 1e-11,
         nullspace_dims: vec![0],

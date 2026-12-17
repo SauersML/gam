@@ -8,7 +8,7 @@ use gam_linalg::faer_ndarray::{
 };
 use gam_linalg::matrix::array2_bits_fingerprint;
 
-use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth, factor_singular_band};
+use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
@@ -1178,24 +1178,6 @@ impl std::ops::AddAssign<TermDerivs> for ObjectiveEval {
     }
 }
 
-/// `θ = √λ·‖E‖₂`, where the cache's `δ` are the exact squared singular values of `W + E`
-/// instead of the whitened penalty root `W` ([`factor_singular_band`]).
-///
-/// With `G = I + λWᵀW` the score terms then move, to first order, by
-///
-/// ```text
-///   |Δ log|G||        ≤ 2λ·‖W·G⁻¹‖_*·‖E‖₂           = 2θ·Σ √w,
-///   |Δ dp| = |Δ cᵀG⁻¹c| ≤ 2λ·‖W·G⁻¹c‖·‖G⁻¹c‖·‖E‖₂  = 2θ·√(Σ c²w)·√(Σ c²v²).
-/// ```
-///
-/// `‖E‖₂` goes with the largest `√δ`, which belongs to the column the data see least. A design
-/// whose columns span many orders of size loses the digits of the modes that count.
-fn spectrum_perturbation(cache: &GaussianRemlEigenCache, rho: f64) -> f64 {
-    let largest = PenaltyRangeSpectrum::of(cache).iter().fold(0.0_f64, f64::max);
-    let size = cache.penalty_eigenvalues.len();
-    factor_singular_band(size, size, (0.5 * (rho + largest.ln())).exp())
-}
-
 /// `½d·(log|H| − log|S|_+)` value with its analytic ρ-gradient/Hessian.
 ///
 /// The penalty-eigenvalue sum produces all three quantities from the SAME
@@ -1209,7 +1191,6 @@ fn gaussian_reml_logdet_term(
     let mut logdet_h = cache.logdet_xtwx;
     let mut trace_h = 0.0;
     let mut trace_h_deriv = 0.0;
-    let mut root_trace = 0.0;
     let mut edf = 0.0;
     // #2729: magnitude of every term summed into the log-determinant difference,
     // accumulated in the SAME loop that sums the terms themselves. It is what the
@@ -1227,7 +1208,6 @@ fn gaussian_reml_logdet_term(
         if delta > 0.0 {
             trace_h += mode.u;
             trace_h_deriv += mode.w;
-            root_trace += mode.w.sqrt();
         }
         edf += mode.v;
     }
@@ -1256,8 +1236,7 @@ fn gaussian_reml_logdet_term(
         value,
         grad: 0.5 * n_outputs * (trace_h - cache.penalty_rank as f64),
         hess: 0.5 * n_outputs * trace_h_deriv,
-        roundoff: 0.5 * n_outputs * accumulation_growth(operation_count) * logdet_magnitude
-            + n_outputs * spectrum_perturbation(cache, rho) * root_trace,
+        roundoff: 0.5 * n_outputs * accumulation_growth(operation_count) * logdet_magnitude,
         hess_roundoff: 0.5 * n_outputs * accumulation_growth(hess_operation_count) * trace_h_deriv,
     };
     (term, edf)
@@ -1295,7 +1274,6 @@ fn dispersion_residual_parts(
     rho: f64,
 ) -> DispersionResidualParts {
     let mut total_c2 = 0.0;
-    let mut shrunk_c2 = 0.0;
     let mut penalized_residual = 0.0;
     let mut dp_grad = 0.0;
     let mut dp_hess = 0.0;
@@ -1309,7 +1287,6 @@ fn dispersion_residual_parts(
         let c2 = projected_rhs_squared[[eig, output]];
         let mode = modal_kernels(rho, spectrum.get(eig));
         total_c2 += c2;
-        shrunk_c2 += c2 * mode.v * mode.v;
         penalized_residual += c2 * mode.u;
         dp_grad += c2 * mode.w;
         dp_hess += c2 * mode.k;
@@ -1323,7 +1300,6 @@ fn dispersion_residual_parts(
         dp_hess,
         dp_hess_magnitude,
         total_c2,
-        shrunk_c2,
     }
 }
 
@@ -1344,8 +1320,6 @@ struct DispersionResidualParts {
     /// absolute error is denominated in. `dp_hess` itself cancels.
     dp_hess_magnitude: f64,
     total_c2: f64,
-    /// `Σ c²·v²`: the squared length of the coordinates the fit keeps.
-    shrunk_c2: f64,
 }
 
 /// Per-output dispersion-prior term `½ν·(1 + log(2π·dp/ν))` with its analytic
@@ -1369,7 +1343,6 @@ fn gaussian_reml_dispersion_term(
         parts,
         ywy[output],
         cache.penalty_eigenvalues.len(),
-        spectrum_perturbation(cache, rho),
         nu,
     )
 }
@@ -1380,7 +1353,6 @@ fn dispersion_term_from_parts(
     parts: DispersionResidualParts,
     ywy: f64,
     summands: usize,
-    spectrum_perturbation: f64,
     nu: f64,
 ) -> TermDerivs {
     let dp = parts.unpenalized_residual + parts.penalized_residual;
@@ -1392,7 +1364,6 @@ fn dispersion_term_from_parts(
     let operation_count = summands.saturating_mul(3).saturating_add(3);
     let dp_magnitude = ywy.abs() + parts.total_c2.abs() + parts.penalized_residual.abs();
     let dp_roundoff = accumulation_growth(operation_count) * dp_magnitude;
-    let dp_spectrum = 2.0 * spectrum_perturbation * (parts.dp_grad * parts.shrunk_c2).sqrt();
     // `d/d(dp) of ½ν·log(dp) = ½ν/dp`: the logarithm converts `dp`'s RELATIVE
     // error into the value's absolute error, which is why a deviance sitting at
     // its own cancellation floor leaves this term with no significant digits.
@@ -1424,8 +1395,7 @@ fn dispersion_term_from_parts(
         value,
         grad: 0.5 * nu * parts.dp_grad / dp,
         hess,
-        roundoff: 0.5 * nu * ((dp_roundoff + dp_spectrum) / dp)
-            + accumulation_growth(4) * value.abs(),
+        roundoff: 0.5 * nu * (dp_roundoff / dp) + accumulation_growth(4) * value.abs(),
         hess_roundoff: 0.5 * nu * (a_roundoff + 2.0 * b.abs() * b_roundoff)
             + accumulation_growth(6) * hess.abs(),
     }
@@ -3330,9 +3300,8 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
         .filter(|&&value| value > natural_tolerance)
         .count();
     let nullity = p - penalty_rank;
-    // S = C'C. The singular values of C L^-T are accurate relative to the
-    // largest one, which the squared operator L^-1 S L^-T is only in its
-    // square. `spectrum_perturbation` prices what that leaves.
+    // S = C'C. Singular values of C L^-T preserve relative accuracy
+    // without forming the ill-conditioned squared operator L^-1 S L^-T.
     let root_transpose = Array2::from_shape_fn((p, p), |(row, col)| {
         if col < nullity {
             0.0
@@ -4675,6 +4644,7 @@ pub(crate) fn reml_log_lambda_of_spectrum(
         },
         None,
     )
+    .map(|(rho, _)| rho)
 }
 
 /// The REML objective with one profiled dispersion per response column.
@@ -5429,8 +5399,8 @@ mod tests {
                 slope * x[[row, 0]] + noise
             });
             let ridge = Array2::<f64>::eye(1);
-            let fit = gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None);
-            let fit = fit.expect("a fit");
+            let fit = gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None)
+                .expect("a fit");
             println!("slope {slope:e}: variance {}", fit.sigma2);
             if fit.sigma2.iter().any(|&variance: &f64| (variance - 0.0098).abs() > 0.002) {
                 wrong.push((slope, fit.sigma2));
@@ -8687,5 +8657,3 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
     }
 }
 
-#[cfg(test)]
-mod spectrum_roundoff_tests;

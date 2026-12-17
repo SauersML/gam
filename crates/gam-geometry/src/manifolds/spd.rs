@@ -146,36 +146,6 @@ impl RiemannianManifold for SpdManifold {
         Ok(flatten(&sym(&from_flat(vec, self.n, self.n)?)))
     }
 
-    /// Riemannian gradient under the affine-invariant metric
-    /// `⟨U,V⟩_P = tr(P⁻¹U P⁻¹V)`. For a scalar `f` with ambient differential
-    /// `E` (so `Df_P[ξ] = ⟨E, ξ⟩ = tr(Eᵀξ)`), the Riesz representative is the
-    /// closed form
-    ///
-    /// ```text
-    ///   grad f(P) = P · sym(E) · P,
-    /// ```
-    ///
-    /// which is symmetric (a genuine SPD tangent) and satisfies the defining
-    /// relation: for any symmetric tangent `ξ`,
-    /// `⟨grad, ξ⟩_P = tr(P⁻¹·P sym(E) P·P⁻¹·ξ) = tr(sym(E) ξ) = tr(Eᵀ ξ)`,
-    /// since the antisymmetric part of `E` contracts to zero against symmetric
-    /// `ξ`. This is the metric-raising default specialized to the affine metric —
-    /// computed directly here to avoid forming the `n²×n²` metric tensor, and to
-    /// stay exact. Merely projecting `E` to `sym(E)` ([`Self::project_tangent`]) is the
-    /// *Euclidean*-metric gradient and is wrong off the identity (issue #955).
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        use gam_linalg::faer_ndarray::fast_ab;
-        let p = self.matrix(point)?;
-        let e = sym(&from_flat(euclidean_grad, self.n, self.n)?);
-        // P · sym(E) · P (dense n×n chain, GPU-dispatched via fast_ab).
-        let grad = fast_ab(&fast_ab(&p, &e), &p);
-        Ok(flatten(&sym(&grad)))
-    }
-
     /// Analytic vector–Jacobian product of the affine-invariant exponential
     /// [`exp_map`](RiemannianManifold::exp_map), hand-derived via the
     /// Daleckii–Krein theorem.
@@ -303,40 +273,6 @@ mod tangent_basis_tests {
     use super::SpdManifold;
     use crate::manifold::RiemannianManifold;
     use ndarray::Array1;
-
-    /// The affine-invariant metric raise must satisfy the defining Riesz
-    /// identity and must not collapse to Euclidean tangent projection away
-    /// from the identity matrix.
-    #[test]
-    fn spd_riemannian_gradient_is_affine_metric_riesz_representative() {
-        let spd = SpdManifold::new(2);
-        let p = Array1::from(vec![2.0, 0.0, 0.0, 1.0]);
-        let differential = Array1::from(vec![1.0, 0.0, 0.0, 1.0]);
-        let tangent = Array1::from(vec![0.7, 0.2, 0.2, -0.3]);
-
-        let gradient = spd
-            .riemannian_gradient(p.view(), differential.view())
-            .expect("affine-invariant metric raise");
-        let metric = spd.metric_tensor(p.view()).expect("SPD metric tensor");
-        let lhs = gradient.dot(&metric.dot(&tangent));
-        let rhs = differential.dot(&tangent);
-        assert!(
-            (lhs - rhs).abs() <= 1.0e-12,
-            "Riesz identity failed: g_P(grad, xi)={lhs}, <E, xi>={rhs}"
-        );
-
-        let expected = Array1::from(vec![4.0, 0.0, 0.0, 1.0]);
-        for (got, want) in gradient.iter().zip(expected.iter()) {
-            assert!((got - want).abs() <= 1.0e-12);
-        }
-        let projected = spd
-            .project_tangent(p.view(), differential.view())
-            .expect("Euclidean tangent projection");
-        assert!(
-            (&gradient - &projected).dot(&(&gradient - &projected)) > 1.0,
-            "affine metric raise unexpectedly equals Euclidean projection"
-        );
-    }
 
     /// The SPD `tangent_basis` must be orthonormal under the affine-invariant
     /// metric `⟨U,V⟩_P = tr(P⁻¹U P⁻¹V)`, i.e. `Qᵀ W Q = I` with

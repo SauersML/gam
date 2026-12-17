@@ -306,8 +306,7 @@ pub struct RhoGradientParts {
 }
 
 /// The two floating-point spellings of the penalty energy `β̂ᵀS(λ)β̂` that the
-/// criterion and its ρ-gradient respectively read, plus the profiled-Gaussian
-/// scalars that connect them to `fixed_beta`.
+/// criterion and its ρ-gradient respectively read.
 ///
 /// `stable` is the inner solve's stable-basis emission (what the criterion
 /// VALUE uses); `block_sum` is `Σ_k λ_k q_k` rebuilt from the outer penalty
@@ -315,22 +314,14 @@ pub struct RhoGradientParts {
 /// per-block projection of). They are the same mathematical quantity, so any
 /// disagreement is a floating-point one; the ρ-derivative multiplies it by
 /// `λ_k`, which is why it must be measured rather than assumed small.
-///
-/// Recorded on BOTH dispersion arms (#2644). The channel reconstruction
-/// `dp_cgrad · (½λ_k q_k) / phi` is what the three scalars are for, and it is
-/// kept true on both: the profiled-Gaussian arm supplies the smooth
-/// deviance-floor chain factor and the profiled scale, while fixed dispersion
-/// — where the channel is bare `½λ_k q_k` — supplies `dp_cgrad = phi = 1.0`.
 #[derive(Clone, Copy, Debug)]
 pub struct PenaltyEnergyAudit {
     pub stable: f64,
     pub block_sum: f64,
-    pub dp_cgrad: f64,
-    pub phi: f64,
 }
 
-/// The rank split of the penalty the inner solve applied, beside the rank the
-/// criterion's `log|S(λ)|₊` ranges over.
+/// The penalized subspace the inner solve and `H` use, beside the one
+/// `log|S(λ)|₊` is taken on (#2454).
 #[derive(Clone, Debug)]
 pub struct PenaltyFrameAudit {
     /// The reconstruction's row count (`structural_rank`), and the dimension of
@@ -340,13 +331,12 @@ pub struct PenaltyFrameAudit {
     /// `‖U_⊥ᵀ β_t‖²` — how much of β̂ lives in the declared-null subspace.
     pub beta_null_energy: f64,
     /// The rank the criterion's own `−½ log|S(λ)|₊` term ranges over, and its
-    /// value. This is the OTHER half of the same-penalty question (#2454): the
-    /// `fixed_beta` channel and `H` both carry the split-projected `S̃`, whose
-    /// rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k` and can
-    /// therefore charge MORE directions than `½log|H|` will ever inflate. The
-    /// asymptotic slope of the criterion in ρ is `½(rank(S̃) − penalty_rank)`,
-    /// so any gap between these two integers is a linear-in-ρ ramp with no
-    /// interior optimum.
+    /// value. The `fixed_beta` channel and `H` both carry the split-projected
+    /// `S̃`, whose rank is `e_rows`, while `log|S|₊` is taken on `Σ_k λ_k S_k`
+    /// and can therefore charge MORE directions than `½log|H|` will ever
+    /// inflate. The asymptotic slope of the criterion in ρ is
+    /// `½(rank(S̃) − penalty_rank)`, so any gap between these two integers is a
+    /// linear-in-ρ ramp with no interior optimum.
     pub penalty_logdet_rank: usize,
     pub penalty_logdet_value: f64,
 }

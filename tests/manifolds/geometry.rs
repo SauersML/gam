@@ -3,13 +3,12 @@
 
 use gam::geometry::sphere::sphere_frechet_mean;
 use gam::geometry::{
-    CircleManifold, ConstantCurvature, EuclideanManifold, GeometryError, GeometryResult,
-    GrassmannManifold, ProductManifold, RiemannianManifold, RiemannianObjective,
-    RiemannianTrustRegion, SphereManifold, StiefelManifold, TorusManifold,
+    CircleManifold, ConstantCurvature, EuclideanManifold, GrassmannManifold, ProductManifold,
+    RiemannianManifold, SphereManifold, StiefelManifold, TorusManifold,
 };
 use gam::test_support::rng::TestRng;
 use gam_math::roundoff::unit_normalization_band;
-use ndarray::{Array1, Array2, ArrayView1, array};
+use ndarray::{Array1, Array2, array};
 use std::f64::consts::{PI, TAU};
 
 fn largest(gap: &Array1<f64>) -> f64 {
@@ -87,7 +86,7 @@ fn the_exponential_from_a_point_off_the_sphere_ends_on_it() {
 }
 
 #[test]
-fn retractions_keep_angles_from_minus_pi_to_below_pi() {
+fn steps_keep_angles_from_minus_pi_to_below_pi() {
     let mixed: Vec<Box<dyn RiemannianManifold>> =
         vec![Box::new(CircleManifold::new()), Box::new(EuclideanManifold::new(2))];
     let cases: [(Box<dyn RiemannianManifold>, _, _, _); 4] = [
@@ -107,7 +106,7 @@ fn retractions_keep_angles_from_minus_pi_to_below_pi() {
         ),
     ];
     for (manifold, point, step, turns) in cases {
-        let end = manifold.retract(point.view(), step.view()).expect("a point");
+        let end = manifold.exp_map(point.view(), step.view()).expect("a point");
         assert!(largest(&(&end - &(&point + &step - turns * TAU))) < 1e-12, "{end}");
         assert!(end.iter().all(|angle| (-PI..PI).contains(angle)), "{end}");
     }
@@ -122,42 +121,12 @@ fn a_step_between_subspaces_does_not_depend_on_the_frame() {
     let projector = |turn: Array2<f64>| {
         let [frame, step] =
             [&frame, &step].map(|m| Array1::from_iter(m.dot(&turn).iter().copied()));
-        let end = subspaces.retract(frame.view(), step.view()).expect("a point");
+        let end = subspaces.exp_map(frame.view(), step.view()).expect("a point");
         let end = end.into_shape_with_order((4, 2)).expect("a frame");
         end.dot(&end.t())
     };
     let gap = projector(Array2::eye(2)) - projector(array![[0.0, -1.0], [1.0, 0.0]]);
     assert!(gap.iter().all(|value| value.abs() < 1e-8), "{gap}");
-}
-
-#[test]
-fn a_search_starts_within_the_trust_radius_and_stays_at_a_minimum() {
-    struct Bowl(Vec<Array1<f64>>);
-    impl RiemannianObjective for Bowl {
-        fn value_gradient(
-            &mut self,
-            point: ArrayView1<'_, f64>,
-        ) -> GeometryResult<(f64, Array1<f64>)> {
-            self.0.push(point.to_owned());
-            Ok((0.5 * point.dot(&point), point.to_owned()))
-        }
-    }
-    let search = RiemannianTrustRegion {
-        radius: 0.05,
-        value_band: f64::EPSILON,
-        max_iter: 1,
-        grad_tol: 0.0,
-    };
-    let (start, mut bowl) = (array![1.0, 0.0], Bowl(Vec::new()));
-    let end = search.minimize(&EuclideanManifold::new(2), &mut bowl, start.view());
-    assert!(matches!(end, Err(GeometryError::NonConvergence { .. })), "one step is not enough");
-    let steps = bowl.0.iter().map(|point| point - &start).map(|step| step.dot(&step).sqrt());
-    let longest = steps.fold(0.0, f64::max);
-    assert!(longest > 0.0 && longest <= 0.05 + 1e-12, "the step is {longest}");
-
-    let (search, bottom) = (RiemannianTrustRegion::default(), array![0.0, 0.0]);
-    let end = search.minimize(&EuclideanManifold::new(2), &mut bowl, bottom.view());
-    assert_eq!(end.expect("the minimum"), bottom);
 }
 
 /// The inverse of cosh near 1 lost the distance between near points (#514), and a floor under

@@ -26,11 +26,10 @@ const PSI: [f64; 3] = [0.30, -0.15, 0.20];
 /// Data that are their own centers, so the geometry is fixed while `ψ` moves.
 struct Fixture {
     data: Array2<f64>,
-    double_penalty: bool,
 }
 
 impl Fixture {
-    fn new(double_penalty: bool) -> Self {
+    fn new() -> Self {
         let data = array![
             [-1.0, -0.6, 0.2],
             [-0.7, 0.1, -0.4],
@@ -41,7 +40,7 @@ impl Fixture {
             [1.4, 0.8, -0.7],
             [0.55, -0.45, 0.15],
         ];
-        Self { data, double_penalty }
+        Self { data }
     }
 
     fn spec(&self, psi: [f64; 3]) -> MaternBasisSpec {
@@ -52,7 +51,6 @@ impl Fixture {
             length_scale: MaternLengthScale::fixed((-mean).exp()),
             nu: MaternNu::ThreeHalves,
             include_intercept: false,
-            double_penalty: self.double_penalty,
             identifiability: Default::default(),
             aniso_log_scales: Some(psi.iter().map(|v| v - mean).collect()),
         }
@@ -85,7 +83,7 @@ fn largest(m: &Array2<f64>) -> f64 {
 /// the largest entry with cancellation, and the stencil weights add up to `1/h` or
 /// `4/h²`.
 fn check_design(order: i32, h: f64) {
-    let fixture = Fixture::new(false);
+    let fixture = Fixture::new();
     let analytic = fixture.analytic();
     let analytic = if order == 1 { analytic.design_first } else { analytic.design_second_diag };
     assert_eq!(analytic.len(), 3, "one dense derivative per axis on this small fixture");
@@ -126,7 +124,7 @@ fn aniso_design_raw_psi_second_diagonal_matches_single_axis_fd() {
 
 #[test]
 fn aniso_penalty_raw_psi_derivatives_match_single_axis_fd() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let AnisoBasisPsiDerivatives { penalties_first, penalties_second_diag, .. } =
         fixture.analytic();
     let penalties = |axis: usize, step: f64| -> Vec<Array2<f64>> {

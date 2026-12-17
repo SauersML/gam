@@ -4,6 +4,9 @@
 //! two slopes, on a row with both deviation blocks active, the production
 //! contractions match the dense row program contracted along the same directions
 //! from the same intercept root.
+//!
+//! Ban-scanner-safe: a bare `#[cfg(test)] mod factored_link_block_3290_tests;`
+//! in `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
 use super::flex_row::FOURTH_DEGREE;

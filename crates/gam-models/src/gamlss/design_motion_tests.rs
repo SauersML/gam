@@ -395,12 +395,6 @@ fn spec(design: &Array2<f64>) -> ParameterBlockSpec {
         name: "block".to_string(),
         design: dense(design.slice(s![..N, ..]).to_owned()),
         offset: Array1::zeros(N),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }

@@ -2164,7 +2164,6 @@ mod row_covariance_cache_tests {
             initial_log_lambdas: Array1::zeros(1),
             initial_beta: Some(beta.clone()),
             gauge_priority: priority,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         };
         let specs = vec![

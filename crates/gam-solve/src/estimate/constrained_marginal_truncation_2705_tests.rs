@@ -364,7 +364,6 @@ fn a_fit_publishes_the_corrected_law_of_its_own_columns() {
         0.3 * x[[i, 1]] + 0.1 * x[[i, 2]] + 0.7 * x[[i, 3]] + 0.5 * ((i * i) as f64).sin()
     });
     let options = FitOptions {
-        compute_inference: true,
         max_iter: 200,
         tol: 1e-10,
         nullspace_dims: vec![0],

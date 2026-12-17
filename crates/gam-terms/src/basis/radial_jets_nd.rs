@@ -492,8 +492,8 @@ pub fn duchon_sae_atom_third_jet(
 }
 
 /// Resolve the per-axis metric weights `w_a = exp(2·ψ_a)` that the Matérn
-/// forward design (`build_matern_basis` → `StreamingMaternEvaluator` /
-/// `ChunkedKernelDesignOperator`) applies, **bit-for-bit**.
+/// forward design (`build_matern_basis` → `ChunkedKernelDesignOperator`)
+/// applies, **bit-for-bit**.
 ///
 /// The forward path centres the supplied anisotropy log-scales through
 /// [`centered_aniso_contrasts`] (subtract the mean, zero tiny residuals) and
@@ -580,9 +580,8 @@ pub fn matern_design_nd(
 /// ```
 ///
 /// At `r_A = 0` the kernel is at a smooth maximum and the jet is exactly `0`.
-/// This is the metric-aware analogue of pairing
-/// [`matern_radial_first_derivative_nd`] with `(t − c)/r`; combining the two
-/// isotropic helpers ignores `w_a` and therefore differentiates a *different*
+/// This is the metric-aware analogue of `φ'(r) · (t − c)/r` at the isotropic
+/// distance `r`, which ignores `w_a` and therefore differentiates a *different*
 /// function whenever anisotropy is active (issue #437).
 pub fn matern_input_location_jet_nd(
     t: ArrayView2<'_, f64>,

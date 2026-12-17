@@ -81,7 +81,6 @@ fn inner_assembly<'dp>(
         deriv_provider: Some(deriv_provider),
         firth: None,
         nullspace_dim: None,
-        barrier_config: None,
         ext_coords: psi.coords,
         ext_coord_pair_fn: psi.ext_ext_fn.map(rendered),
         rho_ext_pair_fn: psi.rho_ext_fn.map(rendered),
@@ -192,19 +191,6 @@ pub(crate) fn unresolved_direction(
     })
 }
 
-/// The factorization of an assembled, symmetrized joint matrix.
-fn joint_operator(
-    matrix: &Array2<f64>,
-    mode: PseudoLogdetMode,
-) -> Result<Arc<dyn HessianFactorization>, CustomFamilyError> {
-    match BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode) {
-        Ok(operator) => Ok(Arc::new(operator)),
-        Err(error) => Err(CustomFamilyError::trial_point(format!(
-            "BlockCoupledOperator from joint Hessian: {error}"
-        ))),
-    }
-}
-
 /// Whether the criterion's log-determinant is the projected one, `½ log|Zᵀ M Z|₊` on the inner
 /// mode's active face (`Z = I` when no row is active).
 ///
@@ -256,13 +242,14 @@ pub(crate) fn joint_outer_evaluate(
         }
         matrix
     };
+    let factor = |matrix: Array2<f64>| {
+        factor_joint_hessian(&matrix, pseudo_logdet_mode).map_err(CustomFamilyError::trial_point)
+    };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
-    let hessian_op = joint_operator(&with_jeffreys(curvature), pseudo_logdet_mode)?;
+    let hessian_op = factor(with_jeffreys(curvature))?;
     let mode_response_op = jeffreys
         .as_ref()
-        .map(|jeffreys| {
-            joint_operator(&with_jeffreys(Some(&jeffreys.complete)), pseudo_logdet_mode)
-        })
+        .map(|jeffreys| factor(with_jeffreys(Some(&jeffreys.complete))))
         .transpose()?;
 
     let projected = criterion_is_projected(inner, pseudo_logdet_mode);
@@ -415,7 +402,8 @@ pub(crate) fn joint_outer_evaluate_efs(
     let scale = likelihood.rho_curvature_scale;
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
-    let hessian_op = joint_operator(&precision, pseudo_logdet_mode)?;
+    let hessian_op = factor_joint_hessian(&precision, pseudo_logdet_mode)
+        .map_err(CustomFamilyError::trial_point)?;
     let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
         projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
     } else {

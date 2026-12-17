@@ -934,10 +934,10 @@ def test_survival_marginal_slope_weibull_n3000_returns_under_60s() -> None:
     started = time.monotonic()
     model = gamfit.fit(
         df,
-        "Surv(entry, exit, event) ~ smooth(bmi) + smooth(hba1c)",
+        "Surv(entry, exit, event) ~ s(bmi) + s(hba1c)",
         survival_likelihood="marginal-slope",
         z_column="age",
-        slope_formula="smooth(bmi) + smooth(hba1c)",
+        slope_formula="s(bmi) + s(hba1c)",
     )
     elapsed = time.monotonic() - started
     assert elapsed < 60.0, f"survival marginal-slope fit took {elapsed:.1f}s"
@@ -1076,7 +1076,7 @@ def test_every_shape_constraint_fits_data_that_bind_it(kind: str) -> None:
     All four documented univariate shape-constraint kinds — not just
     ``monotone_increasing`` — must fit clean, well-conditioned 1D data
     through the high-level ``gamfit.fit`` boundary without tripping the
-    ``InnerSolutionBuilder`` penalty-dimension ``assert_eq!`` (which used
+    ``InnerAssembly`` penalty-dimension ``assert_eq!`` (which used
     to cross the FFI as ``fit_table panicked inside Rust boundary``).
 
     The active inequality set from ``monotone_decreasing`` / ``convex`` /

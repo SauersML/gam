@@ -25,23 +25,18 @@ const COUNTS: [f64; 4] = [0.0, 1.0, 2.0, 3.0];
 /// #961).
 #[test]
 fn all_names_of_a_family_mean_the_same() {
-    let table: [(ResponseFamily, StandardLink, &[&str]); 8] = [
+    let table: [(ResponseFamily, StandardLink, &[&str]); 7] = [
         (Poisson, Log, &["poisson", "poisson(log)"]),
         (Gamma, Log, &["gamma", "gamma(log)", "Gamma(log)", "gamma + log"]),
         (Gaussian, Identity, &["gaussian", "gaussian(identity)"]),
         (
             Tweedie { p: 1.5 },
             Log,
-            &["tweedie(p=1.5)", "tweedie(1.5)", "tweedie-log(p=1.5)", "tweedie-log(p=1.5) + log"],
+            &["tweedie(p=1.5)", "tweedie(1.5)", "tweedie(p=1.5) + log"],
         ),
-        (Binomial, Logit, &["binomial", "binomial(logit)", "binomial-logit", "binomial + logit"]),
-        (Binomial, Logit, &["bernoulli", "bernoulli-logit"]),
-        (
-            Binomial,
-            Probit,
-            &["binomial(probit)", "Binomial(Probit)", "binomial + probit", "bernoulli-probit"],
-        ),
-        (Binomial, CLogLog, &["binomial(cloglog)", "binomial + cloglog", "bernoulli(cloglog)"]),
+        (Binomial, Logit, &["binomial", "binomial(logit)", "binomial + logit"]),
+        (Binomial, Probit, &["binomial(probit)", "Binomial(Probit)", "binomial + probit"]),
+        (Binomial, CLogLog, &["binomial(cloglog)", "binomial + cloglog"]),
     ];
     for (family, link, names) in table {
         for name in names {
@@ -52,7 +47,7 @@ fn all_names_of_a_family_mean_the_same() {
     }
     // These two have a second parameter, which the bare name sets.
     for names in [
-        &["beta", "beta(logit)", "beta + logit", "beta-logit + logit"][..],
+        &["beta", "beta(logit)", "beta + logit"][..],
         &["negative-binomial", "negative-binomial(log)"],
     ] {
         let [first, rest @ ..] = names else {
@@ -70,8 +65,9 @@ fn all_names_of_a_family_mean_the_same() {
 #[test]
 fn a_wrong_name_is_refused_with_the_reason() {
     for (name, reasons) in [
-        ("binomial_logit", &["use `binomial-logit`"][..]),
-        ("definitely-not-a-family", &["unknown family", "bernoulli", "gaussian", "poisson"]),
+        ("binomial_logit", &["use `binomial(logit)`"][..]),
+        ("bernoulli", &["use `binomial`"]),
+        ("definitely-not-a-family", &["unknown family", "binomial", "gaussian", "poisson"]),
         ("poisson()", &["unknown family"]),
         ("poisson(banana)", &["unknown link", "banana"]),
         ("gaussian + banana", &["unsupported link type", "banana"]),
@@ -83,7 +79,7 @@ fn a_wrong_name_is_refused_with_the_reason() {
         ("gaussian(logit)", &["not supported for family"]),
         ("poisson(probit)", &["not supported for family"]),
         ("gamma(logit)", &["not supported for family"]),
-        ("binomial-probit + logit", &["pins link"]),
+        ("binomial(probit) + logit", &["pins link"]),
     ] {
         match resolve(name, &COUNTS) {
             Ok(found) => panic!("{name} is {found:?}"),

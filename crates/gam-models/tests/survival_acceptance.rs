@@ -6,7 +6,7 @@ use gam_data::EncodedDataset;
 use gam_models::inference::model::FittedModel;
 use gam_models::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictResult,
-    SurvivalPredictionCovarianceMode, predict_survival,
+    InferenceCovarianceMode, predict_survival,
 };
 use ndarray::Array1;
 
@@ -44,11 +44,6 @@ mod weibull_scaffold_direct_sum_1561;
 fn initialize_cpu_fitting() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        drop(
-            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-            )),
-        );
         // Match the public fitting startup's stack allowance for survival jets.
         rayon::ThreadPoolBuilder::new()
             .stack_size(64 << 20)
@@ -82,7 +77,7 @@ fn predict_at(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     };
-    predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
+    predict_survival(request, InferenceCovarianceMode::Conditional)
         .unwrap_or_else(|error| panic!("the prediction failed: {error}"))
 }
 

@@ -126,29 +126,23 @@ class Summary:
     smooth_terms : list of dict
         The mgcv-style per-smooth significance table: one record per
         smooth / random-effect term with keys ``name``, ``edf``, ``ref_df``,
-        ``lambdas`` (the term's smoothing parameters) and — for penalized
-        smooths — ``chi_sq`` and ``p_value`` from the
-        variance-component score test of ``f = 0`` (Lin 1997; Zhang & Lin 2003).
-        A row has ``edf_rank_bound``, the reason in words, when the fit could not
+        ``lambdas`` (the term's smoothing parameters), ``chi_sq`` and ``p_value`` from the
+        variance-component test of ``f = 0``: the likelihood ratio of the term's
+        score with and without the effect, averaged over the size of the effect.
+        The other terms are projected out, and the term's own fitted smoothing
+        parameter is never read, so the p-value is an exact null tail for a
+        Gaussian response. ``chi_sq`` is the squared length of the whitened score
+        and ``ref_df`` its number of coordinates, which is its null mean; the
+        p-value also uses the direction of the score.
+        For the levels of a balanced factor it is the analysis-of-variance ``F``
+        test. With few groups, a term that is constant within groups gets a p-value
+        that is too small when the ``edf`` of the group is near zero. A row has ``edf_rank_bound``, the reason in words, when the fit could not
         certify that ``edf`` lies between 0 and the rank of its penalty; ``edf`` and
-        :attr:`edf_total` are then the computed values, whatever they are.
-        The score fits the other terms only and weights the term's directions by
-        its fixed structural penalties, one variance component per penalty on
-        its own null scale, so it never reads the term's own fitted
-        smoothing parameter, and its reference law (a weighted
-        :math:`\\chi^2_1` sum, over :math:`\\chi^2_\\nu/\\nu` when the scale is
-        estimated, with the scale taken from the residual of the full model fit
-        unpenalized on :math:`\\nu = n^+ - \\mathrm{rank}(X^\\top W X)`) is
-        the null law at the fitted smoothing parameters of the other terms;
-        ``chi_sq`` is scaled so its null mean is ``ref_df``.
-        Random-effect blocks carry the score test of their variance component
-        against its exact boundary null law, or a ``"random_effect_*"``
-        reason when it could not be scored. A smooth with no valid
+        :attr:`edf_total` are then the computed values, whatever they are. A term with no valid
         p-value has ``None`` for ``chi_sq`` and ``p_value`` and carries a
         ``p_value_unavailable`` reason: ``"shape_constrained"`` (the
-        null is the apex of the constraint cone), ``"unpenalized_direction"``
-        (a direction no penalty shrinks is a fixed effect the variance-component
-        null does not remove), ``"fit_curvature_unavailable"`` (the model kept no
+        null is the apex of the constraint cone),
+        ``"fit_curvature_unavailable"`` (the model kept no
         exact penalized Hessian and weighted Gram), ``"dispersion_unavailable"``
         (the coefficient covariance scale cannot be resolved),
         ``"not_identified"``, ``"indefinite_curvature"`` (a custom family's
@@ -167,11 +161,6 @@ class Summary:
         reason, so an absence is never reported without its reason — the same
         contract as :attr:`reml_score_unavailable`.
 
-        This ``p_value`` needs only the saved model. For the **second-order-accurate**, Bartlett-corrected
-        likelihood-ratio p-value (the exact Lawley factor auto-applied whenever the
-        family carries closed-form cumulant jets) call
-        :meth:`Model.smooth_significance(data) <gamfit.Model.smooth_significance>`,
-        which runs the per-term constrained refits the saved-model summary cannot.
     covariance_kind : str or None
         ``"smoothing-corrected"`` or ``"conditional"`` depending on which
         posterior covariance variant was returned. The kind, the ``std_error``
@@ -192,8 +181,7 @@ class Summary:
         field the check did not measure is ``None``, as ``p_value`` is in a row
         whose ``provenance`` is not ``"radial_enrichment"``. A
         small ``p_value`` says the fit's residuals still carry structure in that
-        smooth's covariates which its realized basis cannot represent. See
-        :meth:`gamfit.Model.basis_check` for the construction and its limits.
+        smooth's covariates which its realized basis cannot represent.
         Empty when the fit recorded none.
     convergence : dict
         How the optimization that produced this fit terminated, read from the

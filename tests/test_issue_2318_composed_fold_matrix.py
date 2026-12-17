@@ -18,10 +18,10 @@ pytest.importorskip("gamfit._rust")
 
 
 _CASES = (
-    ("y ~ smooth(a) + smooth(b) + smooth(c) + d", "add_d"),
-    ("y ~ cyclic(b) + smooth(a) + c", "cyclic"),
-    ("y ~ smooth(a) + smooth(b) + smooth(c) + e", "add_e"),
-    ("y ~ te(a, b) + smooth(c) + d", "tensor_smooth"),
+    ("y ~ s(a) + s(b) + s(c) + d", "add_d"),
+    ("y ~ cyclic(b) + s(a) + c", "cyclic"),
+    ("y ~ s(a) + s(b) + s(c) + e", "add_e"),
+    ("y ~ te(a, b) + s(c) + d", "tensor_smooth"),
     ("y ~ te(a, b) + te(c, e) + f", "tensor_tensor"),
 )
 

@@ -16,12 +16,6 @@ fn time_block_post_update_leaves_beta_unchanged() {
         name: "time_transform".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((1, 1)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
 
@@ -283,12 +277,6 @@ fn linkwiggle_block_post_update_leaves_beta_unchanged() {
         name: "linkwiggle".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((1, 2)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     let returned = family

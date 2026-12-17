@@ -43,7 +43,7 @@ pub const EVENT_HISTORY_MODEL_KIND: &str = "event-history";
 /// Version of the saved event-history model. Version 3 holds the coefficient
 /// posterior and the measured marks' units, and reads the loadings, the rates and the
 /// noise scales from the coefficients.
-const EVENT_HISTORY_MODEL_VERSION: u64 = 3;
+pub(crate) const EVENT_HISTORY_MODEL_VERSION: u64 = 3;
 
 /// The frozen schema, the law, the reference evolution and the posterior, as
 /// one document.

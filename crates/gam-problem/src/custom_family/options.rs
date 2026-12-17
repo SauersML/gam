@@ -21,8 +21,7 @@ pub use crate::validate_blockspec_consistency;
 /// must validate the *consistency* of the specs they are handed — never the
 /// fit-level "at least one block" precondition, which belongs to the fit entry
 /// points (`validate_blockspecs`). An empty, self-consistent argument set is a
-/// valid no-op probe of the operator path (the operator may ignore the specs
-/// entirely), so it must not panic here.
+/// valid no-op probe, so it must not panic here.
 pub(crate) fn assert_valid_blockspecs(specs: &[ParameterBlockSpec], context: &str) {
     assert!(
         validate_blockspec_consistency(specs).is_ok(),

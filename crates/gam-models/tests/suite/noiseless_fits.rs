@@ -42,16 +42,20 @@ fn fitted(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<Vec<f64>
     fit_of(formula, headers, rows).map(|(_, fitted)| fitted)
 }
 
-/// The root mean squared error over the standard deviation of `y`, the last column.
+/// The error of [`missed_share`] that the fit of `formula` makes.
 fn relative_error(formula: &str, headers: &[&str], rows: &[Vec<f64>]) -> Result<f64, String> {
-    let fitted = fitted(formula, headers, rows)?;
+    let error = missed_share(&fitted(formula, headers, rows)?, rows);
+    eprintln!("{formula}: relative error {error:.3e}");
+    Ok(error)
+}
+
+/// The root mean squared error of `fitted` over the standard deviation of `y`, the last column.
+fn missed_share(fitted: &[f64], rows: &[Vec<f64>]) -> f64 {
     let y: Vec<f64> = rows.iter().map(|row| *row.last().expect("y")).collect();
     let mean = y.iter().sum::<f64>() / y.len() as f64;
     let spread: f64 = y.iter().map(|value| (value - mean).powi(2)).sum();
     let missed: f64 = fitted.iter().zip(&y).map(|(fit, value)| (fit - value).powi(2)).sum();
-    let error = (missed / spread).sqrt();
-    eprintln!("{formula}: relative error {error:.3e}");
-    Ok(error)
+    (missed / spread).sqrt()
 }
 
 #[test]
@@ -97,9 +101,12 @@ fn a_response_without_noise_is_fitted() {
     ];
     let mut failures = Vec::new();
     for (formula, headers, rows) in cases {
+        // The criterion takes a residual below 1e-4 of the spread for exact. Only this Matérn smooth
+        // cannot follow its response so closely: its basis has no plane.
+        let limit = if formula == "y ~ matern(x, z)" { 3.0e-3 } else { 1.0e-4 };
         match relative_error(formula, headers, rows) {
-            Ok(error) if error < 0.05 => {}
-            Ok(error) => failures.push(format!("{formula}: relative error {error:.3e}")),
+            Ok(error) if error < limit => {}
+            Ok(error) => failures.push(format!("{formula}: relative error {error:.3e}, limit {limit:e}")),
             Err(refusal) => failures.push(format!("{formula}: {refusal}")),
         }
     }
@@ -146,7 +153,8 @@ fn a_steep_linear_term_leaves_the_smooth_beside_it_alone() {
 
 /// `bc=anchored` makes the curve flat at both ends, and this one rises at 1 there. What is missed
 /// lies in the outermost knot spans and shrinks with the cube of their width, so that every larger
-/// basis is better. The fit still ends once it misses a thousandth of the curve's spread.
+/// basis is better. The fit still ends at the first size that misses less than a thousandth of the
+/// curve's spread: half as many columns miss more.
 #[test]
 fn a_curve_against_its_fixed_ends_does_not_grow_the_basis_for_ever() {
     let rows: Vec<Vec<f64>> = (0..4000)
@@ -155,8 +163,10 @@ fn a_curve_against_its_fixed_ends_does_not_grow_the_basis_for_ever() {
             vec![x, x * (1.0 - x) * (1.0 + 0.5 * (std::f64::consts::PI * x).sin())]
         })
         .collect();
-    let (result, _) = fit_of("y ~ s(x, bc=anchored)", &["x", "y"], &rows).expect("a fit");
-    let columns = result.fit.beta.len();
-    println!("{columns} columns");
-    assert!(columns <= 170, "{columns} columns");
+    let headers = ["x", "y"];
+    let (result, fitted) = fit_of("y ~ s(x, bc=anchored)", &headers, &rows).expect("a fit");
+    let (columns, error) = (result.fit.beta.len(), missed_share(&fitted, &rows));
+    let half = format!("y ~ s(x, bc=anchored, k={})", columns / 2);
+    let half = relative_error(&half, &headers, &rows).expect("a fit of half the size");
+    assert!(error <= 1.0e-3 && half > 1.0e-3, "{columns} columns miss {error:e}, half {half:e}");
 }

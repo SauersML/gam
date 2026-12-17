@@ -1,9 +1,8 @@
 //! The exact outer ρ-Hessian of the latched #784 block-local correction.
 //!
 //! The correction enters the REML/LAML cost as `−Δ_b` with
-//! `Δ_b = Σ_k V_k + Ψ`: one Gauss–Hermite piece `V_k` per block axis (or one
-//! for a single-axis block) plus, when the block is split by axis, the
-//! mixed-axis term `Ψ = Σ_T κ_T f_T` ([`MixedAxisRule`]). Every quantity either
+//! `Δ_b = Σ_k V_k + Ψ`: one piece `V_k` per block axis plus, for two axes or
+//! more, the mixed-axis term `Ψ = Σ_T κ_T f_T` ([`MixedAxisRule`]). Every quantity either
 //! reads depends on ρ through three smooth objects, and this module carries
 //! each of them to second order:
 //!
@@ -29,54 +28,6 @@ use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av, fast_xt_dia
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold;
 use ndarray::ShapeBuilder;
 use std::ops::Range;
-
-/// Whether the correction's ρ-Hessian exists in closed form for this fit.
-/// `Err` names the mathematical reason it does not.
-///
-/// The excess `F = Σ ψ(η̂+s) − ψ(η̂) − ψ'(η̂)s − ½W s²` has the row derivatives
-/// this module uses only when `W = ψ''(η̂)`: the exported curvature is the
-/// likelihood's observed information, or a canonical link where the Fisher
-/// weights coincide with it. The split block's `Ψ` reads the same excess on
-/// nodes that move several axes at once, so it needs nothing past these.
-pub(super) fn block_correction_hessian_support(
-    pirls_result: &PirlsResult,
-    target: &Gam784BlockTarget<'_>,
-    axis_split: bool,
-    block_dim: usize,
-) -> Result<(), String> {
-    if !matches!(pirls_result.firth, crate::pirls::FirthDiagnostics::Inactive) {
-        return Err(
-            "the Firth-penalized inner objective has no closed-form ρ-derivative of its \
-             Jeffreys term through the block eigenframe"
-                .to_string(),
-        );
-    }
-    if pirls_result.derivatives_unsupported {
-        return Err("the inner solve exports no likelihood derivatives past the curvature".to_string());
-    }
-    if target.canonical_rows.is_none()
-        && (!matches!(
-            pirls_result.exported_laplace_curvature,
-            crate::pirls::ExportedLaplaceCurvature::ObservedExact
-        ) || !crate::pirls::supports_observed_hessian_curvature_for_likelihood(
-            &target.likelihood,
-            &target.inverse_link,
-        ))
-    {
-        return Err(format!(
-            "the exported curvature of {:?} is not the likelihood's observed information, so \
-             W ≠ ψ''(η̂) and the excess F has no closed-form second derivative in η̂",
-            reml_spec(&target.likelihood).response
-        ));
-    }
-    if !axis_split && block_dim >= 2 {
-        return Err(format!(
-            "a {block_dim}-axis block integrated by one tensor rule has no exact curvature, so \
-             its excess has no closed-form second derivative"
-        ));
-    }
-    Ok(())
-}
 
 /// `ψ'(η̂+s) − ψ'(η̂)` and `ψ''(η̂+s)` on the rows `rows`, which `s` displaces.
 fn displaced_rows(
@@ -144,8 +95,7 @@ pub(super) enum PieceRule<'r> {
 
 /// Everything the Hessian reads besides the block target.
 pub(super) struct BlockCorrectionHessianInputs<'x> {
-    pub(super) axis_split: bool,
-    /// The rule each piece was integrated by (one piece for `m = 1`).
+    /// The rule each axis was integrated by.
     pub(super) piece_rules: &'x [PieceRule<'x>],
     /// A split block's mixed-axis rule and its node measure at this evaluation.
     pub(super) mixed: Option<(&'x MixedAxisRule, &'x MixedAxisPosterior)>,
@@ -917,22 +867,13 @@ pub(super) fn block_correction_cost_hessian(
         })
         .collect();
 
-    let piece_count = if inputs.axis_split { m } else { 1 };
-    if inputs.piece_rules.len() != piece_count {
-        crate::bail_invalid_estim!(
-            "#784 ρ-Hessian: {} piece rules for {piece_count} pieces",
-            inputs.piece_rules.len()
-        );
-    }
-    if !inputs.axis_split && m != 1 {
-        crate::bail_invalid_estim!(
-            "#784 ρ-Hessian: a {m}-axis block under one tensor rule has no closed-form Hessian"
-        );
+    if inputs.piece_rules.len() != m {
+        crate::bail_invalid_estim!("#784 ρ-Hessian: {} piece rules for {m} axes", inputs.piece_rules.len());
     }
     let mut hessian = Array2::<f64>::zeros((n_rho, n_rho));
     let mut implied_gradient = Array1::<f64>::zeros(n_rho);
-    let mut piece_values = Vec::with_capacity(piece_count);
-    for k in 0..piece_count {
+    let mut piece_values = Vec::with_capacity(m);
+    for k in 0..m {
         let axis_target = block_axis_target(target, k);
         let piece = piece_second_order(
             &axis_target,

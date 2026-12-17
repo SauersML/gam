@@ -106,11 +106,6 @@ fn dataset(law: &DeclaredLatentLaw) -> (gam_data::EncodedDataset, usize) {
 
 #[test]
 fn anchored_survival_marginal_slope_fit_runs_on_default_worker_stacks_2967() {
-    drop(
-        gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-            gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-        )),
-    );
     #[cfg(target_os = "macos")]
     gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 

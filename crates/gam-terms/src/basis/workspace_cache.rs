@@ -383,12 +383,79 @@ pub(crate) fn matern_identifiability_transform(
     }
 }
 
+/// The penalties of a Matérn smooth, from what its metadata records.
+///
+/// The metadata keeps the length scale in the units of the data and the centers in the
+/// standardized frame, so the scale is converted. At another scale than the design's the
+/// penalty would charge functions the design does not hold (#706).
+pub fn matern_operator_penalty_triplet_from_metadata(
+    metadata: &BasisMetadata,
+) -> Result<FilteredPenalties, BasisError> {
+    let BasisMetadata::Matern {
+        centers,
+        length_scale,
+        periodic,
+        nu,
+        include_intercept,
+        identifiability_transform,
+        aniso_log_scales,
+        input_scale,
+    } = metadata
+    else {
+        crate::bail_invalid_basis!("Matérn operator penalties require Matérn metadata");
+    };
+    matern_operator_penalty_triplet_at_length_scale(
+        centers.view(),
+        periodic.as_deref(),
+        identifiability_transform.as_ref(),
+        *nu,
+        *include_intercept,
+        aniso_log_scales.as_deref(),
+        input_scale
+            .to_standardized_units(*length_scale)
+            .standardized_value(),
+    )
+}
+
+/// The mass, tension, stiffness and, from ν = 5/2 on, third-order energies of a Matérn smooth
+/// at its centers, each normalized and with a strength of its own.
+///
+/// They stand in place of the kernel norm `β'K_CCβ` of mgcv's `bs="gp"`. With the kernel norm
+/// the error for ν = 3/2 was the same (0.0554), and `matern(x, nu=5/2)` on sin(2π·8·x) was
+/// flattened (error 0.70), because one strength cannot let a high frequency through (#1074).
+///
+/// `effective_length_scale` is in the frame of the centers. The builder and the search over
+/// the length scale both come here. Which energies there are follows from the smoothness of
+/// the kernel and not from its length scale, and `operator_chart_scale` keeps that true in f64.
+pub fn matern_operator_penalty_triplet_at_length_scale(
+    centers: ArrayView2<'_, f64>,
+    periodic: Option<&[Option<f64>]>,
+    identifiability_transform: Option<&Array2<f64>>,
+    nu: MaternNu,
+    include_intercept: bool,
+    aniso_log_scales: Option<&[f64]>,
+    effective_length_scale: f64,
+) -> Result<FilteredPenalties, BasisError> {
+    let centers = expand_periodic_centers(&centers.to_owned(), periodic)?;
+    filter_penalty_candidates(build_matern_operator_penalty_candidates(
+        centers.view(),
+        effective_length_scale,
+        nu,
+        include_intercept,
+        identifiability_transform,
+        aniso_log_scales,
+    )?)
+}
+
+/// The penalties of [`matern_operator_penalty_triplet_at_length_scale`] before the empty ones
+/// are taken out. `tension` and the third order leave out the decay to the nearest center,
+/// which `f64` cannot hold at a short length scale.
 pub(crate) fn build_matern_operator_penalty_candidates(
     centers: ArrayView2<'_, f64>,
     length_scale: f64,
     nu: MaternNu,
     include_intercept: bool,
-    z_opt: Option<&Array2<f64>>,
+    identifiability_transform: Option<&Array2<f64>>,
     aniso_log_scales: Option<&[f64]>,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     let ops = build_matern_collocation_operator_matrices(
@@ -397,283 +464,23 @@ pub(crate) fn build_matern_operator_penalty_candidates(
         length_scale,
         nu,
         include_intercept,
-        z_opt.map(|z| z.view()),
+        identifiability_transform.map(|z| z.view()),
         aniso_log_scales,
     )?;
-    // Gate the operator dials on the Matérn-ν RKHS smoothness so a rough kernel
-    // (e.g. ν=1/2) is not over-smoothed by a higher-order roughness penalty its
-    // own RKHS norm does not control (#707).
-    let matern_spec = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, centers.ncols());
-    operator_penalty_candidates_from_collocation(
-        &ops.d0,
-        &ops.d1,
-        &ops.d2,
-        ops.d3.as_ref(),
-        ops.decay,
-        &matern_spec,
-    )
-}
-
-/// True when every entry of `m` is finite.
-fn matrix_all_finite(m: &Array2<f64>) -> bool {
-    m.iter().all(|v| v.is_finite())
-}
-
-/// Discrete function Gram on Matérn's frozen center support.
-///
-/// The embedded primary contains `K_CC` in its kernel block. Evaluating the
-/// represented raw basis at the same centers gives `[K_CC | 1]`; applying the
-/// final kernel-identifiability chart and taking `B_CᵀB_C` therefore provides
-/// an exact compact Gram for this finite-rank representation without touching
-/// the training rows.
-pub(crate) fn matern_center_function_gram(
-    embedded_kernel: &Array2<f64>,
-    include_intercept: bool,
-    full_transform: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, BasisError> {
-    if embedded_kernel.nrows() != embedded_kernel.ncols() {
-        crate::bail_dim_basis!("Matérn embedded kernel penalty must be square");
-    }
-    let total = embedded_kernel.nrows();
-    let k = total
-        .checked_sub(usize::from(include_intercept))
-        .ok_or_else(|| BasisError::InvalidInput("Matérn basis width underflow".to_string()))?;
-    if k == 0 {
-        crate::bail_invalid_basis!("Matérn function metric requires at least one center");
-    }
-    let mut center_design = Array2::<f64>::zeros((k, total));
-    center_design
-        .slice_mut(s![.., 0..k])
-        .assign(&embedded_kernel.slice(s![0..k, 0..k]));
-    if include_intercept {
-        center_design.column_mut(k).fill(1.0);
-    }
-    let center_design = match full_transform {
-        Some(transform) => fast_ab(&center_design, transform),
-        None => center_design,
-    };
-    Ok(symmetrize_penalty(&fast_ata(&center_design)))
-}
-
-/// The Matérn primary penalty `Zᵀ K Z`, built from the kernel's own energy
-/// factor so it is PSD by construction.
-///
-/// `K` is a Matérn kernel matrix at the centers, positive semidefinite as a
-/// kernel. Forming `Zᵀ K Z` densely and then testing it for PSD judged roundoff
-/// against the wrong scale. At a length scale long against the cloud `K` tends
-/// to the all-ones matrix, the identifiability chart removes that limit, and
-/// what is left is a difference of unit-size entries: its roundoff is
-/// `O(n·ε·‖K‖)` while its largest eigenvalue is `O((κr)²)`. The dense test
-/// measured that roundoff relative to the small result and refused a PSD kernel
-/// at a length scale the κ window admits — `matern(x, z)` under gamma-log at
-/// ψ = −8.94 stopped the fit with a minimum eigenvalue of −4.07e-15 against a
-/// tolerance of 7.72e-16 (#2817).
-///
-/// So the spectrum is taken on `K` itself, against its own roundoff envelope
-/// `α·n·ε·‖K‖`. An eigenvalue inside the envelope is roundoff of a PSD matrix
-/// and carries no energy; one below it means `K` is not a kernel matrix and is
-/// refused. The factor `Λ₊^{1/2}Vᵀ` restricted through `Z` represents `Zᵀ K Z`
-/// on the resolved spectrum, and the dense PSD test never runs (#2318: rank
-/// revelation acts on the factor, not on its Gram).
-pub(crate) fn matern_primary_penalty(
-    penalty_kernel: &Array2<f64>,
-    full_transform: Option<&Array2<f64>>,
-) -> Result<ConstructiveQuadratic, BasisError> {
-    // gam#1379 — a degenerate trial geometry can make the kernel non-finite; we
-    // cannot ship that as a penalty (the range-block eigensolve would abort the
-    // fit), so surface a clear basis error instead of an opaque downstream one.
-    if !matrix_all_finite(penalty_kernel) {
-        crate::bail_invalid_basis!(
-            "Matérn double-penalty kernel Gram is non-finite; the kernel `K` could not \
-             be formed at this length scale (degenerate geometry). Widen the data \
-             spread, change the length scale, or drop the term."
-        );
-    }
-    let (sym, evals, evecs) = spectral_summary(penalty_kernel)?;
-    let tolerance = generalized_spectral_tolerance(&evals, &sym);
-    if let Some(&negative) = evals.iter().find(|&&value| value < -tolerance) {
-        return Err(BasisError::IndefinitePenalty {
-            context: "Matérn kernel penalty".to_string(),
-            min_eigenvalue: negative,
-            tolerance,
-            guidance: "a Matérn kernel matrix is positive semidefinite; negative curvature \
-                       beyond its roundoff envelope means the kernel was mis-assembled"
-                .to_string(),
-        });
-    }
-    let kept: Vec<usize> = (0..evals.len())
-        .filter(|&index| evals[index] > tolerance)
-        .collect();
-    let mut factor = Array2::<f64>::zeros((kept.len(), sym.nrows()));
-    for (row, &index) in kept.iter().enumerate() {
-        let scale = evals[index].sqrt();
-        for column in 0..sym.nrows() {
-            factor[[row, column]] = scale * evecs[[column, index]];
-        }
-    }
-    let factor = match full_transform {
-        Some(transform) => fast_ab(&factor, transform),
-        None => factor,
-    };
-    ConstructiveQuadratic::from_energy_factor(factor, "Matérn primary kernel penalty")
-}
-
-pub(crate) fn matern_double_penalty_candidates(
-    primary: ConstructiveQuadratic,
-    function_gram: &Array2<f64>,
-    include_intercept: bool,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let p = primary.dense().nrows();
-    if primary.dense().dim() != function_gram.dim() || !matrix_all_finite(function_gram) {
-        crate::bail_invalid_basis!(
-            "Matérn center function Gram is non-finite or does not match the primary penalty"
-        );
-    }
-    let mut candidates = vec![normalize_constructive_penalty_candidate(
-        primary,
-        PenaltySource::Primary,
-    )?];
-    // K_CC is strictly positive definite after center rank reduction. The ONLY
-    // structural null direction is the explicitly appended intercept. Kernel
-    // eigenvalues near a floating-point tolerance remain range directions; they
-    // must be conditioned/reduced, never reclassified into a κ-dependent null
-    // projector. This makes penalty topology structural and κ-invariant.
-    if include_intercept {
-        let mut intercept_frame = Array2::<f64>::zeros((p, 1));
-        intercept_frame[[p - 1, 0]] = 1.0;
-        let shrinkage = function_space_subspace_shrinkage(&intercept_frame, function_gram)?;
-        candidates.push(normalize_penalty_candidate(
-            shrinkage,
-            PenaltySource::DoublePenaltyNullspace,
-        )?);
-    }
-    Ok(candidates)
-}
-
-pub(crate) fn build_matern_double_penalty_candidates(
-    spline: &MaternSplineBasis,
-    full_transform: Option<&Array2<f64>>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let primary = matern_primary_penalty(&spline.penalty_kernel, full_transform)?;
-    let include_intercept = spline.num_polynomial_basis == 1;
-    let function_gram =
-        matern_center_function_gram(&spline.penalty_kernel, include_intercept, full_transform)?;
-    matern_double_penalty_candidates(primary, &function_gram, include_intercept)
-}
-
-/// Creates a Matérn spline basis from data and centers.
-///
-/// The design is `[K | 1]` when `include_intercept=true` and `[K]` otherwise, where:
-/// - `K_ij = k(||x_i - c_j||; length_scale, nu)` is the Matérn kernel block.
-///
-/// The default kernel penalty is `alpha' S alpha` with `S_jl = k(||c_j - c_l||)`, embedded
-/// in the full coefficient space. With intercept included, that column is unpenalized by
-/// `penalty_kernel`.
-///
-/// NOTE: This follows the RKHS Gram construction S = K_CC (not K_CC^{-1}) in
-/// coefficient space, with global scaling absorbed by the smoothing parameter λ.
-pub(crate) fn create_matern_spline_basiswithworkspace(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    aniso_log_scales: Option<&[f64]>,
-    workspace: &mut BasisWorkspace,
-) -> Result<MaternSplineBasis, BasisError> {
-    let n = data.nrows();
-    let d = data.ncols();
-    let k = centers.nrows();
-    let total_cols = k + usize::from(include_intercept);
-    let dense_bytes = dense_design_bytes(n, total_cols);
-    if dense_bytes > workspace.policy().max_single_materialization_bytes {
-        crate::bail_invalid_basis!(
-            "Matérn basis dense design exceeds resource policy: n={n}, p={total_cols}, dense={:.1} MiB, cap={:.1} MiB",
-            dense_bytes as f64 / (1024.0 * 1024.0),
-            workspace.policy().max_single_materialization_bytes as f64 / (1024.0 * 1024.0),
-        );
-    }
-
-    if d == 0 {
-        crate::bail_invalid_basis!("Matérn basis requires at least one covariate dimension");
-    }
-    if k == 0 {
-        crate::bail_invalid_basis!("Matérn basis requires at least one center");
-    }
-    if centers.ncols() != d {
-        crate::bail_dim_basis!(
-            "Matérn basis dimension mismatch: data has {d} columns, centers have {}",
-            centers.ncols()
-        );
-    }
-    if data.iter().any(|v| !v.is_finite()) || centers.iter().any(|v| !v.is_finite()) {
-        crate::bail_invalid_basis!("Matérn basis requires finite data and center values");
-    }
-    validate_matern_length_scale(length_scale)?;
-    if let Some(eta) = aniso_log_scales {
-        if eta.len() != d {
-            crate::bail_dim_basis!(
-                "aniso_log_scales length {} does not match data dimension {d}",
-                eta.len()
-            );
-        }
-        if eta.iter().any(|v| !v.is_finite()) {
-            crate::bail_invalid_basis!("aniso_log_scales must contain finite values");
-        }
-    }
-
-    // Distance computation: anisotropic when eta is present, isotropic otherwise.
-    // Under anisotropy we work in y-space (y = Ax), so r = |Ah| replaces |h|.
-    let mut kernel_block = Array2::<f64>::zeros((n, k));
-    let mut center_kernel = Array2::<f64>::zeros((k, k));
-    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
-    let kernel_result: Result<(), BasisError> = kernel_block
-        .axis_iter_mut(Axis(0))
-        .into_par_iter()
-        .enumerate()
-        .try_for_each(|(i, mut row)| {
-            for j in 0..k {
-                let r = if let Some(scales) = axis_scales.as_deref() {
-                    aniso_distance_rows_with_scales(data, i, centers, j, scales)
-                } else {
-                    euclidean_distance_rows(data, i, centers, j)
-                };
-                row[j] = matern_kernel_from_distance(r, length_scale, nu)?;
-            }
-            Ok(())
-        });
-    kernel_result?;
-    // Center-center Gram matrix K_CC. In RKHS form, the kernel penalty on
-    // radial coefficients is alpha^T K_CC alpha.
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        let r = if let Some(scales) = axis_scales.as_deref() {
-            aniso_distance_rows_with_scales(centers, i, centers, j, scales)
-        } else {
-            euclidean_distance_rows(centers, i, centers, j)
-        };
-        matern_kernel_from_distance(r, length_scale, nu)
-    })?;
-
-    let mut basis = Array2::<f64>::zeros((n, total_cols));
-    basis.slice_mut(s![.., 0..k]).assign(&kernel_block);
-    if include_intercept {
-        basis.column_mut(k).fill(1.0);
-    }
-
-    let mut penalty_kernel = Array2::<f64>::zeros((total_cols, total_cols));
-    // RKHS coefficient penalty uses the center Gram matrix directly:
-    //   S = K_CC  (not K_CC^{-1}).
-    // This matches Duchon/Matérn spline theory where alpha^T K_CC alpha is the
-    // native-space quadratic form up to a global scaling absorbed by lambda.
-    penalty_kernel
-        .slice_mut(s![0..k, 0..k])
-        .assign(&center_kernel);
-
-    Ok(MaternSplineBasis {
-        basis,
-        penalty_kernel,
-        num_polynomial_basis: usize::from(include_intercept),
+    let gate = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, centers.ncols());
+    let on = |dial: &OperatorPenaltySpec| matches!(dial, OperatorPenaltySpec::Active { .. });
+    [
+        (on(&gate.mass).then_some(&ops.d0), PenaltySource::OperatorMass, 0.0),
+        (on(&gate.tension).then_some(&ops.d1), PenaltySource::OperatorTension, ops.decay),
+        (on(&gate.stiffness).then_some(&ops.d2), PenaltySource::OperatorStiffness, 0.0),
+        (ops.d3.as_ref(), PenaltySource::OperatorThirdOrder, ops.decay),
+    ]
+    .into_iter()
+    .filter_map(|(operator, source, decay)| Some((operator?, source, decay)))
+    .map(|(operator, source, decay)| {
+        collocation_operator_penalty_candidate(operator, source, decay, "Matérn operator penalty")
     })
+    .collect()
 }
 
 #[inline]
@@ -1601,84 +1408,6 @@ mod spherical_farthest_point_symmetry_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod matern_function_metric_tests {
-    use super::*;
-    use ndarray::array;
-
-    #[test]
-    fn center_metric_null_ridge_is_covariant_and_targets_only_intercept_function() {
-        let center_kernel = array![[1.4, 0.3, 0.1], [0.3, 1.2, 0.2], [0.1, 0.2, 1.1]];
-        let mut embedded = Array2::<f64>::zeros((4, 4));
-        embedded.slice_mut(s![0..3, 0..3]).assign(&center_kernel);
-        let gram =
-            matern_center_function_gram(&embedded, true, None).expect("raw center function Gram");
-        let base = matern_double_penalty_candidates(
-            matern_primary_penalty(&embedded, None).expect("raw primary"),
-            &gram,
-            true,
-        )
-        .expect("raw candidates");
-        assert_eq!(base.len(), 2);
-        let raw_ridge = base[1].matrix.dense() * base[1].normalization_scale;
-
-        let intercept = array![[0.0], [0.0], [0.0], [1.0]];
-        let action_error = (&raw_ridge.dot(&intercept) - &gram.dot(&intercept))
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            action_error < 2.0e-13,
-            "ridge must equal G on the structural intercept; error={action_error:.3e}"
-        );
-
-        // A strongly non-orthogonal kernel chart plus intercept rescaling. The
-        // block structure is exactly Matérn's supported final transform: kernel
-        // coordinates may shear/rescale, while the explicit intercept remains a
-        // separate structural coordinate.
-        let transform = array![
-            [0.2, 0.5, 0.0, 0.0],
-            [0.0, 3.0, -0.4, 0.0],
-            [0.0, 0.0, 1.7, 0.0],
-            [0.0, 0.0, 0.0, 2.5]
-        ];
-        let primary_t =
-            matern_primary_penalty(&embedded, Some(&transform)).expect("transformed primary");
-        let gram_t = matern_center_function_gram(&embedded, true, Some(&transform))
-            .expect("transformed center function Gram");
-        let transformed = matern_double_penalty_candidates(primary_t, &gram_t, true)
-            .expect("transformed candidates");
-        let ridge_t = transformed[1].matrix.dense() * transformed[1].normalization_scale;
-        let expected = fast_atb(&transform, &fast_ab(&raw_ridge, &transform));
-        let covariance_error = (&ridge_t - &expected)
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            covariance_error < 2.0e-12,
-            "Matérn function ridge changed under a basis chart; error={covariance_error:.3e}"
-        );
-
-        let no_intercept_gram = matern_center_function_gram(
-            &center_kernel,
-            false,
-            Some(&transform.slice(s![0..3, 0..3]).to_owned()),
-        )
-        .expect("kernel-only Gram");
-        let kernel_only = matern_double_penalty_candidates(
-            matern_primary_penalty(
-                &center_kernel,
-                Some(&transform.slice(s![0..3, 0..3]).to_owned()),
-            )
-            .expect("kernel-only primary"),
-            &no_intercept_gram,
-            false,
-        )
-        .expect("kernel-only candidates");
-        assert_eq!(kernel_only.len(), 1, "an SPD kernel has no null ridge");
     }
 }
 

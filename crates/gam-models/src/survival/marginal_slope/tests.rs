@@ -949,12 +949,7 @@ fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
         name: format!("dummy_{idx}"),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((1, cols)))),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(Array1::zeros(cols)),
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }
@@ -2979,12 +2974,6 @@ fn time_constraints_use_exact_derivative_guard_rows() {
             [0.0, 0.0]
         ])),
         offset: Array1::zeros(2),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     // `block_linear_constraints` expresses its rows in the coefficient basis of
@@ -3065,12 +3054,6 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
 
@@ -3352,12 +3335,6 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
             1.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     let err = family
@@ -3432,12 +3409,6 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
             0.0, 0.0
         ]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     let current = array![0.4, 7.0];
@@ -3514,12 +3485,6 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         name: "time_surface".to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[0.0]])),
         offset: Array1::zeros(1),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     // current qd1 = -1.0 + 1e-6 < guard → infeasible.

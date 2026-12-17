@@ -306,8 +306,7 @@ pub fn invert_identified_rho_hessian(
     Ok(InvertedRhoHessian { root, classifications })
 }
 
-/// The correction at the certified optimum `rho`, or `None` where the criterion declares that it
-/// has no Hessian in `ρ`, so that nothing is missing (gam#3234).
+/// The correction at the certified optimum `rho`.
 ///
 /// `outer_hessian` is the matrix the outer certificate judged. A second assembly at the same `ρ`
 /// differs from it by rounding, and could refuse a point accepted at the edge of the
@@ -321,18 +320,12 @@ pub(crate) fn first_order_correction(
     outer_hessian: Option<&Array2<f64>>,
     measured_error: &[gam_linalg::curvature_resolution::MeasuredHessianError],
     railed: &[usize],
-) -> Result<Option<FirstOrderCorrection>, String> {
+) -> Result<FirstOrderCorrection, String> {
     use gam_linalg::faer_ndarray::FaerCholesky;
 
     let outer_hessian = match outer_hessian {
         Some(judged) => judged.clone(),
-        None => match reml_state
-            .compute_lamlhessian_consistent_or_declared_absent(rho)
-            .map_err(|error| error.to_string())?
-        {
-            Some(assembled) => assembled,
-            None => return Ok(None),
-        },
+        None => reml_state.compute_lamlhessian(rho).map_err(|error| error.to_string())?,
     };
 
     // The mode response and the penalty map's invariance read the penalties `H` carries,
@@ -353,7 +346,7 @@ pub(crate) fn first_order_correction(
         &outer_hessian,
         invariance.dimension(),
         outer_gradient,
-        invariance.theta_directions(lambdas, rho.len(), 0).as_ref(),
+        invariance.theta_directions(lambdas, rho.len()).as_ref(),
         railed,
         measured_error,
     )?;
@@ -404,14 +397,15 @@ pub(crate) fn first_order_correction(
     let response = sensitivity
         .mode_response(slopes.view())
         .ok_or("the response of the mode to the smoothing parameters has no finite solution")?;
-    Ok(Some(FirstOrderCorrection {
+    Ok(FirstOrderCorrection {
         factor: fit.reparam_result.qs.dot(&response.dot(&inverted.root)),
         rho_covariance: inverted.inverse(),
-    }))
+    })
 }
 
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
+/// variance scale, `None` where an average misses its precision ([`crate::strength_average`]).
+/// `scale` is the coefficients' covariance scale.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
@@ -420,7 +414,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
+) -> Result<Option<Array2<f64>>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(
@@ -481,7 +475,7 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .smoothing_correction(inverse, rho_covariance)
+    .averaged_correction(inverse, rho_covariance)
     .map_err(failed)
 }
 

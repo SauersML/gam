@@ -98,8 +98,6 @@ fn two_dir_term(gamma: f64) -> (Vec<ParameterBlockSpec>, PenaltyLabelLayout) {
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0, 0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     let layout = PenaltyLabelLayout {

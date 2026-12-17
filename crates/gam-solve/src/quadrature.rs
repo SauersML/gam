@@ -1449,14 +1449,8 @@ fn sqrt_link_posterior_jet(mu: f64, sigma: f64) -> Result<IntegratedInverseLinkJ
 }
 
 /// Posterior mean of a reciprocal-power inverse link, `μ = η^{-1}` or
-/// `μ = η^{-1/2}`, under `η ~ N(mu, sigma²)`, with its `mu`-derivatives.
-///
-/// The Gaussian has mass on `η ≤ 0`, where `1/η` is not integrable and
-/// `η^{-1/2}` is not real, so the mean is the real part of `E[g⁻¹(η + i0)]`:
-/// the Cauchy principal value (via Dawson's integral) for `1/η` and the
-/// positive-half integral for `η^{-1/2}`. Both reduce to the plug-in at
-/// `sigma = 0` and match the moment expansion of `g⁻¹` about `mu` to every
-/// order (see `gam_math::gaussian_reciprocal`).
+/// `μ = η^{-1/2}`, with its `mu`-derivatives. `η` has centre `mu`, standard error
+/// `sigma` and the law of [`gam_math::half_line_normal`], which stays on `η > 0`.
 ///
 /// The linear predictor itself must lie in the link's domain `η > 0`: a
 /// posterior centred on or below zero describes no positive mean.
@@ -1473,10 +1467,10 @@ fn reciprocal_link_posterior_jet(
         )));
     }
     let [mean, d1, d2, d3] = match link {
-        LinkFunction::Inverse => gam_math::gaussian_reciprocal::principal_value_inverse_normal_jet(mu, sigma),
+        LinkFunction::Inverse => gam_math::half_line_normal::inverse_mean_jet(mu, sigma),
+        // `η^{-1/2}` is the inverse of the `1/μ²` link.
         LinkFunction::InverseSquared => {
-            // `η^{-1/2}` is the inverse of the `1/μ²` link.
-            gam_math::gaussian_reciprocal::positive_part_inverse_sqrt_normal_jet(mu, sigma)
+            gam_math::half_line_normal::inverse_sqrt_mean_jet(mu, sigma)
         }
         other => {
             return Err(EstimationError::InvalidInput(format!(
@@ -1503,71 +1497,20 @@ fn reciprocal_link_posterior_jet(
     })
 }
 
-/// Posterior mean and variance of a reciprocal-power inverse link under
-/// `η ~ N(mu, sigma²)`, on the same analytic continuation `η + i0` that
-/// defines the posterior mean (`reciprocal_link_posterior_jet`).
-///
-/// The second moment is `Re E[g⁻¹(η + i0)²]`:
-///
-/// - inverse link: `(η + i0)^{-2}`, whose real expectation is the Hadamard
-///   finite part `−d/dm PV E[1/η]`, i.e. minus the first derivative of the
-///   principal-value jet;
-/// - inverse-squared link: `((η + i0)^{-1/2})² = (η + i0)^{-1}`, whose real
-///   expectation is the principal value `PV E[1/η]`.
-///
-/// Both match the moment expansion of `g⁻¹(η)²` about `mu` to every order, so
-/// the variance agrees with the exact moments of any posterior that keeps its
-/// mass away from the pole.
-///
-/// When the posterior reaches the pole the continuation stops being a
-/// variance. For the inverse link, with `x = mu/(√2·sigma)` and Dawson's `F`,
-/// the difference is `(2xF(x) − 1 − 2F(x)²)/sigma²`, which is negative for
-/// every `x` below about 1.8 (`mu/sigma` below about 2.6). Lebesgue integration
-/// gives the value there instead. `g⁻¹(η)² ≥ 1/η` near `η = 0` for both links,
-/// and the Gaussian density is positive at the pole, so `E[g⁻¹(η)²]` diverges
-/// and the response-scale variance is `+∞`. That is the value returned. It is
-/// not clamped to zero, which would claim certainty, and it is not an error:
-/// the posterior mean and the interval (the image of the `η` interval under
-/// the monotone link) both still exist, and the prediction path already
-/// reports an infinite variance as an infinite standard error.
+/// Posterior mean and variance of a reciprocal-power inverse link, on the law of
+/// [`reciprocal_link_posterior_jet`]. The variance of `1/η` is `+∞` once the posterior
+/// reaches the pole; the mean and the interval, the image of the `η` interval, still exist.
 pub fn reciprocal_link_posterior_meanvariance(
     link: LinkFunction,
     mu: f64,
     sigma: f64,
 ) -> Result<(f64, f64), EstimationError> {
     let mean = reciprocal_link_posterior_jet(link, mu, sigma)?.mean;
-    let second_moment = match link {
-        LinkFunction::Inverse => {
-            -gam_math::gaussian_reciprocal::principal_value_inverse_normal_jet(mu, sigma)[1]
-        }
-        LinkFunction::InverseSquared => {
-            gam_math::gaussian_reciprocal::principal_value_inverse_normal_jet(mu, sigma)[0]
-        }
-        other => {
-            return Err(EstimationError::InvalidInput(format!(
-                "reciprocal-link posterior variance reached non-reciprocal link {other:?}"
-            )));
-        }
+    let variance = if link == LinkFunction::Inverse {
+        gam_math::half_line_normal::inverse_variance(mu, sigma)
+    } else {
+        gam_math::half_line_normal::inverse_sqrt_variance(mu, sigma)
     };
-    if sigma == 0.0 {
-        return Ok((mean, 0.0));
-    }
-    // `second_moment − mean²` cancels when `sigma ≪ mu`; a difference below
-    // the rounding of its two operands is a zero variance, not a missing one.
-    let rounding = 4.0 * f64::EPSILON * second_moment.abs().max(mean * mean);
-    let variance = second_moment - mean * mean;
-    let variance = if variance < 0.0 && -variance <= rounding { 0.0 } else { variance };
-    if variance.is_nan() {
-        return Err(EstimationError::InvalidInput(format!(
-            "{} link posterior variance is not a number at eta = {mu}, se = {sigma}",
-            link.name()
-        )));
-    }
-    if variance < 0.0 {
-        // The finite-part continuation left the variance's domain: the posterior
-        // reaches the pole, where the Lebesgue second moment diverges.
-        return Ok((mean, f64::INFINITY));
-    }
     Ok((mean, variance))
 }
 
@@ -2587,19 +2530,6 @@ where
     }
 }
 
-/// Adaptive 2D GHQ expectation for correlated Gaussian latents with a fallible integrand.
-pub fn normal_expectation_2d_adaptive_result<F, E>(
-    ctx: &QuadratureContext,
-    mu: [f64; 2],
-    cov: [[f64; 2]; 2],
-    f: F,
-) -> Result<f64, E>
-where
-    F: Fn(f64, f64) -> Result<f64, E>,
-{
-    normal_expectation_nd_adaptive_result::<2, _, _, E>(ctx, mu, cov, 51, |x| f(x[0], x[1]))
-}
-
 /// Where a bivariate normal `N(mu, cov)` puts its mass when `cov` may be
 /// singular in floating point, as [`normal_expectation_2d_projected_result`]
 /// integrates it.
@@ -2918,31 +2848,26 @@ mod tests {
         odd_double_factorial * std::f64::consts::PI.sqrt() / 2.0_f64.powi(m as i32)
     }
 
-    /// A posterior that reaches the reciprocal link's pole has an infinite
-    /// response-scale variance (the Lebesgue second moment diverges), reported
-    /// as `+∞` beside a finite mean, not as an error. Away from the pole the
-    /// variance is the finite, positive continuation. The inverse-link value
-    /// is `(2xF(x) − 1 − 2F(x)²)/s²`, `x = m/(√2 s)`.
+    /// However close the predictor is to the pole, the mean lies inside the image of the
+    /// 95 % interval of `η`, and the standard error is no smaller than the delta method's.
     #[test]
-    fn reciprocal_link_variance_is_infinite_once_the_posterior_reaches_the_pole() {
-        for link in [LinkFunction::Inverse, LinkFunction::InverseSquared] {
-            // m/s = 1: the finite-part difference is negative (x ≈ 0.71).
-            let (mean, variance) = reciprocal_link_posterior_meanvariance(link, 1.0, 1.0)
-                .expect("a posterior reaching the pole still has a mean");
-            assert!(mean.is_finite(), "{link:?}: mean {mean}");
-            assert_eq!(variance, f64::INFINITY, "{link:?}");
-            // m/s = 10: far from the pole, a finite positive variance.
-            let (mean, variance) = reciprocal_link_posterior_meanvariance(link, 5.0, 0.5)
-                .expect("a posterior away from the pole has both moments");
-            assert!(mean.is_finite() && variance.is_finite() && variance > 0.0);
+    fn reciprocal_link_moments_stay_inside_their_band_at_the_pole() {
+        for (link, power) in [(LinkFunction::Inverse, 1.0), (LinkFunction::InverseSquared, 0.5)] {
+            for t in [0.01_f64, 0.1, 0.3, 1.0, 2.0, 2.65, 3.0, 10.0, 100.0] {
+                let s = 0.4;
+                let eta = t * s;
+                let (mean, variance) = reciprocal_link_posterior_meanvariance(link, eta, s).unwrap();
+                let lower = (eta + 1.96 * s).powf(-power);
+                let upper = (eta - 1.96 * s).max(0.0).powf(-power);
+                assert!(lower < mean && mean < upper, "{link:?} at eta/se = {t}: {mean}");
+                if link == LinkFunction::Inverse {
+                    let delta_method = s / (eta * eta);
+                    assert!(variance.sqrt() >= delta_method, "eta/se = {t}: {variance}");
+                } else {
+                    assert!(variance > 0.0 && variance.is_finite(), "eta/se = {t}: {variance}");
+                }
+            }
         }
-        let (m, s) = (5.0_f64, 0.5_f64);
-        let x = m / (std::f64::consts::SQRT_2 * s);
-        let f = gam_math::gaussian_reciprocal::dawson_jet(x)[0];
-        let exact = (2.0 * x * f - 1.0 - 2.0 * f * f) / (s * s);
-        let (_, variance) =
-            reciprocal_link_posterior_meanvariance(LinkFunction::Inverse, m, s).unwrap();
-        assert_relative_eq!(variance, exact, max_relative = 1e-8);
     }
 
     #[test]

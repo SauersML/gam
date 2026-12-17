@@ -34,6 +34,8 @@ mod delayed_entry_smoothing_start_4589;
 #[cfg(test)]
 mod explicit_length_scale_pinned_every_family_3020;
 #[cfg(test)]
+mod firth_learned_length_scale;
+#[cfg(test)]
 mod fit_data_boundary;
 #[cfg(test)]
 mod frequency_weights_and_adaptive_tensors;
@@ -67,6 +69,9 @@ mod offset_shift;
 mod poisson_chicago_like_refinement_3425;
 #[cfg(test)]
 mod production_row_program_policy;
+mod saved_model_is_the_library_fit;
+#[cfg(test)]
+mod solver_called_directly;
 #[cfg(test)]
 mod survival_reml_score;
 #[cfg(test)]
@@ -75,3 +80,7 @@ mod survival_summary_block_offsets_3568;
 mod warm_start_from;
 #[cfg(test)]
 mod weibull_survival_summary_3297;
+#[cfg(test)]
+mod basis_check_reads_each_curve;
+#[cfg(test)]
+mod saved_model_is_the_library_fit;

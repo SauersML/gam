@@ -5,12 +5,28 @@ use super::*;
 use crate::estimate::identified_hessian::{
     FittedHessianSpectrum, OuterCertificatePoint, certify_fitted_identified_rank,
 };
-use crate::estimate::reml::{CriterionFrame, CriterionRankPredicate};
+use crate::estimate::reml::CriterionRankPredicate;
 use crate::estimate::rho_domain::ResolvabilityDomain;
 use crate::model_types::{
     IdentifiedCoefficientSubspace, IdentifiedRankConstancy, RankConstancyNotEvaluated,
 };
 use gam_linalg::matrix::SymmetricMatrix;
+
+/// Whether an inequality constraint holds the mode of `solve`.
+fn a_constraint_binds(solve: &PirlsResult) -> Result<bool, EstimationError> {
+    let Some(rows) = solve.linear_constraints_transformed.as_ref() else {
+        return Ok(false);
+    };
+    let mode = solve.beta_transformed.as_ref();
+    let face = crate::active_set::active_face(mode, rows).ok_or_else(|| {
+        EstimationError::LayoutError(format!(
+            "{} constrained coefficients at a {}-coefficient mode",
+            rows.a.ncols(),
+            mode.len()
+        ))
+    })?;
+    Ok(!face.active_idx.is_empty())
+}
 
 /// The identified subspace of the accepted Hessian, and whether its rank is
 /// constant over the outer certificate's Newton step (#2901).
@@ -22,8 +38,9 @@ use gam_linalg::matrix::SymmetricMatrix;
 /// eigenpairs it priced (#2959): a rank taken again from the assembled matrix can
 /// be another one.
 ///
-/// `None` for a Firth fit, which prices a structural rank, and for a sparse
-/// Hessian, which prices a strict factorization: neither has a band to cross.
+/// `None` for a sparse Hessian, which prices a strict factorization and has no band to
+/// cross, and for a Firth fit, whose mode moves by its own inner curvature, which the step
+/// bounds do not describe.
 pub(super) fn identified_subspace(
     fit: &AcceptedFit<'_, '_>,
     domain: &ResolvabilityDomain,
@@ -39,7 +56,9 @@ pub(super) fn identified_subspace(
     let criterion = if fit.rho.is_empty() {
         None
     } else {
-        Some(state.criterion_rank_decision_at(fit.rho)?)
+        let bundle = state.obtain_outer_eval_bundle(fit.rho)?;
+        let decision = state.criterion_rank_decision(fit.rho, &bundle)?;
+        Some((bundle, decision))
     };
     let published = criterion
         .as_ref()
@@ -50,18 +69,10 @@ pub(super) fn identified_subspace(
             root_priced = match decision.predicate {
                 CriterionRankPredicate::IdentifiedSubspace => false,
                 CriterionRankPredicate::RootScale => true,
-                CriterionRankPredicate::StructuralRank => return Ok(None),
             };
-            let (hessian, eigenvectors) = match decision.frame {
-                CriterionFrame::Transformed => (
-                    decision.hessian.as_ref().clone(),
-                    decision.operator.eigenvectors.clone(),
-                ),
-                CriterionFrame::Original => (
-                    qs.t().dot(decision.hessian.as_ref()).dot(qs),
-                    qs.t().dot(&decision.operator.eigenvectors),
-                ),
-            };
+            // The criterion's matrix is in the original basis, the spectrum in the inner one.
+            let hessian = qs.t().dot(decision.hessian.as_ref()).dot(qs);
+            let eigenvectors = qs.t().dot(&decision.operator.eigenvectors);
             (
                 FittedHessianSpectrum::from_eigensystem(
                     hessian,
@@ -83,11 +94,10 @@ pub(super) fn identified_subspace(
         Some(RankConstancyNotEvaluated::NoSmoothingParameters)
     } else if fit.outer.rho.len() > fit.rho.len() {
         Some(RankConstancyNotEvaluated::LinkCoordinates)
-    } else if state.active_constraint_free_basis(priced)?.is_some() {
+    } else if a_constraint_binds(priced)? {
         Some(RankConstancyNotEvaluated::ActiveConstraintFace)
     } else if priced.finalweights.len() != rows
-        || (priced.solve_c_nontrivial
-            && (priced.derivatives_unsupported || priced.solve_c_array.len() != rows))
+        || (priced.solve_c_nontrivial && priced.solve_c_array.len() != rows)
     {
         Some(RankConstancyNotEvaluated::NoRowCurvatureDerivative)
     } else if published.is_none() {

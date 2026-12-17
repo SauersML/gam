@@ -10,9 +10,13 @@ same numbers.
 pip install "gamfit[pandas,plot]"
 ```
 
-Wheels cover Linux (x86_64, aarch64), macOS and Windows. The extras are optional:
-`pandas`, `plot` (matplotlib), `sklearn`, `cuda` (NVIDIA libraries for Linux
-x86_64), or `all`.
+The newest release is 0.1.277 (16 December 2026). These pages describe the main
+branch, so the release may lack a newer option.
+
+Wheels cover Linux (x86_64, aarch64), macOS and Windows, for Python 3.10 and later.
+Free-threaded Python (such as 3.14t) has no wheel: `pip` builds from source there,
+which needs a Rust toolchain. The extras are optional: `pandas`, `plot` (matplotlib),
+`sklearn`, `cuda` (NVIDIA libraries for Linux x86_64), or `all`.
 
 ### Fit
 
@@ -38,7 +42,7 @@ another one.
 
 ```python
 print(model.summary())            # terms, effective degrees of freedom, p-values
-print(model.basis_check(train))   # is each basis large enough?
+print(model.summary().basis_checks)  # is each basis large enough?
 model.plot_terms()                # each term with its band
 ```
 
@@ -46,7 +50,7 @@ Three things to read:
 
 1. `edf` in the summary is how flexible each smooth turned out. About 1 is a
    straight line.
-2. A small `p_value` in `basis_check` means a smooth ran out of basis functions.
+2. A small `p_value` in `basis_checks` means a smooth ran out of basis functions.
    Drop its `k=`, or raise it.
 3. `summary().notes` lists anything the engine changed or chose for you.
 

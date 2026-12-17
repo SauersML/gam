@@ -2181,12 +2181,6 @@ mod post_update_roundoff_floor_symmetry_2722_tests {
                 Array2::<f64>::zeros((3, 1)),
             )),
             offset: Array1::zeros(3),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         }
     }

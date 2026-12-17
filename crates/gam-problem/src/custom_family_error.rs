@@ -642,8 +642,7 @@ pub enum CustomFamilyError {
     BasisDecompositionFailed { reason: String },
     /// Pre-fit cross-block identifiability audit refused the fit. The
     /// joint design across `ParameterBlockSpec`s carries a rank
-    /// deficiency that the post-`joint_null_rotation` absorption did
-    /// not resolve: two or more blocks contribute the same direction,
+    /// deficiency: two or more blocks contribute the same direction,
     /// or a structural >2-way alias was detected without per-pair
     /// attribution. The full `IdentifiabilityAudit` is held so
     /// consumers (logs, structured-error sinks, the seed driver's

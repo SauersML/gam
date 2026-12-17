@@ -48,7 +48,6 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod row_measure;
 pub mod saved_model;
-pub mod schedule;
 // JSON has no non-finite float: `serde_finite` refuses each one structurally,
 // naming its path (#2601).
 pub mod serde_finite;
@@ -179,7 +178,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     DeclaredHessianForm,
@@ -214,6 +212,37 @@ struct NonDowncastableHyperOperator;
 
 static NON_DOWNCASTABLE_HYPER_OPERATOR: NonDowncastableHyperOperator = NonDowncastableHyperOperator;
 
+/// `B · F` one column at a time, in parallel unless already inside a parallel region.
+pub fn mul_mat_by_columns<O: HyperOperator + ?Sized>(
+    operator: &O,
+    factor: &Array2<f64>,
+) -> Array2<f64> {
+    let p = factor.nrows();
+    let k = factor.ncols();
+    let mut out = Array2::<f64>::zeros((p, k));
+    if !gam_runtime::parallel::at_top_level() {
+        for col in 0..k {
+            let bv = out.column_mut(col);
+            operator.mul_vec_into(factor.column(col), bv);
+        }
+        return out;
+    }
+    let cols: Vec<Array1<f64>> = gam_runtime::parallel::fan_out(|| {
+        (0..k)
+            .into_par_iter()
+            .map(|col| {
+                let mut bv = Array1::<f64>::zeros(p);
+                operator.mul_vec_into(factor.column(col), bv.view_mut());
+                bv
+            })
+            .collect()
+    });
+    for (col, bv) in cols.into_iter().enumerate() {
+        out.column_mut(col).assign(&bv);
+    }
+    out
+}
+
 pub trait HyperOperator: Send + Sync {
     /// Operator dimension `p` such that `B · v` consumes a `p`-vector and
     /// produces a `p`-vector.
@@ -239,33 +268,9 @@ pub trait HyperOperator: Send + Sync {
         out.assign(&self.mul_vec_view(v));
     }
 
-    /// Compute B · F where F is (p × k). Default dispatches per-column in
-    /// parallel unless already inside a parallel region.
+    /// Compute B · F where F is (p × k).
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
-        let p = factor.nrows();
-        let k = factor.ncols();
-        let mut out = Array2::<f64>::zeros((p, k));
-        if !gam_runtime::parallel::at_top_level() {
-            for col in 0..k {
-                let bv = out.column_mut(col);
-                self.mul_vec_into(factor.column(col), bv);
-            }
-            return out;
-        }
-        let cols: Vec<Array1<f64>> = gam_runtime::parallel::fan_out(|| {
-            (0..k)
-                .into_par_iter()
-                .map(|col| {
-                    let mut bv = Array1::<f64>::zeros(p);
-                    self.mul_vec_into(factor.column(col), bv.view_mut());
-                    bv
-                })
-                .collect()
-        });
-        for (col, bv) in cols.into_iter().enumerate() {
-            out.column_mut(col).assign(&bv);
-        }
-        out
+        mul_mat_by_columns(self, factor)
     }
 
     /// Compute `trace(F^T B F)` for a `(p x k)` factor matrix `F`.
@@ -800,9 +805,6 @@ pub struct HyperCoord {
     pub ld_s: f64,
     pub b_depends_on_beta: bool,
     pub is_penalty_like: bool,
-    pub firth_g: Option<Array1<f64>>,
-    pub tk_eta_fixed: Option<Array1<f64>>,
-    pub tk_x_fixed: Option<Array2<f64>>,
 }
 
 #[derive(Clone)]

@@ -1,11 +1,5 @@
 use super::*;
 
-/// Default number of rows in each block the streaming design evaluators
-/// materialize at a time when the caller does not supply an explicit chunk
-/// size. Bounds the transient working set (one `chunk_rows × p` dense block)
-/// while staying large enough to amortize per-chunk kernel-column setup.
-pub(crate) const DEFAULT_STREAMING_CHUNK_ROWS: usize = 2048;
-
 /// Marker type for dense basis matrix output.
 pub struct Dense;
 

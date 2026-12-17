@@ -141,12 +141,7 @@ fn dummy_blockspec(p: usize, n_rows: usize) -> ParameterBlockSpec {
         name: format!("dummy_{idx}"),
         design: dense_design(Array2::<f64>::zeros((n_rows, p))),
         offset: Array1::zeros(n_rows),
-        penalties: vec![],
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
         initial_beta: Some(Array1::zeros(p)),
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }
@@ -697,7 +692,10 @@ fn row_fourths_reject_bad_direction_lengths() {
     ];
     let cache = family
         .build_exact_eval_cache(&block_states)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
+        .expect("exact eval cache");
+    let row_ctx = family
+        .build_row_exact_context(0, &block_states)
+        .expect("row context");
     let bad_dir = array![1.0];
     let good_dir = array![0.0, 1.0];
 
@@ -1370,6 +1368,18 @@ fn make_rigid_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
     );
     let ones_col = Array2::from_shape_fn((n, 1), |_| 1.0);
     test_family_with_dense_designs(y, weights, z, ones_col.clone(), ones_col)
+}
+
+/// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
+fn rel_diff<D: ndarray::Dimension>(
+    a: &ndarray::Array<f64, D>,
+    b: &ndarray::Array<f64, D>,
+) -> f64 {
+    assert_eq!(a.shape(), b.shape());
+    a.iter().zip(b).fold(0.0, |max, (a, b)| {
+        let gap = (a - b).abs() / b.abs().max(1.0);
+        if gap.is_nan() || gap > max { gap } else { max }
+    })
 }
 
 fn build_test_link_deviation_block_from_seed(
@@ -2782,7 +2792,7 @@ fn rigid_fast_path_matches_the_exact_row_derivatives() {
         .build_exact_eval_cache(&states)
         .expect("rigid exact eval cache");
     let context = family
-        .build_row_exact_context(0, &states, None)
+        .build_row_exact_context(0, &states)
         .expect("rigid row context");
     let (_, gradient, hessian) = family
         .compute_row_primary_gradient_hessian(0, &states, &cache.primary, &context)
@@ -4091,16 +4101,4 @@ fn block_psi_test_block_states(
             eta: design.to_dense().dot(&array![beta]),
         })
         .to_vec()
-}
-
-/// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
-fn rel_diff<D: ndarray::Dimension>(
-    a: &ndarray::Array<f64, D>,
-    b: &ndarray::Array<f64, D>,
-) -> f64 {
-    assert_eq!(a.shape(), b.shape());
-    a.iter().zip(b).fold(0.0, |max, (a, b)| {
-        let gap = (a - b).abs() / b.abs().max(1.0);
-        if gap.is_nan() || gap > max { gap } else { max }
-    })
 }

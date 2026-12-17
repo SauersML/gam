@@ -1,5 +1,5 @@
 // gam#2760: a spatial hyperparameter move is represented as the collection's
-// FIXED chart on a moving term-local build, `X_g(ψ) = P_C · X_local(ψ) · Q · T0`.
+// FIXED chart on a moving term-local build, `X_g(ψ) = P_C · X_local(ψ) · T0`.
 // The one place that can be checked without any derivative is ψ = ψ̂, the fit's
 // own length scale: there the replay must reproduce the collection's realized
 // term exactly — the same columns, the same penalty blocks with the same
@@ -7,12 +7,9 @@
 // evaluates its criterion on the replay and grades the result against the
 // scalar-ρ route's, which was fit on the collection.
 //
-// Before the gauge carried the joint-null rotation `Q`, the replay of the
-// `kappa_loop_n_scaling` Duchon spec at the fit's own ℓ produced a block whose
-// every column and every penalty differed from the collection's (the unrotated
-// local build put through a chart derived on the rotated one) and a criterion
-// 679 above the collection's at n = 1000. The scalar route's ρ̂ was then a point
-// with `|g| ≈ 10²` on the joint route's function, and the ladder's n ≥ 4000
+// The replay of the `kappa_loop_n_scaling` Duchon spec at the fit's own ℓ once had
+// a criterion 679 above the collection's at n = 1000. The scalar route's ρ̂ was then
+// a point with `|g| ≈ 10²` on the joint route's function, and the ladder's n ≥ 4000
 // rungs died in that search.
 #[cfg(test)]
 mod spatial_realizer_chart_2760_tests {
@@ -36,7 +33,7 @@ mod spatial_realizer_chart_2760_tests {
     }
 
     /// The `kappa_loop_n_scaling` spec verbatim: a Linear null space with every
-    /// operator penalty active gives the term a non-trivial joint-null rotation.
+    /// operator penalty active.
     fn duchon_spec() -> TermCollectionSpec {
         TermCollectionSpec {
             linear_terms: vec![],
@@ -74,7 +71,6 @@ mod spatial_realizer_chart_2760_tests {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         }
@@ -95,14 +91,12 @@ mod spatial_realizer_chart_2760_tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         }
@@ -173,10 +167,10 @@ mod spatial_realizer_chart_2760_tests {
         let frozen = freeze_term_collection_from_design(&spec, &design).expect("freeze");
         let rho_dim = design.penalties.len();
         let term = &design.smooth.terms[0];
-        let gauge = term
-            .collection_gauge
-            .as_ref()
-            .unwrap_or_else(|| panic!("{label}: the collection decided no gauge, so this pin exercises nothing"));
+        assert!(
+            term.collection_gauge.is_some(),
+            "{label}: the collection decided no gauge, so this pin exercises nothing"
+        );
         let replay = replay_at_own_psi(x.view(), &frozen, &design);
 
         let base = design.design.to_dense();
@@ -256,15 +250,12 @@ mod spatial_realizer_chart_2760_tests {
             );
         }
         eprintln!(
-            "[gam#2760 {label}] replay == collection: max|ΔX|={design_gap:.2e}, penalties {}, gauge arm={:?}, rotation carried={}",
-            design.penalties.len(),
-            gauge.arm,
-            gauge.joint_null_rotation.is_some()
+            "[gam#2760 {label}] replay == collection: max|ΔX|={design_gap:.2e}, penalties {}",
+            design.penalties.len()
         );
     }
 
-    /// The Duchon spec of the #2760 ladder: its joint-null rotation is
-    /// non-trivial, and the pin below shows it is load-bearing.
+    /// The Duchon spec of the #2760 ladder.
     #[test]
     fn the_realizer_replays_the_collections_chart_at_the_fits_own_length_scale_2760() {
         assert_replay_is_the_collection("duchon linear all-operators", duchon_spec(), 600);
@@ -273,75 +264,6 @@ mod spatial_realizer_chart_2760_tests {
     /// A Matérn control: the same contract on the other radial family.
     #[test]
     fn the_realizer_replays_a_matern_collection_at_its_own_length_scale_2760() {
-        assert_replay_is_the_collection("matern nu=5/2 double-penalty", matern_spec(), 400);
-    }
-
-    /// Positive control for the pin above: the rotation the gauge now carries is
-    /// the piece that was missing. Putting the UNROTATED local build through the
-    /// gauge's fixed chart — what the replay did before — is not the collection's
-    /// block, and applying the carried `Q` first makes it so.
-    #[test]
-    fn the_gauges_joint_null_rotation_is_load_bearing_2760() {
-        let (x, _y) = grid_1d(600);
-        let spec = duchon_spec();
-        let design = build_term_collection_design(x.view(), &spec).expect("design");
-        let term = &design.smooth.terms[0];
-        let gauge = term.collection_gauge.as_ref().expect("collection gauge");
-        let rotation = gauge
-            .joint_null_rotation
-            .as_ref()
-            .expect("the ladder's Duchon term has a joint-null rotation, or this control tests nothing");
-        // The term's global columns are the ones its penalties cover;
-        // `coeff_range` is smooth-local and the intercept precedes it.
-        let block_range = design.penalties[0].col_range.clone();
-        let base = design
-            .design
-            .to_dense()
-            .slice(s![.., block_range])
-            .to_owned();
-        let mut workspace = gam_terms::basis::BasisWorkspace::new();
-        let local = gam_terms::smooth::build_single_local_smooth_term(
-            x.view(),
-            &spec.smooth_terms[0],
-            &mut workspace,
-        )
-        .expect("term-local build");
-        let unrotated = local.design.to_dense();
-        let placed = |block: Array2<f64>| -> Array2<f64> {
-            gam_terms::smooth::place_term_in_collection_gauge(
-                gauge,
-                gam_terms::smooth::LocalTermRealization {
-                    design: gam_linalg::matrix::DesignMatrix::Dense(
-                        gam_linalg::matrix::DenseDesignMatrix::from(block),
-                    ),
-                    metadata: &local.metadata,
-                    active_penalties: &local.active_penalties,
-                    dropped_penalties: local.dropped_penalties.clone(),
-                    linear_constraints_local: None,
-                    joint_null_rotation: None,
-                    duchon_operator_penalties: gam_terms::smooth::duchon_operator_penalty_request(
-                        &spec.smooth_terms[0],
-                    ),
-                    bspline_null_ridge: gam_terms::smooth::bspline_null_ridge_request(
-                        &spec.smooth_terms[0],
-                    ),
-                    termname: "duchon_1d",
-                },
-            )
-            .expect("gauge placement")
-            .design
-            .to_dense()
-        };
-        let without_rotation = max_abs(&(&placed(unrotated.clone()) - &base));
-        let with_rotation = max_abs(&(&placed(unrotated.dot(&rotation.rotation)) - &base));
-        let scale = max_abs(&base).max(1.0);
-        assert!(
-            with_rotation <= 1e-9 * scale,
-            "rotating by the carried Q before the fixed chart does not reproduce the collection: max|Δ|={with_rotation:.3e}"
-        );
-        assert!(
-            without_rotation > 1e-3 * scale,
-            "the unrotated block through the fixed chart already reproduces the collection (max|Δ|={without_rotation:.3e}); the rotation is not load-bearing here and this control is vacuous"
-        );
+        assert_replay_is_the_collection("matern nu=5/2", matern_spec(), 400);
     }
 }

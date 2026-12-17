@@ -13,7 +13,9 @@ def frontend(monkeypatch):
 
     def fit(*args):
         calls.append(args)
-        return SimpleNamespace(subject_ids=lambda: args[3], inference_notes=lambda: [])
+        return SimpleNamespace(
+            predictor=SimpleNamespace, subject_ids=lambda: args[3], inference_notes=lambda: []
+        )
 
     monkeypatch.setattr(
         _event_history, "rust_module", lambda: SimpleNamespace(fit_event_history=fit)

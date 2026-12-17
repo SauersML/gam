@@ -14,8 +14,8 @@ use crate::estimate::smoothing_correction::{
     smoothing_correction_gram,
 };
 use crate::model_types::{
-    FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
-    SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
+    FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
+    SmoothingCorrectionMethod,
 };
 use crate::rho_optimizer::OuterResult;
 use gam_linalg::curvature_resolution::MeasuredHessianError;
@@ -585,12 +585,6 @@ impl CoefficientCovariance {
                 "exact smoothing-corrected covariance unavailable: {reason}"
             ))
         })?;
-        let Some(correction) = correction else {
-            self.correction_absence = Some(SmoothingCorrectionAbsence::OuterHessianUndeclared {
-                reason: OuterHessianAbsence::NotPublished,
-            });
-            return Ok(None);
-        };
         self.rho_covariance = Some(correction.rho_covariance);
         self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
             active_rank: correction.factor.ncols(),
@@ -601,7 +595,8 @@ impl CoefficientCovariance {
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
     /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate `Vb`.
-    /// A fit without noise has no density to average with and keeps the first-order correction.
+    /// A fit without noise has no density to average with and keeps the first-order correction, and
+    /// so does one whose average misses its precision.
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
@@ -624,10 +619,12 @@ impl CoefficientCovariance {
             &(ambient / dispersion.covariance_scale),
             rho_covariance,
         )?;
-        self.first_order_correction = self.correction.replace(averaged);
-        self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
-            rho_dimension: fit.rho.len(),
-        });
+        if averaged.is_some() {
+            self.first_order_correction = std::mem::replace(&mut self.correction, averaged);
+            self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
+                rho_dimension: fit.rho.len(),
+            });
+        }
         Ok(())
     }
 

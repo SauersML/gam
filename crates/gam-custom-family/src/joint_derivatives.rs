@@ -288,20 +288,6 @@ impl HessianDerivativeProvider for JointDerivProvider {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        // Display boundary: `OuterHessianDerivativeKernel::Callback` (gam-solve)
-        // is declared over `Result<_, String>`, so the adapters render the typed
-        // error explicitly instead of leaning on a blanket `From` (gam#2689).
-        let first = Arc::clone(&self.compute_dh);
-        let second = Arc::clone(&self.compute_d2h);
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |v: &Array1<f64>| first(v).map_err(|error| error.to_string())),
-            second: Arc::new(move |v: &Array1<f64>, u: &Array1<f64>| {
-                second(v, u).map_err(|error| error.to_string())
-            }),
-        })
-    }
 }
 
 /// The drift of the Jeffreys curvature a criterion prices, on that criterion's scale.
@@ -496,28 +482,6 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        let OuterHessianDerivativeKernel::Callback { first, second } =
-            self.inner.outer_hessian_derivative_kernel()?
-        else {
-            return None;
-        };
-        let (along, along_both) = (self.jeffreys.clone(), self.jeffreys.clone());
-        let p = self.p;
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |direction| {
-                let inner = first(direction)?;
-                let drift = along.first(std::slice::from_ref(direction))?.pop();
-                Ok(drift.map(|drift| add_dense(inner, drift, p)))
-            }),
-            second: Arc::new(move |u, v| {
-                let inner = second(u, v)?;
-                let drift = along_both.second(&[(u.clone(), v.clone())])?.pop();
-                Ok(drift.map(|drift| add_dense(inner, drift, p)))
-            }),
-        })
-    }
 }
 
 impl JeffreysAwareJointDerivatives<'_> {
@@ -600,15 +564,6 @@ pub(crate) fn scale_hypercoord(mut coord: HyperCoord, scale: f64) -> HyperCoord 
         return coord;
     }
     coord.g *= scale;
-    if let Some(firth_g) = coord.firth_g.as_mut() {
-        *firth_g *= scale;
-    }
-    if let Some(tk_eta_fixed) = coord.tk_eta_fixed.as_mut() {
-        *tk_eta_fixed *= scale;
-    }
-    if let Some(tk_x_fixed) = coord.tk_x_fixed.as_mut() {
-        *tk_x_fixed *= scale;
-    }
     coord.drift = scale_hypercoord_drift(coord.drift, scale);
     coord
 }

@@ -176,7 +176,7 @@ def bikes() -> pd.DataFrame:
 
 
 # `season` is the day of the year.
-TORUS = "te(season, hour, boundary=['periodic','periodic'], period=[365, 24], k=[8, 12])"
+TORUS = "te(season, hour, period=[365, 24], k=[8, 12])"
 REAL = [
     Real(
         "sleepstudy_forecast", sleep, "y", "y ~ days + group(subject) + s(days, subject, bs='re')",

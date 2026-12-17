@@ -136,7 +136,6 @@ fn fixture(family: &ResponseFamily) -> (Array2<f64>, Array1<f64>, Vec<PenaltySpe
                 local,
                 col_range: start..start + BASIS,
                 structure_hint: None,
-                op: None,
             });
         }
     }
@@ -172,25 +171,19 @@ fn with_state<T>(
     let offset = Array1::<f64>::zeros(ROWS);
     let ext = ExternalOptimOptions {
         family: likelihood(family),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1e-10,
-        nullspace_dims: vec![0; specs.len()],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-10,
+            nullspace_dims: vec![0; specs.len()],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the external config resolves")
         .0;
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         COLUMNS,
         "wide_design_reml_derivatives",
     )
@@ -211,7 +204,7 @@ fn with_state<T>(
         None,
     )
     .expect("the REML state builds on a p > n design");
-    state.set_rho_prior(ext.rho_prior.clone());
+    state.set_rho_prior(ext.fit.rho_prior.clone());
     run(&state, &canonical, &x, &y)
 }
 

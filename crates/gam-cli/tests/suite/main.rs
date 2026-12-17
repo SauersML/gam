@@ -16,13 +16,13 @@ mod latent_measure_request_document_2956;
 #[cfg(test)]
 mod latent_residual_cli_3016;
 #[cfg(test)]
+mod marginal_slope_withheld_covariance;
+#[cfg(test)]
 mod bms_noise_offset_cli;
 #[cfg(test)]
 mod observation_interval_prior_weights_4479;
 #[cfg(test)]
-mod bug_hunt_predict_uncertainty_shifts_point_mean_for_curved_link;
-#[cfg(test)]
-mod bug_hunt_sas_link_finalize_inner_cap_leak;
+mod sas_link_fits;
 #[cfg(test)]
 mod build_identity_version_3007;
 #[cfg(test)]
@@ -31,6 +31,7 @@ mod cli_bad_input_contract;
 mod criterion_absence_words_on_fit_lines_2627;
 #[cfg(test)]
 mod fit_data_boundary;
+mod fit_notes_on_request;
 #[cfg(test)]
 mod formula_dsl_surface;
 #[cfg(test)]
@@ -40,7 +41,7 @@ mod regression_bspline_nonzero_anchor_pin_2297;
 #[cfg(test)]
 mod regression_predict_cli_surfaces_covariance_provenance;
 #[cfg(test)]
-mod regression_predict_uncertainty_point_mean_linear_link;
+mod predict_uncertainty_keeps_the_mean;
 #[cfg(test)]
 mod regression_separated_binomial_predict_round_trips_2273;
 #[cfg(test)]
@@ -49,6 +50,8 @@ mod report_smooth_curve;
 mod transformation_normal_prediction;
 #[cfg(test)]
 mod royston_parmar_survival_band_3560;
+#[cfg(test)]
+mod support;
 #[cfg(test)]
 mod saved_event_history;
 #[cfg(test)]

@@ -50,21 +50,15 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
 #[test]
 fn remap_feature_columns_rewrites_every_index_bearing_field() {
     // Exhaustively verify that TermCollectionSpec::remap_feature_columns
-    // re-resolves *every* stored column index across every basis variant —
-    // including the two that the old survival-only walk silently skipped
-    // (BySmooth's by_kind.feature_col and FactorSmooth's
-    // continuous_cols/group_col). This is the predict-time realignment
+    // re-resolves *every* stored column index across every basis variant,
+    // the `by=` and grouping columns included. This is the predict-time realignment
     // contract (#803): a stale training index that survives the walk would
     // dereference the wrong predict column.
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
-            feature_col: 1,
-            // Interaction term (distinct second factor) so a walk that
-            // remaps only `feature_col` and skips `feature_cols` is caught
-            // — exactly the #898 predict-time regression.
+            // Two factors, so that a walk that moves only the first is caught.
             feature_cols: vec![1, 12],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -72,10 +66,8 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
             frozen_function_mass: None,
         }],
         random_effect_terms: vec![RandomEffectTermSpec {
-            name: "re".to_string(),
-            feature_col: 2,
-            frozen_levels: Some(vec![0, 1]),
-            lenient_unseen: true,
+            numeric_cols: vec![13],
+            ..RandomEffectTermSpec::of_factor("re", 2, true).with_levels(&[0.0, 1.0])
         }],
         smooth_terms: vec![
             SmoothTermSpec {
@@ -83,7 +75,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 name: "bspline".to_string(),
                 basis: remap_test_bspline(3),
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -91,28 +82,16 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                 basis: SmoothBasisSpec::ByVariable {
                     inner: Box::new(remap_test_bspline(4)),
                     by_col: 5,
-                    kind: BySmoothKind::Numeric,
                     by: ByVariableSpec::Numeric,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
-            },
-            SmoothTermSpec {
-            frozen_parametric_residualization: None,
-                name: "by_smooth".to_string(),
-                basis: SmoothBasisSpec::BySmooth {
-                    smooth: Box::new(remap_test_bspline(6)),
-                    by_kind: ByVarKind::Numeric { feature_col: 7 },
-                },
-                shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
                 name: "factor_smooth".to_string(),
                 basis: SmoothBasisSpec::FactorSmooth {
                     spec: FactorSmoothSpec {
-                        continuous_cols: vec![8],
+                        feature_col: 8,
                         group_col: 9,
                         marginal: match remap_test_bspline(0) {
                             SmoothBasisSpec::BSpline1D { spec, .. } => spec,
@@ -121,11 +100,9 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                         flavour: FactorSmoothFlavour::Sz,
                         group_frozen_levels: Some(vec![0, 1]),
                         adaptive: false,
-                        frozen_global_orthogonality: None,
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -143,7 +120,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -155,16 +131,13 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
         .remap_feature_columns(|i| Ok::<usize, String>(i + 100))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "remap must succeed", e));
 
-    assert_eq!(remapped.linear_terms[0].feature_col, 101);
-    // Every interaction factor in `feature_cols` must be remapped too — the
-    // design builder reads `effective_feature_cols()` (i.e. `feature_cols`),
-    // so a walk that skips it leaves stale training indices at predict (#898).
+    // Every factor of an interaction moves, or prediction reads training indices (#898).
     assert_eq!(remapped.linear_terms[0].feature_cols, vec![101, 112]);
-    assert_eq!(remapped.random_effect_terms[0].feature_col, 102);
+    assert_eq!(remapped.random_effect_terms[0].factor_cols, vec![102]);
+    assert_eq!(remapped.random_effect_terms[0].numeric_cols, vec![113]);
 
     let collected = collect_feature_columns(&remapped);
-    let mut expected: Vec<usize> = (3..=11).map(|i| i + 100).collect();
-    expected.sort_unstable();
+    let expected = [3, 4, 5, 8, 9, 10, 11].map(|i| i + 100);
     assert_eq!(
         collected, expected,
         "every smooth-basis column index must be remapped exactly once"
@@ -179,22 +152,13 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
 fn collect_feature_columns(spec: &TermCollectionSpec) -> Vec<usize> {
     fn walk(basis: &SmoothBasisSpec, out: &mut Vec<usize>) {
         match basis {
-            SmoothBasisSpec::ByVariable { inner, by_col, .. }
-            | SmoothBasisSpec::FactorSumToZero { inner, by_col, .. } => {
+            SmoothBasisSpec::ByVariable { inner, by_col, .. } => {
                 out.push(*by_col);
                 walk(inner, out);
             }
             SmoothBasisSpec::BSpline1D { feature_col, .. } => out.push(*feature_col),
-            SmoothBasisSpec::BySmooth { smooth, by_kind } => {
-                match by_kind {
-                    ByVarKind::Numeric { feature_col } | ByVarKind::Factor { feature_col, .. } => {
-                        out.push(*feature_col)
-                    }
-                }
-                walk(smooth, out);
-            }
             SmoothBasisSpec::FactorSmooth { spec } => {
-                out.extend(spec.continuous_cols.iter().copied());
+                out.push(spec.feature_col);
                 out.push(spec.group_col);
             }
             SmoothBasisSpec::ThinPlate { feature_cols, .. }
@@ -593,21 +557,6 @@ pub(super) fn assert_term_collection_designs_match(
         );
     }
     match (
-        left.coefficient_lower_bounds.as_ref(),
-        right.coefficient_lower_bounds.as_ref(),
-    ) {
-        (Some(lb_left), Some(lb_right)) => {
-            let diff = max_abs_diff_vector(lb_left, lb_right);
-            let band = two_assembly_band(lb_left.iter().copied(), lb_right.iter().copied(), 1);
-            assert!(
-                diff <= band,
-                "{label} lower-bound mismatch max_abs={diff:e} exceeds the two-assembly band {band:e}"
-            );
-        }
-        (None, None) => {}
-        _ => panic!("{label} lower-bound presence mismatch"),
-    }
-    match (
         left.linear_constraints.as_ref(),
         right.linear_constraints.as_ref(),
     ) {
@@ -718,7 +667,7 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
         random_effect_terms: vec![],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
-            name: "thinplate(pc1, pc2, pc3, pc4, pc5)".to_string(),
+            name: "tps(pc1, pc2, pc3, pc4, pc5)".to_string(),
             basis: SmoothBasisSpec::ThinPlate {
                 feature_cols: vec![0, 1, 2, 3, 4],
                 spec: ThinPlateBasisSpec {
@@ -732,7 +681,6 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -788,9 +736,7 @@ fn term_collection_design_combines_linear_and_smooth() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -814,7 +760,6 @@ fn term_collection_design_combines_linear_and_smooth() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -864,7 +809,6 @@ fn spatial_smooth_columns_do_not_duplicate_global_intercept() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -900,9 +844,7 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -926,7 +868,6 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -967,9 +908,7 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -993,7 +932,6 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1071,7 +1009,6 @@ fn thin_plate_default_identifiability_centers_against_intercept_only_without_lin
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             })
             .collect(),
         level: Default::default(),
@@ -1116,9 +1053,7 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
         linear_terms: (5..16)
             .map(|j| LinearTermSpec {
                 name: format!("pc{j}"),
-                feature_col: j,
                 feature_cols: vec![j],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
@@ -1144,7 +1079,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1162,7 +1096,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -1194,9 +1127,7 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1223,7 +1154,6 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1260,7 +1190,6 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let spec = TermCollectionSpec {
         linear_terms: vec![],
@@ -1272,7 +1201,9 @@ fn standalone_tps_keeps_centered_linear_nullspace() {
     let design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "tps design", e));
 
     assert_eq!(design.smooth.term_designs[0].ncols(), 2);
-    assert_eq!(design.smooth.nullspace_dims, vec![1]);
+    let nullities: Vec<usize> =
+        design.smooth.terms[0].active_penalties.iter().map(|penalty| penalty.nullity).collect();
+    assert_eq!(nullities, [1]);
     let intercept = Array2::<f64>::ones((data.nrows(), 1));
     let rel = orthogonality_relative_residual_for_design(
         &design.smooth.term_designs[0],
@@ -1321,7 +1252,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let duchon_term = SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1343,7 +1273,6 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let spec_a = TermCollectionSpec {
@@ -1432,9 +1361,7 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1463,7 +1390,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1484,7 +1410,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
                     },
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -1538,9 +1463,7 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1564,7 +1487,6 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1595,9 +1517,7 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
     let fitspec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1621,7 +1541,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1630,17 +1549,9 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
     // `input_scale` is not optional here, and omitting it was this test's own
     // bug (#2636 family). `BasisMetadata::ThinPlate` declares that `centers`
     // live in the STANDARDIZED frame while `length_scale` is in ORIGINAL units,
-    // and `scale_contract.rs` keys the difference off exactly this field:
-    //
-    //     let replay = stored_scale.is_some();
-    //     ...
-    //     if !replay { standardize_resolved_center_strategy(center_strategy, input_scale); }
-    //
-    // with the comment "its center matrix was emitted by the builder in the
-    // realized standardized frame ... so scaling it again would double divide
-    // fit-time geometry at prediction". Rebuilding with `input_scale: None`
-    // makes `replay` false, so the already-standardized centers are divided a
-    // second time — which is what this test was measuring as
+    // and `standardize_euclidean_frame` divides the centers only when the field
+    // is `None`. Rebuilding with `None` divides the already-standardized centers
+    // a second time — which is what this test was measuring as
     // `max_abs=1.4952067936546536`, not a defect in the frozen path.
     //
     // The production freezing path never does this: `design_freezing.rs` sets
@@ -1683,7 +1594,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
                 input_scale: Some(input_scale),
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1745,7 +1655,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1765,14 +1674,12 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                     length_scale: gam_terms::basis::MaternLengthScale::fixed(1.1),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1801,7 +1708,6 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1820,12 +1726,7 @@ fn term_collection_design_adds_random_effect_dummy_blockwithridge() {
     ];
     let spec = TermCollectionSpec {
         linear_terms: vec![],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "id".to_string(),
-            feature_col: 1,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("id", 1, true)],
         smooth_terms: vec![],
         level: Default::default(),
     };
@@ -1878,7 +1779,6 @@ fn term_collection_joint_duchon_carries_frozen_transform_into_metadata() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1925,14 +1825,12 @@ fn frozen_joint_maternspec_rebuild_keeps_adaptive_cache_in_sync() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -1994,7 +1892,6 @@ fn centered_tensor_penalties_canonicalize_in_transformed_basis_width() {
             },
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let spec = TermCollectionSpec {
         linear_terms: vec![],
@@ -2114,14 +2011,12 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
                 },
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
     let design = build_term_collection_design(data.view(), &spec_collection)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "periodic tensor design", e));
-    let sd = &design.smooth;
-    let dense = sd.term_designs[0].to_dense();
+    let dense = design.smooth.term_designs[0].to_dense();
     assert_eq!(dense.ncols(), 56);
     for j in 0..dense.ncols() {
         assert!((dense[[0, j]] - dense[[1, j]]).abs() < 1e-12);
@@ -2132,10 +2027,10 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
     // over the other margin (#3951): the part along the other margin's penalty-null
     // functions (the constant, for a periodic margin) and the part along their
     // complement. Two margins, two parts each, and no double penalty.
-    let mut sources: Vec<(usize, Vec<usize>)> = sd
-        .penaltyinfo
+    let penalties = &design.smooth.terms[0].active_penalties;
+    let mut sources: Vec<(usize, Vec<usize>)> = penalties
         .iter()
-        .map(|info| match &info.penalty.source {
+        .map(|penalty| match &penalty.info.source {
             gam_terms::basis::PenaltySource::TensorMarginal { dim, range_margins } => {
                 (*dim, range_margins.clone())
             }
@@ -2149,7 +2044,7 @@ fn tensor_bspline_supports_two_periodic_margins_as_torus() {
         "a te() of two periodic margins carries each margin's roughness split over the \
          other margin's null and range functions"
     );
-    assert!(sd.penalties.iter().all(|p| p.local.nrows() == 56));
+    assert!(penalties.iter().all(|penalty| penalty.matrix.nrows() == 56));
 
     let frozen = freeze_term_collection_from_design(&spec_collection, &design)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "freeze periodic tensor", e));
@@ -2269,14 +2164,12 @@ fn exact_joint_two_block_spatial_length_scale_freezes_matern_centers() {
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                 nu: MaternNu::FiveHalves,
                 include_intercept: false,
-                double_penalty: true,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: Some(vec![0.0, 0.0]),
             },
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let meanspec = TermCollectionSpec {
@@ -2345,14 +2238,12 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.85),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: Some(vec![0.2, -0.2]),
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2478,9 +2369,7 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
                 name: "x3".to_string(),
-                feature_col: 2,
                 feature_cols: vec![2],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min,
@@ -2499,14 +2388,12 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.6),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             }],
             level: Default::default(),
         };
@@ -2684,7 +2571,6 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -2811,21 +2697,14 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: Some(-0.5),
             coefficient_max: None,
             frozen_function_mass: None,
         }],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "grp".to_string(),
-            feature_col: 2,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 2, true)],
         smooth_terms: vec![
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -2838,14 +2717,12 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.8),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: Some(vec![0.15, -0.15]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -2866,7 +2743,6 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
                     },
                 },
                 shape: ShapeConstraint::MonotoneIncreasing.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -2985,14 +2861,12 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                 nu: MaternNu::FiveHalves,
                 include_intercept: false,
-                double_penalty: true,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: Some(vec![0.0, 0.0]),
             },
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
 
     let meanspec = TermCollectionSpec {
@@ -3039,16 +2913,19 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "n-block cache", e));
 
     cache.ensure_theta(&theta0).unwrap_or_else(|e| panic!("{} failed: {:?}", "initial theta", e));
-    assert!(cache.memoized_cost(&theta0).is_none());
-    assert!(cache.memoized_eval(&theta0).is_none());
+    assert!(cache.memo.cost(&theta0).is_none());
+    assert!(cache.memo.eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let eval = (
         2.25,
         Array1::<f64>::ones(theta0.len()),
         gam_problem::HessianValue::Dense(Array2::<f64>::eye(theta0.len())),
     );
-    cache.store_eval(eval.clone());
-    let cached_eval = cache.memoized_eval(&theta0).unwrap_or_else(|| panic!("{} failed", "cached eval"));
+    cache.memo.store_eval(&theta0, eval.clone());
+    let cached_eval = cache
+        .memo
+        .eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian)
+        .unwrap_or_else(|| panic!("{} failed", "cached eval"));
     assert!((cached_eval.0 - eval.0).abs() <= 1e-12);
     assert_eq!(cached_eval.1, eval.1);
     assert_eq!(
@@ -3064,8 +2941,8 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     let mut theta1 = theta0.clone();
     theta1[joint_setup.rho_dim()] += 0.25;
     cache.ensure_theta(&theta1).unwrap_or_else(|e| panic!("{} failed: {:?}", "updated theta", e));
-    assert!(cache.memoized_cost(&theta1).is_none());
-    assert!(cache.memoized_eval(&theta1).is_none());
+    assert!(cache.memo.cost(&theta1).is_none());
+    assert!(cache.memo.eval(&theta1, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let log_kappa = SpatialLogKappaCoords::from_theta_tail_with_dims(
         &theta1,
@@ -3137,7 +3014,6 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3163,16 +3039,19 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "single-block cache", e));
 
     cache.ensure_theta(&theta0).unwrap_or_else(|e| panic!("{} failed: {:?}", "initial theta", e));
-    assert!(cache.memoized_cost(&theta0).is_none());
-    assert!(cache.memoized_eval(&theta0).is_none());
+    assert!(cache.memo.cost(&theta0).is_none());
+    assert!(cache.memo.eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let eval = (
         0.5,
         Array1::<f64>::ones(theta0.len()),
         gam_problem::HessianValue::Dense(Array2::<f64>::eye(theta0.len())),
     );
-    cache.store_eval_at(&theta0, eval.clone());
-    let cached_eval = cache.memoized_eval(&theta0).unwrap_or_else(|| panic!("{} failed", "cached eval"));
+    cache.memo.store_eval(&theta0, eval.clone());
+    let cached_eval = cache
+        .memo
+        .eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian)
+        .unwrap_or_else(|| panic!("{} failed", "cached eval"));
     assert!((cached_eval.0 - eval.0).abs() <= 1e-12);
     assert_eq!(cached_eval.1, eval.1);
     assert_eq!(
@@ -3188,8 +3067,8 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     let mut theta1 = theta0.clone();
     theta1[rho_dim] += 0.35;
     cache.ensure_theta(&theta1).unwrap_or_else(|e| panic!("{} failed: {:?}", "updated theta", e));
-    assert!(cache.memoized_cost(&theta1).is_none());
-    assert!(cache.memoized_eval(&theta1).is_none());
+    assert!(cache.memo.cost(&theta1).is_none());
+    assert!(cache.memo.eval(&theta1, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let updated_log_kappa =
         SpatialLogKappaCoords::from_theta_tail_with_dims(&theta1, rho_dim, dims_per_term);
@@ -3218,9 +3097,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
     let spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x0".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -3239,14 +3116,12 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.85),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3451,14 +3326,12 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.4),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3490,42 +3363,6 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
             .is_some(),
         "Matérn term should expose an exact derivative"
     );
-}
-
-#[test]
-fn spatial_kappa_result_requires_exact_availability() {
-    let err = require_available_spatial_optimization_result::<()>(Ok(None))
-        .expect_err("missing exact spatial result must be surfaced");
-    let msg = err.to_string();
-    assert!(msg.contains("unavailable"), "unexpected error: {msg}");
-}
-
-/// A worse candidate is NOT this function's business any more (#2748). It used
-/// to turn one into a `RemlOptimizationFailed` and kill a fit that already
-/// existed; the caller now keeps whichever of the incumbent and the candidate
-/// scores better, which is monotone by construction and needs no bar. This
-/// asserts the removal rather than leaving it silent: a candidate arriving here
-/// is admitted, whatever its score, because the score decision happens where
-/// both fits are in hand.
-#[test]
-fn spatial_kappa_result_no_longer_grades_the_candidates_score() {
-    let value = require_available_spatial_optimization_result(Ok(Some("candidate")))
-        .expect("an available candidate must be admitted regardless of its score");
-    assert_eq!(value, "candidate");
-}
-
-#[test]
-fn spatial_kappa_result_surfaces_optimizer_failure() {
-    let err = require_available_spatial_optimization_result::<()>(Err(
-        EstimationError::InvalidInput("boom".to_string()),
-    ))
-    .expect_err("exact spatial optimizer failure must be surfaced");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("spatial kappa optimization failed"),
-        "unexpected error: {msg}"
-    );
-    assert!(msg.contains("boom"), "unexpected error: {msg}");
 }
 
 /// A trial length scale at which a gauged Duchon term's block lies numerically inside
@@ -3567,7 +3404,6 @@ fn a_trial_the_collection_gauge_cannot_place_refuses_instead_of_failing_2959() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3673,7 +3509,6 @@ fn duchon_terms_participate_in_kappa_optimization() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3765,7 +3600,6 @@ fn pure_duchon_scale_dimensions_seed_geometry_but_enroll_no_hyper_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3810,7 +3644,6 @@ fn thin_plate_terms_anchor_length_scale_and_enroll_no_kappa_axis() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3851,7 +3684,6 @@ fn pure_duchon_from_length_scales_aniso_is_isotropic_single_psi() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -3907,7 +3739,6 @@ fn explicit_duchon_aniso_length_scale_is_pinned_kappa() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
 
@@ -3959,14 +3790,12 @@ fn from_length_scales_aniso_keeps_nonaniso_spatial_terms_scalar() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.5),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::None,
                         aniso_log_scales: Some(vec![0.3, -0.3]),
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -3983,14 +3812,12 @@ fn from_length_scales_aniso_keeps_nonaniso_spatial_terms_scalar() {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.25),
                         nu: MaternNu::ThreeHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::None,
                         aniso_log_scales: None,
                     },
                     input_scale: None,
                 },
                 shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
             },
         ],
         level: Default::default(),
@@ -4029,14 +3856,12 @@ fn aniso_bounds_clamp_preserves_in_range_global_length_scale_and_eta() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::None,
                     aniso_log_scales: Some(vec![3.0, -3.0]),
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4111,7 +3936,6 @@ fn pure_duchon_aniso_fit_optimizes_without_introducing_hybrid_scale() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4249,7 +4073,6 @@ fn incremental_realizer_replays_raw_duchon_spec_in_emitted_chart_2433() {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };
@@ -4316,14 +4139,12 @@ fn a_block_carries_the_factor_of_its_own_matrix_at_every_length_scale() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     };

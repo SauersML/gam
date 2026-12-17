@@ -295,7 +295,7 @@ fn sas_link_state_reaches_the_criterion() {
         let sas = SasLinkSpec { initial_epsilon, initial_log_delta };
         let state = InverseLink::Sas(state_from_sasspec(sas).expect("SAS state"));
         problem.options.family = LikelihoodSpec::new(ResponseFamily::Binomial, state);
-        problem.options.sas_link = Some(sas);
+        problem.options.fit.sas_link = Some(sas);
         problem.cost(&[0.7]).expect("outer criterion")
     };
     assert!((cost(0.0, 0.0) - cost(0.45, -0.6)).abs() > 1e-6);

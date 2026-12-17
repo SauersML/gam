@@ -5,8 +5,6 @@ use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
 use ndarray::ShapeBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-pub(crate) const TK_BLOCK_SIZE: usize = 128;
-
 /// Ratio between the outer REML tolerance and the inner P-IRLS KKT tolerance
 /// every inner solve is certified at (#3536). The outer gradient is the
 /// envelope derivative at the inner mode, so an inner residual of size `r`
@@ -110,234 +108,20 @@ pub(crate) struct PenaltySubspace {
     pub(crate) rank: usize,
 }
 
-/// Trust radii of the two warm-start predictors, each measured from that
-/// predictor's own last error against the flat seed it competes with
-/// (`record_warm_start_prediction_error`). `None` means no measurement yet.
-///
-/// * `ift_radius` is in the predictor's step metric `s = max_k |Δρ_k|`
-///   (`max_k |Δθ_k|` on the joint path). The first-order implicit-function
-///   prediction errs at second order, `E ≈ c₂ s²`, while the flat seed errs
-///   at first order, `F ≈ c₁ s`, so the prediction is the better seed exactly
-///   when `s < c₁ / c₂`; one measured pair `(s, E, F)` gives that radius as
-///   `s · F / E`.
-/// * `tangent_radius` is in `|α + 1|`, where `α` places the new ρ along the
-///   last secant. The secant through `(ρ_prev, β_prev)` and `(ρ_cur, β_cur)`
-///   evaluated at `1 + α` errs by `E ≈ c₂ |α (α + 1)|` and the flat seed by
-///   `F ≈ c₁ |α|`, so the secant wins exactly when `|α + 1| < c₁ / c₂`,
-///   measured as `|α + 1| · F / E`.
-///
-/// `pending` carries the step metric of the prediction handed to the inner
-/// solve, so its error can be attributed when the solve converges.
-#[derive(Default)]
-pub(crate) struct WarmStartTrustState {
-    pub(crate) ift_radius: Option<f64>,
-    pub(crate) tangent_radius: Option<f64>,
-    pub(crate) pending: Option<(WarmStartPredictionSource, f64)>,
-}
-
+/// A term of the outer criterion computed beside the unified evaluator, over its (ρ, ext)
+/// coordinates.
 #[derive(Clone)]
-pub(crate) struct IftModeResponseRuntimeCache {
-    pub(crate) rho: Array1<f64>,
-    pub(crate) rho_mode_response_cols: Option<Array2<f64>>,
-    pub(crate) ext_mode_response_cols: Option<Array2<f64>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct IftJointModeResponseRuntimeCache {
-    pub(crate) theta: Array1<f64>,
-    pub(crate) rho_dim: usize,
-    pub(crate) beta_original: Array1<f64>,
-    pub(crate) mode_response_cols: Array2<f64>,
-    pub(crate) active_constraints: bool,
-}
-
-pub(crate) fn joint_ift_cache_matches_theta(
-    cache: &IftJointModeResponseRuntimeCache,
-    theta: &Array1<f64>,
-    new_rho: &Array1<f64>,
-) -> bool {
-    if cache.theta.len() <= cache.rho_dim
-        || theta.len() != cache.theta.len()
-        || new_rho.len() != cache.rho_dim
-    {
-        return false;
-    }
-    for i in 0..cache.rho_dim {
-        if theta[i].to_bits() != new_rho[i].to_bits() {
-            return false;
-        }
-    }
-    for i in cache.rho_dim..theta.len() {
-        if theta[i].to_bits() != cache.theta[i].to_bits() {
-            return false;
-        }
-    }
-    true
-}
-
-/// The canonical model-domain upper face owned by the current outer problem.
-///
-/// This is deliberately not an `Array1<f64>` in the TLS slot. Temporary
-/// active-set search boxes have the same representation, and storing one there
-/// changes the derivative problem by pretending a frozen search coordinate is
-/// an active model upper bound. The private constructor keeps that semantic
-/// distinction at the state boundary; callers can only install it through the
-/// explicitly model-domain-named recording function below.
-#[derive(Clone)]
-pub(crate) struct OuterRhoModelUpperBounds {
-    values: Array1<f64>,
-}
-
-impl OuterRhoModelUpperBounds {
-    fn from_model_domain(upper: &Array1<f64>) -> Option<Self> {
-        (!upper.is_empty() && upper.iter().all(|value| value.is_finite())).then(|| Self {
-            values: upper.clone(),
-        })
-    }
-
-    pub(crate) fn get(&self, index: usize) -> Option<f64> {
-        self.values.get(index).copied()
-    }
-}
-
-thread_local! {
-    pub(crate) static IFT_LATEST_OUTER_THETA: std::cell::RefCell<Option<Array1<f64>>> =
-        const { std::cell::RefCell::new(None) };
-
-    static IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS:
-        std::cell::RefCell<Option<OuterRhoModelUpperBounds>> =
-            const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn record_current_outer_theta_for_ift(theta: &Array1<f64>) {
-    let value = if theta.is_empty() || theta.iter().any(|v| !v.is_finite()) {
-        None
-    } else {
-        Some(theta.clone())
-    };
-    IFT_LATEST_OUTER_THETA.with(|slot| *slot.borrow_mut() = value);
-}
-
-pub(crate) fn record_current_outer_rho_model_upper_bounds_for_ift(upper: &Array1<f64>) {
-    let value = OuterRhoModelUpperBounds::from_model_domain(upper);
-    IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS.with(|slot| *slot.borrow_mut() = value);
-}
-
-pub(crate) fn current_outer_rho_model_upper_bounds_for_ift() -> Option<OuterRhoModelUpperBounds> {
-    IFT_CURRENT_OUTER_RHO_MODEL_UPPER_BOUNDS.with(|slot| slot.borrow().clone())
-}
-
-pub(crate) fn latest_outer_theta_for_ift() -> Option<Array1<f64>> {
-    IFT_LATEST_OUTER_THETA.with(|slot| slot.borrow().clone())
-}
-
-#[inline]
-pub(crate) fn compute_gradient_for_tk(mode: super::reml_outer_engine::EvalMode) -> bool {
-    mode != super::reml_outer_engine::EvalMode::ValueOnly
-}
-
-#[derive(Clone)]
-pub(crate) struct TkCorrectionTerms {
+pub(crate) struct CriterionCorrection {
     pub(crate) value: f64,
     pub(crate) gradient: Option<Array1<f64>>,
     pub(crate) hessian: Option<Array2<f64>>,
 }
 
-pub(crate) struct TkSharedIntermediates {
-    pub(crate) h_diag: Array1<f64>,
-    pub(crate) x_m: Array1<f64>,
-    pub(crate) y: Array1<f64>,
-    pub(crate) active_blocks: Vec<TkActiveBlock>,
-    /// `Some` when the row-pair sums run through the `TkRowPairTensor` route.
-    pub(crate) row_pair_tensor: Option<TkRowPairTensor>,
-}
-
-/// How the Tierney-Kadane row-pair sums `Σ_ij c_i c_j K_ij^m (…)`, with
-/// `K_ij = x_iᵀH⁻¹x_j`, are evaluated. Both routes are exact and agree to
-/// roundoff; they differ only in work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TkRowPairRoute {
-    /// The blocked row-pair gram: `O(active²·p)` (for the ρ-Hessian block,
-    /// `O(n²·((2 + k)·p + k²))`).
-    RowPairs,
-    /// Contraction through `T = Σ_j c_j x_j⊗x_j⊗x_j`: `O((active + n)·p³)` time
-    /// and `p³` working memory.
-    Tensor,
-}
-
-impl TkRowPairRoute {
-    /// The route with less leading work for `n` rows, `active` of them with a
-    /// nonzero weight, and `p` columns: the row-pair gram forms `active²·p`
-    /// products, the tensor route `active·p³` to build `T` and `n·p³` to
-    /// contract it against every row.
-    pub(crate) fn predicted(n: usize, active: usize, p: usize) -> Self {
-        let p_cubed = p.saturating_mul(p).saturating_mul(p);
-        let row_pairs = active.saturating_mul(active).saturating_mul(p);
-        let tensor = active.saturating_add(n).saturating_mul(p_cubed);
-        if tensor < row_pairs {
-            Self::Tensor
-        } else {
-            Self::RowPairs
-        }
-    }
-
-    /// The route with less leading work for the ρ-Hessian block of
-    /// `¹⁄₁₂ Σ_ij c_i c_j K_ij³` over `n` rows, `p` columns and `k` smoothing
-    /// coordinates. The row blocks form `n²·((2 + k)·p + k²)` products: `K_ij`,
-    /// every `(K_a)_ij` and `r_i` against the design, then the `k×k` Gram of the
-    /// `(K_a)_ij`. The tensor route forms `n·(1 + k)·p³` to build its tensors
-    /// and `n·((1 + 2k)·p³ + k²·p²)` to contract them.
-    pub(crate) fn predicted_rho_hessian(n: usize, p: usize, k: usize) -> Self {
-        let p_squared = p.saturating_mul(p);
-        let p_cubed = p_squared.saturating_mul(p);
-        let per_pair = k
-            .saturating_add(2)
-            .saturating_mul(p)
-            .saturating_add(k.saturating_mul(k));
-        let row_pairs = n.saturating_mul(n).saturating_mul(per_pair);
-        let per_row = k
-            .saturating_mul(3)
-            .saturating_add(2)
-            .saturating_mul(p_cubed)
-            .saturating_add(k.saturating_mul(k).saturating_mul(p_squared));
-        let tensor = n.saturating_mul(per_row);
-        if tensor < row_pairs {
-            Self::Tensor
-        } else {
-            Self::RowPairs
-        }
-    }
-}
-
-/// Per-row contractions of `T = Σ_j c_j x_j⊗x_j⊗x_j` against `z_i = H⁻¹x_i`.
-pub(crate) struct TkRowPairTensor {
-    /// Row `i` is `r_i = T[z_i, z_i, ·] = Σ_j c_j K_ij² x_j`.
-    pub(crate) r: Array2<f64>,
-    /// `s_i = r_iᵀz_i = Σ_j c_j K_ij³`.
-    pub(crate) s: Array1<f64>,
-    /// `H⁻¹` as a dense matrix.
-    pub(crate) h_inv: Array2<f64>,
-    /// The ledger charge for `r` and `s`.
-    pub(crate) _reservation: gam_runtime::resource::MemoryReservation,
-}
-
-pub(crate) struct TkActiveBlock {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) entries: Vec<(usize, f64)>,
-}
-
 /// Family-dependent derivative context shared by all assembly builders.
-///
-/// Both `build_dense_derivative_context` and `build_sparse_derivative_context`
-/// return this, eliminating the tuple-order mismatch that previously existed
-/// between the two paths.
 pub(crate) struct DerivativeContext {
     pub(crate) deriv_provider: Box<dyn super::reml_outer_engine::HessianDerivativeProvider>,
     pub(crate) dispersion: super::reml_outer_engine::DispersionHandling,
     pub(crate) log_likelihood: f64,
-    pub(crate) firth_op: Option<std::sync::Arc<super::FirthDenseOperator>>,
-    pub(crate) barrier_config: Option<super::reml_outer_engine::BarrierConfig>,
 }
 
 /// Project a `GlmLikelihoodSpec` onto a `LikelihoodSpec` for pattern matching
@@ -713,8 +497,8 @@ impl Gam784BlockTarget<'_> {
         if !with_band {
             return Some((excess, 0.0));
         }
-        let rows = 0..moved.len();
-        displacement_into(&self.block_design.absolute, rows, t.mapv(f64::abs).view(), moved);
+        let t = t.mapv(f64::abs);
+        displacement_into(&self.block_design.absolute, 0..moved.len(), t.view(), moved);
         Some((excess, rows.excess_band(s, weights, moved, self.displacement_growth())))
     }
 

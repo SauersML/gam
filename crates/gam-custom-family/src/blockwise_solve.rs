@@ -125,16 +125,8 @@ pub(crate) fn pullback_labeled_outer_eval(
             layout.initial_rho.len(),
         );
     }
-    if eval_mode == EvalMode::ValueGradientHessian {
-        result.outer_hessian = match result.outer_hessian {
-            gam_problem::HessianValue::Dense(hessian) => {
-                gam_problem::HessianValue::Dense(aggregate_labeled_hessian(&hessian, layout)?)
-            }
-            gam_problem::HessianValue::Operator(operator) => gam_problem::HessianValue::Operator(
-                Arc::new(LabeledHessianOperator::new(operator, layout)),
-            ),
-            gam_problem::HessianValue::Unavailable => gam_problem::HessianValue::Unavailable,
-        };
+    if let gam_problem::HessianValue::Dense(hessian) = &mut result.outer_hessian {
+        *hessian = aggregate_labeled_hessian(hessian, layout)?;
     }
     result.warm_start.rho = rho.clone();
     add_labeled_rho_prior_to_outer_eval(result, rho, rho_prior, eval_mode)

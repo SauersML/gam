@@ -15,7 +15,7 @@ pub use crate::products::{
     compensated_dot, fast_ab, fast_ab_into, fast_abt, fast_ata, fast_ata_into, fast_atb, fast_atb_with_parallelism,
     fast_atv, fast_av, fast_av_into, fast_av_view_into, fast_joint_hessian_2x2, fast_xt_diag_x,
     fast_xt_diag_x_with_parallelism, fast_xt_diag_y, matmul_parallelism,
-    stream_weighted_crossprod_into, symmetric_matvec_into,
+    stream_weighted_crossprod_into,
 };
 
 thread_local! {
@@ -1465,107 +1465,80 @@ impl<'a> FaerColView<'a> {
     }
 }
 
+/// `U`, the singular values in decreasing order, and `Vᵀ`: `min(m, n)` of each, and the vectors
+/// only where they were asked for.
+pub type ThinSvd = (Option<Array2<f64>>, Array1<f64>, Option<Array2<f64>>);
+
 pub trait FaerSvd {
-    fn svd(
-        &self,
-        compute_u: bool,
-        computevt: bool,
-    ) -> Result<(Option<Array2<f64>>, Array1<f64>, Option<Array2<f64>>), FaerLinalgError>;
+    fn svd(&self, compute_u: bool, computevt: bool) -> Result<ThinSvd, FaerLinalgError>;
 }
 
 impl<S: Data<Elem = f64>> FaerSvd for ArrayBase<S, Ix2> {
-    fn svd(
-        &self,
-        compute_u: bool,
-        computevt: bool,
-    ) -> Result<(Option<Array2<f64>>, Array1<f64>, Option<Array2<f64>>), FaerLinalgError> {
-        let faerview = FaerArrayView::new(self);
-        let faer_mat = faerview.as_ref();
-        if !compute_u && !computevt {
-            let (rows, cols) = faer_mat.shape();
-            let mut singular = Diag::<f64>::zeros(rows.min(cols));
-            let par = decomposition_parallelism();
-            let mut mem = MemBuffer::new(svd::svd_scratch::<f64>(
-                rows,
-                cols,
-                ComputeSvdVectors::No,
-                ComputeSvdVectors::No,
-                par,
-                Default::default(),
-            ));
-            let stack = MemStack::new(&mut mem);
-            svd::svd(
-                faer_mat,
-                singular.as_mut(),
-                None,
-                None,
-                par,
-                stack,
-                Default::default(),
-            )
-            .map_err(|_| FaerLinalgError::SvdNoConvergence {
-                context: "faer SVD singular values only",
-            })?;
-            let singularvalues = diag_to_array(singular.as_ref());
-            return Ok((None, singularvalues, None));
-        }
-
-        let (rows, cols) = faer_mat.shape();
-        let rank = rows.min(cols);
-        let compute_u_flag = if compute_u {
-            ComputeSvdVectors::Thin
-        } else {
-            ComputeSvdVectors::No
-        };
-        let computev_flag = if computevt {
-            ComputeSvdVectors::Thin
-        } else {
-            ComputeSvdVectors::No
-        };
-
-        let mut singular = Diag::<f64>::zeros(rows.min(cols));
-        let mut u_storage = compute_u.then(|| Mat::<f64>::zeros(rows, rank));
-        let mut v_storage = computevt.then(|| Mat::<f64>::zeros(cols, rank));
-
-        let par = decomposition_parallelism();
-        let mut mem = MemBuffer::new(svd::svd_scratch::<f64>(
-            rows,
-            cols,
-            compute_u_flag,
-            computev_flag,
-            par,
-            Default::default(),
-        ));
-        let stack = MemStack::new(&mut mem);
-
-        svd::svd(
-            faer_mat.as_ref(),
-            singular.as_mut(),
-            u_storage.as_mut().map(|mat| mat.as_mut()),
-            v_storage.as_mut().map(|mat| mat.as_mut()),
-            par,
-            stack,
-            Default::default(),
-        )
-        .map_err(|_| FaerLinalgError::SvdNoConvergence {
-            context: "faer SVD with vectors",
-        })?;
-
-        let singularvalues = diag_to_array(singular.as_ref());
-        let u_opt = u_storage.map(|mat| mat_to_array(mat.as_ref()));
-        let vt_opt = v_storage.map(|mat| {
-            let mat_ref = mat.as_ref();
-            let mut out = Array2::<f64>::zeros((mat_ref.ncols(), mat_ref.nrows()));
-            for j in 0..mat_ref.nrows() {
-                for i in 0..mat_ref.ncols() {
-                    out[[i, j]] = mat_ref[(j, i)];
-                }
+    fn svd(&self, compute_u: bool, computevt: bool) -> Result<ThinSvd, FaerLinalgError> {
+        faer_svd(self.view(), compute_u, computevt).or_else(|refused| {
+            if self.iter().all(|value| value.is_finite()) {
+                svd_through_qr(self.view(), compute_u, computevt)
+            } else {
+                Err(refused)
             }
-            out
-        });
-
-        Ok((u_opt, singularvalues, vt_opt))
+        })
     }
+}
+
+/// The SVD of `A` from that of its triangular factor: with `A = QR` and `R = UΣVᵀ` it is
+/// `(QU)ΣVᵀ`, as accurate as the direct one. faer's iteration can give up on a matrix and converge
+/// on its `R`, as it did for an 11 × 11 stack of penalty roots of a cyclic smooth (#2581).
+fn svd_through_qr(
+    a: ndarray::ArrayView2<'_, f64>,
+    compute_u: bool,
+    computevt: bool,
+) -> Result<ThinSvd, FaerLinalgError> {
+    if a.nrows() < a.ncols() {
+        let (v, singular, ut) = svd_through_qr(a.t(), computevt, compute_u)?;
+        let transposed = |m: Array2<f64>| m.reversed_axes().as_standard_layout().into_owned();
+        return Ok((ut.map(transposed), singular, v.map(transposed)));
+    }
+    let (q, r) = a.qr()?;
+    let (u, singular, vt) = faer_svd(r.view(), compute_u, computevt)?;
+    Ok((u.map(|u| q.dot(&u)), singular, vt))
+}
+
+fn faer_svd(
+    a: ndarray::ArrayView2<'_, f64>,
+    compute_u: bool,
+    computevt: bool,
+) -> Result<ThinSvd, FaerLinalgError> {
+    let view = FaerArrayView::new(&a);
+    let (rows, cols) = a.dim();
+    let rank = rows.min(cols);
+    let vectors = |wanted| if wanted { ComputeSvdVectors::Thin } else { ComputeSvdVectors::No };
+    let mut singular = Diag::<f64>::zeros(rank);
+    let mut u = compute_u.then(|| Mat::<f64>::zeros(rows, rank));
+    let mut v = computevt.then(|| Mat::<f64>::zeros(cols, rank));
+    let par = decomposition_parallelism();
+    let mut memory = MemBuffer::new(svd::svd_scratch::<f64>(
+        rows,
+        cols,
+        vectors(compute_u),
+        vectors(computevt),
+        par,
+        Default::default(),
+    ));
+    svd::svd(
+        view.as_ref(),
+        singular.as_mut(),
+        u.as_mut().map(|mat| mat.as_mut()),
+        v.as_mut().map(|mat| mat.as_mut()),
+        par,
+        MemStack::new(&mut memory),
+        Default::default(),
+    )
+    .map_err(|_| FaerLinalgError::SvdNoConvergence { context: "faer SVD" })?;
+    Ok((
+        u.map(|u| mat_to_array(u.as_ref())),
+        diag_to_array(singular.as_ref()),
+        v.map(|v| Array2::from_shape_fn((rank, cols), |(i, j)| v[(j, i)])),
+    ))
 }
 
 pub trait FaerEigh {
@@ -2258,6 +2231,30 @@ mod tests {
     /// threshold, used only by the regression tests below to assert the verdict
     /// margin lands on the correct side of the cliff. Kept in sync by value (1e3).
     const JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST: f64 = 1.0e3;
+
+    /// `svd` falls back on this factorization, so it has to be the same one.
+    #[test]
+    fn the_svd_through_the_triangular_factor_is_the_direct_one() {
+        for (rows, cols) in [(11, 11), (17, 5), (5, 17)] {
+            let a = Array2::from_shape_fn((rows, cols), |(i, j)| {
+                ((3 * i + 7 * j + i * j) as f64).sin()
+            });
+            let (u, singular, vt) = svd_through_qr(a.view(), true, true).expect("through R");
+            let (u, vt) = (u.expect("left vectors"), vt.expect("right vectors"));
+            let (_, direct, _) = a.svd(false, false).expect("direct");
+            let rank = rows.min(cols);
+            assert_eq!((u.dim(), singular.len(), vt.dim()), ((rows, rank), rank, (rank, cols)));
+            let near = |got: &Array2<f64>, want: &Array2<f64>| {
+                got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-12)
+            };
+            assert!(near(&(&u * &singular).dot(&vt), &a), "{rows} x {cols}: U S V' is not A");
+            assert!(near(&u.t().dot(&u), &Array2::eye(rank)), "{rows} x {cols}: U");
+            assert!(near(&vt.dot(&vt.t()), &Array2::eye(rank)), "{rows} x {cols}: V");
+            for (got, want) in singular.iter().zip(&direct) {
+                assert!((got - want).abs() < 1e-12, "{rows} x {cols}: {got} against {want}");
+            }
+        }
+    }
 
     fn sorted_spectrum(values: &Diag<f64>) -> Vec<f64> {
         let column = values.as_ref().column_vector();

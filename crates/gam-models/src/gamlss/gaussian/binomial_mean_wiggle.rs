@@ -534,12 +534,6 @@ mod learned_link_tests {
             name: "wiggle".to_string(),
             design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
             offset: Array1::zeros(n),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         };
         (family, spec)

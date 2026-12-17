@@ -54,7 +54,7 @@ fn latched_block_correction_binomial_blobs_fit_converges_3113() {
     init_parallelism();
     let data = blobs_dataset();
     let formula = "y ~ x0 + x1";
-    let fit = gam::fit_from_formula(formula, &data, &config("binomial-logit"))
+    let fit = gam::fit_from_formula(formula, &data, &config("binomial"))
         .unwrap_or_else(|error| {
         panic!(
             "#3113: `{formula}` must fit. A block re-selected by |gamma| ranking at every rho \

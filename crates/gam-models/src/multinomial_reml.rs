@@ -3668,8 +3668,7 @@ impl MultinomialClassProjection {
 /// (an `O(N·M²·P²)` assembly) and then runs the generic dense projection
 /// `Fᵀ B_d F` (an `O((M·P)²·rank)` GEMM pair). This operator instead stores only
 /// the cheap per-row `M×M` Fisher jet `Ĵ` (`O(N·M²)`) and contracts against the
-/// design on the fly — the multinomial analogue of the primary-GLM matrix-free
-/// `ImplicitHyperOperator::trace_projected_factor_all_axes_with_xf`: precompute
+/// design on the fly: precompute
 /// `X·F` once per projection, contract per row over the `M×M` jet, and never
 /// build the `(M·P)²` matrix or pay the dense projection. The projected matrix is
 ///

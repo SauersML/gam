@@ -8,9 +8,7 @@ use gam::data::EncodedDataset;
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSmoothContrast, fit_penalized_multinomial_formula,
 };
-use gam::terms::inference::smooth_test::{
-    SmoothTestInput, SmoothTestResult, SmoothTestScale, wood_smooth_test,
-};
+use gam::terms::inference::smooth_score_test::SmoothTestResult;
 use gam::test_support::calibration::CalibrationRng;
 use gam::test_support::rng::Distributions;
 use gam::{
@@ -22,13 +20,11 @@ use gam_math::special::logistic;
 use gam_solve::estimate::{
     ParametricTest, SummaryBlockOffset, parametric_term_summary_rows, smooth_term_summary_rows,
 };
-use gam_terms::inference::random_effect_test::RandomEffectTestOutcome;
-use ndarray::{Array1, Array2, Axis, array};
+use ndarray::{Array1, Array2, Axis};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Beta, Distribution, Gamma, Normal, Poisson, Uniform};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use statrs::distribution::{ContinuousCDF, FisherSnedecor};
 use std::f64::consts::TAU;
 
 const ALPHAS: [f64; 3] = [0.10, 0.05, 0.01];
@@ -500,19 +496,13 @@ fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
         let mut ranges = fit.design.linear_ranges.iter();
         let (_, range) = ranges.find(|(name, _)| name == "x2").expect("x2 columns");
         let (t, df) = partial_t(&fit.design.design.to_dense(), &y, range.start);
-        let mut records = fit.fit.artifacts.linear_term_tests.iter();
-        let record = records.find(|record| record.term == "x2").expect("score test of x2");
-        let RandomEffectTestOutcome::Tested(test) = &record.outcome else {
-            panic!("{rep}: {:?}", record.outcome);
-        };
-        assert_eq!(test.residual_df, Some(df), "{rep}");
         assert!(
             (statistic - t).abs() <= TOLERANCE * t.abs().max(1.0),
             "{rep}, slope {slope}: score {statistic}, partial t {t}"
         );
         let exact = student_t_two_sided_probability(t, df);
         // An error of δ in t moves the tail by at most a factor (1 + t²)δ.
-        let tolerance = test.p_value_relative_error + (1.0 + t * t) * TOLERANCE;
+        let tolerance = (1.0 + t * t) * TOLERANCE;
         assert!(
             (p - exact).abs() <= tolerance * exact,
             "{rep}, slope {slope}: p-value {p:e}, exact {exact:e}"
@@ -623,25 +613,4 @@ fn multinomial_joint_row_is_invariant_to_the_reference_class() {
         [drift(first.statistic, second.statistic), drift(first.ref_df, second.ref_df)]
     });
     assert!(drifts.iter().flatten().all(|&drift| drift <= 1e-3), "{drifts:?}");
-}
-
-#[test]
-fn smooth_test_estimated_scale_pvalue_matches_f_distribution_formula() {
-    let beta = array![0.0, 0.4, -0.3, 0.25];
-    let covariance = Array2::from_diag(&array![1.0, 0.8, 0.6, 1.2]);
-    let test = wood_smooth_test(SmoothTestInput {
-        beta: beta.view(),
-        covariance: &covariance,
-        influence_matrix: None,
-        whitening_gram: None,
-        coeff_range: 1..4,
-        edf: 3.0,
-        nullspace_dim: 0,
-        residual_df: Some(120.0),
-        scale: SmoothTestScale::Estimated,
-    })
-    .expect("a test");
-    let law = FisherSnedecor::new(test.ref_df, 120.0).expect("a law");
-    let expected = law.sf(test.statistic / test.ref_df);
-    assert!((test.p_value - expected).abs() < 1e-12, "{} is not {expected}", test.p_value);
 }

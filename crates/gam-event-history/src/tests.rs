@@ -16,7 +16,7 @@ use super::family::{
 };
 use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
 use super::posterior::CoefficientPosterior;
-use super::predictor::EventHistoryPredictor;
+use super::predictor::{EVENT_HISTORY_MODEL_KIND, EVENT_HISTORY_MODEL_VERSION, EventHistoryPredictor};
 use super::marginal::{
     Coefficients, Evaluation, SubjectInputs, SubjectOutput, forward_filter, subject_marginal,
 };
@@ -1012,9 +1012,7 @@ fn linear_spec() -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
-            feature_col: 0,
             feature_cols: vec![0],
-            categorical_levels: Vec::new(),
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1049,12 +1047,7 @@ fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
         name: "mark".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(design.clone()))),
         offset: Array1::zeros(design.nrows()),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
         gauge_priority: 150,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }];
     let states = |beta: &Array1<f64>| vec![ParameterBlockState { beta: beta.clone(), eta: design.dot(beta) }];
@@ -1392,7 +1385,7 @@ fn formula_right_hand_side_resolves_against_the_node_columns() {
     )
     .expect("spec");
     assert_eq!(spec.linear_terms.len(), 1);
-    assert_eq!(spec.linear_terms[0].feature_col, 0);
+    assert_eq!(spec.linear_terms[0].feature_cols, [0]);
     assert_eq!(spec.smooth_terms.len(), 1);
     assert!(
         notes.advisories.is_empty(),
@@ -1444,8 +1437,7 @@ fn a_basis_built_differently_from_its_formula_is_recorded_per_mark_4002() {
         .expect("a capped basis still builds");
     assert_eq!(notes.advisories.len(), 1, "{notes:?}");
     assert!(
-        notes.advisories[0].contains("cubic-regression")
-            && notes.advisories[0].contains("from k=10 to k=5"),
+        notes.advisories[0].contains("cubic regression spline reduced from k=10 to k=5"),
         "{notes:?}"
     );
 
@@ -3824,9 +3816,12 @@ fn a_saved_predictor_refuses_a_payload_it_cannot_rebuild_2966() {
     );
     // The envelope names the kind and the version first, so both are one
     // substring each.
+    let version = |number: u64| format!("\"version\":{number}");
+    let kind = |name: &str| format!("\"kind\":\"{name}\"");
+    let (current, next) = (EVENT_HISTORY_MODEL_VERSION, EVENT_HISTORY_MODEL_VERSION + 1);
     for (what, damaged) in [
-        ("another version", text.replace("\"version\":2", "\"version\":3")),
-        ("another kind", text.replace("\"kind\":\"event-history\"", "\"kind\":\"joint\"")),
+        ("another version", text.replace(&version(current), &version(next))),
+        ("another kind", text.replace(&kind(EVENT_HISTORY_MODEL_KIND), &kind("another"))),
     ] {
         assert_ne!(damaged, text, "the fixture must actually rewrite {what}");
         let refusal = EventHistoryPredictor::from_saved_bytes(damaged.as_bytes())

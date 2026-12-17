@@ -24,8 +24,8 @@ Docs: <https://gamfit.readthedocs.io/>
 pip install "gamfit[pandas,plot]"
 ```
 
-Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed. For the
-command line:
+Wheels cover Linux, macOS and Windows, so no Rust toolchain is needed, except on
+free-threaded Python, where `pip` builds from source. For the command line:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SauersML/gam/main/install.sh | bash
@@ -45,7 +45,7 @@ data = pd.read_csv("https://vincentarelbundock.github.io/Rdatasets/csv/MASS/mcyc
 model = gamfit.fit(data, "accel ~ s(times)")               # fit
 
 print(model.summary())                                     # check the terms
-print(model.basis_check(data))                             # is each basis large enough?
+print(model.summary().basis_checks)                        # is each basis large enough?
 model.plot_terms()
 
 new = pd.DataFrame({"times": [10.0, 20.0, 30.0]})

@@ -56,11 +56,7 @@ impl SearchProblem<'_> {
             .with_psi_dim(tail)
             .with_preliminary(self.preliminary)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(if shape.is_some() || state.declares_analytic_outer_hessian() {
-                DeclaredHessianForm::Either
-            } else {
-                DeclaredHessianForm::Unavailable
-            })
+            .with_hessian(DeclaredHessianForm::Either)
             // The EFS step models the penalty traces of the gradient. The
             // constrained Laplace term adds a part that is no penalty trace, so
             // its fixed point belongs to another criterion (gam#2765).
@@ -94,7 +90,6 @@ impl SearchProblem<'_> {
         restart: Option<&Restart>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let domain = &self.domain;
-        let analytic_hessian = state.declares_analytic_outer_hessian();
         let corrected = restart.is_some();
         let mut problem = self.outer_problem(state, None);
         if let Some(Restart {
@@ -107,7 +102,7 @@ impl SearchProblem<'_> {
         let first = problem
             .clone()
             .with_initial_rho(self.start_rho(state, restart)?);
-        let certified = run_over_rho(state, &first, analytic_hessian, corrected)?;
+        let certified = run_over_rho(state, &first, corrected)?;
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
@@ -121,9 +116,17 @@ impl SearchProblem<'_> {
             |state, rho| state.compute_cost(rho),
             |state, start| {
                 let from_face = problem.clone().with_initial_rho(start);
-                run_over_rho(state, &from_face, analytic_hessian, corrected)
+                run_over_rho(state, &from_face, corrected)
             },
         )
+    }
+
+    /// Where a lower basin than that of the optimum `rho` is looked for. The energy of a ridge
+    /// that ended below the least-penalized point would hide every gain of the others there.
+    fn least_penalized_face(&self, rho: ArrayView1<'_, f64>) -> Array1<f64> {
+        let mut face = self.least_penalized.clone();
+        face.zip_mut_with(&rho, |edge, &rho| *edge = edge.min(rho));
+        face
     }
 
     /// The one start of a ρ search: a restart's ρ, else the caller's, else the
@@ -168,7 +171,8 @@ impl SearchProblem<'_> {
         if k == 0 {
             return Ok((certified, None));
         }
-        let face = joint(&self.domain.lower, certified.rho.slice(s![k..]).to_vec());
+        let (rho, coordinates) = certified.rho.view().split_at(Axis(0), k);
+        let face = joint(&self.least_penalized_face(rho), coordinates.to_vec());
         probe_face_for_a_lower_basin(
             state,
             certified,
@@ -258,20 +262,14 @@ fn joint(rho: &Array1<f64>, shape: Vec<f64>) -> Array1<f64> {
 fn run_over_rho(
     state: &mut RemlState<'_>,
     search: &OuterProblem,
-    analytic_hessian: bool,
     corrected: bool,
 ) -> Result<OuterResult, EstimationError> {
-    let order = if analytic_hessian {
-        OuterEvalOrder::ValueGradientHessian
-    } else {
-        OuterEvalOrder::ValueAndGradient
-    };
     let mut objective = search
         .build_objective_with_eval_order(
             state,
             |state: &mut &mut RemlState<'_>, rho: &Array1<f64>| state.compute_cost(rho),
             |state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
-                state.compute_outer_eval_with_order(rho, order)
+                state.compute_outer_eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
             },
             |state: &mut &mut RemlState<'_>, rho: &Array1<f64>, order: OuterEvalOrder| {
                 state.compute_outer_eval_with_order(rho, order)
@@ -340,10 +338,11 @@ impl ShapeSearch {
         w: ArrayView1<'_, f64>,
     ) -> Result<Option<Self>, EstimationError> {
         let mixture = opts
+            .fit
             .mixture_link
             .clone()
-            .filter(|spec| opts.optimize_mixture && !spec.initial_rho.is_empty());
-        let sas = sas_link.filter(|_| opts.optimize_sas);
+            .filter(|spec| opts.fit.optimize_mixture && !spec.initial_rho.is_empty());
+        let sas = sas_link.filter(|_| opts.fit.optimize_sas);
         Ok(if let Some(spec) = mixture {
             Some(Self::Mixture(spec))
         } else if let Some(spec) = sas {
@@ -529,7 +528,7 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     }
     // The anchor must see the same starting predictor on every machine, so an
     // externally supplied seed is not admissible input to it.
-    reml_state.clear_warm_start_predictor_state();
+    reml_state.clear_warm_start_mode();
     reml_state.clear_warm_start_adaptive_signals();
 
     // The anchors are clamped into the envelope of the design's own #2812
@@ -695,18 +694,15 @@ mod certified_shape_tests {
                 ResponseFamily::Binomial,
                 InverseLink::Sas(state_from_sasspec(start).expect("a valid start")),
             ),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: Some(start),
-            optimize_sas,
-            compute_inference: false,
-            max_iter: 200,
-            tol: 1e-8,
-            nullspace_dims: vec![0],
-            linear_constraints: None,
-            firth_bias_reduction: None,
-            rho_prior: Default::default(),
+            fit: FitOptions {
+                sas_link: Some(start),
+                optimize_sas,
+                compute_inference: false,
+                max_iter: 200,
+                tol: 1e-8,
+                nullspace_dims: vec![0],
+                ..FitOptions::default()
+            },
         };
         let fit = optimize_external_designwith_heuristic_log_lambdas(
             y.view(),

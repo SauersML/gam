@@ -1,7 +1,7 @@
 //! Rust ↔ `gamfit` parity for the Gaussian linear formula path.
 //!
 //! Both halves must call the SAME public entry point. `gamfit.fit` reaches the
-//! estimator through `fit_materialized_standard_with_notes`, whose in-process
+//! estimator through `fit_formula_to_payload`, whose in-process
 //! twin is `fit_from_formula` — not `fit_model`, which is the estimator switch
 //! one level BELOW the dispatch that owns the exact-fit and
 //! residual-cascade fast paths. Comparing `fit_model` against `gamfit` compares

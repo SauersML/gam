@@ -296,9 +296,6 @@ impl OuterCriterion<'_> {
                 HessianValue::Dense(hessian) if hessian.iter().any(|value| !value.is_finite()) => {
                     "the outer Hessian is non-finite"
                 }
-                HessianValue::Operator(operator) if requested && operator.dim() != dimension => {
-                    "the outer Hessian does not match the outer dimension"
-                }
                 _ => return None,
             }
         };

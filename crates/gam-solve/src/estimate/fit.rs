@@ -82,7 +82,7 @@ fn fit_penalized_design(
     let family = with_link_state(family, opts)?;
     // Judged before the response, so that an unsupported family is reported as
     // one and not as a response outside its support.
-    resolve_external_family(&family, Some(opts.firth_bias_reduction))?;
+    resolve_external_family(&family, opts.firth_bias_reduction)?;
     if let Err(violation) = family
         .response
         .validate_response_support(y.view(), weights.view())
@@ -99,21 +99,13 @@ fn fit_penalized_design(
         offset,
         specs,
         heuristic_log_lambdas,
-        opts.preliminary,
         &ExternalOptimOptions {
-            sas_link: effective_sas_link_for_family(&family, opts.sas_link),
+            fit: FitOptions {
+                sas_link: effective_sas_link_for_family(&family, opts.sas_link),
+                nullspace_dims,
+                ..opts.clone()
+            },
             family,
-            latent_cloglog: opts.latent_cloglog,
-            mixture_link: opts.mixture_link.clone(),
-            optimize_mixture: opts.optimize_mixture,
-            optimize_sas: opts.optimize_sas,
-            compute_inference: opts.compute_inference,
-            max_iter: opts.max_iter,
-            tol: opts.tol,
-            nullspace_dims,
-            linear_constraints: opts.linear_constraints.clone(),
-            firth_bias_reduction: Some(opts.firth_bias_reduction),
-            rho_prior: opts.rho_prior.clone(),
         },
     )?;
     let mut fit = UnifiedFitResult::try_from_parts(UnifiedFitResultParts {

@@ -132,15 +132,16 @@ impl ResponseUnits {
             }
         }
         if let Some(inference) = fit.inference.as_mut() {
-            inference.dispersion = Dispersion::estimated(inference.dispersion.phi() * variance)
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let covariances = [
-                &mut inference.smoothing_correction,
-                &mut inference.smoothing_correction_first_order,
-                &mut inference.beta_covariance_frequentist,
-            ];
-            for covariance in covariances.into_iter().flatten() {
-                *covariance *= variance;
+            // The square of the published deviation, to the last bit: every reader of the
+            // dispersion holds the two against each other.
+            inference.dispersion =
+                Dispersion::estimated(fit.standard_deviation * fit.standard_deviation)
+                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            for correction in inference.smoothing_corrections_mut() {
+                *correction *= variance;
+            }
+            if let Some(frequentist) = inference.beta_covariance_frequentist.as_mut() {
+                *frequentist *= variance;
             }
             if let Some(standard_errors) = inference.factorized_standard_errors.as_mut() {
                 *standard_errors *= scale;
@@ -148,9 +149,6 @@ impl ResponseUnits {
             if let Some(correction) = inference.smoothing_correction_factorized.as_mut() {
                 correction.factor *= scale;
                 correction.standard_errors *= scale;
-            }
-            if let Some(residual) = inference.working_residual.as_mut() {
-                residual.weighted_norm *= variance;
             }
         }
         if let Some(pirls) = fit.artifacts.pirls.as_mut() {
@@ -205,21 +203,16 @@ mod tests {
         });
         let options = ExternalOptimOptions {
             family: LikelihoodSpec::gaussian_identity(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: true,
-            max_iter: 100,
-            tol: 1e-10,
-            nullspace_dims: vec![0],
-            linear_constraints: bound.map(|bound| pirls::LinearInequalityConstraints {
-                a: ndarray::array![[0.0, 0.0, 1.0, 0.0, 0.0]],
-                b: ndarray::array![bound],
-            }),
-            firth_bias_reduction: None,
-            rho_prior: Default::default(),
+            fit: FitOptions {
+                max_iter: 100,
+                tol: 1e-10,
+                nullspace_dims: vec![0],
+                linear_constraints: bound.map(|bound| pirls::LinearInequalityConstraints {
+                    a: ndarray::array![[0.0, 0.0, 1.0, 0.0, 0.0]],
+                    b: ndarray::array![bound],
+                }),
+                ..FitOptions::default()
+            },
         };
         optimize_external_designwith_heuristic_log_lambdas(
             y.view(),
@@ -289,6 +282,8 @@ mod tests {
                     }
                 };
                 compare(&fit.beta, &reference.beta, "coefficient");
+                let dispersion = fit.inference.as_ref().expect("inference").dispersion.phi();
+                assert_eq!(dispersion, fit.standard_deviation.powi(2), "scale {scale:e}");
                 if let (Some(got), Some(want)) = (mode(&fit), mode(reference)) {
                     compare(&got, &want, "mode");
                 }
@@ -302,6 +297,11 @@ mod tests {
                         close(got / (scale * scale), want, "covariance");
                     }
                 }
+                assert_eq!(
+                    fit.inference.as_ref().map(|inference| inference.dispersion.phi()),
+                    Some(fit.standard_deviation * fit.standard_deviation),
+                    "dispersion at {scale:e}·y + {mean:e}, bound {bound:?}"
+                );
                 let edf = |fit: &ExternalOptimResult| fit.inference.as_ref().map(|i| i.edf_total);
                 close(edf(&fit).expect("an EDF"), edf(reference).expect("an EDF"), "EDF");
                 close(fit.deviance / (scale * scale), reference.deviance, "deviance");

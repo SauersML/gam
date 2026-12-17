@@ -103,15 +103,15 @@ pub struct SurvivalEngineInputs<'a> {
     pub x_derivative: ArrayView2<'a, f64>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SurvivalTimeCovarInputs<'a> {
+/// The rows and designs of a fit on `[time | covariates]`. The covariates do not enter the
+/// time derivative. The time designs are moved in and the covariate design is shared, so
+/// the working model holds no second row-scaled copy of either.
+pub struct SurvivalTimeCovarInputs<'a> {
     pub age_entry: ArrayView1<'a, f64>,
     pub age_exit: ArrayView1<'a, f64>,
+    /// 1 for an event of any cause, 0 for a censored row.
     pub event_target: ArrayView1<'a, u8>,
-    pub event_competing: ArrayView1<'a, u8>,
     pub sampleweight: ArrayView1<'a, f64>,
-    /// The time designs are moved in and the covariate design is shared, so the
-    /// working model holds no second row-scaled copy of either.
     pub time_entry: Array2<f64>,
     pub time_exit: Array2<f64>,
     pub time_derivative: Array2<f64>,
@@ -296,8 +296,8 @@ pub struct CauseSpecificRoystonParmarBlock {
 /// Cause-specific competing-risks survival as a blockwise custom family.
 ///
 /// Each cause is represented by one `ParameterBlockState`, so endpoint-specific
-/// coefficients, shared smoothing labels, and user-defined coefficient groups
-/// stay on the existing `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
+/// coefficients and shared smoothing labels stay on the existing
+/// `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
 #[derive(Debug, Clone)]
 pub struct CauseSpecificRoystonParmarFamily {
     blocks: Vec<CauseSpecificRoystonParmarBlock>,
@@ -387,7 +387,7 @@ fn validate_cause_specific_block(
     }
     // A cause-specific block's `event_target` is the binary cause-k indicator.
     // The fit projects it per cause as `code == cause_code`, in
-    // `fit_cause_specific_survival_transformation_custom`
+    // `fit_cause_specific_hazards`
     // (fit_orchestration/fit.rs). A label > 1 here means the caller passed raw
     // multi-cause codes instead of projecting per cause. That is a valid finite
     // label, not non-finite input, so it gets its own clear error rather than
@@ -2051,51 +2051,43 @@ impl WorkingModelSurvival {
         ))
     }
 
-    pub(crate) fn from_time_covariate_inputswith_offsets(
+    /// The model with one hazard for an event of any cause.
+    pub fn from_time_and_covariates(
         inputs: SurvivalTimeCovarInputs<'_>,
-        offsets: Option<SurvivalBaselineOffsets<'_>>,
+        offsets: SurvivalBaselineOffsets<'_>,
         penalties: PenaltyBlocks,
-        monotonicity: SurvivalMonotonicityPenalty,
-        spec: SurvivalSpec,
     ) -> Result<Self, SurvivalError> {
-        if spec == SurvivalSpec::Crude {
-            return Err(SurvivalError::UnsupportedSpec("crude"));
-        }
         let n = inputs.age_entry.len();
-        let p_time = inputs.time_entry.ncols();
-        let p_cov = inputs.covariates.ncols();
-        let p = p_time + p_cov;
+        let time_shape = inputs.time_exit.dim();
         if inputs.age_exit.len() != n
             || inputs.event_target.len() != n
-            || inputs.event_competing.len() != n
             || inputs.sampleweight.len() != n
-            || inputs.time_entry.nrows() != n
-            || inputs.time_exit.nrows() != n
-            || inputs.time_derivative.nrows() != n
+            || time_shape.0 != n
+            || inputs.time_entry.dim() != time_shape
+            || inputs.time_derivative.dim() != time_shape
             || inputs.covariates.nrows() != n
-            || inputs.time_entry.ncols() != inputs.time_exit.ncols()
-            || inputs.time_entry.ncols() != inputs.time_derivative.ncols()
         {
             return Err(SurvivalError::DimensionMismatch);
         }
-        Self::validate_penalties(&penalties, p)?;
+        Self::validate_penalties(&penalties, time_shape.1 + inputs.covariates.ncols())?;
         Self::validate_common_inputs(
             &inputs.age_entry,
             &inputs.age_exit,
             &inputs.event_target,
-            &inputs.event_competing,
+            &Array1::zeros(n).view(),
             &inputs.sampleweight,
         )?;
-        if inputs.time_entry.iter().any(|v| !v.is_finite())
-            || inputs.time_exit.iter().any(|v| !v.is_finite())
-            || inputs.time_derivative.iter().any(|v| !v.is_finite())
-            || inputs.covariates.iter().any(|v| !v.is_finite())
-        {
+        let designs = [
+            &inputs.time_entry,
+            &inputs.time_exit,
+            &inputs.time_derivative,
+            &*inputs.covariates,
+        ];
+        if designs.iter().any(|design| design.iter().any(|v| !v.is_finite())) {
             return Err(SurvivalError::NonFiniteInput);
         }
         let (offset_eta_entry, offset_eta_exit, offset_derivative_exit) =
-            Self::validate_offsets(offsets, n)?;
-
+            Self::validate_offsets(Some(offsets), n)?;
         Ok(Self::finish_construction(
             inputs.age_entry,
             inputs.age_exit,
@@ -2111,8 +2103,38 @@ impl WorkingModelSurvival {
             offset_eta_exit,
             offset_derivative_exit,
             penalties,
-            monotonicity,
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
         ))
+    }
+
+    /// Replace the fixed part of the time predictor. A baseline search moves it while the
+    /// designs and the penalties stay.
+    pub(crate) fn set_baseline_offsets(
+        &mut self,
+        offsets: SurvivalBaselineOffsets<'_>,
+    ) -> Result<(), EstimationError> {
+        let (entry, exit, derivative) = Self::validate_offsets(Some(offsets), self.nrows())
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        if self.structurally_monotonic {
+            Self::require_nonnegative_derivative_offsets(&derivative)?;
+        }
+        self.offset_eta_entry = entry;
+        self.offset_eta_exit = exit;
+        self.offset_derivative_exit = derivative;
+        Ok(())
+    }
+
+    /// The sign is decided outside the rounding band `γ_n·max|offset|` of the arithmetic
+    /// that formed the offsets.
+    fn require_nonnegative_derivative_offsets(offsets: &Array1<f64>) -> Result<(), EstimationError> {
+        let band = gam_linalg::roundoff::accumulation_growth(offsets.len())
+            * offsets.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if let Some((i, offset)) = offsets.iter().enumerate().find(|(_, offset)| **offset < -band) {
+            crate::bail_invalid_estim!(
+                "structural monotonicity requires nonnegative derivative offsets; found offset_derivative_exit[{i}]={offset:.3e}"
+            );
+        }
+        Ok(())
     }
 
     /// Overwrite the per-block smoothing parameters `λ_k` in place.
@@ -2158,22 +2180,9 @@ impl WorkingModelSurvival {
         if time_columns == 0 {
             crate::bail_invalid_estim!("structural monotonicity requires at least one time column");
         }
-        // Offsets and basis entries are formed by arithmetic, so a sign or zero
-        // is decided outside each quantity's own rounding band: `γ_n·max|offset|`
-        // across the rows for an offset, `γ_p·max|entry|` across the row for a
-        // basis entry.
-        let offset_band = gam_linalg::roundoff::accumulation_growth(self.offset_derivative_exit.len())
-            * self
-                .offset_derivative_exit
-                .iter()
-                .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        for (i, &offset) in self.offset_derivative_exit.iter().enumerate() {
-            if offset < -offset_band {
-                crate::bail_invalid_estim!(
-                    "structural monotonicity requires nonnegative derivative offsets; found offset_derivative_exit[{i}]={offset:.3e}"
-                );
-            }
-        }
+        Self::require_nonnegative_derivative_offsets(&self.offset_derivative_exit)?;
+        // A basis entry's sign or zero is decided outside the rounding band
+        // `γ_p·max|entry|` across its row.
         let mut derivative_row = vec![0.0_f64; p];
         for i in 0..self.nrows() {
             self.fill_derivative_row(i, &mut derivative_row);
@@ -3200,8 +3209,7 @@ impl WorkingModelSurvival {
             RawInnerReparamContext, assemble_reparameterized_inner,
         };
         use gam_terms::construction::{
-            canonicalize_penalty_specs, precompute_reparam_invariant_from_canonical,
-            stable_reparameterizationwith_invariant,
+            PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
         };
         use gam_terms::penalty_spec::PenaltySpec;
 
@@ -3386,7 +3394,7 @@ impl WorkingModelSurvival {
         //     matrices+ranges — λ-INDEPENDENT, fixed across the whole outer loop
         //     (a future WorkingModelSurvival cache can memoize them; see the cost
         //     note in the Inc-2 handoff).
-        //   * `stable_reparameterizationwith_invariant` embeds λ = e^{ρ} into
+        //   * `stable_reparameterization` embeds λ = e^{ρ} into
         //     `e_transformed` / `canonical_transformed`, so it MUST be recomputed
         //     at every outer iterate. This is the only λ-dependent piece here.
         //
@@ -3401,7 +3409,6 @@ impl WorkingModelSurvival {
                 local: b.matrix.clone(),
                 col_range: b.range.clone(),
                 structure_hint: None,
-                op: None,
             })
             .collect();
         let nullspace_dims: Vec<usize> = active_penalty_blocks
@@ -3424,14 +3431,12 @@ impl WorkingModelSurvival {
                 k_count
             )));
         }
-        let reparam_invariant =
-            precompute_reparam_invariant_from_canonical(&canonical_penalties, p)
-                .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
-        let reparam = stable_reparameterizationwith_invariant(
+        let reparam = stable_reparameterization(
             &canonical_penalties,
             &lambdas,
             p,
-            &reparam_invariant,
+            None,
+            PenaltyFrame::Transformed,
         )
         .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
 
@@ -3559,7 +3564,6 @@ impl WorkingModelSurvival {
             deriv_provider: reparam_inner.deriv_provider,
             firth: None,
             nullspace_dim: None,
-            barrier_config: None,
             ext_coords: Vec::new(),
             ext_coord_pair_fn: None,
             rho_ext_pair_fn: None,
@@ -3711,52 +3715,14 @@ pub fn assemble_competing_risks_cif(
     })
 }
 
-/// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards that carry
-/// no rounding band.
+/// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards.
 ///
-/// Without a band there is no scale on which a decrease could be rounding, so
-/// the check is exact: every value must be `>= 0` and every endpoint's
-/// cumulative hazard must be nondecreasing along each row, or the assembly is
-/// refused with [`SurvivalError::NonMonotoneCumulativeHazard`]. Plateaus
-/// (equal consecutive values) are accepted. A producer that knows the rounding
-/// of its own evaluations passes it to
-/// [`assemble_competing_risks_cif_from_endpoints_with_rounding`] instead.
+/// Every value must be `>= 0` and every endpoint's cumulative hazard nondecreasing along each row,
+/// or the assembly is refused with [`SurvivalError::NonMonotoneCumulativeHazard`]. Plateaus (equal
+/// consecutive values) are accepted.
 pub fn assemble_competing_risks_cif_from_endpoints(
     times: ArrayView1<'_, f64>,
     cumulative_hazards: &[Array2<f64>],
-) -> Result<CompetingRisksCifResult, SurvivalError> {
-    assemble_competing_risks_cif_banded(times, cumulative_hazards, None)
-}
-
-/// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards, each entry
-/// carrying the producer's certified rounding band.
-///
-/// `rounding_bands[k][[row, j]] >= 0` bounds `|computed - exact|` for
-/// `cumulative_hazards[k][[row, j]]`. The exact cumulative hazard is
-/// nondecreasing, so two computed values can read as a decrease only by the
-/// sum of their bands. For one row and one endpoint, the value `H_j` is
-/// compared with the running maximum `H_m` (the value the recurrence carries
-/// forward) and refused when
-///
-/// ```text
-/// H_j - H_m < -(band_j + band_m)      or      H_j < -band_j
-/// ```
-///
-/// A decrease inside the band is clamped to a zero increment. The band is per
-/// entry, so whether one subject's curve is accepted never depends on the
-/// other subjects in the batch (#3529).
-pub fn assemble_competing_risks_cif_from_endpoints_with_rounding(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazards: &[Array2<f64>],
-    rounding_bands: &[Array2<f64>],
-) -> Result<CompetingRisksCifResult, SurvivalError> {
-    assemble_competing_risks_cif_banded(times, cumulative_hazards, Some(rounding_bands))
-}
-
-fn assemble_competing_risks_cif_banded(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazards: &[Array2<f64>],
-    rounding_bands: Option<&[Array2<f64>]>,
 ) -> Result<CompetingRisksCifResult, SurvivalError> {
     let n_endpoints = cumulative_hazards.len();
     if n_endpoints == 0 {
@@ -3789,28 +3755,6 @@ fn assemble_competing_risks_cif_banded(
         }
     }
 
-    if let Some(bands) = rounding_bands {
-        if bands.len() != n_endpoints {
-            return Err(SurvivalError::DimensionMismatch);
-        }
-        for band in bands {
-            if band.dim() != (n_rows, n_times) {
-                return Err(SurvivalError::DimensionMismatch);
-            }
-            if band.iter().any(|value| !value.is_finite()) {
-                return Err(SurvivalError::NonFiniteInput);
-            }
-            if band.iter().any(|value| *value < 0.0) {
-                return Err(SurvivalError::InvalidInput {
-                    reason: "competing-risks cumulative-hazard rounding bands must be nonnegative"
-                        .to_string(),
-                });
-            }
-        }
-    }
-    let band_at = |endpoint: usize, row: usize, time_idx: usize| -> f64 {
-        rounding_bands.map_or(0.0, |bands| bands[endpoint][[row, time_idx]])
-    };
     let mut cif: Vec<Array2<f64>> = (0..n_endpoints)
         .map(|_| Array2::<f64>::zeros((n_rows, n_times)))
         .collect();
@@ -3831,32 +3775,20 @@ fn assemble_competing_risks_cif_banded(
         let mut cif_flat = vec![0.0_f64; n_endpoints * n_times];
         let mut surv_row = vec![0.0_f64; n_times];
         let mut previous_cif = vec![0.0_f64; n_endpoints];
-        // `previous_cumulative` is the running maximum the recurrence carries
-        // forward (it starts at the exact origin `H(0) = 0`, band 0), and
-        // `previous_band` is the band of the entry that set it.
         let mut previous_cumulative = vec![0.0_f64; n_endpoints];
-        let mut previous_band = vec![0.0_f64; n_endpoints];
         let mut increments = vec![0.0_f64; n_endpoints];
         let mut previous_total_cumulative = 0.0_f64;
         for time_idx in 0..n_times {
             let mut total_increment = 0.0_f64;
             for endpoint in 0..n_endpoints {
                 let current = cumulative_hazards[endpoint][[row, time_idx]];
-                let band = band_at(endpoint, row, time_idx);
-                if current < -band {
+                let increment = current - previous_cumulative[endpoint];
+                if increment < 0.0 {
                     return Err(SurvivalError::NonMonotoneCumulativeHazard);
                 }
-                let raw_increment = current - previous_cumulative[endpoint];
-                if raw_increment < -(band + previous_band[endpoint]) {
-                    return Err(SurvivalError::NonMonotoneCumulativeHazard);
-                }
-                if raw_increment >= 0.0 {
-                    previous_band[endpoint] = band;
-                }
-                let increment = raw_increment.max(0.0);
                 increments[endpoint] = increment;
                 total_increment += increment;
-                previous_cumulative[endpoint] += increment;
+                previous_cumulative[endpoint] = current;
             }
 
             let survival_left = (-previous_total_cumulative).exp();
@@ -4075,12 +4007,7 @@ mod tests {
             name: "time_cause_1".to_string(),
             design: gam_linalg::matrix::DesignMatrix::from(Array2::<f64>::ones((n, p))),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
             gauge_priority: 0,
-            jacobian_callback: None,
             ..crate::custom_family::ParameterBlockSpec::defaults()
         };
         let states = vec![ParameterBlockState {
@@ -4703,7 +4630,7 @@ mod tests {
     }
 
     /// #3529: whether a row's decrease is refused depends only on that row's
-    /// own values and bands. Row 0 carries `H ~ 1e3`, row 1 a genuine relative
+    /// own values. Row 0 carries `H ~ 1e3`, row 1 a genuine relative
     /// decrease of `1e-5` at `H ~ 1e-3`. The old batch-wide tolerance
     /// `1e-10 * max|H| = 1e-7` let row 1's `1e-8` decrease through as a zero
     /// increment.
@@ -4717,78 +4644,11 @@ mod tests {
             .expect_err("a 1e-5 relative decrease is not rounding");
         assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
 
-        // Rounding bands of `8ε|H|` per entry, the scale of an f64 evaluation, sit
-        // far below the decrease, so the banded assembly refuses it too.
-        let bands = vec![cumulative[0].mapv(|value| 8.0 * f64::EPSILON * value.abs())];
-        let err = assemble_competing_risks_cif_from_endpoints_with_rounding(
-            times.view(),
-            &cumulative,
-            &bands,
-        )
-        .expect_err("a decrease above the entries' rounding bands is refused");
-        assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
-
         // Removing row 1's decrease leaves row 0 unchanged and assembles.
         let mut monotone = cumulative.clone();
         monotone[0][[1, 2]] = row1_peak;
         assemble_competing_risks_cif_from_endpoints(times.view(), &monotone)
             .expect("nondecreasing rows assemble");
-    }
-
-    /// #3529: a decrease within the sum of the two entries' bands is rounding;
-    /// it is clamped to a zero increment, so the CIF is flat across it. The
-    /// same values without a band are refused, and a decrease just past the
-    /// band is refused with it.
-    #[test]
-    fn competing_risks_cif_clamps_a_decrease_inside_its_rounding_band_3529() {
-        let times = array![1.0, 2.0, 3.0, 4.0];
-        let peak = 0.25_f64;
-        let band_value = 4.0 * f64::EPSILON * peak;
-        let dip = peak - band_value;
-        let cumulative = vec![array![[0.1, peak, dip, 0.4]], array![[0.05, 0.1, 0.2, 0.3]]];
-        let bands: Vec<Array2<f64>> = cumulative
-            .iter()
-            .map(|hazard| hazard.mapv(|_| band_value))
-            .collect();
-
-        let result = assemble_competing_risks_cif_from_endpoints_with_rounding(
-            times.view(),
-            &cumulative,
-            &bands,
-        )
-        .expect("a decrease inside the rounding band assembles");
-        assert!(result.cif[0][[0, 2]] >= result.cif[0][[0, 1]]);
-        for time_idx in 0..times.len() {
-            let total = result.cif[0][[0, time_idx]]
-                + result.cif[1][[0, time_idx]]
-                + result.overall_survival[[0, time_idx]];
-            assert_eq!(total, 1.0, "closure at time_idx={time_idx}");
-        }
-
-        let err = assemble_competing_risks_cif_from_endpoints(times.view(), &cumulative)
-            .expect_err("without a band any strict decrease is refused");
-        assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
-
-        let mut past_band = cumulative.clone();
-        past_band[0][[0, 2]] = peak - 4.0 * band_value;
-        let err = assemble_competing_risks_cif_from_endpoints_with_rounding(
-            times.view(),
-            &past_band,
-            &bands,
-        )
-        .expect_err("a decrease past both bands is refused");
-        assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
-
-        let mut negative_band = bands.clone();
-        negative_band[1][[0, 0]] = -1.0;
-        assert!(
-            assemble_competing_risks_cif_from_endpoints_with_rounding(
-                times.view(),
-                &cumulative,
-                &negative_band,
-            )
-            .is_err()
-        );
     }
 
     #[test]
@@ -6010,22 +5870,19 @@ mod tests {
             SurvivalSpec::Net,
         )
         .expect("flat model");
-        let shared = WorkingModelSurvival::from_time_covariate_inputswith_offsets(
+        let shared = WorkingModelSurvival::from_time_and_covariates(
             SurvivalTimeCovarInputs {
                 age_entry: age_entry.view(),
                 age_exit: age_exit.view(),
                 event_target: event_target.view(),
-                event_competing: event_competing.view(),
                 sampleweight: sampleweight.view(),
                 time_entry,
                 time_exit,
                 time_derivative,
                 covariates: Arc::new(covariates),
             },
-            Some(offsets()),
+            offsets(),
             penalties(),
-            SurvivalMonotonicityPenalty { tolerance: 0.0 },
-            SurvivalSpec::Net,
         )
         .expect("shared model");
         let beta = Array1::from_shape_fn(13, |j| if j < 2 { 0.4 + j as f64 } else { 0.1 * (j as f64).cos() });
@@ -6054,11 +5911,6 @@ mod tests {
             );
         }
     }
-
-
-
-
-
 
     /// gam#3451: at an interior optimum of an unpenalised survival fit the score
     /// cancels to rounding, so a scale built from that score reads the certificate

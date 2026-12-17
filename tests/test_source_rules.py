@@ -53,7 +53,8 @@ def _finite_differences(root: Path) -> list[str]:
 
 def _first_calls_in_parallel(root: Path) -> list[str]:
     start = r"\n *(?=(?:pub(?:\([a-z]+\))? |async )*fn )"
-    call = re.compile(r"\.(into_)?par_\w+\(.*\bget_or_(try_)?init\(", flags=re.S)
+    # `get_or_init(|| value)` stores what is there already, so no worker waits for a calculation.
+    call = re.compile(r"\.(into_)?par_\w+\(.*\bget_or_(try_)?init\((?!\|\| \w+\))", flags=re.S)
     code = _shipped(root, "-E", r"get_or_(try_)?init\(")
     return [name for name, text in code.items() if any(map(call.search, re.split(start, text)))]
 
@@ -119,6 +120,10 @@ fn build() {
 }
 fn cached() {
     CACHE.get_or_init(build)
+}
+fn stored() {
+    let sums = rows.par_iter().map(sum).collect();
+    CACHE.get_or_init(|| sums)
 }
 const LIMIT: usize = 8 * 1024 * 1024 * 1024;
 const SMALL: usize = 1024 * 1024;

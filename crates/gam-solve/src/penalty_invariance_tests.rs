@@ -35,7 +35,6 @@ fn penalty(local: Array2<f64>, total_dim: usize) -> CanonicalPenalty {
         nullity: block - rank,
         local: local.into_shared(),
         positive_eigenvalues: positive,
-        op: None,
     }
 }
 

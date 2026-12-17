@@ -36,7 +36,6 @@ pub(crate) use gam_problem::{bail_dim_custom, bail_invalid_estim};
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
-    BlockCoupledOperator,
     CompositeHyperOperator,
     DenseSpectralOperator,
     DispersionHandling,
@@ -44,11 +43,11 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     HessianDerivativeProvider,
     HessianFactorization,
     InnerModeFold,
-    OuterHessianDerivativeKernel,
     PenaltySubspaceTrace,
     active_constraint_tangent_geometry,
     compute_block_penalty_logdet_derivs,
     compute_efs_update,
+    factor_joint_hessian,
     hessian_factorization_geometric_scale,
     positive_eigenvalue_threshold,
 };

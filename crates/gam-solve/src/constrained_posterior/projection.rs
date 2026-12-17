@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Contrasts that share one pass over the nodes.
-const ROWS_PER_GROUP: usize = 256;
+pub(super) const ROWS_PER_GROUP: usize = 256;
 
 /// Bins of a [`NodeHistogram`]. Over its `2·HISTOGRAM_REACH` standard deviations
 /// a bin is `0.016 sd` wide. The histogram's CDF is the nodes' own at every bin
@@ -80,8 +80,20 @@ struct ProjectionCubature {
     covariance: Array2<f64>,
 }
 
+/// What one pass over the nodes keeps of a projection's values, measured from their centre.
+pub(super) trait NodeSums: Clone + Send + Sync {
+    /// Nothing yet of values about `center` with the standard deviation `spread`.
+    fn empty(center: f64, spread: f64) -> Self;
+    /// Count a node `value` away from the centre.
+    fn push(&mut self, value: f64, weight: f64);
+    fn rescale(&mut self, factor: f64);
+    fn absorb(&mut self, part: &Self, factor: f64);
+    /// The weight of all nodes so far.
+    fn mass(&self) -> f64;
+}
+
 /// The law of one projection.
-enum ProjectedLaw {
+pub(super) enum ProjectedLaw<S> {
     /// `N(mean, sd²)`; `sd = 0` is a point mass.
     Normal { mean: f64, sd: f64 },
     /// `ambient_mean + lift·(u − center)`, `u ~ TN(center, variance)` on
@@ -89,7 +101,7 @@ enum ProjectedLaw {
     Scalar { ambient_mean: f64, lift: f64, center: f64, variance: f64, upper: f64 },
     /// The orthant nodes' conditional means convolved with an independent
     /// `N(0, residual_sd²)`.
-    Nodes { histogram: NodeHistogram, residual_sd: f64, mean: f64, variance: f64 },
+    Nodes { sums: S, residual_sd: f64, mean: f64, variance: f64 },
 }
 
 /// A projection that still has to be read off the nodes.
@@ -163,7 +175,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
         let mut intervals = Vec::with_capacity(contrasts.nrows());
         for group in contrasts.axis_chunks_iter(Axis(0), ROWS_PER_GROUP) {
             let settled = self
-                .project(group)?
+                .project::<NodeHistogram>(group)?
                 .par_iter()
                 .map(|law| law.equal_tailed_interval(alpha, z))
                 .collect::<Result<Vec<_>, String>>()?;
@@ -173,7 +185,10 @@ impl<'a> ConstrainedProjectionLaw<'a> {
     }
 
     /// The law of each row of `contrasts`.
-    fn project(&self, contrasts: ArrayView2<'_, f64>) -> Result<Vec<ProjectedLaw>, String> {
+    pub(super) fn project<S: NodeSums>(
+        &self,
+        contrasts: ArrayView2<'_, f64>,
+    ) -> Result<Vec<ProjectedLaw<S>>, String> {
         let p = self.ambient_covariance.nrows();
         if contrasts.ncols() != p {
             return Err(format!(
@@ -252,10 +267,10 @@ impl<'a> ConstrainedProjectionLaw<'a> {
             }
             let normal_mean =
                 &truncation.normal_center + &truncation.correction.normal_mean_shift;
-            let histograms = cubature.histograms(&normal_mean, &pending)?;
-            for (projection, histogram) in pending.into_iter().zip(histograms) {
+            let sums = cubature.sums(&normal_mean, &pending)?;
+            for (projection, sums) in pending.into_iter().zip(sums) {
                 laws[projection.row] = ProjectedLaw::Nodes {
-                    histogram,
+                    sums,
                     residual_sd: projection.residual_sd,
                     mean: projection.mean,
                     variance: projection.node_variance
@@ -341,27 +356,25 @@ impl ProjectionTruncation<'_> {
 }
 
 impl ProjectionCubature {
-    /// The histogram of `ambient_mean + lᵀ(u − E_untrunc[u])` over the nodes, for
-    /// every projection `l`, centred on its mean.
+    /// The sums of `ambient_mean + lᵀ(u − E_untrunc[u])` over the nodes, for every
+    /// projection `l`, centred on its mean and with the weights' sum one.
     ///
-    /// The replicates run in parallel, each into histograms of its own, and are
+    /// The replicates run in parallel, each into sums of its own, and are
     /// absorbed in replicate order, so the result does not depend on the thread
     /// count. As many are alive at once as there are threads.
-    fn histograms(
+    fn sums<S: NodeSums>(
         &self,
         normal_mean: &Array1<f64>,
         projections: &[PendingProjection],
-    ) -> Result<Vec<NodeHistogram>, String> {
+    ) -> Result<Vec<S>, String> {
         let mut lifts = Array2::<f64>::zeros((projections.len(), normal_mean.len()));
         for (mut row, projection) in lifts.outer_iter_mut().zip(projections) {
             row.assign(&projection.lift);
         }
         let offsets = lifts.dot(normal_mean);
-        let empty: Vec<NodeHistogram> = projections
+        let empty: Vec<S> = projections
             .iter()
-            .map(|projection| {
-                NodeHistogram::empty(projection.mean, projection.node_variance.max(0.0).sqrt())
-            })
+            .map(|projection| S::empty(projection.mean, projection.node_variance.max(0.0).sqrt()))
             .collect();
         let mut total = empty.clone();
         let mut total_log_scale = f64::NEG_INFINITY;
@@ -377,7 +390,7 @@ impl ProjectionCubature {
                             block.log_weight().iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         if heaviest > log_scale {
                             let rescale = (log_scale - heaviest).exp();
-                            part.iter_mut().for_each(|histogram| histogram.rescale(rescale));
+                            part.iter_mut().for_each(|sums| sums.rescale(rescale));
                             log_scale = heaviest;
                         }
                         let weights: Vec<f64> = block
@@ -386,12 +399,12 @@ impl ProjectionCubature {
                             .map(|log_weight| (log_weight - log_scale).exp())
                             .collect();
                         let values = lifts.dot(block.point());
-                        for ((histogram, row), &offset) in
+                        for ((sums, row), &offset) in
                             part.iter_mut().zip(values.outer_iter()).zip(&offsets)
                         {
                             for (&value, &weight) in row.iter().zip(&weights) {
                                 if weight > 0.0 {
-                                    histogram.push(value - offset, weight);
+                                    sums.push(value - offset, weight);
                                 }
                             }
                         }
@@ -406,7 +419,7 @@ impl ProjectionCubature {
                 }
                 if log_scale > total_log_scale {
                     let rescale = (total_log_scale - log_scale).exp();
-                    total.iter_mut().for_each(|histogram| histogram.rescale(rescale));
+                    total.iter_mut().for_each(|sums| sums.rescale(rescale));
                     total_log_scale = log_scale;
                 }
                 let factor = (log_scale - total_log_scale).exp();
@@ -415,14 +428,14 @@ impl ProjectionCubature {
                 }
             }
         }
-        for histogram in &mut total {
-            let sum: f64 = histogram.mass.iter().sum();
+        for sums in &mut total {
+            let sum = sums.mass();
             if !(sum.is_finite() && sum > 0.0) {
                 return Err(format!(
                     "orthant projection cubature has invalid node weight sum {sum:?}"
                 ));
             }
-            histogram.rescale(1.0 / sum);
+            sums.rescale(1.0 / sum);
         }
         Ok(total)
     }
@@ -441,22 +454,16 @@ struct NodeHistogram {
     support: (f64, f64),
 }
 
-impl NodeHistogram {
-    fn empty(center: f64, sd: f64) -> Self {
+impl NodeSums for NodeHistogram {
+    fn empty(center: f64, spread: f64) -> Self {
         Self {
             center,
-            width: 2.0 * HISTOGRAM_REACH * sd / BINS as f64,
+            width: 2.0 * HISTOGRAM_REACH * spread / BINS as f64,
             mass: vec![0.0; BINS],
             support: (f64::INFINITY, f64::NEG_INFINITY),
         }
     }
 
-    /// Left edge of bin `index`.
-    fn edge(&self, index: usize) -> f64 {
-        (index as f64 - (BINS / 2) as f64) * self.width
-    }
-
-    /// Count a node `value` away from the centre.
     #[inline]
     fn push(&mut self, value: f64, weight: f64) {
         // A float-to-integer cast saturates, so a node past either end is counted
@@ -475,6 +482,17 @@ impl NodeHistogram {
             *mass += factor * added;
         }
         self.support = (self.support.0.min(part.support.0), self.support.1.max(part.support.1));
+    }
+
+    fn mass(&self) -> f64 {
+        self.mass.iter().sum()
+    }
+}
+
+impl NodeHistogram {
+    /// Left edge of bin `index`.
+    fn edge(&self, index: usize) -> f64 {
+        (index as f64 - (BINS / 2) as f64) * self.width
     }
 
     /// `(F(t), f(t))` of the histogram, uniform within each bin, convolved with
@@ -520,7 +538,7 @@ fn normal_or_step(distance: f64, sd: f64) -> (f64, f64) {
     }
 }
 
-impl ProjectedLaw {
+impl ProjectedLaw<NodeHistogram> {
     /// Both equal-tailed quantiles, `alpha` of the mass beyond each and `z` a standard
     /// normal's.
     fn equal_tailed_interval(&self, alpha: f64, z: f64) -> Result<(f64, f64), String> {
@@ -534,7 +552,7 @@ impl ProjectedLaw {
                 };
                 Ok((quantile(alpha)?, quantile(1.0 - alpha)?))
             }
-            Self::Nodes { histogram, residual_sd, mean, variance } => {
+            Self::Nodes { sums: histogram, residual_sd, mean, variance } => {
                 let sd = variance.max(0.0).sqrt();
                 if sd == 0.0 {
                     return Ok((*mean, *mean));

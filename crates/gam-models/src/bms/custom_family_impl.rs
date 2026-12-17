@@ -952,15 +952,9 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         family: BernoulliMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
     ) -> Result<Self, String> {
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-workspace build n={} p={}",
-            family.y.len(),
-            block_slices(&family).total,
-        ));
         // Build, or reuse at a bit-identical β, the cache with the row primary
         // Hessians, which every product at this β contracts again.
         let cache = family.build_or_reuse_shared_exact_cache(&block_states, true)?;
-        drop(process_monitor_guard);
         Ok(Self {
             family,
             block_states,

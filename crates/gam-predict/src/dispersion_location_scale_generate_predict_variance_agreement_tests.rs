@@ -12,17 +12,17 @@
 //! ## The invariant under test (the root cause, from a deterministic angle)
 //!
 //! The model's *predict* path already honours the per-row precision: its
-//! `predict_noise_scale` builds `sqrt(Var(y))` from `precision = exp(eta_d)`
+//! `standard_deviation` builds `sqrt(Var(y))` from `precision = exp(eta_d)`
 //! per the family mean–variance law. The *generate* path must agree: the
-//! per-row dispersion `predict_dispersion_scale` hands to the generative
+//! per-row dispersion `family_scale` hands to the generative
 //! `NoiseModel` must, when run back through that NoiseModel's own variance law,
 //! reproduce exactly the same per-row `Var(y)` the predict path reports.
 //!
 //! This is the literal statement of the bug — predict used the channel, generate
 //! dropped it — so asserting `Var_generate(x) == Var_predict(x)` per row is the
 //! root-cause check. It is exercised here for ALL FOUR dispersion-LS families
-//! through the production predictor methods (`predict_dispersion_scale`,
-//! `predict_noise_scale`, `NoiseModel::from_likelihood_with_per_row_dispersion`)
+//! through the production predictor methods (`family_scale`,
+//! `standard_deviation`, `NoiseModel::from_likelihood_with_per_row_dispersion`)
 //! — the exact composition `run_generate_unified`'s DispersionLocationScale
 //! branch performs — with no Monte-Carlo noise.
 //!
@@ -43,7 +43,8 @@ use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{
     DispersionLocationScaleFitResult, FitConfig, FitResult, fit_from_formula,
 };
-use crate::{DispersionLocationScalePredictor, PredictInput, PredictableModel};
+use crate::dispersion_location_scale::DispersionLocationScalePredictor;
+use crate::{FittedScale, PredictInput, Predictor};
 use ndarray::{Array1, Array2};
 
 /// Deterministic seeded uniform in [0,1) (Numerical Recipes LCG, high bits) with
@@ -253,14 +254,11 @@ fn run_scenario(s: &Scenario) {
 
     // Reconstruct the production predictor exactly as `SavedModel::predictor`
     // builds it for a DispersionLocationScale model (beta_mu/beta_noise + the
-    // family likelihood; covariance/inverse_link are not needed for the point
-    // dispersion/noise channels under test).
+    // family likelihood).
     let predictor = DispersionLocationScalePredictor {
         beta_mu,
         beta_noise,
         likelihood: s.likelihood.clone(),
-        inverse_link: None,
-        covariance: None,
     };
 
     // ---- evaluate predict vs generate on a fresh grid -----------------------
@@ -289,16 +287,14 @@ fn run_scenario(s: &Scenario) {
 
     // PREDICT side: per-row sqrt(Var(y)).
     let predict_sd = predictor
-        .predict_noise_scale(&input)
-        .unwrap_or_else(|e| panic!("[{}] predict_noise_scale: {e}", s.name))
-        .unwrap_or_else(|| panic!("[{}] predict_noise_scale returned None", s.name));
+        .standard_deviation(&input)
+        .unwrap_or_else(|e| panic!("[{}] standard_deviation: {e}", s.name));
 
     // GENERATE side: the per-row dispersion threaded into the NoiseModel, exactly
     // as run_generate_unified's DispersionLocationScale branch does.
     let dispersion = predictor
-        .predict_dispersion_scale(&input)
-        .unwrap_or_else(|e| panic!("[{}] predict_dispersion_scale: {e}", s.name))
-        .unwrap_or_else(|| panic!("[{}] predict_dispersion_scale returned None", s.name));
+        .family_scale(&input)
+        .unwrap_or_else(|e| panic!("[{}] family_scale: {e}", s.name));
     let noise =
         NoiseModel::from_likelihood_with_per_row_dispersion(&s.likelihood, dispersion.clone())
             .unwrap_or_else(|e| panic!("[{}] build per-row NoiseModel: {e}", s.name));

@@ -10,7 +10,7 @@ use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::TestRng;
 use gam::{FitConfig, FitRequest, FitResult, fit_from_formula, materialize};
 use gam_predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam_predict::{PredictInput, PredictableModel};
+use gam_predict::{PredictInput, Predictor};
 use ndarray::{Array1, Array2, ArrayView2};
 use std::f64::consts::{PI, TAU};
 
@@ -129,10 +129,10 @@ fn gaussian_location_scale_predict_sigma_matches_fit_reconstruction() {
         beta_noise: beta(BlockRole::Scale),
         sigma_floor: fit.sigma_floor,
         response_scale: fit.response_scale,
-        covariance: None,
         link_wiggle: None,
     };
-    let sigma = predictor.predict_noise_scale(&input).expect("a prediction").expect("a scale");
+    let scale = predictor.fitted_scale().expect("a scale");
+    let sigma = scale.standard_deviation(&input).expect("a prediction");
     let [_, expected] = curves(&fit, data.values.view());
     for (sigma, expected) in sigma.iter().zip(expected) {
         assert!((sigma.ln() - expected).abs() < 1e-10, "{sigma} for {}", expected.exp());

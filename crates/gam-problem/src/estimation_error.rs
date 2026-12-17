@@ -1887,7 +1887,7 @@ mod tests {
                 gap: 1e-12,
                 tolerance: 1e-10,
             },
-            BlockQuadratureCorrectionStage::AxisSplitWithoutExactCurvature { block_dim: 2 },
+            BlockQuadratureCorrectionStage::WithoutObservedCurvature { block_dim: 2 },
         ];
         for stage in rho_local {
             let error = EstimationError::BlockQuadratureCorrectionRefused { stage };
@@ -1991,11 +1991,10 @@ pub enum BlockQuadratureCorrectionStage {
         gap: f64,
         tolerance: f64,
     },
-    /// The admission latched the axis-by-axis block marginal, whose mixed-axis term is exact
-    /// to its order only when the excess over the Laplace Gaussian starts at cubic order, which
-    /// needs the Laplace Hessian weights to be the likelihood's own second derivative, and this
-    /// rho's inner solve converged under the expected-information surrogate instead.
-    AxisSplitWithoutExactCurvature { block_dim: usize },
+    /// The inner solve at this rho could not certify the observed curvature. The block marginal's
+    /// mixed-axis term and its derivatives need the Hessian weights to be the likelihood's own
+    /// second derivative.
+    WithoutObservedCurvature { block_dim: usize },
 }
 
 impl BlockQuadratureCorrectionStage {
@@ -2010,7 +2009,7 @@ impl BlockQuadratureCorrectionStage {
             | Self::NonPositivePenalizedCurvature { .. }
             | Self::EigenpairResolutionUnavailable { .. }
             | Self::EigenframeNearDegeneracy { .. }
-            | Self::AxisSplitWithoutExactCurvature { .. } => true,
+            | Self::WithoutObservedCurvature { .. } => true,
             Self::CorrectorReturnedNoMoments { .. } | Self::LatchedBlockUnavailable { .. } => {
                 false
             }
@@ -2070,11 +2069,10 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
                  differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, where the \
                  eigenframe is not differentiable"
             ),
-            Self::AxisSplitWithoutExactCurvature { block_dim } => write!(
+            Self::WithoutObservedCurvature { block_dim } => write!(
                 f,
-                "the {block_dim}-direction block was admitted axis by axis, whose mixed-axis term \
-                 needs an excess that starts at cubic order and so the observed Hessian, and this \
-                 rho's inner solve converged under the expected-information surrogate"
+                "the {block_dim}-direction block marginal needs the observed curvature, which this \
+                 rho's inner solve could not certify"
             ),
         }
     }

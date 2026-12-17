@@ -4,9 +4,8 @@ name: p-value calibration
 # (bench/pvalue_calibration) on a fresh release wheel. The job summary is the
 # plan's report.md, and the records are uploaded as an artifact. This is how
 # the p-values main publishes are checked for nominal size under their null,
-# beside pyGAM's: smooth, random-effect and ridged-slope rows of summary(), and
-# smooth_significance(). Conservative is a failure here just as
-# anti-conservative is. Without this workflow the harness had no runner (its
+# beside pyGAM's: smooth, random-effect and ridged-slope rows of summary().
+# Conservative is a failure here just as anti-conservative is. Without this workflow the harness had no runner (its
 # only reference was the disabled python-contracts.yml), and the committed
 # baseline behind docs/pvalues.md measured tests main no longer shipped
 # (gam#3722).

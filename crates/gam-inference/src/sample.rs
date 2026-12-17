@@ -42,12 +42,9 @@ use gam_models::survival::predict::{
     resolve_saved_survival_time_columns, resolve_termspec_for_prediction,
     saved_baseline_timewiggle_components, saved_survival_runtime_baseline_config,
 };
-use gam_models::survival::royston_parmar::{
-    RoystonParmarSharedTimeCovariateInputs, working_model_from_time_covariateshared,
-};
 use gam_models::survival::{
-    PenaltyBlock, PenaltyBlocks, SurvivalMonotonicityPenalty, SurvivalSpec,
-    covariate_penalty_blocks,
+    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
+    WorkingModelSurvival, covariate_penalty_blocks,
 };
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
 use gam_solve::estimate::validate_all_finite;
@@ -1150,24 +1147,23 @@ fn sample_survival(
             *eta += &offset;
         }
     }
-    let mut survival = working_model_from_time_covariateshared(
-        PenaltyBlocks::new(penalties),
-        SurvivalMonotonicityPenalty { tolerance: 0.0 },
-        SurvivalSpec::Net,
-        RoystonParmarSharedTimeCovariateInputs {
+    let mut survival = WorkingModelSurvival::from_time_and_covariates(
+        SurvivalTimeCovarInputs {
             age_entry: age_entry.view(),
             age_exit: age_exit.view(),
             event_target: event_target.view(),
-            event_competing: Array1::zeros(n).view(),
-            weights: saved_prior_weights(model, data, col_map)?.view(),
+            sampleweight: saved_prior_weights(model, data, col_map)?.view(),
             time_entry,
             time_exit,
             time_derivative,
             covariates: Arc::new(dense(&covariates.design, "covariate")?),
-            eta_offset_entry: Some(eta_offset_entry.view()),
-            eta_offset_exit: Some(eta_offset_exit.view()),
-            derivative_offset_exit: Some(derivative_offset_exit.view()),
         },
+        SurvivalBaselineOffsets {
+            eta_entry: eta_offset_entry.view(),
+            eta_exit: eta_offset_exit.view(),
+            derivative_exit: derivative_offset_exit.view(),
+        },
+        PenaltyBlocks::new(penalties),
     )
     .map_err(|e| format!("failed to construct survival model: {e}"))?;
     let cone = if weibull || p_time == 0 {
@@ -1449,7 +1445,7 @@ mod tests {
     #[test]
     fn link_wiggle_location_scale_draws_average_to_the_saved_coefficients() {
         use gam_models::fit_orchestration::{
-            FitConfig, FitRequest, FitResult, LinkWiggleConfig, fit_model, materialize,
+            FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
         };
         use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
 
@@ -1472,7 +1468,7 @@ mod tests {
         let FitRequest::GaussianLocationScale(location_scale) = &mut request else {
             panic!("a noise formula makes a Gaussian location-scale request");
         };
-        location_scale.wiggle = Some(LinkWiggleConfig {
+        location_scale.wiggle = Some(LinkWiggleFormulaSpec {
             degree: 3,
             num_internal_knots: 4,
             penalty_orders: vec![2],

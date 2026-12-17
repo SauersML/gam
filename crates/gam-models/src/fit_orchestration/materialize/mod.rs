@@ -4,6 +4,7 @@ mod columns;
 mod family;
 mod location_scale;
 mod marginal_slope;
+mod response;
 mod secondary;
 mod standard;
 mod survival;
@@ -36,11 +37,12 @@ pub(crate) use terms::{
 };
 pub(crate) use transformation::materialize_transformation_normal;
 pub(crate) use validation::{
-    refuse_link_spellings, reject_marginal_slope_controls_for_transformation_normal,
+    names_bernoulli_marginal_slope, refuse_link_spellings, reject_marginal_slope_controls_for_transformation_normal,
     reject_survival_only_config_for_nonsurvival, reject_survival_only_terms_for_nonsurvival,
-    requests_bernoulli_marginal_slope,
+    reject_unrealized_precision_priors, requests_bernoulli_marginal_slope,
 };
 
+use response::{ResponseModel, resolve_response_model};
 use secondary::*;
 use validation::*;
 

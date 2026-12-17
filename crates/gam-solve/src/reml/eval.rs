@@ -1,79 +1,7 @@
-use super::inner_strategy::GeometryBackendKind;
-use super::penalty_logdet::PenaltyPseudologdet;
 use super::*;
 
-/// The refusal a caller that NEEDS a dense outer rho-Hessian gets when the
-/// criterion declares it has none.
-///
-/// One text, named once, so the two wrappers that turn the declaration into an
-/// error cannot describe it differently.
-fn declared_no_outer_hessian() -> EstimationError {
-    EstimationError::InvalidInput(
-        "this fit's outer criterion declares no rho-Hessian -- its #784 block correction has no \
-         closed-form rho-Hessian on this fit -- so there is no matrix to return here"
-            .to_string(),
-    )
-}
 
 impl<'a> RemlState<'a> {
-    /// Compute the pseudo-logdet `log|Σ λ_k S_k|₊`, its rank, and its first and
-    /// second derivatives with respect to ρ — all from one eigendecomposition.
-    ///
-    /// On the positive eigenspace of `Σ λ_k S_k`:
-    ///
-    ///   ∂_k L = tr(S⁺ Aₖ)
-    ///   ∂²_kl L = δ_{kl} ∂_k L − λₖ λₗ tr(S⁺ Sₖ S⁺ Sₗ)
-    ///
-    /// where Aₖ = λₖ Sₖ and S⁺ is the pseudoinverse on that eigenspace.
-    ///
-    /// The value `log|Σ λ_k S_k|₊` and its ρ-derivatives must range over the
-    /// SAME positive eigenspace, or the analytic gradient differentiates a
-    /// different function than the cost reports (the objective↔gradient desync
-    /// class). Sourcing both from one [`PenaltyPseudologdet`] is the structural
-    /// cure — the rank convention (eigenvalue-threshold over `Σ λ_k S_k`) is
-    /// identical on both sides by construction (#901: a separate
-    /// structural-rank value path desynced the GLM ρ-gradient against FD).
-    pub(super) fn structural_penalty_logdet_value_and_derivatives(
-        &self,
-        rs_transformed: &[Array2<f64>],
-        lambdas: &Array1<f64>,
-    ) -> Result<(f64, usize, Array1<f64>, Array2<f64>), EstimationError> {
-        let k_count = lambdas.len();
-        if rs_transformed.len() != k_count {
-            return Err(EstimationError::LayoutError(format!(
-                "Penalty root/lambda count mismatch in structural logdet derivatives: roots={}, lambdas={}",
-                rs_transformed.len(),
-                k_count
-            )));
-        }
-        if k_count == 0 {
-            return Ok((
-                0.0,
-                0,
-                Array1::zeros(k_count),
-                Array2::zeros((k_count, k_count)),
-            ));
-        }
-
-        // Build S_k = R_k^T R_k for each penalty component.
-        let s_k_matrices: Vec<Array2<f64>> = rs_transformed
-            .iter()
-            .map(|r_k| gam_linalg::faer_ndarray::fast_atb(r_k, r_k))
-            .collect();
-
-        let lambdas_slice = lambdas
-            .as_slice()
-            .expect("owned Array1 is contiguous, so as_slice always succeeds");
-
-        let pld = PenaltyPseudologdet::from_components(&s_k_matrices, lambdas_slice, 0.0)
-            .map_err(EstimationError::LayoutError)?;
-
-        let value = pld.value();
-        let rank = pld.rank();
-        let (det1, det2) = pld.rho_derivatives(&s_k_matrices, lambdas_slice);
-        Ok((value, rank, det1, det2))
-    }
-
     /// Block-local penalty logdet derivatives using `CanonicalPenalty`.
     ///
     /// When all penalties are block-disjoint, the eigendecomposition factorizes
@@ -91,9 +19,8 @@ impl<'a> RemlState<'a> {
 
     /// Same as [`structural_penalty_logdet_derivatives_block_local`] but also
     /// returns the pseudo-logdet VALUE and rank from the SAME object the
-    /// derivatives are taken on — see
-    /// [`structural_penalty_logdet_value_and_derivatives`] for why value and
-    /// derivative must share one positive eigenspace (#901).
+    /// derivatives are taken on: value and derivative must share one positive
+    /// eigenspace, or the gradient differentiates another function (#901).
     pub(super) fn structural_penalty_logdet_value_and_derivatives_block_local(
         &self,
         lambdas: &Array1<f64>,
@@ -135,84 +62,30 @@ impl<'a> RemlState<'a> {
         Ok((value, rank, det1, det2))
     }
 
-    /// The outer rho-Hessian at `rho`, or `Ok(None)` when THIS CRITERION
-    /// DECLARES it has none.
-    ///
-    /// `Ok(None)` is a property of the model and `Err` is a failure, and this
-    /// is where the two stop being the same thing. The criterion states which
-    /// it is on `RemlLamlResult::hessian_absence`; before it did, both arrived
-    /// as `HessianValue::Unavailable` and were flattened into one string, so a
-    /// consumer could only read a declaration as a failure -- which is how a
-    /// shape-constrained fit at profiled dispersion, whose criterion correctly
-    /// declares no Hessian (gam#3234), was refused outright (gam#1561).
-    ///
-    /// An envelope suppression still errors: it is a numerical event at THIS
-    /// trial, and a caller asking for the Hessian at a point whose gradient is
-    /// already invalid should hear about it.
-    pub(super) fn compute_lamlhessian_or_declared_absent_from_bundle(
+    /// The outer Hessian over `ρ` at `rho`, dense. An evaluation whose gradient the envelope check
+    /// suppressed has none, and is an error here.
+    pub(crate) fn compute_lamlhessian(&self, rho: &Array1<f64>) -> Result<Array2<f64>, EstimationError> {
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
+        self.compute_lamlhessian_from_bundle(rho, &bundle)
+    }
+
+    pub(super) fn compute_lamlhessian_from_bundle(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
-    ) -> Result<Option<Array2<f64>>, EstimationError> {
+    ) -> Result<Array2<f64>, EstimationError> {
         let mode = super::reml_outer_engine::EvalMode::ValueGradientHessian;
-        let result = if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
-            self.evaluate_unified_sparse(rho, bundle, mode)?
-        } else {
-            self.evaluate_unified(rho, bundle, mode)?
-        };
-        if result
-            .hessian_absence
-            .is_some_and(super::reml_outer_engine::OuterHessianAbsence::is_declared_by_criterion)
-        {
-            return Ok(None);
-        }
-        let dense = result
+        let result = self.evaluate_unified(rho, bundle, mode)?;
+        result
             .hessian
             .materialize_dense()
             .map_err(|error| EstimationError::RemlOptimizationFailed(error.to_string()))?
             .ok_or_else(|| {
                 EstimationError::RemlOptimizationFailed(format!(
-                    "the unified evaluation returned no outer rho-Hessian in VGH mode, and the \
-                     criterion did not declare that it has none: {:?}",
+                    "the evaluation returned no outer rho-Hessian: {:?}",
                     result.hessian_absence
                 ))
-            })?;
-        Ok(Some(dense))
-    }
-
-    /// The outer rho-Hessian at `rho`, or `Ok(None)` when THIS CRITERION
-    /// DECLARES it has none
-    /// ([`Self::compute_lamlhessian_or_declared_absent_from_bundle`]).
-    ///
-    /// A caller that needs a dense matrix, and has nothing to say about a
-    /// model that has none, calls [`Self::compute_lamlhessian_consistent`],
-    /// which turns the declaration into a refusal that names it. A caller
-    /// whose own output is DEFINED without the Hessian -- the smoothing
-    /// correction, whose absence leaves the uncorrected covariance -- reads
-    /// the `Option` and reports which of the two happened.
-    pub(crate) fn compute_lamlhessian_consistent_or_declared_absent(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, EstimationError> {
-        let bundle = self.obtain_outer_eval_bundle(rho)?;
-        let hessian = self.compute_lamlhessian_or_declared_absent_from_bundle(rho, &bundle);
-        // Read after the evaluation: a first evaluation is what latches the
-        // #784 block, and with it whether `Δ_b` has a closed-form ρ-Hessian.
-        if let Some(reason) = self.block_correction_hessian_refusal() {
-            crate::bail_invalid_estim!(
-                "the latched #784 block-local correction's outer rho-Hessian does not exist \
-                 here: {reason}"
-            );
-        }
-        hessian
-    }
-
-    pub(crate) fn compute_lamlhessian_consistent(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        self.compute_lamlhessian_consistent_or_declared_absent(rho)?
-            .ok_or_else(declared_no_outer_hessian)
+            })
     }
 }
 
@@ -357,8 +230,7 @@ mod smoothing_correction_scale_tests {
                 &[],
                 &[],
             )
-            .unwrap_or_else(|error| panic!("the correction at an identified optimum: {error}"))
-            .expect("a Gaussian criterion has a Hessian in rho");
+            .unwrap_or_else(|error| panic!("the correction at an identified optimum: {error}"));
             assert_eq!(correction.factor.ncols(), 1, "the one direction of rho is resolved");
             crate::estimate::smoothing_correction::smoothing_correction_gram(&correction.factor)
         };

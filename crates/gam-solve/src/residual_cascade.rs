@@ -1,5 +1,4 @@
 //! Multiresolution residual cascade for scattered 2-3D smooths at large n (#1032).
-//! Sibling: the 2-D grid in [`gam_terms::grid_spline_2d`].
 //!
 //! Model. In metric-scaled coordinates `z = diag(metric)·x` the smooth is
 //!   `f(z) = P(z)'γ + Σ_l Σ_j c_{l,j} · φ(|z − ξ_{l,j}|/δ_l)`:

@@ -17,7 +17,7 @@ fn fit(length_scale: &str) -> StandardFitResult {
         columns.iter().map(|(name, values)| (&name[..], &values[..])).collect();
     let axes: Vec<String> = (0..16).map(|j| format!("pc{j}")).collect();
     let formula = format!(
-        "y ~ matern({}, centers=10, double_penalty=false{length_scale})",
+        "y ~ matern({}, centers=10{length_scale})",
         axes.join(", ")
     );
     fit_standard(&formula, &dataset(&named), &config("binomial"))
@@ -34,7 +34,6 @@ fn redundancy(fit: &StandardFitResult) -> (usize, f64, f64) {
             local: penalty.local.clone(),
             col_range: penalty.col_range.clone(),
             structure_hint: penalty.structure_hint.clone(),
-            op: penalty.op.clone(),
         })
         .collect();
     let width = fit.design.design.ncols();

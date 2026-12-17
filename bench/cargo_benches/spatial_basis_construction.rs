@@ -30,7 +30,6 @@ fn bench_spatial_basis_construction(c: &mut Criterion) {
             length_scale: gam::terms::basis::MaternLengthScale::fixed(1.25),
             nu: MaternNu::ThreeHalves,
             include_intercept: true,
-            double_penalty: false,
             identifiability: MaternIdentifiability::None,
             aniso_log_scales: Some(vec![0.15, -0.05, 0.0]),
         };

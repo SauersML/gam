@@ -12,7 +12,6 @@ fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalt
         local: local.into_shared(),
         col_range: first..first + columns,
         total_dim,
-        op: None,
     }
 }
 
@@ -324,6 +323,35 @@ fn the_covariance_of_averaged_parameters_does_not_matter() {
     let [without, with] = [Array2::zeros((2, 2)), trade]
         .map(|rho_covariance| fit.smoothing_correction(&inverse, &rho_covariance).expect("a correction"));
     assert_eq!(without, with);
+}
+
+/// Data without noise fix the coefficients whatever the strengths are. Here each coefficient is
+/// about 1e14 standard deviations from zero.
+#[test]
+fn data_without_noise_leave_nothing_to_average() {
+    let example = Example::new();
+    let precision = 1e28;
+    let gram = &example.gram * precision;
+    let mut hessian = gram.clone();
+    for part in &example.penalties {
+        let columns = part.col_range.clone();
+        hessian.slice_mut(s![columns.clone(), columns]).scaled_add(1.0, &part.local);
+    }
+    let mut inverse = Array2::<f64>::eye(4);
+    hessian
+        .cholesky(Side::Lower)
+        .expect("a positive definite Hessian")
+        .solve_mat_in_place(&mut inverse);
+    let correction = QuadraticFit {
+        gram: &gram,
+        response: &(&example.response * precision),
+        penalties: &example.penalties,
+        strengths: &array![1.0, 1.0],
+        noise: NoiseVariance::Known(1.0),
+    }
+    .smoothing_correction(&inverse, &Array2::zeros((2, 2)))
+    .expect("the lines have an average");
+    assert_close(&(&inverse + &correction), &inverse, 1e-9);
 }
 
 /// A penalty that restrains nothing keeps its place among the strengths and changes nothing.

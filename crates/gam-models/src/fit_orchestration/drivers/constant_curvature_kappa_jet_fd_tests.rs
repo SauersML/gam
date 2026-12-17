@@ -64,7 +64,6 @@ mod constant_curvature_kappa_jet_fd_tests {
             kappa_fixed: false,
             length_scale,
             length_scale_fixed: false,
-            double_penalty: false,
             // The profile's own frame (see `ConstantCurvatureProfile::new`):
             // a frozen transform is a predict-time replay artifact and would
             // omit the frame's ψ derivative.
@@ -343,8 +342,8 @@ mod constant_curvature_kappa_jet_fd_tests {
                 );
 
                 let coordinates = [
-                    ("κ", 0usize, &jets.design_kappa, &jets.penalties_kappa[0]),
-                    ("η", 1, &jets.design_eta, &jets.penalties_eta[0]),
+                    ("κ", 0usize, &jets.design_kappa, &jets.penalty_kappa),
+                    ("η", 1, &jets.design_eta, &jets.penalty_eta),
                 ];
                 for (label, axis, design_block, penalty_block) in coordinates {
                     let mut design_psi = Array2::<f64>::zeros((n, p + 1));

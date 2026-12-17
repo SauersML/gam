@@ -854,6 +854,37 @@ fn bernoulli_flex_row_primary_hessian_cache_turns_at_its_memory_budget() {
 }
 
 #[test]
+fn bernoulli_jointhessian_second_directional_operator_matches_dense_small_case() {
+    let n = 17usize;
+    let family = make_block_psi_test_family(n);
+    let states = block_psi_test_block_states(&family, 0.15, 0.25);
+    let cache = family
+        .build_exact_eval_cache(&states)
+        .expect("exact eval cache");
+    let slices = &cache.slices;
+    let mut d_beta_u = Array1::<f64>::zeros(slices.total);
+    d_beta_u[slices.marginal.start] = 0.05;
+    d_beta_u[slices.slope.start] = -0.04;
+    let mut d_beta_v = Array1::<f64>::zeros(slices.total);
+    d_beta_v[slices.marginal.start] = -0.03;
+    d_beta_v[slices.slope.start] = 0.02;
+
+    let derivative = family
+        .joint_hessian_second_derivatives(
+            &states,
+            &[(&d_beta_u, &d_beta_v)],
+            &cache,
+        )
+        .expect("d2H")
+        .remove(0);
+    let dense = derivative.to_dense(slices);
+    let operator = derivative.into_operator(slices);
+
+    let rel = rel_diff(&operator.to_dense(), &dense);
+    assert!(rel < 1e-12, "operator d2H rel {}", rel);
+}
+
+#[test]
 fn bernoulli_large_scale_outer_derivatives_keep_analytic_hessian_route() {
     let n = 50_001usize;
     let family = make_block_psi_test_family(n);
@@ -1360,7 +1391,6 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
                 length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: Default::default(),
                 // Isotropic (single length-scale, no aniso group) — the exact
                 // configuration whose `∂²X/∂ψ²` diagonal was gated to zero.
@@ -1369,7 +1399,6 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
             input_scale: None,
         },
         shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
     };
     let base_spec = TermCollectionSpec {
         level: Default::default(),
@@ -1710,14 +1739,12 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: Default::default(),
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
     };
     let base_spec = make_spec(base_length_scale);
@@ -2953,8 +2980,6 @@ fn bms_true_hessian_fixed_theta_c12_probe() {
             nullspace_dims: vec![first_penalized],
             initial_log_lambdas: array![-4.0],
             initial_beta: Some(Array1::zeros(p)),
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         }
     };

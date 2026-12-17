@@ -17,12 +17,7 @@ fn block(name: &str, frequency: usize, gauge_priority: u8) -> ParameterBlockSpec
         name: name.to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design)),
         offset: Array1::zeros(80),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
         gauge_priority,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }

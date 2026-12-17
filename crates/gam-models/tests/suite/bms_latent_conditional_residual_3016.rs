@@ -248,7 +248,7 @@ fn a_saved_model_returns_the_conditional_residual_its_fit_applied_3016() {
     // 4. A conditioning design of another width than the one m(a) and v(a) were
     // fitted on is refused rather than read against the wrong columns.
     let mut mismatched = loaded;
-    let wider = fit_formula(&train, "y ~ smooth(x)", "conditional-location-scale");
+    let wider = fit_formula(&train, "y ~ s(x)", "conditional-location-scale");
     mismatched.resolved_termspec = wider.resolved_termspec.clone();
     let refusal = mismatched
         .latent_conditional_residual(
@@ -327,13 +327,13 @@ fn a_saved_survival_model_returns_the_conditional_residual_without_time_columns_
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         z_column: Some("z".to_string()),
-        slope_formula: Some("smooth(x)".to_string()),
+        slope_formula: Some("s(x)".to_string()),
         baseline_target: "linear".to_string(),
         latent_measure: Some("conditional-location-scale".to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload(
-        "Surv(time, event) ~ smooth(x)".to_string(),
+        "Surv(time, event) ~ s(x)".to_string(),
         &train.dataset,
         &config,
     )

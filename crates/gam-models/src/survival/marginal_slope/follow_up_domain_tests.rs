@@ -716,12 +716,7 @@ fn blocks_for(
                 design.to_dense().to_owned(),
             )),
             offset: Array1::zeros(N_ROWS),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
             initial_beta: Some(block_state.beta),
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         })
         .collect()

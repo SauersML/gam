@@ -123,7 +123,6 @@ pub(crate) fn spec_1d(length_scale: f64) -> TermCollectionSpec {
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -163,7 +162,6 @@ fn run_fit(max_outer_iter: usize) -> Result<(), String> {
         options: fit_options(),
         kappa_options: kappa_options(max_outer_iter),
         wiggle: None,
-        coefficient_groups: Vec::new(),
         penalty_block_gamma_priors: Vec::new(),
     }));
     match outcome {
@@ -210,10 +208,9 @@ fn regression_2726_joint_and_scalar_rho_routes_share_theta0() {
 ///
 /// It is also the arm the #2760 repairs are about: at `n = 600` the scalar-ρ
 /// incumbent already puts 4 of 5 coordinates below `−JOINT_RHO_BOUND`, so the
-/// pre-#2760 box pasted its lower wall onto them and the certified n-free
-/// ψ-Gram surrogate was still the measure at certification time. Both budgets
-/// are exercised for the same reason the sibling gate exercises both: the
-/// original refusal was budget-independent.
+/// pre-#2760 box pasted its lower wall onto them. Both budgets are exercised
+/// for the same reason the sibling gate exercises both: the original refusal
+/// was budget-independent.
 #[test]
 fn regression_2726_out_of_window_fixture_still_fits() {
     gam_solve::progress_log::init_logging_at(log::LevelFilter::Debug);

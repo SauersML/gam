@@ -32,7 +32,7 @@
 //! enforces rather than a claim in a filename.
 #![cfg(test)]
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -121,7 +121,7 @@ fn fit_three_smooth(n: usize, seed: u64, noise_sd: f64) -> Result<StallProbe, St
         family: Some("gaussian".to_string()),
         ..FitConfig::default()
     };
-    let result = fit_from_formula("y ~ smooth(x1) + smooth(x2) + smooth(x3)", &ds, &cfg)
+    let result = fit_from_formula("y ~ s(x1) + s(x2) + s(x3)", &ds, &cfg)
         .map_err(|e| e.to_string())?;
     let StandardFitResult {
         fit, resolvedspec, ..

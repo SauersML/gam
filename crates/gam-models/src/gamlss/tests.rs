@@ -508,12 +508,6 @@ pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> Paramet
         name: name.to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
         offset: Array1::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: vec![],
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }
@@ -711,12 +705,6 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
                 Array2::zeros((n, p_mu)),
             )),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
@@ -725,12 +713,6 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
                 Array2::zeros((n, p_log_sigma)),
             )),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
     ];
@@ -743,13 +725,6 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
         hessian,
         gam_problem::DeclaredHessianForm::Either,
         "large-n GAMLSS location-scale fits must advertise exact second-order curvature instead of triggering the historical BFGS downgrade"
-    );
-
-    let p_total = p_mu + p_log_sigma;
-    assert!(
-        !gam_solve::estimate::reml::reml_outer_engine::outer_hessian_route_plan(p_total, 2, true, false)
-            .use_operator,
-        "the 2 x 2 outer Hessian's dense workspace fits the materialization cap, so it is assembled densely at n = {n}"
     );
 
     let plan = gam_solve::rho_optimizer::plan(&gam_solve::rho_optimizer::OuterCapability {
@@ -818,24 +793,12 @@ pub(crate) fn gls_workspace_fixture() -> (
             name: "mu".to_string(),
             design: mu_design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
             design: log_sigma_design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
     ];
@@ -892,24 +855,12 @@ pub(crate) fn bls_workspace_fixture() -> (
             name: "threshold".to_string(),
             design: threshold_design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
             design: log_sigma_design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
     ];
@@ -1193,24 +1144,12 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
             name: "threshold".to_string(),
             design: no_densify_design(xt.clone()),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
             design: no_densify_design(xls.clone()),
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
     ];
@@ -2119,14 +2058,12 @@ pub(crate) fn simple_matern_term_collection(
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },
                 input_scale: None,
             },
             shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
         }],
         level: Default::default(),
     }
@@ -2145,9 +2082,7 @@ pub(crate) fn single_linear_term_collection(name: &str, col: usize) -> TermColle
     TermCollectionSpec {
         linear_terms: vec![gam_terms::smooth::LinearTermSpec {
             name: name.to_string(),
-            feature_col: col,
             feature_cols: vec![col],
-            categorical_levels: Vec::new(),
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -2242,9 +2177,6 @@ pub(crate) fn binomial_location_scale_many_smoothing_params_keeps_second_order_o
                 .collect(),
             nullspace_dims: vec![0; k],
             initial_log_lambdas: Array1::zeros(k),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         }
     }
@@ -3985,36 +3917,18 @@ pub(crate) fn gls_wiggle_workspace_fixture() -> (
             name: "mu".to_string(),
             design: mu_design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "log_sigma".to_string(),
             design: log_sigma_design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
         ParameterBlockSpec {
             name: "wiggle".to_string(),
             design: wiggle_block.design,
             offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: Array1::zeros(0),
-            initial_beta: None,
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         },
     ];
@@ -4058,12 +3972,6 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
         name: name.to_string(),
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design.clone())),
         offset: Array1::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     let specs = vec![dense_spec("threshold", &xt), dense_spec("log_sigma", &xls)];

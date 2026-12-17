@@ -1006,9 +1006,9 @@ dependencies = [
  "ndarray",
  "rand 0.10.2",
  "rand_distr 0.6.0",
+ "rayon",
  "ryu",
  "serde_json",
- "statrs",
  "tempfile",
  "thiserror 2.0.19",
 ]
@@ -1190,7 +1190,6 @@ dependencies = [
  "gam-geometry",
  "gam-gpu",
  "gam-identifiability",
- "gam-inference",
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
@@ -1244,6 +1243,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "statrs",
 ]
 
 [[package]]
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "gam-pyffi"
-version = "0.1.276"
+version = "0.1.277"
 dependencies = [
  "arrow",
  "gam",
@@ -1344,15 +1344,12 @@ dependencies = [
  "gam-data",
  "gam-geometry",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "log",
- "memmap2",
  "ndarray",
- "npyz 0.9.1",
  "num-dual",
  "pest",
  "pest_derive",
@@ -1915,15 +1912,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "memmap2"
-version = "0.9.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "nalgebra"

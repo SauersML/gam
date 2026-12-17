@@ -6,15 +6,15 @@ use crate::common::{config, dataset, fit_standard, grid};
 use gam::StandardFitResult;
 use gam::basis::{
     CenterStrategy, MeasureJetBasisSpec, MeasureJetIdentifiability, measure_jet_affine_head_lift,
-    measure_jet_ambient_gradient, measure_jet_function_weights, measure_jet_support_curve,
+    measure_jet_ambient_gradient, measure_jet_support_curve,
 };
 use gam::data::EncodedDataset;
-use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam::inference::model::{FittedModel, FittedModelPayload};
 use gam::inference::model_payload_builders::{StandardPayloadInputs, assemble_standard_payload};
 use gam::predict::input::build_predict_input_for_model;
-use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
-use gam::predict::{FittedModelPredictExt, InferenceCovarianceMode};
+use gam::predict::{
+    BandRequest, FittedModelPredictExt, InferenceCovarianceMode, RowTerms, with_posterior,
+};
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
@@ -227,7 +227,6 @@ fn a_measure_jet_band_counts_the_noise_of_the_covariates_and_the_lack_of_data() 
     assert!(wide[1] > wide[0], "{wide}");
 }
 
-/// Through the request that the command line and Python use.
 fn standard_errors(
     model: &FittedModel,
     data: &EncodedDataset,
@@ -240,20 +239,17 @@ fn standard_errors(
     let input =
         build_predict_input_for_model(model, rows.view(), &columns, headers, &zeros, &zeros, false)
             .expect("the input");
-    let fit = fit_result_from_saved_model_for_prediction(model).expect("the saved fit");
-    let request = PredictionRequest {
-        interval: Some(0.95),
-        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-        observation_interval: false,
-        observation_prior_weights: None,
-        extrapolation_variance,
+    let fit = model.unified().expect("the saved fit");
+    let bands = BandRequest {
+        level: 0.95,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
     };
+    let terms = RowTerms { extrapolation_variance: extrapolation_variance.as_ref(), weights: None };
     let predictor = model.predictor().expect("a predictor");
-    let by_mean = model.prediction_uses_posterior_mean();
-    resolve_prediction_request(&*predictor, &input, &fit, by_mean, &request)
-        .expect("a prediction")
-        .posterior_mean_standard_error
-        .expect("standard errors")
+    let predicted = with_posterior(&*predictor, fit, Some(&bands), |law| law.predict(&input, terms));
+    let predicted = predicted.expect("a posterior").expect("a prediction");
+    predicted.credible.expect("a band").standard_error
 }
 
 /// The slopes of the fit by the scaled covariates, from its coefficients and checked against
@@ -266,22 +262,12 @@ fn slopes(fit: &StandardFitResult, rows: &Array2<f64>) -> Array2<f64> {
     if let Some(chart) = &smooth.frozen_parametric_residualization {
         coefficients = chart.coefficient_transform.dot(&coefficients);
     }
-    if let Some(rotation) = &smooth.joint_null_rotation {
-        coefficients = rotation.rotation.dot(&coefficients);
-    }
     let MeasureJetIdentifiability::FrozenTransform { transform } = &spec.identifiability else {
         panic!("the transform is not frozen");
     };
     let masses = spec.frozen_quadrature.as_ref().expect("the frozen masses").masses.view();
-    let at_centers = transform.dot(&coefficients).insert_axis(Axis(1));
-    let weights = measure_jet_function_weights(
-        centers.view(),
-        masses,
-        spec.length_scale,
-        at_centers.view(),
-    )
-    .expect("the weights");
-    let (kernels, plane) = weights.column(0).split_at(Axis(0), centers.nrows());
+    let weights = transform.dot(&coefficients);
+    let (kernels, plane) = weights.view().split_at(Axis(0), centers.nrows());
     let lift = (!plane.is_empty()).then(|| measure_jet_affine_head_lift(centers.view(), masses));
     let step = 1e-5;
     let mut slopes = Array2::zeros((rows.nrows(), 8));

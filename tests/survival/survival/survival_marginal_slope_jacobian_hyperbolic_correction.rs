@@ -45,8 +45,6 @@
 //! cannot fail on any change to it.
 
 use gam::custom_family::{BlockEffectiveJacobian, FamilyLinearizationState, ParameterBlockSpec};
-use gam::identifiability::audit::audit_identifiability_channel_aware;
-use gam::identifiability::families::compiler::{IdentityRowHessian, RowJacobianOperator};
 use gam::linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use ndarray::{Array1, Array2};
 use std::any::Any;
@@ -385,10 +383,6 @@ fn make_slope_spec(
         name: "slope".to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(phi)),
         offset: Array1::<f64>::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
         gauge_priority: 120,
         jacobian_callback: Some(cb),
         ..ParameterBlockSpec::defaults()
@@ -573,94 +567,9 @@ fn effective_jacobian_uses_family_scalars_when_provided() {
     );
 }
 
-/// Channel-aware audit: marginal and slope blocks at moderate β have
-/// DIFFERENT per-row scalings (c_i for marginal vs (q·c1+s_f·z)_i for
-/// slope), so their pairwise overlap in (n·K=3·n) space is < 1.0.
-///
-/// With a static diagonal shortcut, both blocks would use s_f·z_i as their
-/// row scaling, making the overlap = 1.0 and triggering a spurious fatal halt.
-#[test]
-fn channel_aware_audit_overlap_below_one_at_moderate_beta() {
-    let data = make_synthetic_data(2024);
-    let s_f = 0.8_f64;
-    let mut rng = TestRng::new(0xFACE_u64);
-
-    let scale = 1.0 / (s_f * (P_BLOCK as f64).sqrt());
-    let beta_slope: Vec<f64> = (0..P_BLOCK).map(|_| rng.normal() * scale).collect();
-
-    // Marginal block: its c_i is from the marginal block's own g_marg = phi_marg · β_marg.
-    // At β_marg = 0 (no marginal predictor shift), g_marg = 0, c_i = 1 for all i.
-    let c_marginal = Array1::<f64>::ones(N);
-
-    // Build RowJacobianOperator instances.
-    let slope_op = Arc::new(SlopeOperator {
-        phi: data.phi.clone(),
-        s_f,
-        q0: data.q0_base.clone(),
-        q1: data.q1_base.clone(),
-        qd1: data.qd1_base.clone(),
-        z: data.z.clone(),
-        beta: beta_slope.clone(),
-    });
-
-    let marg_op = Arc::new(MarginalOperator {
-        phi: data.phi_marg.clone(),
-        c: c_marginal,
-    });
-
-    let specs = [
-        make_spec_from_dense("marginal", data.phi_marg.clone()),
-        make_spec_from_dense("slope", data.phi.clone()),
-    ];
-    let operators: Vec<Arc<dyn RowJacobianOperator>> = vec![
-        marg_op as Arc<dyn RowJacobianOperator>,
-        slope_op as Arc<dyn RowJacobianOperator>,
-    ];
-    let row_hess = IdentityRowHessian::new(N, 3);
-
-    let audit = audit_identifiability_channel_aware(&specs, &operators, &row_hess)
-        .expect("channel-aware audit must run without error");
-
-    // At moderate β the two blocks have different effective scalings, so
-    // no single alias pair at overlap ≥ 0.99 should exist.
-    let max_overlap = audit
-        .aliased_pairs
-        .iter()
-        .map(|p| p.overlap)
-        .fold(0.0_f64, f64::max);
-
-    assert!(
-        max_overlap < 0.99,
-        "channel-aware audit: max cross-block overlap = {max_overlap:.4} (expected < 0.99). \
-         With a static diagonal shortcut, marginal and slope blocks both scale by s_f·z \
-         and this overlap would be 1.0, triggering a fatal halt. The correct hyperbolic \
-         Jacobian has distinct per-row scalings and this overlap must be < 1. \
-         Summary: {}",
-        audit.summary,
-    );
-
-    // Specifically confirm the max is considerably less than 1.
-    assert!(
-        max_overlap < 0.95,
-        "channel-aware audit: max overlap {max_overlap:.4} ≥ 0.95; blocks are more \
-         collinear than expected for distinct effective scalings. \
-         Summary: {}",
-        audit.summary,
-    );
-
-    // Audit should not be fatal (no hard-alias halts).
-    assert!(
-        !audit.fatal,
-        "channel-aware audit should NOT be fatal for correctly-implemented hyperbolic \
-         Jacobian; marginal and slope blocks are separately identifiable. \
-         Summary: {}",
-        audit.summary,
-    );
-}
-
 // The production `SlopeBlockJacobian` contract test moved in-crate
 // (crates/gam-models/src/survival/marginal_slope/tests.rs::
 // slope_jacobian_hyperbolic_correction_matches_fd_with_scalars) when the
 // constructor went crate-internal (#2352). The local-model tests above guard
-// the public plumbing (`effective_jacobian_at`, channel-aware audit), not the
+// the public plumbing (`effective_jacobian_at`), not the
 // production formula.

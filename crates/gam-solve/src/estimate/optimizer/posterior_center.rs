@@ -13,10 +13,12 @@
 //! among those with covariance `Σ`. Under a canonical link and an unpenalized intercept the
 //! averaged means then add up to the response exactly.
 
+use super::inference::{AcceptedFit, ModeFactors};
 use super::*;
 use crate::model_types::PosteriorCenter;
 use gam_linalg::matrix::DenseDesignOperator;
 use gam_math::probability::normal_pdf;
+use gam_problem::EtaFeasibility;
 
 /// A step this short against the posterior's own spread ends the iteration.
 const SETTLED: f64 = 1e-3;
@@ -25,114 +27,33 @@ const SETTLED: f64 = 1e-3;
 /// factor `e⁸ ≈ 3000` either way is not known.
 const WIDEST: f64 = 8.0;
 
-/// An accepted fit without inequality constraints, at its mode.
-pub(super) struct FitAtMode<'a, 'data> {
-    pub(super) state: &'a RemlState<'data>,
-    pub(super) pirls: &'a PirlsResult,
-    /// The factor of the Hessian in the transformed basis.
-    pub(super) factor: &'a InferenceHessianFactor,
-    /// The covariance of the coefficients, where the fit formed one.
-    pub(super) covariance: Option<&'a Array2<f64>>,
-    pub(super) covariance_scale: f64,
-}
-
-impl FitAtMode<'_, '_> {
-    /// Where the posterior of the coefficients is centred.
-    pub(super) fn posterior_center(&self) -> PosteriorCenter {
-        let found = self
-            .row_spreads()
-            .map_err(|error| error.to_string())
-            .and_then(|spread| {
-                let widest = spread.iter().copied().fold(0.0, f64::max);
-                if !(widest <= WIDEST) {
-                    return Err(format!(
-                        "the linear predictor of a training row has a posterior standard \
-                         deviation of {widest:.3}"
-                    ));
-                }
-                self.shift_from_mode(spread)
-            });
-        match found {
-            Ok(shift) => PosteriorCenter::Shifted(shift),
-            Err(reason) => PosteriorCenter::NotFound(format!(
-                "no posterior mean can be computed from {}: {reason}",
-                evidence(
-                    &self.pirls.likelihood.spec.response,
-                    self.state.y,
-                    self.state.weights
-                )
-            )),
-        }
-    }
-
-    /// The posterior standard deviation of every training row's linear predictor, zero for a row
-    /// without weight.
-    fn row_spreads(&self) -> Result<Array1<f64>, EstimationError> {
-        let x = self.state.x();
-        let mut variance = match self.covariance {
-            Some(covariance) => DenseDesignOperator::quadratic_form_diag(x, covariance)
-                .map_err(EstimationError::InvalidInput)?,
-            None => {
-                let (rows, columns) = (x.nrows(), x.ncols());
-                let mut variance = Array1::zeros(rows);
-                let chunk = gam_runtime::resource::prediction_chunk_rows(columns, 1, rows);
-                for start in (0..rows).step_by(chunk) {
-                    let end = (start + chunk).min(rows);
-                    let block = x
-                        .try_row_chunk(start..end)
-                        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-                        .dot(&self.pirls.reparam_result.qs);
-                    let solved = self.factor.certified_solve(
-                        &self.pirls.stabilizedhessian_transformed,
-                        &block.t().to_owned(),
-                        "posterior spread of the training rows",
-                    )?;
-                    variance
-                        .slice_mut(s![start..end])
-                        .assign(&((block * solved.t()).sum_axis(Axis(1)) * self.covariance_scale));
-                }
-                variance
+/// Where the posterior of an unconstrained fit with a curved mean is centred, `conditional` its
+/// covariance where the fit formed one.
+pub(super) fn posterior_center(
+    fit: &AcceptedFit<'_, '_>,
+    factors: &ModeFactors<'_>,
+    conditional: Option<&Array2<f64>>,
+    covariance_scale: f64,
+) -> PosteriorCenter {
+    let state = fit.state;
+    let found = row_spreads(fit, factors, conditional, covariance_scale)
+        .map_err(|error| error.to_string())
+        .and_then(|spread| {
+            let widest = spread.iter().copied().fold(0.0, f64::max);
+            if !(widest <= WIDEST) {
+                return Err(format!(
+                    "the linear predictor of a training row has a posterior standard deviation of \
+                     {widest:.3}"
+                ));
             }
-        };
-        variance.zip_mut_with(&self.state.weights, |variance, &weight| {
-            *variance = if weight > 0.0 { variance.max(0.0).sqrt() } else { 0.0 };
+            shift_from_mode(fit, factors, spread, covariance_scale)
         });
-        Ok(variance)
-    }
-
-    /// The centre less the mode, in the basis of the fit's design.
-    fn shift_from_mode(&self, spread: Array1<f64>) -> Result<Array1<f64>, String> {
-        let (state, pirls) = (self.state, self.pirls);
-        let (x, qs) = (state.x(), &pirls.reparam_result.qs);
-        let root = &pirls.reparam_result.e_transformed;
-        let link = state.runtime_inverse_link();
-        let score = |eta: &Array1<f64>| {
-            let (weights, response) =
-                pirls::working_rows(state.y, eta, state.weights, &pirls.likelihood, &link)?;
-            Ok(weights * (response - eta))
-        };
-        let mode = pirls.final_eta.to_owned();
-        // The mode's own gradient is zero, so only the change of each score enters.
-        let at_mode = score(&mode).map_err(|error: EstimationError| error.to_string())?;
-        let law = RowLaw::new(spread);
-        let shift = shift_to_center(
-            qs.ncols(),
-            |shift| {
-                let center = &mode + &x.dot(&qs.dot(shift));
-                let change = law.average(&center, &score)? - &at_mode;
-                let gradient = qs.t().dot(&x.transpose_vector_multiply(&change));
-                Ok((gradient - root.t().dot(&root.dot(shift))) / self.covariance_scale)
-            },
-            |gradient| {
-                let solved = self.factor.certified_solve(
-                    &pirls.stabilizedhessian_transformed,
-                    &gradient.view().insert_axis(Axis(1)).to_owned(),
-                    "posterior centre",
-                )?;
-                Ok(solved.column(0).to_owned() * self.covariance_scale)
-            },
-        )?;
-        Ok(qs.dot(&shift))
+    match found {
+        Ok(shift) => PosteriorCenter::Shifted(shift),
+        Err(reason) => PosteriorCenter::NotFound(format!(
+            "no posterior mean can be computed from {}: {reason}",
+            evidence(&fit.pirls.likelihood.spec.response, state.y, state.weights)
+        )),
     }
 }
 
@@ -147,6 +68,86 @@ fn evidence(response: &ResponseFamily, y: ArrayView1<'_, f64>, w: ArrayView1<'_,
     };
     let noun = if events == 1.0 { "event" } else { "events" };
     format!("{} {noun} in {rows} rows", (1e3 * events).round() / 1e3)
+}
+
+/// The posterior standard deviation of every training row's linear predictor, zero for a row
+/// without weight.
+fn row_spreads(
+    fit: &AcceptedFit<'_, '_>,
+    factors: &ModeFactors<'_>,
+    conditional: Option<&Array2<f64>>,
+    covariance_scale: f64,
+) -> Result<Array1<f64>, EstimationError> {
+    let x = fit.state.x();
+    let mut variance = match conditional {
+        Some(covariance) => DenseDesignOperator::quadratic_form_diag(x, covariance)
+            .map_err(EstimationError::InvalidInput)?,
+        None => {
+            let (rows, columns) = (x.nrows(), x.ncols());
+            let mut variance = Array1::zeros(rows);
+            let chunk = gam_runtime::resource::prediction_chunk_rows(columns, 1, rows);
+            for start in (0..rows).step_by(chunk) {
+                let end = (start + chunk).min(rows);
+                let block = x
+                    .try_row_chunk(start..end)
+                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+                    .dot(&fit.pirls.reparam_result.qs);
+                let solved = factors.transformed.certified_solve(
+                    &fit.pirls.stabilizedhessian_transformed,
+                    &block.t().to_owned(),
+                    "posterior spread of the training rows",
+                )?;
+                variance
+                    .slice_mut(s![start..end])
+                    .assign(&((block * solved.t()).sum_axis(Axis(1)) * covariance_scale));
+            }
+            variance
+        }
+    };
+    variance.zip_mut_with(&fit.state.weights, |variance, &weight| {
+        *variance = if weight > 0.0 { variance.max(0.0).sqrt() } else { 0.0 };
+    });
+    Ok(variance)
+}
+
+/// The centre less the mode, in the basis of the fit's design.
+fn shift_from_mode(
+    fit: &AcceptedFit<'_, '_>,
+    factors: &ModeFactors<'_>,
+    spread: Array1<f64>,
+    covariance_scale: f64,
+) -> Result<Array1<f64>, String> {
+    let (state, pirls) = (fit.state, fit.pirls);
+    let (x, qs) = (state.x(), &pirls.reparam_result.qs);
+    let root = &pirls.reparam_result.e_transformed;
+    let link = state.runtime_inverse_link();
+    let score = |eta: &Array1<f64>| {
+        let (weights, response) =
+            pirls::working_rows(state.y, eta, state.weights, &pirls.likelihood, &link)?;
+        Ok(weights * (response - eta))
+    };
+    let mode = pirls.final_eta.to_owned();
+    // The mode's own gradient is zero, so only the change of each score enters.
+    let at_mode = score(&mode).map_err(|error: EstimationError| error.to_string())?;
+    let law = RowLaw::new(spread, pirls.likelihood.spec.eta_feasibility());
+    let shift = shift_to_center(
+        qs.ncols(),
+        |shift| {
+            let center = &mode + &x.dot(&qs.dot(shift));
+            let change = law.average(&center, &score)? - &at_mode;
+            let gradient = qs.t().dot(&x.transpose_vector_multiply(&change));
+            Ok((gradient - root.t().dot(&root.dot(shift))) / covariance_scale)
+        },
+        |gradient| {
+            let solved = factors.transformed.certified_solve(
+                &pirls.stabilizedhessian_transformed,
+                &gradient.clone().insert_axis(Axis(1)),
+                "posterior centre",
+            )?;
+            Ok(&solved.column(0) * covariance_scale)
+        },
+    )?;
+    Ok(qs.dot(&shift))
 }
 
 /// The displacement at which `gradient`, that of the averaged log posterior, vanishes, found by
@@ -201,10 +202,12 @@ fn shift_to_center(
     Ok(shift + step * length)
 }
 
-/// The normal law of every row's linear predictor around a centre, as nodes at which all rows are
-/// evaluated together.
+/// The posterior law of every row's linear predictor around a centre, as nodes at which all rows
+/// are evaluated together: the normal one, or the half-line law a prediction averages over
+/// ([`gam_math::half_line_normal`]) where the link has a wall at `η = 0`.
 struct RowLaw {
     spread: Array1<f64>,
+    feasibility: EtaFeasibility,
     /// The distance between two nodes, in standard deviations.
     step: f64,
     /// The nodes on either side of the centre.
@@ -213,13 +216,23 @@ struct RowLaw {
 
 impl RowLaw {
     /// The trapezoidal rule. Nodes a standard deviation apart give a smooth average eight digits.
-    /// A mean bends over one or two units of `η`, which the nodes of a wide row must resolve.
-    fn new(spread: Array1<f64>) -> Self {
+    /// A mean bends over one or two units of `η`, which the nodes of a wide row must resolve, and
+    /// a wall cuts the law off within a standard deviation.
+    fn new(spread: Array1<f64>, feasibility: EtaFeasibility) -> Self {
         let widest = spread.iter().copied().fold(0.0, f64::max);
-        let step = f64::min(1.0, 1.5 / widest);
+        let finest = match feasibility {
+            EtaFeasibility::Unrestricted => 1.0,
+            EtaFeasibility::Positive | EtaFeasibility::Negative => 0.25,
+        };
+        let step = f64::min(finest, 1.5 / widest);
         // Under `e^η` the mass moves out by the spread itself.
         let side = ((4.5 + widest) / step).ceil() as i32;
-        Self { spread, step, side }
+        Self {
+            spread,
+            feasibility,
+            step,
+            side,
+        }
     }
 
     /// `E[value(η)]` at every row.
@@ -228,13 +241,38 @@ impl RowLaw {
         center: &Array1<f64>,
         value: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
     ) -> Result<Array1<f64>, EstimationError> {
+        let inward = match self.feasibility {
+            EtaFeasibility::Unrestricted | EtaFeasibility::Positive => 1.0,
+            EtaFeasibility::Negative => -1.0,
+        };
+        let walled = self.feasibility != EtaFeasibility::Unrestricted;
+        if walled && center.iter().any(|&eta| inward * eta <= 0.0) {
+            crate::bail_invalid_estim!("a linear predictor leaves the domain of the link");
+        }
+        let reach = self.step * f64::from(self.side);
         let mut total = Array1::<f64>::zeros(center.len());
-        let mut mass = 0.0;
+        let mut mass = total.clone();
         for node in -self.side..=self.side {
-            let z = self.step * f64::from(node);
-            let weight = normal_pdf(z);
-            total.scaled_add(weight, &value(&(center + &(&self.spread * z)))?);
-            mass += weight;
+            let mut eta = center.clone();
+            let mut weight = Array1::<f64>::zeros(center.len());
+            ndarray::Zip::from(&mut eta)
+                .and(&mut weight)
+                .and(&self.spread)
+                .par_for_each(|eta, weight, &spread| {
+                    let wall = if walled { inward * *eta / spread } else { f64::INFINITY };
+                    let mut z = self.step * f64::from(node);
+                    if wall < reach {
+                        // Midway between two nodes, the rule keeps its order at the wall.
+                        z += self.step * (0.5 - wall / self.step).rem_euclid(1.0);
+                    }
+                    let room = wall + z;
+                    if room > 0.0 {
+                        *weight = -(-2.0 * wall * room).exp_m1() * normal_pdf(z);
+                        *eta += inward * spread * z;
+                    }
+                });
+            total += &(value(&eta)? * &weight);
+            mass += &weight;
         }
         Ok(total / mass)
     }
@@ -264,7 +302,7 @@ mod tests {
             } else {
                 (f64::ln(mean), 1.0 / (rows * mean))
             };
-            let law = RowLaw::new(row(variance.sqrt()));
+            let law = RowLaw::new(row(variance.sqrt()), EtaFeasibility::Unrestricted);
             let averaged = |shift: f64| {
                 law.average(&row(mode + shift), |eta| Ok(eta.mapv(inverse_link)))
                     .expect("an average")[0]
@@ -318,7 +356,7 @@ mod tests {
                 .solve_mat(&Array2::eye(3));
             mode = &mode + &covariance.dot(&slope(&mode, &mean));
         }
-        let law = RowLaw::new(x.dot(&covariance).dot(&x.t()).diag().mapv(f64::sqrt));
+        let law = RowLaw::new(x.dot(&covariance).dot(&x.t()).diag().mapv(f64::sqrt), EtaFeasibility::Unrestricted);
         let averaged = |shift: &Array1<f64>| {
             law.average(&x.dot(&(&mode + shift)), |eta| Ok(eta.mapv(f64::exp)))
         };
@@ -336,9 +374,9 @@ mod tests {
         }
     }
 
-    /// Where a score can't be formed a step is shortened, and it never ends there.
+    /// Outside the domain a step is shortened, and it never ends there.
     #[test]
-    fn a_step_stays_where_the_score_is_finite() {
+    fn a_step_stays_in_the_domain() {
         // The centre is at 0.9 and the wall at one; the first two whole steps pass it.
         let gradient = |at: &Array1<f64>| {
             if at[0] >= 1.0 {
@@ -351,15 +389,29 @@ mod tests {
     }
 
     #[test]
-    fn averages_match_their_closed_form() {
+    fn averages_match_their_closed_forms() {
         let spread = array![0.0, 0.1, 1.0, 3.0];
         let center = array![0.4, -2.0, 0.3, 1.0];
-        let found = RowLaw::new(spread.clone())
+        let found = RowLaw::new(spread.clone(), EtaFeasibility::Unrestricted)
             .average(&center, |eta| Ok(eta.mapv(f64::exp)))
             .expect("an average");
         for ((found, center), spread) in found.iter().zip(&center).zip(&spread) {
             let exact = (center + 0.5 * spread * spread).exp();
             assert!((found / exact - 1.0).abs() < 1e-5, "{found} against {exact}");
+        }
+        // Beside a wall, on either side of it.
+        let spread = array![1.0, 1.0, 0.1, 0.0];
+        let center = array![0.5, 1.7, 0.9, 2.0];
+        for (feasibility, inward) in
+            [(EtaFeasibility::Positive, 1.0), (EtaFeasibility::Negative, -1.0)]
+        {
+            let found = RowLaw::new(spread.clone(), feasibility)
+                .average(&(&center * inward), |eta| Ok(eta.mapv(|eta| inward / eta)))
+                .expect("an average");
+            for ((found, &center), &spread) in found.iter().zip(&center).zip(&spread) {
+                let exact = gam_math::half_line_normal::inverse_mean_jet(center, spread)[0];
+                assert!((found / exact - 1.0).abs() < 5e-3, "{found} against {exact}");
+            }
         }
     }
 

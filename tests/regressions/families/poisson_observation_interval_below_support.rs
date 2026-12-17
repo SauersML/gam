@@ -1,39 +1,11 @@
-//! Bug hunt: the response-scale *observation* (prediction) interval is not
-//! clamped to the family's response support, so a Poisson model — whose response
-//! is a non-negative count (`y >= 0`, see
-//! `ResponseFamily::response_support_requirement`) — reports
-//! observation-interval lower bounds that are strictly negative.
-//!
-//! The mean (confidence) interval respects the support: for a log-link family it
-//! is built by transforming the η endpoints through `exp`, so it stays positive.
-//! But the observation interval is the symmetric band `mu ± z·sigma` on the
-//! response scale, assembled in
-//! `src/inference/predict/interval_policy.rs::assemble_uncertainty_result`
-//! (~lines 274–280):
-//!
-//! ```ignore
-//! let half = obs.noise_sd.mapv(|s| z * s);
-//! (Some(&mean - &half), Some(&mean + &half))   // <- no support clamp
-//! ```
-//!
-//! Unlike the mean interval (the image of the η interval under the inverse
-//! link, inside the support by construction), this path never clamps to
-//! the response support. For a Poisson mean `mu` small enough that
-//! `mu - z·sqrt(mu) < 0`, the lower bound of the predictive interval for a count
-//! falls below 0, which is outside the declared support and not a valid count.
-//!
-//! Observed (via the Python binding, family="poisson", interval=0.9,
-//! observation_interval=True): observation_lower = [-0.677, -0.655, -0.413, ...].
-//!
-//! When the observation interval is floored at the response support (0 for
-//! Poisson / NegBin / Tweedie, the lower edge of `response_support`), this test
-//! passes unchanged.
+//! The observation band of a Poisson model stays inside the support `y ≥ 0` of its response. A
+//! symmetric `μ ± z·σ` band falls below zero wherever `μ < z·√μ`.
 
 use crate::common::{config, dataset, fit_standard};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::init_parallelism;
-use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -79,24 +51,24 @@ fn poisson_observation_interval_stays_within_nonnegative_support() {
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gamwith_uncertainty(
+    let pred = predict_gam_posterior(
         dense,
-        fit.fit.beta.view(),
         offset.view(),
-        poisson_log,
+        &poisson_log,
         &fit.fit,
-        &PredictUncertaintyOptions {
-            confidence_level: 0.95,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            includeobservation_interval: true,
-            ..PredictUncertaintyOptions::default()
-        },
+        Some(&BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::Conditional,
+            observation: true,
+        }),
+        RowTerms::default(),
     )
     .expect("predict with observation interval");
 
     let obs_lower = pred
-        .observation_lower
-        .expect("Poisson predictor should expose an observation interval");
+        .observation
+        .expect("Poisson predictor should expose an observation interval")
+        .lower;
     let means = pred.mean.to_vec();
 
     // The mean interval must be positive (sanity: the model is on the log scale).

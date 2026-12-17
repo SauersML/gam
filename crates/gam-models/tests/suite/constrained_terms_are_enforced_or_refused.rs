@@ -120,7 +120,7 @@ fn a_family_that_reads_no_constraint_refuses_the_term() {
             "nonnegative(x)",
             "linear(x, min=0, max=1)",
             "bounded(x, min=0, max=1)",
-            "s(x, shape=increasing)",
+            "s(x, shape=monotone_increasing)",
         ] {
             assert_refused(&data, &format!("{response} ~ {term}"), &config);
         }

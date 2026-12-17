@@ -1,8 +1,10 @@
-use crate::common::{cli_fit, cli_predict, read_column, write_csv};
+use crate::common::{cli_fit, read_column, write_csv};
+use gam::test_support::cli_harness::run_or_panic;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 use statrs::distribution::{ContinuousCDF, FisherSnedecor};
+use std::process::Command;
 
 fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
@@ -49,13 +51,17 @@ fn aniso_demo_population_z_scores_are_equalized_for_iso_and_aniso() {
     let mut columns: Vec<(&str, &[f64])> = vec![("score", &score)];
     columns.extend(names.iter().zip(&x).map(|(name, values)| (*name, &values[..])));
     write_csv(&path("data.csv"), &columns);
-    let smooth = "duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=1)";
+    // With a fixed range there is nothing to scale, and both fits are the same model.
+    let smooth = "duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=auto)";
     let options = ["--family", "transformation-normal", "--scale-dimensions"];
     let [one, five] = [&options[..2], &options[..]].map(|options| {
         let (data, model, out) = (path("data.csv"), path("model.json"), path("out.csv"));
         cli_fit(&data, &format!("score ~ {smooth}"), options, &model);
-        cli_predict(&model, &data, &[], &out);
-        let z = read_column(&out, "eta");
+        // `gam predict` gives the mean of the response; the normal value of a row is its score.
+        let mut command = Command::new(gam::gam_binary!());
+        command.arg("transformation-score").arg(&model).arg(&data).arg("--out").arg(&out);
+        run_or_panic(command, "gam transformation-score");
+        let z = read_column(&out, "score");
         let variance = squares(&z, mean(&z)) / 300.0;
         assert!(mean(&z).abs() <= 0.15, "{options:?}: the mean is {}", mean(&z));
         assert!((0.5..=2.0).contains(&variance), "{options:?}: the variance is {variance}");

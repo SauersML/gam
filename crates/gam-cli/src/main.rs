@@ -7,15 +7,6 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
-pub(crate) use csv::WriterBuilder;
-
-pub(crate) use gam::estimate::{
-    BlockRole, ContinuousSmoothnessOrderStatus, SummaryBlockOffset, UnifiedFitResult,
-    smooth_term_summary_rows,
-};
-
-pub(crate) use gam::families::survival::latent::fixed_latent_hazard_frailty;
-
 pub(crate) use gam::sample::NutsConfig;
 
 pub(crate) use gam::data::{
@@ -24,97 +15,39 @@ pub(crate) use gam::data::{
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
-pub(crate) use gam::inference::formula_dsl::{
-    LinkChoice, LinkMode, ParsedFormula, ParsedTerm,
-    parse_formula,
-    parse_surv_response,
-};
+pub(crate) use gam::inference::formula_dsl::{ParsedFormula, ParsedTerm, parse_formula};
 
-pub(crate) use gam::inference::model::{
-    FittedFamily, FittedModel as SavedModel, FittedModelPayload, PredictModelClass,
-    load_survival_time_basis_config_from_model,
-};
+pub(crate) use gam::inference::model::{FittedModel as SavedModel, PredictModelClass};
 
-pub(crate) use gam::inference::model_payload_builders::{
-    StandardPayloadInputs,
-    apply_request_metadata,
-    assemble_residual_cascade_payload, assemble_standard_payload,
-    };
-
-pub(crate) use gam_predict::input::{
-    build_predict_input_for_model, build_transformation_normal_observed_scores,
-};
+pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
 
 pub(crate) use gam::families::multinomial::SAVED_MULTINOMIAL_KIND;
 
 pub(crate) use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 
-pub(crate) use gam_predict::linalg::{PredictionCovarianceBackend, rowwise_local_covariances};
-
-pub(crate) use gam::matrix::DesignMatrix;
-
 pub(crate) use gam_predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PredictInput, PredictUncertaintyOptions,
-    PredictableModel, UncertaintyCovarianceSource, predict_gam,
-    predict_gam_posterior_meanwith_backend, predict_gamwith_uncertainty,
+    InferenceCovarianceMode, PredictOptions, Prediction,
+    conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
 };
+
+pub(crate) use gam::Model;
 
 pub(crate) use gam::report;
 
-pub(crate) use gam::probability::{inverse_gaussian_cdf, standard_normal_quantile};
+pub(crate) use gam::smooth::TermCollectionSpec;
 
-pub(crate) use gam::smooth::{SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec};
-// #1521: relocated DOWN into gam_terms::smooth (was families::...::drivers).
-pub(crate) use gam::terms::smooth::build_term_collection_design;
+pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
-pub(crate) use gam::families::survival::survival_event_code_from_value;
-
-pub(crate) use gam::families::survival::{
-    SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
-    add_survival_time_derivative_guard_offset, build_survival_time_basis, build_survival_time_offsets_for_likelihood,
-    center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
-    normalize_survival_time_pair,
-    parse_survival_likelihood_mode, parse_survival_time_basis_config,
-    require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build, survival_derivative_guard_for_likelihood,
-};
-
-pub(crate) use gam::families::survival::location_scale::{
-    SurvivalLocationScalePredictInput,
-    SurvivalLocationScaleTimeParameterization, predict_survival_location_scale,
-    replay_survival_covariate_channels,
-};
-
-pub(crate) use gam::families::survival::predict::{
-    fit_result_from_saved_model_for_prediction, require_saved_survival_likelihood_mode,
-    resolve_saved_survival_time_columns, resolve_survival_inverse_link_from_saved,
-    resolve_termspec_for_prediction,
-    saved_survival_location_scale_fit_result, saved_survival_runtime_baseline_config,
-};
-
-pub(crate) use gam::term_builder::{
-    resolve_role_col,
-};
-
-pub(crate) use gam::types::{
-    LikelihoodSpec,
-    ResponseFamily,
-};
+pub(crate) use gam::term_builder::resolve_role_col;
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitResult,
-    PreparedSurvivalTimeStack, WorkflowError,
-    drop_zero_weight_rows, fit_from_formula_with_notes, fit_required_columns, formula_columns,
-    is_binary_response,
-    prepare_survival_time_stack, resolve_offset_column, resolve_weight_column,
+    FitConfig, FitResult, WorkflowError, fit_required_columns, formula_columns,
+    resolve_offset_column,
 };
 
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+pub(crate) use ndarray::{Array1, Array2};
 
-pub(crate) use rand::{SeedableRng, rngs::StdRng};
-
-pub(crate) use statrs::distribution::ContinuousCDF;
-
-pub(crate) use std::collections::{BTreeSet, HashMap};
+pub(crate) use std::collections::BTreeSet;
 
 pub(crate) use std::path::{Path, PathBuf};
 

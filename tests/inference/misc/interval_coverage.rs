@@ -6,7 +6,7 @@ use crate::common::coverage::{
 };
 use crate::common::{
     cli_fit, cli_predict, config, dataset, design_at, fit_standard, grid, marginal_slope,
-    prediction_input, read_column, saved, write_csv,
+    read_column, saved, write_csv,
 };
 use csv::StringRecord;
 use gam::families::multinomial::{
@@ -23,9 +23,8 @@ use gam_math::probability::normal_cdf;
 use gam_math::special::logistic;
 use gam_predict::partial_effect::{PartialDependenceGrid, partial_effect};
 use gam_predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions,
-    PredictUncertaintyOptions, PredictUncertaintyResult, predict_gamwith_uncertainty,
-    predict_posterior_draws,
+    BandRequest, InferenceCovarianceMode, PosteriorPrediction, PredictOptions, RowTerms,
+    predict_gam_posterior, predict_posterior_draws, predict_table,
 };
 use ndarray::{Array1, array};
 use std::f64::consts::TAU;
@@ -38,28 +37,20 @@ enum Target {
 }
 
 /// The prediction at the training rows.
-fn predict(
-    fit: &StandardFitResult,
-    options: &PredictUncertaintyOptions,
-) -> PredictUncertaintyResult {
-    predict_at(fit, fit.design.design.clone(), options)
+fn predict(fit: &StandardFitResult, bands: BandRequest) -> PosteriorPrediction {
+    predict_at(fit, fit.design.design.clone(), bands)
 }
 
 fn predict_at(
     fit: &StandardFitResult,
     design: DesignMatrix,
-    options: &PredictUncertaintyOptions,
-) -> PredictUncertaintyResult {
+    bands: BandRequest,
+) -> PosteriorPrediction {
     let offset = Array1::zeros(design.nrows());
-    predict_gamwith_uncertainty(
-        design,
-        fit.fit.beta.view(),
-        offset.view(),
-        fit.fit.likelihood_family.clone().expect("likelihood family"),
-        &fit.fit,
-        options,
-    )
-    .expect("prediction")
+    let family = fit.fit.likelihood_family.as_ref().expect("likelihood family");
+    let terms = RowTerms::default();
+    predict_gam_posterior(design, offset.view(), family, &fit.fit, Some(&bands), terms)
+        .expect("prediction")
 }
 
 /// The intervals at training row `row`, one for each level.
@@ -67,27 +58,19 @@ fn intervals(
     fit: &StandardFitResult,
     row: usize,
     levels: &[f64],
-    mode: InferenceCovarianceMode,
+    covariance: InferenceCovarianceMode,
     target: Target,
 ) -> Vec<Interval> {
     let at_level = |&level: &f64| {
-        let options = PredictUncertaintyOptions {
-            confidence_level: level,
-            covariance_mode: mode,
-            includeobservation_interval: target == Target::NewObservation,
-            ..PredictUncertaintyOptions::default()
-        };
-        let result = predict(fit, &options);
+        let observation = target == Target::NewObservation;
+        let result = predict(fit, BandRequest { level, covariance, observation });
         if target == Target::Mean {
-            let (lower, upper) = (result.mean_lower[row], result.mean_upper[row]);
-            return Interval { lower, upper, claim: level };
+            let band = result.credible.expect("credible band");
+            return Interval { lower: band.lower[row], upper: band.upper[row], claim: level };
         }
-        let at = |values: Option<Array1<f64>>| values.expect("predictive interval")[row];
-        Interval {
-            lower: at(result.observation_lower),
-            upper: at(result.observation_upper),
-            claim: at(result.observation_content),
-        }
+        let band = result.observation.expect("predictive interval");
+        let claim = band.content.expect("its content")[row];
+        Interval { lower: band.lower[row], upper: band.upper[row], claim }
     };
     levels.iter().map(at_level).collect()
 }
@@ -132,6 +115,35 @@ fn gaussian_mean_band_covers_truth_under_both_covariance_modes() {
     ] {
         assert_gaussian_coverage(0x1891_C0_7A_9E_5D, 0x1891_DE_517_C0, mode, Target::Mean);
     }
+}
+
+/// Uncertainty that is counted twice shows in the width of a band, not in its coverage: any honest
+/// band covers a clear, smooth wave too often. An exact average over all six smoothing parameters
+/// of this model together makes the variance of the mean 1.5 times what it is at known ones.
+/// Adding the part of every parameter twice would give 2. The limit lies halfway.
+#[test]
+fn a_corrected_band_counts_each_smoothing_parameter_once() {
+    let mut rng = CalibrationRng::new(0x4631_0CE);
+    let [mut corrected, mut conditional] = [0.0; 2];
+    for _ in 0..40 {
+        let mut column = || -> Vec<f64> { (0..200).map(|_| rng.unit()).collect() };
+        let (x1, x2, x3) = (column(), column(), column());
+        let mean = |(&a, &c): (&f64, &f64)| (TAU * a).sin() + 0.3 * (TAU * c).cos();
+        let y: Vec<f64> = x1.iter().zip(&x3).map(|at| mean(at) + rng.normal()).collect();
+        let data = dataset(&[("x1", &x1), ("x2", &x2), ("x3", &x3), ("y", &y)]);
+        let fit = fit_standard("y ~ s(x1) + s(x2) + s(x3)", &data, &config("gaussian"));
+        let squares = |covariance: InferenceCovarianceMode| -> f64 {
+            let band = predict(&fit, BandRequest { level: 0.95, covariance, observation: false })
+                .credible
+                .expect("credible band");
+            (&band.upper - &band.lower).mapv(|width| width * width).sum()
+        };
+        corrected += squares(InferenceCovarianceMode::SmoothingCorrected);
+        conditional += squares(InferenceCovarianceMode::Conditional);
+    }
+    let ratio = corrected / conditional;
+    eprintln!("variance of the mean, corrected over conditional: {ratio:.3}");
+    assert!((1.0..=1.75).contains(&ratio), "{ratio}");
 }
 
 #[test]
@@ -198,16 +210,11 @@ fn the_bands_of_a_marginal_slope_model_cover_the_probability() {
         let row = interior[pick(rng, interior.len())];
         let point = dataset(&[("x", &[x[row]]), ("z", &[z[row]])]);
 
-        let predictor = model.predictor().expect("a predictor");
-        let (input, fit) = (prediction_input(&model, &point), model.unified().expect("a fit"));
         let from_covariance = |&claim: &f64| {
-            let options = PosteriorMeanOptions {
-                confidence_level: Some(claim),
-                ..PosteriorMeanOptions::point_only()
-            };
-            let band = predictor.predict_posterior_mean(&input, fit, &options).expect("a band");
+            let options = PredictOptions { level: Some(claim), ..PredictOptions::default() };
+            let band = predict_table(&model, &point, &options).expect("a band");
             let [lower, upper] =
-                [band.mean_lower, band.mean_upper].map(|bound| bound.expect("a bound")[0]);
+                ["mean_lower", "mean_upper"].map(|end| band.column(end).expect("an end")[0]);
             Interval { lower, upper, claim }
         };
 
@@ -217,9 +224,8 @@ fn the_bands_of_a_marginal_slope_model_cover_the_probability() {
         let draws = sample_saved_model(&model, rows, &data.column_map(), headers, &nuts)
             .expect("draws")
             .samples;
-        let (rows, columns) = (point.values.view(), point.column_map());
-        let drawn = predict_posterior_draws(&model, rows, &columns, headers, draws.view());
-        let mut drawn = drawn.expect("predictions").into_matrices().mean.column(0).to_vec();
+        let drawn = predict_posterior_draws(&model, &point, draws.view()).expect("predictions");
+        let mut drawn = drawn.mean.column(0).to_vec();
         drawn.sort_by(f64::total_cmp);
         let from_draws = |&claim: &f64| {
             let outside = ((1.0 - claim) / 2.0 * (drawn.len() + 1) as f64).round() as usize;
@@ -320,15 +326,11 @@ fn binomial_glm_response_band_covers_truth_at_nominal() {
 
 /// The bounds for a new observation of `y ~ s(x)` at `places`.
 fn bands(fit: &StandardFitResult, places: &[f64], level: f64) -> Vec<[f64; 2]> {
-    let options = PredictUncertaintyOptions {
-        confidence_level: level,
-        includeobservation_interval: true,
-        ..PredictUncertaintyOptions::default()
-    };
-    let result = predict_at(fit, design_at(fit, 2, &[(0, places)]), &options);
-    let [lower, upper] = [result.observation_lower, result.observation_upper]
-        .map(|bounds| bounds.expect("predictive interval"));
-    lower.into_iter().zip(upper).map(|(lower, upper)| [lower, upper]).collect()
+    let covariance = InferenceCovarianceMode::SmoothingCorrected;
+    let request = BandRequest { level, covariance, observation: true };
+    let result = predict_at(fit, design_at(fit, 2, &[(0, places)]), request);
+    let band = result.observation.expect("predictive interval");
+    band.lower.into_iter().zip(band.upper).map(|(lower, upper)| [lower, upper]).collect()
 }
 
 /// Fit 2,000 rows and require that 40,000 new observations at 200 places fall below the 95 %
@@ -520,15 +522,17 @@ fn poisson_tensor_band_covers_the_surface_1373() {
     }
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
     let fit = fit_standard("y ~ te(x, z, k=[6, 6])", &data, &config("poisson"));
-    let result = predict(&fit, &PredictUncertaintyOptions::default());
+    let covariance = InferenceCovarianceMode::SmoothingCorrected;
+    let result = predict(&fit, BandRequest { level: 0.95, covariance, observation: false });
+    let standard_error = result.credible.expect("credible band").standard_error;
     let error = &result.mean - &Array1::from(mean);
-    let scaled = &error / &result.mean_standard_error;
+    let scaled = &error / &standard_error;
     let n = error.len() as f64;
     let covered = scaled.iter().filter(|z| z.abs() <= 1.96).count() as f64 / n;
     let (miss, spread) = ((error.dot(&error) / n).sqrt(), (scaled.dot(&scaled) / n).sqrt());
     let edf = fit.fit.edf_total().expect("degrees of freedom");
     eprintln!("miss {miss:.4}, covered {covered:.4}, spread {spread:.3}, edf {edf:.2}");
-    assert!(result.mean_standard_error.iter().all(|sd| *sd > 0.0 && sd.is_finite()));
+    assert!(standard_error.iter().all(|sd| *sd > 0.0 && sd.is_finite()));
     assert!(covered >= 0.94, "the 95% band holds {covered} of the surface");
     assert!(spread <= 2.0, "the errors are {spread} times their standard errors");
     // The means go from 1.6 to 3.7.

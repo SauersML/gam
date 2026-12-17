@@ -7,9 +7,8 @@ use gam::estimate::outer_eval_capture::{
     QuadratureMarginalAudit, enable_rho_outer_audit, take_rho_outer_audit,
 };
 use gam::estimate::{
-    ExternalJointHyperEvaluator, ExternalOptimOptions, evaluate_externalcost,
-    evaluate_externalgradient,
-    optimize_external_designwith_heuristic_log_lambdas,
+    ExternalJointHyperEvaluator, ExternalOptimOptions, FitOptions, evaluate_externalcost,
+    evaluate_externalgradient, optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam::matrix::DesignMatrix;
 use gam::smooth::{BlockwisePenalty, build_term_collection_design};
@@ -42,19 +41,13 @@ fn options(family: LikelihoodSpec, nullspace_dims: Vec<usize>) -> ExternalOptimO
     // The program does this at its start; the block correction needs it.
     gam::init_parallelism();
     ExternalOptimOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         family,
-        compute_inference: true,
-        max_iter: 600,
-        tol: 1e-12,
-        nullspace_dims,
-        linear_constraints: None,
-        firth_bias_reduction: None,
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            max_iter: 600,
+            tol: 1e-12,
+            nullspace_dims,
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -81,7 +74,7 @@ impl Problem {
         let design = build_term_collection_design(request.data.view(), &request.spec)
             .expect("the design of the request");
         let mut options = options(request.family.clone(), design.nullspace_dims);
-        options.linear_constraints = design.linear_constraints;
+        options.fit.linear_constraints = design.linear_constraints;
         Self {
             x: design.design,
             y: (*request.y).clone(),
@@ -93,7 +86,7 @@ impl Problem {
     }
 
     pub(crate) fn firth(mut self, on: bool) -> Self {
-        self.options.firth_bias_reduction = Some(on);
+        self.options.fit.firth_bias_reduction = on;
         self
     }
 
@@ -127,8 +120,7 @@ impl Problem {
             let value = evaluator.evaluate_cost_only(
                 &self.x,
                 &self.penalties,
-                &self.options.nullspace_dims,
-                self.options.linear_constraints.clone(),
+                &self.options.fit.nullspace_dims,
                 &Array1::from(rho.to_vec()),
                 self.penalties.len(),
                 None,
@@ -207,9 +199,12 @@ impl Problem {
     #[track_caller]
     pub(crate) fn fit_from(&self, start: f64) -> Optimum {
         let options = ExternalOptimOptions {
-            compute_inference: false,
-            tol: 1e-8,
-            ..self.options.clone()
+            family: self.options.family.clone(),
+            fit: FitOptions {
+                compute_inference: false,
+                tol: 1e-8,
+                ..self.options.fit.clone()
+            },
         };
         enable_rho_outer_audit();
         let fit = optimize_external_designwith_heuristic_log_lambdas(

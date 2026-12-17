@@ -7,7 +7,7 @@ use crate::common::{
 };
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
-use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
+use gam::predict::{FittedModelPredictExt, PredictOptions, predict_table};
 use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult, load_csvwith_inferred_schema};
@@ -82,7 +82,7 @@ fn double_penalties_with_a_block_correction_certify_2748() {
     let smooth = |name: &str| format!("s({name}, bs=ps, knots=8, double_penalty=true)");
     for names in [&["age", "nodes"][..], &["age", "year", "nodes"][..]] {
         let smooths: Vec<String> = names.iter().map(|name| smooth(name)).collect();
-        certifies(&format!("y ~ {}", smooths.join(" + ")), &data, "binomial-logit");
+        certifies(&format!("y ~ {}", smooths.join(" + ")), &data, "binomial");
     }
 }
 
@@ -121,19 +121,14 @@ fn a_step_has_a_mean_and_a_band() {
     let y: Vec<f64> = x.iter().map(|&x| f64::from(x > 0.5)).collect();
     let data = dataset(&[("x", &x), ("y", &y)]);
     let places = dataset(&[("x", &grid(41)), ("y", &[0.0; 41])]);
-    let options = PosteriorMeanOptions {
-        confidence_level: Some(0.95),
-        ..PosteriorMeanOptions::point_only()
-    };
+    let options = PredictOptions { level: Some(0.95), ..PredictOptions::default() };
     for firth in [false, true] {
         let model = saved("y ~ s(x)", &data, &FitConfig { firth, ..config("binomial") });
-        let fit = model.unified().expect("a saved fit");
-        let input = prediction_input(&model, &places);
-        let predictor = model.predictor().expect("a predictor");
-        let band = predictor.predict_posterior_mean(&input, fit, &options).expect("a band");
-        let mean = band.mean;
-        let [lower, upper] = [band.mean_lower, band.mean_upper].map(|end| end.expect("an end"));
-        for ((mean, lower), upper) in mean.iter().zip(&lower).zip(&upper) {
+        let table = predict_table(&model, &places, &options).expect("a band");
+        let [mean, lower, upper] =
+            ["posterior_mean", "posterior_mean_lower", "posterior_mean_upper"]
+                .map(|name| table.column(name).expect("a column"));
+        for ((mean, lower), upper) in mean.iter().zip(lower).zip(upper) {
             let ordered = 0.0 <= *lower && lower <= mean && mean <= upper && *upper <= 1.0;
             assert!(ordered && 0.0 < *mean && *mean < 1.0, "firth {firth}: {lower} {mean} {upper}");
         }
@@ -153,7 +148,7 @@ fn rare_events_certify_with_a_corrected_covariance() {
     {
         for &seed in seeds {
             eprintln!("seed {seed}");
-            assert_corrected(&certifies(formula, &defaults(seed), "binomial-logit").fit);
+            assert_corrected(&certifies(formula, &defaults(seed), "binomial").fit);
         }
     }
 }

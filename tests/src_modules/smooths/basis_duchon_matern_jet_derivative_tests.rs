@@ -21,12 +21,6 @@ fn assert_near(got: f64, expected: f64, relative: f64, what: impl std::fmt::Disp
     assert!((got - expected).abs() <= limit, "{what}: {got:e} is not {expected:e}");
 }
 
-fn moved(values: &[f64], axis: usize, step: f64) -> Vec<f64> {
-    let mut values = values.to_vec();
-    values[axis] += step;
-    values
-}
-
 /// The kernel with the transform `ρ^{-2p} (κ² + ρ²)^{-s}` in `d` dimensions.
 #[derive(Clone, Copy)]
 struct Hybrid {
@@ -79,15 +73,21 @@ impl Hybrid {
 #[test]
 fn duchon_radial_jets_are_derivatives() {
     let kernel = Hybrid { p: 2, s: 3, d: 4, length_scale: 0.85 };
-    for r in [0.1, 0.5, 1.0, 2.0] {
+    for r in [0.5, 1.0, 2.0] {
         let jets = kernel.jets(r);
-        let t = slope(|h| kernel.jets(r + h).q, 1e-3 * r) / r;
-        assert_near(jets.t, t, 1e-3, format_args!("t at {r}"));
+        let t = slope(|h| kernel.jets(r + h).q, 1e-2 * r) / r;
+        assert_near(jets.t, t, 1e-7, format_args!("t at {r}"));
         let t_r = slope(|h| kernel.jets(r + h).t, 1e-2 * r);
-        assert_near(jets.t_r, t_r, 1e-2, format_args!("t' at {r}"));
+        assert_near(jets.t_r, t_r, 1e-7, format_args!("t' at {r}"));
         let t_rr = slope(|h| kernel.jets(r + h).t_r, 1e-2 * r);
-        assert_near(jets.t_rr, t_rr, 1e-2, format_args!("t'' at {r}"));
+        assert_near(jets.t_rr, t_rr, 1e-6, format_args!("t'' at {r}"));
     }
+    // At 0.1 parts near 1e9 cancel to 1e-4, and a difference quotient of t' is 2 % off. These
+    // are the sums of the same parts with 60 digits.
+    let jets = kernel.jets(0.1);
+    assert_near(jets.t, 9.431196787092521e-5, 1e-5, "t at 0.1");
+    assert_near(jets.t_r, -1.6853196075952552e-5, 1e-2, "t' at 0.1");
+    assert_near(jets.t_rr, -0.00010338531058149263, 1e-2, "t'' at 0.1");
 }
 
 #[test]
@@ -197,7 +197,8 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
             (operators.3, expected[1]),
             (operators.6, expected[2]),
             (matrices.d0[[1, 0]], expected[0]),
-            (matrices.d1[[1, 0]], expected[1]),
+            // `d1` leaves out the decay to the nearest center.
+            (matrices.d1[[1, 0]] * (-matrices.decay).exp(), expected[1]),
             (matrices.d2[[1, 0]], expected[2]),
         ] {
             assert!((got - expected).abs() < 1e-14, "{nu:?}: {got} is not {expected}");
@@ -210,18 +211,14 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
     assert!((limit.expect("a limit").3 + 3.0 / (1.7 * 1.7)).abs() < 1e-12);
     let polynomial = [0.0, 0.0, -2.0 / 7.0, -2.0 / 7.0, -3.0 / 35.0, 1.0 / 105.0, 1.0 / 105.0];
     let expected = polynomial.iter().rev().fold(0.0_f64, |sum, c| sum * 3.0 + c) * (-3.0_f64).exp();
-    let got =
-        matern_kernel_log_kappasecond_derivative_from_distance(1.0, 1.0, MaternNu::NineHalves);
-    assert!((got.expect("a derivative") - expected).abs() < 1e-15);
+    let got = maternvalue_psi_triplet(1.0, 1.0, MaternNu::NineHalves).expect("the triplet").2;
+    assert!((got - expected).abs() < 1e-14, "{got} is not {expected}");
 }
 
 #[test]
 fn matern_kernels_vanish_far_away() {
     let (r, nu) = (1e308, MaternNu::NineHalves);
-    let value = matern_kernel_from_distance(r, 1.0, nu).expect("the kernel");
-    let first = matern_kernel_log_kappa_derivative_from_distance(r, 1.0, nu).expect("∂");
-    let second = matern_kernel_log_kappasecond_derivative_from_distance(r, 1.0, nu).expect("∂²");
-    assert_eq!([value, first, second], [0.0; 3]);
+    assert_eq!(matern_kernel_from_distance(r, 1.0, nu).expect("the kernel"), 0.0);
     assert_eq!(maternvalue_psi_triplet(r, 1.0, nu).expect("the triplet"), (0.0, 0.0, 0.0));
     let t = matern_operator_psi_triplet(r, 1.0, nu, 3).expect("the operators");
     assert_eq!([t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8], [0.0; 9]);
@@ -264,7 +261,8 @@ fn collocation_matrices_are_finite_at_centers_and_carry_the_weights() {
         )
         .expect("the matrices")
     };
-    let duchon = build_duchon_collocation_operator_matrices(
+    let duchon = build_duchon_collocation_operator_matriceswithworkspace(
+        centers.view(),
         centers.view(),
         None,
         Some(0.8),
@@ -273,6 +271,8 @@ fn collocation_matrices_are_finite_at_centers_and_carry_the_weights() {
         None,
         None,
         2,
+        None,
+        &mut BasisWorkspace::default(),
     )
     .expect("the matrices");
     let plain = matern(None);
@@ -299,7 +299,6 @@ fn matern_penalties_have_mixed_derivatives_for_two_axes() {
         length_scale: MaternLengthScale::fixed(0.9),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: Some(vec![0.1, -0.1]),
     };
@@ -354,8 +353,8 @@ fn each_axis_has_its_scale_in_the_distance() {
         (parts[0], 4.0),
         (parts[1], 1.0),
         (r, 5.0_f64.sqrt()),
-        (aniso_distance(&x, &center, &eta), 5.0_f64.sqrt()),
-        (aniso_distance(&x, &center, &[0.0; 3]), 5.0_f64.sqrt()),
+        (aniso_distance_with_scales(&x, &center, &aniso_axis_scales(&eta)), 5.0_f64.sqrt()),
+        (aniso_distance_with_scales(&x, &center, &[1.0; 3]), 5.0_f64.sqrt()),
     ] {
         assert_abs_diff_eq!(got, expected, epsilon = 1e-12);
     }
@@ -489,15 +488,11 @@ fn the_tension_penalty_is_its_integral() {
     let mut rng = StdRng::seed_from_u64(0xC0FF_EEBE);
     let centers = Array2::from_shape_simple_fn((60, 3), || rng.random_range(-0.5..0.5));
     let off = OperatorPenaltySpec::Disabled;
-    let spec = DuchonOperatorPenaltySpec {
-        mass: off.clone(),
-        tension: OperatorPenaltySpec::Active { initial_log_lambda: 0.0, prior: None },
-        stiffness: off,
-    };
+    let on = OperatorPenaltySpec::Active { initial_log_lambda: 0.0, prior: None };
     let penalties = duchon_operator_penalty_candidates(
         centers.view(),
         centers.view(),
-        &spec,
+        &DuchonOperatorPenaltySpec { mass: off.clone(), tension: on, stiffness: off },
         Some(1.0),
         2.0,
         DuchonNullspaceOrder::Zero,
@@ -506,9 +501,9 @@ fn the_tension_penalty_is_its_integral() {
         None,
         &mut BasisWorkspace::default(),
     )
-    .expect("the penalty");
-    let [tension] = penalties.as_slice() else { panic!("one penalty") };
-    let penalty = tension.normalization_scale * tension.matrix.dense();
+    .expect("the penalties");
+    assert_eq!(penalties.len(), 1);
+    let penalty = penalties[0].normalization_scale * penalties[0].matrix.dense();
     assert_eq!(penalty.dim(), (60, 60));
     let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
     let fine = quadrature_tension(centers.view(), [24, 16, 32]);

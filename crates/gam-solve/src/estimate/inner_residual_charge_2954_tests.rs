@@ -69,18 +69,12 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
     ))];
     let ext = ExternalOptimOptions {
         family: LikelihoodSpec::new(family, InverseLink::Standard(link)),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1e-7,
-        nullspace_dims: vec![2],
-        linear_constraints: None,
-        firth_bias_reduction: Some(false),
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1e-7,
+            nullspace_dims: vec![2],
+            ..FitOptions::default()
+        },
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the external config resolves")
@@ -88,7 +82,7 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
     let x_dm: DesignMatrix = x.into();
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
-        &ext.nullspace_dims,
+        &ext.fit.nullspace_dims,
         BASIS,
         "inner_residual_charge_2954",
     )
@@ -108,7 +102,7 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
         None,
     )
     .expect("the REML state builds");
-    state.set_rho_prior(ext.rho_prior.clone());
+    state.set_rho_prior(ext.fit.rho_prior.clone());
     let rho = Array1::from(vec![rho]);
     if armed {
         begin_certificate_parts_capture();

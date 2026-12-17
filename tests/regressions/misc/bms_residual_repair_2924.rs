@@ -50,8 +50,7 @@ use gam::families::survival::predict::fit_result_from_saved_model_for_prediction
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::input::build_predict_input_for_model;
-use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
-use gam::predict::{FittedModelPredictExt, InferenceCovarianceMode};
+use gam::predict::{FittedModelPredictExt, RowTerms, with_posterior};
 use gam::probability::{normal_cdf, normal_pdf};
 use gam::test_support::rng::TestRng;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
@@ -276,25 +275,14 @@ fn predict(fitted: &Fitted, sample: &Sample) -> Predictions {
         .unwrap_or_else(|e| panic!("marginal-slope predictor: {e}"));
     let predict_fit =
         fit_result_from_saved_model_for_prediction(model).expect("saved fit for prediction");
-    let resolved = resolve_prediction_request(
-        &predictor,
-        &input,
-        &predict_fit,
-        true,
-        &PredictionRequest {
-            interval: None,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            observation_interval: false,
-            observation_prior_weights: None,
-            extrapolation_variance: None,
-        },
-    )
+    let prediction = with_posterior(&predictor, &predict_fit, None, |posterior| {
+        posterior.predict(&input, RowTerms::default())
+    })
+    .and_then(|prediction| prediction)
     .expect("plug-in and posterior-mean prediction");
     Predictions {
-        plugin: resolved.mean_plugin,
-        posterior_mean: resolved
-            .posterior_mean
-            .expect("the curved link reports a posterior mean"),
+        plugin: prediction.mean_plugin,
+        posterior_mean: prediction.mean,
     }
 }
 

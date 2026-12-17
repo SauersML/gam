@@ -650,7 +650,7 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         ..FitConfig::default()
     };
 
-    let result = crate::fit_orchestration::entry::fit_from_formula(
+    let result = crate::fit_orchestration::fit_from_formula(
         "Surv(entry, exit, event) ~ age",
         &data,
         &config,
@@ -789,7 +789,7 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         };
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::fit_orchestration::entry::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
+            crate::fit_orchestration::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
         }));
         let result = caught.unwrap_or_else(|payload| {
             // The payload IS the evidence: without it this reports only that
@@ -931,7 +931,7 @@ fn family_transformation_normal_routes_to_ctn_materializer() {
 fn family_transformation_normal_uses_ctn_conflict_validation() {
     let data = workflow_test_dataset();
     let config = FitConfig {
-        family: Some("transformation_normal".to_string()),
+        family: Some("transformation-normal".to_string()),
         // An auxiliary formula is its right-hand side alone; "~ 1" is refused by the
         // formula service before any model is selected, so it cannot reach the conflict.
         noise_formula: Some("1".to_string()),
@@ -1795,13 +1795,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some(
-            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")".to_string(),
+            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=[2, 3])".to_string(),
         ),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
     };
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=1)",
             &data,
             &config,
         )
@@ -2217,9 +2217,7 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
     let mut spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
-            feature_col: 1,
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -2457,7 +2455,7 @@ fn survival_marginal_slope_accepts_explicit_probit_link() {
 fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
     let data = workflow_test_dataset();
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=1)",
             &data,
             &FitConfig::default(),
         )
@@ -2600,14 +2598,126 @@ fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
     );
 }
 
+/// Each of these fitted the same model with and without the setting.
+#[test]
+fn a_survival_setting_the_fit_does_not_read_is_refused() {
+    let rows = (0..40)
+        .map(|row| {
+            let exit = 0.5 + 0.25 * f64::from(row);
+            let fields = [0.0, exit, f64::from(row % 3 != 0), (f64::from(row) * 0.7).sin()];
+            csv::StringRecord::from(fields.map(|value| value.to_string()).to_vec())
+        })
+        .collect();
+    let headers = ["entry", "exit", "event", "x"].map(str::to_string).to_vec();
+    let data = gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode the rows");
+    let survival = |likelihood: &str| FitConfig {
+        survival_likelihood: Some(likelihood.to_string()),
+        ..FitConfig::default()
+    };
+    let law = |config: FitConfig| FitConfig {
+        survival_distribution: "gumbel".to_string(),
+        ..config
+    };
+    let plain = "Surv(entry, exit, event) ~ x";
+    let gompertz = |config: FitConfig| FitConfig {
+        baseline_target: "gompertz".to_string(),
+        ..config
+    };
+    let cases = [
+        (plain, law(survival("transformation")), "a residual distribution"),
+        (plain, law(survival("weibull")), "a residual distribution"),
+        (
+            "Surv(entry, exit, event) ~ x + survmodel(distribution=gaussian)",
+            survival("transformation"),
+            "a residual distribution",
+        ),
+        (
+            plain,
+            FitConfig {
+                link: Some("logit".to_string()),
+                ..law(survival("location-scale"))
+            },
+            "a link already fixes the residual law",
+        ),
+        (plain, gompertz(survival("weibull")), "supports only baseline_target"),
+        (
+            plain,
+            FitConfig {
+                baseline_rate: Some(0.1),
+                ..survival("weibull")
+            },
+            "does not use baseline_rate",
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_scale: Some(2.0),
+                ..survival("transformation")
+            },
+            "'linear' does not use baseline parameters",
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_makeham: Some(0.1),
+                ..gompertz(survival("transformation"))
+            },
+            "'gompertz' does not use baseline_scale or baseline_makeham",
+        ),
+        (
+            plain,
+            FitConfig {
+                time_num_internal_knots: 4,
+                ..survival("weibull")
+            },
+            "time_num_internal_knots would be ignored",
+        ),
+        (
+            "Surv(entry, exit, event) ~ 1 + timewiggle(internal_knots=2)",
+            FitConfig {
+                time_degree: 2,
+                z_column: Some("x".to_string()),
+                ..gompertz(survival("marginal-slope"))
+            },
+            "time_degree would be ignored",
+        ),
+    ];
+    for (formula, config, expected) in cases {
+        let message = match materialize(formula, &data, &config) {
+            Ok(_) => panic!("`{formula}` was accepted; expected `{expected}`"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains(expected), "expected `{expected}`, got: {message}");
+    }
+    let read = [
+        law(survival("location-scale")),
+        FitConfig {
+            baseline_scale: Some(2.0),
+            baseline_shape: Some(1.2),
+            baseline_target: "weibull".to_string(),
+            ..survival("weibull")
+        },
+        FitConfig {
+            baseline_rate: Some(0.1),
+            time_num_internal_knots: 4,
+            ..gompertz(survival("transformation"))
+        },
+    ];
+    for config in read {
+        materialize(plain, &data, &config)
+            .unwrap_or_else(|error| panic!("a setting this fit reads was refused: {error}"));
+    }
+}
+
 #[test]
 fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     let data = load_survival_dataset();
-    let request = |likelihood: &str, noise: Option<&str>| {
+    let request = |likelihood: &str, noise: Option<&str>, z: Option<&str>| {
         let config = FitConfig {
             survival_likelihood: Some(likelihood.to_string()),
             baseline_target: "weibull".to_string(),
             noise_formula: noise.map(str::to_string),
+            z_column: z.map(str::to_string),
             ..FitConfig::default()
         };
         materialize(
@@ -2615,21 +2725,24 @@ fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
             &data,
             &config,
         )
-        .map(|model| matches!(model.request, FitRequest::SurvivalLocationScale(_)))
+        .map(|model| matches!(model.request, FitRequest::SurvivalMarginalSlope(_)))
         .map_err(|err| err.to_string())
     };
-    for (likelihood, instead) in [
-        ("transformation", "already carries a penalized monotone spline"),
-        ("weibull", "use survival_likelihood='transformation'"),
+    for (likelihood, noise, instead) in [
+        ("transformation", None, "already carries a penalized monotone spline"),
+        ("weibull", None, "use survival_likelihood='transformation'"),
+        ("location-scale", None, "let the scale vary with noise_formula"),
+        ("location-scale", Some("x"), "let the scale vary with noise_formula"),
     ] {
-        let err = request(likelihood, None).expect_err("a term the fit cannot read is refused");
+        let err =
+            request(likelihood, noise, None).expect_err("a term the fit does not read is refused");
         assert!(
             err.contains(&format!("not defined for survival_likelihood='{likelihood}'"))
                 && err.contains(instead),
             "{err}"
         );
     }
-    assert_eq!(request("location-scale", Some("1")), Ok(true));
+    assert_eq!(request("marginal-slope", None, Some("z")), Ok(true));
 }
 
 // ---- #430 location-scale wiggle-pilot unification: parity tests ---------
@@ -2694,8 +2807,8 @@ fn binomial_location_scale_dataset() -> Dataset {
         .expect("encode binomial location-scale dataset")
 }
 
-fn small_wiggle_cfg() -> LinkWiggleConfig {
-    LinkWiggleConfig {
+fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
+    LinkWiggleFormulaSpec {
         degree: 3,
         num_internal_knots: 3,
         // Keep this orchestration-parity fixture on the full-rank anchored
@@ -2825,7 +2938,7 @@ fn reference_gaussian_no_wiggle(
 fn reference_gaussian_wiggle(
     data: ArrayView2<'_, f64>,
     mut spec: GaussianLocationScaleTermSpec,
-    wiggle_cfg: &LinkWiggleConfig,
+    wiggle_cfg: &LinkWiggleFormulaSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> GaussianLocationScaleFitResult {
@@ -2838,12 +2951,7 @@ fn reference_gaussian_wiggle(
         .expect("reference gaussian pilot");
     let ref_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference gaussian wiggle basis selection");
@@ -3531,12 +3639,7 @@ fn binomial_location_scale_engine_matches_reference_flow() {
             .expect("reference binomial pilot");
     let ref_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference binomial wiggle basis selection");
@@ -3612,7 +3715,6 @@ fn resolve_family_accepts_parenthesized_family_link_syntax() {
         "Binomial(Logit)",
         "binomial(LOGIT)",
         "binomial( logit )",
-        "binomial-logit",
     ] {
         let spec = resolve_family(
             Some(raw),
@@ -3901,12 +4003,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
     let refit = |spec: GaussianLocationScaleTermSpec| {
         let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection");
@@ -4119,12 +4216,7 @@ fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
         .expect("face fixture pilot");
     let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("face fixture wiggle basis selection");
@@ -4382,7 +4474,7 @@ fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
     assert_eq!(link_dev("event ~ bmi", None), None);
     assert_eq!(link_dev("event ~ bmi", Some("probit")), None);
     assert_eq!(link_dev("event ~ bmi", Some("flexible(probit)")), Some(formula_default));
-    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")";
+    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
     assert_eq!(
         link_dev(explicit, Some("flexible(probit)")),
         link_dev(explicit, None),
@@ -4658,16 +4750,21 @@ fn survival_marginal_slope_and_latent_refusals_raise_their_category_2937() {
     }
 }
 
-/// The table fits route by the predicate, and the scalar resolver refuses what they route away.
+/// PKG-10: one predicate names the multinomial-logit family for the CLI, the
+/// Python `fit_table` entry and the latent fitters, and the scalar resolver
+/// refuses it, as it does the family's names in other packages.
 #[test]
-fn the_multinomial_family_has_one_name() {
+fn multinomial_family_names_are_one_predicate() {
     for name in ["multinomial", "Multinomial"] {
         assert!(is_multinomial_family_name(name), "{name}");
-        let error = scalar_family_from_name(name, FamilyNuisanceOverrides::default())
-            .expect_err("no scalar likelihood");
-        assert!(error.to_string().contains("vector-response"), "{error}");
     }
-    for name in ["softmax", "categorical", "multinomial-logit"] {
+    for name in ["multinomial", "multinomial-logit", "categorical", "softmax"] {
+        assert!(
+            scalar_family_from_name(name, FamilyNuisanceOverrides::default()).is_err(),
+            "{name}"
+        );
+    }
+    for name in ["categorical", "softmax", "binomial", "gaussian", "ordinal", "auto"] {
         assert!(!is_multinomial_family_name(name), "{name}");
         let error = scalar_family_from_name(name, FamilyNuisanceOverrides::default())
             .expect_err("no family of this name");
@@ -4816,31 +4913,6 @@ fn precision_hyperpriors_still_reach_the_survival_transformation_fit() {
             );
         }
     }
-}
-
-#[test]
-fn coefficient_groups_are_refused_on_survival_fits() {
-    let survival = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
-    let config = FitConfig {
-        coefficient_groups: vec![gam_terms::smooth::CoefficientGroupSpec {
-            name: "g".to_string(),
-            selectors: vec![gam_terms::smooth::CoefficientSelector::LinearTerm(
-                "bmi".to_string(),
-            )],
-            parent: None,
-            prior: None,
-        }],
-        ..FitConfig::default()
-    };
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &survival, &config)
-        .err()
-        .expect("coefficient groups the survival fit cannot use must be refused");
-    let message = err.to_string();
-    assert!(
-        matches!(err, WorkflowError::InvalidConfig { .. })
-            && message.contains("coefficient_groups is not supported for"),
-        "{message}"
-    );
 }
 
 /// A log-σ formula without an intercept has no column to carry the raw
@@ -5096,12 +5168,7 @@ fn wiggle_face_criterion_value_scale_3228() {
         &pilot,
         select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection"),

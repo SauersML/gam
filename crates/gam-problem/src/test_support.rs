@@ -39,11 +39,8 @@ pub fn binomial_location_scale_base_fixture() -> BinomialLocationScaleBaseFixtur
         design: threshold_design.clone(),
         offset: Array1::zeros(n),
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.2]),
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     let log_sigma_spec = ParameterBlockSpec {
@@ -51,11 +48,8 @@ pub fn binomial_location_scale_base_fixture() -> BinomialLocationScaleBaseFixtur
         design: log_sigma_design.clone(),
         offset: Array1::zeros(n),
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        nullspace_dims: vec![],
         initial_log_lambdas: array![-0.2],
         initial_beta: Some(array![-0.1]),
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     };
     BinomialLocationScaleBaseFixture {
@@ -77,12 +71,6 @@ pub fn spec_from_dense(name: &str, design: Array2<f64>) -> ParameterBlockSpec {
         name: name.to_string(),
         design: DesignMatrix::Dense(DenseDesignMatrix::from(design)),
         offset: Array1::<f64>::zeros(n),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::<f64>::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
         ..ParameterBlockSpec::defaults()
     }
 }

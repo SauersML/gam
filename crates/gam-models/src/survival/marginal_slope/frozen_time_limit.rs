@@ -1138,11 +1138,8 @@ mod tests {
             design,
             offset: Array1::zeros(ROWS),
             penalties,
-            nullspace_dims: Vec::new(),
             initial_log_lambdas: Array1::from_vec(log_lambdas),
             initial_beta: Some(Array1::zeros(cols)),
-            gauge_priority: 100,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         }
     }

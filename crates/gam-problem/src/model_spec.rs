@@ -1,84 +1,6 @@
 use ndarray::{Array1, ArrayView1};
 use serde::{Deserialize, Serialize};
 
-/// Hyperprior placed on a coefficient group's precision / log-precision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum CoefficientGroupPrior {
-    Flat,
-    NormalLogPrecision {
-        mean: f64,
-        sd: f64,
-    },
-    GammaPrecision {
-        shape: f64,
-        rate: f64,
-    },
-    /// Penalized-complexity prior calibrated by `P(exp(-rho/2) > upper) =
-    /// tail_prob`; see [`RhoPrior::PenalizedComplexity`].
-    PenalizedComplexity {
-        upper: f64,
-        tail_prob: f64,
-    },
-}
-
-impl CoefficientGroupPrior {
-    pub fn to_rho_prior(&self) -> RhoPrior {
-        match *self {
-            Self::Flat => RhoPrior::Flat,
-            Self::NormalLogPrecision { mean, sd } => RhoPrior::Normal { mean, sd },
-            Self::GammaPrecision { shape, rate } => RhoPrior::GammaPrecision { shape, rate },
-            Self::PenalizedComplexity { upper, tail_prob } => {
-                RhoPrior::PenalizedComplexity { upper, tail_prob }
-            }
-        }
-    }
-
-    pub fn validate(&self, context: &str) -> Result<(), String> {
-        match *self {
-            Self::Flat => Ok(()),
-            Self::NormalLogPrecision { mean, sd } => {
-                if !mean.is_finite() {
-                    return Err(format!(
-                        "{context} Normal log-precision prior requires finite mean, got {mean}"
-                    ));
-                }
-                if !sd.is_finite() || sd <= 0.0 {
-                    return Err(format!(
-                        "{context} Normal log-precision prior requires sd > 0, got {sd}"
-                    ));
-                }
-                Ok(())
-            }
-            Self::GammaPrecision { shape, rate } => {
-                if !shape.is_finite() || shape <= 0.0 {
-                    return Err(format!(
-                        "{context} Gamma precision prior requires shape > 0, got {shape}"
-                    ));
-                }
-                if !rate.is_finite() || rate < 0.0 {
-                    return Err(format!(
-                        "{context} Gamma precision prior requires rate >= 0, got {rate}"
-                    ));
-                }
-                Ok(())
-            }
-            Self::PenalizedComplexity { upper, tail_prob } => {
-                if !upper.is_finite() || upper <= 0.0 {
-                    return Err(format!(
-                        "{context} penalized-complexity prior requires upper > 0, got {upper}"
-                    ));
-                }
-                if !tail_prob.is_finite() || tail_prob <= 0.0 || tail_prob >= 1.0 {
-                    return Err(format!(
-                        "{context} penalized-complexity prior requires tail probability in (0, 1), got {tail_prob}"
-                    ));
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 /// Shared default for monotone wiggle/deviation blocks. Formula DSL defaults,
 /// workflow configs, and runtime deviation blocks should all derive from this
 /// type so reproducible presets do not drift across layers.
@@ -174,43 +96,24 @@ impl LinkFunction {
     /// [`Self::name`] that means the same link (SPEC R25: one spelling per
     /// behavior). [`UnknownLinkName`] names the canonical spelling when a
     /// caller writes one of these.
-    const REMOVED_SPELLINGS: [(&'static str, Self); 5] = [
+    const REMOVED_SPELLINGS: [(&'static str, Self); 8] = [
         ("1/mu", Self::Inverse),
         ("1/mu^2", Self::InverseSquared),
         ("inv-squared", Self::InverseSquared),
         ("inv_squared", Self::InverseSquared),
         ("betalogistic", Self::BetaLogistic),
+        ("binomial-logit", Self::Logit),
+        ("binomial-probit", Self::Probit),
+        ("binomial-cloglog", Self::CLogLog),
     ];
 
-    /// The binomial links' family-qualified names (`binomial-probit`), so a
-    /// `--family` value is also a valid `--link` / `link(type=...)` / `link=`.
-    const fn family_qualified_name(self) -> Option<&'static str> {
-        match self {
-            Self::Logit => Some("binomial-logit"),
-            Self::Probit => Some("binomial-probit"),
-            Self::CLogLog => Some("binomial-cloglog"),
-            Self::LogLog
-            | Self::Cauchit
-            | Self::Sas
-            | Self::BetaLogistic
-            | Self::Identity
-            | Self::Log
-            | Self::Sqrt
-            | Self::Inverse
-            | Self::InverseSquared => None,
-        }
-    }
-
-    /// Parse a link name: one of the canonical [`Self::name`]s (or a binomial
-    /// link's family-qualified name), compared case-insensitively. Returns
-    /// `None` for any other spelling; callers report it through
-    /// [`UnknownLinkName`], whose message lists [`Self::ALL`] and names the
-    /// canonical spelling of a removed one.
+    /// Parse a link name: one of the canonical [`Self::name`]s, compared
+    /// case-insensitively. Returns `None` for any other spelling; callers report
+    /// it through [`UnknownLinkName`], whose message lists [`Self::ALL`] and names
+    /// the canonical spelling of a removed one.
     pub fn from_name(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|link| {
-            link.name() == normalized || link.family_qualified_name() == Some(normalized.as_str())
-        })
+        Self::ALL.into_iter().find(|link| link.name() == normalized)
     }
 
     /// The canonical link a refused spelling stands for: a removed alias, or
@@ -632,7 +535,7 @@ pub enum RhoPrior {
         tail_prob: f64,
     },
     /// Coordinate-specific priors for models whose smoothing parameters do
-    /// not share one prior family, such as nested coefficient groups.
+    /// not share one prior family.
     Independent(Vec<RhoPrior>),
 }
 
@@ -1796,6 +1699,14 @@ impl FamilySpecKind {
 }
 
 impl LikelihoodSpec {
+    /// Whether `E[g⁻¹(η)]` over the coefficients' posterior differs from `g⁻¹(E[η])`, so that a
+    /// posterior-mean prediction reads their covariance. An identity link is linear, except in a
+    /// Royston-Parmar model, whose response is a survival probability.
+    pub fn has_curved_mean(&self) -> bool {
+        self.link_function() != LinkFunction::Identity
+            || self.response == ResponseFamily::RoystonParmar
+    }
+
     /// Unchecked constructor: assembles a `(response, link)` cell *without*
     /// validating the legal matrix. Reserved for the in-crate named const
     /// constructors below (`gaussian_identity`, `poisson_log`, `gamma_log`,
@@ -3609,141 +3520,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // CoefficientGroupPrior::validate
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn prior_flat_always_ok() {
-        assert!(CoefficientGroupPrior::Flat.validate("ctx").is_ok());
-    }
-
-    #[test]
-    fn prior_normal_log_precision_valid() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision { mean: 0.0, sd: 1.0 }
-                .validate("ctx")
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn prior_normal_log_precision_infinite_mean_errors() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision {
-                mean: f64::INFINITY,
-                sd: 1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_normal_log_precision_zero_sd_errors() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision { mean: 0.0, sd: 0.0 }
-                .validate("ctx")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_normal_log_precision_negative_sd_errors() {
-        assert!(
-            CoefficientGroupPrior::NormalLogPrecision {
-                mean: 0.0,
-                sd: -1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_gamma_precision_valid() {
-        assert!(
-            CoefficientGroupPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 0.0
-            }
-            .validate("ctx")
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn prior_gamma_precision_zero_shape_errors() {
-        assert!(
-            CoefficientGroupPrior::GammaPrecision {
-                shape: 0.0,
-                rate: 1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_gamma_precision_negative_rate_errors() {
-        assert!(
-            CoefficientGroupPrior::GammaPrecision {
-                shape: 1.0,
-                rate: -0.1
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_valid() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 0.05
-            }
-            .validate("ctx")
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_zero_upper_errors() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 0.0,
-                tail_prob: 0.05
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_tail_prob_zero_errors() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 0.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn prior_penalized_complexity_tail_prob_one_errors() {
-        assert!(
-            CoefficientGroupPrior::PenalizedComplexity {
-                upper: 1.0,
-                tail_prob: 1.0
-            }
-            .validate("ctx")
-            .is_err()
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // LatentCLogLogState::new
     // -----------------------------------------------------------------------
 
@@ -4716,10 +4492,6 @@ mod tests {
                 link.name()
             );
         }
-        // The binomial family names name their link too.
-        assert_eq!(LinkFunction::from_name("binomial-logit"), Some(LinkFunction::Logit));
-        assert_eq!(LinkFunction::from_name("Binomial-CLogLog"), Some(LinkFunction::CLogLog));
-        assert_eq!(LinkFunction::from_name("binomial_probit"), None);
         assert_eq!(LinkFunction::from_name("sqrt"), Some(LinkFunction::Sqrt));
         assert_eq!(LinkFunction::from_name("cube-root"), None);
     }
@@ -4736,6 +4508,9 @@ mod tests {
             ("betalogistic", "beta-logistic"),
             ("inverse_squared", "inverse-squared"),
             ("Beta_Logistic", "beta-logistic"),
+            ("binomial-logit", "logit"),
+            ("binomial-probit", "probit"),
+            ("Binomial-CLogLog", "cloglog"),
         ] {
             assert_eq!(LinkFunction::from_name(raw), None, "{raw} must be refused");
             let message = UnknownLinkName(raw.to_string()).to_string();

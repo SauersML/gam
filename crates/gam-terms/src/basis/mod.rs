@@ -73,9 +73,7 @@ pub use constant_curvature_smooth::{
     realized_constant_curvature_length_scale,
 };
 
-pub(crate) use constant_curvature_smooth::{
-    constant_curvature_center_chart_radius2, constant_curvature_data_chart_radius2,
-};
+pub(crate) use constant_curvature_smooth::constant_curvature_chart_radius2;
 
 pub use measure_jet_predict::{
     MeasureJetExtrapolationSpectrum, measure_jet_ambient_gradient,
@@ -87,8 +85,7 @@ pub use measure_jet_smooth::{
     MeasureJetIdentifiability, MeasureJetRangeBracket, affine_function_nullspace_form,
     build_measure_jet_basis, build_measure_jet_basis_psi_derivatives, measure_jet_affine_head_lift,
     measure_jet_band,
-    measure_jet_energy_form, measure_jet_function_weights, measure_jet_ln_range_window,
-    measure_jet_multiscale_mode,
+    measure_jet_energy_form, measure_jet_ln_range_window, measure_jet_multiscale_mode,
     measure_jet_quadrature_nodes, measure_jet_range_bracket,
     measure_jet_range_feasibility_ceiling, measure_jet_support_curve,
     realized_measure_jet_length_scale,
@@ -148,8 +145,6 @@ mod zz_measure_polar_harmonic_jet_tests;
 #[cfg(test)]
 mod zz_basis_is_capacity_determined_2684_tests;
 
-#[cfg(test)]
-mod zz_aniso_psi_rotation_2760_tests;
 #[cfg(test)]
 mod zz_duchon_axis_psi_2735_tests;
 #[cfg(test)]

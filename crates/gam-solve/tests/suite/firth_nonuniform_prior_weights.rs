@@ -14,7 +14,9 @@
 //! was `+∞` at every ρ for every non-unit weight vector.
 
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
+use gam_solve::estimate::{
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 
@@ -58,18 +60,13 @@ fn firth_opts() -> ExternalOptimOptions {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Logit),
         ),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        max_iter: 300,
-        tol: 1.0e-12,
-        nullspace_dims: vec![0, 0],
-        linear_constraints: None,
-        firth_bias_reduction: Some(true),
-        rho_prior: Default::default(),
+        fit: FitOptions {
+            max_iter: 300,
+            tol: 1.0e-12,
+            nullspace_dims: vec![0, 0],
+            firth_bias_reduction: true,
+            ..FitOptions::default()
+        },
     }
 }
 
@@ -130,7 +127,7 @@ fn firth_cost_and_gradient(
 /// stationarity `tol`, so they may differ only by what that residual moves:
 /// `tol` relative to the criterion's own scale.
 fn assert_same_criterion(label: &str, weighted: (f64, Array1<f64>), dup: (f64, Array1<f64>)) {
-    let tol = firth_opts().tol;
+    let tol = firth_opts().fit.tol;
     let (cost_w, grad_w) = weighted;
     let (cost_d, grad_d) = dup;
     assert!(

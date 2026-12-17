@@ -746,7 +746,6 @@ pub fn blockwise_fit_from_parts(
             smoothing_correction_first_order,
             smoothing_correction_absence,
             penalized_hessian: geometry.penalized_hessian.clone(),
-            reparam_qs: None,
             // A custom family estimates its scale within its own likelihood.
             dispersion: Dispersion::UNIT,
             factorized_standard_errors: None,
@@ -755,7 +754,6 @@ pub fn blockwise_fit_from_parts(
             coefficient_influence: None,
             weighted_gram: Some(likelihood_curvature),
             identified_subspace: None,
-            working_residual: None,
         }),
         fitted_link: FittedLinkState::Standard(None),
         geometry: Some(geometry),

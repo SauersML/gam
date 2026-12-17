@@ -46,14 +46,13 @@
 //! [`joint_jeffreys_term`] (self-limiting, returns the exact zero contribution on
 //! a well-conditioned fit) is the only "apply where needed" mechanism.
 
+use super::reml_outer_engine::DenseCholeskyOperator;
 use faer::Side;
 mod mixed;
 mod scalar_third;
 pub use mixed::JeffreysDirectionFrame;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use ndarray::{Array1, Array2, ArrayView2};
-use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Replace both triangles of a dense square matrix by their arithmetic mean.
 ///
@@ -239,14 +238,8 @@ pub(crate) fn floored_inverse(lam: f64, floor: f64) -> f64 {
 /// The Jeffreys eigenvalue antiderivative `g(λ; floor)` whose derivative is
 /// exactly [`floored_inverse`] — i.e. `d/dλ g = floored_inverse(λ, floor)`.
 ///
-/// This is the SINGLE source of the per-eigenvalue value branches the
-/// `Φ = ½ Σ_i g(λ_i)` accumulation in [`joint_jeffreys_term`] computes inline;
-/// it is factored out so the `½ log|H_id|₊`-style **criterion atom**
-/// (`JeffreysLogdetAtom`) can emit its VALUE (`½ Σ g`) and its frozen
-/// directional DERIVATIVE (`½ Σ floored_inverse(λ) · Ṽ_ii`, the `tr(H_id⁺ Ḣ)`
-/// trace) as projections of one spectrum — value and gradient cannot desync
-/// because `g` and `g' = floored_inverse` are pinned here (the gam#787/#785
-/// value↔gradient-consistency invariant, now structural). The four branches
+/// The value [`gated_spectral_sum`] and its slope [`gated_spectral_rate`] both
+/// read this pair, so they cannot disagree (gam#787, gam#785). The four branches
 /// mirror the documentation on [`floored_inverse`] exactly:
 ///
 ///   * `λ ≥ Λ`:           `g = ln Λ + 1 − Λ/λ`        (TOP saturation);
@@ -492,6 +485,60 @@ pub(crate) fn floored_inverse_floor_third_sensitivity(lam: f64, floor: f64) -> f
             + profile.monomial(3, 3))
             / floor.powi(4)
     }
+}
+
+/// `G · ½ Σ_i g(λ_i; floor)`, the gate-scaled Jeffreys log-volume.
+fn gated_spectral_sum(evals: &Array1<f64>, floor: f64, gate_weight: f64) -> f64 {
+    let sum: f64 = evals
+        .iter()
+        .map(|&lam| jeffreys_antiderivative(lam, floor))
+        .sum();
+    gate_weight * 0.5 * sum
+}
+
+/// The derivative of [`gated_spectral_sum`] at a fixed gate, along a drift
+/// `Ṽ = VᵀḢ_idV` in the eigenbasis and the floor's own rate:
+/// `G · ½ [Σ_i g'(λ_i) Ṽ_ii + Σ_i ∂_floor g(λ_i) · floor_rate]`.
+fn gated_spectral_rate(
+    evals: &Array1<f64>,
+    floor: f64,
+    gate_weight: f64,
+    drift: &Array2<f64>,
+    floor_rate: f64,
+) -> f64 {
+    let mut trace: f64 = evals
+        .iter()
+        .zip(drift.diag())
+        .map(|(&lam, &rate)| floored_inverse(lam, floor) * rate)
+        .sum();
+    if floor_rate != 0.0 {
+        trace += floor_rate
+            * evals
+                .iter()
+                .map(|&lam| jeffreys_antiderivative_floor_sensitivity(lam, floor))
+                .sum::<f64>();
+    }
+    gate_weight * 0.5 * trace
+}
+
+/// `−½ G Σ_ij Ψ_ij (Ṽ_a)_ij (Ṽ_b)_ij`, the divided-difference part of `−∇²Φ`,
+/// with `Ψ` = [`floored_inverse_divided_differences`] of the same spectrum.
+fn divided_difference_curvature(
+    psi: &Array2<f64>,
+    gate_weight: f64,
+    drifts: &[Array2<f64>],
+) -> Array2<f64> {
+    let mut rows = Array2::<f64>::zeros((drifts.len(), psi.len()));
+    let mut weighted = rows.clone();
+    for (axis, drift) in drifts.iter().enumerate() {
+        for (col, (&entry, &psi_ij)) in drift.iter().zip(psi).enumerate() {
+            rows[[axis, col]] = entry;
+            weighted[[axis, col]] = psi_ij * entry;
+        }
+    }
+    let mut curvature = gam_linalg::faer_ndarray::fast_abt(&weighted, &rows);
+    curvature.mapv_inplace(|v| -0.5 * gate_weight * v);
+    curvature
 }
 
 /// Daleckii–Krein divided-difference matrix of the floored signed inverse on
@@ -1120,21 +1167,16 @@ pub fn under_identified_subspace_in_metric(
     }
     let mut metric = g.to_owned();
     symmetrize_contiguous(&mut metric);
-    let chol = metric.cholesky(Side::Lower).map_err(|e| {
+    let metric = DenseCholeskyOperator::from_positive_definite(&metric).map_err(|e| {
         format!(
-            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a gauge metric that is singular does not define which directions are unit-scale"
+            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a \
+             gauge metric that is singular does not define which directions are unit-scale"
         )
     })?;
-    let lower = chol.lower_triangular();
-    // `W = L⁻¹ A L⁻ᵀ`, formed by two triangular solves rather than by inverting.
     let mut symmetric = a.to_owned();
     symmetrize_contiguous(&mut symmetric);
-    let half = solve_lower_triangular(&lower, &symmetric)?;
-    // `.as_standard_layout()` before `.to_owned()`: a transposed view's
-    // `to_owned` keeps the view's order, and `symmetrize_contiguous` below
-    // requires a standard-layout buffer.
-    let half_transposed = half.t().as_standard_layout().to_owned();
-    let mut whitened = solve_lower_triangular(&lower, &half_transposed)?;
+    // `W = L⁻¹ A L⁻ᵀ` for the metric `L Lᵀ`.
+    let mut whitened = metric.projected_dense(&symmetric);
     symmetrize_contiguous(&mut whitened);
     let (eigenvalues, eigenvectors) = whitened.eigh(Side::Lower).map_err(|e| {
         format!("under_identified_subspace_in_metric: whitened eigendecomposition failed: {e}")
@@ -1144,8 +1186,7 @@ pub fn under_identified_subspace_in_metric(
         return Ok(selected);
     }
     // Back to the model's own coordinates: `v = L⁻ᵀ w`.
-    let unwhitened = solve_upper_triangular_transpose(&lower, &selected)?;
-    orthonormalize_columns(&unwhitened)
+    orthonormalize_columns(&metric.inverse_root.dot(&selected))
 }
 
 /// Columns of `eigenvectors` whose eigenvalue is below one observation-equivalent.
@@ -1170,61 +1211,6 @@ fn select_under_identified_columns(
         }
     }
     columns
-}
-
-/// `L⁻¹ B` for a lower-triangular `L`, by forward substitution.
-fn solve_lower_triangular(lower: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, String> {
-    let n = lower.nrows();
-    if b.nrows() != n {
-        return Err(format!(
-            "triangular solve: right-hand side has {} rows, expected {n}",
-            b.nrows()
-        ));
-    }
-    let mut x = b.to_owned();
-    for column in 0..x.ncols() {
-        for row in 0..n {
-            let mut value = x[[row, column]];
-            for k in 0..row {
-                value -= lower[[row, k]] * x[[k, column]];
-            }
-            let pivot = lower[[row, row]];
-            if pivot == 0.0 {
-                return Err("triangular solve: zero pivot in the metric's Cholesky".to_string());
-            }
-            x[[row, column]] = value / pivot;
-        }
-    }
-    Ok(x)
-}
-
-/// `L⁻ᵀ B` for a lower-triangular `L`, by back substitution.
-fn solve_upper_triangular_transpose(
-    lower: &Array2<f64>,
-    b: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let n = lower.nrows();
-    if b.nrows() != n {
-        return Err(format!(
-            "triangular solve: right-hand side has {} rows, expected {n}",
-            b.nrows()
-        ));
-    }
-    let mut x = b.to_owned();
-    for column in 0..x.ncols() {
-        for row in (0..n).rev() {
-            let mut value = x[[row, column]];
-            for k in (row + 1)..n {
-                value -= lower[[k, row]] * x[[k, column]];
-            }
-            let pivot = lower[[row, row]];
-            if pivot == 0.0 {
-                return Err("triangular solve: zero pivot in the metric's Cholesky".to_string());
-            }
-            x[[row, column]] = value / pivot;
-        }
-    }
-    Ok(x)
 }
 
 /// Modified Gram-Schmidt, twice, so the returned columns are orthonormal to
@@ -1630,28 +1616,12 @@ impl JointJeffreysPlan {
     }
 
     /// `Φ = G · ½ Σ_i g(λ_i; floor)` — the gated Jeffreys value this spectrum
-    /// carries, emitted through the same `JeffreysLogdetAtom` projection the
-    /// full value/gradient/curvature term uses, so a value-only evaluation of
-    /// a trial point and the triple at the incumbent cannot disagree.
+    /// carries. The full term reads this same method.
     pub fn value(&self) -> f64 {
         if !self.is_active() {
             return 0.0;
         }
-        super::atoms::CriterionAtom::value(&self.value_atom())
-    }
-
-    fn value_atom(&self) -> super::atoms::JeffreysLogdetAtom {
-        super::atoms::JeffreysLogdetAtom {
-            eigvals: self.evals.clone(),
-            floor: self.floor,
-            gate_weight: self.gate_weight,
-            reduced_drift: HashMap::new(),
-            floor_drift: HashMap::new(),
-            stratum: super::atoms::StratumFingerprint {
-                kept_rank: self.reduced_dim,
-                min_relative_eigengap: 0.0,
-            },
-        }
+        gated_spectral_sum(&self.evals, self.floor, self.gate_weight)
     }
 
     /// The rounding ONE evaluation of [`Self::value`] carries (gam#2718).
@@ -2082,33 +2052,13 @@ impl JointJeffreysPlan {
         let dz = pert_info.dot(&self.z_j);
         let d_red = self.z_j.t().dot(&dz);
         let a_pert = self.evecs.t().dot(&d_red).dot(&self.evecs);
-        let mut reduced_drift: HashMap<usize, Arc<Array2<f64>>> = HashMap::with_capacity(1);
-        reduced_drift.insert(0, Arc::new(a_pert.clone()));
-        let mut floor_drift: HashMap<usize, f64> = HashMap::new();
-        if self.floor_in_relative_regime {
-            floor_drift.insert(
-                0,
-                REDUCED_INFO_RELATIVE_FLOOR * a_pert[[self.idx_max, self.idx_max]],
-            );
-        }
-        // `G·½[Σ d_i Ṽ_ii + floor-response]` via the same atom the value emits.
-        let atom = super::atoms::JeffreysLogdetAtom {
-            eigvals: self.evals.clone(),
-            floor: self.floor,
-            gate_weight: self.gate_weight,
-            reduced_drift,
-            floor_drift,
-            stratum: super::atoms::StratumFingerprint {
-                kept_rank: m,
-                min_relative_eigengap: 0.0,
-            },
+        let floor_rate = if self.floor_in_relative_regime {
+            REDUCED_INFO_RELATIVE_FLOOR * a_pert[[self.idx_max, self.idx_max]]
+        } else {
+            0.0
         };
-        let dir = super::atoms::ThetaDirection {
-            index: Some(0),
-            beta_dot: None,
-            h_dot_total: None,
-        };
-        let gated_spectrum_term = super::atoms::CriterionAtom::frozen_d1(&atom, &dir);
+        let gated_spectrum_term =
+            gated_spectral_rate(&self.evals, self.floor, self.gate_weight, &a_pert, floor_rate);
         // Gate-motion term `(∂_s G)·½ Σ_i g(λ_i)`, with `∂_s G = G'_min·Ṽ_{min,min} + G'_max·Ṽ_{max,max}`.
         let phi_ungated = 0.5
             * self
@@ -2629,9 +2579,6 @@ where
     if !plan.is_active() {
         return Ok(JointJeffreysTerm::flat(0.0, p));
     }
-    // SINGLE-EMISSION (gam#931). The Jeffreys value is the plan's own
-    // projection of its spectrum through `JeffreysLogdetAtom`; the value-only
-    // trial evaluation reads the same method, so no inline branch can drift.
     let phi = plan.value();
     let m = plan.reduced_dim;
     let z_j = plan.z_j;
@@ -2676,8 +2623,8 @@ where
     // conditioning_gate_weight(λ_min(β), λ_max(β))`. Because `λ_min, λ_max` move
     // with β through the inner mode, the β-gradient of `Φ` is
     //   ∂Φ/∂β_k = G·∂U/∂β_k + (∂G/∂β_k)·U,
-    // with `∂G/∂β_k = G'_min·(Ṽ_k)_{min,min} + G'_max·(Ṽ_k)_{max,max}`. The atom's
-    // `frozen_d1` supplies the first (gate-frozen) term; the gate-motion term
+    // with `∂G/∂β_k = G'_min·(Ṽ_k)_{min,min} + G'_max·(Ṽ_k)_{max,max}`.
+    // `gated_spectral_rate` supplies the first (gate-frozen) term; the gate-motion term
     // `(∂G/∂β_k)·U` is added below. Dropping it left the inner joint-Newton
     // certifying stationarity of a DIFFERENT objective than the gate-aware value
     // the outer LAML folds, so β̂ settled off the gated-Φ mode whenever the gate
@@ -2752,83 +2699,46 @@ where
             reduced.len()
         ));
     }
-    let mut reduced_drift: HashMap<usize, Arc<Array2<f64>>> = HashMap::with_capacity(p);
-    let mut floor_drift: HashMap<usize, f64> = HashMap::new();
-    // Per-axis conditioning-gate mode motion `∂G/∂β_k` (see the gate block above).
-    // Empty when the gate is saturated (`∂G = 0`), so a clean/fully-active fit is
-    // byte-unchanged.
-    let mut gate_dot: HashMap<usize, f64> = HashMap::new();
     // Score rounding band (see the doc above): `½·|G|·b · Σ_ij |Ψ_ij|·|(Ṽ_k)_ij|`.
-    let psi_abs = floored_inverse_divided_differences(&evals, floor).mapv(f64::abs);
+    let psi = floored_inverse_divided_differences(&evals, floor);
     let band_scale = 0.5 * gate_weight.abs() * information_rounding_band;
     let mut score_rounding_band = Array1::<f64>::zeros(p);
-    for (k, a_k) in reduced.into_iter().enumerate() {
+    // Ungated Jeffreys log-volume `U = ½ Σ_i g(λ_i; floor)` (the value without the
+    // gate factor), the multiplier on the gate-motion term `(∂G/∂β_k)·U`.
+    let phi_ungated = gated_spectral_sum(&evals, floor, 1.0);
+    for (k, a_k) in reduced.iter().enumerate() {
         score_rounding_band[k] = band_scale
-            * psi_abs
+            * psi
                 .iter()
                 .zip(a_k.iter())
-                .map(|(&psi, &axis)| psi * axis.abs())
+                .map(|(&psi, &axis)| (psi * axis).abs())
                 .sum::<f64>();
-        // FLOOR-RESPONSE term (see the `floor` block above). The atom consumes
-        // `floor_dot` beside `Ṽ_k`, so `dΦ/dβ_k` remains the derivative of its
-        // own `value()`.
-        if let Some(idx_max) = lambda_max_idx {
-            let dlambda_max = a_k[[idx_max, idx_max]]; // v_maxᵀ D_k v_max
-            floor_drift.insert(k, REDUCED_INFO_RELATIVE_FLOOR * dlambda_max);
-        }
+        // FLOOR-RESPONSE term (see the `floor` block above): `v_maxᵀ D_k v_max`
+        // moves the relative floor.
+        let floor_rate = lambda_max_idx.map_or(0.0, |idx_max| {
+            REDUCED_INFO_RELATIVE_FLOOR * a_k[[idx_max, idx_max]]
+        });
+        grad[k] = gated_spectral_rate(&evals, floor, gate_weight, a_k, floor_rate);
         if gate_motion_active {
             // ∂G/∂β_k = G'_min·(Ṽ_k)_{min,min} + G'_max·(Ṽ_k)_{max,max}, the
             // first-order eigenvalue-perturbation motion of the gate arguments.
-            gate_dot.insert(
-                k,
-                gate_grad_min * a_k[[idx_min_gate, idx_min_gate]]
-                    + gate_grad_max * a_k[[idx_max_gate, idx_max_gate]],
-            );
-        }
-        reduced_drift.insert(k, Arc::new(a_k));
-    }
-    let gradient_atom = super::atoms::JeffreysLogdetAtom {
-        eigvals: evals.clone(),
-        floor,
-        gate_weight,
-        reduced_drift,
-        floor_drift,
-        stratum: super::atoms::StratumFingerprint {
-            kept_rank: m,
-            min_relative_eigengap: 0.0,
-        },
-    };
-    // Ungated Jeffreys log-volume `U = ½ Σ_i g(λ_i; floor)` (the value without the
-    // gate factor), the multiplier on the gate-motion term `(∂G/∂β_k)·U`.
-    let phi_ungated = 0.5
-        * evals
-            .iter()
-            .map(|&lam| jeffreys_antiderivative(lam, floor))
-            .sum::<f64>();
-    for k in 0..p {
-        let dir = super::atoms::ThetaDirection {
-            index: Some(k),
-            beta_dot: None,
-            h_dot_total: None,
-        };
-        grad[k] = super::atoms::CriterionAtom::frozen_d1(&gradient_atom, &dir);
-        if let Some(&gate_dot_k) = gate_dot.get(&k) {
-            grad[k] += gate_dot_k * phi_ungated;
+            grad[k] += (gate_grad_min * a_k[[idx_min_gate, idx_min_gate]]
+                + gate_grad_max * a_k[[idx_max_gate, idx_max_gate]])
+                * phi_ungated;
         }
     }
-    // EXACT Jeffreys curvature on the floored spectrum (gam#979), now emitted
-    // by the same atom that emitted `phi` and `grad`. The penalized objective is
-    // `−ℓ + ½βᵀSβ − Φ`, so the Newton system needs `−∇²Φ`. By the
+    // EXACT Jeffreys curvature on the floored spectrum (gam#979). The penalized
+    // objective is `−ℓ + ½βᵀSβ − Φ`, so the Newton system needs `−∇²Φ`. By the
     // Daleckii–Krein formula (first-order eigen-perturbation), with
     // `Ṽ_k = Vᵀ D_k V` and `Ψ` the divided differences of `d = g'`:
     //   ∇²Φ[a,b] = ½ Σ_ij Ψ_ij (Ṽ_a)_ij (Ṽ_b)_ij + ½ tr(K D_ab),
-    // and `JeffreysLogdetAtom::second_order_curvature` keeps everything except
+    // and `divided_difference_curvature` keeps everything except
     // the second-directional-Hessian term `½ tr(K D_ab)` (a genuinely
     // separating direction's `D_ab` carries its vanishing curvature factor, so
     // that remainder is O(1) exactly where the term arms — the trust region owns
     // it). So
     //   H_Φ[a,b] = −½ Σ_ij Ψ_ij (Ṽ_a)_ij (Ṽ_b)_ij,
-    // assembled as one BLAS-3 GEMM over the atom's stored rows. On an unfloored
+    // assembled as one BLAS-3 GEMM over the drifts' rows. On an unfloored
     // PSD spectrum `Ψ_ij = −1/(λ_i λ_j)` and this is the classic PSD log-det
     // Gauss-Newton curvature `½ tr(K D_a K D_b)`.
     //
@@ -2848,7 +2758,7 @@ where
     // the objective and Newton recovers its quadratic rate. It is indefinite
     // exactly where `Φ` is (mixed-sign spectrum); the exact Moré–Sorensen
     // trust-region subproblem handles that rigorously.
-    let hphi = gradient_atom.second_order_curvature(p)?;
+    let hphi = divided_difference_curvature(&psi, gate_weight, &reduced);
     Ok(JointJeffreysTerm {
         value: phi,
         gradient: grad,
@@ -3238,9 +3148,24 @@ pub struct JeffreysHphiDriftBase {
     /// Capped-inverse divided differences on `evals`, tabulated on first use by the
     /// Fréchet rows of the drift derivatives.
     divided_differences: std::sync::OnceLock<mixed::InverseDividedDifferences>,
+    /// Accounts for `a_rows`, `aw_rows` and the divided-difference triples.
+    _reservation: gam_runtime::resource::MemoryReservation,
     /// `aw_rows · a_rowsᵀ`, formed on first use: every drift whose conditioning gate
     /// moves reads it, and an outer Hessian closes `k(k+1)/2` pairs from one base.
     weighted_gram: std::sync::OnceLock<Array2<f64>>,
+}
+
+/// Reserve a drift base's two `p × m²` axis tables and its `m³` divided-difference triples, of
+/// which a floor that moves with the spectrum needs a second table.
+fn reserve_drift_base(
+    p: usize,
+    m: usize,
+    floor_moves: bool,
+) -> Result<gam_runtime::resource::MemoryReservation, String> {
+    let rows = 2 * p + m * (1 + usize::from(floor_moves));
+    gam_runtime::resource::MemoryGovernor::global()
+        .try_reserve_dense_f64_copies(rows, m * m, 1, "Jeffreys curvature drift base")
+        .map_err(|refusal| refusal.to_string())
 }
 
 /// Coefficient-axis information derivatives `{H²[d, e_a]}` rotated once into a
@@ -3871,6 +3796,7 @@ impl JeffreysHphiDriftBase {
                 m * m
             ));
         }
+        let reservation = reserve_drift_base(p, m, plan.floor_in_relative_regime)?;
         let ambient_eigenbasis = plan.ambient_eigenbasis();
         let psi = floored_inverse_divided_differences(&plan.evals, plan.floor);
         let psi_values = psi.as_slice().expect("Jeffreys kernel is contiguous");
@@ -3895,6 +3821,7 @@ impl JeffreysHphiDriftBase {
             a_rows: rows,
             aw_rows,
             divided_differences: std::sync::OnceLock::new(),
+            _reservation: reservation,
             weighted_gram: std::sync::OnceLock::new(),
         }))
     }
@@ -3929,6 +3856,7 @@ impl JeffreysHphiDriftBase {
         let idx_max = plan.idx_max;
         let information_rounding_band = plan.information_rounding_band;
         let assembly_band = plan.assembly_band;
+        let reservation = reserve_drift_base(p, m, floor_in_relative_regime)?;
         let psi = floored_inverse_divided_differences(&evals, floor);
         let ambient_eigenbasis = z_owned.dot(&evecs);
         // The β-FIXED per-axis base: `Ṽ_a = Vᵀ D_a V` and `Ψ ∘ Ṽ_a`, formed from
@@ -3984,6 +3912,7 @@ impl JeffreysHphiDriftBase {
             a_rows,
             aw_rows,
             divided_differences: std::sync::OnceLock::new(),
+            _reservation: reservation,
             weighted_gram: std::sync::OnceLock::new(),
         }))
     }
@@ -4117,6 +4046,52 @@ where
 mod tests {
     use super::*;
     use ndarray::array;
+
+    /// The value's slope is `floored_inverse` on every branch, and the value, its
+    /// rate along a drift, the floor channel and the curvature match hand values.
+    #[test]
+    fn gated_spectral_sum_and_its_derivatives_match_closed_forms() {
+        let floor = 1e-3_f64;
+        // One point inside each C¹ branch, away from the knots.
+        let cap = jeffreys_cap(floor);
+        for lam in [cap * 4.0, (floor + cap) * 0.5, floor * 0.5, -0.7_f64] {
+            let h = 1e-7 * lam.abs().max(1e-3);
+            let fd = (jeffreys_antiderivative(lam + h, floor)
+                - jeffreys_antiderivative(lam - h, floor))
+                / (2.0 * h);
+            let slope = floored_inverse(lam, floor);
+            assert!(
+                (fd - slope).abs() <= 1e-4 * slope.abs().max(1.0),
+                "slope at {lam}: difference {fd}, analytic {slope}"
+            );
+        }
+        // λ = (4, ½), G = ¾: Φ = ⅜(ln 4 + ln ½), and d = (¼, 2) against the
+        // diagonal (1, 3) gives ⅜ · 6.25.
+        let evals = array![4.0_f64, 0.5];
+        let gate = 0.75;
+        let drifts = [
+            array![[1.0, 0.2], [0.2, 3.0]],
+            array![[2.0, 0.5], [0.5, 1.0]],
+        ];
+        let value = gated_spectral_sum(&evals, floor, gate);
+        assert!((value - 0.375 * 2.0_f64.ln()).abs() < 1e-12);
+        let rate = gated_spectral_rate(&evals, floor, gate, &drifts[0], 0.0);
+        assert!((rate - 2.34375).abs() < 1e-12);
+        let psi = floored_inverse_divided_differences(&evals, floor);
+        let curvature = divided_difference_curvature(&psi, gate, &drifts);
+        for (index, want) in [
+            ((0, 0), 13.5384375),
+            ((0, 1), 4.584375),
+            ((1, 0), 4.584375),
+            ((1, 1), 1.6875),
+        ] {
+            assert!((curvature[index] - want).abs() < 1e-12, "{index:?}");
+        }
+        // Below the floor, ∂_floor g at λ = (½, ¼)·floor is (500, 750).
+        let below = array![0.5 * floor, 0.25 * floor];
+        let rate = gated_spectral_rate(&below, floor, gate, &Array2::zeros((2, 2)), 2.0e-4);
+        assert!((rate - 0.375 * 1250.0 * 2.0e-4).abs() < 1e-12);
+    }
 
     // gam#2894: the λ–floor partials of the capped inverse, read only by their finite-difference pin.
 

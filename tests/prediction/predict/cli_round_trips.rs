@@ -141,7 +141,7 @@ fn a_gamma_location_scale_model_keeps_its_mean_and_its_dispersion() {
     let x: Vec<f64> = (0..3000).map(|i| -1.5 + 3.0 * f64::from(i) / 2999.0).collect();
     let y: Vec<f64> = x.iter().map(|&x| rng.gamma(shape(x), mean(x) / shape(x))).collect();
     write_csv(&path("train.csv"), &[("x", &x), ("y", &y)]);
-    let options = ["--predict-noise", "s(x)", "--family", "gamma-log"];
+    let options = ["--predict-noise", "s(x)", "--family", "gamma"];
     cli_fit(&path("train.csv"), "y ~ s(x)", &options, &path("model.json"));
 
     let points = [-1.0, 1.0];
@@ -227,7 +227,7 @@ fn only_the_option_adds_the_columns_of_the_bands() {
                  posterior_mean_lower,posterior_mean_upper";
     let cases: [(&[&str], String); 2] =
         [(&[], means.to_string()), (&["--uncertainty"], format!("{means},{bands}"))];
-    for family in ["gaussian", "poisson-log"] {
+    for family in ["gaussian", "poisson"] {
         cli_fit(&train, "y ~ s(x)", &["--family", family], &model);
         for (options, columns) in &cases {
             cli_predict(&model, &train, options, &out);

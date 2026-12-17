@@ -2,6 +2,7 @@ use crate::parameter_block::ParameterBlockInput;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::basis::ispline_function_penalties;
+use gam_terms::inference::formula_dsl::LinkWiggleFormulaSpec;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,19 @@ pub(crate) struct WiggleBlockConfig {
     pub num_internal_knots: usize,
     pub penalty_order: usize,
     pub double_penalty: bool,
+}
+
+/// The basis a `linkwiggle(...)` request builds. The curvature penalty is the
+/// primary one; `penalty_orders` of the request is passed beside this config.
+impl From<&LinkWiggleFormulaSpec> for WiggleBlockConfig {
+    fn from(spec: &LinkWiggleFormulaSpec) -> Self {
+        Self {
+            degree: spec.degree,
+            num_internal_knots: spec.num_internal_knots,
+            penalty_order: 2,
+            double_penalty: spec.double_penalty,
+        }
+    }
 }
 
 /// Semantic identity of one canonical I-spline penalty block.
@@ -672,14 +686,6 @@ pub fn split_wiggle_penalty_orders(
     Ok((primary_order, extras))
 }
 
-pub(crate) fn select_wiggle_basis_from_seed(
-    seed: ArrayView1<'_, f64>,
-    cfg: &WiggleBlockConfig,
-    penalty_orders: &[usize],
-) -> Result<SelectedWiggleBasis, String> {
-    select_wiggle_basis_from_seed_with_knots(seed, cfg, penalty_orders, WarpKnotEnds::Clamped)
-}
-
 /// Which end condition the warp's knot vector carries.
 ///
 /// A boundary knot of multiplicity `degree + 1` makes the ramp `C^{-1}` there:
@@ -688,29 +694,27 @@ pub(crate) fn select_wiggle_basis_from_seed(
 /// objective through `H` (gam#2695), so a warp the objective differentiates
 /// needs [`WarpKnotEnds::Simple`].
 ///
-/// [`WarpKnotEnds::Clamped`] is not a second opinion about the mathematics — it
-/// is for a basis evaluated at FIXED arguments, where no β moves an evaluation
-/// point across a boundary knot (the marginal-slope score warp, read at the
-/// data's `z`), and for a subsystem whose SAVED-MODEL runtime still
-/// reconstructs its deviation on the clamped convention and has to move to the
-/// ramp definition before its knots can. Doing that half-way would leave a fit
-/// and its replay reading different functions, which is the fault this issue is
-/// about. The marginal-slope link deviation, read at `a + b·z`, is simple-ended;
-/// its runtime evaluates the ramp and its saved models replay frozen span
-/// tables (gam#3011).
+/// [`WarpKnotEnds::Clamped`] is for a basis evaluated at FIXED arguments, where
+/// no β moves an evaluation point across a boundary knot: the marginal-slope
+/// score warp, read at the data's `z`. The marginal-slope link deviation, read
+/// at `a + b·z`, is simple-ended; its runtime evaluates the ramp and its saved
+/// models replay frozen span tables (gam#3011).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WarpKnotEnds {
     Clamped,
     Simple,
 }
 
-pub(crate) fn select_wiggle_basis_from_seed_with_knots(
+/// The warp of a location-scale link, with knots over `seed`, the index of the pilot fit.
+///
+/// The index moves with β, so the end knots are simple: at a clamped end `I'`
+/// jumps, and with it `H` and the `log|H|` of the smoothing criterion.
+pub(crate) fn select_wiggle_basis_from_seed(
     seed: ArrayView1<'_, f64>,
     cfg: &WiggleBlockConfig,
     penalty_orders: &[usize],
-    ends: WarpKnotEnds,
 ) -> Result<SelectedWiggleBasis, String> {
-    let (derivative_orders, degree, knots) = lay_wiggle_knots(seed, cfg, penalty_orders, ends)?;
+    let (derivative_orders, degree, knots) = lay_wiggle_knots(seed, cfg, penalty_orders)?;
     let canonical =
         canonical_wiggle_function_penalties(&knots, degree, &derivative_orders, cfg.double_penalty)?;
     let design = monotone_wiggle_basis_from_knots(seed, &knots, degree)?;
@@ -728,8 +732,7 @@ pub(crate) fn select_centred_warp_from_seed(
     cfg: &WiggleBlockConfig,
     penalty_orders: &[usize],
 ) -> Result<SelectedWiggleBasis, String> {
-    let (derivative_orders, degree, knots) =
-        lay_wiggle_knots(seed, cfg, penalty_orders, WarpKnotEnds::Simple)?;
+    let (derivative_orders, degree, knots) = lay_wiggle_knots(seed, cfg, penalty_orders)?;
     let warp = CentredWarp::new(&knots, degree)?;
     let canonical = warp.penalties(&derivative_orders, cfg.double_penalty)?;
     Ok(SelectedWiggleBasis {
@@ -745,53 +748,26 @@ fn lay_wiggle_knots(
     seed: ArrayView1<'_, f64>,
     cfg: &WiggleBlockConfig,
     penalty_orders: &[usize],
-    ends: WarpKnotEnds,
 ) -> Result<(Vec<usize>, usize, Array1<f64>), String> {
     let (primary_order, extra_orders) =
         split_wiggle_penalty_orders(cfg.penalty_order, penalty_orders)?;
     let mut derivative_orders = Vec::with_capacity(1 + extra_orders.len());
     derivative_orders.push(primary_order);
     derivative_orders.extend(extra_orders);
-    // REALISED DEGREE (gam#2695). A simple-ended warp is one the inner objective
-    // COMPOSES rather than evaluates, so its basis has to be continuous to
+    // REALISED DEGREE (gam#2695). The inner objective COMPOSES the warp rather
+    // than evaluating it, so its basis has to be continuous to
     // `COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER` for that
-    // objective to be C¹ in β. The floor is tied to `Simple` ends and not applied to
-    // `Clamped` ones deliberately: at a boundary knot of multiplicity `degree + 1`
-    // the ramp is `C^{-1}` at EVERY degree, so raising the degree there buys
-    // nothing — a clamped composed warp becomes admissible by moving its ends
-    // first, which is the work `WarpKnotEnds` already names and tracks.
-    let degree = match ends {
-        WarpKnotEnds::Simple => {
-            let minimum = composed_warp_minimum_degree();
-            if cfg.degree < minimum {
-                log::debug!(
-                    "[warp-degree] composed monotone warp requested degree {} and is built at \
-                     {minimum}: the inner objective reads the basis's derivative of order {} \
-                     (H is the order-2 coefficient of the row jet and reaches the basis through \
-                     m1 = 1 + sum betaw_j B'_j, i.e. the tower SHIFTED BY ONE; Phi = 1/2 sum \
-                     g(lambda(Z_J^T H Z_J)) is a term of the objective, and its gradient reads \
-                     the basis's FOURTH derivative), while a degree-d I-spline is only C^(d-1) \
-                     at a simple knot — so degree {} leaves the analytic gradient discontinuous \
-                     across every knot the index crosses (gam#2695)",
-                    cfg.degree,
-                    COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER,
-                    cfg.degree,
-                );
-                minimum
-            } else {
-                cfg.degree
-            }
-        }
-        WarpKnotEnds::Clamped => cfg.degree,
-    };
-    let knots = match ends {
-        WarpKnotEnds::Simple => {
-            monotone_warp_knots_from_seed(seed, degree, cfg.num_internal_knots)?
-        }
-        WarpKnotEnds::Clamped => {
-            gam_terms::basis::initializewiggle_knots_from_seed(seed, degree, cfg.num_internal_knots)?
-        }
-    };
+    // objective to be C¹ in β.
+    let minimum = composed_warp_minimum_degree();
+    let degree = cfg.degree.max(minimum);
+    if cfg.degree < minimum {
+        log::debug!(
+            "[warp-degree] link warp of degree {} is built at {minimum}: below that the \
+             gradient of the fit jumps at every knot the index crosses (gam#2695)",
+            cfg.degree,
+        );
+    }
+    let knots = monotone_warp_knots_from_seed(seed, degree, cfg.num_internal_knots)?;
     Ok((derivative_orders, degree, knots))
 }
 
@@ -1340,13 +1316,8 @@ mod composed_warp_degree_2695_tests {
         let minimum = composed_warp_minimum_degree();
         let seed = seed();
         for requested in 2..=minimum {
-            let selected = select_wiggle_basis_from_seed_with_knots(
-                seed.view(),
-                &cfg(requested),
-                &[2],
-                WarpKnotEnds::Simple,
-            )
-            .expect("composed warp basis");
+            let selected = select_wiggle_basis_from_seed(seed.view(), &cfg(requested), &[2])
+                .expect("composed warp basis");
             assert_eq!(
                 selected.degree,
                 requested.max(minimum),
@@ -1376,31 +1347,38 @@ mod composed_warp_degree_2695_tests {
     fn a_composed_warp_at_or_above_the_floor_is_untouched() {
         let seed = seed();
         for requested in composed_warp_minimum_degree()..=composed_warp_minimum_degree() + 2 {
-            let selected = select_wiggle_basis_from_seed_with_knots(
-                seed.view(),
-                &cfg(requested),
-                &[2],
-                WarpKnotEnds::Simple,
-            )
-            .expect("composed warp basis");
+            let selected = select_wiggle_basis_from_seed(seed.view(), &cfg(requested), &[2])
+                .expect("composed warp basis");
             assert_eq!(selected.degree, requested);
         }
     }
 
-    /// The floor is tied to SIMPLE ends and must not reach the clamped
-    /// subsystems: at a boundary knot of multiplicity `degree + 1` the ramp is
-    /// `C^{-1}` at every degree, so raising the degree there would change those
-    /// fits while fixing nothing. Their route to admissibility is moving their
-    /// ends, which `WarpKnotEnds` already names.
+    /// The index of a row crosses every knot freely, the end knots included, so
+    /// the derivatives that the objective and its gradient read have no jump there.
     #[test]
-    fn a_clamped_warp_keeps_the_degree_it_asked_for() {
-        let seed = seed();
-        let selected =
-            select_wiggle_basis_from_seed_with_knots(seed.view(), &cfg(2), &[2], WarpKnotEnds::Clamped)
-                .expect("clamped wiggle basis");
-        assert_eq!(
-            selected.degree, 2,
-            "the composed-warp floor must not silently re-shape a clamped block"
-        );
+    fn a_link_warp_has_no_corner_at_any_knot() {
+        let selected = select_wiggle_basis_from_seed(seed().view(), &cfg(3), &[2])
+            .expect("link warp basis");
+        for order in 1..=COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER {
+            for &knot in &selected.knots {
+                let jump = |step: f64| {
+                    let sides = monotone_wiggle_basis_with_derivative_order(
+                        ndarray::array![knot - step, knot + step].view(),
+                        &selected.knots,
+                        selected.degree,
+                        order,
+                    )
+                    .expect("warp basis beside a knot");
+                    (&sides.row(1) - &sides.row(0))
+                        .iter()
+                        .fold(0.0_f64, |largest, gap| largest.max(gap.abs()))
+                };
+                let (wide, narrow) = (jump(1e-4), jump(1e-6));
+                assert!(
+                    narrow <= 0.02 * wide + 1e-9,
+                    "derivative {order} jumps at knot {knot}: {narrow:.3e} against {wide:.3e}"
+                );
+            }
+        }
     }
 }

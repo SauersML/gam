@@ -334,12 +334,6 @@
                 name: (*name).to_string(),
                 design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, *p)))),
                 offset: Array1::zeros(n),
-                penalties: Vec::new(),
-                nullspace_dims: Vec::new(),
-                initial_log_lambdas: Array1::zeros(0),
-                initial_beta: None,
-                gauge_priority: 100,
-                jacobian_callback: None,
                 ..ParameterBlockSpec::defaults()
             })
             .collect()

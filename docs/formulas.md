@@ -51,6 +51,10 @@ from the column; see [Families and links](families-and-links.md).
 - `x:z` is an interaction, `x*z` is `x + z + x:z`, `x/z` is `x + x:z`, and
   `(x + z + w)^2` is all main effects and pairs. These work on plain columns, not
   on `s(...)`; use `te` or `s(x, z)` for a smooth interaction.
+- With a factor, `x:g` and `g:h` have one effect per level or combination of levels,
+  shrunk together. No level is the reference, so renaming the levels changes nothing.
+  In `x*g` the slopes are measured from the mean of `x`, so the effects of `g` are the
+  differences there, not at `x = 0`.
 - `0 +` or `- 1` removes the intercept. It has an effect only when no other term
   can represent a constant: `0 + x` is a line through the origin, but `0 + s(x)`
   and `0 + site` are the same models as without the `0`.
@@ -91,7 +95,7 @@ them and name the term.
 | --- | --- |
 | `site`, `factor(site)` | One effect per level. |
 | `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted as a new group. |
-| `s(x, site, bs="re")` | A random slope in `x` per level. Add `group(site)` for the intercepts; when `site` is a number, it is required. |
+| `s(x, site, bs="re")` | A random line in `x` per level: an intercept and a slope, `site` and `site:x` in the summary. When `site` is a number, add `group(site)` to say which of the two is the group. |
 | `s(x, by=site)` | A separate curve per level, with its own smoothness. |
 | `fs(x, site)` | A curve per level, all sharing one smoothness. Good for many small groups. |
 | `s(x) + sz(site, x)` | A common curve, plus each level's deviation from it. |
@@ -145,27 +149,29 @@ Leave it out. The fit starts small and adds basis functions for as long as they
 improve the model. An explicit `k` is a ceiling on flexibility, not the
 flexibility itself: REML decides how much of it to use, so a `k` that is too large
 costs time, not accuracy. A `k` that is too small cannot be repaired by REML.
-`model.basis_check(data)` tests for that:
+`model.summary().basis_checks` tests for that:
 
 ```python
 x = np.sort(rng.uniform(0, 1, 1000))
 wave = pd.DataFrame({"x": x, "y": np.sin(12 * np.pi * x) + rng.normal(0, 0.3, x.size)})
 
 for formula in ["y ~ s(x, k=12)", "y ~ s(x)"]:
-    check = gamfit.fit(wave, formula).basis_check(wave)[0]
+    check = gamfit.fit(wave, formula).summary().basis_checks[0]
     print(f"{formula:16s} edf={check['edf']:.1f} of {check['basis_dim']}, p={check['p_value']:.2g}")
 ```
 
 `te`, `cyclic`, `fs`, `sz` and `sphere` grow by themselves too, as do
-thin-plate and Duchon smooths of up to three variables. These do not: anything
-with an explicit size, `matern`, spline smooths with `by=`, and larger radial
-smooths. Check those, and raise `k` when the p-value is small.
+thin-plate and Duchon smooths of up to three variables. With `by=site`, each level
+gets the size that its own rows need. These do not grow: anything with an explicit
+size, `matern`, and larger radial smooths. Check those, and raise `k` when the
+p-value is small.
 
 ### Shape constraints {#shape-constrained-smooths}
 
 `shape=` takes `monotone_increasing`, `monotone_decreasing`, `convex`, `concave`,
 or a list such as `[monotone_increasing, concave]`. The constraint holds
-everywhere on the range of the data, not only at the data points.
+everywhere on the range of the data, not only at the data points. Where the true
+curve is flat, the intervals of a constrained smooth cover less than they state.
 
 ```python
 dose = rng.uniform(0, 1, 300)
@@ -214,6 +220,7 @@ and its slope meet at 0 and 24. `origin=` moves the start. See
 | `sphere(lat, lon)` | Points on a globe. Degrees unless `radians=true`. | `k`, `method=harmonic` |
 | `curv(x, y)` | Estimating whether a space is curved. | `kappa` |
 | `mjs(x, y, z)` | Data that lie near a curve or sheet in a larger space. | `length_scale` |
+| `pca(x1, x2, x3, basis=[[0.6, 0], [0.8, 0], [0, 1]])` | A linear effect of a few known projections, such as principal components. `basis` has a row per variable and a column per projection. | `centered` |
 
 - **Length scale.** `matern` learns its length scale. A number, such as
   `length_scale=0.5`, fixes it.
@@ -239,7 +246,7 @@ size of the learned correction to the link.
 
 ## Survival terms
 
-`timewiggle(internal_knots=8)` lets the baseline hazard of a location-scale or
-marginal-slope model depart from a Weibull or Gompertz shape, and
+`timewiggle(internal_knots=8)` lets the baseline hazard of a marginal-slope
+model depart from a Weibull or Gompertz shape, and
 `survmodel(distribution=logistic)` sets the residual distribution of a
 location-scale model. See [Survival models](survival.md).
