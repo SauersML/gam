@@ -2655,16 +2655,26 @@ fn log_concave_link_posterior_variance(
     second - first * first
 }
 
-/// [`LinkGapJet`] of `Φ` about `mu`, taking the difference on whichever tail
-/// keeps both probabilities away from `1` so it retains full relative
-/// precision; `Φ′ = φ` and `φ′/φ = −x`.
+/// [`LinkGapJet`] of `Φ` about `mu`; `Φ′ = φ` and `φ′/φ = −x`.
+///
+/// The difference of two probabilities is taken on whichever tail keeps both away from `1`. Close
+/// arguments would leave it nothing but rounding, of either sign. There it is `φ(m)|u|` times the
+/// mean of `φ(m + v)/φ(m) = Σ (−1)ⁿ Heₙ(m) vⁿ/n!` over `|v| ≤ h`, with `m` the midpoint and
+/// `h = |u|/2`. Up to `h(1 + |m|) = 1/20` the first term left out is `105·h⁸/9! ≈ 1e-14` at most, and
+/// beyond it the difference has lost no more than two digits.
 #[inline]
 fn probit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
     use gam_math::probability::{normal_cdf, normal_logcdf};
+    let log_density = |x: f64| -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln();
     let x = mu + u;
+    let (middle, half) = (mu + 0.5 * u, 0.5 * u.abs());
     let (lo, hi) = if x < mu { (x, mu) } else { (mu, x) };
-    let log_gap = if !(hi > lo) {
-        f64::NEG_INFINITY
+    let log_gap = if half * (1.0 + middle.abs()) <= 0.05 {
+        let (m2, h2) = (middle * middle, half * half);
+        let sixth = ((m2 - 15.0) * m2 + 45.0) * m2 - 15.0;
+        let fourth = (m2 - 6.0) * m2 + 3.0;
+        let bend = h2 * ((m2 - 1.0) / 6.0 + h2 * (fourth / 120.0 + h2 * sixth / 5040.0));
+        log_density(middle) + u.abs().ln() + bend.ln_1p()
     } else if hi <= 0.0 {
         let l_hi = normal_logcdf(hi);
         l_hi + (-(normal_logcdf(lo) - l_hi).exp_m1()).ln()
@@ -2674,7 +2684,7 @@ fn probit_gap_jet(mu: f64, u: f64) -> LinkGapJet {
     } else {
         (-(normal_cdf(lo) + normal_cdf(-hi))).ln_1p()
     };
-    let log_rate = -0.5 * x * x - 0.5 * (2.0 * std::f64::consts::PI).ln() - log_gap;
+    let log_rate = log_density(x) - log_gap;
     (log_gap, log_rate, -u.signum() * x - log_rate.exp())
 }
 
@@ -2904,16 +2914,46 @@ mod tests {
         let (_, var) = probit_posterior_meanvariance(mu, sigma);
         let density = (-0.5 * mu * mu).exp() / (2.0 * std::f64::consts::PI).sqrt();
         assert_relative_eq!(var, (density * sigma).powi(2), max_relative = 1e-8);
-        // At `σ = 1e-6` the difference `p(x) − p(μ)` holds ten digits, and the rule may
-        // not wait for more.
         for mu in [-20.0_f64, -3.0, 0.7, 3.0, 12.0] {
             let slope = gam_math::probability::normal_pdf(mu);
             let (_, var) = probit_posterior_meanvariance(mu, 1e-6);
             assert_relative_eq!(var, (slope * 1e-6).powi(2), max_relative = 1e-8);
         }
+        // Every node of a lobe near its centre is a difference of two probabilities that agree in
+        // most digits. The first pair is a row of a fitted model whose variance was not a number.
+        let mut rows = vec![(-0.19616430924185363, 0.010214282087708516)];
+        for centre in -400..=400 {
+            rows.extend([1e-9, 1e-4, 0.01].map(|sigma| (f64::from(centre) / 97.0, sigma)));
+        }
+        for (mu, sigma) in rows {
+            let s2 = sigma * sigma;
+            let slope = gam_math::probability::normal_pdf(mu);
+            let expected = slope * slope * s2 * (1.0 + s2 * (1.5 * mu * mu - 1.0));
+            let (_, var) = probit_posterior_meanvariance(mu, sigma);
+            let left_out = 40.0 * (s2 * (1.0 + mu * mu)).powi(2);
+            assert_relative_eq!(var, expected, max_relative = 1e-8 + left_out);
+        }
         // Degenerate σ is a point mass.
         assert_eq!(logit_posterior_meanvariance(0.7, 0.0).expect("logit moments").1, 0.0);
         assert_eq!(probit_posterior_meanvariance(0.7, 0.0).1, 0.0);
+    }
+
+    /// The series of close arguments and the difference of two probabilities are one function.
+    #[test]
+    fn a_probit_gap_is_the_same_on_both_sides_of_its_join() {
+        for centre in -60..=60 {
+            let middle = f64::from(centre) / 7.0;
+            let join = 0.1 / (1.0 + middle.abs());
+            for side in [-1.0, 1.0] {
+                let [below, above] = [1.0 - 1e-9, 1.0 + 1e-9].map(|share| {
+                    let u = side * share * join;
+                    let (log_gap, log_rate, _) = probit_gap_jet(middle - 0.5 * u, u);
+                    (log_gap, log_rate)
+                });
+                assert!((below.0 - above.0).abs() < 1e-8, "{middle}: {below:?} {above:?}");
+                assert!((below.1 - above.1).abs() < 1e-8, "{middle}: {below:?} {above:?}");
+            }
+        }
     }
 
     /// `E[σ(η)]` is an average of values in `[0, 1]`; the reported mean may
