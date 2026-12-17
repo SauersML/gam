@@ -1546,7 +1546,7 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
 /// a row of weight zero carries no observation, and the criterion does not count it
 /// (`RemlState::positive_weight_observation_count`). `M_p = p − rank(Σ_k S_k)` takes the JOINT
 /// structural rank the penalty pseudo-logdet reports
-/// (`structural_rank_from_canonical_penalties`, every `λ_k > 0`); the sum of the per-penalty
+/// (`balanced_penalty_structural_rank`, every `λ_k > 0`); the sum of the per-penalty
 /// ranks over-counts where their ranges overlap.
 pub(super) fn criterion_residual_dof(
     weights: ArrayView1<'_, f64>,
