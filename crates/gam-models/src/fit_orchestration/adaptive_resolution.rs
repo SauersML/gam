@@ -416,12 +416,26 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
 /// basis two steps up while the one between carries none of it.
 const SIZES_LOOKED_AHEAD: usize = 2;
 
+/// Whether the `scores` of a smooth's sizes so far, from its first one up, leave a reason to score
+/// the next. A gain that the fit may give up ([`LOSS_PER_DEGREE_OF_FREEDOM`]) is none, because a
+/// score takes up to eight times as long as that of the size before it.
+fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore]) -> bool {
+    let mut better = 0;
+    for (size, score) in scores.iter().enumerate() {
+        let last = &scores[better];
+        if score.value < last.value - LOSS_PER_DEGREE_OF_FREEDOM * last.edf {
+            better = size;
+        }
+    }
+    scores.len() <= better + SIZES_LOOKED_AHEAD
+}
+
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
 /// model. An open B-spline has every size up to `limit` scored
 /// ([`gam_terms::smooth::needed_internal_knots`]). For any other smooth with one shape penalty
-/// `larger` gives the next size, until [`SIZES_LOOKED_AHEAD`] in a row are no better than the best
-/// one before them. Only sizes better than all smaller ones are choices. `None` for a smooth that
-/// has no score.
+/// `larger` gives the next size for as long as the scores ask for one
+/// ([`asks_for_a_larger_size`]). Only sizes better than all smaller ones are choices. `None` for a
+/// smooth that has no score.
 fn needed_sizes(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
@@ -442,26 +456,24 @@ fn needed_sizes(
     };
     let mut scored: Vec<(AdaptiveResolution, gam_terms::smooth::SmoothScore)> = Vec::new();
     let mut next = Some(current).filter(|size| size.scalar().is_some());
-    let mut no_better = 0;
-    while let Some(size) = next.filter(|_| no_better < SIZES_LOOKED_AHEAD) {
+    let mut scores = Vec::new();
+    while let Some(size) = next.filter(|_| asks_for_a_larger_size(&scores)) {
         let score = match alone(&size) {
             Some(design) => gam_terms::smooth::smooth_score(&design, working)?,
             None => None,
         };
         let Some(score) = score else {
             // Nothing is known of the next size yet, so a refit has to say.
-            if scored.len() == 1 && no_better == 0 {
+            if scores.len() == 1 {
                 scored.clear();
             }
             break;
         };
+        scores.push(score);
         next = if score.met { None } else { larger(&size) };
         let best = scored.last().map(|(_, best)| best.value - score.resolution);
         if best.is_none_or(|best| score.value < best) {
             scored.push((size, score));
-            no_better = 0;
-        } else {
-            no_better += 1;
         }
     }
     let Some((needed, edf)) = scored.last().map(|(_, last)| (last.value, scored[0].1.edf)) else {
@@ -1101,6 +1113,44 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(grown(&vec![sizes(&[0.24, 0.0]); 20]), 16);
         let one_signal = [sizes(&[0.3, 0.0]), sizes(&[9.0, 0.5, 0.0]), sizes(&[0.0])];
         assert_eq!(sizes_within(&one_signal, 1.0), [0, 1, 0]);
+    }
+
+    /// The scores that two smooths on a sphere had for 16, 32, 64, … functions, with their degrees
+    /// of freedom. The first gains less at each size than its fit may give up, and used to be
+    /// scored up to 2,048 functions. The second hides its wave from 32 functions.
+    #[test]
+    fn gains_that_a_fit_may_give_up_end_the_scores() {
+        let looked_at = |scores: &[(f64, f64)]| {
+            let score = |&(value, edf): &(f64, f64)| gam_terms::smooth::SmoothScore {
+                value,
+                edf,
+                resolution: 0.5 / 3000.0,
+                log_strength: 0.0,
+                met: false,
+            };
+            let scores: Vec<_> = scores.iter().map(score).collect();
+            (0..scores.len()).take_while(|&size| asks_for_a_larger_size(&scores[..size])).count()
+        };
+        let slow = [
+            (-558.3813, 4.0),
+            (-558.4908, 7.08),
+            (-558.5218, 7.72),
+            (-558.5454, 8.11),
+            (-558.5480, 8.28),
+            (-558.5512, 8.42),
+        ];
+        assert_eq!(looked_at(&slow), 4);
+        let hidden = [
+            (203.4738, 4.0),
+            (203.4738, 4.0),
+            (-311.0815, 62.9),
+            (-397.7944, 107.26),
+            (-398.9853, 156.38),
+            (-396.6418, 196.43),
+            (-395.7342, 226.73),
+            (-395.0, 240.0),
+        ];
+        assert_eq!(looked_at(&hidden), 7);
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
