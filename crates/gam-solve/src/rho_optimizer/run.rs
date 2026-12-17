@@ -669,9 +669,6 @@ impl OuterProblem {
         })
     }
 
-        self
-    }
-
     pub fn with_problem_size(mut self, n_obs: usize, p_coefficients: usize) -> Self {
         self.problem_size.n_obs = Some(n_obs);
         self.problem_size.p_coefficients = Some(p_coefficients);

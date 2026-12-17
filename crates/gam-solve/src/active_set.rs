@@ -284,23 +284,6 @@ pub(crate) fn null_space_of_rows(rows: &Array2<f64>) -> Option<(usize, Array2<f6
     Some((rank, null_space_complement(&vt, rank)?))
 }
 
-/// Orthonormal basis of the directions the rows active at `beta` leave free, or `None`
-/// where no row binds. A face that cannot be resolved is an error: read as `None` it
-/// would score a constrained fit as a free one.
-pub(crate) fn free_basis_of_active_rows(
-    beta: &Array1<f64>,
-    constraints: &LinearInequalityConstraints,
-) -> Result<Option<Array2<f64>>, EstimationError> {
-    let face = active_face(beta, constraints).ok_or_else(|| {
-        EstimationError::LayoutError(format!(
-            "{} constrained coefficients at a {}-coefficient mode",
-            constraints.a.ncols(),
-            beta.len()
-        ))
-    })?;
-    free_basis_of_rows(&face.a_active)
-}
-
 /// Orthonormal basis of the directions that `rows`, each of norm one, leave free, or `None`
 /// without a row.
 pub(crate) fn free_basis_of_rows(

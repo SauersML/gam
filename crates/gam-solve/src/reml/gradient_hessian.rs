@@ -1330,8 +1330,6 @@ impl<'a> RemlState<'a> {
                 .is_some_and(|lin| lin.a.nrows() > 0)
     }
 
-    }
-
     pub(super) fn enforce_constraint_kkt(&self, pr: &PirlsResult) -> Result<(), EstimationError> {
         let Some(kkt) = pr.constraint_kkt.as_ref() else {
             return Ok(());
@@ -1786,8 +1784,6 @@ impl<'a> RemlState<'a> {
             .write()
             .expect("warm-start rho lock poisoned")
             .replace(rho.to_owned());
-    }
-
     }
 
     pub(crate) fn setwarm_start_original_beta(&self, beta_original: Option<ArrayView1<'_, f64>>) {

@@ -297,12 +297,7 @@ fn drift_corrections(
     let (n, p) = (solution.n_observations, solution.hessian_op.dim());
     let corrections = if deriv.has_batched_hessian_derivative_corrections() {
         // One pass over the rows serves every direction and fills the pool by itself.
-        let scope = gam_runtime::process_monitor::track_scope(format!(
-            "reml_laml drift corrections: {total} directions, n={n} p={p}"
-        ));
-        let corrections = deriv.hessian_derivative_corrections_result(mode_responses);
-        drop(scope);
-        corrections?
+        deriv.hessian_derivative_corrections_result(mode_responses)?
     } else if n.saturating_mul(p).saturating_mul(total) <= 64_000_000 {
         mode_responses
             .par_iter()

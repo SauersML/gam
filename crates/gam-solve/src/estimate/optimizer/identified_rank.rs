@@ -12,6 +12,22 @@ use crate::model_types::{
 };
 use gam_linalg::matrix::SymmetricMatrix;
 
+/// Whether an inequality constraint holds the mode of `solve`.
+fn a_constraint_binds(solve: &PirlsResult) -> Result<bool, EstimationError> {
+    let Some(rows) = solve.linear_constraints_transformed.as_ref() else {
+        return Ok(false);
+    };
+    let mode = solve.beta_transformed.as_ref();
+    let face = crate::active_set::active_face(mode, rows).ok_or_else(|| {
+        EstimationError::LayoutError(format!(
+            "{} constrained coefficients at a {}-coefficient mode",
+            rows.a.ncols(),
+            mode.len()
+        ))
+    })?;
+    Ok(!face.active_idx.is_empty())
+}
+
 /// The identified subspace of the accepted Hessian, and whether its rank is
 /// constant over the outer certificate's Newton step (#2901).
 ///
@@ -78,7 +94,7 @@ pub(super) fn identified_subspace(
         Some(RankConstancyNotEvaluated::NoSmoothingParameters)
     } else if fit.outer.rho.len() > fit.rho.len() {
         Some(RankConstancyNotEvaluated::LinkCoordinates)
-    } else if state.active_constraint_free_basis(priced)?.is_some() {
+    } else if a_constraint_binds(priced)? {
         Some(RankConstancyNotEvaluated::ActiveConstraintFace)
     } else if priced.finalweights.len() != rows
         || (priced.solve_c_nontrivial && priced.solve_c_array.len() != rows)
