@@ -198,15 +198,25 @@ impl<'a> DrawReplay<'a> {
 
     /// The draws of the table's rows `rows`.
     fn rows(&mut self, rows: Range<usize>) -> Result<PosteriorDrawMatrices, String> {
+        let failed = |error: String| format!("posterior prediction failed: {error}");
         let shape = (self.draws.nrows(), rows.len());
-        let mut eta = Array2::<f64>::zeros(shape);
         let mut mean = Array2::<f64>::zeros(shape);
-        let inputs = &self.inputs;
-        // A transformation-normal input is the predicted law itself, so it is built per draw.
-        let shared = match self.replicas[0].predict_model_class() {
-            PredictModelClass::TransformationNormal => None,
-            _ => Some(inputs.of(rows.clone())?),
-        };
+        // The input of a transformation-normal prediction is the predicted law itself. The draws
+        // share the covariate rows it is computed from.
+        if self.replicas[0].predict_model_class() == PredictModelClass::TransformationNormal {
+            let law = self.inputs.transformation_normal_mean(rows)?;
+            mean.axis_iter_mut(Axis(0))
+                .into_par_iter()
+                .zip(self.draws.axis_iter(Axis(0)))
+                .try_for_each(|(mut mean, draw)| {
+                    mean.assign(&law.at(&draw.to_owned())?);
+                    Ok::<(), String>(())
+                })
+                .map_err(failed)?;
+            return Ok(PosteriorDrawMatrices { eta: mean.clone(), mean });
+        }
+        let mut eta = Array2::<f64>::zeros(shape);
+        let input = self.inputs.of(rows)?;
         let share = self.draws.nrows().div_ceil(self.replicas.len());
         self.replicas
             .par_iter_mut()
@@ -222,25 +232,16 @@ impl<'a> DrawReplay<'a> {
                     if let Some(fit) = replica.fit_result.as_mut() {
                         set_coefficients(fit, draw);
                     }
-                    match &shared {
-                        Some(input) => {
-                            let prediction = replica
-                                .predictor()?
-                                .predict_plugin_response(input)
-                                .map_err(|error| error.to_string())?;
-                            eta.assign(&prediction.eta);
-                            mean.assign(&prediction.mean);
-                        }
-                        None => {
-                            let law = inputs.transformation_normal_law(replica, rows.clone())?;
-                            eta.assign(&law.conditional_mean);
-                            mean.assign(&law.conditional_mean);
-                        }
-                    }
+                    let prediction = replica
+                        .predictor()?
+                        .predict_plugin_response(&input)
+                        .map_err(|error| error.to_string())?;
+                    eta.assign(&prediction.eta);
+                    mean.assign(&prediction.mean);
                 }
                 Ok::<(), String>(())
             })
-            .map_err(|error| format!("posterior prediction failed: {error}"))?;
+            .map_err(failed)?;
         Ok(PosteriorDrawMatrices { eta, mean })
     }
 }

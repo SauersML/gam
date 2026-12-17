@@ -92,6 +92,20 @@ fn coordinates(covariate_rows: &Array2<f64>, coefficients: &ArrayView2<'_, f64>)
     alpha
 }
 
+/// The matrix `A` (`p_resp × p_cov`) in a model's coefficient vector.
+fn coefficient_matrix(
+    beta: &Array1<f64>,
+    p_resp: usize,
+    p_cov: usize,
+) -> Result<ArrayView2<'_, f64>, PredictInputError> {
+    beta.view().into_shape_with_order((p_resp, p_cov)).map_err(|_| {
+        mismatch(format!(
+            "{} coefficients for {p_resp} response and {p_cov} covariate columns",
+            beta.len()
+        ))
+    })
+}
+
 /// The response bases at a set of responses.
 struct ResponseRows {
     y: Array1<f64>,
@@ -120,17 +134,8 @@ impl<'a> CtnRows<'a> {
         let fit = model.unified().ok_or_else(|| missing("fit"))?;
         fit.require_posterior_mean("transformation-normal prediction")
             .map_err(invalid)?;
-        let beta = &fit.blocks[0].beta;
-        let (p_resp, p_cov) = (chart.p_resp(), design.design.ncols());
-        let coefficients = beta
-            .view()
-            .into_shape_with_order((p_resp, p_cov))
-            .map_err(|_| {
-                mismatch(format!(
-                    "{} coefficients for {p_resp} response and {p_cov} covariate columns",
-                    beta.len()
-                ))
-            })?;
+        let coefficients =
+            coefficient_matrix(&fit.blocks[0].beta, chart.p_resp(), design.design.ncols())?;
         let offset = offset.slice(s![rows.clone()]);
         let covariate_rows = design.design.try_row_chunk(rows).map_err(invalid)?;
         Ok(Self {
@@ -466,6 +471,43 @@ pub fn build_transformation_normal_quantile_grid(
         table,
         conditional_mean,
     })
+}
+
+/// The plug-in conditional mean `E[Y|x_i]` of fixed rows as a function of the model's
+/// coefficients, for one posterior draw after another.
+pub struct TransformationNormalMean<'a> {
+    chart: &'a CtnResponseChart,
+    covariate_rows: Array2<f64>,
+    offset: Array1<f64>,
+}
+
+impl<'a> TransformationNormalMean<'a> {
+    pub fn new(
+        model: &'a FittedModel,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+        training_headers: Option<&Vec<String>>,
+        offset: &Array1<f64>,
+    ) -> Result<Self, String> {
+        require_transformation_normal(model)?;
+        let design = prediction_design(model, data, col_map, training_headers)?;
+        let offset = design
+            .compose_offset(offset.view(), "transformation-normal posterior draws")
+            .map_err(invalid)?;
+        Ok(Self {
+            chart: response_chart(model)?,
+            covariate_rows: design.design.try_row_chunk(0..offset.len()).map_err(invalid)?,
+            offset,
+        })
+    }
+
+    pub fn at(&self, coefficients: &Array1<f64>) -> Result<Array1<f64>, String> {
+        let matrix =
+            coefficient_matrix(coefficients, self.chart.p_resp(), self.covariate_rows.ncols())?;
+        let alpha = coordinates(&self.covariate_rows, &matrix);
+        let table = CtnTransformTable::new(self.chart, &alpha, self.offset.view())?;
+        Ok(conditional_mean(&table.predictive_quadrature())?)
+    }
 }
 
 /// The latent score `Φ⁻¹(F(y_i | x_i))` of labelled rows, which a marginal-slope

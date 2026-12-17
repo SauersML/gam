@@ -17,7 +17,7 @@ use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::inference::predict_input::{
-    TransformationNormalQuantileGrid, build_predict_input_for_model,
+    TransformationNormalMean, TransformationNormalQuantileGrid, build_predict_input_for_model,
     build_transformation_normal_quantile_grid,
 };
 use gam_models::survival::construction::SurvivalLikelihoodMode;
@@ -371,15 +371,24 @@ impl<'a> RowInputs<'a> {
         )
     }
 
-    /// The response law of a transformation-normal model at `rows`, under the coefficients of
-    /// `model`: this one, or a posterior draw of it.
-    pub(crate) fn transformation_normal_law(
-        &self,
-        model: &FittedModel,
-        rows: Range<usize>,
-    ) -> Result<TransformationNormalQuantileGrid, String> {
+    /// The response law of a transformation-normal model at every row.
+    pub(crate) fn transformation_normal_law(&self) -> Result<TransformationNormalQuantileGrid, String> {
         build_transformation_normal_quantile_grid(
-            model,
+            self.model,
+            self.table.values.view(),
+            self.col_map,
+            self.model.training_headers.as_ref(),
+            &self.offset,
+        )
+    }
+
+    /// The conditional mean of a transformation-normal model at `rows` for any coefficients.
+    pub(crate) fn transformation_normal_mean(
+        &self,
+        rows: Range<usize>,
+    ) -> Result<TransformationNormalMean<'a>, String> {
+        TransformationNormalMean::new(
+            self.model,
             self.table.values.slice(s![rows.clone(), ..]),
             self.col_map,
             self.model.training_headers.as_ref(),
