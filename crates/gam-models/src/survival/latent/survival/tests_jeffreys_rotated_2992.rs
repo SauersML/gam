@@ -18,6 +18,7 @@ use ndarray::{Array1, Array2, array, s};
 
 fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamily {
     LatentSurvivalFamily {
+        entry_at_origin: Array1::from_elem(n, false),
         event_target: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1u8 } else { 0u8 })),
         weights: Array1::from_iter((0..n).map(|i| 0.55 + 0.03 * ((i % 7) as f64))),
         latent_sd_fixed: if estimate_sigma { None } else { Some(0.42) },
