@@ -190,6 +190,7 @@ fn objective_band_is_formed_from_the_evaluations_own_evidence_3018() {
         quadrature: None,
         inner_factor: Some(InnerFactorCondition {
             logdet_forward_error: 4.0e-12,
+            penalty_forward_error: 0.0,
         }),
         ..with_criterion.clone()
     };

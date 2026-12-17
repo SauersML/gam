@@ -626,11 +626,14 @@ pub enum InnerResidualSource {
     NormalEquations,
 }
 
-/// The inner Hessian factor behind an evaluation's `log|H_β|` (#2954): the
-/// first-order forward error its own backward error carries into `log|H_β|`.
+/// The factors behind an evaluation's two log-determinants (#2954): the first-order
+/// forward error each one's own backward error carries into its log-determinant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InnerFactorCondition {
+    /// Of the inner Hessian's `log|H_β|`.
     pub logdet_forward_error: f64,
+    /// Of the penalty's `log|S_λ|₊`.
+    pub penalty_forward_error: f64,
 }
 
 thread_local! {
