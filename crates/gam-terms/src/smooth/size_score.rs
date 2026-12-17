@@ -127,7 +127,9 @@ pub struct SmoothScore {
 /// unpenalized functions is left out, as it is for a B-spline.
 ///
 /// `None` for a smooth with several penalties on its shape, whose strengths one search does not
-/// find, and where the rows and the penalty leave a direction open.
+/// find, and where the rows and the penalty leave a direction open. A ridge on more than the
+/// unpenalized functions is a penalty on the shape too: that of a harmonic sphere holds every
+/// coefficient.
 pub fn smooth_score(
     design: &TermCollectionDesign,
     data: &WorkingData<'_>,
@@ -175,12 +177,17 @@ impl SpectralModel {
     ) -> Result<Option<(Self, f64)>, BasisError> {
         let ridge = |source: &PenaltySource| matches!(source, PenaltySource::DoublePenaltyNullspace);
         let blocks = design.penalties.iter().zip(&design.penaltyinfo);
-        let shape: Vec<_> = blocks.filter(|(_, info)| !ridge(&info.penalty.source)).collect();
+        let (ridges, shape): (Vec<_>, Vec<_>) =
+            blocks.partition(|(_, info)| ridge(&info.penalty.source));
         let [(penalty, info)] = shape[..] else {
             return Ok(None);
         };
         let size = design.design.ncols();
+        // The constant is one of them, and no ridge holds it.
         let lines = size - info.penalty.effective_rank;
+        if ridges.iter().any(|(_, ridge)| ridge.penalty.effective_rank >= lines) {
+            return Ok(None);
+        }
         let weights = data.weights.to_owned();
         let mean = weights.dot(&data.response) / weights.sum();
         let centered = data.response.mapv(|y| y - mean);

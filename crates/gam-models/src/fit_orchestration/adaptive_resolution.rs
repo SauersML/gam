@@ -1176,6 +1176,26 @@ mod adaptive_spatial_resolution_tests {
         assert!((edf - banded.edf).abs() < 0.05, "{edf} against {}", banded.edf);
     }
 
+    /// The ridge of a harmonic sphere holds every coefficient, so it shapes the curve. The score
+    /// leaves ridges out and would miss waves the fit finds, so there is none.
+    #[test]
+    fn a_ridge_on_every_coefficient_leaves_no_score() {
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        let slow = |x: f64, _: f64| 0.5 * (std::f64::consts::TAU * x).sin();
+        for (method, scored) in [("harmonic", false), ("sobolev", true)] {
+            let formula = format!("y ~ sphere(x, z, method={method})");
+            let (data, outcome) = fitted(&formula, None, noise, slow);
+            let fit = standard_result(&outcome).expect("a standard fit");
+            let (response, _) = partial_response(fit, 0).expect("a working response");
+            let working = working_data(fit, &response).expect("working data");
+            let basis = fit.adaptive_bases[0].as_ref().expect("a default size");
+            let size = gam_terms::smooth::adaptive_resolution_of(basis).expect("a size");
+            let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
+            let score = gam_terms::smooth::smooth_score(&design, &working).expect("finite rows");
+            assert_eq!(score.is_some(), scored, "{method}: {score:?}");
+        }
+    }
+
     /// Smooths whose rows are not banded get their size the same way: a wave their first basis
     /// follows asks for no refit, and a faster one for the size that carries it at once.
     #[test]
