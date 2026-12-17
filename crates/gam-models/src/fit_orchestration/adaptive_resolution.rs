@@ -346,7 +346,8 @@ fn partial_response(result: &StandardFitResult, term: usize) -> Option<(Array1<f
 ///
 /// An estimated one still holds the signal that this basis is too small for, so every size
 /// profiles its own. The weights' own estimate is a constant factor. Counts often vary more than
-/// a Poisson law says. Held at one, larger sizes would follow that excess as if it were the curve.
+/// their law says, up to once for each trial. Held at one, larger sizes would follow that excess
+/// as if it were the curve.
 fn working_scale(result: &StandardFitResult) -> gam_terms::smooth::Scale {
     if result.fit.likelihood_scale.wald_scale_is_estimated() {
         gam_terms::smooth::Scale::PROFILED
@@ -995,7 +996,7 @@ mod adaptive_spatial_resolution_tests {
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, chain_proposal, complete_fit, criterion_bounds, fit_once,
         growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
-        smooth_alone, standard_result, working_data,
+        smooth_alone, standard_result, working_data, working_scale,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -1276,6 +1277,55 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(asked(1.0), None);
         let size = asked(12.0);
         assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
+    }
+
+    /// The scale of 1,500 shares out of ten trials that `response` draws from their mean and a
+    /// number between zero and one, and the size that a smooth of `waves` periods asks for.
+    fn shares(
+        waves: f64,
+        response: fn(f64, f64) -> f64,
+    ) -> (gam_terms::smooth::Scale, Option<usize>) {
+        let rows = (0..1500).map(|i| {
+            let x = (f64::from(i) + 0.5) / 1500.0;
+            let mean = (1.0 + (-(std::f64::consts::TAU * waves * x).sin()).exp()).recip();
+            let turn = (0.618_033_988_749_895 * f64::from(i * i)).fract();
+            let row = [response(mean, turn), x, 10.0];
+            StringRecord::from(row.map(|value| value.to_string()).to_vec())
+        });
+        let headers = ["y", "x", "trials"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows.collect())
+            .expect("encode the shares");
+        let config = FitConfig {
+            family: Some("binomial".to_string()),
+            weight_column: Some("trials".to_string()),
+            adaptive_resolution: Some(Vec::new()),
+            evidence_only: true,
+            ..FitConfig::default()
+        };
+        let outcome = fit_once("y ~ s(x)", &data, &config).expect("the shares fit");
+        let scale = working_scale(standard_result(&outcome).expect("a standard fit"));
+        (scale, asked_size(&data, &outcome))
+    }
+
+    /// Shares with about eight times the variance of a binomial law ask for no larger basis
+    /// either. Yes/no rows say nothing of their variance, whatever their weights are.
+    #[test]
+    fn extra_variance_of_shares_asks_for_no_refit() {
+        use gam_terms::smooth::Scale;
+        let scattered = |mean: f64, turn: f64| {
+            if turn < 0.8 * mean {
+                1.0
+            } else if turn < 1.2 * mean {
+                0.5
+            } else {
+                0.0
+            }
+        };
+        assert_eq!(shares(1.0, scattered), (Scale::between(1.0, 10.0), None));
+        let (_, size) = shares(12.0, scattered);
+        assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
+        let (scale, _) = shares(1.0, |mean, turn| f64::from(u8::from(turn < mean)));
+        assert_eq!(scale, Scale::known(1.0));
     }
 
     /// The weight of a count says how often its row was seen, so a table with weights and the

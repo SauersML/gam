@@ -397,14 +397,23 @@ fn record_binomial_trial_counts(
             && y.iter().any(|&value| value > 0.0 && value < 1.0);
 }
 
-/// [`StandardFitResult::row_scale`] of a response of this `family`. The weight of a Poisson row
-/// counts how often it was seen ([`LikelihoodSpec::prior_weights_are_frequencies`]).
-fn row_scale(family: &LikelihoodSpec, weights: ArrayView1<'_, f64>) -> gam_terms::smooth::Scale {
+/// [`StandardFitResult::row_scale`] of a `fit` that has its trial counts recorded. The weight of a
+/// Poisson row counts how often it was seen
+/// ([`LikelihoodSpec::prior_weights_are_frequencies`]). That of a share is its number of trials,
+/// which vary together.
+fn row_scale(
+    fit: &UnifiedFitResult,
+    family: &LikelihoodSpec,
+    weights: ArrayView1<'_, f64>,
+) -> gam_terms::smooth::Scale {
     use gam_terms::smooth::Scale;
     match family.response {
         ResponseFamily::Poisson => {
             let rows = gam_solve::model_types::weighted_row_count(weights);
             Scale::at_least(1.0).repeated(weights.sum() / rows as f64)
+        }
+        ResponseFamily::Binomial if fit.artifacts.binomial_trial_counts => {
+            Scale::between(1.0, weights.iter().copied().fold(1.0, f64::max))
         }
         _ => Scale::known(1.0),
     }
@@ -542,7 +551,7 @@ pub(crate) fn fit_standard_model(
         record_working_model(&mut fitted.fit, &fitted.design, request.offset.view());
     }
     let mut result = StandardFitResult {
-        row_scale: row_scale(&request.family, request.weights.view()),
+        row_scale: row_scale(&fitted.fit, &request.family, request.weights.view()),
         saved_link_state: fitted.fit.fitted_link.clone(),
         fit: fitted.fit,
         design: fitted.design,

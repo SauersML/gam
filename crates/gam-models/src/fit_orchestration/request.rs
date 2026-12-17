@@ -162,7 +162,8 @@ pub struct StandardFitResult {
     /// order used by the fitted link-wiggle block.
     pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     /// How much more the rows can vary than the law of the response says, where that law has no
-    /// scale of its own.
+    /// scale of its own. A row of several trials varies at most once more for each of them, and
+    /// does where all agree. A yes/no row is one trial, and a Poisson count the limit of ever more.
     pub row_scale: gam_terms::smooth::Scale,
 }
 
