@@ -32,6 +32,10 @@
   rounding: the deviance came out wrong and jumped from one length scale to the next. The
   coefficients, the degrees of freedom and the residual sum of squares now come from a QR
   factorization of the rows. Designs that are stored sparse are solved as before.
+- **The p-values in a fit with `noise_formula` are read from the expected information.** The test of a
+  smooth read the observed curvature of the mean and the noise together. Without its penalties that
+  need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The mean and the
+  noise are now tested apart, as the test of a group had been. With a link wiggle nothing changes.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule
@@ -53,7 +57,13 @@
   time 1 lies before 1e-9. Such a row is now followed from the start, in the fit, in predictions and
   in leave-one-out diagnostics, as in the other survival models. Latent fits with delayed entry in
   every row do not change.
-
+- **A Gaussian fit takes its coefficients from the rows and no longer from `X'WX + S`.** That matrix
+  is rounded at its largest entry. Where a smooth's length scale grows beyond the range of the data,
+  its functions become nearly equal, and what the data say about their differences fell below the
+  rounding: the deviance jumped from one length scale to the next, and the search ended as "not
+  stationary". Of 16 simulated steps with 300 rows, `y ~ matern(x)` was refused for 7. The
+  coefficients, the degrees of freedom and the residual sum of squares now come from a QR
+  factorization of the rows. Designs that are stored sparse are solved as before.
 - **A prediction refuses a matrix that is no covariance.** A negative variance of a coefficient was set
   to zero before the matrix was checked, so a row along that coefficient was predicted without any
   uncertainty. The check now reads the matrix as it was saved.

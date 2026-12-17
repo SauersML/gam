@@ -950,6 +950,7 @@ impl<'a> RemlState<'a> {
         };
         let penalty_logdet = PenaltyLogdetDerivs {
             value: sparse.logdet_s_pos,
+            value_error: sparse.logdet_s_error,
             first: sparse.det1_values.as_ref().clone(),
             second: det2,
         };

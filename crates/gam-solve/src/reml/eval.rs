@@ -12,23 +12,24 @@ impl<'a> RemlState<'a> {
         lambdas: &Array1<f64>,
         bundle: &EvalShared,
     ) -> Result<(Array1<f64>, Array2<f64>), EstimationError> {
-        let (_, _, det1, det2) =
+        let (_, _, _, det1, det2) =
             self.structural_penalty_logdet_value_and_derivatives_block_local(lambdas, bundle)?;
         Ok((det1, det2))
     }
 
     /// Same as [`structural_penalty_logdet_derivatives_block_local`] but also
-    /// returns the pseudo-logdet VALUE and rank from the SAME object the
+    /// returns the pseudo-logdet VALUE, its rounding error and rank from the SAME object the
     /// derivatives are taken on: value and derivative must share one positive
     /// eigenspace, or the gradient differentiates another function (#901).
     pub(super) fn structural_penalty_logdet_value_and_derivatives_block_local(
         &self,
         lambdas: &Array1<f64>,
         bundle: &EvalShared,
-    ) -> Result<(f64, usize, Array1<f64>, Array2<f64>), EstimationError> {
+    ) -> Result<(f64, f64, usize, Array1<f64>, Array2<f64>), EstimationError> {
         let k_count = self.canonical_penalties.len();
         if k_count == 0 || lambdas.len() != k_count {
             return Ok((
+                0.0,
                 0.0,
                 0,
                 Array1::zeros(k_count),
@@ -59,7 +60,7 @@ impl<'a> RemlState<'a> {
         let value = pld.value();
         let rank = pld.rank();
         let (det1, det2) = pld.rho_derivatives_from_penalties(&applied, lambdas_slice);
-        Ok((value, rank, det1, det2))
+        Ok((value, pld.value_error(), rank, det1, det2))
     }
 
     /// The outer Hessian over `ρ` at `rho`, dense. An evaluation whose gradient the envelope check
