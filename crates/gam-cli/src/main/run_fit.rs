@@ -164,7 +164,7 @@ fn print_fit_line(model: &SavedModel) -> CliResult<()> {
         cli_out!(
             "{} fit | status={} | iterations={} | edf={} | loglik={:.6e} | reml_score={} | raw_reml_score={}",
             model.display_family_name(),
-            fit.convergence_evidence().inner_status().label(),
+            fit.convergence_evidence().status(),
             fit.outer_iterations,
             fit.edf_total()
                 .map_or_else(|| "none".to_string(), |edf| format!("{edf:.3}")),

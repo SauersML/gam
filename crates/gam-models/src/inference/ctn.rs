@@ -270,6 +270,10 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
     }
     let (outcome_data, outcome_config) = outcome_inputs(dataset, config, &z);
     let mut payload = fit_formula_to_payload(formula, &outcome_data, &outcome_config)?;
+    let calibration = transform.fit_result.as_ref().map(|fit| fit.convergence_evidence());
+    if let Some(note) = calibration.and_then(|evidence| evidence.unsound_criterion_note()) {
+        payload.inference_notes.push(format!("Score calibration: {note}"));
+    }
     payload.score_transform = Some(Box::new(transform));
     payload.score_crossfit_folds = folds;
     payload.informational_notes.push("The score calibration is fixed at prediction: intervals leave out its uncertainty and assume that the calibrated score is standard normal.".into());

@@ -477,7 +477,20 @@ impl FormulaFitResult {
         }
         payload.unidentified_scalar_terms = unidentified_scalar_terms;
         apply_request_metadata(&mut payload, config, inference_notes);
+        note_unsound_criterion(&mut payload);
         Ok(payload)
+    }
+}
+
+/// Tell the caller when the fit's smoothing parameters are not certified. Only a finished fit
+/// comes here, so no note speaks of a fit the basis search left behind. The outcome model of a
+/// CTN chain comes twice.
+pub(super) fn note_unsound_criterion(payload: &mut FittedModelPayload) {
+    let evidence = payload.fit_result.as_ref().map(|fit| fit.convergence_evidence());
+    if let Some(note) = evidence.and_then(|evidence| evidence.unsound_criterion_note())
+        && !payload.inference_notes.contains(&note)
+    {
+        payload.inference_notes.push(note);
     }
 }
 

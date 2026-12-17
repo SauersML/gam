@@ -165,6 +165,9 @@ mod gaussian_reml_lower_face_basin_1561_tests;
 mod gaussian_reml_near_linear_offset_plateau_2299_tests;
 
 #[cfg(test)]
+mod unsound_criterion_tests;
+
+#[cfg(test)]
 mod curv_fixed_kappa_2152_tests;
 
 #[cfg(test)]
