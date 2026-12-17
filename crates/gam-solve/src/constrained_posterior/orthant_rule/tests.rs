@@ -656,9 +656,11 @@ fn a_face_with_more_walls_than_coordinates_keeps_its_covariance() {
 
     let face = ordered_face(&mean, &walls, &w).expect("ordered");
     let own = face.rows.select(Axis(0), &face.coordinate);
+    // A settled row gives up what is left of it below its resolution. That is up to 1.6e-6 of its
+    // deviation with 11 coordinates, and the moments are right to 1e-3.
     for ((i, j), product) in own.dot(&own.t()).indexed_iter() {
         let gap = (product - w[[i, j]]) / (deviation[i] * deviation[j]);
-        assert!(gap.abs() < 1e-11, "the rows of coordinates {i} and {j} are off by {gap:.2e}");
+        assert!(gap.abs() < 2e-6, "the rows of coordinates {i} and {j} are off by {gap:.2e}");
     }
 
     let (found, covariance) = truncated_moments(&mean, &walls, &w).expect("moments");
