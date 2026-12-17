@@ -30,38 +30,21 @@ impl SurvivalMarginalSlopeFamily {
         }
         let raw_cells = self.denested_partition_cells(a, b, beta_h, beta_w)?;
 
-        // Per-cell prelude (z_mid, u_mid, moment state).
-        let n = raw_cells.len();
-        let mut z_mids = Vec::with_capacity(n);
-        let mut u_mids = Vec::with_capacity(n);
-        let mut states = Vec::with_capacity(n);
-        for partition_cell in &raw_cells {
+        let mut cells = Vec::with_capacity(raw_cells.len());
+        for partition_cell in raw_cells {
             let cell = partition_cell.cell;
             let z_mid = exact_kernel::interval_probe_point(cell.left, cell.right)?;
-            let u_mid = a + b * z_mid;
-            let state = exact_kernel::evaluate_cell_moments(cell, moment_order)?;
-            z_mids.push(z_mid);
-            u_mids.push(u_mid);
-            states.push(state);
-        }
-
-        // Canonical per-cell fixed partials.
-        let mut cells = Vec::with_capacity(n);
-        for (idx, partition_cell) in raw_cells.into_iter().enumerate() {
+            let state = exact_kernel::evaluate_cell_derivative_moments_uncached(cell, moment_order)?;
             let fixed = self.denested_cell_primary_fixed_partials(
                 primary,
                 a,
                 b,
                 partition_cell.score_span,
                 partition_cell.link_span,
-                z_mids[idx],
-                u_mids[idx],
+                z_mid,
+                a + b * z_mid,
             )?;
-            cells.push(CachedCellEntry {
-                partition_cell,
-                state: states[idx].clone(),
-                fixed,
-            });
+            cells.push(CachedCellEntry { partition_cell, state, fixed });
         }
         Ok(CachedPartitionCells::Gaussian(cells))
     }

@@ -1390,14 +1390,13 @@ mod moment_engine_tests {
         family
     }
 
-    /// A partition built for an order-four reader and one built for an order-five one hold, for every cell and every moment an
-    /// order-four reader indexes, the same moments within the non-affine ladder's
-    /// certified band of both runs, `NON_AFFINE_LADDER_RTOL·max_{k≤d}|M_k|` summed over
-    /// the two. The band comes from each run's own moments. The ladder certifies a
-    /// rung against the largest slot through `d`, so the low moments are not
-    /// bit-identical across degrees, and the fixture must reach a cell where they move.
+    /// A partition built for an order-four reader and one built for an order-five one hold, for every
+    /// cell and every moment an order-four reader indexes, the same moment within what the cell rule
+    /// promises for both and the rounding of both sums. The rule takes more nodes for a higher degree,
+    /// so the moments are not bit-identical, and the fixture must reach a cell where they move.
     #[test]
-    fn order_four_partition_moments_agree_across_degrees_within_the_ladder_band_932() {
+    fn order_four_partition_moments_agree_across_degrees_932() {
+        use gam_math::roundoff::accumulation_growth;
         let (four, five) = (moment_degree(4), moment_degree(5));
         let family = make_ghw_flex_family(16);
         let primary = flex_primary_slices(&family);
@@ -1424,9 +1423,6 @@ mod moment_engine_tests {
             .expect("intercept solve")
             .0;
         let build = |degree: usize| {
-            // The affine-tail memo serves a higher-degree state truncated to a lower
-            // degree, which would make the two builds agree by construction.
-            crate::cubic_cell_kernel::reset_tail_cell_moment_cache();
             family
                 .build_cached_partition_with_moment_order(row, &primary, a1, g, bh, bw, degree)
                 .expect("cached partition")
@@ -1437,7 +1433,6 @@ mod moment_engine_tests {
             panic!("a family without a latent law builds the Gaussian cells");
         };
         assert_eq!(derived.len(), wider.len(), "the partition does not depend on the degree");
-        let max_abs = |moments: &[f64]| moments.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         let mut moved = 0usize;
         let mut worst_fraction = 0.0_f64;
         for (index, (low, high)) in derived.iter().zip(&wider).enumerate() {
@@ -1447,21 +1442,32 @@ mod moment_engine_tests {
                     && cell_low.right.to_bits() == cell_high.right.to_bits(),
                 "cell {index} changed its interval with the degree"
             );
-            let band = crate::cubic_cell_kernel::NON_AFFINE_LADDER_RTOL
-                * (max_abs(&low.state.moments) + max_abs(&high.state.moments));
+            // Each term's relative rounding: its sums and products, and the exponent, which magnifies
+            // the rounding of the node and of the cubic. A semi-infinite cell has a closed form, whose
+            // moments do not depend on the degree.
+            let reach = cell_low.left.abs().max(cell_low.right.abs());
+            let [c0, c1, c2, c3] = [cell_low.c0, cell_low.c1, cell_low.c2, cell_low.c3].map(f64::abs);
+            let cubic = ((c3 * reach + c2) * reach + c1) * reach + c0;
+            let operations = crate::cubic_cell_kernel::TERMINAL_GL_ORDER
+                + crate::cubic_cell_kernel::NON_AFFINE_VALUE_TERM_OPERATIONS
+                + four;
+            let relative = accumulation_growth(operations)
+                + accumulation_growth(16) * (reach * reach + (cubic + 1.0) * cubic);
             for k in 0..=four {
                 let (at_derived, at_wider) = (low.state.moments[k], high.state.moments[k]);
                 if at_derived.to_bits() == at_wider.to_bits() {
                     continue;
                 }
                 moved += 1;
+                assert!(reach.is_finite(), "cell {index}: a closed form moved with the degree");
+                let band = relative * reach.powi(k as i32) * (low.state.moments[0] + high.state.moments[0]);
                 let gap = (at_derived - at_wider).abs();
                 worst_fraction = worst_fraction.max(gap / band);
                 assert!(
                     gap <= band,
                     "cell {index} moment M_{k}: {at_derived:e} at degree \
                      {four} vs {at_wider:e} at degree \
-                     {five}, gap {gap:e} above the ladder band {band:e}"
+                     {five}, gap {gap:e} above the band {band:e}"
                 );
             }
         }
@@ -1473,7 +1479,7 @@ mod moment_engine_tests {
         );
         assert!(
             moved > 0,
-            "the fixture must reach a cell whose ladder rung moves with the degree, or the band \
+            "the fixture must reach a cell whose node count moves with the degree, or the band \
              bounds nothing"
         );
     }

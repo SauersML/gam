@@ -1,5 +1,7 @@
 use gam_math::bivariate_normal::{BoundedProbability, bivariate_normal_interval_probability};
-use gam_math::probability::{normal_cdf, normal_logcdf, signed_probit_logcdf_and_mills_ratio};
+use gam_math::probability::{
+    normal_cdf_and_pdf, normal_logcdf, signed_probit_logcdf_and_mills_ratio,
+};
 use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_math::special::{CertifiedGaussLegendreRule, gauss_legendre_certified, logaddexp};
 use gam_runtime::resource::{ByteLruCache, ResidentBytes};
@@ -119,20 +121,22 @@ pub const ANCHORED_DEVIATION_KERNEL: &str = "DenestedCubicTransport";
 
 const INV_TWO_PI: f64 = 1.0 / std::f64::consts::TAU;
 
-/// Node count of the terminal Gauss–Legendre rung: the rule every non-affine
-/// cell value falls back to when the progressive ladder does not certify, and
-/// the rule the GPU cubic-cell kernel embeds.
+/// The largest Gauss–Legendre rule a cell is integrated with, and the one the GPU cubic-cell kernel
+/// embeds.
 pub const TERMINAL_GL_ORDER: usize = 384;
 
-/// The terminal `TERMINAL_GL_ORDER`-point Gauss–Legendre rule on `[-1, 1]`,
-/// built once per process by gam-math's certified construction. Its node and
-/// weight errors are the residual certificate's (about one ulp each), so the
-/// rule itself contributes nothing above rounding to a cell value; a
-/// hand-transcribed table carried weights 3.05e-12 relative off the true rule
-/// (#3315).
-fn terminal_gl_rule() -> &'static CertifiedGaussLegendreRule {
-    static RULE: std::sync::OnceLock<CertifiedGaussLegendreRule> = std::sync::OnceLock::new();
-    RULE.get_or_init(|| gauss_legendre_certified(TERMINAL_GL_ORDER))
+/// Nodes of a rule taken at a time. Every rule has a multiple of them.
+const GL_LANES: usize = 4;
+
+/// The Gauss–Legendre rule on `[-1, 1]` with `order` nodes, a multiple of [`GL_LANES`] up to
+/// [`TERMINAL_GL_ORDER`], built once per process by gam-math's certified construction. Its node and
+/// weight errors are the residual certificate's (about one ulp each), so the rule itself contributes
+/// nothing above rounding; a hand-transcribed table carried weights 3.05e-12 relative off the true
+/// rule (#3315).
+fn gl_rule(order: usize) -> &'static CertifiedGaussLegendreRule {
+    static RULES: [std::sync::OnceLock<CertifiedGaussLegendreRule>; TERMINAL_GL_ORDER / GL_LANES] =
+        [const { std::sync::OnceLock::new() }; TERMINAL_GL_ORDER / GL_LANES];
+    RULES[order / GL_LANES - 1].get_or_init(|| gauss_legendre_certified(order))
 }
 
 /// Terminal Gauss–Legendre nodes, for the GPU cubic-cell kernel
@@ -140,12 +144,12 @@ fn terminal_gl_rule() -> &'static CertifiedGaussLegendreRule {
 /// memory. Linux-only because the kernel emitter is Linux-only.
 #[cfg(target_os = "linux")]
 pub fn gl_nodes_for_gpu_kernel() -> &'static [f64] {
-    &terminal_gl_rule().nodes
+    &gl_rule(TERMINAL_GL_ORDER).nodes
 }
 /// Companion weights to [`gl_nodes_for_gpu_kernel`].
 #[cfg(target_os = "linux")]
 pub fn gl_weights_for_gpu_kernel() -> &'static [f64] {
-    &terminal_gl_rule().weights
+    &gl_rule(TERMINAL_GL_ORDER).weights
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -227,214 +231,6 @@ impl PartitionEdge {
             Self::Crossing { tau } => (tau - a) / b,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct TailCellMomentCacheKey {
-    c0_bits: u64,
-    c1_bits: u64,
-    endpoint_bits: u64,
-    side: i8,
-    max_degree: usize,
-}
-
-const TAIL_CELL_MOMENT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const TAIL_CELL_MOMENT_CACHE_MAX_ENTRIES: usize = 262_144;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TailCellMomentCacheStats {
-    pub hits: usize,
-    pub misses: usize,
-    pub entries: usize,
-}
-
-impl TailCellMomentCacheStats {
-    #[inline]
-    pub fn requests(self) -> usize {
-        self.hits + self.misses
-    }
-
-    #[inline]
-    pub fn hit_rate(self) -> f64 {
-        let requests = self.requests();
-        if requests == 0 {
-            0.0
-        } else {
-            self.hits as f64 / requests as f64
-        }
-    }
-}
-
-/// Affine-tail cell-moment memo.
-///
-/// Stand-alone instances (`TailCellMomentCache::default()`) are useful when a
-/// caller needs deterministic hit/miss bookkeeping that is not polluted by
-/// concurrent traffic on the global memo. The production path uses the
-/// global instance behind [`evaluate_cell_moments`].
-///
-/// All methods take `&self`: the LRU is internally synchronized (sharded for
-/// the concurrent global memo) and the counters are atomics, so the global
-/// instance needs no outer `Mutex`. The previous `OnceLock<Mutex<…>>` wrapper
-/// serialized every tail-cell evaluation across all rayon workers of the
-/// marginal-slope exact-cache build — the same contention class the sharded
-/// per-family cell-moment LRU fix removed.
-#[derive(Debug)]
-pub(crate) struct TailCellMomentCache {
-    moments: ByteLruCache<TailCellMomentCacheKey, CellMomentState>,
-    in_flight: std::sync::Mutex<
-        std::collections::HashMap<
-            TailCellMomentCacheKey,
-            Arc<std::sync::OnceLock<Result<CellMomentState, String>>>,
-        >,
-    >,
-    hits: std::sync::atomic::AtomicUsize,
-    misses: std::sync::atomic::AtomicUsize,
-}
-
-impl Default for TailCellMomentCache {
-    fn default() -> Self {
-        // Tail-cell entries are small (a short moment vector), so sharding
-        // the byte/entry budgets is harmless; size the shard count off the
-        // worker pool exactly like the per-family cell-moment LRU.
-        let shard_count = std::thread::available_parallelism()
-            .map(|workers| workers.get().saturating_mul(8))
-            .unwrap_or(32)
-            .clamp(8, 256);
-        Self {
-            moments: ByteLruCache::with_max_entries_sharded(
-                TAIL_CELL_MOMENT_CACHE_MAX_BYTES,
-                TAIL_CELL_MOMENT_CACHE_MAX_ENTRIES,
-                shard_count,
-            ),
-            in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
-            hits: std::sync::atomic::AtomicUsize::new(0),
-            misses: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-}
-
-impl TailCellMomentCache {
-    /// Reset the cache to its empty state. Existing entries are dropped and
-    /// the hit/miss counters are zeroed.
-    #[inline]
-    pub fn clear(&self) {
-        self.moments.clear();
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-        self.hits.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.misses.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Snapshot of the cache's current usage stats.
-    #[inline]
-    pub fn stats(&self) -> TailCellMomentCacheStats {
-        TailCellMomentCacheStats {
-            hits: self.hits.load(std::sync::atomic::Ordering::Relaxed),
-            misses: self.misses.load(std::sync::atomic::Ordering::Relaxed),
-            entries: self.moments.len(),
-        }
-    }
-
-    /// Look up `cell` at `max_degree`, computing and inserting the result on
-    /// miss. Cells outside the affine-tail keyset bypass the cache and run
-    /// the uncached evaluator directly without touching the counters.
-    ///
-    /// Stat semantics: every request served from an existing resident entry,
-    /// or from a concurrently published entry for the same key, increments
-    /// `hits`; a **miss** is counted only for the caller that actually
-    /// computes a cold key. The compute happens outside the LRU shard lock,
-    /// but an in-flight table coalesces same-key cold races so followers reuse
-    /// the leader's published value instead of duplicating work.
-    pub fn evaluate(
-        &self,
-        cell: DenestedCubicCell,
-        max_degree: usize,
-    ) -> Result<CellMomentState, String> {
-        let Some(key) = tail_cell_cache_key(cell, max_degree) else {
-            return evaluate_cell_moments_uncached(cell, max_degree);
-        };
-        if let Some(state) = self.moments.get(&key) {
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(state);
-        }
-
-        let (slot, leader) = {
-            let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(slot) = in_flight.get(&key) {
-                (Arc::clone(slot), false)
-            } else {
-                let slot = Arc::new(std::sync::OnceLock::new());
-                in_flight.insert(key, Arc::clone(&slot));
-                (slot, true)
-            }
-        };
-
-        if !leader {
-            let state = slot.wait().clone()?;
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(state);
-        }
-
-        let state = evaluate_cell_moments_uncached(cell, max_degree);
-        if let Ok(state) = &state {
-            self.moments.insert(key, state.clone());
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.misses
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Err(existing_state) = slot.set(state.clone()) {
-            std::mem::drop(existing_state);
-        }
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
-        state
-    }
-}
-
-static TAIL_CELL_MOMENT_CACHE: std::sync::OnceLock<TailCellMomentCache> =
-    std::sync::OnceLock::new();
-
-fn tail_cell_moment_cache() -> &'static TailCellMomentCache {
-    TAIL_CELL_MOMENT_CACHE.get_or_init(TailCellMomentCache::default)
-}
-
-#[inline]
-fn tail_cell_cache_key(
-    cell: DenestedCubicCell,
-    max_degree: usize,
-) -> Option<TailCellMomentCacheKey> {
-    if cell.c2 != 0.0 || cell.c3 != 0.0 {
-        return None;
-    }
-    match (!cell.left.is_finite(), !cell.right.is_finite()) {
-        (true, false) if cell.right.is_finite() => Some(TailCellMomentCacheKey {
-            c0_bits: cell.c0.to_bits(),
-            c1_bits: cell.c1.to_bits(),
-            endpoint_bits: cell.right.to_bits(),
-            side: -1,
-            max_degree,
-        }),
-        (false, true) if cell.left.is_finite() => Some(TailCellMomentCacheKey {
-            c0_bits: cell.c0.to_bits(),
-            c1_bits: cell.c1.to_bits(),
-            endpoint_bits: cell.left.to_bits(),
-            side: 1,
-            max_degree,
-        }),
-        _ => None,
-    }
-}
-
-pub fn reset_tail_cell_moment_cache() {
-    tail_cell_moment_cache().clear();
-}
-
-pub fn tail_cell_moment_cache_stats() -> TailCellMomentCacheStats {
-    tail_cell_moment_cache().stats()
 }
 
 #[derive(Clone, Copy, Debug, Eq)]
@@ -601,6 +397,10 @@ pub const CELL_MOMENT_INLINE_CAPACITY: usize = 10;
 
 pub type CellMomentVec = SmallVec<[f64; CELL_MOMENT_INLINE_CAPACITY]>;
 
+/// Moments a sum over a rule holds without allocating: through the degree the fourth derivative of a
+/// flexible row reads.
+const FLEX_MOMENT_CAPACITY: usize = 29;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellMomentState {
     pub branch: ExactCellBranch,
@@ -724,9 +524,9 @@ pub fn cell_second_derivative_required_max_degree(
 /// Whether the running x86_64 CPU executes FMAs as instructions.
 ///
 /// Off an `fma` target, `f64::mul_add` lowers to a call into the runtime `fma`. The
-/// cell-derivative contractions and the non-affine moment rule are chains of `mul_add`,
-/// and those calls took 52% of the sampled CPU of the flex marginal-slope smoke fit
-/// (#979). Each kernel below therefore runs a copy compiled with the `fma` feature when
+/// cell-derivative contractions are chains of `mul_add`; those calls, with the ones of the
+/// moment rule at that time, took 52% of the sampled CPU of the flex marginal-slope smoke
+/// fit (#979). Each kernel below therefore runs a copy compiled with the `fma` feature when
 /// the CPU has it. The copy is bit-identical: an FMA is correctly rounded whether an
 /// instruction or the runtime library computes it. `is_x86_feature_detected!` caches its
 /// probe in a process-wide static, so the check is a load and a bit test.
@@ -2282,7 +2082,7 @@ fn evaluate_affine_cell_derivative_state(
 }
 
 /// The moment vector of a validated affine cell: the affine anchor on a
-/// semi-infinite interval, the certified Gauss–Legendre ladder on a finite one.
+/// semi-infinite interval, the Gauss–Legendre rule of [`finite_cell_order`] on a finite one.
 ///
 /// The anchor's `T_n` recurrence amplifies the roundoff in `T_0` and `T_1` like
 /// `(n−1)!!`. On a semi-infinite interval `T_n` grows at that same rate, so no
@@ -2290,227 +2090,130 @@ fn evaluate_affine_cell_derivative_state(
 /// instead. On the cell `[−0.3, 0.2]`, `η = 0.4 − 0.7z`, the anchor's relative
 /// error was 2.0e-2 at degree 15 and 8.3e4 at degree 21 (pool job 580277),
 /// degrees the BMS row Hessians read. A finite affine cell is an ordinary instance
-/// of the ladder's integrand `zᵏ·e^{−½(z² + η²)}`. It arises where a deviation
+/// of the rule's integrand `zᵏ·e^{−½(z² + η²)}`. It arises where a deviation
 /// runtime splits the line at knots and a span is locally linear, and those rows
-/// already evaluate their curved cells through the same ladder. Rigid rows have no
+/// already evaluate their curved cells by the same rule. Rigid rows have no
 /// split points, so their single whole-line cell keeps the anchor.
 fn affine_cell_moments(cell: DenestedCubicCell, max_degree: usize) -> CellMomentVec {
     if cell.left.is_finite() && cell.right.is_finite() {
-        evaluate_non_affine_cell_simd::<false>(cell, max_degree).0
+        finite_cell_moments(cell, max_degree)
     } else {
         affine_anchor_moment_vector(cell.c0, cell.c1, cell.left, cell.right, max_degree).into()
     }
 }
 
-/// Accumulate `mw * z^k` into `moments[k]` for k=0..moments.len(). The
-/// "unrolled4" name is historical — this is the plain scalar accumulator
-/// that the SIMD outer loop calls per lane. Moment counts are small enough
-/// (max_degree + 1 <= ~10) that explicit 4-way unrolling does not measurably
-/// improve throughput over the iterator path; the wide::f64x4::exp savings
-/// in the SIMD outer dominate the kernel's runtime.
-#[inline]
-fn accumulate_moments_unrolled4(moments: &mut [f64], mw: f64, z: f64) {
-    let mut z_pow = 1.0_f64;
-    for slot in moments.iter_mut() {
-        *slot = mw.mul_add(z_pow, *slot);
-        z_pow *= z;
-    }
-}
-
-// Shared SIMD Gauss-Legendre core for non-affine cells. The const generic
-// `COMPUTE_VALUE` selects whether the cell value integral
-// `∫ φ(η(z)) · exp(-½z²) dz / √(2π)` is accumulated alongside the moments.
-// Monomorphization collapses the const-generic branches at compile time, so
-// `COMPUTE_VALUE = false` emits the moment-only path verbatim.
-//
-// Single source of truth for the moment SIMD lane ordering, the Horner-with-FMA
-// pattern for η(z), the `0.5 * (z² + η²)` quadratic-form evaluation order, the
-// unscaled per-node GL moment weights, the post-loop half-width fold, and the
-// per-lane `accumulate_moments_unrolled4` call. The previous duplicated code paths
-// drifted by 1 ULP whenever any of these details diverged; here both paths
-// share the same instructions, eliminating an entire class of regressions
-// where a tweak to the quadrature order or the FMA pattern would silently
-// re-introduce divergence between the value- and derivative-only callers.
-//
-// Gauss-Legendre on [left, right] converges geometrically for the analytic
-// integrand exp(-q(z)) with quartic/sextic q on a bounded cell; the prior
-// adaptive transport path expanded basis_moments via the forward 3-/5-step
-// recurrences in reduce_quartic/sextic_moments, which amplify roundoff by
-// (1/lead)^n with lead = 2c2²/3c3² and overflow to NaN for small c2/c3 cells
-// that arise naturally in production.
-//
-// The fixed 384-node rule that replaced the transport path is accurate but
-// pays ~384 exp evaluations per cell unconditionally. Production cells are
-// narrow spline-knot subdivisions where a 12- or 24-node rule is already
-// converged to machine precision, and the flex marginal-slope row calculus
-// evaluates O(100) such cells per row across n=10⁵–10⁶ rows per criterion
-// evaluation — the fixed rule was the dominant cost of the whole fit (#979).
-// `evaluate_non_affine_cell_simd` therefore walks a progressive ladder of
-// rules (12, 24, 48, 96, 192, 384 nodes) and returns as soon as two
-// consecutive rules agree to `NON_AFFINE_LADDER_RTOL` relative to the moment
-// vector's own scale. Unlike the old fixed rule — whose error was real but
-// uncertified — every accepted ladder result carries an embedded two-rule
-// agreement certificate; a cell that never certifies falls through to the
-// same 384-node answer the fixed rule produced.
-//
-// SIMD path: process 4 GL nodes per outer iteration, batching the two scalar
-// `exp` calls into single 4-wide `wide::f64x4::exp` invocations. All ladder
-// rule sizes are divisible by 4, so no scalar tail is needed for the GL
-// sweep. The inner moment accumulation is then run scalar per-lane but with
-// a 4-way unrolled slab over the moment slots to break the `z_pow *= z`
-// serial dependency chain.
-#[inline(always)]
-fn evaluate_non_affine_cell_with_rule<const COMPUTE_VALUE: bool>(
+/// The moments `∫ zᵏ·e^{−q(z)} dz`, `k ≤ max_degree`, of a finite cell by `rule`.
+fn finite_cell_moments_by_rule(
     cell: DenestedCubicCell,
     max_degree: usize,
-    gl_nodes: &[f64],
-    gl_weights: &[f64],
-) -> (CellMomentVec, f64) {
-    let mut moments: CellMomentVec = smallvec![0.0_f64; max_degree + 1];
-    let mut value_integral = 0.0_f64;
-    let center = 0.5 * (cell.left + cell.right);
-    let half_width = 0.5 * (cell.right - cell.left);
-    let c0 = cell.c0;
-    let c1 = cell.c1;
-    let c2 = cell.c2;
-    let c3 = cell.c3;
-    let moments_slice: &mut [f64] = &mut moments;
-    assert_eq!(gl_nodes.len(), gl_weights.len());
+    rule: &CertifiedGaussLegendreRule,
+) -> CellMomentVec {
     use wide::f64x4;
-    let center_v = f64x4::splat(center);
-    let half_width_v = f64x4::splat(half_width);
-    let c0_v = f64x4::splat(c0);
-    let c1_v = f64x4::splat(c1);
-    let c2_v = f64x4::splat(c2);
-    let c3_v = f64x4::splat(c3);
-    let neg_half_v = f64x4::splat(-0.5);
-    let n_total = gl_nodes.len();
-    let n_simd = n_total - (n_total % 4);
-    let mut i = 0;
-    while i < n_simd {
-        let node_v = f64x4::from([
-            gl_nodes[i],
-            gl_nodes[i + 1],
-            gl_nodes[i + 2],
-            gl_nodes[i + 3],
-        ]);
-        let weight_v = f64x4::from([
-            gl_weights[i],
-            gl_weights[i + 1],
-            gl_weights[i + 2],
-            gl_weights[i + 3],
-        ]);
-        let z_v = half_width_v.mul_add(node_v, center_v);
-        // Horner: ((c3*z + c2)*z + c1)*z + c0
-        let eta_v = c3_v
-            .mul_add(z_v, c2_v)
-            .mul_add(z_v, c1_v)
-            .mul_add(z_v, c0_v);
-        let z2_v = z_v * z_v;
-        let neg_q_v = neg_half_v * (z2_v + eta_v * eta_v);
-        let exp_negq_v = neg_q_v.exp();
-        let moment_weight_v = weight_v * exp_negq_v;
-        let z_arr = z_v.to_array();
-        let mw_arr = moment_weight_v.to_array();
-        if COMPUTE_VALUE {
-            for lane in 0..4 {
-                let z = z_arr[lane];
-                let mw = mw_arr[lane];
-                accumulate_moments_unrolled4(moments_slice, mw, z);
-                // The value integrand carries Φ(η)'s erfc, whose systematic
-                // per-z error is ~1e-13. To honor the cell-value accuracy
-                // contract the value term must be assembled bit-for-bit like
-                // the scalar reference: a non-fused node map
-                // `z_ref = center + half_width·node`, the expanded
-                // `η = c0 + c1·z + c2·z² + c3·z³` (NOT the SIMD Horner-FMA used
-                // for the moments), the unscaled GL weight, a scalar `exp(-½z²)`,
-                // and a plain `+=`. The SIMD `z_v`/`eta_v` above (fused) feed
-                // ONLY the moments and are left untouched. Any single ULP slip
-                // here (FMA node map, Horner η, per-term half_width, SIMD exp,
-                // FMA accumulation) drifts the 384-node sum by ~1.4e-13 and
-                // breaks the contract.
-                let node = gl_nodes[i + lane];
-                let weight = gl_weights[i + lane];
-                let z_ref = center + half_width * node;
-                let eta_ref = c0 + c1 * z_ref + c2 * z_ref * z_ref + c3 * z_ref * z_ref * z_ref;
-                value_integral += weight * (-0.5 * z_ref * z_ref).exp() * normal_cdf(eta_ref);
-            }
-        } else {
-            for lane in 0..4 {
-                let z = z_arr[lane];
-                let mw = mw_arr[lane];
-                accumulate_moments_unrolled4(moments_slice, mw, z);
-            }
+    let lanes = |values: &[f64]| f64x4::from([values[0], values[1], values[2], values[3]]);
+    let [c0, c1, c2, c3] = [cell.c0, cell.c1, cell.c2, cell.c3].map(f64x4::splat);
+    let half_width = 0.5 * (cell.right - cell.left);
+    let (center_lanes, half_width_lanes) =
+        (f64x4::splat(0.5 * (cell.left + cell.right)), f64x4::splat(half_width));
+    let mut sums: SmallVec<[f64x4; FLEX_MOMENT_CAPACITY]> = smallvec![f64x4::ZERO; max_degree + 1];
+    let nodes = rule.nodes.chunks_exact(GL_LANES);
+    for (node, weight) in nodes.zip(rule.weights.chunks_exact(GL_LANES)) {
+        let z = center_lanes + half_width_lanes * lanes(node);
+        let eta = ((c3 * z + c2) * z + c1) * z + c0;
+        let mut term = lanes(weight) * (f64x4::splat(-0.5) * (z * z + eta * eta)).exp();
+        for sum in &mut sums {
+            *sum += term;
+            term *= z;
         }
-        i += 4;
     }
-    while i < n_total {
-        let node = gl_nodes[i];
-        let weight = gl_weights[i];
-        let z = center + half_width * node;
-        let eta = c3.mul_add(z, c2).mul_add(z, c1).mul_add(z, c0);
-        let q = 0.5 * (z * z + eta * eta);
-        let moment_weight = weight * (-q).exp();
-        accumulate_moments_unrolled4(moments_slice, moment_weight, z);
-        if COMPUTE_VALUE {
-            // Bit-for-bit the reference value structure (see SIMD branch): the
-            // node map `z = center + half_width·node` here already matches the
-            // reference (non-fused), but η must use the expanded reference form
-            // rather than the moment path's Horner-FMA.
-            let eta_ref = c0 + c1 * z + c2 * z * z + c3 * z * z * z;
-            value_integral += weight * (-0.5 * z * z).exp() * normal_cdf(eta_ref);
-        }
-        i += 1;
-    }
-    // Apply the cell half-width to both moment and value integrals ONCE at the
-    // end, mirroring the prefold reference. Folding half_width per-term changes
-    // f64 rounding enough to show up at the 1e-13 contract.
-    for moment in moments_slice.iter_mut() {
-        *moment *= half_width;
-    }
-    let value = if COMPUTE_VALUE {
-        value_integral * half_width
-    } else {
-        value_integral
-    };
-    (moments, value)
+    sums.iter().map(|sum| sum.reduce_add() * half_width).collect()
 }
 
-/// Relative agreement threshold for the progressive non-affine quadrature
-/// ladder: two consecutive Gauss-Legendre rules must agree on every moment
-/// slot to this tolerance relative to the moment vector's own max magnitude
-/// before the finer rule's result
-/// is accepted. Gauss-Legendre error decays geometrically in the node count
-/// for the analytic integrand `exp(-q(z))`, so agreement between an n-node
-/// and a 2n-node rule certifies that both are converged: the coarse rule's
-/// true error is bounded by the observed difference plus the (much smaller)
-/// fine-rule error.
-///
-/// History (#979): a roundoff-floor relaxation of this test (accept when
-/// successive rungs agree to `≈ n·ε·scale` rather than the bare `3e-15`) was
-/// tried to let smooth cells certify below the terminal 384-node rung. It was
-/// reverted: the value-bearing path carries `∫ φ(z)·Φ(η(z)) dz`, and `Φ`'s
-/// `erfc` implementation has a *systematic per-z* error of order `1e-13` that
-/// each rung's node set samples differently. Only the exact 384-node rule
-/// reproduces the reference's erfc-noise realization, so any sub-384 rung
-/// drifts from the 384 value by `≈ 1e-13` — a drift that is NOT truncation,
-/// does NOT shrink with rung, and is NOT bounded by rung-to-rung agreement.
-/// The moment ladder remains independent of the value integral so value- and
-/// derivative-only evaluators keep returning bit-identical moments. The scalar
-/// value now evaluates on the terminal 384-node rule directly, preserving the
-/// `non_affine_cell_state_matches_prefold_reference_to_1e_minus_13` value
-/// contract without forcing every derivative-moment caller to use the terminal
-/// rung.
-///
-/// Public so a consumer can bound what the certificate admits. The certificate
-/// scales every slot by the largest one, so a cell built through a higher
-/// degree can certify a different rung and move its low moments inside this
-/// band (gam#932). The tolerance itself is not derived.
-pub const NON_AFFINE_LADDER_RTOL: f64 = 1e-15;
+/// The probability `∫ φ(z)·Φ(η(z)) dz` of a finite cell by `rule`.
+fn finite_cell_value_by_rule(cell: DenestedCubicCell, rule: &CertifiedGaussLegendreRule) -> f64 {
+    let center = 0.5 * (cell.left + cell.right);
+    let half_width = 0.5 * (cell.right - cell.left);
+    let terms = rule.nodes.iter().zip(&rule.weights).map(|(node, weight)| {
+        let z = center + half_width * node;
+        weight * (-0.5 * z * z).exp() * normal_cdf_and_pdf(cell.eta(z)).0
+    });
+    terms.sum::<f64>() * half_width / std::f64::consts::TAU.sqrt()
+}
 
-/// Node counts of the progressive ladder below the 384-node terminal rung.
-/// All divisible by 4 so the SIMD sweep needs no scalar tail.
-const NON_AFFINE_LADDER_RUNGS: [usize; 5] = [12, 24, 48, 96, 192];
+/// The nodes a finite cell needs: with them, or with [`TERMINAL_GL_ORDER`] where that is fewer,
+/// Gauss–Legendre gives `V = ∫ e^{−z²/2}·Φ(η) dz` within one unit roundoff of itself, and every moment
+/// `M_k = ∫ zᵏ·e^{−q} dz`, `k ≤ max_degree`, within one unit roundoff of `σᵏ·M_0`. The scale
+/// `σ = min(max|z|, max(1, min|z|))`, over the cell, is at most the moment's own.
+///
+/// **The rule's error.** Let `z = c + h·t` map `[−1, 1]` onto the cell. If `|f| ≤ M` for `t` inside the
+/// Bernstein ellipse of radius `ρ > 1`, the rule with `m` nodes errs by at most
+/// `h·(64/15)·M·ρ^{−2m}/(1 − ρ^{−2})` (Trefethen, Approximation Theory and Approximation Practice,
+/// theorem 19.3). On the ellipse `|Re(z − c)| ≤ X = h(ρ + 1/ρ)/2` and `|Im z| ≤ Y = h(ρ − 1/ρ)/2`.
+///
+/// **The integrand on the ellipse.** Write `w` for `e^{−η²/2}` or `Φ`. Both satisfy
+/// `|w(s + iy)| ≤ e^{y²/2}·w(s)`: for `Φ` because it integrates `φ` along a horizontal line. With
+/// `x = Re z`, the cubic has `|Re η(z) − η(x)| ≤ Y²·D₂/2` and `|Im η(z)| ≤ I = Y(D + |c₃|Y²)`, where `D`,
+/// `D₂` and `H` bound `|η′|`, `|η″|` and `|Re η|` there. As `|(log w)′(s)| ≤ |s| + 1`,
+/// `|f(z)| ≤ |z|ᵏ·F(x)·exp(½Y² + ½I² + ½(H + 1)Y²D₂)` with `F(x) = e^{−x²/2}·w(η(x))`.
+/// Beyond an edge of the cell `F` grows by at most `exp(g·Δ + ½Δ²·max(0, (H + 1)D₂ − 1))`,
+/// `Δ = X − h`, where `g ≥ 0` bounds the slope of `log F` outward at that edge, because
+/// `(log F)″ ≤ −1 + (H + 1)D₂`: `log w` is concave. At the edge itself `(log Φ)′(s)` lies between
+/// `max(0, −s)` and `max(0, −s) + 1`.
+///
+/// **The integral from below.** The maximum of `F` on the cell has at least `h` of it on one side, and
+/// `|(log F)′| ≤ Λ = |c| + X + (H + 1)D`, so `∫F ≥ max F·h/(1 + hΛ)`.
+///
+/// Every `ρ` gives a sufficient count. The radii go down from the one that suits a narrow cell, and
+/// the search ends where the count grows again.
+fn finite_cell_order(cell: DenestedCubicCell, max_degree: usize) -> usize {
+    const RADII: [f64; 7] = [16.0, 8.0, 4.0, 2.0, 1.5, 1.25, 1.125];
+    let center = 0.5 * (cell.left + cell.right);
+    let half_width = 0.5 * (cell.right - cell.left);
+    let slope_at = |z: f64| (3.0 * cell.c3 * z + 2.0 * cell.c2) * z + cell.c1;
+    // The bound on the outward slope of `log F` at an edge, for both weights.
+    let outward = |z: f64, side: f64| {
+        let (eta, slope) = (cell.eta(z), side * slope_at(z));
+        let lower = (-eta).max(0.0);
+        let probability = (lower * slope).max((lower + 1.0) * slope);
+        (probability.max(-eta * slope) - side * z).max(0.0)
+    };
+    let edge_slope = outward(cell.left, -1.0).max(outward(cell.right, 1.0));
+    // The cubic about the center.
+    let e0 = cell.eta(center).abs();
+    let e1 = slope_at(center).abs();
+    let e2 = (cell.c2 + 3.0 * cell.c3 * center).abs();
+    let e3 = cell.c3.abs();
+    let farthest = center.abs() + half_width;
+    let nearest = (center.abs() - half_width).max(0.0);
+    let scale = farthest.min(nearest.max(1.0));
+    let mut fewest = f64::INFINITY;
+    for radius in RADII {
+        let inverse = 1.0 / radius;
+        let (reach, rise) =
+            (0.5 * half_width * (radius + inverse), 0.5 * half_width * (radius - inverse));
+        let slope = e1 + (2.0 * e2 + 3.0 * e3 * reach) * reach;
+        let curvature = 2.0 * e2 + 6.0 * e3 * reach;
+        let square = rise * rise;
+        let steepest = e0 + slope * reach + 0.5 * square * curvature + 1.0;
+        let imaginary = rise * (slope + e3 * square);
+        let beyond = reach - half_width;
+        let growth = 0.5 * (square + imaginary * imaginary + steepest * square * curvature)
+            + beyond * (edge_slope + 0.5 * beyond * (steepest * curvature - 1.0).max(0.0))
+            + max_degree as f64 * ((center.abs() + reach + rise) / scale).ln();
+        let share = 1.0 + half_width * (center.abs() + reach + steepest * slope);
+        let constant = 64.0 / 15.0 * share / (UNIT_ROUNDOFF * (1.0 - inverse * inverse));
+        let nodes = (constant.ln() + growth) / (2.0 * radius.ln());
+        if nodes < fewest {
+            fewest = nodes;
+        } else if fewest < f64::INFINITY {
+            break;
+        }
+    }
+    if fewest < TERMINAL_GL_ORDER as f64 {
+        (fewest as usize / GL_LANES + 1) * GL_LANES
+    } else {
+        TERMINAL_GL_ORDER
+    }
+}
 
 /// Remove only tails whose entire moment contribution rounds to zero in f64.
 /// For z >= R > sqrt(k), log(z^k exp(-z²/2)) is concave, so its tangent at R
@@ -2555,182 +2258,49 @@ pub fn gaussian_moment_underflow_radius(max_degree: usize) -> f64 {
     radius
 }
 
-/// Runtime-generated Gauss-Legendre rules for the ladder rungs, computed
-/// once per process by Newton iteration on the Legendre polynomial roots
-/// (standard `gauleg`: cosine initial guess, 3-4 Newton steps to machine
-/// precision). The terminal rung is the certified [`terminal_gl_rule`],
-/// which is also the single source for the GPU kernel.
-fn non_affine_ladder_rules() -> &'static [(Vec<f64>, Vec<f64>)] {
-    static RULES: std::sync::OnceLock<Vec<(Vec<f64>, Vec<f64>)>> = std::sync::OnceLock::new();
-    RULES.get_or_init(|| {
-        NON_AFFINE_LADDER_RUNGS
-            .iter()
-            .map(|&n| gauss_legendre_rule(n))
-            .collect()
-    })
-}
-
-use gam_math::special::gauss_legendre as gauss_legendre_rule;
-
-/// Two-rule agreement certificate for the progressive ladder. `true` when
-/// every MOMENT slot agrees to `NON_AFFINE_LADDER_RTOL` relative to the fine
-/// result's max magnitude. Non-finite results never certify, so they fall
-/// through to the terminal 384-node rung and reproduce the fixed rule's
-/// behavior exactly.
-///
-/// The decision is deliberately moment-only and independent of whether the
-/// caller also computed the cell value: the value- and derivative-only
-/// evaluators MUST select the same ladder rung so they accumulate the moment
-/// vector over the same nodes and return bit-identical moments (the
-/// `derivative_moment_evaluator_matches_value_evaluator_moments` invariant).
-/// Value-bearing callers evaluate the scalar cell probability separately on
-/// the terminal 384-node rule; this certificate governs only the reusable
-/// derivative moment vector.
-fn non_affine_ladder_converged(coarse: &CellMomentVec, fine: &CellMomentVec) -> bool {
-    let mut scale = 0.0_f64;
-    let mut err = 0.0_f64;
-    for (&c, &f) in coarse.iter().zip(fine.iter()) {
-        // f64::max discards a NaN operand, so checking only the reduced
-        // maxima would silently certify a corrupted moment vector.
-        if !(c.is_finite() && f.is_finite()) {
-            return false;
-        }
-        scale = scale.max(f.abs());
-        err = err.max((c - f).abs());
-    }
-    if !(scale.is_finite() && err.is_finite()) {
-        return false;
-    }
-    err <= NON_AFFINE_LADDER_RTOL * scale
-}
-
-/// Progressive-ladder evaluation of a non-affine cell: walk the rule ladder
-/// from 12 nodes upward and return the first result certified by two-rule
-/// agreement; a cell that never certifies returns the terminal 384-node
-/// result, byte-identical to the previous fixed-rule implementation.
-#[inline]
-fn evaluate_non_affine_cell_simd<const COMPUTE_VALUE: bool>(
+/// A finite cell clipped to where its moments are representable, with its rule, or `None` where
+/// nothing is left of it.
+fn finite_cell_rule(
     cell: DenestedCubicCell,
     max_degree: usize,
-) -> (CellMomentVec, f64) {
-    #[cfg(target_arch = "x86_64")]
-    if fma_available() {
-        // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma` feature
-        // this variant enables.
-        return unsafe { evaluate_non_affine_cell_simd_fma::<COMPUTE_VALUE>(cell, max_degree) };
+) -> Option<(DenestedCubicCell, &'static CertifiedGaussLegendreRule)> {
+    let window = representable_non_affine_interval(cell, max_degree)?;
+    Some((window, gl_rule(finite_cell_order(window, max_degree))))
+}
+
+/// The moments of a finite cell.
+fn finite_cell_moments(cell: DenestedCubicCell, max_degree: usize) -> CellMomentVec {
+    match finite_cell_rule(cell, max_degree) {
+        Some((window, rule)) => finite_cell_moments_by_rule(window, max_degree, rule),
+        None => smallvec![0.0; max_degree + 1],
     }
-    evaluate_non_affine_cell_simd_body::<COMPUTE_VALUE>(cell, max_degree)
 }
 
-/// [`evaluate_non_affine_cell_simd_body`] compiled with the `fma` target feature, so the
-/// rule's `mul_add`s are instructions instead of calls.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-fn evaluate_non_affine_cell_simd_fma<const COMPUTE_VALUE: bool>(
-    cell: DenestedCubicCell,
-    max_degree: usize,
-) -> (CellMomentVec, f64) {
-    evaluate_non_affine_cell_simd_body::<COMPUTE_VALUE>(cell, max_degree)
-}
-
-#[inline(always)]
-fn evaluate_non_affine_cell_simd_body<const COMPUTE_VALUE: bool>(
-    cell: DenestedCubicCell,
-    max_degree: usize,
-) -> (CellMomentVec, f64) {
-    let Some(cell) = representable_non_affine_interval(cell, max_degree) else {
-        return (smallvec![0.0; max_degree + 1], 0.0);
-    };
-    let mut prev: Option<(CellMomentVec, f64)> = None;
-    for (nodes, weights) in non_affine_ladder_rules().iter() {
-        let cur =
-            evaluate_non_affine_cell_with_rule::<COMPUTE_VALUE>(cell, max_degree, nodes, weights);
-        if let Some(prev) = prev.as_ref()
-            && non_affine_ladder_converged(&prev.0, &cur.0)
-        {
-            return cur;
-        }
-        prev = Some(cur);
-    }
-    let terminal = terminal_gl_rule();
-    evaluate_non_affine_cell_with_rule::<COMPUTE_VALUE>(
-        cell,
-        max_degree,
-        &terminal.nodes,
-        &terminal.weights,
-    )
-}
-
-/// Rounded operations in one node term of the terminal-rule value sum of a
-/// curved cell (`evaluate_non_affine_cell_value_terminal`) beyond its accumulation: the node
-/// map (2), the expanded cubic (6), `exp` and `Φ` (one ulp each, 2), the two
-/// products (2), then the trailing `half_width` and `√τ` (2).
-pub const NON_AFFINE_VALUE_TERM_OPERATIONS: usize = 14;
-
-/// Value-only evaluation of a non-affine cell on the terminal 384-node rule.
+/// Rounded operations in one node term of a curved cell's value beyond its accumulation: the node map
+/// (2), the cubic (6), `exp` (1), `Φ` ([`NORMAL_CDF_RELATIVE_ERROR`], under 9), the two products (2),
+/// `half_width` and `√τ` (2), and the unit roundoff the rule itself may be off by (1).
 ///
-/// Returns the cell probability integral `∫ exp(-½z²)·Φ(η(z)) dz` (pre the
-/// `1/√τ` normalization) computed bit-for-bit like the value branch of
-/// [`evaluate_non_affine_cell_with_rule`]: the non-fused node map
-/// `z = center + half_width·node`, the expanded (non-Horner)
-/// `η = c0 + c1·z + c2·z² + c3·z³`, the unscaled GL weight, a scalar
-/// `exp(-½z²)`, a plain `+=` in ascending node order, and a single trailing
-/// `·half_width`. The terminal rule has 384 nodes (divisible by 4), so the
-/// general kernel's value path never takes its scalar tail — this loop walks
-/// the same nodes in the same order and therefore reproduces the reference
-/// erfc-noise realization the `1e-13` value contract pins down.
-///
-/// Computing this through `evaluate_non_affine_cell_with_rule::<true>` at
-/// `max_degree = 0` would additionally run the 4-wide SIMD `exp(-q)` moment
-/// sweep and a moment accumulation on every node only to discard the moment
-/// vector. The survival marginal-slope fit evaluates a value per non-affine
-/// partition cell, so that discarded moment work is the dominant waste in the
-/// per-cell pass; this evaluator does only the work the value needs.
-fn evaluate_non_affine_cell_value_terminal(cell: DenestedCubicCell) -> f64 {
-    let Some(cell) = representable_non_affine_interval(cell, 0) else {
-        return 0.0;
-    };
-    let center = 0.5 * (cell.left + cell.right);
-    let half_width = 0.5 * (cell.right - cell.left);
-    let c0 = cell.c0;
-    let c1 = cell.c1;
-    let c2 = cell.c2;
-    let c3 = cell.c3;
-    let mut value_integral = 0.0_f64;
-    let terminal = terminal_gl_rule();
-    for (&node, &weight) in terminal.nodes.iter().zip(terminal.weights.iter()) {
-        let z = center + half_width * node;
-        let eta = c0 + c1 * z + c2 * z * z + c3 * z * z * z;
-        value_integral += weight * (-0.5 * z * z).exp() * normal_cdf(eta);
-    }
-    value_integral * half_width
-}
+/// [`NORMAL_CDF_RELATIVE_ERROR`]: gam_math::probability::NORMAL_CDF_RELATIVE_ERROR
+pub const NON_AFFINE_VALUE_TERM_OPERATIONS: usize = 23;
 
 fn evaluate_non_affine_cell_state(
     cell: DenestedCubicCell,
     branch: ExactCellBranch,
     max_degree: usize,
 ) -> Result<CellMomentState, String> {
-    let (moments, _) = evaluate_non_affine_cell_simd::<false>(cell, max_degree);
-    let value_integral = evaluate_non_affine_cell_value_terminal(cell);
-    // Reference structure: `value_integral * half_width / sqrt(TAU)`. The
-    // half_width factor is already applied inside the rule evaluator, so divide
-    // by sqrt(TAU) here (a true division, NOT multiply-by-reciprocal) to
-    // reproduce the reference's final rounding bit-for-bit.
-    let value = value_integral / (std::f64::consts::TAU).sqrt();
-    // Every node term `w·exp(−z²/2)·Φ(η)` is non-negative and formed to a few
-    // ulps of itself (the node map, the cubic, `exp`, `Φ` and two products), so
-    // the rule's sum, its `half_width` and the `√τ` division keep the value's
-    // relative accuracy: Wilkinson's `γ` over the nodes plus those per-term
-    // operations bounds it (gam#3216).
-    Ok(CellMomentState {
-        branch,
-        value,
-        value_rounding: accumulation_growth(
-            TERMINAL_GL_ORDER + NON_AFFINE_VALUE_TERM_OPERATIONS,
-        ) * value,
-        moments,
-    })
+    let (value, order, moments) = match finite_cell_rule(cell, max_degree) {
+        Some((window, rule)) => (
+            finite_cell_value_by_rule(window, rule),
+            rule.nodes.len(),
+            finite_cell_moments_by_rule(window, max_degree, rule),
+        ),
+        None => (0.0, 0, smallvec![0.0; max_degree + 1]),
+    };
+    // Every node term `w·exp(−z²/2)·Φ(η)` is non-negative and formed to a few ulps of itself, so the
+    // sum keeps the value's relative accuracy: Wilkinson's `γ` over the nodes and those operations
+    // bounds it (gam#3216).
+    let value_rounding = accumulation_growth(order + NON_AFFINE_VALUE_TERM_OPERATIONS) * value;
+    Ok(CellMomentState { branch, value, value_rounding, moments })
 }
 
 fn evaluate_non_affine_cell_derivative_state(
@@ -2738,13 +2308,12 @@ fn evaluate_non_affine_cell_derivative_state(
     branch: ExactCellBranch,
     max_degree: usize,
 ) -> Result<CellDerivativeMomentState, String> {
-    let (moments, _) = evaluate_non_affine_cell_simd::<false>(cell, max_degree);
-    Ok(CellDerivativeMomentState { branch, moments })
+    Ok(CellDerivativeMomentState { branch, moments: finite_cell_moments(cell, max_degree) })
 }
 
 /// A cell's value `∫φ(z)Φ(η(z)) dz` as a quadrature held in log units
-/// (gam#4504). Visits `(z_j, log ω_j)` for the nodes of the terminal
-/// Gauss–Legendre rule on a window `[l, r]` of the cell, with
+/// (gam#4504). Visits `(z_j, log ω_j)` for the nodes of the Gauss–Legendre
+/// rule of [`finite_cell_order`] on a window `[l, r]` of the cell, with
 /// `log ω_j = log(w_j·(r − l)/2) − ½log τ − z_j²/2`, so the value is
 /// `Σ_j ω_j·Φ(η(z_j))` and each derivative channel is the same node sum
 /// against `φ(η)` (a moment contraction `Σ_k ∂c_k·M_k/τ` is that same sum,
@@ -2795,8 +2364,9 @@ pub fn visit_cell_log_quadrature(
     let center = 0.5 * (left + right);
     let half_width = 0.5 * (right - left);
     let log_scale = half_width.ln() - 0.5 * std::f64::consts::TAU.ln();
-    let terminal = terminal_gl_rule();
-    for (&node, &weight) in terminal.nodes.iter().zip(terminal.weights.iter()) {
+    // The calibration's second derivative reads the moments through degree nine.
+    let rule = gl_rule(finite_cell_order(DenestedCubicCell { left, right, ..cell }, 9));
+    for (&node, &weight) in rule.nodes.iter().zip(&rule.weights) {
         let z = center + half_width * node;
         visit(z, weight.ln() + log_scale - 0.5 * z * z);
     }
@@ -2936,23 +2506,10 @@ fn affine_log_window_edge(
     (outer, log_value(outer) - std::f64::consts::LN_2)
 }
 
-/// De-nested cubic cell evaluator.
-///
-/// Affine cells use the closed-form affine anchor; non-affine cells (Quartic
-/// and Sextic branches) are evaluated in a single pass over a fixed
-/// high-order Gauss-Legendre rule on `[left, right]`.
+/// The value and the moments of a de-nested cubic cell: an affine cell from the closed-form anchor
+/// where it is semi-infinite, every finite cell's moments and a curved cell's value from one
+/// Gauss–Legendre rule whose node count the cell itself fixes.
 pub fn evaluate_cell_moments(
-    cell: DenestedCubicCell,
-    max_degree: usize,
-) -> Result<CellMomentState, String> {
-    tail_cell_moment_cache().evaluate(cell, max_degree)
-}
-
-/// Evaluate cell moments without consulting the global affine-tail memo.
-///
-/// This is retained for regression tests and before/after microbenchmarks;
-/// production callers should use [`evaluate_cell_moments`].
-pub(crate) fn evaluate_cell_moments_uncached(
     cell: DenestedCubicCell,
     max_degree: usize,
 ) -> Result<CellMomentState, String> {
@@ -3040,8 +2597,8 @@ pub fn evaluate_cell_moments_cached(
 ) -> Result<CellMomentState, String> {
     // Affine cells bypass the LRU. Every rigid-path cell and every tail cell is
     // semi-infinite and evaluates through the closed-form anchor, which is
-    // cheaper than a single LRU probe. A finite affine cell takes the quadrature
-    // ladder (`affine_cell_moments`), but it only arises under an active deviation
+    // cheaper than a single LRU probe. A finite affine cell takes a quadrature
+    // rule (`affine_cell_moments`), but it only arises under an active deviation
     // runtime, whose callers skip this cache anyway. The
     // LRU exists only to amortize the EXPENSIVE non-affine transport across
     // recurring cells; at large n the row scalars `(a, b)` are unique per
@@ -3053,7 +2610,7 @@ pub fn evaluate_cell_moments_cached(
         if let Some(stats) = stats {
             stats.misses.fetch_add(1, Ordering::Relaxed);
         }
-        return evaluate_cell_moments_uncached(cell, max_degree);
+        return evaluate_cell_moments(cell, max_degree);
     }
     let key = CellFingerprint::new(cell);
     let existing_derivative = match cache.get(&key) {
@@ -3144,7 +2701,7 @@ pub fn evaluate_cell_derivative_moments_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_math::probability::normal_pdf;
+    use gam_math::probability::{normal_cdf, normal_pdf};
 
     /// #3315: the terminal rung is the certified 384-point rule, not a
     /// transcribed table. Its certificate bounds every node within a few ulps
@@ -3154,7 +2711,7 @@ mod tests {
     /// `2·384 − 1` to that same rounding level.
     #[test]
     fn terminal_rule_is_the_certified_gauss_legendre_rule_3315() {
-        let rule = terminal_gl_rule();
+        let rule = gl_rule(TERMINAL_GL_ORDER);
         assert_eq!(rule.nodes.len(), TERMINAL_GL_ORDER);
         assert_eq!(rule.weights.len(), TERMINAL_GL_ORDER);
         let certified = gauss_legendre_certified(TERMINAL_GL_ORDER);
@@ -3360,86 +2917,6 @@ mod tests {
     }
 
     #[test]
-    fn affine_tail_cell_memo_matches_uncached_grid_and_records_hits() {
-        // Use a dedicated local cache so the test's hit/miss/entry counters
-        // are not perturbed by concurrent tests that drive the shared
-        // global memo through `evaluate_cell_moments`. Asserting on the
-        // global counters made this test race-flaky when the suite ran in
-        // parallel.
-        let cache = TailCellMomentCache::default();
-        let c0s = [-2.0, -0.25, 0.0, 1.5];
-        let c1s = [-1.2, -0.05, 0.0, 0.8];
-        let endpoints = [-4.0, -1.0, 0.0, 2.5, 6.0];
-        let degrees = [0_usize, 4, 9, 16, 24];
-
-        for &c0 in &c0s {
-            for &c1 in &c1s {
-                for &endpoint in &endpoints {
-                    for &max_degree in &degrees {
-                        for &(left, right) in
-                            &[(f64::NEG_INFINITY, endpoint), (endpoint, f64::INFINITY)]
-                        {
-                            let cell = DenestedCubicCell {
-                                left,
-                                right,
-                                c0,
-                                c1,
-                                c2: 0.0,
-                                c3: 0.0,
-                            };
-                            let expected = evaluate_cell_moments_uncached(cell, max_degree)
-                                .expect("uncached affine tail moments");
-                            let actual = cache
-                                .evaluate(cell, max_degree)
-                                .expect("cached affine tail moments miss");
-                            let repeat = cache
-                                .evaluate(cell, max_degree)
-                                .expect("cached affine tail moments hit");
-                            assert_eq!(actual.branch, expected.branch);
-                            assert_eq!(repeat.branch, expected.branch);
-                            assert_close_rel(
-                                "tail value miss",
-                                actual.value,
-                                expected.value,
-                                1e-14,
-                            );
-                            assert_close_rel("tail value hit", repeat.value, expected.value, 1e-14);
-                            assert_eq!(actual.moments.len(), expected.moments.len());
-                            assert_eq!(repeat.moments.len(), expected.moments.len());
-                            for (idx, ((a, r), e)) in actual
-                                .moments
-                                .iter()
-                                .zip(repeat.moments.iter())
-                                .zip(expected.moments.iter())
-                                .enumerate()
-                            {
-                                assert_close_rel(
-                                    &format!("tail moment miss[{idx}]"),
-                                    *a,
-                                    *e,
-                                    1e-14,
-                                );
-                                assert_close_rel(&format!("tail moment hit[{idx}]"), *r, *e, 1e-14);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let stats = cache.stats();
-        assert_eq!(stats.misses, stats.entries);
-        assert!(
-            stats.hits >= stats.misses,
-            "expected repeat hits: {stats:?}"
-        );
-        assert!(
-            stats.hit_rate() >= 0.5,
-            "unexpected low hit rate: {stats:?}"
-        );
-    }
-
-    #[test]
     fn non_affine_cell_state_reference_grid_matches_public_moments() {
         let c0s = [-0.4, 0.0, 0.35];
         let c1s = [-0.8, 0.25, 1.1];
@@ -3544,7 +3021,7 @@ mod tests {
         };
         let state = evaluate_affine_cell_state(cell, 6).expect("affine cell");
         let value_numeric = simpson_integral(cell.left, cell.right, 4000, |z| {
-            super::normal_cdf(cell.eta(z)) * normal_pdf(z)
+            normal_cdf(cell.eta(z)) * normal_pdf(z)
         });
         assert_eq!(state.branch, ExactCellBranch::Affine);
         assert!((state.value - value_numeric).abs() < 1e-9);
@@ -3564,7 +3041,7 @@ mod tests {
     /// roundoff in `T_0` and `T_1` like `(n−1)!!`, while `T_n` on a finite interval
     /// shrinks relative to it. On `narrow_bulk` it reached relative error 2.0e-2 at
     /// degree 15 and 2.1e20 at degree 34 (pool job 580277), which is why finite
-    /// affine cells now take the quadrature ladder. The Simpson reference with
+    /// affine cells take the quadrature rule. The Simpson reference with
     /// 20 000 panels carries a truncation error below 1e-11 relative on these
     /// cells, far under the 1e-8 bar. Every cell is measured and printed before any
     /// assertion.
@@ -3798,7 +3275,7 @@ mod tests {
                 _ => unreachable!(),
             };
             assert!(evaluate_affine_cell_state(cell, 3).is_err());
-            assert!(evaluate_cell_moments_uncached(cell, 3).is_err());
+            assert!(evaluate_cell_moments(cell, 3).is_err());
         }
         for cell in [
             DenestedCubicCell {
@@ -3816,7 +3293,7 @@ mod tests {
             },
         ] {
             assert!(evaluate_affine_cell_state(cell, 3).is_err());
-            assert!(evaluate_cell_moments_uncached(cell, 3).is_err());
+            assert!(evaluate_cell_moments(cell, 3).is_err());
         }
     }
 
@@ -3842,8 +3319,7 @@ mod tests {
             },
         ] {
             assert!(branch_cell(cell).is_err());
-            assert!(evaluate_cell_moments_uncached(cell, 3).is_err());
-            assert!(tail_cell_cache_key(cell, 3).is_none());
+            assert!(evaluate_cell_moments(cell, 3).is_err());
         }
     }
 
@@ -3860,7 +3336,7 @@ mod tests {
 
         assert_eq!(branch_cell(cell).unwrap(), ExactCellBranch::Sextic);
         assert_ne!(
-            evaluate_cell_moments_uncached(cell, 9).unwrap().branch,
+            evaluate_cell_moments(cell, 9).unwrap().branch,
             ExactCellBranch::Affine
         );
     }
@@ -4423,7 +3899,6 @@ mod tests {
             c2: -0.02,
             c3: 0.015,
         };
-        let bits = |values: &[f64]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
         for (a, b) in [(0.3, -0.7), (-1.1, 0.45), (0.05, 1.6)] {
             let coeffs = denested_cell_coefficients(score_span, link_span, a, b);
             let cell = DenestedCubicCell {
@@ -4475,22 +3950,11 @@ mod tests {
                 "the operating point a={a}, b={b} gives finite contractions"
             );
 
-            let (moments_portable, value_portable) =
-                evaluate_non_affine_cell_simd_body::<true>(cell, 24);
-            let (moments_dispatched, value_dispatched) =
-                evaluate_non_affine_cell_simd::<true>(cell, 24);
-            assert_eq!(
-                bits(&moments_dispatched[..]),
-                bits(&moments_portable[..]),
-                "rule moments at a={a}"
-            );
-            assert_eq!(value_dispatched.to_bits(), value_portable.to_bits(), "rule value at a={a}");
-
             #[cfg(target_arch = "x86_64")]
             if fma_available() {
                 // SAFETY: `fma_available` is the cached CPU probe for exactly the `fma`
                 // feature these copies enable.
-                let (second_fma, third_fma, fourth_fma, (moments_fma, value_fma)) = unsafe {
+                let (second_fma, third_fma, fourth_fma) = unsafe {
                     (
                         cell_second_derivative_from_moments_fma(
                             cell, &dc_da, &dc_db, &dc_dab, &moments,
@@ -4504,14 +3968,11 @@ mod tests {
                             &dc_dab, &dc_dab, &dc_dbb, &dc_daaa, &dc_daab, &dc_dabb, &dc_dbbb,
                             &zero, &moments,
                         ),
-                        evaluate_non_affine_cell_simd_fma::<true>(cell, 24),
                     )
                 };
                 assert_eq!(second_fma.expect("fma second").to_bits(), second_portable.to_bits());
                 assert_eq!(third_fma.expect("fma third").to_bits(), third_portable.to_bits());
                 assert_eq!(fourth_fma.expect("fma fourth").to_bits(), fourth_portable.to_bits());
-                assert_eq!(bits(&moments_fma[..]), bits(&moments_portable[..]), "fma rule moments");
-                assert_eq!(value_fma.to_bits(), value_portable.to_bits(), "fma rule value");
             }
         }
     }
@@ -5944,7 +5405,7 @@ mod tests {
         };
         let state = evaluate_cell_moments(cell, 6).expect("cell moments");
         let value_numeric = simpson_integral(cell.left, cell.right, 4000, |z| {
-            super::normal_cdf(cell.eta(z)) * normal_pdf(z)
+            normal_cdf(cell.eta(z)) * normal_pdf(z)
         });
         assert!((state.value - value_numeric).abs() < 1e-9);
         for degree in 0..=6 {
@@ -5955,28 +5416,130 @@ mod tests {
         }
     }
 
+    /// A finite cell with the cubic `e0 + e1·δ + e2·δ² + e3·δ³`, `δ = z − center`.
+    fn cell_about(center: f64, half_width: f64, [e0, e1, e2, e3]: [f64; 4]) -> DenestedCubicCell {
+        DenestedCubicCell {
+            left: center - half_width,
+            right: center + half_width,
+            c0: ((-e3 * center + e2) * center - e1) * center + e0,
+            c1: (3.0 * e3 * center - 2.0 * e2) * center + e1,
+            c2: e2 - 3.0 * e3 * center,
+            c3: e3,
+        }
+    }
+
+    /// The largest error of the rule with `order` nodes on `cell`, over what [`finite_cell_order`]
+    /// promises plus the rounding of both sums: one unit roundoff of the value, and of `σᵏ·M_0` for
+    /// every moment. The reference takes eight panels of the cell, each with the largest rule.
+    fn error_over_promise(cell: DenestedCubicCell, max_degree: usize, order: usize) -> f64 {
+        const PANELS: usize = 8;
+        let largest = gl_rule(TERMINAL_GL_ORDER);
+        let edge = |k: usize| match k {
+            PANELS => cell.right,
+            _ => cell.left + (cell.right - cell.left) * k as f64 / PANELS as f64,
+        };
+        let mut moments = vec![0.0; max_degree + 1];
+        let mut value = 0.0;
+        let mut rounding = vec![0.0; max_degree + 1];
+        let mut value_rounding = 0.0;
+        for panel in 0..PANELS {
+            let part = DenestedCubicCell { left: edge(panel), right: edge(panel + 1), ..cell };
+            value += finite_cell_value_by_rule(part, largest);
+            for (sum, moment) in
+                moments.iter_mut().zip(finite_cell_moments_by_rule(part, max_degree, largest))
+            {
+                *sum += moment;
+            }
+            // Each term's own rounding: its sums and products, and the exponent, which magnifies the
+            // rounding of the node and of the cubic.
+            let half_width = 0.5 * (part.right - part.left);
+            for (node, weight) in largest.nodes.iter().zip(&largest.weights) {
+                let z = 0.5 * (part.left + part.right) + half_width * node;
+                let eta = cell.eta(z);
+                let cubic = polynomial_value(&[cell.c0, cell.c1, cell.c2, cell.c3].map(f64::abs), z.abs());
+                let sums = accumulation_growth(TERMINAL_GL_ORDER + NON_AFFINE_VALUE_TERM_OPERATIONS + max_degree);
+                let exponent = accumulation_growth(16) * (z * z + (eta.abs() + 1.0) * cubic);
+                let mass = half_width * weight * (sums + exponent) * (-0.5 * z * z).exp();
+                value_rounding += mass * normal_cdf(eta) / std::f64::consts::TAU.sqrt();
+                let mut term = mass * (-0.5 * eta * eta).exp();
+                for slot in &mut rounding {
+                    *slot += term;
+                    term *= z.abs();
+                }
+            }
+        }
+        let farthest = cell.left.abs().max(cell.right.abs());
+        let nearest = 0.0_f64.clamp(cell.left, cell.right).abs();
+        let scale = farthest.min(nearest.max(1.0));
+        let rule = gl_rule(order);
+        let by_rule = finite_cell_moments_by_rule(cell, max_degree, rule);
+        // Below the normal numbers a relative promise says nothing.
+        let over = |error: f64, promised: f64| error.abs() / (promised + f64::MIN_POSITIVE);
+        let value_error = finite_cell_value_by_rule(cell, rule) - value;
+        let mut errors = vec![over(value_error, UNIT_ROUNDOFF * value + 2.0 * value_rounding)];
+        for (degree, moment) in moments.iter().enumerate() {
+            let promised = UNIT_ROUNDOFF * scale.powi(degree as i32) * moments[0];
+            errors.push(over(by_rule[degree] - moment, promised + 2.0 * rounding[degree]));
+        }
+        // `f64::max` would drop a value that isn't a number.
+        errors.into_iter().fold(0.0, |worst, error| if error <= worst { worst } else { error })
+    }
+
+    /// The node count of [`finite_cell_order`] keeps its promise on cells of every width, place and
+    /// steepness a flexible row meets, and on wider and steeper ones. Half the nodes break it, so the
+    /// count is not a loose one.
     #[test]
-    fn nonaffine_ladder_rejects_nonfinite_moments_932() {
-        let finite: CellMomentVec = (0..=32).map(|k| 1.0 / (k + 1) as f64).collect();
-        assert!(non_affine_ladder_converged(&finite, &finite));
-        let zero = smallvec![0.0; finite.len()];
-        assert!(non_affine_ladder_converged(&zero, &zero));
-        for slot in 0..finite.len() {
-            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                let mut corrupted = finite.clone();
-                corrupted[slot] = invalid;
-                assert!(
-                    !non_affine_ladder_converged(&corrupted, &finite),
-                    "coarse moment {slot}={invalid} must not certify convergence"
-                );
-                assert!(
-                    !non_affine_ladder_converged(&finite, &corrupted),
-                    "fine moment {slot}={invalid} must not certify convergence"
-                );
-                assert!(
-                    !non_affine_ladder_converged(&corrupted, &corrupted),
-                    "matching nonfinite moments at {slot} must not certify convergence"
-                );
+    fn finite_cell_order_keeps_its_promise_and_half_of_it_does_not_979() {
+        let mut state = 0x0979_0000_0384_u64;
+        let mut unit = || (gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 / (1_u64 << 53) as f64;
+        let mut worst = (0.0_f64, String::new());
+        let mut broken_by_half = 0;
+        let mut orders = Vec::new();
+        for case in 0..400 {
+            let max_degree = [0, 9, 16, 34][case % 4];
+            let mut between = |low: f64, high: f64| low + (high - low) * unit();
+            let half_width = between(0.02_f64.ln(), 4.0_f64.ln()).exp();
+            let center = between(-6.0, 6.0);
+            let cubic = [between(-8.0, 8.0), between(-4.0, 4.0), between(-1.0, 1.0), between(-0.5, 0.5)];
+            let cell = cell_about(center, half_width, cubic);
+            let order = finite_cell_order(cell, max_degree);
+            orders.push(order);
+            if order == TERMINAL_GL_ORDER {
+                continue;
+            }
+            let ratio = error_over_promise(cell, max_degree, order);
+            if !(ratio <= worst.0) {
+                worst = (ratio, format!("{cell:?}, degree {max_degree}, {order} nodes"));
+            }
+            let half = (order / 2).next_multiple_of(GL_LANES);
+            if half < order && !(error_over_promise(cell, max_degree, half) <= 1.0) {
+                broken_by_half += 1;
+            }
+        }
+        orders.sort_unstable();
+        eprintln!(
+            "nodes: median {}, nine in ten at most {}, largest {}; largest error over the promise {:.3} at {}; \
+             half the nodes break it on {broken_by_half} of {} cells",
+            orders[orders.len() / 2],
+            orders[orders.len() * 9 / 10],
+            orders[orders.len() - 1],
+            worst.0,
+            worst.1,
+            orders.len()
+        );
+        assert!(worst.0 <= 1.0, "error over the promise {} at {}", worst.0, worst.1);
+        assert!(4 * broken_by_half >= orders.len(), "half the nodes break only {broken_by_half} cells");
+    }
+
+    /// A flexible row integrates some twenty cells of about one knot spacing, several times for each of
+    /// its two times. They must stay cheap: a fixed rule of 384 nodes was most of a fit (#979).
+    #[test]
+    fn a_cell_of_one_knot_spacing_takes_few_nodes_979() {
+        for center in [-2.5, -1.0, 0.0, 0.4, 1.5, 3.0] {
+            for slope in [-1.5, 0.3, 1.0] {
+                let cell = cell_about(center, 0.25, [slope * center, slope, 0.1, -0.05]);
+                let orders = [9, 16].map(|degree| finite_cell_order(cell, degree));
+                assert!(orders[0] <= 20 && orders[1] <= 28, "{orders:?} nodes for {cell:?}");
             }
         }
     }
@@ -5995,12 +5558,12 @@ mod tests {
             c2: 0.000001,
             c3: 0.000000001,
         };
-        let whole = evaluate_cell_moments_uncached(cell, 32).expect("wide cell");
+        let whole = evaluate_cell_moments(cell, 32).expect("wide cell");
         let breaks = [3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 10_000.0];
         let mut partitioned = vec![0.0; 33];
         let mut partitioned_value = 0.0;
         for interval in breaks.windows(2) {
-            let part = evaluate_cell_moments_uncached(
+            let part = evaluate_cell_moments(
                 DenestedCubicCell {
                     left: interval[0],
                     right: interval[1],
@@ -6165,7 +5728,7 @@ mod tests {
         ];
         for cell in cells {
             for degree in [4usize, 9, 15, 21] {
-                let full = evaluate_cell_moments_uncached(cell, degree).expect("full moments");
+                let full = evaluate_cell_moments(cell, degree).expect("full moments");
                 let derivative = evaluate_cell_derivative_moments_uncached(cell, degree)
                     .expect("derivative moments");
                 assert_eq!(full.branch, derivative.branch);
@@ -6273,7 +5836,7 @@ mod tests {
             let mut value_integral = 0.0_f64;
             let center = 0.5 * (cell.left + cell.right);
             let half_width = 0.5 * (cell.right - cell.left);
-            let terminal = terminal_gl_rule();
+            let terminal = gl_rule(TERMINAL_GL_ORDER);
             for (&node, &weight) in terminal.nodes.iter().zip(terminal.weights.iter()) {
                 let z = center + half_width * node;
                 let eta = cell.eta(z);
