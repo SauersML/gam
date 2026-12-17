@@ -27,7 +27,9 @@ print(model.predict(new, interval=0.95))  # table with bands
 The mean interval is a pointwise credible interval. It includes the uncertainty
 in the smoothing parameters whenever the fit could compute it; the result says so
 in `covariance_source`. For a band that covers a whole curve at once, see
-[Term effects](partial-effects.md).
+[Term effects](partial-effects.md). With `shape=` on a smooth, the interval is too
+narrow where the curve is flat: see
+[Shape constraints](formulas.md#shape-constrained-smooths).
 
 ## Conformal intervals
 

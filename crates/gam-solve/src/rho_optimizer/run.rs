@@ -3400,17 +3400,23 @@ fn fall_from_certified_point(
 /// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
 /// and fit assembly compares it with the certified point bit by bit (#2155). Like the
 /// certificate, it starts from the terminal state's own baseline and not from the last probe.
-fn own_certified_point_again(
+/// From a reset baseline it prices the value before the derivatives: these reuse that inner
+/// solution, and a solve for them from the baseline is another one, which can fail where the
+/// certificate's did not.
+pub(super) fn own_certified_point_again(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &mut OuterResult,
 ) -> Result<(), EstimationError> {
-    if terminal_state_is_reset(obj, config) {
+    let baseline = if terminal_state_is_reset(obj, config) {
         obj.reset();
-    }
-    let restored = obj
-        .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
+        obj.eval_with_order(&result.rho, OuterEvalOrder::Value).map(drop)
+    } else {
+        Ok(())
+    };
+    let restored = baseline
+        .and_then(|()| obj.eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient))
         .map_err(|err| {
             EstimationError::RemlOptimizationFailed(format!(
                 "{context}: failed to evaluate the certified point again after probing \
@@ -4196,6 +4202,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         };
         if let Some(certificate) = polished {
             return Ok(certificate);
+        }
+        if certified.is_none() {
+            // The criterion contradicts the decrement, so its bound, which lies below `|Pg|`
+            // by construction, goes too: the coordinate band it replaced decides again.
+            stationarity_bound = solver_bound;
+            bound_source = band_at_point.source;
         }
     }
 

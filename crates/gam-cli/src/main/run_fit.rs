@@ -149,7 +149,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         return Ok(write_model_json(out, &model)?);
     }
     validate_fit_args_preflight(&args, &parsed, &fit_config)?;
-    if parse_surv_response(&parsed.response)?.is_some() {
+    if response_gives_event_times(&parsed.response)? {
         validate_cli_firth_configuration(CliFirthValidation {
             enabled: fit_config.firth,
             family: LikelihoodSpec::royston_parmar(),
@@ -443,7 +443,7 @@ fn run_library_formula_fit(
     Ok(write_payload_json(out, payload)?)
 }
 
-/// Refuse survival-only settings on a response that is not `Surv(...)`. Only the
+/// Refuse survival-only settings on a response without event times. Only the
 /// survival fit path reads them, so on any other response they would be dropped
 /// without a word. Both entry points check the resolved configuration, so a
 /// `--request` document meets the same refusal as the flags.
@@ -461,7 +461,7 @@ fn refuse_survival_only_settings_without_surv(fit_config: &FitConfig) -> Result<
         || !fit_config.baseline_target.trim().eq_ignore_ascii_case("linear")
         || !fit_config.time_basis.trim().eq_ignore_ascii_case("ispline");
     if survival_only {
-        return Err("survival-only options require a Surv(entry, exit, event) response".to_string());
+        return Err("survival-only options require a Surv(...) or SurvInterval(...) response".to_string());
     }
     // `--noise-offset-column` is not judged here: the location-scale and
     // marginal-slope materializers read it, and the standard and
@@ -510,7 +510,7 @@ pub(crate) fn validate_fit_args_preflight(
     // refusals reads the resolved configuration for both entry points. The family
     // routes (survival, transformation-normal, marginal-slope, location-scale) refuse
     // their own conflicting settings in the library materializers.
-    let is_survival = parse_surv_response(&parsed.response)?.is_some();
+    let is_survival = response_gives_event_times(&parsed.response)?;
     refuse_family_mismatched_with_the_response(fit_config, is_survival)?;
     if !is_survival {
         return refuse_survival_only_settings_without_surv(fit_config);
