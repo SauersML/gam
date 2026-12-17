@@ -1323,6 +1323,16 @@ impl ConeLaplace {
         &self.precision
     }
 
+    /// `Λ − M`: `AᵀT̃A`, and what was added along the binding normals. It is never read off `Λ`,
+    /// whose own rounding a strong penalty in `M` can lift above it.
+    pub fn added_precision(&self) -> Array2<f64> {
+        let sites = self.rows.t().dot(&self.site_weighted_rows());
+        match &self.lifted {
+            Some(lifted) => sites + lifted.added_precision(),
+            None => sites,
+        }
+    }
+
     /// `Λ⁻¹`.
     pub fn laplace_precision_inverse(&self) -> &Array2<f64> {
         &self.inverse

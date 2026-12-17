@@ -55,13 +55,14 @@ pub struct DenseSpectralOperator {
     /// The root this operator was priced from (#2959 D2). `None` for one from an
     /// eigendecomposition, whose eigenvalues carry the band `p·ε·‖H‖₂` instead.
     pub(crate) root: Option<HessianRoot>,
-    /// `log|H|` and its componentwise forward-error bound from an LLT of the
-    /// same matrix, installed by [`Self::with_cholesky_logdet`] only when that
-    /// bound is tighter than the eigensolver's Weyl bound (#1561). `None` for
-    /// every other operator.
+    /// The parts `H` was summed from, where it was.
+    pub(crate) parts: Option<Arc<PenalizedCurvature>>,
+    /// `log|H|` and its forward-error bound from a Cholesky factor: that of [`Self::parts`], or
+    /// that of the matrix where its bound is tighter than the eigensolver's Weyl bound (#1561).
+    /// `None` for every other operator.
     pub(crate) factored_logdet: Option<(f64, f64)>,
-    /// A proved lower bound on `H`'s smallest eigenvalue, positive, from the same LLT.
-    /// `None` where no LLT proved one.
+    /// A proved lower bound on `H`'s smallest eigenvalue, positive, from the same factor.
+    /// `None` where no factor proved one.
     pub(crate) softest_floor: Option<f64>,
 }
 
@@ -423,6 +424,7 @@ impl DenseSpectralOperator {
             raw_eigenvalues: eigenvalues.to_vec(),
             epsilon,
             root: None,
+            parts: None,
             factored_logdet: None,
             softest_floor: None,
         })
@@ -478,29 +480,59 @@ impl DenseSpectralOperator {
         let inverse_trace: f64 = factor.inverse_root.factor.iter().map(|entry| entry * entry).sum();
         self.softest_floor = Some((1.0 - cholesky_error) / inverse_trace)
             .filter(|floor| floor.is_finite() && *floor > 0.0);
-        let (smoothing, smoothing_error) = if self.epsilon == 0.0 {
-            (0.0, 0.0)
-        } else {
-            if self.raw_eigenvalues.iter().any(|&sigma| !(sigma > 0.0)) {
-                return self;
-            }
-            let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues);
-            let epsilon = self.epsilon;
-            let mut smoothing = 0.0_f64;
-            let mut smoothing_error = 0.0_f64;
-            for &sigma in &self.raw_eigenvalues {
-                let regularized = spectral_regularize(sigma, epsilon);
-                smoothing += (regularized / sigma).ln();
-                // δ'(σ) = r'(σ)/r(σ) − 1/σ with r'(σ) = ½(1 + σ/√(σ² + 4ε²)).
-                let slope = 0.5 * (1.0 + sigma / sigma.hypot(2.0 * epsilon));
-                smoothing_error += (slope / regularized - sigma.recip()).abs() * band;
-            }
-            (smoothing, smoothing_error)
+        let Some((smoothing, smoothing_error)) = self.smoothing_share() else {
+            return self;
         };
         let bound = cholesky_error + smoothing_error;
         let value = factor.cached_logdet + smoothing;
         if bound < spectral_error && value.is_finite() && bound.is_finite() {
             self.factored_logdet = Some((value, bound));
+        }
+        self
+    }
+
+    /// `Σ ln(r_ε(σ_i)/σ_i)`, what a smooth spectrum prices beside `ln|H|`, and what the rounding of
+    /// the eigenvalues moves it by. `None` where an eigenvalue is not positive.
+    fn smoothing_share(&self) -> Option<(f64, f64)> {
+        let epsilon = self.epsilon;
+        if epsilon == 0.0 {
+            return Some((0.0, 0.0));
+        }
+        if self.raw_eigenvalues.iter().any(|&sigma| !(sigma > 0.0)) {
+            return None;
+        }
+        let band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues);
+        let mut share = 0.0_f64;
+        let mut error = 0.0_f64;
+        for &sigma in &self.raw_eigenvalues {
+            let regularized = spectral_regularize(sigma, epsilon);
+            share += (regularized / sigma).ln();
+            // δ'(σ) = r'(σ)/r(σ) − 1/σ with r'(σ) = ½(1 + σ/√(σ² + 4ε²)).
+            let slope = 0.5 * (1.0 + sigma / sigma.hypot(2.0 * epsilon));
+            error += (slope / regularized - sigma.recip()).abs() * band;
+        }
+        Some((share, error))
+    }
+
+    /// This operator of the sum of `parts`, with `log|H|` from `factor`, their Cholesky factor.
+    ///
+    /// The eigenvalues of the sum are off by its rounding, `ε·‖H‖`, which a strong penalty lifts
+    /// above the softest of them. Where all are active and the parts are positive definite, their
+    /// factor is therefore the only source of the value.
+    pub(crate) fn with_parts(
+        mut self,
+        parts: Arc<PenalizedCurvature>,
+        factor: Option<&PenalizedCholeskyOperator>,
+    ) -> Self {
+        self.parts = Some(parts);
+        let Some(factor) = factor.filter(|_| self.active_mask.iter().all(|&active| active)) else {
+            return self;
+        };
+        self.softest_floor = factor.softest_floor();
+        if let (Some(error), Some((smoothing, smoothing_error))) =
+            (factor.logdet_forward_error(), self.smoothing_share())
+        {
+            self.factored_logdet = Some((factor.logdet() + smoothing, error + smoothing_error));
         }
         self
     }
@@ -1168,6 +1200,10 @@ impl HessianFactorization for DenseSpectralOperator {
 
     fn as_exact_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
         Some(self)
+    }
+
+    fn penalized_parts(&self) -> Option<&PenalizedCurvature> {
+        self.parts.as_deref()
     }
 
     fn root_range(&self) -> Option<RootRange<'_>> {

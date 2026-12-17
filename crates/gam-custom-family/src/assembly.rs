@@ -93,15 +93,15 @@ fn inner_assembly<'dp>(
     Ok((assembly, log_lambdas))
 }
 
-/// `c·S_λ` over the blocks and the joint penalties, and `c·(H + S_λ)`, both symmetric, in the
-/// scale `c` the family states its curvature in.
+/// `c·S_λ` over the blocks and the joint penalties, and `c·(H + S_λ)` as its parts, in the scale
+/// `c` the family states its curvature in.
 fn penalized_curvature(
     inner: &BlockwiseInnerResult,
     likelihood: &LikelihoodCurvature,
     ranges: &[(usize, usize)],
     total: usize,
     options: &BlockwiseFitOptions,
-) -> (Array2<f64>, Array2<f64>) {
+) -> (Array2<f64>, PenalizedCurvature) {
     let mut penalty = Array2::<f64>::zeros((total, total));
     add_joint_penalty_to_matrix(
         &mut penalty,
@@ -109,10 +109,10 @@ fn penalized_curvature(
         inner.penalties.s_lambdas(),
         options.joint_penalties.as_deref(),
     );
-    penalty *= likelihood.rho_curvature_scale;
-    let mut precision = &likelihood.hessian + &penalty;
-    symmetrize_dense_in_place(&mut precision);
-    (penalty, precision)
+    let scale = likelihood.rho_curvature_scale;
+    penalty *= scale;
+    let root = inner.penalties.stacked_root(ranges, total, scale);
+    (penalty, PenalizedCurvature::new(likelihood.hessian.clone(), root))
 }
 
 /// The projected log-determinant of `precision`, as the kernel that differentiates it.
@@ -239,18 +239,15 @@ pub(crate) fn joint_outer_evaluate(
     let scale = likelihood.rho_curvature_scale;
     let ranges = block_param_ranges(specs);
     let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
-    let with = |curvature: Option<&Array2<f64>>| {
-        let mut matrix = precision.clone();
-        if let Some(curvature) = curvature {
-            // The factorization reads one triangle, and near separation the two of `H_Φ`
-            // round apart enough to move its spectrum (gam#1395, #1854).
-            matrix.scaled_add(scale, curvature);
-            symmetrize_dense_in_place(&mut matrix);
-        }
-        matrix
+    // Near separation the two triangles of `H_Φ` round apart enough to move the spectrum of the one
+    // that a factorization reads (gam#1395, #1854). The parts take their mean.
+    let with = |curvature: Option<&Array2<f64>>| match curvature {
+        Some(curvature) => precision.with_added(scale, curvature),
+        None => precision.clone(),
     };
-    let factor = |matrix: Array2<f64>| {
-        factor_joint_hessian(&matrix, pseudo_logdet_mode).map_err(CustomFamilyError::trial_point)
+    let factor = |parts: PenalizedCurvature| {
+        factor_penalized_curvature(parts, pseudo_logdet_mode)
+            .map_err(CustomFamilyError::trial_point)
     };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
     let hessian_op = factor(with(curvature))?;
@@ -269,7 +266,7 @@ pub(crate) fn joint_outer_evaluate(
             Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
             _ => curvature,
         };
-        projected_kernel(inner, with(priced), &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, with(priced).sum(), &penalty, hessian_op.as_ref())?
     } else {
         None
     };
@@ -413,10 +410,10 @@ pub(crate) fn joint_outer_evaluate_efs(
     let scale = likelihood.rho_curvature_scale;
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
-    let hessian_op = factor_joint_hessian(&precision, pseudo_logdet_mode)
+    let hessian_op = factor_penalized_curvature(precision.clone(), pseudo_logdet_mode)
         .map_err(CustomFamilyError::trial_point)?;
     let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
-        projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
+        projected_kernel(inner, precision.sum(), &penalty, hessian_op.as_ref())?
     } else {
         None
     };
