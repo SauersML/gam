@@ -3113,7 +3113,7 @@ pub fn build_measure_jet_basis_psi_derivatives(
     }
 
     let n_cands = raw.len();
-    let mut penalties_first: Vec<Vec<Array2<f64>>> =
+    let mut penalties_first: Vec<Vec<PenaltyPsiDerivative>> =
         (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
     let mut penalties_second_diag: Vec<Vec<Array2<f64>>> =
         (0..n_coords).map(|_| Vec::with_capacity(n_cands)).collect();
@@ -3129,7 +3129,7 @@ pub fn build_measure_jet_basis_psi_derivatives(
                 &candidate.first[coord],
                 &candidate.second_diag[coord],
             );
-            penalties_first[coord].push(s_first);
+            penalties_first[coord].push(s_first.into());
             penalties_second_diag[coord].push(s_second);
         }
         for (pair_idx, &(a, b)) in pairs.iter().enumerate() {
@@ -3797,7 +3797,7 @@ mod tests {
         );
         for level in 0..l_count {
             let fd = (&ap[level] - &am[level]) / (2.0 * h);
-            let analytic = &derivs.penalties_first[0][level];
+            let analytic = &derivs.penalties_first[0][level].matrix;
             let scale = fd.iter().fold(1e-30_f64, |acc, v| acc.max(v.abs()));
             for (x, y) in analytic.iter().zip(fd.iter()) {
                 assert!(
@@ -3809,6 +3809,7 @@ mod tests {
         // The function-space null candidate is independent of α.
         assert!(
             derivs.penalties_first[0][l_count]
+                .matrix
                 .iter()
                 .all(|v| *v == 0.0),
             "null-component candidate must have zero α drift"
@@ -4018,6 +4019,7 @@ mod tests {
                 .iter()
                 .fold(1e-10_f64, |acc, value| acc.max(value.abs()));
             for (analytic, finite_difference) in derivs.penalties_first[0][candidate]
+                .matrix
                 .iter()
                 .zip(fd_penalty_first.iter())
             {

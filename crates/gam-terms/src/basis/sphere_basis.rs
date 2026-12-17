@@ -1369,7 +1369,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     include_intercept: bool,
     z_opt: Option<&Array2<f64>>,
     aniso_log_scales: Option<&[f64]>,
-) -> Result<(Vec<Array2<f64>>, Vec<Array2<f64>>), BasisError> {
+) -> Result<(Vec<PenaltyPsiDerivative>, Vec<Array2<f64>>), BasisError> {
     let (p, d) = centers.dim();
     if d == 0 {
         crate::bail_invalid_basis!("a Matérn smooth needs at least one covariate");
@@ -1492,7 +1492,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
         let Some(operator) = NormalizedOperator::new(&operator) else { continue };
         let slope = operator.slope(slope);
         second.push(operator.second(&slope, &slope, bend));
-        first.push(slope.penalty);
+        first.push(operator.derivative(&slope));
     }
     Ok((first, second))
 }
@@ -3388,7 +3388,7 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
         let minus = forward_penalties(&centers, log_kappa - h);
         let fd_first = (&plus[0] - &minus[0]) / (2.0 * h);
         let fd_second = (&plus[0] - &(&center[0] * 2.0) + &minus[0]) / (h * h);
-        let first_gap = max_abs(&(&first[0] - &fd_first));
+        let first_gap = max_abs(&(&first[0].matrix - &fd_first));
         let second_gap = max_abs(&(&second[0] - &fd_second));
         let first_scale = max_abs(&fd_first).max(1.0);
         let second_scale = max_abs(&fd_second).max(1.0);
@@ -3516,7 +3516,7 @@ mod penalty_normalization_tests {
             let (minus, _) = blocks(psi - h);
             assert_eq!(second.len(), 4, "all four penalties are active");
             for (block, second) in second.iter().enumerate() {
-                let difference = (&plus[block] - &minus[block]) / (2.0 * h);
+                let difference = (&plus[block].matrix - &minus[block].matrix) / (2.0 * h);
                 // The difference itself is good to about 1e-8 here.
                 let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
                 for (got, want) in second.iter().zip(&difference) {

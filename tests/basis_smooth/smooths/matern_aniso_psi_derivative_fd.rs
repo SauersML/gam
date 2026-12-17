@@ -144,7 +144,7 @@ fn aniso_penalty_raw_psi_derivatives_match_single_axis_fd() {
                 / (coarse * coarse);
             // A second difference at this step resolves about 1e-3 of the scale.
             for (order, numeric, exact, share) in
-                [(1, slope, &first[block], 1e-5), (2, bend, &second[block], 2e-3)]
+                [(1, slope, &first[block].matrix, 1e-5), (2, bend, &second[block], 2e-3)]
             {
                 assert_eq!(numeric.dim(), exact.dim());
                 let error = largest(&(numeric - exact));

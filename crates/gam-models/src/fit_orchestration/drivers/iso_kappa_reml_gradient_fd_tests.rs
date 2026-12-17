@@ -891,7 +891,7 @@ fn iso_kappa_duchon_dx_dpsi_matches_fd() {
             .expect("Duchon derivative should be available");
     let global_range = derivative_bundle.0;
     let p_total = derivative_bundle.1;
-    let implicit_operator = derivative_bundle.8;
+    let implicit_operator = derivative_bundle.6;
     let op = implicit_operator.unwrap_or_else(|| panic!("{} failed", "Duchon derivative should expose implicit operator"));
     let p = op.p_out();
     assert_eq!(p_total, design.design.ncols());
