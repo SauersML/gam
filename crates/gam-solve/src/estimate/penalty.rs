@@ -411,6 +411,7 @@ impl ParametricColumnConditioning {
         if let PosteriorCenter::Shifted(shift) = &mut result.artifacts.posterior_center {
             *shift = self.backtransform_beta(shift);
         }
+        result.artifacts.covariance_roots.carry(|root| self.left_multiply_by_m(root));
         result.covariance_conditional = result
             .covariance_conditional
             .take()

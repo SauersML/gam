@@ -223,6 +223,28 @@ fn data_root_rows(
     Ok(root)
 }
 
+/// The upper triangular `T` with `TᵀT = XᵀWX + Σ_k λ_k S_k`, from the rows of the design and of
+/// the penalties. The formed sum rounds away what the rows say about nearly collinear columns.
+pub(crate) fn hessian_triangle(inputs: &HessianRootInputs<'_>) -> Result<Array2<f64>, String> {
+    let data = data_root_rows(inputs, MemoryGovernor::global())?;
+    let mut rows = data.rows.clone();
+    for (penalty, &lambda) in inputs.penalties.iter().zip(inputs.lambdas) {
+        for penalized in penalty.root.rows() {
+            let mut row = Array1::zeros(inputs.design.ncols());
+            row.slice_mut(s![penalty.col_range.clone()]).assign(&(&penalized * lambda.sqrt()));
+            rows.push(row);
+        }
+    }
+    // A penalty at its limit is longer than the data by many digits. With the longest rows first,
+    // the reflections don't mix its rounding into the data.
+    rows.sort_by(|a, b| b.dot(b).total_cmp(&a.dot(a)));
+    let mut stacked = Array2::zeros((rows.len(), inputs.design.ncols()).f());
+    for (mut target, row) in stacked.rows_mut().into_iter().zip(&rows) {
+        target.assign(row);
+    }
+    Ok(householder_r(stacked))
+}
+
 /// How far `Σ log σ_i` off the assembled spectrum can be from the truth.
 ///
 /// `eigh` perturbs `H` by `‖ΔH‖₂ = O(p·ε·σ_max)`, and to first order

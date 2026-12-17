@@ -414,7 +414,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
-) -> Result<Option<Array2<f64>>, EstimationError> {
+) -> Result<Option<crate::strength_average::AveragedCorrection>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(

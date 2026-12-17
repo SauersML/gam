@@ -2391,6 +2391,7 @@ pub(crate) fn smoothing_corrected(
             noise: NoiseVariance::Known(1.0),
         }
         .averaged_correction(&ambient, &rho_covariance)
+        .map(|averaged| averaged.map(|averaged| averaged.matrix))
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
