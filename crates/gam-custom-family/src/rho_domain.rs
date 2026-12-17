@@ -47,7 +47,7 @@ pub(crate) fn resolvability_rho_domain(
     n_rho: usize,
     family_floor: Option<f64>,
 ) -> Result<(Array1<f64>, Array1<f64>), CustomFamilyError> {
-    resolvability_rho_domain_and_limit_faces(specs, layout, n_rho, family_floor)
+    resolvability_rho_domain_and_limit_faces(specs, layout, n_rho, family_floor, None)
         .map(|domain| (domain.lower, domain.upper))
 }
 
@@ -62,11 +62,14 @@ pub(crate) struct ResolvabilityRhoDomain {
     pub(crate) upper_is_limit: Vec<bool>,
 }
 
+/// `parameters` are the family's own that the search moves too. They measure the strengths against
+/// the likelihood's curvature, and their intervals follow those of the strengths.
 pub(crate) fn resolvability_rho_domain_and_limit_faces(
     specs: &[ParameterBlockSpec],
     layout: &PenaltyLabelLayout,
     n_rho: usize,
     family_floor: Option<f64>,
+    parameters: Option<&OuterParameterDomain>,
 ) -> Result<ResolvabilityRhoDomain, CustomFamilyError> {
     use gam_solve::estimate::rho_domain::{coordinate_domain, term_resolvability};
     let mut spans: Vec<Option<TermSpan>> = vec![None; n_rho];
@@ -145,7 +148,11 @@ pub(crate) fn resolvability_rho_domain_and_limit_faces(
         lower_is_limit: vec![false; n_rho],
         upper_is_limit: vec![false; n_rho],
     };
+    let (smallest, largest) = parameters.map_or((0.0, 0.0), |own| own.log_curvature);
     for (outer, span) in spans.into_iter().enumerate() {
+        let span = span.map(|((lower, upper), identified)| {
+            ((lower + smallest, upper + largest), identified)
+        });
         let (lower, upper) = coordinate_domain(span.map(|(interval, _)| interval), family_floor);
         if !(lower <= upper) {
             return Err(CustomFamilyError::InvalidInput {
@@ -162,6 +169,12 @@ pub(crate) fn resolvability_rho_domain_and_limit_faces(
             domain.lower_is_limit[outer] = identified && lower == interval.0;
             domain.upper_is_limit[outer] = upper == interval.1;
         }
+    }
+    if let Some(own) = parameters {
+        domain.lower = domain.lower.iter().chain(&own.lower).copied().collect();
+        domain.upper = domain.upper.iter().chain(&own.upper).copied().collect();
+        domain.lower_is_limit.extend(&own.lower_is_limit);
+        domain.upper_is_limit.resize(domain.upper.len(), false);
     }
     Ok(domain)
 }

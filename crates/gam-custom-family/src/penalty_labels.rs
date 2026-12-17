@@ -50,7 +50,10 @@ pub(crate) struct PenaltyLabelLayout {
     pub(crate) penalty_counts: Vec<usize>,
     pub(crate) physical_to_outer: Vec<Option<usize>>,
     pub(crate) fixed_log_lambdas: Vec<Option<f64>>,
+    /// Where the search starts: the labeled strengths, then the family's own parameters.
     pub(crate) initial_rho: Array1<f64>,
+    /// How many of the outer coordinates are parameters of the family. They come last.
+    pub(crate) family_parameters: usize,
     /// Full-width cross-block joint penalties (gam#1587: the reference-symmetric
     /// `M⊗S_t` multinomial penalty). Empty for every family whose
     /// `joint_penalty_specs()` returns no specs (all paths below are then
@@ -75,11 +78,44 @@ impl PenaltyLabelLayout {
         self.physical_to_outer.len()
     }
 
-    /// The outer coordinate of every strength the evaluator counts: those of the blocks, then
-    /// the joint ones. A fixed strength has none.
+    /// The outer coordinate of everything the evaluator counts: the strengths of the blocks, then
+    /// the joint ones, then the family's parameters. A fixed strength has none.
     pub(crate) fn all_to_outer(&self) -> Vec<Option<usize>> {
         let joint = self.joint_to_outer.iter().map(|&outer| Some(outer));
-        self.physical_to_outer.iter().copied().chain(joint).collect()
+        let parameters = (self.strengths()..self.initial_rho.len()).map(Some);
+        self.physical_to_outer.iter().copied().chain(joint).chain(parameters).collect()
+    }
+
+    /// How many of the outer coordinates are smoothing strengths. They come first.
+    pub(crate) fn strengths(&self) -> usize {
+        self.initial_rho.len() - self.family_parameters
+    }
+
+    /// Let the search move the family's own parameters too, from `start`.
+    pub(crate) fn append_family_parameters(&mut self, start: &Array1<f64>) {
+        self.initial_rho = self.initial_rho.iter().chain(start).copied().collect();
+        self.family_parameters = start.len();
+    }
+
+    /// The family's parameters in an outer point.
+    pub(crate) fn parameters_of(&self, theta: &Array1<f64>) -> Array1<f64> {
+        theta.slice(ndarray::s![self.strengths()..]).to_owned()
+    }
+
+    /// The family at an outer point.
+    pub(crate) fn family_at<'a, F: CustomFamily + Clone>(
+        &self,
+        family: &'a F,
+        theta: &Array1<f64>,
+    ) -> Result<std::borrow::Cow<'a, F>, CustomFamilyError> {
+        use std::borrow::Cow;
+        match family.outer_parameters().filter(|_| self.family_parameters > 0) {
+            None => Ok(Cow::Borrowed(family)),
+            Some(parameters) => parameters
+                .at(self.parameters_of(theta).view())
+                .map(Cow::Owned)
+                .map_err(CustomFamilyError::trial_point),
+        }
     }
 
     /// The outer coordinates that move the given strengths, each once and in order.
@@ -222,6 +258,7 @@ pub(crate) fn penalty_label_layout_with_joint(
         physical_to_outer,
         fixed_log_lambdas,
         initial_rho: Array1::from_vec(initial),
+        family_parameters: 0,
         joint_specs: std::sync::Arc::new(joint_specs),
         joint_roots: std::sync::Arc::new(joint_roots),
         joint_to_outer,
@@ -262,25 +299,20 @@ pub(crate) fn aggregate_labeled_gradient(
     gradient: &Array1<f64>,
     layout: &PenaltyLabelLayout,
 ) -> Result<Array1<f64>, CustomFamilyError> {
-    // The evaluator gradient is the per-block physical coords followed by the
-    // appended joint coords (gam#1587). When no joint penalties are present this
-    // is exactly the legacy per-block length.
-    let expected = layout.physical_count() + layout.joint_specs.len();
-    if gradient.len() != expected {
+    let to_outer = layout.all_to_outer();
+    if gradient.len() != to_outer.len() {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
-                "physical gradient length mismatch: got {}, expected {} (per-block {} + joint {})",
+                "the evaluator's gradient has {} coordinates for a layout of {}",
                 gradient.len(),
-                expected,
-                layout.physical_count(),
-                layout.joint_specs.len(),
+                to_outer.len(),
             ),
         });
     }
     let mut out = Array1::<f64>::zeros(layout.initial_rho.len());
-    for (slot, outer) in layout.all_to_outer().into_iter().enumerate() {
+    for (&value, outer) in gradient.iter().zip(to_outer) {
         if let Some(outer) = outer {
-            out[outer] += gradient[slot];
+            out[outer] += value;
         }
     }
     Ok(out)

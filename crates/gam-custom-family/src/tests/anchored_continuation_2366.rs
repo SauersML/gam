@@ -385,6 +385,7 @@ fn continuation_corrector_builds_only_the_coefficient_product_2714() {
         &options,
         &penalty_counts,
         &rho,
+        Array1::zeros(0),
         gam_problem::RhoPrior::Flat,
         mode,
         EvalMode::ValueOnly,

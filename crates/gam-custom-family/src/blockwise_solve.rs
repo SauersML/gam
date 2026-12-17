@@ -23,23 +23,16 @@ pub(crate) fn aggregate_labeled_hessian(
     hessian: &Array2<f64>,
     layout: &PenaltyLabelLayout,
 ) -> Result<Array2<f64>, CustomFamilyError> {
-    // The blocks' penalties come first and the joint ones after them (gam#1587).
-    let n_joint = layout.joint_specs.len();
-    let expected = layout.physical_count() + n_joint;
-    if hessian.nrows() != expected || hessian.ncols() != expected {
+    let to_outer = layout.all_to_outer();
+    if hessian.dim() != (to_outer.len(), to_outer.len()) {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
-                "physical Hessian shape mismatch: got {}x{}, expected {}x{} (per-block {} + joint {})",
-                hessian.nrows(),
-                hessian.ncols(),
-                expected,
-                expected,
-                layout.physical_count(),
-                n_joint,
+                "the evaluator's Hessian is {:?} for a layout of {} coordinates",
+                hessian.dim(),
+                to_outer.len(),
             ),
         });
     }
-    let to_outer = layout.all_to_outer();
     let mut out = Array2::<f64>::zeros((layout.initial_rho.len(), layout.initial_rho.len()));
     for (i, oi) in to_outer.iter().enumerate() {
         let Some(oi) = *oi else { continue };
@@ -80,24 +73,27 @@ pub(crate) fn add_labeled_rho_prior_to_outer_eval(
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     // The prior is on the labeled strength, so it is added once, after the pullback from the
-    // physical penalties: `V_label(ρ) = V_base(Eρ) + π(ρ)`.
+    // physical penalties: `V_label(ρ) = V_base(Eρ) + π(ρ)`. A family's own parameters, which
+    // follow the strengths, have none.
     if matches!(rho_prior, gam_problem::RhoPrior::Flat) {
         return Ok(result);
     }
-    let (cost, gradient, hessian) = rho_prior_cost_gradient_hessian(rho_prior, rho)?;
+    let strengths = rho.slice(ndarray::s![..rho.len() - result.hyper_values.len()]).to_owned();
+    let (cost, gradient, hessian) = rho_prior_cost_gradient_hessian(rho_prior, &strengths)?;
     result.objective += cost;
     result.criterion_components[0] += cost;
     if eval_mode != EvalMode::ValueOnly {
-        if result.gradient.len() != gradient.len() {
+        if gradient.len() != strengths.len() {
             return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
                     "rho prior gradient length mismatch: got {}, expected {}",
                     gradient.len(),
-                    result.gradient.len()
+                    strengths.len()
                 ),
             });
         }
-        result.gradient += &gradient;
+        let mut own = result.gradient.slice_mut(ndarray::s![..strengths.len()]);
+        own += &gradient;
     }
     if eval_mode == EvalMode::ValueGradientHessian
         && let Some(prior_hessian) = hessian
@@ -172,15 +168,19 @@ pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     let per_block = split_log_lambdas(&physical_rho, &layout.penalty_counts)?;
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let inner = inner_blockwise_fit(
-        family,
+        &*layout.family_at(family, rho)?,
         specs,
         &per_block,
         labeled_options.as_ref(),
         warm_start,
     )?;
     if !inner.converged {
-        let mut refusal =
-            inner_solve_not_converged_error(&inner, labeled_options.as_ref(), physical_rho.len(), 0);
+        let mut refusal = inner_solve_not_converged_error(
+            &inner,
+            labeled_options.as_ref(),
+            physical_rho.len(),
+            layout.family_parameters,
+        );
         refusal.restate_descending_ray(&|ray| {
             ray.rho_indices = layout.outer_coordinates(&ray.rho_indices);
         });
@@ -212,11 +212,12 @@ pub(crate) fn outerobjective_from_coefficient_mode_labeled<
     let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let base = evaluate_custom_family_hyper_from_coefficient_mode(
-        family,
+        &*layout.family_at(family, rho)?,
         specs,
         labeled_options.as_ref(),
         &layout.penalty_counts,
         &physical_rho,
+        layout.parameters_of(rho),
         gam_problem::RhoPrior::Flat,
         inner,
         eval_mode,
