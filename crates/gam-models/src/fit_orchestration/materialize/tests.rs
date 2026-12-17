@@ -733,13 +733,11 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
 /// #1561 incidental bug: the Gaussian location-scale joint fit must not abort
 /// (panic or hard-error) when the scale smooth is requested at a larger basis
 /// size (`bs='tps', k>=20`). The owner's #1561 investigation reported a
-/// joint-Newton crash there (`phantom_multiplier_with_well_conditioned_H`,
-/// carrying-block μ) — a KKT-refusal robustness failure that is independent of
+/// joint-Newton refusal there — a robustness failure that is independent of
 /// the (research-grade) scale-block λ-selection metric. A valid model spec
 /// must always either fit or return a catchable error, never panic. This
 /// reproduction fits the #1561 heteroscedastic-sinusoid fixture with the scale
-/// formula at k=25 and asserts the call returns (Ok or Err) without panicking
-/// and without bubbling the KKT cert-refusal diagnosis as a user-facing abort.
+/// formula at k = 20, 25 and 30 and asserts that every fit succeeds.
 #[test]
 fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
     let n = 200usize;
@@ -782,8 +780,7 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         .expect("load locscale dataset");
 
     // Sweep the scale-basis size across and above the k>=20 boundary the owner
-    // reported as the joint-Newton crash region. Each must fit (Ok) without
-    // panicking and without bubbling the KKT cert-refusal as a user abort.
+    // reported as the joint-Newton crash region.
     for k in [20usize, 25, 30] {
         let config = FitConfig {
             family: Some("gaussian".to_string()),
@@ -810,22 +807,8 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         });
         match result {
             Ok(_) => {}
-            Err(e) => {
-                let msg = e.to_string();
-                assert!(
-                    !msg.contains("phantom_multiplier_with_well_conditioned_H"),
-                    "#1561: location-scale fit with a k={k} scale smooth bubbled a KKT \
-                     cert-refusal (phantom_multiplier_with_well_conditioned_H) as a user-facing \
-                     abort; the joint solver must recover (rho-anneal/seed-retry) on a \
-                     well-conditioned penalized Hessian instead of refusing. Got: {msg}"
-                );
-                // Any other error is still a fit-quality/spec issue, not the
-                // robustness crash this guard targets — surface it so the guard
-                // stays honest about what it does and does not cover.
-                panic!(
-                    "#1561: location-scale fit with a k={k} scale smooth returned an unexpected \
-                     error (not the targeted KKT crash): {msg}"
-                );
+            Err(error) => {
+                panic!("#1561: location-scale fit with a k={k} scale smooth failed: {error}")
             }
         }
     }

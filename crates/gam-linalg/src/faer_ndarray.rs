@@ -2017,8 +2017,6 @@ pub struct PivotedQrRank {
     pub rank: usize,
     /// The backward-error band `‖ΔA‖_F` the trailing blocks are compared to.
     pub band: f64,
-    /// `T_k` for `k = 0..=min(m, n)`. `T_0 = ‖R̂‖_F` and `T_{min(m,n)} = 0`.
-    pub trailing_norms: Vec<f64>,
 }
 
 impl PivotedQrRank {
@@ -2042,6 +2040,7 @@ impl PivotedQrRank {
                 context: "pivoted QR rank: the factor has non-finite entries",
             });
         }
+        // `T_k` for `k = 0..=min(m, n)`: `T_0 = ‖R̂‖_F` and `T_{min(m,n)} = 0`.
         // Summed from the bottom, scaled by the largest entry so the squares
         // cannot overflow. The running sum only grows, so `T_k` is exactly
         // non-increasing in `k`.
@@ -2062,11 +2061,7 @@ impl PivotedQrRank {
             trailing_norms[0],
         );
         let rank = trailing_norms.iter().filter(|&&norm| norm > band).count();
-        Ok(Self {
-            rank,
-            band,
-            trailing_norms,
-        })
+        Ok(Self { rank, band })
     }
 }
 
@@ -2171,33 +2166,6 @@ pub fn rrqr_with_permutation<S: Data<Elem = f64>>(
     })
 }
 
-/// Result of a Gram-driven column-pivoted RRQR (see
-/// [`rrqr_from_gram_with_permutation`]). It carries the same rank, permutation
-/// and band as [`RrqrWithPermutation`], plus a `verdict_margin` that measures
-/// how unambiguous the rank cut is. A large margin means squaring the design
-/// into a Gram could not have flipped any rank decision. A small margin means
-/// the verdict sits near the cliff, and the caller should re-confirm it on the
-/// full (un-squared) design.
-pub struct RrqrFromGram {
-    pub rank: usize,
-    pub column_permutation: Vec<usize>,
-    /// The backward-error band [`PivotedQrRank::band`] the rank was read
-    /// against, priced for the tall `m_rows × p` design.
-    pub rank_tol: f64,
-    /// The smallest of three ratios, all `≥ 1` exactly when the verdict is
-    /// clear of its cliff:
-    ///
-    /// - `T_{rank−1} / band`: how far the smallest kept trailing block is
-    ///   above the band.
-    /// - `band / T_rank`: how far the largest dropped trailing block is below
-    ///   it.
-    /// - `min kept |R_ii| / (√ε·|R_00|)`: how far the smallest kept pivot is
-    ///   above the Gram-squaring precision floor.
-    ///
-    /// It is `∞` when no term applies, for example at rank 0 with a zero Gram.
-    pub verdict_margin: f64,
-}
-
 /// Column-pivoted rank-revealing QR computed from the design's `p × p` Gram
 /// `G = AᵀA` (or penalty-augmented `AᵀA + SᵀS`) instead of from the tall
 /// `m × p` design itself.
@@ -2213,8 +2181,7 @@ pub struct RrqrFromGram {
 /// Take any square-root factor `F` with `FᵀF = G`. Running col-piv QR on `F`
 /// reproduces the pivot order and the rows of `R` (up to sign) that col-piv QR
 /// on the original `m × p` matrix would produce, because both see the same
-/// column geometry. This lets the joint identifiability rank verdict run in
-/// `O(p³)` instead of streaming all `m ≈ 2·10⁵` rows again.
+/// column geometry. It costs `O(p³)` instead of another pass over all rows.
 ///
 /// # Band
 ///
@@ -2224,25 +2191,23 @@ pub struct RrqrFromGram {
 /// `‖R‖_F = ‖F‖_F = ‖A‖_F`, so the band ([`PivotedQrRank`]) is the one the tall
 /// [`rrqr_with_permutation`] computes, up to the rounding of `G`.
 ///
-/// # Finite-precision guard
+/// # Finite precision
 ///
-/// Forming `G = AᵀA` squares the condition number, so a rank decision that sits
-/// right at the band could in principle flip. The returned `verdict_margin`
-/// lets the caller detect that case and re-confirm on the tall design. In the
-/// common well-separated case (full column rank, every trailing block orders of
-/// magnitude above the band, every pivot far above the Gram floor) the margin
-/// is large and the tall pass is not needed.
+/// Forming `G = AᵀA` squares the condition number. A singular value below
+/// `√ε·σ_max` is lost in the rounding of `G`, and the square root brings it back
+/// as a pivot near `√ε·σ_max`, so an exactly dependent column can count towards
+/// the rank (gam#933). Read the rank of a design from the design; the pivot
+/// order, which still places such a column last, does not depend on that cut.
 pub fn rrqr_from_gram_with_permutation<S: Data<Elem = f64>>(
     gram: &ArrayBase<S, Ix2>,
     m_rows: usize,
-) -> Result<RrqrFromGram, FaerLinalgError> {
+) -> Result<RrqrWithPermutation, FaerLinalgError> {
     let p = gram.ncols();
     if p == 0 {
-        return Ok(RrqrFromGram {
+        return Ok(RrqrWithPermutation {
             rank: 0,
             column_permutation: Vec::new(),
             rank_tol: 0.0,
-            verdict_margin: 0.0,
         });
     }
     if gram.nrows() != p {
@@ -2275,69 +2240,11 @@ pub fn rrqr_from_gram_with_permutation<S: Data<Elem = f64>>(
     // against the tall design's band.
     let faer_f = FaerArrayView::new(&f);
     let qr = ColumnPivotedQr::new(faer_f.as_ref());
-    let r = qr.thin_r();
-    let resolved = PivotedQrRank::of(r, m_rows)?;
-    let rank = resolved.rank;
-    let band = resolved.band;
-    let diag_len = r.nrows().min(r.ncols());
-    let pivots: Vec<f64> = (0..diag_len).map(|i| r[(i, i)].abs()).collect();
-    let leading_diag = pivots.first().copied().unwrap_or(0.0);
-    let column_permutation = qr.forward.clone();
-    // Margin: how far the verdict is from the cliff, on both sides.
-    // `T_{rank−1} > band ≥ T_rank` by the rank rule.
-    let kept_margin = if rank == 0 {
-        f64::INFINITY
-    } else {
-        resolved.trailing_norms[rank - 1] / band
-    };
-    // An exactly zero trailing block sits infinitely far below any band.
-    let dropped_tail = resolved.trailing_norms[rank];
-    let dropped_margin = if dropped_tail == 0.0 {
-        f64::INFINITY
-    } else {
-        band / dropped_tail
-    };
-    // Gram-squaring precision floor. Forming `G = XᵀX` collapses the bottom
-    // half of the spectrum. A true singular value below `√ε · σ_max` is lost in
-    // the rounding of `G`, because its squared value `σ² < ε·σ_max²` is below
-    // the rounding of `G`'s largest entries. The eigen square root then
-    // RESURRECTS it as a SPURIOUS pivot of magnitude `≈ √(ε·σ_max²) = √ε·σ_max`,
-    // orders of magnitude ABOVE the true σ and above the band.
-    //
-    // That artefact makes col-piv QR on `F` KEEP a column the tall (un-squared)
-    // QR would demote. An EXACTLY collinear alias (true σ = 0, so `σ² = 0`
-    // rounded up to `≈ ε·σ_max²`) shows up as a kept pivot near `√ε·leading`.
-    // That over-ranks the design and drops nothing. In gam#933, a
-    // callback-owned column aliased with a higher-priority anchor was never
-    // demoted, so the reduction never ran, and the MAP-uniqueness check then
-    // fired on the raw collinear joint design.
-    //
-    // `T_{rank−1} / band` does NOT catch this. The spurious pivot sits
-    // comfortably above the band, so that margin reports a falsely confident
-    // verdict. The honest test is whether the smallest KEPT pivot is itself
-    // near the Gram precision floor `√ε·leading`. If it is, the Gram path cannot
-    // distinguish it from a true zero, and the verdict MUST be re-confirmed on
-    // the full-precision tall design.
-    //
-    // Encode that as a third margin term `min_kept / (√ε·leading)`. A kept
-    // pivot in the floor regime then shrinks `verdict_margin` below the
-    // caller's threshold. For a genuinely full-rank design, every kept pivot is
-    // `≫ √ε·leading`, so this term is large and the fast path stays intact. A
-    // kept pivot implies a positive leading pivot, so this floor is positive
-    // wherever it divides.
-    let min_kept = pivots[..rank].iter().copied().fold(f64::INFINITY, f64::min);
-    let gram_precision_floor = f64::EPSILON.sqrt() * leading_diag;
-    let kept_floor_margin = if rank == 0 {
-        f64::INFINITY
-    } else {
-        min_kept / gram_precision_floor
-    };
-    let verdict_margin = kept_margin.min(dropped_margin).min(kept_floor_margin);
-    Ok(RrqrFromGram {
-        rank,
-        column_permutation,
-        rank_tol: band,
-        verdict_margin,
+    let resolved = PivotedQrRank::of(qr.thin_r(), m_rows)?;
+    Ok(RrqrWithPermutation {
+        rank: resolved.rank,
+        column_permutation: qr.forward.clone(),
+        rank_tol: resolved.band,
     })
 }
 
@@ -2345,11 +2252,6 @@ pub fn rrqr_from_gram_with_permutation<S: Data<Elem = f64>>(
 mod tests {
     use super::*;
     use ndarray::{array, s};
-
-    /// Local mirror of the audit's `JOINT_GRAM_RRQR_MIN_VERDICT_MARGIN` fallback
-    /// threshold, used only by the regression tests below to assert the verdict
-    /// margin lands on the correct side of the cliff. Kept in sync by value (1e3).
-    const JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST: f64 = 1.0e3;
 
     /// `svd` falls back on this factorization, so it has to be the same one.
     #[test]
@@ -2720,16 +2622,10 @@ mod tests {
         );
     }
 
-    /// gam#933 regression: the Gram-squared RRQR must NOT silently over-rank an
-    /// EXACTLY collinear design. The invariant is: either the Gram path finds the
-    /// correct rank (3) by itself — because the precision-floor logic demotes the
-    /// spurious near-zero pivot before it reaches the kept set — OR, if it
-    /// over-ranks (reports 4), the `verdict_margin` must collapse below the
-    /// caller's fallback threshold so the full-precision tall path is used
-    /// instead. Both outcomes prevent the original gam#933 bug (silent rank=4
-    /// with high-confidence margin that the caller trusts without verification).
+    /// An exactly duplicated column comes last in the Gram-driven pivot order
+    /// (gam#933): the caller names redundant columns by that order.
     #[test]
-    fn gram_rrqr_flags_low_margin_on_exact_collinearity_so_caller_falls_back() {
+    fn gram_rrqr_places_an_exact_duplicate_last() {
         // Joint design [1, x | x, x²] with x ∈ [-1, 1]: columns 1 and 2 are an
         // EXACT duplicate (the #933 callback-owned alias), so the true rank is 3.
         let n = 48usize;
@@ -2748,36 +2644,17 @@ mod tests {
         let tall = rrqr_with_permutation(&a).expect("tall RRQR should succeed");
         assert_eq!(tall.rank, 3, "tall RRQR must demote the exact alias");
 
-        // The Gram-squared RRQR must satisfy the gam#933 invariant:
-        //   rank == 3 (correct result)  OR  verdict_margin < threshold (force fallback)
-        //
-        // The precision-floor margin term was designed to catch the case where
-        // squaring the spectrum resurrects a spurious kept pivot near √ε·σ_max.
-        // When the eigen-square-root approach correctly demotes that pivot
-        // (yielding rank=3 without spurious kept columns), the margin is
-        // legitimately high — trusting the Gram result is then safe and correct.
-        // When it over-ranks (rank=4), the floor margin must be low so the
-        // caller falls back to the tall RRQR and gets the right answer.
         let unit = Array1::<f64>::ones(n);
         let gram = fast_xt_diag_x_with_parallelism(&a, &unit, faer::get_global_parallelism());
         let gram_rrqr =
             rrqr_from_gram_with_permutation(&gram, n).expect("Gram RRQR should succeed");
-        let ok =
-            gram_rrqr.rank == 3 || gram_rrqr.verdict_margin < JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST;
-        assert!(
-            ok,
-            "gam#933: Gram RRQR must either find correct rank=3 OR signal low margin \
-             (< {:.0e}) to force the tall fallback; got rank={} margin={:.3e}",
-            JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST, gram_rrqr.rank, gram_rrqr.verdict_margin,
-        );
+        let last = gram_rrqr.column_permutation[3];
+        assert!(last == 1 || last == 2, "a copy of x must come last, got column {last}");
     }
 
-    /// Companion to the regression above: a genuinely full-rank, moderately
-    /// conditioned design must keep a LARGE Gram verdict margin so the fast Gram
-    /// path is retained (the precision-floor term must not trip on real, small-
-    /// but-nonzero singular values).
+    /// A full-rank, moderately conditioned design keeps every column.
     #[test]
-    fn gram_rrqr_keeps_high_margin_on_full_rank_design() {
+    fn gram_rrqr_keeps_every_column_of_a_full_rank_design() {
         let n = 200usize;
         let p = 5usize;
         let mut a = Array2::<f64>::zeros((n, p));
@@ -2795,11 +2672,6 @@ mod tests {
         let gram_rrqr =
             rrqr_from_gram_with_permutation(&gram, n).expect("Gram RRQR should succeed");
         assert_eq!(gram_rrqr.rank, p, "full-rank design must keep all columns");
-        assert!(
-            gram_rrqr.verdict_margin >= JOINT_GRAM_RRQR_TRUST_MARGIN_FOR_TEST,
-            "full-rank design must keep a high margin (fast Gram path); got {:.3e}",
-            gram_rrqr.verdict_margin,
-        );
     }
 
     /// gam#4045: the rank is the number of trailing blocks of `R̂` above the

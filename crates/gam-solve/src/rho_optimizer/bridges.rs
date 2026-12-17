@@ -1999,6 +1999,10 @@ impl OuterSecondOrderBridge<'_> {
         {
             return None;
         }
+        // The certificate takes no bound from a Hessian that lacks terms.
+        if evidence.is_some_and(|evidence| evidence.missing_curvature.get().is_some()) {
+            return None;
+        }
         let hessian = hessian?;
         let rail_bounds = self.cost_stall_bounds.as_ref().map(rail_relaxed_bounds);
         let projected = project_gradient_vector(x, gradient, rail_bounds.as_ref());

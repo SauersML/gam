@@ -128,8 +128,7 @@ fn dispersion_joint_hessian_directional_matches_finite_difference() {
                 initial_beta: None,
                 gauge_priority: 100,
                 jacobian_callback: None,
-                stacked_design: None,
-                stacked_offset: None,
+                ..ParameterBlockSpec::defaults()
             },
             ParameterBlockSpec {
                 name: "log_disp".to_string(),
@@ -143,8 +142,7 @@ fn dispersion_joint_hessian_directional_matches_finite_difference() {
                 initial_beta: None,
                 gauge_priority: 100,
                 jacobian_callback: None,
-                stacked_design: None,
-                stacked_offset: None,
+                ..ParameterBlockSpec::defaults()
             },
         ]
     };
@@ -330,8 +328,7 @@ fn dispersion_joint_hessian_second_directional_matches_the_difference_of_the_fir
         initial_beta: None,
         gauge_priority: 100,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     };
     let specs = vec![spec("mu", &x_mean, &offset_mean), spec("log_disp", &x_disp, &offset_disp)];
     let beta_mu = Array1::from(vec![0.4, 0.8, -0.3]);
@@ -371,6 +368,7 @@ fn dispersion_joint_hessian_second_directional_matches_the_difference_of_the_fir
             weights: Array1::from_elem(n, 1.0),
             jeffreys_armed: true,
         };
+        assert!(family.exact_newton_joint_hessian_beta_dependent());
         let analytic = family
             .exact_newton_joint_hessian_second_directional_derivative_with_specs(
                 &states_at(0.0),

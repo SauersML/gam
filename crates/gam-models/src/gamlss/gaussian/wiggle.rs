@@ -301,7 +301,7 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             ));
         }
         if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(None);
+            return Ok(spec.linear_constraints.clone().map(ConstraintSet::Dense));
         }
         Ok(monotone_wiggle_nonnegative_constraints(spec.design.ncols()))
     }
@@ -531,10 +531,6 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             }
         }
         Ok(ll)
-    }
-
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        true
     }
 
     fn exact_newton_hessian_directional_derivative(

@@ -1,46 +1,74 @@
-//! The published inner mode at an outer point (gam#3173, gam#2973).
+//! The published inner mode at an outer point (gam#3173).
 //!
 //! `V(θ) = ℓ_p(β̂(θ), θ)` is a function of θ only once a rule names `β̂(θ)`, and the inner
-//! objective `f(β; θ) = −ℓ(β) + ½βᵀS_λβ − Φ(β)` of a family with a β-dependent Hessian can have
-//! several certified local minima at one θ. The rule: `β̂(θ)` is the certified local minimum with
-//! the lowest `f` among the modes reached from the evaluation's starts. The criterion is `f`, not
-//! `V`: the Laplace approximation behind `V` is taken at the posterior mode, and the posterior mode
-//! is the minimizer of `f`.
+//! objective `f(β; θ) = −ℓ(β) + ½βᵀS_λβ − Φ(β)` of a family whose Hessian depends on β can have
+//! several local minima at one θ. The rule: `β̂(θ)` is the certified minimum with the lowest `f`
+//! among the modes reached from the evaluation's starts. It compares `f` and not `V`, because the
+//! Laplace approximation behind `V` is taken at the posterior mode, and that mode minimizes `f`.
 //!
-//! The starts are the accepted incumbent's mode, continued along its branch where the
-//! continuation covers the solve ([`evaluate_on_branch`]), and the fit's fixed starts: the #2661
-//! anchored endpoint when that continuation certified, and the caller's seed. The fixed starts'
-//! modes at θ are a function of θ. The incumbent's is not: it depends on which iterates the walk
-//! accepted before θ. So `V(θ)` is single-valued over the modes the fixed starts reach, and two
-//! walks that carry different incumbents to one θ publish the same value there unless an incumbent
-//! reaches a mode lower than every fixed start's, which then wins in that walk only.
+//! The starts are the accepted incumbent's mode and the fit's fixed starts. After a stall that the
+//! history of modes caused, the fit's canonical start leads them, so that it wins a tie (#2349).
+//! The modes the fixed starts reach at θ are a function of θ; the incumbent's depends on the
+//! iterates the search accepted before. So `V(θ)` has one value unless an incumbent reaches a mode
+//! below all of them. One more start lies past the saddle of the mode they give, where that saddle
+//! is nearly at the mode ([`fold_crossing_seed`]): a search that follows a mode into its fold
+//! prices `½log σ` without bound, at a θ that no longer moves (gam#3209, gam#3005).
 //!
-//! The exact-joint drivers that publish through `evaluate_custom_family_joint_hyper_best_mode_shared`
-//! -- the survival marginal-slope, Bernoulli marginal-slope and transformation-normal routes --
-//! carry their incumbent in a coefficient-mode branch and solve no continuation, so their starts
-//! are completed where the rule is applied (`joint_mode_starts`, beside that evaluator). Their
-//! fit's fixed start is the blocks' own seed, which the driver rebuilds at every theta from the
-//! fit's coefficient hints. The latent-survival route publishes through the same evaluator.
+//! On one measured fit the anchored start's branch had `f = 2356.81` and the caller's seed's
+//! `f = 2330.28` at the same ρ. A search that carried only the first ran into its fold and ended
+//! uncertified after 130 iterations; from the second it certified in 9.
 //!
-//! Both routes also spend one start past the saddle of the mode they publish, where that mode's
-//! own fold record says its barrier is below its Laplace correction ([`fold_crossing_seed`]); on
-//! the cf-inner route only where no continuation covers the solve, since the continuation's fold
-//! handover is that route's exit from a vanishing basin.
+//! An evaluation refuses only when no start certified a mode. Where two branches' `f` cross, the
+//! published mode changes branch and `V` has a kink.
 //!
-//! Measured on `default_worker_stack_2967`: at ρ = [0, 0] the #2661 anchored endpoint's branch
-//! certifies `f = 2356.81` and the caller's seed's branch `f = 2330.28`. An outer search that
-//! carried only the first stayed on it into its fold near ρ = [4.30, 2.24] and ended uncertified
-//! after 130 iterations; one that entered on the second certified in 9.
-//!
-//! A branch that ends at a fold drops out of the set and the lowest rival is published, which is
-//! the continuation's handover. An evaluation refuses only when no start certified a mode. Where
-//! two branches' `f` cross, the published criterion changes branch and `V` has a kink there; the
-//! outer search is handed the selected mode's value, gradient and certificate.
+//! Where every start certifies one mode, the starts beside the incumbent's cost a solve each and
+//! change nothing. A search then follows that mode for a while and solves the others only at
+//! checks ([`StartAgreement`]).
 use super::*;
+use gam_solve::estimate::outer_eval_capture::{
+    LikelierOptimum, OptimumSummary, certificate_parts_capture_enabled, peek_certificate_evidence,
+    record_likelier_optimum, republish_certificate_evidence,
+};
 
-/// A certified mode's penalized objective `f = −ℓ + ½βᵀS_λβ − Φ`, with what its evaluation
-/// accumulated, so two modes' values are compared to the rounding the comparison can carry.
-#[derive(Clone, Copy, Debug)]
+/// What a published mode knows about the evaluation's other starts: at the last check all of them
+/// certified the mode the search carries.
+///
+/// The steps between two checks double, from one, so a search of `n` accepted steps makes about
+/// `log₂ n` of them, and an evaluation at the followed mode's own θ, as a certificate asks for,
+/// is one more. That one lengthens the next stretch only by the steps it covered. In between, a θ where another start would reach a lower mode prices the followed
+/// one. A check where the starts part ends the following, and so do a refused solve and a lower
+/// mode past the saddle: every later evaluation solves from every start until they agree again.
+///
+/// Nothing is followed between a reset and the walk's next accepted step. The certificate moves
+/// its point after the last reset, and the fit is built from the mode found there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StartAgreement {
+    /// The accepted steps since the last check.
+    pub(crate) followed: usize,
+    /// How many steps may follow it.
+    pub(crate) span: usize,
+}
+
+impl StartAgreement {
+    /// The agreement of a mode solved at `rho` from `incumbent` alone. `None` where the other
+    /// starts must be solved as well. A start names its ρ and not its ψ, so an evaluation at a
+    /// checked mode's own ρ counts as a step: the length scales may have moved.
+    fn followed_to(incumbent: &ConstrainedWarmStart, rho: &Array1<f64>) -> Option<Self> {
+        let Self { followed, span } = incumbent.agreement?;
+        let checks_its_own_theta = followed > 0 && same_bits(&incumbent.rho, rho);
+        (followed < span && !checks_its_own_theta)
+            .then_some(Self { followed: followed + 1, span })
+    }
+
+    /// The agreement after a check that found one mode, `last` being the one before it.
+    fn renewed(last: Option<Self>) -> Self {
+        Self { followed: 0, span: last.map_or(1, |last| last.span + last.followed) }
+    }
+}
+
+/// The inner objective `f = −ℓ + ½βᵀS_λβ − Φ` at a mode, with what its evaluation accumulated, so
+/// that two modes are compared to the rounding the comparison can carry.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PenalizedObjective {
     pub(crate) value: f64,
     pub(crate) likelihood_rows: usize,
@@ -53,10 +81,24 @@ pub(crate) struct PenalizedObjective {
 }
 
 impl PenalizedObjective {
+    pub(crate) fn new(
+        log_likelihood: f64,
+        likelihood_rows: usize,
+        penalty: &PenaltyValue,
+        jeffreys: JointJeffreysValue,
+    ) -> Self {
+        Self {
+            value: -log_likelihood + penalty.value - jeffreys.phi,
+            likelihood_rows,
+            penalty_entries: penalty.depth,
+            penalty_accumulation: penalty.magnitude,
+            jeffreys_roundoff: jeffreys.roundoff,
+        }
+    }
+
     /// Whether this value is below `incumbent` by more than comparing the two can round by
-    /// ([`ObjectiveAccumulation::between_endpoints`], the bound the inner trust loop forms for the
-    /// same comparison). Two starts that certify one mode differ in `f` only by rounding, and a
-    /// comparison inside that band would pick between them on noise.
+    /// ([`ObjectiveAccumulation::between_endpoints`]). Two starts that certify one mode differ in
+    /// `f` only by rounding, and inside that band a comparison would choose on noise.
     pub(crate) fn resolvably_below(&self, incumbent: &Self) -> bool {
         let ceiling = ObjectiveAccumulation::between_endpoints(
             self.likelihood_rows.max(incumbent.likelihood_rows),
@@ -70,163 +112,212 @@ impl PenalizedObjective {
     }
 }
 
-/// The penalized objective the inner solve minimizes, at `inner`'s mode: `f = −ℓ + ½βᵀS_λβ − Φ`,
-/// with the Jeffreys term `Φ` (its strength included) where the family requires it. `roots` are
-/// the evaluation's penalty roots at its θ (#2954), whose value is the solve's `½βᵀS_λβ`.
-pub(crate) fn penalized_objective_at_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    roots: &BlockPenaltyRoots,
-    inner: &BlockwiseInnerResult,
-) -> Result<PenalizedObjective, CustomFamilyError> {
-    let jeffreys = if family.joint_jeffreys_term_required() {
-        let ranges = block_param_ranges(specs);
-        match build_joint_jeffreys_subspace(family, specs, &ranges)? {
-            Some(z_joint) => custom_family_joint_jeffreys_value(
-                family,
-                &inner.block_states,
-                specs,
-                &ranges,
-                &z_joint,
-            )?,
-            None => JointJeffreysValue::default(),
-        }
-    } else {
-        JointJeffreysValue::default()
-    };
-    let value = checked_penalizedobjective(
-        inner.log_likelihood,
-        inner.penalty_value,
-        -jeffreys.phi,
-        "inner mode selection (gam#3173)",
-    )?;
-    let penalty = roots.value_of_states(&inner.block_states);
-    Ok(PenalizedObjective {
-        value,
-        likelihood_rows: joint_observation_count(&inner.block_states),
-        penalty_entries: penalty.depth,
-        penalty_accumulation: penalty.magnitude,
-        jeffreys_roundoff: jeffreys.roundoff,
-    })
-}
-
-/// Where a candidate mode was solved from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ModeStart {
-    /// The accepted incumbent's mode, continued along its branch where the continuation covers
-    /// the solve.
-    Incumbent,
-    /// The walk's own mode, beside a canonical seed in the incumbent's place (#2349).
-    Walk,
-    /// The fit's fixed start at this index.
-    FixedSeed(usize),
-}
-
-impl std::fmt::Display for ModeStart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Incumbent => write!(f, "incumbent"),
-            Self::Walk => write!(f, "walk"),
-            Self::FixedSeed(index) => write!(f, "fixed seed {index}"),
-        }
-    }
-}
-
-/// A certified mode at the evaluation's θ, with its penalized objective.
-pub(crate) struct ModeCandidate {
-    pub(crate) start: ModeStart,
-    pub(crate) inner: BlockwiseInnerResult,
-    pub(crate) penalized_objective: PenalizedObjective,
-}
-
-/// The published mode and what the selection saw.
-pub(crate) struct ModeSelection {
-    pub(crate) winner: ModeCandidate,
-    /// How many starts certified a mode.
-    pub(crate) certified: usize,
-    /// The lowest other certified `f` minus the winner's; `None` with one certified mode.
-    pub(crate) runner_up_gap: Option<f64>,
-}
-
-/// The index the rule publishes among the certified candidates (`Some`), taken in order: the
-/// first, replaced by a later one only when that one's `f` is resolvably below the current
-/// choice's ([`PenalizedObjective::resolvably_below`]). So the incumbent, listed first, keeps
-/// every tie within rounding. `None` when nothing certified. This is the one selection every
-/// published mode goes through (gam#3173).
-pub(crate) fn lowest_penalized_index(penalized: &[Option<PenalizedObjective>]) -> Option<usize> {
-    let mut choice: Option<(usize, &PenalizedObjective)> = None;
-    for (index, candidate) in penalized.iter().enumerate() {
-        let Some(candidate) = candidate.as_ref() else {
-            continue;
-        };
-        let replaces = choice.is_none_or(|(_, current)| candidate.resolvably_below(current));
-        if replaces {
-            choice = Some((index, candidate));
-        }
-    }
-    choice.map(|(index, _)| index)
-}
-
-/// The certified candidate the rule publishes ([`lowest_penalized_index`]). `None` when nothing
-/// certified.
-pub(crate) fn select_lowest_penalized(candidates: Vec<ModeCandidate>) -> Option<ModeSelection> {
-    let penalized: Vec<Option<PenalizedObjective>> = candidates
-        .iter()
-        .map(|candidate| Some(candidate.penalized_objective))
-        .collect();
-    let winner_index = lowest_penalized_index(&penalized)?;
-    let winner_value = candidates[winner_index].penalized_objective.value;
-    let runner_up_gap = candidates
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != winner_index)
-        .map(|(_, candidate)| candidate.penalized_objective.value - winner_value)
-        .reduce(f64::min);
-    let certified = candidates.len();
-    let winner = candidates.into_iter().nth(winner_index)?;
-    Some(ModeSelection {
-        winner,
-        certified,
-        runner_up_gap,
-    })
-}
-
 /// Whether the family's inner objective may have more than one local minimum: its Hessian depends
-/// on β and the family does not certify the objective globally convex. One mode needs one start,
-/// and this is the predicate the #2661 anchor and the branch continuation read too.
+/// on β and the family does not certify the objective globally convex. One mode needs one start.
 pub(crate) fn inner_objective_may_have_several_modes<F: CustomFamily + ?Sized>(family: &F) -> bool {
     family.exact_newton_joint_hessian_beta_dependent()
         && !family.inner_coefficient_objective_is_globally_convex()
 }
 
-/// The fit's fixed starts (gam#3173): each distinct seed once, in order, and none for a family
-/// whose inner objective has one mode.
-pub(crate) fn fixed_mode_starts<F: CustomFamily + ?Sized>(
-    family: &F,
-    starts: impl IntoIterator<Item = Option<ConstrainedWarmStart>>,
-) -> Vec<Option<ConstrainedWarmStart>> {
-    if !inner_objective_may_have_several_modes(family) {
-        return Vec::new();
-    }
-    let mut distinct: Vec<Option<ConstrainedWarmStart>> = Vec::new();
-    for start in starts {
-        let identity = SeedIdentity::of(start.as_ref());
-        if distinct
-            .iter()
-            .all(|kept| SeedIdentity::of(kept.as_ref()) != identity)
-        {
-            distinct.push(start);
-        }
-    }
-    distinct
+/// An evaluation at the published mode.
+pub(crate) struct PublishedMode {
+    pub(crate) evaluation: OuterObjectiveEvalResult,
+    /// The distinct start the mode came from. The starts past a saddle follow the given ones.
+    pub(crate) start: usize,
+    /// Why each distinct start certified no mode.
+    pub(crate) refusals: Vec<Option<CustomFamilyError>>,
 }
 
-/// The start past the saddle the PUBLISHED mode's own fold record names (gam#3173).
+/// Solve a mode from each distinct start, publish the one the rule names, and price it.
 ///
-/// Both routes that publish under this rule spend it: the exact-joint evaluator
-/// (`evaluate_custom_family_joint_hyper_best_mode_shared`) and, where no branch continuation
-/// follows the family's solve to its fold, [`evaluate_on_branch`]. `rho_current` is the θ the
-/// evaluation's own seeds are keyed by.
+/// `incumbent` is the place of the walk's own mode in `starts`, and `None` there is the blocks' own
+/// coefficients. Where it leads, the others are left out while its agreement with them lasts
+/// ([`StartAgreement`]). A tie within rounding keeps the earlier start. `certify` solves and
+/// certifies a mode from one start; `price` evaluates the criterion at a mode, in `eval_mode` for
+/// the published one. A published mode that cannot be priced refuses the evaluation, since a
+/// higher mode in its place would change the criterion.
+///
+/// The crossing repeats until the start past the published mode's saddle leads nowhere lower. An
+/// evaluation that begins at the published mode therefore publishes it again, and the criterion
+/// does not change when a search returns to a θ it has seen.
+pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized, P>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    rho: &Array1<f64>,
+    starts: &[Option<&ConstrainedWarmStart>],
+    incumbent: usize,
+    eval_mode: EvalMode,
+    certify: impl Fn(Option<&ConstrainedWarmStart>) -> Result<BlockwiseInnerResult, CustomFamilyError>,
+    price: P,
+) -> Result<PublishedMode, CustomFamilyError>
+where
+    P: Fn(BlockwiseInnerResult, EvalMode) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+{
+    let mut identities = Vec::with_capacity(starts.len());
+    let mut objectives: Vec<Option<PenalizedObjective>> = Vec::with_capacity(starts.len());
+    let mut refusals = Vec::with_capacity(starts.len());
+    let mut lowest: Option<(usize, BlockwiseInnerResult)> = None;
+    let mut higher: Vec<(usize, BlockwiseInnerResult)> = Vec::new();
+    let walk = starts.get(incumbent).copied().flatten();
+    let followed = walk
+        .filter(|_| incumbent == 0)
+        .and_then(|walk| StartAgreement::followed_to(walk, rho));
+    let mut carried = 0;
+    for (place, &start) in starts.iter().enumerate() {
+        if followed.is_some() && matches!(objectives[..], [Some(_)]) {
+            break;
+        }
+        let identity = SeedIdentity::of(start);
+        let known = identities.iter().position(|known| *known == identity);
+        if place == incumbent {
+            carried = known.unwrap_or(identities.len());
+        }
+        if known.is_some() {
+            continue;
+        }
+        identities.push(identity);
+        match certify(start) {
+            Ok(inner) => {
+                let objective = inner.objective;
+                let solved = (objectives.len(), inner);
+                if lowest
+                    .as_ref()
+                    .is_none_or(|(_, held)| objective.resolvably_below(&held.objective))
+                {
+                    higher.extend(lowest.replace(solved));
+                } else {
+                    higher.push(solved);
+                }
+                objectives.push(Some(objective));
+                refusals.push(None);
+            }
+            Err(refusal) => {
+                objectives.push(None);
+                refusals.push(Some(refusal));
+            }
+        }
+    }
+    let Some((mut start, inner)) = lowest else {
+        return Err(no_certified_mode(refusals));
+    };
+    let mut agreement = if objectives.len() == 1 {
+        followed
+    } else {
+        objectives
+            .iter()
+            .all(|other| other.is_some_and(|other| !inner.objective.resolvably_below(&other)))
+            .then(|| StartAgreement::renewed(walk.and_then(|walk| walk.agreement)))
+    };
+    let mut evaluation = price(inner, eval_mode)?;
+    while inner_objective_may_have_several_modes(family)
+        && let Some(seed) = fold_crossing_seed(rho, &evaluation)
+    {
+        let inner = match certify(Some(&seed)) {
+            Ok(inner) => inner,
+            Err(refusal) => {
+                log::debug!("[mode selection] no mode past the saddle at rho={rho:.6e}: {refusal}");
+                break;
+            }
+        };
+        let objective = inner.objective;
+        let lower = objective.resolvably_below(&evaluation.inner.objective);
+        objectives.push(Some(objective));
+        refusals.push(None);
+        if !lower {
+            break;
+        }
+        let left = std::mem::replace(&mut evaluation, price(inner, eval_mode)?);
+        higher.push((start, left.inner));
+        start = objectives.len() - 1;
+        agreement = None;
+    }
+    evaluation.warm_start.agreement = agreement;
+    let published = evaluation.inner.objective;
+    evaluation.incumbent_mode_excess = objectives[carried]
+        .filter(|incumbent| start != carried && published.resolvably_below(incumbent))
+        .map(|incumbent| incumbent.value - published.value);
+    if evaluation.incumbent_mode_excess.is_some()
+        && certificate_parts_capture_enabled()
+        && let Some((_, mode)) = higher.into_iter().find(|(place, _)| *place == carried)
+    {
+        name_a_likelier_incumbent(specs, &evaluation, mode, &price);
+    }
+    if objectives.len() > 1 {
+        log::debug!(
+            "[mode selection] rho={rho:.6e}: published start {start}; f per start: {:?}",
+            objectives
+                .iter()
+                .map(|objective| objective.map(|objective| objective.value))
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(PublishedMode {
+        evaluation,
+        start,
+        refusals,
+    })
+}
+
+/// Price the incumbent's own `mode` beside the `published` one, and name it to the search where it
+/// has the lower Laplace value. Near its fold a mode's Laplace value falls without bound and says
+/// nothing about its mass, so such a mode is not named. The published mode's evidence stays.
+fn name_a_likelier_incumbent<P>(
+    specs: &[ParameterBlockSpec],
+    published: &OuterObjectiveEvalResult,
+    mode: BlockwiseInnerResult,
+    price: &P,
+) where
+    P: Fn(BlockwiseInnerResult, EvalMode) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+{
+    let evidence = peek_certificate_evidence();
+    let priced = price(mode, EvalMode::ValueOnly);
+    if let Some(evidence) = evidence.as_ref() {
+        republish_certificate_evidence(evidence);
+    }
+    let Ok(incumbent) = priced else {
+        return;
+    };
+    let near_its_fold = incumbent
+        .inner_mode_fold
+        .as_ref()
+        .is_some_and(InnerModeFold::barrier_is_below_its_own_correction);
+    if near_its_fold || !(incumbent.objective < published.objective) {
+        return;
+    }
+    let summary = |evaluation: &OuterObjectiveEvalResult| OptimumSummary {
+        penalized_objective: evaluation.inner.objective.value,
+        criterion: evaluation.objective,
+        predictors: evaluation
+            .inner
+            .block_states
+            .iter()
+            .map(|state| {
+                state.eta.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &eta| {
+                    [low.min(eta), high.max(eta)]
+                })
+            })
+            .collect(),
+    };
+    record_likelier_optimum(LikelierOptimum {
+        blocks: specs.iter().map(|spec| spec.name.clone()).collect(),
+        priced: summary(published),
+        likelier: summary(&incumbent),
+    });
+}
+
+/// Why an evaluation has no mode. A refusal that no step in θ repairs outranks the others, so that
+/// the search stops on it; otherwise the first start's is the evaluation's, and the search steps
+/// away (gam#979).
+fn no_certified_mode(refusals: Vec<Option<CustomFamilyError>>) -> CustomFamilyError {
+    let mut refusals: Vec<CustomFamilyError> = refusals.into_iter().flatten().collect();
+    let first = refusals
+        .iter()
+        .position(|refusal| !refusal.is_trial_point_infeasible())
+        .unwrap_or(0);
+    refusals.swap_remove(first)
+}
+
+/// The start past the saddle that the published mode's own fold record names (gam#3173).
 ///
 /// It is read off the mode the rule would publish among the evaluation's starts, and off no other.
 /// A fold reaches the criterion only through the mode it publishes, so that is the one mode whose
@@ -244,8 +335,7 @@ pub(crate) fn fixed_mode_starts<F: CustomFamily + ?Sized>(
 /// at `s* = −2σ/t₃`. This is `β̂ + 2s*·v`: past it, so an inner solve started there descends into
 /// the neighbouring basin where one exists and returns to `β̂` where it does not. At a saddle-node
 /// fold the vanishing minimum and the saddle coincide, and the mountain-pass inequality then puts
-/// the rival basin strictly below — which is why the probe is worth exactly one solve there and
-/// none anywhere else.
+/// the rival basin strictly below, which is why a probe is worth a solve there and nowhere else.
 ///
 /// The displacement is in the stacked coefficient frame the mode-response operator acts on, so it
 /// is split across the blocks by their own widths, and a displacement of any other length names no
@@ -278,11 +368,29 @@ pub(crate) fn fold_crossing_seed(
         offset = end;
         block_beta.push(beta);
     }
-    let blocks = block_beta.len();
     Some(ConstrainedWarmStart {
         rho: rho_current.clone(),
         block_beta,
-        active_sets: vec![None; blocks],
-        cached_inner: None,
+        agreement: None,
     })
+}
+
+#[cfg(test)]
+mod no_certified_mode_tests {
+    use super::*;
+
+    /// gam#979. When every start refused this θ, the search must be able to step away; one refusal
+    /// that no θ repairs must stop it instead of being met again at every seed.
+    #[test]
+    fn a_refusal_that_no_theta_repairs_outranks_the_others_979() {
+        let here = |reason: &str| Some(CustomFamilyError::trial_point(reason.to_string()));
+        let structural = Some(CustomFamilyError::UnsupportedConfiguration {
+            reason: "the block layout is over-parameterized".to_string(),
+        });
+        let refusal = no_certified_mode(vec![here("h' <= 0"), here("not converged")]);
+        assert!(refusal.is_trial_point_infeasible(), "{refusal}");
+        assert!(refusal.to_string().contains("h' <= 0"), "{refusal}");
+        let refusal = no_certified_mode(vec![here("h' <= 0"), structural]);
+        assert!(!refusal.is_trial_point_infeasible(), "{refusal}");
+    }
 }

@@ -1,27 +1,13 @@
-//! Honest accounting for outer-solver seed validation.
+//! Why no start of the outer search was usable.
 //!
-//! The legacy aggregate error built three integers — `generated`,
-//! `attempted`, `rejected` — and dumped each rejection's text into a
-//! single comma-joined `reasons: [...]` blob. Those names lied:
-//! `attempted = min(generated, seed_budget)` rather than "number of
-//! seeds we actually ran inner solves on", and `rejected` lumped
-//! NaN-domain failures together with structural rank deficiencies and
-//! never named *why* the cascade is unable to land on any seed.
-//!
-//! [`StartupStats`] replaces those counters with a category breakdown derived
-//! from [`InnerFailure`]. Typed objective sources are projected directly;
-//! string classification is reserved for producers that emitted only prose.
-//!
-//! When every observed failure carries the same genuinely structural
-//! `(diagnosis, carrying_block)` pair, the refusal names that structural
-//! cause. Numerical certificate refusals, such as a phantom multiplier with
-//! well-conditioned `H_pen`, are deliberately excluded: they are statements
-//! about one ρ, not about the problem.
+//! [`StartupStats`] counts the refused starts by the category of their [`InnerFailure`], and
+//! [`format_no_seeds_passed`] prints the counts beside every start's own reason. Errors with a type
+//! are read by it; text is classified only where a producer gave nothing else.
 
 use std::fmt::Write;
 
 use crate::inner_status::{InnerFailure, classify_estimation_error, classify_inner_error};
-use gam_problem::{EstimationError, diagnostics::KktRefusalDiagnosis};
+use gam_problem::EstimationError;
 use opt::ObjectiveEvalError;
 
 /// Records one failed seed candidate along with its structured failure
@@ -91,7 +77,7 @@ pub(crate) struct StartupStats {
     pub screened: usize,
     pub exact_validated: usize,
     pub solver_started: usize,
-    pub rejected_by_kkt: usize,
+    pub rejected_by_identifiability: usize,
     pub rejected_by_domain: usize,
     pub rejected_by_nonconvergence: usize,
     pub rejected_by_budget: usize,
@@ -118,16 +104,11 @@ impl StartupStats {
                 InnerFailure::InnerSolveNotConverged { .. } => {
                     stats.rejected_by_nonconvergence += 1
                 }
-                InnerFailure::CertRefused { .. } => stats.rejected_by_kkt += 1,
                 InnerFailure::LikelihoodFailure(_) => stats.rejected_by_domain += 1,
                 InnerFailure::BudgetExhausted { .. } | InnerFailure::TrustRegionFloor { .. } => {
                     stats.rejected_by_budget += 1
                 }
-                // A pre-fit identifiability failure is structural in
-                // the same shape as a KKT cert refusal — bucket it
-                // with `rejected_by_kkt` so the seed-screening
-                // structural early-exit accounting sees it.
-                InnerFailure::IdentifiabilityFailure { .. } => stats.rejected_by_kkt += 1,
+                InnerFailure::IdentifiabilityFailure { .. } => stats.rejected_by_identifiability += 1,
                 // `Other` is the variant `classify_inner_error` reaches when
                 // none of its sentinels matched: "still rejected, the cascade
                 // cannot say why". Counting it under a bucket that names a
@@ -164,95 +145,11 @@ impl StartupStats {
     }
 
     pub(crate) fn total_rejected(&self) -> usize {
-        self.rejected_by_kkt
+        self.rejected_by_identifiability
             + self.rejected_by_domain
             + self.rejected_by_nonconvergence
             + self.rejected_by_budget
             + self.rejected_other
-    }
-}
-
-/// `(diagnosis, carrying_block)` key shared by genuinely structural
-/// rejections. When every observed rejection carries the same key, the
-/// outer seed loop short-circuits — there is no point burning a full
-/// inner solve on each remaining ρ candidate just to watch the same
-/// structural rank/alias/active-set defect reject it.
-pub(crate) type StructuralKey = (KktRefusalDiagnosis, Option<String>);
-
-pub(crate) fn structural_key(failure: &InnerFailure) -> Option<StructuralKey> {
-    match failure {
-        InnerFailure::CertRefused {
-            diagnosis,
-            carrying_block,
-            ..
-        } => match diagnosis {
-            KktRefusalDiagnosis::RankDeficientHPen
-            | KktRefusalDiagnosis::ActiveSetIncomplete
-            | KktRefusalDiagnosis::AliasingDetectedAtFit => {
-                Some((*diagnosis, carrying_block.clone()))
-            }
-            KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH => None,
-        },
-        _ => None,
-    }
-}
-
-/// `Some(key)` when every rejection in `rejections` is a genuinely
-/// structural failure with an identical `(diagnosis, carrying_block)`
-/// pair, and the cascade has produced at least `min_count`
-/// observations. The caller uses this to break the seed loop early and
-/// to format the structural-cause diagnosis in the final error.
-pub(crate) fn uniform_structural_key(
-    rejections: &[SeedRejection],
-    min_count: usize,
-) -> Option<StructuralKey> {
-    if rejections.len() < min_count {
-        return None;
-    }
-    let mut iter = rejections.iter();
-    let key = structural_key(&iter.next()?.failure)?;
-    for rej in iter {
-        let candidate = structural_key(&rej.failure)?;
-        if candidate != key {
-            return None;
-        }
-    }
-    Some(key)
-}
-
-/// Render a structural-cause diagnosis hint based on the agreed-upon
-/// `(diagnosis, carrying_block)` pair. The phrasing names the user's
-/// next step (reduce knots / increase λ / wait for null-space
-/// absorption) so the failure is actionable rather than just labelled.
-pub(crate) fn structural_diagnosis_hint(key: &StructuralKey) -> String {
-    let (diagnosis, carrying) = key;
-    let carrying_label = carrying
-        .as_deref()
-        .map(|name| format!("smooth '{name}'"))
-        .unwrap_or_else(|| "the smooth carrying the dominant KKT residual".to_string());
-    match diagnosis {
-        KktRefusalDiagnosis::RankDeficientHPen => format!(
-            "structural rank deficiency in {carrying_label} — no seed is solvable. \
-             Either reduce the smooth's knot count, increase its smoothing parameter, \
-             or rely on the smooth-construction null-space absorption pass once it lands."
-        ),
-        KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH => format!(
-            "every seed terminates at a phantom multiplier in {carrying_label} while H_pen \
-             is well-conditioned — the active-set projection captures part but not all of \
-             the gradient. Likely an incomplete inequality-constraint set or a basis whose \
-             range still hides a near-null direction the data does not constrain."
-        ),
-        KktRefusalDiagnosis::ActiveSetIncomplete => format!(
-            "every seed exits with an incomplete active set on {carrying_label}. The \
-             outer cascade cannot grow the active set further without changing the \
-             smooth's constraint family."
-        ),
-        KktRefusalDiagnosis::AliasingDetectedAtFit => format!(
-            "cross-block identifiability aliasing surfaced at {carrying_label} during the \
-             inner solve — a binding active set or λ-dependent direction created an alias \
-             the pre-fit audit could not see. Structural fix only: drop or reparameterise \
-             the aliased block; no rho-anneal will recover."
-        ),
     }
 }
 
@@ -269,7 +166,7 @@ pub(crate) fn structural_diagnosis_hint(key: &StructuralKey) -> String {
 ///
 /// ```text
 /// generated=13, screened=13, exact_validated=13, solver_started=0
-/// rejected_by_kkt=0, rejected_by_domain=13, rejected_by_nonconvergence=0,
+/// rejected_by_identifiability=0, rejected_by_domain=13, rejected_by_nonconvergence=0,
 /// rejected_by_budget=0, rejected_other=0
 /// all 13 seeds, phase=validation:
 ///     "outer eval failed: objective returned a non-finite cost"
@@ -292,7 +189,7 @@ fn uniform_failure_attribution(stats: &StartupStats, rejections: &[SeedRejection
     }
     // Exactly one non-empty rejection category, holding every rejection.
     let categories: [(&str, usize); 5] = [
-        ("KKT", stats.rejected_by_kkt),
+        ("identifiability", stats.rejected_by_identifiability),
         ("domain", stats.rejected_by_domain),
         ("non-convergence", stats.rejected_by_nonconvergence),
         ("budget", stats.rejected_by_budget),
@@ -344,8 +241,6 @@ pub(crate) fn format_no_seeds_passed(
     context: &str,
     stats: &StartupStats,
     rejections: &[SeedRejection],
-    structural: Option<&StructuralKey>,
-    early_exit_note: &str,
 ) -> String {
     let mut out = String::new();
     writeln!(
@@ -361,9 +256,9 @@ pub(crate) fn format_no_seeds_passed(
     .expect("writing to String cannot fail");
     writeln!(
         &mut out,
-        "  rejection breakdown: rejected_by_kkt={}, rejected_by_domain={}, \
+        "  rejection breakdown: rejected_by_identifiability={}, rejected_by_domain={}, \
          rejected_by_nonconvergence={}, rejected_by_budget={}, rejected_other={} (total={})",
-        stats.rejected_by_kkt,
+        stats.rejected_by_identifiability,
         stats.rejected_by_domain,
         stats.rejected_by_nonconvergence,
         stats.rejected_by_budget,
@@ -373,20 +268,6 @@ pub(crate) fn format_no_seeds_passed(
     .expect("writing to String cannot fail");
     if let Some(attribution) = uniform_failure_attribution(stats, rejections) {
         writeln!(&mut out, "  {attribution}").expect("writing to String cannot fail");
-    }
-    if let Some(key) = structural {
-        writeln!(
-            &mut out,
-            "  uniform CertRefused: diagnosis={}, carrying-block={}",
-            key.0.as_str(),
-            key.1.as_deref().unwrap_or("<unknown>"),
-        )
-        .expect("writing to String cannot fail");
-        writeln!(&mut out, "  diagnosis: {}", structural_diagnosis_hint(key))
-            .expect("writing to String cannot fail");
-    }
-    if !early_exit_note.is_empty() {
-        writeln!(&mut out, "  {early_exit_note}").expect("writing to String cannot fail");
     }
     if !rejections.is_empty() {
         writeln!(&mut out, "  per-seed reasons:").expect("writing to String cannot fail");
@@ -413,56 +294,31 @@ pub(crate) fn format_no_seeds_passed(
 mod tests {
     use super::*;
 
-    fn cert_refused(seed_idx: usize, block: &str) -> SeedRejection {
-        SeedRejection::from_message(
-            seed_idx,
-            "validation",
-            format!(
-                "cycle=7 cert REFUSED: residual=5.0e+05 > 4·tol=4.0e+03; \
-                 carrying-block: {block} (idx=0, |g|=5.0e+05, |Sβ|=1.0e-03, \
-                 |∇L-Sβ|=5.0e+05, |β|=1.0e+00, width=12); diagnosis: rank_deficient_H_pen; \
-                 reduce knots"
-            ),
-        )
-    }
-
-    fn phantom_refused(seed_idx: usize, block: &str) -> SeedRejection {
-        SeedRejection::from_message(
-            seed_idx,
-            "validation",
-            format!(
-                "cycle=7 cert REFUSED: residual=5.0e+00 > 4·tol=4.0e-06; \
-                 carrying-block: {block} (idx=0, |g|=5.0e+00, |Sβ|=1.0e-03, \
-                 |∇L-Sβ|=5.0e+00, |β|=5.0e+01, width=20); \
-                 H_pen spectrum: λ_max=1.0e+03, λ_min=1.0e+00, cond=1.0e+03; \
-                 diagnosis: phantom_multiplier_with_well_conditioned_H"
-            ),
-        )
-    }
-
+    /// The refusal names its counters, the category and every start's own reason.
     #[test]
-    fn structural_key_extracts_diagnosis_only_for_cert_refused() {
-        let cert = cert_refused(0, "time_surface").failure;
-        let key = structural_key(&cert).expect("CertRefused must yield a structural key");
-        assert_eq!(key.0, KktRefusalDiagnosis::RankDeficientHPen);
-        assert_eq!(key.1.as_deref(), Some("time_surface"));
-
-        let domain = SeedRejection::from_message(
-            0,
-            "validation",
-            "likelihood evaluation failed: NaN response".to_string(),
-        )
-        .failure;
-        assert!(
-            structural_key(&domain).is_none(),
-            "non-cert-refused failures must not present a structural key"
-        );
-
-        let phantom = phantom_refused(0, "marginal_surface").failure;
-        assert!(
-            structural_key(&phantom).is_none(),
-            "well-conditioned phantom multipliers are rho-local certificate refusals, not structural seed-loop keys"
-        );
+    fn an_identifiability_refusal_is_counted_and_keeps_its_reasons() {
+        let refused = |seed_idx, block: &str| {
+            SeedRejection::from_message(
+                seed_idx,
+                "validation",
+                format!("identifiability audit: 2 block(s), rank 3 of 4 columns; {block} is aliased"),
+            )
+        };
+        let rejections = vec![refused(0, "marginal"), refused(1, "slope")];
+        let stats = StartupStats::from_rejections(5, 5, 2, 0, &rejections);
+        assert_eq!(stats.rejected_by_identifiability, 2);
+        assert_eq!(stats.total_rejected(), 2);
+        let rendered = format_no_seeds_passed("custom family", &stats, &rejections);
+        for expected in [
+            "generated=5",
+            "exact_validated=2",
+            "solver_started=0",
+            "rejected_by_identifiability=2",
+            "seed 0 (validation): identifiability audit",
+            "slope is aliased",
+        ] {
+            assert!(rendered.contains(expected), "{expected:?} is missing from\n{rendered}");
+        }
     }
 
     /// gam#2651: a joint-Newton non-convergence must not be counted under a
@@ -505,7 +361,7 @@ mod tests {
             "nothing here reported a domain failure"
         );
         assert_eq!(
-            stats.rejected_by_kkt, 0,
+            stats.rejected_by_identifiability, 0,
             "no certificate refusal was produced"
         );
         assert_eq!(
@@ -519,8 +375,6 @@ mod tests {
             "custom family",
             &StartupStats::from_rejections(4, 4, 4, 0, &[]),
             &[],
-            None,
-            "",
         );
         assert!(
             !rendered.contains("rejected_by_objective"),
@@ -601,204 +455,6 @@ mod tests {
         assert_eq!(stats.total_rejected(), 1);
     }
 
-    #[test]
-    fn startup_stats_categorises_cert_refused() {
-        let rejections = vec![
-            cert_refused(0, "time_surface"),
-            cert_refused(1, "time_surface"),
-        ];
-        let stats = StartupStats::from_rejections(5, 5, 5, 0, &rejections);
-        assert_eq!(stats.generated, 5);
-        assert_eq!(stats.solver_started, 0);
-        assert_eq!(stats.rejected_by_kkt, 2);
-        assert_eq!(stats.rejected_by_domain, 0);
-        assert_eq!(stats.total_rejected(), 2);
-    }
-
-    #[test]
-    fn uniform_structural_key_detects_repeating_cert_refused() {
-        let rejections = vec![
-            cert_refused(0, "time_surface"),
-            cert_refused(1, "time_surface"),
-            cert_refused(2, "time_surface"),
-        ];
-        let key = uniform_structural_key(&rejections, 2).expect("uniform key");
-        assert_eq!(key.0, KktRefusalDiagnosis::RankDeficientHPen);
-        assert_eq!(key.1.as_deref(), Some("time_surface"));
-    }
-
-    #[test]
-    fn uniform_structural_key_rejects_mixed_blocks() {
-        let rejections = vec![cert_refused(0, "time_surface"), cert_refused(1, "marginal")];
-        assert!(uniform_structural_key(&rejections, 2).is_none());
-    }
-
-    #[test]
-    fn uniform_structural_key_rejects_mixed_failure_kinds() {
-        let cert = cert_refused(0, "time_surface");
-        let domain = SeedRejection::from_message(
-            1,
-            "validation",
-            "likelihood evaluation failed: NaN response".to_string(),
-        );
-        assert!(uniform_structural_key(&[cert, domain], 2).is_none());
-    }
-
-    #[test]
-    fn uniform_structural_key_ignores_repeated_phantom_multiplier_refusals() {
-        let rejections = vec![
-            phantom_refused(0, "marginal_surface"),
-            phantom_refused(1, "marginal_surface"),
-            phantom_refused(2, "marginal_surface"),
-        ];
-        assert!(
-            uniform_structural_key(&rejections, 2).is_none(),
-            "phantom_multiplier_with_well_conditioned_H is recoverable by trying another rho seed; startup must not skip sibling seeds"
-        );
-    }
-
-    #[test]
-    fn no_seeds_payload_does_not_call_phantom_refusals_structural() {
-        let rejections = vec![
-            phantom_refused(0, "marginal_surface"),
-            phantom_refused(1, "marginal_surface"),
-        ];
-        let stats = StartupStats::from_rejections(5, 5, 2, 0, &rejections);
-        let key = uniform_structural_key(&rejections, 2);
-        let msg = format_no_seeds_passed("custom family", &stats, &rejections, key.as_ref(), "");
-        assert!(msg.contains("rejected_by_kkt=2"));
-        assert!(!msg.contains("uniform CertRefused"));
-        assert!(!msg.contains("early-exit triggered"));
-        assert!(
-            msg.contains("phantom_multiplier_with_well_conditioned_H"),
-            "per-seed diagnostics must still preserve the actual refusal"
-        );
-    }
-
-    /// Simulates the outer seed loop's iterative behaviour: failures
-    /// arrive one at a time, and after each one we probe whether
-    /// `uniform_structural_key` is ready to fire the structural
-    /// early-exit (Stage 3). The contract is:
-    ///   - after one failure the key is not yet stable (min_count=2)
-    ///   - after two identical failures it fires
-    ///   - if the third failure deviates the key would no longer be uniform
-    /// The seed loop in `rho_optimizer.rs` mirrors this exact pattern,
-    /// so the test pins the behaviour without needing to spin up the
-    /// full outer optimiser.
-    #[test]
-    fn iterative_loop_triggers_early_exit_at_second_uniform_failure() {
-        const MIN_COUNT: usize = 2;
-        let mut rejections: Vec<SeedRejection> = Vec::new();
-
-        rejections.push(cert_refused(0, "time_surface"));
-        assert!(
-            uniform_structural_key(&rejections, MIN_COUNT).is_none(),
-            "single failure must not trigger early-exit; threshold guards \
-             against transient one-off CertRefused at exploration seeds"
-        );
-
-        rejections.push(cert_refused(1, "time_surface"));
-        let key = uniform_structural_key(&rejections, MIN_COUNT)
-            .expect("second matching failure must trigger early-exit");
-        assert_eq!(key.0, KktRefusalDiagnosis::RankDeficientHPen);
-        assert_eq!(key.1.as_deref(), Some("time_surface"));
-
-        // If we kept iterating past early-exit (hypothetically) a
-        // deviating third failure would invalidate the key. Verify the
-        // equality check is strict on (diagnosis, block) — never on
-        // diagnosis alone.
-        rejections.push(cert_refused(2, "marginal"));
-        assert!(
-            uniform_structural_key(&rejections, MIN_COUNT).is_none(),
-            "structural key must be invalidated when a sibling block \
-             carries the residual at a later seed"
-        );
-    }
-
-    /// Pins the structural-cause hint copy. The phrasing names the
-    /// user's next action so the error is actionable; the test guards
-    /// against accidental message regressions when the diagnosis enum
-    /// is extended.
-    #[test]
-    fn structural_diagnosis_hint_names_next_action_per_diagnosis() {
-        let rank = structural_diagnosis_hint(&(
-            KktRefusalDiagnosis::RankDeficientHPen,
-            Some("time_surface".to_string()),
-        ));
-        assert!(rank.contains("structural rank deficiency"));
-        assert!(rank.contains("time_surface"));
-        assert!(rank.contains("reduce the smooth's knot count"));
-
-        let phantom = structural_diagnosis_hint(&(
-            KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH,
-            None,
-        ));
-        assert!(phantom.contains("phantom multiplier"));
-        assert!(phantom.contains("the smooth carrying the dominant KKT residual"));
-
-        let active = structural_diagnosis_hint(&(
-            KktRefusalDiagnosis::ActiveSetIncomplete,
-            Some("constraint_block".to_string()),
-        ));
-        assert!(active.contains("incomplete active set"));
-        assert!(active.contains("constraint_block"));
-    }
-
-    /// Smoke test that the full final-error formatter (used by
-    /// `run_outer_with_plan` when no seed converges) builds a payload
-    /// that names every field the user needs to triage a failed fit:
-    /// honest counters, per-category breakdown, structural hint, and
-    /// the original per-seed messages.
-    #[test]
-    fn format_no_seeds_passed_payload_carries_full_triage_surface() {
-        let rejections = vec![
-            cert_refused(0, "time_surface"),
-            cert_refused(1, "time_surface"),
-            cert_refused(2, "time_surface"),
-        ];
-        let stats = StartupStats::from_rejections(5, 5, 3, 0, &rejections);
-        let key = uniform_structural_key(&rejections, 2);
-        let msg = format_no_seeds_passed(
-            "custom family",
-            &stats,
-            &rejections,
-            key.as_ref(),
-            "early-exit triggered: every observed seed reported the same structural CertRefused",
-        );
-        // Honest counters
-        assert!(msg.contains("generated=5"));
-        assert!(msg.contains("exact_validated=3"));
-        assert!(msg.contains("solver_started=0"));
-        // Per-category breakdown
-        assert!(msg.contains("rejected_by_kkt=3"));
-        // Structural diagnosis
-        assert!(msg.contains("diagnosis=rank_deficient_H_pen"));
-        assert!(msg.contains("carrying-block=time_surface"));
-        assert!(msg.contains("structural rank deficiency"));
-        // Early-exit note
-        assert!(msg.contains("early-exit triggered"));
-        // Per-seed reasons preserved (the original messages still bubble)
-        assert!(msg.contains("seed 0 (validation)"));
-        assert!(msg.contains("seed 2 (validation)"));
-    }
-
-    #[test]
-    fn format_no_seeds_passed_emits_structured_payload() {
-        let rejections = vec![
-            cert_refused(0, "time_surface"),
-            cert_refused(1, "time_surface"),
-        ];
-        let stats = StartupStats::from_rejections(5, 5, 5, 0, &rejections);
-        let key = uniform_structural_key(&rejections, 2);
-        let msg = format_no_seeds_passed("custom family", &stats, &rejections, key.as_ref(), "");
-        assert!(msg.contains("generated=5"));
-        assert!(msg.contains("solver_started=0"));
-        assert!(msg.contains("rejected_by_kkt=2"));
-        assert!(msg.contains("diagnosis=rank_deficient_H_pen"));
-        assert!(msg.contains("carrying-block=time_surface"));
-        assert!(msg.contains("structural rank deficiency"));
-    }
-
     /// Reproduces the exact shape measured in
     /// `bench/gha_results/python-contracts/py1512_junit.xml` (CI run
     /// 33941725421) for the six `test_sae_manifold_regularizer_noops_issue_240`
@@ -818,7 +474,7 @@ mod tests {
             "fixture must place every rejection in one category"
         );
 
-        let rendered = format_no_seeds_passed("SAE manifold", &stats, &rejections, None, "");
+        let rendered = format_no_seeds_passed("SAE manifold", &stats, &rejections);
         assert!(
             rendered.contains("NOT a seeding failure"),
             "a run where every seed was exact-validated and none reached the solver must say so \
@@ -848,7 +504,7 @@ mod tests {
             SeedRejection::from_message(1, "validation", "a different refusal".to_string()),
         ];
         let stats = StartupStats::from_rejections(2, 2, 2, 0, &mixed_reasons);
-        let rendered = format_no_seeds_passed("ctx", &stats, &mixed_reasons, None, "");
+        let rendered = format_no_seeds_passed("ctx", &stats, &mixed_reasons);
         assert!(
             !rendered.contains("NOT a seeding failure"),
             "two distinct reasons is not one cause; the attribution must stay silent:\n{rendered}"
@@ -857,7 +513,7 @@ mod tests {
         // (b) A seed DID reach the solver, so seeding is not exonerated.
         let started = vec![SeedRejection::from_message(0, "validation", uniform.to_string())];
         let stats = StartupStats::from_rejections(2, 2, 2, 1, &started);
-        let rendered = format_no_seeds_passed("ctx", &stats, &started, None, "");
+        let rendered = format_no_seeds_passed("ctx", &stats, &started);
         assert!(
             !rendered.contains("NOT a seeding failure"),
             "solver_started > 0 means the pipeline did reach the solver:\n{rendered}"
@@ -865,7 +521,7 @@ mod tests {
 
         // (c) No rejections recorded at all: nothing to attribute.
         let stats = StartupStats::from_rejections(3, 3, 3, 0, &[]);
-        let rendered = format_no_seeds_passed("ctx", &stats, &[], None, "");
+        let rendered = format_no_seeds_passed("ctx", &stats, &[]);
         assert!(
             !rendered.contains("NOT a seeding failure"),
             "an empty rejection list carries no evidence:\n{rendered}"
@@ -885,7 +541,7 @@ mod tests {
         assert_eq!(stats.total_rejected(), 5);
 
         // Same stats, but only the first two rejections survived to the render.
-        let rendered = format_no_seeds_passed("ctx", &stats, &all[..2], None, "");
+        let rendered = format_no_seeds_passed("ctx", &stats, &all[..2]);
         assert!(
             !rendered.contains("NOT a seeding failure"),
             "2 listed reasons cannot establish that all 5 shared one cause:\n{rendered}"

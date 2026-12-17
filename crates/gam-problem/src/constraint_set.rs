@@ -572,22 +572,6 @@ impl KhatriRaoConeConstraints {
         Ok(self.factor_row_norms[i])
     }
 
-    /// The coefficient columns row `row` acts on, ascending.
-    ///
-    /// Row `(slot, i)` has normal `e_k ⊗ ψ_i` with `k = coupled_rows[slot]`, and
-    /// [`Self::values`] reads exactly the block `β[k·p_cov .. (k+1)·p_cov]`, so
-    /// the support is `k·p_cov + j` over the columns `j` where `ψ_{i,j} ≠ 0`.
-    /// Every other coefficient has a structurally zero coefficient in this row.
-    pub fn row_column_support(&self, row: usize) -> Result<Vec<usize>, String> {
-        let (slot, i) = self.split_row_id(row)?;
-        let p_cov = self.factor.ncols();
-        let base = self.coupled_rows[slot] * p_cov;
-        Ok((0..p_cov)
-            .filter(|&j| self.factor[[i, j]] != 0.0)
-            .map(|j| base + j)
-            .collect())
-    }
-
     /// Per-row right-hand side (`0` for the homogeneous cone, shifted values
     /// after [`ConstraintSet::shifted_to_delta`]).
     pub fn bound(&self, row: usize) -> Result<f64, String> {
@@ -991,67 +975,6 @@ impl ConstraintSet {
         sweep.verdict()
     }
 
-    /// Largest `t ∈ [0, 1]` with `β + t·δ` feasible for every row, together
-    /// with the first blocking row (the EXACT ratio test of a primal
-    /// active-set method — zero tolerance, raw slacks). Rows already violated
-    /// at `β` are reported as blocking at `t = 0`.
-    ///
-    /// This is the *pivot* rule: it answers "where does this chord cross a
-    /// hyperplane in exact arithmetic", and its consumers (the feasible-chord
-    /// clipper) want exactly that. It is NOT the rule for sizing a Newton step
-    /// — a globalization that demands exact feasibility rejects steps this
-    /// carrier's own contract calls feasible. Use
-    /// `ConstraintSet::max_contract_feasible_step` for that.
-    ///
-    /// Like the contract rule, this one is TOTAL (gam#2721): a row that cannot
-    /// be decided by comparison — a non-finite row norm, bound, `a·β` or `a·δ`
-    /// — is refused, because every
-    /// comparison it would otherwise feed is false for `NaN` and the answer
-    /// would be an unlimited `t = 1`.
-    pub fn max_feasible_step(
-        &self,
-        beta: ArrayView1<'_, f64>,
-        delta: ArrayView1<'_, f64>,
-    ) -> Result<(f64, Option<usize>), String> {
-        let values = self.values(beta)?;
-        let directional = self.values(delta)?;
-        let mut step = 1.0_f64;
-        let mut blocking = None;
-        for row in 0..values.len() {
-            let norm = self.row_norm(row)?;
-            let bound = self.bound(row)?;
-            let value = values[row];
-            let rate = directional[row];
-            // Same decidability requirement as the contract rule (gam#2721): a
-            // `NaN` fails `rate >= 0.0` AND `t < step`, so the row would be
-            // skipped twice over and this exact ratio test would answer
-            // `step = 1.0` — "the whole chord is feasible" — for a chord that
-            // is not a point. The clipper built on it would then accept the
-            // endpoint. Refuse before comparing.
-            if !feasibility_quantities_are_finite(&[norm, bound, value, rate]) {
-                return Err(format!(
-                    "ConstraintSet::max_feasible_step: row {row} cannot be decided \
-                     (row norm {norm:.3e}, bound {bound:.3e}, value {value:.3e}, \
-                     drift {rate:.3e}); every comparison in the ratio test is false \
-                     for NaN, so skipping the row would report the whole step \
-                     feasible (gam#2721)"
-                ));
-            }
-            if norm <= 0.0 {
-                continue;
-            }
-            if rate >= 0.0 {
-                continue;
-            }
-            let t = (value - bound) / (-rate);
-            if t < step {
-                step = t.max(0.0);
-                blocking = Some(row);
-            }
-        }
-        Ok((step, blocking))
-    }
-
     /// Materialize the requested rows densely (KKT systems on the active set).
     pub fn gather_rows(&self, rows: &[usize]) -> Result<LinearInequalityConstraints, String> {
         match self {
@@ -1222,32 +1145,6 @@ mod tests {
         assert!((violation - worst).abs() < 1e-14);
         assert_eq!(row, worst_row);
         assert!(violation > 0.0, "fixture must have a violated row");
-    }
-
-    #[test]
-    fn max_feasible_step_matches_scalar_ratio_test() {
-        let cone = cone_fixture();
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        // Feasible start: shape rows of A strictly positive functionals.
-        // A = [[0, 0], [1, 0.1], [1, 0.1]] → α values Ψ·(1, 0.1):
-        // (1.05, 1.9, 0.3) — all positive for both slots.
-        let beta = array![0.0_f64, 0.0, 1.0, 0.1, 1.0, 0.1];
-        // Direction pushing slot 0 observation 2 down: δA_{1,:} = (0, −1) →
-        // rate = ψ_2 · (0, −1) = −3; slack = 0.3 → t = 0.1. All other rows
-        // untouched (rate 0 for slot 1, rates −0.5/1 for slot 0 rows 0/1:
-        // row 0 rate = ψ_0·(0,−1) = −0.5, slack 1.05 → t = 2.1).
-        let delta = array![0.0_f64, 0.0, 0.0, -1.0, 0.0, 0.0];
-        let (step, blocking) = set
-            .max_feasible_step(beta.view(), delta.view())
-            .expect("step");
-        assert!((step - 0.1).abs() < 1e-14, "expected 0.1, got {step}");
-        assert_eq!(blocking, Some(2));
-        // Along a twentieth of that direction every ratio is at least 2, so the whole step is feasible.
-        let short = delta.mapv(|d| 0.05 * d);
-        let whole = set
-            .max_feasible_step(beta.view(), short.view())
-            .expect("short step");
-        assert_eq!(whole, (1.0, None));
     }
 
     #[test]

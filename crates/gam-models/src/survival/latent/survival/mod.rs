@@ -1594,6 +1594,7 @@ fn build_time_blockspec(
             stacked_design,
         )))),
         stacked_offset: Some(stacked_offset),
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1612,8 +1613,7 @@ fn build_mean_blockspec(design: &TermCollectionDesign, offset: Array1<f64>) -> P
         // the identifiability audit, as in survival location-scale (#366, #556).
         gauge_priority: 150,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 
@@ -1645,8 +1645,7 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
         // yields any shared constant to the location blocks.
         gauge_priority: 120,
         jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
+        ..ParameterBlockSpec::defaults()
     }
 }
 

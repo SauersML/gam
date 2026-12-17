@@ -2329,7 +2329,6 @@ pub(crate) fn binomial_location_scale_exact_newton_spatial_joint_hyper_returns_f
         &family,
         &blocks,
         &BlockwiseFitOptions {
-            use_remlobjective: true,
             outer_max_iter: 1,
             ..BlockwiseFitOptions::default()
         },
@@ -2418,7 +2417,6 @@ pub(crate) fn gaussian_location_scale_exact_newton_spatial_joint_hyper_returns_f
         &family,
         &blocks,
         &BlockwiseFitOptions {
-            use_remlobjective: true,
             outer_max_iter: 1,
             ..BlockwiseFitOptions::default()
         },

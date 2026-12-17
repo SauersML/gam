@@ -587,7 +587,6 @@ fn the_outer_derivatives_match_differences_3201() {
     let basis = warp_basis(&mean.base);
     let family = mean_wiggle(StandardLink::Probit, case_weights());
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         inner_tol: 1e-11,
         ..BlockwiseFitOptions::default()
     };

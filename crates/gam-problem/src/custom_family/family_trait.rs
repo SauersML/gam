@@ -13,8 +13,7 @@ use crate::custom_family::options::{
     BlockwiseFitOptions, OuterDerivativePolicy, assert_block_index_matches_spec,
     assert_block_local_beta_direction, assert_block_local_eta_direction,
     assert_blockstates_are_a_point, assert_hyper_layout_matches_specs, assert_psi_index_in_layout,
-    assert_rho_matches_specs, assert_states_match_specs, assert_valid_blockspecs,
-    assert_valid_options, validate_hessian_workspace_ready,
+    assert_states_match_specs, assert_valid_blockspecs, assert_valid_options,
 };
 use crate::custom_family::psi_design::{
     CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
@@ -23,15 +22,13 @@ use gam_linalg::matrix::DesignMatrix;
 use crate::{
     BlockGeometryDirectionalDerivative, BlockWorkingSet, DriftDerivResult,
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
-    ExactNewtonOuterObjective, ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState,
-    PseudoLogdetMode,
+    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
 pub use crate::CoefficientCoordinate;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `sym(Uᵀ A U)` for an information derivative `A` and a Jeffreys drift basis `U`:
 /// the congruence every drift contraction reads. Both triangles are replaced by
@@ -104,110 +101,12 @@ pub struct ExactNewtonJointGradientEvaluation {
 /// outside a custom family carries the same record (#2822).
 pub use gam_linalg::roundoff::GradientAccumulation;
 
-/// Batched per-θ_j contributions to the analytic outer gradient.
-///
-/// Used by [`CustomFamily::batched_outer_gradient_terms`] to amortize the
-/// joint-Hessian factorization across all K hyperparameters: instead of
-/// computing each `tr(H⁻¹ · Ḣ_j)` independently (K independent solves), the
-/// family factors `H` once, computes per-row leverages `L_i = Z_i H⁻¹ Z_iᵀ`,
-/// and accumulates all K traces in a single streaming pass.
-///
-/// All three vectors have length equal to the total number of outer
-/// hyperparameters (K = `rho.len() + hyper_layout.len()`), in the
-/// same coordinate order as the unified evaluator's gradient: ρ-coords first,
-/// ψ-coords appended.
-///
-/// # Assembly formula
-///
-/// The caller assembles the outer gradient as
-///
-/// ```text
-///   grad[j] = objective_theta[j]
-///           + 0.5 * trace_h_inv_hdot[j]
-///           - 0.5 * trace_s_pinv_sdot[j]
-/// ```
-///
-/// in the three-term convention of the REML/LAML gradient (penalty + trace − det).
-pub struct BatchedOuterGradientTerms {
-    /// Explicit ∂J/∂θ_j contributions evaluated at the converged β̂ holding
-    /// β fixed (i.e. the part that does NOT flow through H or S):
-    ///
-    /// * For ρ-coords: `½ β̂ᵀ A_k β̂` (penalty quadratic).
-    /// * For ψ-coords: `V_i^explicit + g_i^explicit · β̂` style contributions.
-    pub objective_theta: Array1<f64>,
-    /// `tr(H⁻¹ · ∂H/∂θ_j)` for each j, with H = -∇²log L + S the full
-    /// penalized Hessian at the mode.
-    pub trace_h_inv_hdot: Array1<f64>,
-    /// `tr(S⁺ · ∂S/∂θ_j)` for each j (penalty pseudo-logdet first derivative).
-    pub trace_s_pinv_sdot: Array1<f64>,
-}
-
 /// Scale-aware exact joint curvature payload for the outer REML evaluator.
 /// The neutral definition lives in `gam-problem`; re-exported here so the
 /// `custom_family::ExactNewtonOuterCurvature` path keeps resolving without a
 /// duplicate definition.
 pub use crate::ExactNewtonOuterCurvature;
 pub use crate::{ConstraintSet, KhatriRaoConeConstraints, PlacedConstraintBlock};
-
-/// Shared lifecycle for an unbiased sampled outer-derivative pilot.
-///
-/// Large marginal-slope objectives may use a deterministic
-/// Horvitz--Thompson row sample while the outer iterate is moving rapidly, but
-/// a fit may only be certified after optimizing the exact full-data measure.
-/// The family owns the evaluation counter; the generic outer runner owns the
-/// stage transition.  Keeping that transition explicit prevents a solver that
-/// converges before the nominal pilot budget from attempting to certify the
-/// sampled objective as though it were the exact REML/LAML criterion (#979).
-#[derive(Clone, Debug)]
-pub struct OuterDerivativePilotSchedule {
-    phase_counter: Arc<AtomicUsize>,
-    sampled_phase_budget: usize,
-}
-
-impl OuterDerivativePilotSchedule {
-    /// Create a pilot/exact-phase schedule around a shared evaluation counter.
-    ///
-    /// `sampled_phase_budget` is the largest counter value belonging to the
-    /// sampled phase. The constructor is infallible; callers must share this
-    /// same counter with the family evaluation that increments it.
-    pub fn new(phase_counter: Arc<AtomicUsize>, sampled_phase_budget: usize) -> Self {
-        Self {
-            phase_counter,
-            sampled_phase_budget,
-        }
-    }
-
-    /// Enter the exact full-data phase iff at least one sampled derivative
-    /// evaluation actually ran and the family has not already transitioned.
-    ///
-    /// A compare/exchange loop makes the stage boundary single-shot even if a
-    /// future evaluator invokes the hook concurrently.  A zero counter is left
-    /// untouched: it means the problem was too small to install a sample (or a
-    /// caller supplied its own explicit measure), so no second optimization is
-    /// needed.
-    pub fn enter_exact_phase(&self) -> bool {
-        let mut observed = self.phase_counter.load(Ordering::SeqCst);
-        // `0..=budget` records how many sampled derivative points have run.
-        // `budget + 1` is the unambiguous exact-phase sentinel. In particular,
-        // `observed == budget` still means the solver may have stopped exactly
-        // after its last sampled point, before any full-data evaluation.
-        let exact_phase_sentinel = self.sampled_phase_budget.saturating_add(1);
-        loop {
-            if observed == 0 || observed >= exact_phase_sentinel {
-                return false;
-            }
-            match self.phase_counter.compare_exchange(
-                observed,
-                exact_phase_sentinel,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(current) => observed = current,
-            }
-        }
-    }
-}
 
 /// A one-pass contraction of a family's all-axes second information derivative against the
 /// Jeffreys drift base's ambient kernels, without forming any `p × p` axis matrix. A family
@@ -334,25 +233,12 @@ pub trait JeffreysCompletionOuterDerivatives {
     ) -> Result<Option<Array2<f64>>, String>;
 }
 
-/// A family's contracted trace Hessian
-/// ([`CustomFamily::joint_jeffreys_information_contracted_trace_hessian_with_specs`]) prepared at
-/// ONE coefficient snapshot, so a batch of trace weights taken at that snapshot shares whatever
-/// the contraction builds out of `β` alone (gam#2979).
+/// `W ↦ ∇²_β tr(W·I_J(β))` at one coefficient snapshot, prepared for many weights (gam#2979).
 ///
-/// `⟨W, D²I_J[e_a, e_b]⟩` is linear in `W`, and for a row-kernel family the per-row derivative
-/// tensor it contracts is a function of the coefficient snapshot alone: the weight is contracted
-/// against that tensor after it is built. A criterion priced on the complete Jeffreys curvature
-/// asks for the contraction once per outer coordinate in its gradient and once per coordinate
-/// PAIR in its Hessian, every one of them at the same `β` (gam#2894), and the per-weight entry
-/// point rebuilds the tensor for each.
-///
-/// A handle OWNS the snapshot it was prepared at, so it cannot answer for a `β` it was not built
-/// at. That is the difference between this and a memo: a memo is only as good as its key, and
-/// gam#2515 records what a fingerprint over an allocation is worth as an identity. Here the
-/// caller cannot even express the question that would return the wrong derivative.
-///
-/// [`Self::contract`] returns exactly what the per-weight entry point returns for the same weight
-/// at the same snapshot, `None` included.
+/// The contraction builds a per-row tensor that depends on the snapshot alone, and a criterion on
+/// the complete Jeffreys curvature asks for one contraction per outer coordinate and per pair, all
+/// at one `β` (gam#2894). The handle owns its snapshot, so it cannot answer for another `β`.
+/// [`Self::contract`] returns what the per-weight hook returns there, `None` included.
 pub trait ContractedTraceHessianAtSnapshot: Send + Sync {
     /// `∇²_β tr(W · I_J(β))` at the prepared snapshot, for a symmetric weight `W` that need not
     /// be PSD. `None` declares the contraction unavailable there, exactly as the per-weight entry
@@ -402,15 +288,6 @@ pub enum CoefficientModeRefusal {
 
 /// User-defined family contract for multi-block generalized models.
 pub trait CustomFamily {
-    /// Optional sampled-derivative pilot owned by this family.
-    ///
-    /// Returning a schedule opts the family into the generic two-stage outer
-    /// solve: a cheap unbiased pilot followed unconditionally by an exact
-    /// full-data polish whenever the pilot actually installed a sample.
-    fn outer_derivative_pilot_schedule(&self) -> Option<OuterDerivativePilotSchedule> {
-        None
-    }
-
     /// Evaluate log-likelihood and per-block working quantities at current block predictors.
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String>;
 
@@ -490,58 +367,25 @@ pub trait CustomFamily {
         self.log_likelihood_only(block_states)
     }
 
-    /// Selects the outer objective semantics for exact-Newton families.
-    ///
-    /// `RidgedQuadraticReml` is the explicit ridged surrogate REML surface:
-    ///
-    ///   -loglik + penalty + 0.5 (log|H| - log|S|_+)
-    ///
-    /// The determinant terms in this mode are evaluated on the penalized
-    /// curvature `H + S(λ)`; solver damping never enters them.
-    ///
-    /// `StrictPseudoLaplace` is the exact-mode pseudo-Laplace surface used by the
-    /// Charbonnier spatial family:
-    ///
-    ///   -loglik + penalty + 0.5 log|H|
-    ///
-    /// The latter deliberately omits the quadratic-only `-0.5 log|S|_+`
-    /// normalization term because there is no tractable exact analogue for the
-    /// nonquadratic prior without introducing the intractable prior normalizer.
-    fn exact_newton_outerobjective(&self) -> ExactNewtonOuterObjective {
-        ExactNewtonOuterObjective::RidgedQuadraticReml
-    }
-
     /// Whether the joint likelihood Hessian H_L depends on β.
     ///
     /// When `true`, the unified evaluator includes M_j\[u\] = D_β B_j\[u\]
     /// moving-design drift correction for ψ coordinates and marks
     /// `HyperCoord::b_depends_on_beta = true`.
     ///
-    /// Default: `true` for StrictPseudoLaplace, `false` for RidgedQuadraticReml.
-    /// Gaussian location-scale must override to `true` because their
-    /// joint Hessian depends on β even though outer objective is RidgedQuadraticReml.
+    /// A family whose Hessian moves with β must say so; the default states a constant one.
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        self.exact_newton_outerobjective() != ExactNewtonOuterObjective::RidgedQuadraticReml
+        false
     }
 
-    /// Whether the complete inner coefficient objective is globally convex on
-    /// its feasible set for every admissible smoothing parameter.
+    /// Whether the complete coefficient objective is convex on its feasible set at every admissible
+    /// smoothing strength, so that it has no competing modes.
     ///
-    /// This capability is deliberately independent of
-    /// [`Self::exact_newton_joint_hessian_beta_dependent`]. A Hessian may vary
-    /// with β while remaining positive semidefinite everywhere: canonical
-    /// multinomial logit is the load-bearing example,
-    /// `H(β) = Xᵀ(diag(p(β)) - p(β)p(β)ᵀ)X ≽ 0`. β-dependence controls
-    /// derivative drift terms; convexity controls whether a profiled mode needs
-    /// a branch-selection continuation. Conflating them forces an exponentially
-    /// refined basin-tracking homotopy on an objective that has no competing
-    /// basins.
-    ///
-    /// Returning `true` certifies only convexity, not existence of a finite
-    /// minimizer. Separation and other failures to attain a mode remain typed
-    /// solver outcomes. The conservative default is `false`; a family must
-    /// prove the property for its complete objective, including any enabled
-    /// likelihood corrections.
+    /// This is another question than [`Self::exact_newton_joint_hessian_beta_dependent`]: the
+    /// Hessian of a multinomial logit varies with `β` and is positive semidefinite everywhere.
+    /// `true` does not promise a finite minimizer; separation stays an outcome of the solver. A
+    /// family must prove the property for its whole objective, including any correction of the
+    /// likelihood.
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         false
     }
@@ -558,15 +402,17 @@ pub trait CustomFamily {
     /// of the kind about the modes it passes.
     ///
     /// `states` are the mode's coefficient states, `log_likelihood` and
-    /// `penalty_value` the two terms of the objective it minimised, and
-    /// `s_lambdas` each block's `S_λ` at the selected smoothing parameters. The
-    /// default refuses nothing.
+    /// `block_penalties` the terms of the objective it minimised, and
+    /// `s_lambdas` each block's `S_λ` at the selected smoothing parameters. A block's
+    /// penalty is the solve's own value: `½βᵀS_λβ` formed again from `S_λ` loses it in
+    /// rounding under heavy smoothing. It is `None` where a penalty acts on all blocks
+    /// together. The default refuses nothing.
     fn coefficient_mode_refusal(
         &self,
         specs: &[ParameterBlockSpec],
         states: &[ParameterBlockState],
         log_likelihood: f64,
-        penalty_value: f64,
+        block_penalties: Option<&[f64]>,
         s_lambdas: &[Array2<f64>],
     ) -> Result<Option<CoefficientModeRefusal>, String> {
         // "Nothing refutes this mode" is a statement about one coefficient point
@@ -578,7 +424,10 @@ pub trait CustomFamily {
             "coefficient mode refusal: one S_λ per block"
         );
         assert!(
-            log_likelihood.is_finite() && penalty_value.is_finite(),
+            log_likelihood.is_finite()
+                && block_penalties.is_none_or(|shares| {
+                    shares.len() == specs.len() && shares.iter().all(|share| share.is_finite())
+                }),
             "coefficient mode refusal: a converged mode has a finite objective"
         );
         Ok(None)
@@ -633,33 +482,6 @@ pub trait CustomFamily {
         None
     }
 
-    /// Whether outer hyper-derivative evaluation must use a joint exact path.
-    ///
-    /// Default `false` allows the generic blockwise diagonal fallback when a
-    /// family does not provide joint exact curvature.
-    ///
-    /// Families with coupled multi-block likelihoods can override this to
-    /// prevent the outer code from silently evaluating a mathematically
-    /// invalid block-local surrogate. The failure mode is:
-    ///
-    /// 1. the outer derivative still has block-local forcing
-    ///      g_k = A_k beta
-    ///    because `rho_k` enters only through the penalty;
-    /// 2. but the fitted mode response is not block-local,
-    ///      H u_k = -g_k,
-    ///    because the likelihood Hessian has off-diagonal block coupling;
-    /// 3. therefore a blockwise solve
-    ///      H_b u_{k,b} = -(A_k beta)_b
-    ///    is not the derivative of the profiled objective the code claims to
-    ///    be optimizing.
-    ///
-    /// When this flag is `true`, the family is asserting that any outer
-    /// hyper-derivative path must first obtain the full joint exact curvature
-    /// before it can return a mathematically valid result.
-    fn requires_joint_outer_hyper_path(&self) -> bool {
-        false
-    }
-
     /// The output channel (distribution parameter or class) that each block drives, counted from
     /// zero.
     ///
@@ -707,30 +529,12 @@ pub trait CustomFamily {
         false
     }
 
-    /// Optional directional derivative of the effective block geometry wrt the
-    /// current block coefficients.
+    /// The derivative of a block's effective design and offset along `d_beta`.
     ///
-    /// For a block with effective predictor
-    ///
-    ///   eta(beta) = X(beta) beta + o(beta),
-    ///
-    /// the directional derivative along `d_beta` is
-    ///
-    ///   D eta\[d_beta\] = X d_beta + (D X\[d_beta\]) beta + D o\[d_beta\].
-    ///
-    /// For diagonal working-set REML derivatives this contributes to both:
-    ///
-    ///   D H\[d_beta\]
-    ///   = (D X\[d_beta\])^T W X
-    ///   + X^T W (D X\[d_beta\])
-    ///   + X^T diag(D w[D eta\[d_beta\]]) X,
-    ///
-    /// and to the predictor drift fed into the weight directional derivative.
-    ///
-    /// Default `None` means the family is declaring that the current block's
-    /// geometry has no coefficient-dependent drift beyond the base `X d_beta`
-    /// term. Families with dynamic `block_geometry` must implement this hook
-    /// when that declaration is false.
+    /// It enters the drift of the predictor, `Dη = X d_beta + DX β + Do`, and that of the Hessian,
+    /// `DXᵀ W X + Xᵀ W DX + Xᵀ diag(Dw) X`. `None` declares that the geometry does not depend on
+    /// the coefficients. That is false for a family with a dynamic [`Self::block_geometry`], which
+    /// must implement this hook.
     fn block_geometry_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -813,35 +617,14 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional barrier-aware maximum feasible step size for the JOINT update.
+    /// The largest fraction `α ∈ [0, 1]` of a joint step that stays strictly inside the
+    /// likelihood's domain, with the safety factor applied, or `None` where no joint barrier
+    /// applies.
     ///
-    /// [`max_feasible_step_size`](Self::max_feasible_step_size) asks one block
-    /// at a time, which can only express a barrier whose argument is a function
-    /// of that block's coefficients alone. A family whose likelihood domain
-    /// couples blocks has no way to state its constraint there: the per-block
-    /// answers are each `None` — every block is individually free — while the
-    /// joint step walks straight out of the domain.
-    ///
-    /// The survival marginal-slope family with a follow-up-varying slope is
-    /// exactly that shape (gam#2765 / gam#2767). Its row log-density carries
-    /// `log η′(t)`, and
-    ///
-    /// ```text
-    ///     η′(t) = q′(t)·c(t) + q(t)·c′(t) + b′(t)ᵀz,   c = √(1 + bᵀΣb)
-    /// ```
-    ///
-    /// reads the time block (`q′`, `q`), the marginal block (`q`) and the
-    /// slope block (`b`, `b′`) at once. With a time-CONSTANT slope the last
-    /// two terms vanish and `η′ = q′·c ≥ q′`, so the time block's own linear
-    /// guard `q′ ≥ guard > 0` implies the domain — which is why a per-block
-    /// hook sufficed until the slope was allowed to move.
-    ///
-    /// `delta` is the full joint step, laid out in the same flattened
-    /// coefficient order as the block states. Return `Some(alpha_max)` with
-    /// `alpha_max ∈ [0, 1]` the largest fraction for which `beta + alpha·delta`
-    /// is strictly inside the domain (apply the fraction-to-boundary safety
-    /// factor internally), or `None` when no joint barrier applies — the
-    /// default, so every existing family is unchanged.
+    /// [`Self::max_feasible_step_size`] sees one block, so it cannot state a domain that couples
+    /// them. With a slope that varies over follow-up, the survival marginal-slope density carries
+    /// `log η′(t)` with `η′ = q′c + qc′ + b′ᵀz`, which reads three blocks at once (gam#2765,
+    /// gam#2767). `delta` is in the flattened order of the block states.
     fn max_feasible_joint_step_size(
         &self,
         block_states: &[ParameterBlockState],
@@ -860,8 +643,8 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional inequality constraints for a block update: `A * beta_block
-    /// >= b`, carried either as explicit rows or as a factored cone
+    /// The inequality constraints `A * beta_block >= b` of a block, by default
+    /// the rows its terms ask for, carried either as explicit rows or as a factored cone
     /// ([`ConstraintSet`]). Small blocks return
     /// `ConstraintSet::Dense(...)`; a Khatri-Rao tensor block returns the
     /// factored monotonicity cone so the row set never materializes.
@@ -871,8 +654,6 @@ pub trait CustomFamily {
         block_index: usize,
         block_spec: &ParameterBlockSpec,
     ) -> Result<Option<ConstraintSet>, String> {
-        // "Unconstrained" is a statement about one specific block; the index
-        // and the spec must therefore agree on which block that is.
         assert!(!block_spec.name.is_empty());
         assert_block_index_matches_spec(
             block_states,
@@ -880,28 +661,17 @@ pub trait CustomFamily {
             block_spec,
             "block linear constraints",
         );
-        Ok(None)
+        Ok(block_spec.linear_constraints.clone().map(ConstraintSet::Dense))
     }
 
-    /// How [`Self::block_linear_constraints`]'s system moves along one design-ψ axis (gam#3171).
+    /// The rate of the rows of [`Self::block_linear_constraints`] along design axis `psi_index`,
+    /// counted over the whole layout (gam#3171), in the carrier the value has.
     ///
-    /// A cone that is a statement about COEFFICIENTS alone — a monotone warp's `β_w ≥ 0` — does
-    /// not move with any outer coordinate, and the default `Ok(None)` says exactly that. A cone
-    /// built on a DESIGN does: the transformation-normal monotonicity rows are
-    /// `α_k(x_i) = ψ_iᵀA[k,:] ≥ 0` over the covariate design rows, so they move with that design's
-    /// length scale, and a criterion that holds them fixed reports a ψ-gradient short by
-    /// `−γᵀṁ₀ − tr(ΓẆ)`.
-    ///
-    /// Return the rate IN THE SAME CARRIER the value hook returned, so the caller materializes
-    /// the two the same way and a factored cone's rate stays factored: the rate of a Khatri-Rao
-    /// cone is the same cone on the derivative factor `∂Ψ/∂ψ_e`, with the same coupled rows and
-    /// the same `p_left`. `to_dense()` of the rate is then exactly `(Ȧ, ḃ)` at the value's own
-    /// row scale, which is the scale the consumer asks for — `P(u ≥ 0)` is invariant to a
-    /// positive rescaling of any row, so the term's internal unit-scaling contributes nothing.
-    /// A carrier's row-norm bookkeeping is not a rate and is never read from one.
-    ///
-    /// `psi_index` is the layout's GLOBAL axis index, the same one
-    /// [`Self::exact_newton_joint_psi_terms`] takes.
+    /// `None` says that the rows do not move, as for a cone on the coefficients alone. The
+    /// monotonicity rows of a transformation-normal model are design rows and move with the
+    /// design's length scale. A gradient that holds them fixed is short by `−γᵀṁ₀ − tr(ΓẆ)`.
+    /// `to_dense()` of the rate must give `(Ȧ, ḃ)` at the row scale of the value. A carrier's row
+    /// norms are not part of the rate.
     fn block_linear_constraint_psi_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -967,41 +737,19 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Is block `block_index`'s COEFFICIENT COORDINATE model content, or is only
-    /// its column space? (#2748)
+    /// Whether the coefficients of block `block_index` carry meaning themselves, or only their
+    /// column space does (gam#2748, [`CoefficientCoordinate`]).
     ///
-    /// The identifiability canonicaliser may reparameterise a block whose
-    /// coordinate is [`CoefficientCoordinate::Spanning`] — `β ↦ Vᵀβ` with the
-    /// penalties pulled back as `VᵀSV` — which is how it removes a cross-block
-    /// structural confound exactly rather than ridging it away. It may NOT do
-    /// that to a coordinate this family has attached meaning to. See
-    /// [`CoefficientCoordinate`] for the full argument; the short form is that a
-    /// monotone warp's `β_w ≥ 0` is a cone on THOSE coefficients, and the hook
-    /// that produces it is a function of the block's width, so it cannot express
-    /// the rotated cone `A V`.
+    /// The identifiability reduction may reparameterize a [`CoefficientCoordinate::Spanning`]
+    /// block, `β ↦ Vᵀβ` with penalties `VᵀSV`. It must not do that where the family constrains the
+    /// coefficients: the cone `β_w ≥ 0` of a monotone warp cannot be stated in the rotated
+    /// coordinates.
     ///
-    /// # The default DERIVES the answer rather than assuming it
-    ///
-    /// Any family that states a coordinate-local feasible set through
-    /// [`Self::block_linear_constraints`] is answering this question already, so
-    /// the default reads that answer instead of asking for it twice — a
-    /// declaration that can drift from the constraint it is about is worse than
-    /// no declaration. A family that cannot answer at the supplied state is
-    /// treated as `Structural`, because declining a reparameterisation always
-    /// preserves the model while performing one may not.
-    ///
-    /// # When to override
-    ///
-    /// Only for a coordinate whose structure this family imposes through some
-    /// OTHER hook, which the derivation above cannot see:
-    ///
-    /// * [`Self::post_update_block_beta`] projecting or clamping coordinates
-    ///   (the bounded-linear latent chart);
-    /// * [`Self::block_geometry`] rebuilding this block's design at its raw
-    ///   width, which a narrower spec desynchronises.
-    ///
-    /// Never override to widen the freedom: `Spanning` on a constrained
-    /// coordinate is not a performance choice, it is a wrong model.
+    /// The default reads the answer off [`Self::block_linear_constraints`]. A block whose
+    /// constraints cannot be evaluated counts as structural, which always preserves the model.
+    /// Override this only for a structure imposed elsewhere: by [`Self::post_update_block_beta`],
+    /// or by a [`Self::block_geometry`] that rebuilds the design at its raw width. A constrained
+    /// block must never be declared `Spanning`.
     fn block_coefficient_coordinate(
         &self,
         block_states: &[ParameterBlockState],
@@ -1200,55 +948,6 @@ pub trait CustomFamily {
         self.exact_newton_joint_hessian_workspace(states, specs)
     }
 
-    /// Optional batched analytic-gradient hook.
-    ///
-    /// Returns the K per-θ_j gradient contributions ([`BatchedOuterGradientTerms`])
-    /// in one amortized pass when the family can factor its joint Hessian
-    /// once and stream row-block leverages instead of computing each
-    /// `tr(H⁻¹ · ∂H/∂θ_j)` independently.
-    ///
-    /// # Cost amortization
-    ///
-    /// Generic per-θ_j path: `O(K · n · p²)` (K independent dense traces).
-    /// Batched path: `O(n · p²)` (single factor + leverage stream)
-    ///                 + `O(K · n · m²)` (per-row block-diagonal accumulators
-    ///                   with `m` = per-row predictor dimension; m = 2 for
-    ///                   GAMLSS location-scale, 1 for scalar GLMs).
-    ///
-    /// At large scale with K ≈ 15, p ≈ 64, m = 2 the batched path is
-    /// ≈ K·p²/(p² + K·m²) ≈ 15× cheaper.
-    ///
-    /// # Default
-    ///
-    /// Returns `Ok(None)`. The unified outer gradient evaluator falls back
-    /// to its generic per-coordinate path. Families with row-coupled
-    /// likelihoods (GAMLSS location-scale, marginal-slope) should override.
-    ///
-    /// Implementations may return `Ok(None)` for ψ-coordinates whose
-    /// design-drift is too involved for a batched leverage form, letting
-    /// the generic path handle those cases.
-    fn batched_outer_gradient_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        rho: &Array1<f64>,
-        options: &BlockwiseFitOptions,
-        hessian_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    ) -> Result<Option<BatchedOuterGradientTerms>, String> {
-        assert_valid_blockspecs(specs, "batched outer gradient terms");
-        assert_states_match_specs(block_states, specs, "batched outer gradient terms");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "batched outer gradient terms");
-        assert_rho_matches_specs(rho, specs, "batched outer gradient terms");
-        assert_valid_options(options, "batched outer gradient terms");
-        validate_hessian_workspace_ready(
-            &hessian_workspace,
-            "batched outer gradient terms",
-            crate::EvalMode::ValueAndGradient,
-        )?;
-        Ok(None)
-    }
-
     /// Explicit name for the inner coefficient-space Hessian HVP capability.
     ///
     /// Kept separate from outer hyper-Hessian capabilities so CTN/GAMLSS row
@@ -1294,78 +993,14 @@ pub trait CustomFamily {
         true
     }
 
-    /// Optional spec-aware exact joint Hessian.
+    /// The exact joint Hessian `H_L = −∂²ℓ/∂β²` from the realized block specs, for a family that
+    /// does not keep their designs itself. The default is [`Self::exact_newton_joint_hessian`].
     ///
-    /// This hook exists because the outer hyper-derivative code works from the
-    /// realized block specs, while some family instances may or may not cache
-    /// those realized designs internally.
-    ///
-    /// The profiled/Laplace outer objective used here is
-    ///
-    ///   J(theta)
-    ///   = V(beta(theta), theta)
-    ///     + 0.5 log|H(beta(theta), theta)|
-    ///     - 0.5 log|S(theta)|_+,
-    ///
-    /// evaluated at the fitted inner mode defined by
-    ///
-    ///   F(beta, theta) := D_beta V(beta, theta) = 0,
-    ///   H(beta, theta) := F_beta(beta, theta) = H_L(beta, theta) + S(theta).
-    ///
-    /// For pure rho directions on families whose likelihood has no explicit
-    /// rho-dependence, the fixed-beta forcing is
-    ///
-    ///   g_k := F_{rho_k} = A_k beta,
-    ///   A_k := dS/drho_k.
-    ///
-    /// Differentiating stationarity gives the exact joint mode response
-    ///
-    ///   H u_k = -g_k,
-    ///   u_k = d beta / d rho_k.
-    ///
-    /// Even if `A_k` is supported in only one penalty block, the solve for
-    /// `u_k` must use the full joint Hessian `H`, because the likelihood can
-    /// couple blocks through off-diagonal curvature. The first outer
-    /// derivative is then
-    ///
-    ///   dJ/dtheta_i
-    ///   = 0.5 beta^T A_k beta
-    ///     + 0.5 tr(H^{-1}(A_k + D_beta H_L\[u_k\]))
-    ///     - 0.5 tr(S^+ A_k),
-    ///
-    /// and when psi moves realized penalties the same spec-aware hook must be
-    /// able to reconstruct H(beta, theta), D_beta H\[u\], and D_beta^2 H[u, v]
-    /// from the current realized specs so the generic joint assembler can form
-    ///
-    ///   dot H_i  = H_i + D_beta H\[beta_i\],
-    ///   ddot H_ij
-    ///   = H_ij + T_i\[beta_j\] + T_j\[beta_i\]
-    ///     + D_beta H\[beta_ij\] + D_beta^2 H[beta_i, beta_j].
-    ///
-    /// Families such as binomial location-scale with
-    ///
-    ///   q = -eta_t exp(-eta_ls)
-    ///
-    /// have exactly that coupled structure: the penalty forcing is block-local
-    /// but the fitted mode response and the resulting `D_beta H_L[u_k]` drift
-    /// are joint objects. If the realized `specs` already contain the designs
-    /// needed to build those objects, the outer code should use them directly
-    /// rather than falling back to a weaker blockwise surrogate just because
-    /// the family instance itself did not cache the same designs.
-    ///
-    /// The default implementation delegates to `exact_newton_joint_hessian`.
-    ///
-    /// For multi-block families, the working-set fallback only fires when the
-    /// family has explicitly declared its blocks are uncoupled in the
-    /// likelihood Hessian via `likelihood_blocks_uncoupled() = true`.  This
-    /// is critical: `exact_newton_joint_hessian_from_working_sets` produces a
-    /// strictly block-diagonal joint Hessian, which silently drops cross-block
-    /// `∂²L/∂β_a∂β_b` terms for coupled likelihoods (GAMLSS μ-σ, marginal
-    /// slope, survival location-scale, etc.).  Default `false` ⇒ multi-block
-    /// custom families must override `exact_newton_joint_hessian` (or
-    /// `exact_newton_outer_curvature`) and the higher layer surfaces a loud
-    /// "joint outer path required" error rather than silently using
-    /// block-diagonal curvature.
+    /// It is the full matrix, because the likelihood may couple blocks: the mode's response to the
+    /// penalty of one block, `β_k = −(H_L + S)⁻¹ (∂S/∂ρ_k) β`, moves all of them. Block-diagonal
+    /// working sets stand in for it only where [`Self::likelihood_blocks_uncoupled`] says that no
+    /// two blocks share a likelihood term. A coupled family without an exact Hessian is refused,
+    /// since nobody would notice the missing cross-block terms.
     fn exact_newton_joint_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -1420,11 +1055,7 @@ pub trait CustomFamily {
             // A family that cannot answer has, by the same token, not overridden
             // it: that is a negative detection, not a failure. Propagating the
             // error made a best-effort probe fatal and charged the caller a
-            // replay it never asked for — measured by
-            // `owned_uncoupled_terminal_working_sets_materialize_exact_joint_hessian`,
-            // whose family errors on `evaluate` precisely to assert that the
-            // terminal path does not re-evaluate it, and which received that
-            // tripwire instead of the coupled-likelihood refusal it pins.
+            // replay it never asked for.
             //
             // The error text is not silently dropped: it is the reason the probe
             // came back negative, and the caller's own refusal (which names
@@ -1481,29 +1112,13 @@ pub trait CustomFamily {
         false
     }
 
-    /// Whether the family's inner/outer solves need the full-span Jeffreys
-    /// curvature `H_Φ` and score `∇Φ`.
+    /// Whether the inner and outer solves carry the Jeffreys term `−Φ(β)` over the full span, with
+    /// its score and curvature.
     ///
-    /// Default `false`: the documented exact-Newton outer objectives
-    /// (`RidgedQuadraticReml`: `−ℓ + penalty + ½(log|H| − log|S|)`,
-    /// `StrictPseudoLaplace`: `−ℓ + penalty + ½log|H|`) carry NO Jeffreys/Firth
-    /// prior term, so the analytic objective must NOT fold `−Φ(β̂)` (the Jeffreys
-    /// prior value) nor augment the inner mode with `−Φ`. Arming the term by
-    /// default made the analytic objective `−ℓ + penalty + ½log|H| − Φ` —
-    /// subtracting a spurious `Φ` and, when `H` depends on `β`, shifting the inner
-    /// mode `β̂` away from the un-augmented stationary point — so the exact-Newton
-    /// fixtures disagreed with their num-dual / closed-form references by exactly
-    /// that prior contribution (gam#1395). The reference objective is the
-    /// flat-prior LAML/REML the contracts above define, so the term is OFF unless
-    /// a family explicitly opts in.
-    ///
-    /// A family overrides this to `true` when it has a genuine
-    /// separation / under-identification regime and wants the self-limiting
-    /// Jeffreys/Firth curvature to bound the coefficient there (probit/binomial,
-    /// GAMLSS binomial/location-scale, BMS, survival marginal-slope). In the
-    /// well-identified regime the conditioning gate smooth-steps the term to zero
-    /// anyway (`λ_min = O(n) ≫ 1`), so opting in costs nothing on clean fits and
-    /// only activates near separation — exactly where the robustness is needed.
+    /// A family opts in when its likelihood can separate or leave directions unidentified, so that
+    /// the term bounds the coefficients there. Where the data determine every direction, the
+    /// conditioning gate takes the term to zero. The default is the flat-prior criterion, which has
+    /// no `Φ` in it (gam#1395).
     fn joint_jeffreys_term_required(&self) -> bool {
         false
     }
@@ -1548,138 +1163,47 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Full-span cross-block smoothing penalties, in **raw** (pre-canonicalisation)
-    /// coordinates over the entire stacked parameter vector `Σ_b p_b_raw`.
+    /// Smoothing penalties that couple blocks, each over the whole stacked coefficient vector
+    /// before the identifiability reduction.
     ///
-    /// The per-block [`ParameterBlockSpec::penalties`] model can only express a
-    /// penalty whose support is confined to one block's column range. Some
-    /// families need a penalty that genuinely couples blocks — most notably the
-    /// reference-symmetric (CLR / "centered") softmax penalty
-    /// `λ_t · ((I − J/K) ⊗ S_t)` whose cross-class `−(λ_t/K)·S_t` off-diagonal
-    /// blocks make the multinomial fit invariant to the arbitrary reference class
-    /// (gam#1587; the multinomial analogue of the ALR-reference sibling #1549).
-    ///
-    /// A family returns one `JointPenaltySpec` per smoothing coordinate it wants
-    /// selected jointly. Each spec carries a dense PSD `raw_total × raw_total`
-    /// quadratic form, an `initial_log_lambda`, a structural `nullspace_dim`, and
-    /// an optional precision `label` (specs sharing a label tie to one outer ρ).
-    /// The custom-family driver pulls each matrix back through the
-    /// identifiability gauge `T_full` (`S_red = T_fullᵀ S_raw T_full`), assigns
-    /// the (tied) outer ρ coordinate, threads the current λ through the inner
-    /// solve as a [`crate::JointPenaltyBundle`], and adds the full-width
-    /// `DenseRoot` penalty coordinate to the outer REML objective / analytic
-    /// gradient / pseudo-logdet so the **same** centered penalty drives the inner
-    /// β̂, the LAML logdet, and the smoothing-parameter selection.
-    ///
-    /// A family that supplies joint penalties for a smooth term must NOT also
-    /// attach that term's per-block penalty (it would double-count); the joint
-    /// penalty is the sole carrier of that term's smoothing.
-    ///
-    /// Default: none — every existing family keeps its purely per-block penalty
-    /// model and all joint-penalty code paths are skipped.
+    /// [`ParameterBlockSpec::penalties`] reaches the columns of one block only. The centered
+    /// softmax penalty `λ_t·((I − J/K) ⊗ S_t)`, which makes a multinomial fit independent of the
+    /// reference class (gam#1587), couples the classes. There is one spec per smoothing coordinate,
+    /// and specs that share a label share one strength. The inner mode, the criterion and the
+    /// smoothing search all read these penalties. A term that is smoothed here must not carry a
+    /// block penalty as well, which would count it twice.
     fn joint_penalty_specs(&self) -> Result<Vec<crate::JointPenaltySpec>, String> {
         Ok(Vec::new())
     }
 
-    /// The aggregate penalty whose KERNEL is the Jeffreys/Firth term's span
-    /// `Z_J` — the directions no smoothing parameter reaches (gam#2612).
+    /// A penalty whose kernel is the span of the Jeffreys term: the directions that no smoothing
+    /// strength reaches (gam#2612).
     ///
-    /// # Why a family has to say this
+    /// The span is otherwise built from the blocks' own penalties. A family that smooths through
+    /// [`Self::joint_penalty_specs`] leaves those empty, and the term would act on the whole
+    /// identifiable span, including what the joint penalty already bounds. Where the data carry
+    /// little information in every direction, as in a nearly separated softmax, that distorts the
+    /// fit.
     ///
-    /// The Jeffreys term exists to bound directions nothing else bounds. Its
-    /// span is built by `build_joint_jeffreys_subspace`, which reads the
-    /// per-block `ParameterBlockSpec::penalties`; a family whose smoothing rides
-    /// on a JOINT penalty bundle (gam#1587) leaves those lists empty, so that
-    /// builder sees no penalty at all and returns the FULL identifiable span.
-    /// The term then acts on every direction of the basis — including every
-    /// direction the joint penalty already bounds.
-    ///
-    /// That is not a small over-application. `jeffreys_antiderivative` acts
-    /// wherever a reduced eigenvalue is under `CONDITIONING_GATE_ABSOLUTE_CLEAR
-    /// = 16` observation-equivalents, and the full-span choice is justified by
-    /// "the Jeffreys score is `O(1)` against the data's `O(n)` Fisher
-    /// information, so on a data-identified direction its only effect is the
-    /// `O(1/n)` Firth bias correction". On a quasi-separated softmax the data's
-    /// information is not `O(n)` in ANY direction — the Fisher weight
-    /// `W = diag(p) − p pᵀ` collapses to `≈0.005` per row on a confident fit —
-    /// so the premise fails and the term acts at full strength everywhere.
-    /// Measured on the penguins multinomial witness at its certified unbiased
-    /// mode: the reduced likelihood information has `λ_max = 1.44` over a
-    /// 74-dimensional span at `n = 228`, while `H + S_λ` reaches `2298`; the
-    /// armed fit then published mean argmax probability `0.828` against held-out
-    /// accuracy `0.965`.
-    ///
-    /// # The contract
-    ///
-    /// SUPERSEDED, for a family that can measure its span, by
-    /// [`Self::jeffreys_span_basis`] — which answers the question this route only
-    /// approximates. Read that method's doc before adding a caller here: a
-    /// kernel says which directions no `λ` could EVER reach, and the term needs
-    /// the directions the model does not bound at the `λ` it actually selected.
-    /// This route remains correct and remains the default for a family that has
-    /// no certified mode to measure at.
-    ///
-    /// Return the `Σ_t M_t` of the family's own joint penalty specs (any
-    /// POSITIVE combination has the same kernel, so the returned matrix is
-    /// λ-free and therefore constant in both `β` and `ρ` — which is what keeps
-    /// the whole `Φ` derivative tower valid unchanged: every formula
-    /// differentiates through `H` with `Z_J` held fixed). Shape must be the raw
-    /// joint coefficient width. Default `None` keeps the historical full-span
-    /// behaviour exactly, so a family with per-block penalties is byte-unchanged
-    /// (in particular the BMS-probit near-separation on a penalized spline
-    /// direction, which is why the span was widened in the first place, is left
-    /// on the full span).
+    /// Return `Σ_t M_t` over the family's joint penalties, in the raw joint width. Any positive
+    /// combination has the same kernel, so the matrix is free of `λ` and fixed during the fit, as
+    /// the derivatives of `Φ` require. [`Self::jeffreys_span_basis`] takes precedence once a family
+    /// has measured the span.
     fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(None)
     }
 
-    /// The directions the Jeffreys/Firth term is allowed to act on, stated
-    /// DIRECTLY as an orthonormal `total_p × m` basis, when the family has
-    /// measured them rather than derived them from a penalty's kernel (gam#2612).
+    /// The span of the Jeffreys term as an orthonormal `total_p × m` basis, for a family that has
+    /// measured it (gam#2612). It takes precedence over [`Self::jeffreys_span_aggregate_penalty`].
     ///
-    /// Takes precedence over [`Self::jeffreys_span_aggregate_penalty`]. Default
-    /// `None` leaves that route, and therefore every existing family, unchanged.
+    /// The term should act where the model, at the smoothing it selected, does not bound a
+    /// direction: on `{v : vᵀ(H + S_λ)v < 1 observation-equivalent}`. The full span includes
+    /// directions that the penalty bounds. The kernel of the penalty leaves out a penalized
+    /// direction whose strength ended at its lower limit.
     ///
-    /// # Why a kernel is the wrong object to derive it from
-    ///
-    /// `ker(S_λ)` answers *"which directions could no smoothing parameter ever
-    /// reach"*, and the full identifiable span answers *"all of them"*. The
-    /// question the term needs answered is neither: it is **which directions does
-    /// the model, at the smoothing it actually selected, fail to bound**. Those
-    /// three sets differ, and this lane has now measured both of the derived ones
-    /// being wrong on the same fixture:
-    ///
-    /// * the FULL span over-arms — on the penguins witness `H + S_λ` reaches
-    ///   `2298` on directions the penalty bounds perfectly well, and arming them
-    ///   published mean argmax probability `0.828` against accuracy `0.965`;
-    /// * `ker(S_λ)` under-arms — on the same witness the whole identifiable span
-    ///   has `λ_min(H + S_λ) = 5.1e-5`, five orders below one observation-
-    ///   equivalent, on a direction that is NOT in `ker(S_λ)`. It is a `range(S)`
-    ///   direction whose selected `λ` railed at the floor, so the claim that
-    ///   backs the kernel — "on `range(S)` the model already carries a proper
-    ///   prior" — is true in name and false in magnitude: `8e-4`
-    ///   pseudo-observations is not a prior. The coefficient then runs to
-    ///   `|η|∞ ≈ 45`, and the posterior-mean predictive refuses to publish
-    ///   because the posterior at that width is not describable.
-    ///
-    /// The measured set is `{v : vᵀ(H + S_λ)v < 1 observation-equivalent}`, the
-    /// same criterion `CONDITIONING_GATE_ABSOLUTE` already uses to decide the
-    /// term's WEIGHT, now also deciding its SUPPORT. It contains the separating
-    /// members of `ker(S_λ)` and excludes its well-determined members (an
-    /// unpenalized intercept the data pins does not need a prior), so it is
-    /// strictly better on both sides.
-    ///
-    /// # The constancy contract, and how it is met
-    ///
-    /// Every `Φ` derivative formula differentiates through `H` with `Z_J` held
-    /// FIXED, so the returned basis must not move during a fit. `H + S_λ` moves
-    /// with both `β` and `ρ`, which is exactly why reading its deficient subspace
-    /// live was rejected. This route does not read it live: the basis is measured
-    /// ONCE, at the certified mode of the unbiased probe and at the `λ` that
-    /// probe selected, and handed to the armed refit as a constant — the same
-    /// construction, at the same point, that the arming DECISION already uses.
-    /// A family that returns `Some` here is promising the basis is fixed for the
-    /// lifetime of the fit; one that cannot promise that must return `None`.
+    /// The derivatives of `Φ` hold the span fixed, so the basis must not move during a fit. Measure
+    /// it once, at the certified mode of the fit without the term, and hand it to the refit. A
+    /// family that cannot promise that returns `None`.
     fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(None)
     }
@@ -1737,27 +1261,12 @@ pub trait CustomFamily {
         )
     }
 
-    /// BATCHED all-axes FIRST beta-directional derivative of
-    /// [`Self::joint_jeffreys_information_with_specs`]: with the direction
-    /// sweeping every canonical axis `e_a`, return the `p` dense matrices
-    /// `{Hdot[e_a]}_{a=0..p}`.
+    /// [`Self::joint_jeffreys_information_directional_derivative_with_specs`] along every
+    /// coordinate axis, `p` matrices. `None` where one axis has no exact derivative.
     ///
-    /// This is the per-cycle hotspot of the inner-Newton Jeffreys/Firth term
-    /// (`joint_jeffreys_term`'s `grad[k]/H_Φ` loop): the generic per-axis path
-    /// asks the family for `Hdot[e_a]` `p` separate times, and a coupled family
-    /// whose per-axis derivative reconstructs a fresh row kernel each call
-    /// (rigid Bernoulli marginal-slope) then rebuilds its `O(n)` per-row tensor
-    /// cache `p` times — the dominant cost of every cycle on which the
-    /// conditioning gate arms (gam#979). A family whose joint information is a
-    /// pure design-row Gram can build the per-row tensor ONCE and close all `p`
-    /// axes from it. `None` ⇒ the family does not expose the exact derivative on
-    /// some axis (zero drift), matching the per-axis hook's first-`None`
-    /// collapse.
-    ///
-    /// The default builds the object by calling the per-axis
-    /// [`Self::joint_jeffreys_information_directional_derivative_with_specs`]
-    /// for each unit axis `e_a` — bit-for-bit the prior per-axis path. Families
-    /// with a batched fast path override this.
+    /// Every inner cycle on which the Jeffreys term acts asks for this. The default calls the
+    /// single-direction hook `p` times. A family that rebuilds per-row tensors in that hook should
+    /// override this one and build them once (gam#979).
     fn joint_jeffreys_information_directional_derivative_all_axes_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -1824,22 +1333,13 @@ pub trait CustomFamily {
         )
     }
 
-    /// BATCHED all-axes second beta-directional derivative of
-    /// [`Self::joint_jeffreys_information_with_specs`]: with `d_beta_u` fixed and
-    /// the second direction sweeping every canonical axis `e_a`, return the `p`
-    /// dense matrices `{H²dot[d_beta_u, e_a]}_{a=0..p}`.
+    /// [`Self::joint_jeffreys_information_second_directional_derivative_with_specs`] with the
+    /// second direction on every coordinate axis, `p` matrices. `None` where one axis has no exact
+    /// second derivative, which is an error where the Jeffreys curvature acts.
     ///
-    /// This is the dominant cost of the outer-REML Jeffreys `H_Φ` drift; a family
-    /// whose joint information is a pure design-row Gram (rigid Bernoulli
-    /// marginal-slope) can produce the whole object in one chunked BLAS-3 pass
-    /// instead of `p` independent per-axis sweeps. `None` means that the family
-    /// does not expose an exact second derivative on some axis. An active
-    /// Jeffreys curvature must reject that incomplete derivative contract.
-    ///
-    /// The default builds the object by calling the per-axis
-    /// [`Self::joint_jeffreys_information_second_directional_derivative_with_specs`]
-    /// for each unit axis `e_a` — bit-for-bit the prior per-axis path. Families
-    /// with a batched fast path override this.
+    /// The default calls the single-direction hook `p` times. This is the largest cost in the outer
+    /// drift of the Jeffreys curvature, so a family whose information is a Gram matrix of design
+    /// rows should override it.
     fn joint_jeffreys_information_second_directional_all_axes_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -1945,58 +1445,13 @@ pub trait CustomFamily {
         None
     }
 
-    /// Optional contracted second beta-derivative of the observed joint
-    /// Newton information:
-    ///
-    ///   ∇²_β tr(W H(β))
-    ///
-    /// for a fixed full-joint trace weight `W`.
-    ///
-    /// This is the wide-p route for Jeffreys' omitted second-directional
-    /// completion. The default returns `None`, so callers fall back to the
-    /// existing p(p+1)/2 pairwise `H''[e_a,e_b]` path.
-    fn exact_newton_joint_contracted_trace_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if block_states.len() != specs.len() {
-            return Err(format!(
-                "exact_newton_joint_contracted_trace_hessian default: block state count {} != spec count {}",
-                block_states.len(),
-                specs.len()
-            ));
-        }
-        let total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-        if weight.dim() != (total, total) {
-            return Err(format!(
-                "exact_newton_joint_contracted_trace_hessian default: weight shape {:?} != ({total}, {total})",
-                weight.dim()
-            ));
-        }
-        for (block_idx, (state, spec)) in block_states.iter().zip(specs.iter()).enumerate() {
-            let p_block = spec.design.ncols();
-            if state.beta.len() != p_block {
-                return Err(format!(
-                    "exact_newton_joint_contracted_trace_hessian default: block {block_idx} beta length {} != design cols {p_block}",
-                    state.beta.len()
-                ));
-            }
-        }
-        Ok(None)
-    }
-
     /// Contracted second beta-derivative matching
     /// [`Self::joint_jeffreys_information_with_specs`]:
     ///
     ///   ∇²_β tr(W I_J(β)).
     ///
-    /// Defaults to the observed-information contract above. Families that
-    /// override the Jeffreys information with expected/Fisher information
-    /// should override this too when they can compute the contraction in one
-    /// pass; otherwise the default `None` preserves the pairwise `H''`
-    /// fallback through
+    /// A family that can compute the contraction in one pass overrides this; the
+    /// default `None` leaves the pairwise `H''` route through
     /// [`Self::joint_jeffreys_information_second_directional_derivative_with_specs`].
     ///
     /// `W` is any symmetric weight, not necessarily PSD: callers fold signed
@@ -2008,23 +1463,20 @@ pub trait CustomFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_contracted_trace_hessian(block_states, specs, weight)
+        assert_states_match_specs(block_states, specs, "contracted Jeffreys trace Hessian");
+        assert!(
+            weight.is_square(),
+            "contracted Jeffreys trace Hessian: weight shape {:?}",
+            weight.dim()
+        );
+        Ok(None)
     }
 
-    /// [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`] prepared for a
-    /// BATCH of trace weights at one coefficient snapshot: see
-    /// [`ContractedTraceHessianAtSnapshot`] (gam#2979).
+    /// [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`] for many weights at
+    /// one snapshot ([`ContractedTraceHessianAtSnapshot`], gam#2979).
     ///
-    /// The default returns `None`, which declares that this family has nothing to share between
-    /// the weights of a snapshot, and every caller stays on the per-weight entry point. A family
-    /// whose contraction builds a per-row object out of `block_states` alone returns a handle
-    /// that builds it at most once and contracts every weight of the batch against it.
-    ///
-    /// A `None` here says nothing about AVAILABILITY. It means only that there is no batched
-    /// form, so the caller takes the per-weight entry point and whatever that returns — a matrix
-    /// or a refusal — is unchanged. A family that hands out a handle must make it agree with the
-    /// per-weight entry point weight by weight, since a criterion reads the two routes' output
-    /// as one object.
+    /// `None` says only that the family has no batched form, and the caller then uses the
+    /// per-weight hook. A handle must agree with that hook for every weight.
     fn joint_jeffreys_information_contracted_trace_hessian_at_snapshot(
         &self,
         block_states: &[ParameterBlockState],
@@ -2037,24 +1489,13 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Whether [`Self::joint_jeffreys_information_with_specs`] is the SAME
-    /// object as the observed joint Newton Hessian
-    /// (`exact_newton_joint_hessian_with_specs`).
+    /// Whether [`Self::joint_jeffreys_information_with_specs`] is the observed joint Hessian, so
+    /// that one matrix serves both.
     ///
-    /// Default `true`: the trait defaults delegate the Jeffreys information
-    /// to the observed quantities, so a conditioning proof on the observed
-    /// Hessian holds for the Jeffreys gate.
-    ///
-    /// Families that override the Jeffreys information with the EXPECTED
-    /// Fisher information must override this to `false`. The pre-check
-    /// `jeffreys_term_skippable` proves conditioning of the OBSERVED Hessian;
-    /// that proof does NOT transfer when the
-    /// two informations diverge. For probit-class likelihoods the observed
-    /// information GROWS (~η²) on saturated misclassified rows while the
-    /// expected information DECAYS, so an observed-conditioning skip would
-    /// zero the Jeffreys term exactly in the saturation regime it must police
-    /// (gam#1020). When this returns `false` the pre-check is bypassed and
-    /// the exact expected-information gate always runs.
+    /// A family that uses the expected information must say `false`. For a probit likelihood the
+    /// observed information grows on saturated, misclassified rows where the expected one decays,
+    /// so a conditioning test on the observed matrix would switch the term off exactly where it is
+    /// needed (gam#1020).
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         true
     }
@@ -2179,45 +1620,6 @@ pub trait CustomFamily {
         })
     }
 
-    /// Whether the coupled-joint inner Newton should engage its self-vanishing
-    /// Levenberg–Marquardt damping `μ` on a FULL-RANK-but-ILL-CONDITIONED
-    /// penalized Hessian (cond > `COND_NEWTON_SAFETY`), not only on a
-    /// rank-deficient one (`nullity > 0`). Default `false` (binary / AFT /
-    /// others byte-identical). Survival marginal-slope overrides to `true`
-    /// (#808: full-rank but cond ≈ 5.8e6; the self-vanishing μ shapes only the
-    /// trajectory, so the converged β is unbiased and the slope target is
-    /// preserved). Survival-local by trait override so the shared spectral-range
-    /// solver stays byte-identical for every other family — in particular AFT
-    /// (`survival_location_scale`), whose intercept-only-scale fits can be
-    /// high-cond and which a shared (unconditional) gate would regress (#735/#736).
-    fn levenberg_on_ill_conditioning(&self) -> bool {
-        false
-    }
-
-    /// Whether this family's penalized inner objective `−ℓ(β) + ½βᵀS(λ)β` is
-    /// SELF-CONCORDANT in the coefficients, so the coupled-joint inner Newton
-    /// may globalize with a self-concordant DAMPED step (`α = 1/(1+λ_N)`,
-    /// `λ_N` the Newton decrement) instead of the trust-region ratio search.
-    ///
-    /// Default `false`: every family keeps the existing trust-region
-    /// globalization byte-for-byte. The conditional transformation model
-    /// (`transformation_normal`, direct-α chart) overrides to `true`: its
-    /// log-density carries the change-of-variables Jacobian `+log h'(y)` with
-    /// `h'` AFFINE in β (the direct-α payoff), so `−log h'` is a canonical
-    /// self-concordant barrier; the Gaussian log-kernel `−½h²` and the quadratic
-    /// penalty are trivially self-concordant. The self-concordant damped step has
-    /// the textbook bounded-decrease-then-quadratic guarantee, which the
-    /// trust-region metric lacks on the barrier's `1/h'²` curvature — where it
-    /// otherwise collapses to a ~1e-6 linear-rate crawl toward the tiny-positive
-    /// `h'` interior optimum (gam#979). The endpoint normalizer `−log Z` is
-    /// convex but not reliably self-concordant, so it is left to the retained
-    /// trust-ratio acceptance gate; the damping keys only on the barrier's
-    /// Newton decrement. This flag changes STEP POLICY only — the KKT/curvature
-    /// certificates still gate acceptance unchanged.
-    fn inner_objective_is_self_concordant(&self) -> bool {
-        false
-    }
-
     /// Internal helper: do the outer-REML `_with_specs` defaults trust the
     /// inner-fit's block-diagonal-from-blocks output for this family?
     ///
@@ -2251,26 +1653,12 @@ pub trait CustomFamily {
         None
     }
 
-    /// Optional scale-aware exact joint curvature for the outer REML calculus.
+    /// The joint curvature on a scale that does not overflow, for a family whose exact one can: the
+    /// scaled Hessian, the factor `rho_curvature_scale` of every penalty derivative beside it, and
+    /// the `hessian_logdet_correction` that turns `log|H_scaled|` into `log|H_exact|`.
     ///
-    /// Families whose exact derivatives can overflow may return a uniformly
-    /// rescaled Hessian together with the metadata needed to keep every outer
-    /// path consistent:
-    ///
-    /// - `hessian`: the scale-stabilized unpenalized joint Hessian
-    /// - `rho_curvature_scale`: the uniform factor applied to every ρ-driven
-    ///   penalty Hessian derivative in H-dependent trace / solve terms
-    /// - `hessian_logdet_correction`: the additive correction needed to recover
-    ///   `log|H_exact|` from `log|H_scaled|`
-    ///
-    /// The scale is evaluation-local metadata: callers must use the same
-    /// factor for `H`, `dH`, `d²H`, and penalized trace operators within that
-    /// evaluation, but they do not differentiate the scale itself.
-    ///
-    /// A family overriding this must return
-    /// `exact_newton_joint_hessian_directional_derivative` and
-    /// `exact_newton_joint_hessiansecond_directional_derivative` in that same
-    /// scaled curvature space.
+    /// The factor belongs to one evaluation and is not differentiated. The family's directional
+    /// derivatives of the joint Hessian must be on the same scale.
     fn exact_newton_outer_curvature(
         &self,
         block_states: &[ParameterBlockState],
@@ -2279,24 +1667,8 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional spec-aware exact first directional derivative of the joint Hessian.
-    ///
-    /// This is the spec-aware analogue of
-    /// `exact_newton_joint_hessian_directional_derivative`. It returns the
-    /// exact joint likelihood-curvature drift
-    ///
-    ///   D_beta H_L\[u\],
-    ///
-    /// for a flattened coefficient-space direction `u`. In the profiled
-    /// Laplace gradient this appears after solving the exact joint mode
-    /// response
-    ///
-    ///   H u_k = -A_k beta,
-    ///   dot H_k = A_k + D_beta H_L\[u_k\].
-    ///
-    /// Families that can reconstruct the exact joint geometry from `specs`
-    /// should override this alongside
-    /// `exact_newton_joint_hessian_with_specs`.
+    /// The drift `D_β H_L` along `d_beta_flat` of [`Self::exact_newton_joint_hessian_with_specs`],
+    /// for a family that overrides that hook.
     fn exact_newton_joint_hessian_directional_derivative_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -2332,28 +1704,8 @@ pub trait CustomFamily {
         }
     }
 
-    /// Optional spec-aware exact second directional derivative of the joint Hessian.
-    ///
-    /// This is the spec-aware analogue of
-    /// `exact_newton_joint_hessiansecond_directional_derivative`. For
-    /// rho/rho outer Hessian entries it supplies the exact joint second-order
-    /// likelihood-curvature drift
-    ///
-    ///   D_beta^2 H_L[u_l, u_k],
-    ///
-    /// which combines with
-    ///
-    ///   dot H_k = A_k + D_beta H_L\[u_k\]
-    ///
-    /// and the second mode response
-    ///
-    ///   H u_{k,l}
-    ///   = -(A_k u_l + A_l u_k + B_{k,l} beta + D_beta H_L\[u_l\] u_k)
-    ///
-    /// to form
-    ///
-    ///   ddot H_{k,l}
-    ///   = B_{k,l} + D_beta H_L[u_{k,l}] + D_beta^2 H_L[u_l, u_k].
+    /// The second drift `D²_β H_L` along `d_beta_u_flat` and `d_betav_flat` of
+    /// [`Self::exact_newton_joint_hessian_with_specs`], for a family that overrides that hook.
     fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -2412,65 +1764,9 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional exact second directional derivative of diagonal working weights.
-    ///
-    /// This callback supplies the `d²w` term for static-design single-block
-    /// generic fallback Hessian drift:
-    ///
-    ///   D²_beta H_L[u, v] = X^T diag(D²w[D eta_u, D eta_v]) X.
-    ///
-    /// Families with coefficient-dependent block geometry must use an exact
-    /// Newton Hessian path or a joint outer path until second-order geometry
-    /// hooks are available; the generic diagonal fallback will reject nonzero
-    /// first-order geometry while building `d²H`.
-    fn diagonalworking_weights_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        d_eta_u: &Array1<f64>,
-        d_eta_v: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_block_local_eta_direction(
-            block_states,
-            block_index,
-            d_eta_u,
-            "diagonal working-weight second directional derivative (u)",
-        );
-        assert_block_local_eta_direction(
-            block_states,
-            block_index,
-            d_eta_v,
-            "diagonal working-weight second directional derivative (v)",
-        );
-        Ok(None)
-    }
-
-    /// Optional exact first-order joint psi terms over the flattened
-    /// coefficient vector.
-    ///
-    /// Families with coupled exact-joint curvature must provide psi objects in
-    /// the same flattened coefficient space used by the existing joint Hessian
-    /// hooks:
-    ///
-    ///   objective_psi = V_psi^explicit,
-    ///   score_psi     = g_psi^explicit,
-    ///   hessian_psi   = H_psi^explicit.
-    ///
-    /// Generic code then adds the realized penalty surface, solves
-    ///
-    ///   beta_i = -H^{-1} g_i,
-    ///
-    /// forms
-    ///
-    ///   dot H_i = H_i + D_beta H\[beta_i\],
-    ///
-    /// and plugs those objects into the unified profiled/Laplace gradient
-    ///
-    ///   J_i = V_i + 0.5 tr(H^{-1} dot H_i) - 0.5 partial_i log|S(theta)|_+.
-    ///
-    /// The current block-local exact-Newton psi hooks are not sufficient for a
-    /// full joint hyper Hessian on coupled families; joint exact-joint hyper
-    /// evaluation must use this flattened-coefficient hook instead.
+    /// The likelihood's explicit first-order terms in design coordinate `psi_index` at fixed `β`,
+    /// over the flattened coefficients: the derivatives of `−ℓ`, of its score and of its Hessian.
+    /// The caller adds the penalty's share and the response of the mode.
     ///
     /// This hook and the two below default to what the family's ψ workspace
     /// answers, so a family with a workspace need not write them.
@@ -2590,23 +1886,9 @@ pub trait CustomFamily {
         false
     }
 
-    /// Optional mixed beta/psi Hessian drift D_beta H_psi\[u\].
-    ///
-    /// This is the missing T_i\[u\] object in the full exact joint profiled
-    /// Hessian:
-    ///
-    ///   ddot H_{ij}
-    ///   = H_{ij}
-    ///     + D_beta H_i\[beta_j\]
-    ///     + D_beta H_j\[beta_i\]
-    ///     + D_beta H[beta_{ij}]
-    ///     + D_beta^2 H[beta_i, beta_j].
-    ///
-    /// For i = psi_a this hook supplies D_beta H_{psi_a}\[u\].
-    ///
-    /// This direct hook is dense-only. Families that can keep the drift in an
-    /// operator-backed or block-local form should expose it through
-    /// `exact_newton_joint_psi_workspace()` instead.
+    /// The dense mixed drift `D_β(∂_ψ H_L)` along a coefficient direction, for design coordinate
+    /// `psi_index`. A family that can keep it in operator form offers it through
+    /// [`Self::exact_newton_joint_psi_workspace`].
     fn exact_newton_joint_psihessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],

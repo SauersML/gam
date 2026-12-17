@@ -11,7 +11,7 @@
 //! all until the span that resolves it. A function no row sees costs a size
 //! nothing: it adds `ρ` to `ln|G + λS|`, which the rank of `S` takes away again.
 
-use super::size_score::{Evidence, SizeScore};
+use super::size_score::{Evidence, LANES, Lanes, SizeScore};
 use super::{AdaptiveResolution, SmoothBasisSpec};
 use crate::basis::{
     BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineKnotSpec, BandedRows,
@@ -218,13 +218,14 @@ impl Ends {
     }
 }
 
-/// Rows rotated one at a time into an upper triangle `R`, so that `RᵀR` is the
-/// sum of their squares. That sum itself is never formed: `G + λS` loses `G` to
-/// rounding long before `λ` turns the curve into its straight line.
+/// Weighted rows rotated one at a time into `D^½R`, where `R` is upper triangular with
+/// a unit diagonal, so that `RᵀDR` is the sum of their squares. That sum itself is never
+/// formed: `G + λS` loses `G` to rounding long before `λ` turns the curve into its
+/// straight line. Kept apart from `R`, `D` needs no square roots (Gentleman 1973).
 struct Triangle {
     /// The entries a row has from its diagonal on.
     width: usize,
-    /// `R`, row after row.
+    /// The rows of `R`, each with its entry of `D` in the place of the one.
     band: Vec<f64>,
     /// The rotated responses.
     rhs: Vec<f64>,
@@ -241,99 +242,278 @@ impl Triangle {
         &self.band[row * self.width..][..self.width]
     }
 
-    /// Add a row whose nonzero stretch `entries` starts at column `first`, and
-    /// leave `entries` zero. Rows come in the order of `first`, so the triangle
-    /// holds nothing right of this stretch and `width` rotations use the row up.
-    fn push(&mut self, first: usize, entries: &mut [f64], mut response: f64) {
+    /// Add a row of this `weight` whose nonzero stretch `entries` starts at column
+    /// `first`. Rows come in the order of `first`, so the triangle holds nothing right of
+    /// this stretch and `width` rotations use the row up.
+    fn push(&mut self, first: usize, entries: &mut [f64], mut response: f64, mut weight: f64) {
         let width = self.width;
         let rows = self.band[first * width..].chunks_exact_mut(width);
-        for (kept, rhs) in rows.zip(&mut self.rhs[first..]).take(width) {
-            let lead = entries[0];
-            // Below this the square loses digits, and the entry is nothing
-            // beside the rounding of any other.
-            if lead * lead >= f64::MIN_POSITIVE {
-                let length = (kept[0] * kept[0] + lead * lead).sqrt();
-                let (cos, sin) = (kept[0] / length, lead / length);
-                let rotate = |kept: &mut f64, entry: &mut f64| {
-                    (*kept, *entry) = (cos * *kept + sin * *entry, cos * *entry - sin * *kept);
-                };
-                kept.iter_mut().zip(&mut *entries).for_each(|(kept, entry)| rotate(kept, entry));
-                rotate(rhs, &mut response);
+        for (at, (kept, rhs)) in rows.zip(&mut self.rhs[first..]).take(width).enumerate() {
+            let lead = entries[at];
+            let total = kept[0] + weight * lead * lead;
+            // Below this the product loses digits, and the entry is nothing beside the
+            // rounding of any other.
+            if weight * lead * lead < f64::MIN_POSITIVE {
+                continue;
             }
-            entries.copy_within(1.., 0);
-            entries[width - 1] = 0.0;
+            let (keep, take) = (kept[0] / total, weight * lead / total);
+            let rotate = |kept: &mut f64, entry: &mut f64| {
+                (*kept, *entry) = (keep * *kept + take * *entry, *entry - lead * *kept);
+            };
+            kept[1..].iter_mut().zip(&mut entries[at + 1..]).for_each(|(k, e)| rotate(k, e));
+            rotate(rhs, &mut response);
+            kept[0] = total;
+            weight *= keep;
         }
-        self.misfit += response * response;
+        self.misfit += weight * response * response;
     }
 
-    /// `ln` of the determinant of the leading `size` rows and columns of `RᵀR`.
+    /// `ln` of the determinant of the leading `size` rows and columns of `RᵀDR`.
     fn log_det(&self, size: usize) -> f64 {
-        2.0 * self.band.chunks_exact(self.width).take(size).map(|row| row[0].ln()).sum::<f64>()
+        self.band.chunks_exact(self.width).take(size).map(|row| row[0].ln()).sum()
     }
 
-    /// The diagonal of `RᵀR`.
+    /// The diagonal of `RᵀDR`.
     fn diagonal(&self) -> Vec<f64> {
         let mut diagonal = vec![0.0; self.rhs.len()];
         for (row, entries) in self.band.chunks_exact(self.width).enumerate() {
-            let sums = diagonal[row..].iter_mut().zip(entries);
-            sums.for_each(|(sum, entry)| *sum += entry * entry);
+            diagonal[row] += entries[0];
+            let sums = diagonal[row + 1..].iter_mut().zip(&entries[1..]);
+            sums.for_each(|(sum, entry)| *sum += entries[0] * entry * entry);
         }
         diagonal
     }
+}
 
-    /// `R⁻¹` times the rotated responses.
-    fn solve(&self) -> Vec<f64> {
-        let mut x = self.rhs.clone();
-        for i in (0..x.len()).rev() {
-            let row = self.row(i);
-            let known: f64 = row[1..].iter().zip(&x[i + 1..]).map(|(entry, x)| entry * x).sum();
-            x[i] = (x[i] - known) / row[0];
+/// The rows of the data and of the penalty at [`LANES`] strengths, rotated into one
+/// triangle for each of them.
+struct Sweep {
+    width: usize,
+    /// The triangles as in [`Triangle`], lane beside lane.
+    band: Vec<Lanes>,
+    rhs: Vec<Lanes>,
+    /// The derivatives by `ρ` of the `width` rows that later rows still reach.
+    slopes: Vec<Lanes>,
+    /// The row to rotate, and its derivative.
+    entries: Vec<Lanes>,
+    changes: Vec<Lanes>,
+    misfit: Lanes,
+}
+
+/// What [`Sweep::run`] finds at each strength.
+struct Swept {
+    log_det: Lanes,
+    /// `tr((RᵀDR)⁻¹λS)`.
+    penalized: Lanes,
+    roughness: Lanes,
+    misfit: Lanes,
+}
+
+impl Sweep {
+    /// The sweep, compiled for `fma,avx2` too, which the CPU gets where it has them.
+    fn run(seen: &Triangle, bending: &Triangle, bent: usize, strengths: Lanes) -> Swept {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "fma,avx2")]
+            fn wide(seen: &Triangle, bending: &Triangle, bent: usize, strengths: Lanes) -> Swept {
+                Sweep::run_body(seen, bending, bent, strengths)
+            }
+            if std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                // SAFETY: the two probes are for exactly the features `wide` enables.
+                return unsafe { wide(seen, bending, bent, strengths) };
+            }
         }
-        x
+        Self::run_body(seen, bending, bent, strengths)
     }
 
-    /// `‖AR⁻¹‖²` for the first `count` rows `A` of the triangle `rows`.
-    ///
-    /// The coefficients `R⁻¹ε` of independent unit `ε` follow from the last one up,
-    /// each from the `width − 1` after it, and `after` is a root of their covariance.
-    /// So this is a sum of squares. `(RᵀR)⁻¹` itself would lose every digit once the
-    /// condition of `RᵀR` reaches that of the arithmetic, and `R` has only its root.
-    fn squares_through_inverse(&self, rows: &Triangle, count: usize) -> f64 {
-        let width = self.width;
-        let mut after = Self::zeros(width - 1, width - 1);
-        let mut from_here = Self::zeros(width - 1, width - 1);
-        let mut way = vec![0.0; width];
-        let mut squares = 0.0;
-        let along = |entries: &[f64], way: &[f64]| -> f64 {
-            entries.iter().zip(way).map(|(entry, way)| entry * way).sum()
+    /// Row `c` of the triangle is final once the rows that start at `c` are in. Its entry
+    /// of `D` is the least of `vᵀ(G + λS)v` over the `v` that end in a one at `c`, so its
+    /// derivative by `ρ` is `λvᵀSv` at that `v`, between nothing and all of it. The
+    /// shares sum to `tr((G + λS)⁻¹λS)`, the derivative of `ln|G + λS|`.
+    #[inline(always)]
+    fn run_body(seen: &Triangle, bending: &Triangle, bent: usize, strengths: Lanes) -> Swept {
+        let (size, width) = (seen.rhs.len(), seen.width);
+        let none = [0.0; LANES];
+        let mut sweep = Self {
+            width,
+            band: vec![none; size * width],
+            rhs: vec![none; size],
+            slopes: vec![none; width * width],
+            entries: vec![none; width],
+            changes: vec![none; width],
+            misfit: [seen.misfit; LANES],
         };
-        for row in (0..self.rhs.len()).rev() {
-            let entries = self.row(row);
-            from_here.band.fill(0.0);
-            // What one source of the later coefficients does to those from here on,
-            // and last what the source of this one does.
-            for source in 0..width {
-                way.fill(0.0);
-                if source + 1 < width {
-                    way[source + 1..].copy_from_slice(&after.row(source)[..width - 1 - source]);
-                    way[0] = -along(entries, &way) / entries[0];
-                } else {
-                    way[0] = entries[0].recip();
-                }
-                if row < count {
-                    squares += along(rows.row(row), &way).powi(2);
-                }
-                from_here.push(0, &mut way[..width - 1], 0.0);
+        let mut log_det = LogProduct::ONE;
+        let mut penalized = none;
+        for column in 0..size {
+            // The row that comes within reach takes the place of the one that left it.
+            let new = (column + width - 1) % width;
+            sweep.slopes[new * width..][..width].fill(none);
+            let data = seen.row(column);
+            sweep.rotate(column, data, seen.rhs[column], [data[0]; LANES], none);
+            if column < bent {
+                let bend = bending.row(column);
+                let weight = strengths.map(|strength| strength * bend[0]);
+                sweep.rotate(column, bend, 0.0, weight, weight);
             }
-            std::mem::swap(&mut after, &mut from_here);
+            let (whole, slope) =
+                (&sweep.band[column * width], &sweep.slopes[column % width * width]);
+            log_det.times(whole);
+            for lane in 0..LANES {
+                penalized[lane] += (slope[lane] / whole[lane]).clamp(0.0, 1.0);
+            }
         }
-        squares
+        Swept {
+            log_det: log_det.ln(),
+            penalized,
+            roughness: sweep.roughness(bending, bent),
+            misfit: sweep.misfit,
+        }
+    }
+
+    /// Add a row that starts at column `first` with a one in the place of its `row[0]`. Its
+    /// `weight` and that weight's derivative `growth` differ between the lanes.
+    #[inline(always)]
+    fn rotate(&mut self, first: usize, row: &[f64], response: f64, weight: Lanes, growth: Lanes) {
+        let width = self.width;
+        let (mut weight, mut growth, mut response) = (weight, growth, [response; LANES]);
+        self.entries.iter_mut().zip(row).for_each(|(lanes, &entry)| *lanes = [entry; LANES]);
+        self.entries[0] = [1.0; LANES];
+        self.changes.fill([0.0; LANES]);
+        for at in 0..width.min(self.rhs.len() - first) {
+            let column = first + at;
+            let kept = &mut self.band[column * width..][..width];
+            let slopes = &mut self.slopes[column % width * width..][..width];
+            let (lead, turn) = (self.entries[at], self.changes[at]);
+            let (mut keep, mut take) = ([0.0; LANES], [0.0; LANES]);
+            let (mut keeps, mut takes) = ([0.0; LANES], [0.0; LANES]);
+            for lane in 0..LANES {
+                let heavy = weight[lane] * lead[lane];
+                let total = kept[0][lane] + heavy * lead[lane];
+                let rise = growth[lane] * lead[lane] + weight[lane] * turn[lane];
+                let slope = slopes[0][lane] + (rise + weight[lane] * turn[lane]) * lead[lane];
+                // Nothing has reached an empty column yet, and this row doesn't either.
+                let empty = total < f64::MIN_POSITIVE;
+                let share = if empty { 0.0 } else { total.recip() };
+                keep[lane] = if empty { 1.0 } else { kept[0][lane] * share };
+                take[lane] = heavy * share;
+                keeps[lane] = (slopes[0][lane] - keep[lane] * slope) * share;
+                takes[lane] = (rise - take[lane] * slope) * share;
+                kept[0][lane] = total;
+                slopes[0][lane] = slope;
+                growth[lane] = growth[lane] * keep[lane] + weight[lane] * keeps[lane];
+                weight[lane] *= keep[lane];
+            }
+            for right in 1..width - at {
+                let (kept, slopes) = (&mut kept[right], &mut slopes[right]);
+                let entry = &mut self.entries[at + right];
+                let change = &mut self.changes[at + right];
+                for lane in 0..LANES {
+                    let (k, s, e, c) = (kept[lane], slopes[lane], entry[lane], change[lane]);
+                    entry[lane] = e - lead[lane] * k;
+                    change[lane] = c - turn[lane] * k - lead[lane] * s;
+                    kept[lane] = keep[lane] * k + take[lane] * e;
+                    slopes[lane] =
+                        keeps[lane] * k + keep[lane] * s + takes[lane] * e + take[lane] * c;
+                }
+            }
+            for lane in 0..LANES {
+                let (k, y) = (self.rhs[column][lane], response[lane]);
+                response[lane] = y - lead[lane] * k;
+                self.rhs[column][lane] = keep[lane] * k + take[lane] * y;
+            }
+        }
+        for lane in 0..LANES {
+            self.misfit[lane] += weight[lane] * response[lane] * response[lane];
+        }
+    }
+
+    /// `β̂ᵀSβ̂`, with the coefficients in the place of the rotated responses.
+    #[inline(always)]
+    fn roughness(&mut self, bending: &Triangle, bent: usize) -> Lanes {
+        let mut roughness = [0.0; LANES];
+        for column in (0..self.rhs.len()).rev() {
+            let (before, after) = self.rhs.split_at_mut(column + 1);
+            let beta = &mut before[column];
+            let row = &self.band[column * self.width..][..self.width];
+            for (entry, after) in row[1..].iter().zip(&*after) {
+                for lane in 0..LANES {
+                    beta[lane] -= entry[lane] * after[lane];
+                }
+            }
+            if column < bent {
+                let bend = bending.row(column);
+                let mut along = *beta;
+                for (entry, after) in bend[1..].iter().zip(&*after) {
+                    for lane in 0..LANES {
+                        along[lane] += entry * after[lane];
+                    }
+                }
+                for lane in 0..LANES {
+                    roughness[lane] += bend[0] * along[lane] * along[lane];
+                }
+            }
+        }
+        roughness
+    }
+}
+
+/// `ln` of a product of positive numbers, taken once: the exponents of the factors are
+/// summed apart, and their mantissas multiplied.
+struct LogProduct {
+    mantissa: Lanes,
+    exponent: Lanes,
+    least: Lanes,
+    factors: usize,
+}
+
+impl LogProduct {
+    const ONE: Self = Self {
+        mantissa: [1.0; LANES],
+        exponent: [0.0; LANES],
+        least: [f64::INFINITY; LANES],
+        factors: 0,
+    };
+    /// The place of the exponent in the bits of a number.
+    const PLACE: u32 = f64::MANTISSA_DIGITS - 1;
+
+    #[inline(always)]
+    fn times(&mut self, factor: &Lanes) {
+        self.factors += 1;
+        for lane in 0..LANES {
+            let bits = factor[lane].to_bits();
+            let mantissa = (bits & ((1 << Self::PLACE) - 1)) | 1.0_f64.to_bits();
+            self.mantissa[lane] *= f64::from_bits(mantissa);
+            self.exponent[lane] += (bits >> Self::PLACE) as i32 as f64;
+            self.least[lane] = self.least[lane].min(factor[lane]);
+        }
+        // Each mantissa is below two, so these are below the largest number.
+        if self.factors % 1000 == 0 {
+            for lane in 0..LANES {
+                let exponent = self.mantissa[lane].log2().floor();
+                self.mantissa[lane] *= (-exponent).exp2();
+                self.exponent[lane] += exponent;
+            }
+        }
+    }
+
+    /// `−∞` where a factor is zero.
+    fn ln(&self) -> Lanes {
+        let one = (self.factors * (1.0_f64.to_bits() >> Self::PLACE) as usize) as f64;
+        std::array::from_fn(|lane| {
+            if self.least[lane] < f64::MIN_POSITIVE {
+                return f64::NEG_INFINITY;
+            }
+            self.mantissa[lane].ln() + (self.exponent[lane] - one) * std::f64::consts::LN_2
+        })
     }
 }
 
 /// One size of a chain against the working data.
 struct SizeModel {
-    /// The weighted rows `W^½B` with their responses, a root of `G = BᵀWB`.
+    /// The weighted rows `B` with their responses, a root of `G = BᵀWB`.
     seen: Triangle,
     /// A root of the penalty. Its last two rows are zero but for rounding, the
     /// straight lines being free, and are left out.
@@ -371,18 +551,16 @@ impl SizeModel {
         let curvature = BsplineRows::new(knots.view(), degree, 2)?;
         let (free, width) = (basis.ncols(), basis.support());
         let size = free - ends.lost[0] - ends.lost[1];
-        let evaluate = |rows: &BsplineRows<'_>, at: f64, scale: f64, row: &mut [f64]| {
+        let evaluate = |rows: &BsplineRows<'_>, at: f64, row: &mut [f64]| {
             let first = rows.row(at, row);
-            row.iter_mut().for_each(|value| *value *= scale);
             ends.restrict(first, free, row)
         };
         let mut row = vec![0.0; width];
 
         let mut seen = Triangle::zeros(size, width);
         for ((&x, &weight), &response) in x.iter().zip(data.weights).zip(data.response) {
-            let root = weight.sqrt();
-            let first = evaluate(&basis, x, root, &mut row);
-            seen.push(first, &mut row, root * response);
+            let first = evaluate(&basis, x, &mut row);
+            seen.push(first, &mut row, response, weight);
         }
 
         // `(f″)²` has degree `2(degree − 2)` on a span, which this rule
@@ -393,9 +571,8 @@ impl SizeModel {
             let (left, right) = (knots[span + degree], knots[span + degree + 1]);
             let (center, half) = (0.5 * (left + right), 0.5 * (right - left));
             for (node, weight) in nodes.iter().zip(&node_weights) {
-                let (at, root) = (center + half * node, (half * weight).sqrt());
-                let first = evaluate(&curvature, at, root, &mut row);
-                bending.push(first, &mut row, 0.0);
+                let first = evaluate(&curvature, center + half * node, &mut row);
+                bending.push(first, &mut row, 0.0, half * weight);
             }
         }
 
@@ -438,7 +615,6 @@ impl SizeModel {
             bending,
         })
     }
-
 }
 
 impl SizeScore for SizeModel {
@@ -454,52 +630,35 @@ impl SizeScore for SizeModel {
         self.observations
     }
 
-    fn evidence(&self, rho: f64) -> Option<Evidence> {
-        let (size, width) = (self.seen.rhs.len(), self.seen.width);
+    fn evidences(&self, rhos: Lanes) -> Option<[Evidence; LANES]> {
+        // Rounding is then as large as all that the rows say about a straight line.
+        if self.loose >= 1.0 {
+            return None;
+        }
+        let size = self.seen.rhs.len();
         let bent = size - self.lines;
-        let root = (0.5 * rho).exp();
-        let mut stacked = Triangle::zeros(size, width);
-        let mut row = vec![0.0; width];
-        for column in 0..size {
-            row.copy_from_slice(self.seen.row(column));
-            stacked.push(column, &mut row, self.seen.rhs[column]);
-            if column < bent {
-                let bend = self.bending.row(column);
-                row.iter_mut().zip(bend).for_each(|(entry, bend)| *entry = root * bend);
-                stacked.push(column, &mut row, 0.0);
-            }
-        }
-        let beta = stacked.solve();
-        let misfit = self.seen.misfit + stacked.misfit;
+        let swept = Sweep::run(&self.seen, &self.bending, bent, rhos.map(f64::exp));
         let freedom = self.observations - self.lines as f64;
-        let scale = self.fixed_scale.unwrap_or(misfit / freedom);
-        if !(scale > 0.0) {
-            return None;
-        }
-        let misfit_term = match self.fixed_scale {
-            Some(scale) => misfit / scale,
-            None => freedom * (scale.ln() + 1.0),
+        let at = |lane: usize| {
+            let (rho, misfit) = (rhos[lane], swept.misfit[lane]);
+            let scale = self.fixed_scale.unwrap_or(misfit / freedom);
+            let misfit_term = match self.fixed_scale {
+                Some(scale) => misfit / scale,
+                None => freedom * (scale.ln() + 1.0),
+            };
+            let value = 0.5
+                * (misfit_term + swept.log_det[lane] - bent as f64 * rho + self.normalizer);
+            (scale > 0.0 && value.is_finite()).then_some(Evidence {
+                rho,
+                value,
+                penalized: swept.penalized[lane],
+                free: size as f64 - swept.penalized[lane],
+                roughness: swept.roughness[lane],
+                scale,
+                misfit,
+            })
         };
-        let log_det = stacked.log_det(size);
-        let value = 0.5 * (misfit_term + log_det - bent as f64 * rho + self.normalizer);
-        if !value.is_finite() {
-            return None;
-        }
-        let penalized = rho.exp() * stacked.squares_through_inverse(&self.bending, bent);
-        Some(Evidence {
-            rho,
-            value,
-            penalized,
-            free: size as f64 - penalized,
-            roughness: (0..bent)
-                .map(|row| {
-                    let bend = self.bending.row(row).iter().zip(&beta[row..]);
-                    bend.map(|(entry, beta)| entry * beta).sum::<f64>().powi(2)
-                })
-                .sum(),
-            scale,
-            misfit,
-        })
+        Some([at(0)?, at(1)?, at(2)?, at(3)?])
     }
 
     fn rounding(&self, rho: f64) -> f64 {
@@ -517,6 +676,12 @@ mod tests {
     use ndarray::{Array2, s};
 
     const DEGREE: usize = 3;
+
+    impl SizeModel {
+        fn evidence(&self, rho: f64) -> Option<Evidence> {
+            self.evidences([rho; LANES]).map(|[found, ..]| found)
+        }
+    }
 
     fn covariate(rows: usize) -> Array1<f64> {
         Array1::from_shape_fn(rows, |i| (i as f64 + 0.5) / rows as f64)

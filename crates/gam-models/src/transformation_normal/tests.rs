@@ -1296,7 +1296,6 @@ pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
     );
 
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         ..BlockwiseFitOptions::default()
     };
@@ -1917,7 +1916,6 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
     );
     let score = &exact.score[0];
     let [hessian, hessian_u, _, hessian_uv] = &exact.hessian;
-    let hessian_v = &exact.hessian[2];
 
     let (states, specs) = ([state], [spec]);
     let evaluation = family.evaluate(&states).expect("family evaluation");
@@ -2007,11 +2005,6 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
     let probes: Vec<Array1<f64>> = (0..3).map(|k| toy_probe_vector(p_total, 7_100 + k)).collect();
     let factor = columns(&probes.iter().collect::<Vec<_>>());
     let trace = |matrix: &Array2<f64>| (&factor * &matrix.dot(&factor)).sum();
-    assert_vector(
-        "tr F'dH F",
-        &present(workspace.projected_directional_derivative_traces(&factor, &columns(&[&u, &v]))),
-        &array![trace(hessian_u), trace(hessian_v)],
-    );
     assert_vector(
         "tr F'(dH[u] + d2H[u,v]) F",
         &present(workspace.projected_second_correction_traces(

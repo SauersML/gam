@@ -19,7 +19,7 @@
 
 use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, GradientAccumulation,
-    JointHessianSourcePreference, MaterializationIntent,
+    JointHessianSourcePreference,
 };
 use gam_runtime::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
@@ -424,7 +424,7 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
     /// into the dense `p×p` accumulator. For the rigid marginal-slope kernel
     /// that is `n·p²` scalar work that never reaches a BLAS-3 kernel; it is the
     /// base-Hessian leg of the post-gradient-reload Jeffreys/Firth residual
-    /// term (`custom_family_joint_jeffreys_term` first materializes the
+    /// term (which first materializes the
     /// observed joint Hessian, then its directional derivatives). A kernel whose
     /// pullback is a pure design-row Gram can instead gather the per-row
     /// contraction weights and close each row chunk with `Xᵀ diag(w) X`
@@ -2464,25 +2464,11 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             .map(Some)
     }
 
-    fn hessian_source_preference_for_intent(
-        &self,
-        intent: MaterializationIntent,
-    ) -> JointHessianSourcePreference {
-        match intent {
-            // The inner Newton step only needs H·v and the diagonal
-            // preconditioner. Serving the operator at every shape lets it try
-            // PCG within the dense build's cost and fall back to the one-pass
-            // dense build below only when CG has not converged by then
-            // (`JointHessianWork::pcg_attempt`, gam#2900).
-            MaterializationIntent::InnerSolve => JointHessianSourcePreference::Operator,
-            // Logdet and outer consumers either factorize/materialize H or
-            // have row-kernel-specific projected trace paths. The one-pass
-            // dense build is bounded and cheaper than reconstructing H from
-            // p canonical HVPs.
-            MaterializationIntent::LogdetFactorization
-            | MaterializationIntent::OuterEvaluation
-            | MaterializationIntent::OuterGradient => JointHessianSourcePreference::Dense,
-        }
+    /// Serving products at every shape lets the inner step try conjugate gradients within the
+    /// cost of the dense build and fall back to the one-pass build above only when they have not
+    /// converged by then (`JointHessianWork::pcg_attempt`, gam#2900).
+    fn hessian_source_preference(&self) -> JointHessianSourcePreference {
+        JointHessianSourcePreference::Operator
     }
 
     fn hessian_matvec_available(&self) -> bool {
@@ -2841,28 +2827,20 @@ mod gram_inner_contraction_tests {
         let source = exact_newton_joint_hessian_source_from_workspace(
             &workspace,
             p,
-            MaterializationIntent::InnerSolve,
             "row-kernel inner source",
         )
         .expect("source construction succeeds")
         .expect("source is present");
 
-        let JointHessianSource::Operator {
-            apply,
-            apply_into,
-            diagonal,
-            ..
-        } = source
-        else {
+        let JointHessianSource::Operator(operator) = source else {
             panic!("row-kernel inner solve must use operator source");
         };
-        assert_eq!(diagonal.len(), p);
+        assert_eq!(operator.diagonal.len(), p);
 
         let v = Array1::from_shape_fn(p, |i| (i as f64 % 7.0 - 3.0) * 0.125);
-        let hv = apply(&v).expect("operator apply succeeds");
-        let mut hv_into = Array1::<f64>::zeros(p);
-        apply_into(&v, &mut hv_into).expect("operator apply_into succeeds");
-        assert_eq!(hv, hv_into);
+        let served = operator.apply(&v).expect("operator apply succeeds");
+        let own = workspace.hessian_matvec(&v).expect("matvec succeeds");
+        assert_eq!(Some(served), own);
     }
 
     /// Independent reference: per-row, per-column bilinear-of-K-vector form,

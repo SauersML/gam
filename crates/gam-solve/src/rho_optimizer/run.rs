@@ -1945,6 +1945,8 @@ pub(crate) fn certificate_meets_curvature_requirement(
         // criterion cannot resolve at any allowed step (#3036) supports the
         // same statement: no descent along it is representable.
         || certificate.curvature.withdrawn_by_criterion()
+        // No solver can supply the terms a model does not publish.
+        || matches!(certificate.curvature, CurvatureEvidence::Incomplete { .. })
 }
 
 pub(crate) fn certificate_hessian_is_psd_off_railed_above_gradient_floor(
@@ -3772,9 +3774,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // bound, ρ and non-ρ alike. See `certificate_railed_coordinates` for why
     // the λ-block report cannot be used here.
     let certificate_railed = certificate_railed_coordinates(&result.rho, config);
-    let decrement_decided = analytic_hessian
+    // A Hessian that lacks terms bounds nothing, so the first-order ladder decides there.
+    let bounding_hessian = analytic_hessian
         .as_ref()
         .or(screening_bound_curvature.as_ref())
+        .filter(|_| terminal_evidence.missing_curvature.get().is_none());
+    let decrement_decided = bounding_hessian
         .and_then(|hessian| {
             match outer_decrement_verdict(
                 config,
@@ -3821,9 +3826,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         );
         stationarity_bound = *bound;
         bound_source = *source;
-    } else if let Some(hessian) = analytic_hessian
-        .as_ref()
-        .or(screening_bound_curvature.as_ref())
+    } else if let Some(hessian) = bounding_hessian
         // At the criterion's curvature resolution, the same standard the ARC
         // bridge's in-loop stop takes its decrement at (#2817). A negative
         // eigenvalue below that resolution is withdrawn by the adjudication, not
@@ -4407,6 +4410,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         clearance.cleared && clearance.interior_min_eigenvalue < -clearance.decided_at_resolution
     });
     result.saddle_escape_reseed = None;
+    let mut criterion_descends = false;
     if certificate.is_stationary()
         && (!certificate.curvature_not_refused()
             || strict_curvature_refused
@@ -4439,6 +4443,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         probes_ran |= !matches!(adjudication, SaddleAdjudication::Unresolvable { .. });
         match adjudication {
             SaddleAdjudication::Descended(point) => {
+                criterion_descends = true;
                 // A descent the criterion resolves falsifies the floor's premise
                 // that this direction is indistinguishable from zero, so the
                 // floor is withdrawn and the measured negative curvature refuses.
@@ -4548,6 +4553,20 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 log::debug!("[CERTIFICATE] {context}: saddle escape declined -- {reason}");
             }
         }
+    }
+    if !criterion_descends
+        && super::decrement_bands::withhold_unchecked_curvature(
+            context,
+            &terminal_evidence,
+            &mut certificate,
+        )
+    {
+        result.criterion_certificate = Some(certificate.clone());
+        curvature_requirement_met = certificate_meets_curvature_requirement(
+            &certificate,
+            config.require_measured_psd,
+            fidelity,
+        );
     }
     if !certificate.certifies() || !curvature_requirement_met {
         // Mint the #2392 reseeds fresh for THIS refused point: clear any value a

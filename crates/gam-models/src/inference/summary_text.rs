@@ -339,13 +339,11 @@ fn convergence_text(convergence: &SummaryConvergence) -> String {
                 format_significant(outer.stationarity_bound),
             )
             .expect("writing to a String cannot fail");
-            if let Some(psd) = outer.hessian_psd {
-                text.push_str(if psd {
-                    "; Hessian positive semidefinite"
-                } else {
-                    "; Hessian NOT positive semidefinite"
-                });
-            }
+            text.push_str(match outer.hessian_psd {
+                Some(true) => "; Hessian positive semidefinite",
+                Some(false) => "; Hessian NOT positive semidefinite",
+                None => "; curvature not confirmed",
+            });
             if !outer.lambdas_railed.is_empty() {
                 let railed = outer
                     .lambdas_railed
