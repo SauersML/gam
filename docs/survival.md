@@ -24,8 +24,8 @@ predicted risk died first; 0.5 is chance.
 
 ```python
 train, test = data[::2], data[1::2]
-half = gamfit.fit(train, "Surv(time, dead) ~ s(age) + sex")
-print(half.predict(test).concordance(test.time, test.dead))
+weibull = gamfit.fit(train, "Surv(time, dead) ~ s(age) + sex", survival_likelihood="weibull")
+print(weibull.predict(test).concordance(test.time, test.dead))
 ```
 
 ## The response

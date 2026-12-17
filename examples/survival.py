@@ -6,7 +6,7 @@ import pandas as pd
 import gamfit
 
 rng = np.random.default_rng(0)
-n = 400
+n = 200
 age = rng.uniform(40, 80, n)
 sex = rng.choice(["female", "male"], n)
 days = 700 * rng.weibull(1.4, n) * np.exp(-0.02 * (age - 60) - 0.4 * (sex == "male"))
