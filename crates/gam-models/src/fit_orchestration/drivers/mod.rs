@@ -61,7 +61,7 @@ use gam_problem::{
 // had while textually pasted inside `gam_terms::smooth`.
 use gam_terms::smooth::*;
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
 use std::ops::Range;
 use std::sync::Arc;
