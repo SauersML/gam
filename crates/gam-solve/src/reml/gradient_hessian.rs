@@ -119,12 +119,12 @@ impl<'a> RemlState<'a> {
         // threshold). The penalty logdet is orthogonal-invariant, so the
         // original-basis canonical penalties give the same result as
         // transformed-basis roots.
-        let (penalty_rank, log_det_s, det1, det2_full) = if !self.canonical_penalties.is_empty()
+        let (penalty_rank, log_det_s, value_error, det1, det2_full) = if !self.canonical_penalties.is_empty()
             && self.canonical_penalties.len() == rho.len()
         {
-            let (value, rank, det1, det2) =
+            let (value, value_error, rank, det1, det2) =
                 self.structural_penalty_logdet_value_and_derivatives_block_local(&lambdas, bundle)?;
-            (rank, value, det1, det2)
+            (rank, value, value_error, det1, det2)
         } else {
             // No canonical penalties (or a length mismatch). This branch carries
             // the combined penalty `log|Σ λ_k S_k|₊` value+rank from the subspace eigensystem of the
@@ -167,6 +167,7 @@ impl<'a> RemlState<'a> {
             (
                 rank,
                 value,
+                0.0, // without a penalty the determinant is an empty product
                 Array1::zeros(rho.len()),
                 Array2::zeros((rho.len(), rho.len())),
             )
@@ -187,6 +188,7 @@ impl<'a> RemlState<'a> {
             penalty_rank,
             super::reml_outer_engine::PenaltyLogdetDerivs {
                 value: log_det_s,
+                value_error,
                 first: det1,
                 second: det2,
             },
@@ -2332,6 +2334,7 @@ impl<'a> RemlState<'a> {
         .map_err(EstimationError::InvalidInput)?;
         let penalty_rank = penalty_logdet.rank();
         let logdet_s_pos = penalty_logdet.value();
+        let logdet_s_error = penalty_logdet.value_error();
         let (det1_values, _) =
             penalty_logdet.rho_derivatives_from_penalties(&applied_penalties, lambdas_slice);
         let firth_dense_operator = self.jeffreys_operator_at_mode(pirls_result.as_ref())?;
@@ -2358,6 +2361,7 @@ impl<'a> RemlState<'a> {
                     hessian: Arc::new(sparse_system.h_sparse),
                     logdet_h,
                     logdet_s_pos,
+                    logdet_s_error,
                     penalty_rank,
                     det1_values: Arc::new(det1_values),
                 }
