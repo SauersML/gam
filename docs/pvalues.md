@@ -27,10 +27,13 @@ for row in model.summary().basis_checks:
   likelihood ratio averaged over the possible sizes of the effect. It does not depend
   on how strongly the term itself was smoothed. A Wald test on the fitted curve does,
   and is badly calibrated when the curve has been shrunk to nothing.
-- **The other terms** do not matter either, neither their curves nor how strongly they
-  were smoothed. The price is some power: whatever the term shares with the others
-  counts for neither, so a real effect needs more rows when the other terms have many
-  coefficients.
+- **The other terms** hardly matter, however strongly they were smoothed. What the data say
+  clearly about their curves is taken out completely, and what the term shares with it
+  counts for neither. In an `s(x)` or thin-plate smooth with many functions for the number
+  of rows, the roughest bends keep the strength that the fit gave them, so a large `k` costs
+  the test little power. Other smooths, such as `te`, `fs`, `sz`, `matern`, `mjs` and
+  `sphere`, and those with a `shape=`, are taken out whole: beside a large one, a real
+  effect needs more rows.
 - **A covariate that is constant within groups** is judged against the variation
   between the groups. With few groups its p-value can be too small. In 3,000 simulated
   datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were
@@ -50,9 +53,9 @@ reason:
 | Reason | Meaning |
 | --- | --- |
 | `shape_constrained` | The smooth has a `shape=`, so its estimate cannot fall on both sides of zero. |
-| `not_identified` | The other terms already explain everything this one could, or the fit holds one of its coefficients at a bound. |
+| `not_identified` | The other terms already explain everything this one could, or the fit holds one of its coefficients at a bound. Some smooths of Poisson fits get this reason although neither is true ([#4645](https://github.com/SauersML/gam/issues/4645)). |
 | `residual_df_unavailable` | The model has as many coefficients as there are rows. |
-| `indefinite_curvature` | The likelihood curves the wrong way in this term, which happens in custom families. |
+| `indefinite_curvature` | The likelihood curves the wrong way in this term. It happens in custom families, and rarely in Poisson fits. |
 | `fit_curvature_unavailable`, `dispersion_unavailable` | The saved model does not hold what the test needs. |
 
 A coefficient that a fit holds at a bound counts as fixed while the other terms are tested.
