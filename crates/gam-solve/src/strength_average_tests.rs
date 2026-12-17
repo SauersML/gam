@@ -114,7 +114,7 @@ impl Example {
 
     fn law(&self, strengths: &Array1<f64>, average: &StrengthAverage) -> (Array1<f64>, Array2<f64>) {
         let (beta, inverse, ..) = self.at(strengths);
-        let spread = &average.between + &Array2::from_diag(&average.change());
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         let change = average.directions.dot(&spread).dot(&average.directions.t());
         (beta + &average.shift, inverse * average.noise + change)
     }
@@ -226,8 +226,8 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
     .expect("the line has an average")
     .expect("the data see the slope");
     let direction = average.directions[[0, 0]];
-    let law = average.noise * factor
-        + direction * direction * (average.between[[0, 0]] + average.change()[0]);
+    let between = average.between.row(0).dot(&average.between.row(0));
+    let law = average.noise * factor + direction * direction * (between + average.change()[0]);
     assert!((law / variance - 1.0).abs() <= 1e-3, "variance {law} against {variance}");
     let gap = (away + average.shift[0] - mean).abs();
     assert!(gap <= 1e-3 * variance.sqrt(), "the mean is off by {gap}, the variance is {variance}");
@@ -289,7 +289,7 @@ fn one_strength_gets_its_average() {
             let gap = (image - average.images[[row, column]]).abs();
             assert!(gap <= 1e-9 * images.column(column).mapv(f64::abs).sum(), "{images}");
         }
-        let spread = &average.between + &Array2::from_diag(&average.change());
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         let shift = average.shift.view().insert_axis(Axis(1));
         let law = &inverse * average.noise
             + average.directions.dot(&spread).dot(&average.directions.t())
@@ -303,7 +303,10 @@ fn one_strength_gets_its_average() {
         }
         .smoothing_correction(&inverse, &array![[0.5]], &Array2::ones((4, 1)), None)
         .expect("a correction");
-        assert_close(&(inverse * 0.4 + correction), &law, 1e-8);
+        assert_close(&(&inverse * 0.4 + &correction.matrix), &law, 1e-8);
+        let (values, vectors) = inverse.eigh(Side::Lower).expect("a symmetric matrix");
+        let root = correction.covariance_root(&(vectors * &values.mapv(f64::sqrt)));
+        assert_close(&root.dot(&root.t()), &law, 1e-8);
     }
     assert!(narrowed > 0, "no strength narrowed a direction");
 }
@@ -328,14 +331,16 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
     let mut added = inverse.clone();
     for index in 0..6 {
         let average = fit.averaged_over(index, None).expect("no failure").expect("an average");
-        let spread = &average.between + &Array2::from_diag(&average.change());
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         added += &average.directions.dot(&spread).dot(&average.directions.t());
     }
     assert!(added[[1, 1]] < 0.0, "a plain sum is positive too: {added}");
     let correction = fit
         .smoothing_correction(&inverse, &Array2::eye(6), &Array2::ones((2, 6)), None)
         .expect("a correction");
-    let covariance = inverse + correction;
+    let root = correction.covariance_root(&inverse.mapv(f64::sqrt));
+    let covariance = inverse + correction.matrix;
+    assert_close(&root.dot(&root.t()), &covariance, 1e-12);
     let (variances, _) = covariance.eigh(Side::Lower).expect("a symmetric matrix");
     assert!(variances[0] > 0.01, "{covariance}");
 }
@@ -360,6 +365,7 @@ fn the_covariance_of_averaged_parameters_does_not_matter() {
         .map(|rho_covariance| {
             fit.smoothing_correction(&inverse, &rho_covariance, &Array2::ones((4, 2)), None)
                 .expect("a correction")
+                .matrix
         });
     assert_eq!(without, with);
 }
@@ -389,7 +395,8 @@ fn data_without_noise_leave_nothing_to_average() {
         noise: NoiseVariance::Known(1.0),
     }
     .smoothing_correction(&inverse, &Array2::zeros((2, 2)), &Array2::ones((4, 2)), None)
-    .expect("the lines have an average");
+    .expect("the lines have an average")
+    .matrix;
     assert_close(&(&inverse + &correction), &inverse, 1e-9);
 }
 
@@ -416,6 +423,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
             None,
         )
         .expect("a correction")
+        .matrix
             + &inverse * 0.4
     };
     let without = corrected(&example);
@@ -457,7 +465,8 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     let slopes = array![[0.0], [-0.4], [-0.6]];
     let correction = fit
         .smoothing_correction(&inverse, &array![[0.7]], &slopes, None)
-        .expect("a correction");
+        .expect("a correction")
+        .matrix;
     assert_close(&(&correction + &inverse), &(slopes.dot(&slopes.t()) * 0.7 + &inverse), 1e-14);
 }
 
@@ -485,7 +494,9 @@ fn a_strength_of_a_constrained_coefficient_has_no_average() {
         free: Array2::eye(2),
     };
     let [free, held] = [None, Some(&walls([true, false]))].map(|walls| {
-        fit.smoothing_correction(&inverse, &rho_covariance, &slopes, walls).expect("a correction")
+        fit.smoothing_correction(&inverse, &rho_covariance, &slopes, walls)
+            .expect("a correction")
+            .matrix
     });
     assert!((held[[0, 0]] - 0.0072).abs() <= 1e-15, "{held}");
     assert!((free[[0, 0]] - 0.0072).abs() > 1e-3, "{free}");
@@ -529,7 +540,8 @@ fn a_held_coefficient_is_an_offset_of_the_others() {
         };
         let [held, expected] = [(&whole, Some(&walls)), (&without, None)].map(|(fit, walls)| {
             let average = fit.averaged_over(0, walls).expect("no failure").expect("an average");
-            let spread = &average.between + &Array2::from_diag(&average.change());
+            let spread =
+                average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
             let added = average.directions.dot(&spread).dot(&average.directions.t());
             (average.shift, added)
         });

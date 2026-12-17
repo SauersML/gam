@@ -420,7 +420,7 @@ pub(crate) fn averaged_smoothing_correction(
     rho_covariance: &Array2<f64>,
     slopes: &Array2<f64>,
     walls: Option<&crate::strength_average::Walls>,
-) -> Result<Option<Array2<f64>>, EstimationError> {
+) -> Result<Option<crate::strength_average::AveragedCorrection>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(

@@ -89,17 +89,14 @@ pub struct LineAverage<P> {
 }
 
 impl<P> LineAverage<P> {
-    /// The covariance of the means between the nodes. The covariance of the coefficients is this
-    /// plus the weighted sum of the nodes' own.
-    pub fn covariance_of_means(&self) -> Array2<f64> {
-        let mut total = Array2::zeros((self.mean.len(), self.mean.len()));
-        for node in &self.nodes {
-            let away = &node.point.mean - &self.mean;
-            for (mut row, &offset) in total.rows_mut().into_iter().zip(&away) {
-                row.scaled_add(node.weight * offset, &away);
-            }
+    /// `R`, one column a node, with `R·Rᵀ` the covariance of the means between the nodes. The
+    /// covariance of the coefficients is that plus the weighted sum of the nodes' own.
+    pub fn root_of_the_means(&self) -> Array2<f64> {
+        let mut root = Array2::zeros((self.mean.len(), self.nodes.len()));
+        for (mut column, node) in root.columns_mut().into_iter().zip(&self.nodes) {
+            column.assign(&((&node.point.mean - &self.mean) * node.weight.sqrt()));
         }
-        total
+        root
     }
 }
 

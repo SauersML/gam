@@ -412,6 +412,7 @@ impl ParametricColumnConditioning {
             *shift = self.backtransform_beta(shift);
             *change = change.as_ref().map(|change| self.backtransform_covariance(change));
         }
+        result.artifacts.covariance_roots.carry(|root| self.left_multiply_by_m(root));
         result.covariance_conditional = result
             .covariance_conditional
             .take()

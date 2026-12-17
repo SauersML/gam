@@ -82,8 +82,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// the coordinates its own chart gives them. The working model of a Gaussian location-scale fit
 /// has the expected information.
 ///
-/// 48 stores what the posterior's nearest normal adds to the covariances beside its centre.
-pub const MODEL_PAYLOAD_VERSION: u32 = 48;
+/// 48 keeps a root of each covariance beside it (`FitArtifacts::covariance_roots`).
+///
+/// 49 stores what the posterior's nearest normal adds to the covariances beside its centre.
+pub const MODEL_PAYLOAD_VERSION: u32 = 49;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

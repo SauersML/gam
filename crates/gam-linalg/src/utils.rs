@@ -290,6 +290,11 @@ impl CertifiedSpdFactor<'_> {
         })
     }
 
+    /// `Z = L⁻ᵀ` of the factor `A = L·Lᵀ`, so that `Z·Zᵀ = A⁻¹`.
+    pub fn inverse_root(&self) -> Array2<f64> {
+        crate::faer_ndarray::inverse_of_upper(&self.factor.lower_triangular().reversed_axes())
+    }
+
     /// `log|A|` of the retained SPD matrix, read off the strict Cholesky pivots.
     pub fn log_det(&self) -> f64 {
         crate::matrix::FactorizedSystem::logdet(&self.factor)
