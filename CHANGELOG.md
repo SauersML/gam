@@ -9,13 +9,6 @@
   times as long in the median (never over 7 s in these tables), and the median error of their survival
   curve is 0.0211, before 0.0206. Weibull fits and fits of several causes still need a best fit (#4593).
 
-- **Survival fits have a corrected AIC and can be ranked.** `compare_models` and `gam compare` refused
-  every Weibull or flexible-baseline fit with a smooth term: the fit "has no engine-level likelihood
-  family", so its covariance had no scale. It has one: the inverse Hessian of a full likelihood is the
-  covariance as it stands. With late entry the likelihood need not be concave; where the
-  smoothing parameters move the coefficients along negative curvature the score is absent, with that
-  reason, and the rest of the summary stays.
-
 <!--
 One line per change that a user can notice: what is different, not how it was done.
 Put it under Changed, Added or Fixed. Commit messages hold the rest.
@@ -67,8 +60,6 @@ posterior diagnostic.
 
 ### Changed
 
-- A fit at given smoothing strengths reports the complete criterion.
-- Survival, marginal-slope, location-scale and multinomial fits have one solver instead of two. Where the coefficients have several optima it takes the lowest one, so coefficients and smoothing can differ from 0.1.277.
 - `x*g` and `g*h`: no level of a factor is a reference any more. The slopes of the levels are deviations from their average and share one penalty.
 - `s(x, g, bs="re")` is `group(g)` plus random slopes `g:x`. With numbered groups the formula has to say `group(g)`.
 - `pca()` takes its projections, `pca(x1, x2, basis=...)`, instead of a file of scores.
@@ -77,13 +68,14 @@ posterior diagnostic.
 - With few events, `predict` returns the posterior mean it promises, and its predictions add up to the right number of events. In 69 simulated smooth fits with at most 5 events it was off from the exact posterior mean by more than 20% in 44 fits before and in 6 now; the median difference fell from 26% to 0.4%.
 - The limits of that: predictions do not come closer to the true risk of a single person. With 1 to 5 events a single fit can still differ from the exact posterior mean by up to a factor of 4. At five expected events the 95% intervals cover the true risk in 90% of the rows, before in 93%.
 - Under a curved link, predictions and their intervals use the spread that the posterior itself has. The curvature at the fitted coefficients gives a far wider one where the data say little, as for a group without events. `Model.design_matrix` returns these covariances; those of the summary have not changed.
+- Under log, log-log and complementary log-log links, a row that the data hardly determine has no posterior mean. `predict` gives NaN for it and warns; `mean_plugin` is still there ([#4648](https://github.com/SauersML/gam/issues/4648)).
 - Transformation-normal models predict the posterior mean, and place their knots at quantiles of the response.
 - A learned link never falls. It is fitted together with the coefficients.
 - The smoothing of a binomial fit with a learned link is chosen by a corrected criterion, so these fits change.
 - `summary()` has one p-value for each smooth, and it does not depend on how the other smooths were shrunk. Interactions have one, and so do smooths without a second penalty.
 - Event-history fits take a third less time: 80 s instead of 120 s for 120 people with 704 events, on seven threads. The saved model is the same.
 - A default smooth starts with a small basis and grows while the data ask for more. It now stops when everything still to be gained is too small to matter: about what a 1% larger error of the fit would be worth. In 5,400 simulated data sets with one smooth, this changed the error by at most 0.30% on average (standard error 0.10%) in any of 72 situations. In 20 simulated settings with several smooths it was 0.08% on average and 0.60% at worst.
-- A surface `te(x, z)` is slightly less accurate than in 0.1.277: the error is about 2.5% larger with normal noise (standard error 0.6%) and 0.9% larger for a beta response (0.3%), in 150 simulated tables each.
+- A default `te(x, z)` is refined along both covariates first, and along one alone only where that is as good. With normal noise the error is about that of 0.1.277: 0.5% larger with a standard error of 0.4%, in 150 simulated tables measured shortly before the release.
 - Marginal-slope fits for yes/no outcomes take about as long as in 0.1.277: 7 to 8 s instead of 6 for a plain fit with 6,000 rows, 182 to 184 s instead of 201 to 206 for 16,000 rows with 13 smoothing parameters. Small fits can take longer: 2.3 s instead of 1.7 with 768 rows. The search now looks for a better optimum far from its first solutions only once, from the best of its starts. Looking from every start gave a slightly lower criterion in 3 of 90 simulated tables, by 0.0064, 0.0014 and 0.0010; the error of the predicted risk differed by at most 0.0002 ([#4580](https://github.com/SauersML/gam/issues/4580)).
 - 44 other survival, marginal-slope and transformation fits from our tests, all with inequality constraints, took less than half the time of 0.1.277 in total (one run each). Some small survival marginal-slope fits take about twice as long.
 - Some fits take longer, because they used to stop short of their optimum. A simulated time-to-event fit of 2,000 people takes about 12 s instead of about 6.
@@ -106,13 +98,13 @@ posterior diagnostic.
 
 ### Added
 
-- `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `s(x, shape=)` work in location-scale fits, in the mean and in the noise formula. `bounded()` and binomial fits with a noise formula still refuse them.
 - Event histories take laboratory values and other measurements, with marks declared `measured`.
 - Event-history forecasts are posterior means and come with a standard deviation. Saved models can be loaded from Python.
 - `gam fit --response-geometry` fits a response on a manifold from the command line.
 - `gam predict` predicts competing risks, and Python predicts latent survival models.
 - `predict(interval=0.95, observation_interval=True)` for transformation-normal models.
 - `estimate_curvature` estimates the curvature of a response space.
+- `compare_models` and `gam compare` rank survival fits with smooth terms, by a corrected AIC. Where a fit with late entry has none, the summary gives the reason.
 - `summary()` of a survival location-scale fit has p-values for its smooth terms.
 - `s(x, by=g)` grows its basis as `s(x)` does.
 - `bounded()` works without an intercept.
@@ -123,6 +115,7 @@ posterior diagnostic.
 
 - Fits could stop at a point that is not the optimum, without a warning. `y ~ x` and default smooths could also lose a real slope: for a Poisson response with an offset, 0.1.277 lost 12 slopes in 30 simulated tables of 240 rows; now none is lost.
 - With four smooths and 100,000 simulated rows, 0.1.277 stopped at a bad optimum. A Gaussian fit took about 6 s with an error of 0.075, and takes about 11 s with 0.020 now. A Poisson fit that 0.1.277 had not finished after 200 s takes about 68 s, with an error of 0.022 (eight threads, two runs each, measured shortly before the release). The error is the RMSE of the predicted mean on new rows, divided by the standard deviation of the true mean.
+- A gamma fit of the same size takes about 95 s instead of about 60, because its smooths can now grow, and its error falls from 0.094 to 0.016. With 10,000 rows it takes about 3 s instead of 5 (two runs each).
 - Fits of very large data sets could stop far from the best fit.
 - A Gaussian fit could drop terms beside one very strong penalty.
 - Monotone and bounded fits could report a mean outside their constraints, and bands that did not match their standard errors.
@@ -131,6 +124,7 @@ posterior diagnostic.
 - `period=` was ignored on `duchon(x, periodic=true)`, and `te(x, z, bs="cyclic")` did not wrap.
 - Periodic one-dimensional `duchon` smooths predicted with another kernel than they were fitted with.
 - `duchon` smooths with a half-integer power in an odd number of dimensions were rounding error.
+- The length scale that `matern()` learns could stop far too short: near 3.5 on smooth surfaces with 400 rows, where 8 to 32 is better. It can now grow as long as the data want it ([#2668](https://github.com/SauersML/gam/issues/2668)).
 - `s(x) + x:z` lost the straight line in `x`.
 - An array was read in the wrong column order when the training columns were named `x0`, `x1` and so on.
 - `curvature` and `debiased_functional` read columns by position, and the standard error of `debiased_functional` was too small.
@@ -150,6 +144,7 @@ posterior diagnostic.
 - `constant_curvature` estimated the wrong curvature.
 - A smooth came out too flat beside a very steep linear term.
 - Default smooths, `te(x, z)` in particular, could stop growing too early.
+- Default smooths of gamma, inverse Gaussian, Tweedie and log-link Gaussian fits could stay far too small: ten waves in 400 rows came out as a flat line in 0.1.277, and are fitted now (eight fits to simulated data). These models estimate their own noise level, and the score left out how that level changes the density, so a fit that missed the signal could get the better score. Their scores can't be compared with those of 0.1.277 either. `compare_models` ranks by AIC, which always held the whole density, and was not affected.
 - `mjs()` of two or more variables stayed at its small starting size: 9 centers for 484 rows, now 16. A size set with `centers=` was not affected.
 - `s(x, g, bs="sz")` depended on the names of the levels.
 - `id_column=` changed the identifiers.
@@ -158,8 +153,6 @@ posterior diagnostic.
 
 ### Fixed: fits that were refused, predictions that took too long
 
-- A fit whose coefficients left one basin for another was refused a few steps before the optimum ([#4592](https://github.com/SauersML/gam/issues/4592)).
-- `predict` no longer refuses a whole model because one training row is hardly known ([#4648](https://github.com/SauersML/gam/issues/4648)). Under log, log-log and complementary log-log links such a row has no posterior mean: it is NaN, with a warning, and `mean_plugin` is still given.
 - Predicting from the default survival model no longer takes minutes: 20 held-out people of a lung cancer table, on the default time grid, took about 40 minutes in 0.1.277 and take 0.7 s now (one run each).
 - Additive models with many smooths, refused as "not stationary". A reported table with 921 rows is refused by 0.1.277 and now fits in 2.5 to 3.9 s.
 - Of 1,206 simulated additive models, 0.1.277 refused 38 and had not finished one after 1,069 s; now all are fitted. The longest fit takes 6 s; the longest that 0.1.277 finished took 491 s.
@@ -168,6 +161,9 @@ posterior diagnostic.
 - Many survival marginal-slope models. The known problems name those that can still be refused.
 - Logit, Poisson, Tweedie, gamma and expectile fits that failed late in the search although they had a solution.
 - `y ~ x + s(z)` with `x` of size 1e8, such as a position in base pairs. The slope of a plain `x` or `linear(x)` beside a smooth is the same in units from 1 to 1e8.
+- Slopes with a bound or a penalty on a covariate of any size: `linear(x, min=0)` with `x` of size 1e8, and `x + s(z)` with `x` of size 1e-8. Such a column is now scaled for the solve. The model stays the same.
+- `summary()` of a fit with a learned link, which could stop with "WPS PSD trace is negative beyond roundoff". The corrected AIC of these fits changes.
+- Event histories with very few events, and those of one kind of event that nobody had at one level of a covariate.
 - `y ~ 0 + year` for counts and yes/no data, `y ~ g*h` with an empty combination of levels, and `s(x, by=g)` with a level that has one row.
 - Full-conformal sets of Poisson fits had no upper end.
 - Column names with spaces or brackets in `y ~ .` and in the response.
@@ -175,12 +171,9 @@ posterior diagnostic.
 
 ### Known problems
 
-- A survival marginal-slope fit with the same smooth in both formulas can be refused although the data have a time trend. We saw it on 3 of 14 simulated tables that the solver before this one fits.
 Wrong or misleading, without a warning:
 
-- Default smooths of gamma, inverse Gaussian, Tweedie and log-link Gaussian fits can stay far too small, as in 0.1.277: ten waves in 400 rows come out as a flat line. Give the smooth a size, such as `s(x, k=30)`.
-- Intervals of a model with a monotone smooth can be too narrow when another smooth comes out as a straight line, and where the true monotone curve has a corner. There they held the truth in 42 and 74% of cases, against 91 and 92% with a plain `s(z)` ([#4643](https://github.com/SauersML/gam/issues/4643)).
-- The length scale that `matern()` learns can stop far too short, and the fit still counts as converged, as in 0.1.277. Give `length_scale` a value, such as `length_scale=0.5` ([#2668](https://github.com/SauersML/gam/issues/2668)).
+- Where the true curve of a monotone smooth has a corner, the intervals are too narrow: they held the truth there in 42 and 74% of cases, against 91 and 92% with a plain `s(z)`. The 42% was measured before a repair that widens intervals beside a straight line ([#4643](https://github.com/SauersML/gam/issues/4643)).
 - A transformation-normal model with `duchon(..., length_scale=auto, scale_dims=true)` can stop away from its optimum, as in 0.1.277. On our test table a fixed length scale gave a sound fit ([#4567](https://github.com/SauersML/gam/issues/4567)).
 - Where a gamma response rises and falls again but is fitted as increasing, the 95% intervals hold the closest increasing curve in 63% of cases, against 69% in 0.1.277 ([#4642](https://github.com/SauersML/gam/issues/4642)).
 - Interval-censored survival fits with very few events can report wrong effective degrees of freedom, as in 0.1.277: 1.84 instead of 2.15 with five events in 200 rows. The conditional AIC is then off by twice as much.
@@ -208,8 +201,6 @@ Slow:
 
 ### Fixed
 
-- Event histories with very few events are fitted. They were refused, for instance with 40 people, one kind of event that happened once and another that nobody had.
-- A model of one kind of event is fitted where nobody had it at one level of a covariate. A kind with fewer events than unpenalized coefficients can get slightly different estimates.
 - Multinomial models could predict new rows for the wrong factor level when the new table did not hold every level. Fit saved multinomial models again.
 - `matern` smooths with an estimated length scale predicted new rows wrongly.
 - Binary marginal-slope fits could end with nearly flat surfaces. Fit such models again.
