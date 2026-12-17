@@ -2918,23 +2918,18 @@ fn survival_unified_fit_result(
                             strengths: &lambdas,
                             noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                         }
-                        .averaged_correction(&ambient_conditional, &rho_covariance)
-                        .map_err(failed)?;
+                        .smoothing_correction(&ambient_conditional, &rho_covariance)
+                        .map_err(|error| failed(error.to_string()))?;
                         let first_order_method =
                             gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                 active_rank,
                                 rho_dimension: lambdas.len(),
                             };
-                        let (correction, method) = match averaged {
-                            Some(averaged) => (
-                                averaged,
-                                gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: lambdas.len(),
-                                },
-                            ),
-                            None => (first_order.clone(), first_order_method),
-                        };
-                        (Some((correction, method, first_order, first_order_method)), None)
+                        let method =
+                            gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                                rho_dimension: lambdas.len(),
+                            };
+                        (Some((averaged, method, first_order, first_order_method)), None)
                     }
                     Err(absence) => (None, Some(absence)),
                 }

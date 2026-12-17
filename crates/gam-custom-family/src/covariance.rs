@@ -2372,24 +2372,27 @@ pub(crate) fn smoothing_corrected(
         let shifts = slopes.dot(&deviations);
         own = shifts.dot(&shifts.t());
     }
-    let averaged = QuadraticFit {
-        gram: &gram,
-        response: &response,
-        penalties: &penalties,
-        strengths: &strengths,
-        noise: NoiseVariance::Known(1.0),
-    }
-    .averaged_correction(&ambient, &rho_covariance)
-    .map_err(CustomFamilyError::trial_point)?;
     let method_first_order = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
         active_rank,
         rho_dimension: dimension,
     };
-    let (mut correction, method) = match averaged {
-        Some(averaged) if count > 0 => {
-            (own + &averaged, SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count })
+    let (mut correction, method) = if count > 0 {
+        let averaged = QuadraticFit {
+            gram: &gram,
+            response: &response,
+            penalties: &penalties,
+            strengths: &strengths,
+            noise: NoiseVariance::Known(1.0),
         }
-        _ => (first_order.clone(), method_first_order),
+        .smoothing_correction(&ambient, &rho_covariance)
+        .map_err(|error| {
+            CustomFamilyError::trial_point(format!(
+                "the average over the smoothing parameters failed: {error}"
+            ))
+        })?;
+        (own + &averaged, SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count })
+    } else {
+        (first_order.clone(), method_first_order)
     };
     symmetrize_dense_in_place(&mut correction);
 

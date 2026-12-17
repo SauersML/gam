@@ -126,28 +126,8 @@ impl QuadraticFit<'_> {
     /// coefficients are reported at their mode, so the average's distance from it belongs to their
     /// variance.
     ///
-    /// `None` where an average misses its precision. A fit is not lost over that: it publishes the
-    /// first-order correction and names that method.
-    pub fn averaged_correction(
-        &self,
-        inverse: &Array2<f64>,
-        rho_covariance: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        match self.smoothing_correction(inverse, rho_covariance) {
-            Ok(correction) => Ok(Some(correction)),
-            Err(missed @ LineError::Unresolved { .. }) => {
-                log::warn!(
-                    "The intervals have only the first-order correction for the smoothing \
-                     parameters. It leaves out every smoothing parameter at its limit, so they may be \
-                     too narrow. The reason: {missed}"
-                );
-                Ok(None)
-            }
-            Err(failed) => Err(failed.to_string()),
-        }
-    }
-
-    fn smoothing_correction(
+    /// An average that misses its precision is an error.
+    pub fn smoothing_correction(
         &self,
         inverse: &Array2<f64>,
         rho_covariance: &Array2<f64>,

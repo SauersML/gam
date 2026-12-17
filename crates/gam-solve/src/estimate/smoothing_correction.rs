@@ -1553,7 +1553,7 @@ fn dump_indefinite_rho_hessian_diagnostic(
 }
 
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale, `None` where an average misses its precision ([`crate::strength_average`]).
+/// variance scale ([`crate::strength_average`]).
 /// `scale` is the coefficients' covariance scale, and `profiled` holds the degrees of freedom of a
 /// scale that was estimated from the penalized deviance.
 pub(crate) fn averaged_smoothing_correction(
@@ -1565,7 +1565,7 @@ pub(crate) fn averaged_smoothing_correction(
     hessian: &Array2<f64>,
     inverse: &Array2<f64>,
     rho_covariance: &Array2<f64>,
-) -> Result<Option<Array2<f64>>, EstimationError> {
+) -> Result<Array2<f64>, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(
@@ -1623,8 +1623,8 @@ pub(crate) fn averaged_smoothing_correction(
         strengths,
         noise,
     }
-    .averaged_correction(inverse, rho_covariance)
-    .map_err(failed)
+    .smoothing_correction(inverse, rho_covariance)
+    .map_err(|error| failed(error.to_string()))
 }
 
 /// `outer_gradient` is the outer loop's residual gradient at the certified ρ̂,
