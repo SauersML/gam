@@ -2,11 +2,14 @@
 //! follows the data (#509, #1191, #1380, #1786, #2601, #2705).
 
 use crate::common::{
-    SHAPES, assert_shape, config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum,
+    SHAPES, assert_shape, config, dataset, design_at, eta_at, fit_standard, grid, noisy_curve,
+    spectrum,
 };
+use gam::matrix::LinearOperator;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult};
 use gam_math::special::logistic;
+use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -201,6 +204,44 @@ fn a_shaped_term_keeps_its_shape_beside_a_free_one() {
         assert!(rise > 1e-3, "seed {seed}: the free smooth rises by {rise} at most");
         assert_shape("monotone_decreasing", &shaped, range(&free));
         assert!(range(&shaped) > 1.0, "seed {seed}: the shaped smooth has lost the step");
+    }
+}
+
+/// Against a falling trend a rising smooth is flat, and so is a slope that can't be negative. The
+/// trend stays in the residuals, and the free smooth beside it has the errors of the fit without
+/// that term. The slope has no penalty: without its limit it would follow the trend, and the
+/// smooth's strength would be averaged with far smaller residuals.
+#[test]
+fn a_free_term_beside_a_flat_one_has_the_errors_of_the_fit_without_it() {
+    let flat = ["s(x, shape=monotone_increasing)", "linear(x, min=0, double_penalty=false)"];
+    for (seed, term) in [41, 42, 43].into_iter().flat_map(|seed| flat.map(|term| (seed, term))) {
+        let mut rng = TestRng::new(seed);
+        let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
+        for _ in 0..200 {
+            let (across, along) = (rng.unit(), rng.unit());
+            y.push(0.3 * (2.0 * PI * along).sin() - 3.0 * across + 0.4 * rng.normal());
+            x.push(across);
+            z.push(along);
+        }
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let points = [0.5, 0.05, 0.25, 0.75, 0.95];
+        let [beside, alone] = [format!("y ~ {term} + s(z)"), "y ~ s(z)".to_string()].map(|formula| {
+            let fit = fit_standard(&formula, &data, &FitConfig::default());
+            let design = design_at(&fit, 3, &[(1, &points)]);
+            let covariance = fit.fit.beta_covariance_corrected().expect("a corrected covariance");
+            [1, 2, 3, 4].map(|point| {
+                let contrast = |vector: Array1<f64>| {
+                    let eta = design.apply(&vector);
+                    eta[point] - eta[0]
+                };
+                let half: Array1<f64> =
+                    covariance.columns().into_iter().map(|column| contrast(column.to_owned())).collect();
+                contrast(half).sqrt()
+            })
+        });
+        let ratios: Vec<f64> = beside.iter().zip(&alone).map(|(beside, alone)| beside / alone).collect();
+        let same = ratios.iter().all(|ratio| (0.9..1.1).contains(ratio));
+        assert!(same, "seed {seed}: the errors are {ratios:?} times those without `{term}`");
     }
 }
 
