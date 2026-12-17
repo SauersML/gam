@@ -6890,18 +6890,36 @@ fn timewiggle_penalties_are_seeded_against_the_warp_jacobian_3061() {
         .expect("seed against the Jacobian itself");
     assert_eq!(seeds, expected);
 
-    // The ρ domain is read against the same design, and the placeholder's all-zero
-    // Gram carried no resolvability information for it.
-    let (lo, hi) =
-        crate::fit_orchestration::drivers::penalized_block_rho_domain(&acting, penalties.iter());
-    let (placeholder_lo, placeholder_hi) =
-        crate::fit_orchestration::drivers::penalized_block_rho_domain(&placeholder, penalties.iter());
-    assert!(lo[0].is_finite() && hi[0].is_finite() && lo[0] < hi[0], "[{}, {}]", lo[0], hi[0]);
-    assert_ne!(
-        (lo[0], hi[0]),
-        (placeholder_lo[0], placeholder_hi[0]),
-        "the acting design must resolve the wiggle penalty's own domain"
-    );
+    // The search's start and domain are read against the same design, and the placeholder's
+    // all-zero Gram carried no information for them.
+    let read = |design: &DesignMatrix| {
+        let dense = design.to_dense();
+        super::fit_problem::strength_start_and_domain(&dense.t().dot(&dense), &penalties[0])
+    };
+    let [start, lower, upper] = read(&acting);
+    assert!(lower < start && start < upper, "{start} in [{lower}, {upper}]");
+    assert_ne!([start, lower, upper], read(&placeholder));
+}
+
+/// gam#979: a smoothing search starts with half of the penalized directions free, whatever the
+/// scale of the others and of the columns.
+#[test]
+fn a_smoothing_search_starts_with_half_of_the_directions_free_979() {
+    let penalty = Array2::from_diag(&array![0.0, 1.0, 1.0, 1.0]);
+    let gram = Array2::from_diag(&array![5.0, 1e6, 4.0, 1e-3]);
+    let [start, lower, upper] = super::fit_problem::strength_start_and_domain(&gram, &penalty);
+    assert_relative_eq!(start, 4.0_f64.ln(), max_relative = 1e-12);
+    assert!(lower < start && start < upper, "{start} in [{lower}, {upper}]");
+
+    let columns = array![
+        [1.0, 0.5, 0.0, 0.0],
+        [0.0, 2.0, 0.3, 0.0],
+        [0.0, 0.0, 1.5, 0.2],
+        [0.0, 0.0, 0.0, 0.7]
+    ];
+    let mixed = |matrix: &Array2<f64>| columns.t().dot(matrix).dot(&columns);
+    let [again, ..] = super::fit_problem::strength_start_and_domain(&mixed(&gram), &mixed(&penalty));
+    assert_relative_eq!(again, start, max_relative = 1e-6);
 }
 
 /// gam#3061: with base columns beside the wiggle, each time penalty is seeded

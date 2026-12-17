@@ -115,31 +115,6 @@ pub(crate) fn realized_blocks_rho_domain(
     Ok((lower, upper))
 }
 
-/// The per-coordinate ρ domain of one penalized block given as a design and
-/// its penalties as full-block matrices (a survival time block, a prepared
-/// score-warp or link-deviation block): each penalty's resolvability interval
-/// against the block's Gram, intersected with the representable strength
-/// range; a penalty without design curvature keeps the precision box.
-pub(crate) fn penalized_block_rho_domain<'a>(
-    design: &DesignMatrix,
-    penalties: impl IntoIterator<Item = &'a Array2<f64>>,
-) -> (Vec<f64>, Vec<f64>) {
-    let dense = design.to_dense();
-    let gram = dense.t().dot(&dense);
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
-    for penalty in penalties {
-        let interval = (penalty.nrows() == gram.nrows() && penalty.ncols() == gram.ncols())
-            .then(|| gam_custom_family::penalty_range_gammas_from_gram(&gram, penalty))
-            .flatten()
-            .and_then(|gammas| gam_custom_family::resolvability_interval(&gammas));
-        let (lo, hi) = gam_solve::estimate::rho_domain::coordinate_domain(interval, None);
-        lower.push(lo);
-        upper.push(hi);
-    }
-    (lower, upper)
-}
-
 /// Search the length scales jointly with the smoothing strengths and return the better of two
 /// fits by the criterion each ships with: the one at the length scales found, and the incumbent.
 fn try_exact_joint_spatial_length_scale_optimization(
