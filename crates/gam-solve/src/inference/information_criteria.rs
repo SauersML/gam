@@ -110,10 +110,14 @@ pub struct InformationCriteria {
 /// reconstruction (where the stored `H` need not satisfy `H·F = X'WX`) that
 /// drove the corrected EDF below the conditional EDF.
 ///
+/// `recorded_trace` is `tr(X'WX · C)` where the fit took it itself
+/// ([`FitArtifacts::criterion_correction_trace`](crate::model_types::FitArtifacts)).
+///
 /// Missing artifacts produce `corrected=None` with a
 /// typed reason; malformed present inputs are errors.
 pub fn corrected_edf(
     edf_conditional: f64,
+    recorded_trace: Option<f64>,
     weighted_gram: Option<ArrayView2<'_, f64>>,
     smoothing_correction: Option<ArrayView2<'_, f64>>,
     covariance_scale: Option<f64>,
@@ -138,16 +142,26 @@ pub fn corrected_edf(
             unavailable_reason: Some(reason),
         })
     };
-    let Some(xwx) = weighted_gram else {
-        return unavailable(CorrectedEdfUnavailable::MissingWeightedGram);
+    let extra = match recorded_trace.zip(covariance_scale) {
+        Some((trace, scale)) => trace / scale,
+        None => {
+            let Some(xwx) = weighted_gram else {
+                return unavailable(CorrectedEdfUnavailable::MissingWeightedGram);
+            };
+            let Some(correction) = smoothing_correction else {
+                return unavailable(CorrectedEdfUnavailable::MissingSmoothingCorrection);
+            };
+            let Some(scale) = covariance_scale else {
+                return unavailable(CorrectedEdfUnavailable::MissingCovarianceScale);
+            };
+            wps_correction_term(xwx, correction, scale)?
+        }
     };
-    let Some(correction) = smoothing_correction else {
-        return unavailable(CorrectedEdfUnavailable::MissingSmoothingCorrection);
-    };
-    let Some(scale) = covariance_scale else {
-        return unavailable(CorrectedEdfUnavailable::MissingCovarianceScale);
-    };
-    let extra = wps_correction_term(xwx, correction, scale)?;
+    if extra < 0.0 {
+        return Err(EstimationError::InvalidInput(format!(
+            "WPS PSD trace is negative beyond roundoff: {extra}"
+        )));
+    }
     let corrected = edf_conditional + extra;
     if !corrected.is_finite() {
         return Err(EstimationError::InvalidInput(
@@ -161,9 +175,9 @@ pub fn corrected_edf(
     })
 }
 
-/// `tr(X'WX · C) / s` with `X'WX` and `C` PSD and `s` the explicit
-/// coefficient-covariance scale.
-fn wps_correction_term(
+/// `tr(X'WX · C) / s` with `s` the explicit coefficient-covariance scale. It is negative only
+/// where one of the two is not PSD: a sign that rounding can account for reads as zero.
+pub fn wps_correction_term(
     xwx: ArrayView2<'_, f64>,
     corr: ArrayView2<'_, f64>,
     covariance_scale: f64,
@@ -197,7 +211,7 @@ fn wps_correction_term(
             normalized_terms.push((xwx[[i, j]] / max_x) * (corr[[j, i]] / max_c));
         }
     }
-    let mut normalized =
+    let normalized =
         crate::pirls::stable_finite_signed_sum(&normalized_terms, "WPS normalized trace")?;
     let absolute_sum: f64 = normalized_terms.iter().map(|value| value.abs()).sum();
     // `stable_finite_signed_sum` is Neumaier-compensated, so its forward error
@@ -209,23 +223,14 @@ fn wps_correction_term(
     // Widening does not make a valid input safer: `X'WX` and `C` are PSD, so
     // `tr(X'WX·C) ≥ 0` exactly, and the computed value therefore cannot fall
     // below `-roundoff` for any admissible input. All the extra width did was
-    // suppress the report below when one of the two is genuinely indefinite,
+    // suppress the caller's report when one of the two is genuinely indefinite,
     // silently returning a zero correction in place of an error.
     let roundoff = gam_linalg::roundoff::compensated_band(3, absolute_sum);
-    if normalized < 0.0 {
-        if normalized >= -roundoff {
-            normalized = 0.0;
-        } else {
-            return Err(EstimationError::InvalidInput(format!(
-                "WPS PSD trace is negative beyond roundoff: normalized={normalized}, bound={roundoff}"
-            )));
-        }
-    }
-    if normalized == 0.0 {
+    if normalized == 0.0 || (normalized < 0.0 && normalized >= -roundoff) {
         return Ok(0.0);
     }
-    let log_value = normalized.ln() + max_x.ln() + max_c.ln() - covariance_scale.ln();
-    let value = log_value.exp();
+    let log_value = normalized.abs().ln() + max_x.ln() + max_c.ln() - covariance_scale.ln();
+    let value = log_value.exp().copysign(normalized);
     if value.is_finite() {
         Ok(value)
     } else {
@@ -351,6 +356,7 @@ pub fn information_criteria(
         .transpose()?;
     let edf = corrected_edf(
         edf_conditional,
+        fit.artifacts.criterion_correction_trace,
         fit.inference
             .as_ref()
             .and_then(|inference| inference.weighted_gram.as_ref())
@@ -373,7 +379,7 @@ mod tests {
         // X'WX = I, s = 2 → correction is tr(corr)/s.
         let xwx = Array2::<f64>::eye(3);
         let corr = array![[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 6.0]];
-        let edf = corrected_edf(3.0, Some(xwx.view()), Some(corr.view()), Some(2.0), 1)
+        let edf = corrected_edf(3.0, None, Some(xwx.view()), Some(corr.view()), Some(2.0), 1)
             .expect("corrected EDF");
         // tr(corr)/s = (2+4+6)/2 = 6, so corrected = 3 + 6 = 9, ρ-df = 6.
         assert_eq!(edf.corrected, Some(9.0));
@@ -383,7 +389,7 @@ mod tests {
 
     #[test]
     fn corrected_edf_reports_unavailable_without_inputs() {
-        let edf = corrected_edf(5.5, None, None, Some(1.0), 1).expect("availability result");
+        let edf = corrected_edf(5.5, None, None, None, Some(1.0), 1).expect("availability result");
         assert_eq!(edf.conditional, 5.5);
         assert_eq!(edf.corrected, None);
         assert_eq!(edf.rho_uncertainty_df(), None);
