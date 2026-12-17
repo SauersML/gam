@@ -52,6 +52,6 @@ mod rail_face_limit;
 #[path = "state_caches.rs"]
 mod state_caches;
 
-pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue};
+pub(crate) use block_quadrature_correction::{BlockCorrectionStore, CoupledSets, LaplaceValue};
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;

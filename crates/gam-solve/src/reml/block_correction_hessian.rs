@@ -27,6 +27,7 @@ use super::*;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av, fast_xt_diag_y};
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold;
 use ndarray::ShapeBuilder;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// `ψ'(η̂+s) − ψ'(η̂)` and `ψ''(η̂+s)` on the rows `rows`, which `s` displaces.
@@ -922,8 +923,8 @@ struct MixedNodeMoments {
     /// Per axis `⟨z_r F_es⟩` and `⟨z_r f_s⟩`.
     es: Vec<Array1<f64>>,
     s: Vec<Array1<f64>>,
-    /// `⟨z_r z_q F_ss⟩` at [`Self::axis_pair`].
-    ss: Vec<Array1<f64>>,
+    /// `⟨z_r z_q F_ss⟩` for the axes `r ≤ q` that a node moves together.
+    ss: BTreeMap<(usize, usize), Array1<f64>>,
 }
 
 impl MixedNodeMoments {
@@ -934,13 +935,8 @@ impl MixedNodeMoments {
             e: Array1::zeros(n),
             es: rows(m),
             s: rows(m),
-            ss: rows(m * (m + 1) / 2),
+            ss: BTreeMap::new(),
         }
-    }
-
-    fn axis_pair(r: usize, q: usize) -> usize {
-        let (low, high) = (r.min(q), r.max(q));
-        high * (high + 1) / 2 + low
     }
 
     /// Adds a node of weight `weight` that moves the axes `moved`, each `(r, z_r)`.
@@ -951,7 +947,10 @@ impl MixedNodeMoments {
             self.es[r].scaled_add(weight * z_r, &rows.f_es);
             self.s[r].scaled_add(weight * z_r, &rows.f_s);
             for &(q, z_q) in &moved[..=k] {
-                self.ss[Self::axis_pair(r, q)].scaled_add(weight * z_r * z_q, &rows.f_ss);
+                self.ss
+                    .entry((r.min(q), r.max(q)))
+                    .or_insert_with(|| Array1::zeros(rows.f_ss.len()))
+                    .scaled_add(weight * z_r * z_q, &rows.f_ss);
             }
         }
     }
@@ -980,8 +979,9 @@ impl MixedNodeMoments {
                     .map(|(r, es)| {
                         let mut with_axis = es * &e_l;
                         for (q, axis) in axes.iter().enumerate() {
-                            let ss = &self.ss[Self::axis_pair(r, q)];
-                            with_axis += &(ss * &on(rows, &axis.y_dot[l]));
+                            if let Some(ss) = self.ss.get(&(r.min(q), r.max(q))) {
+                                with_axis += &(ss * &on(rows, &axis.y_dot[l]));
+                            }
                         }
                         with_axis
                     })
@@ -1023,32 +1023,28 @@ fn mixed_axis_second_order(
     for &(node, _) in posterior.pieces.iter().flat_map(|piece| &piece.nodes) {
         carries_mass[node] = true;
     }
-    // Each such node with its block displacement `t` and the axes it moves, at
-    // most three of them.
-    let nodes: Vec<(usize, Array1<f64>, Vec<(usize, f64)>)> = (0..rule.node_count())
-        .filter(|&node| carries_mass[node])
-        .map(|node| {
-            let z = rule.nodes.column(node);
-            let moved: Vec<(usize, f64)> =
-                z.iter().copied().enumerate().filter(|&(_, z_r)| z_r != 0.0).collect();
-            (node, &z * &inv_sqrt, moved)
-        })
-        .collect();
     let sums = NodeSums::over_rows(target.eta_hat.len(), |rows| {
         let mut moments = MixedNodeMoments::zeros(rows.len(), axes.len());
         let mut row = NodeRows::zeros(rows.len());
         let mut s = vec![0.0; rows.len()];
         let mut gradients = Array2::<f64>::zeros((rule.node_count(), n_rho));
-        for (node, t, moved) in &nodes {
+        let mut t = Array1::<f64>::zeros(axes.len());
+        for (node, moved) in rule.nodes.iter().enumerate().filter(|&(node, _)| carries_mass[node]) {
+            for &(r, z_r) in moved {
+                t[r] = z_r * inv_sqrt[r];
+            }
             target.displacement(rows.clone(), t.view(), &mut s);
+            for &(r, _) in moved {
+                t[r] = 0.0;
+            }
             row.evaluate(geometry, rows.clone(), &s)?;
-            for (j, gradient) in gradients.row_mut(*node).iter_mut().enumerate() {
+            for (j, gradient) in gradients.row_mut(node).iter_mut().enumerate() {
                 *gradient = row.f_e.dot(&on(&rows, &mode.eta_dot[j]));
                 for &(r, z_r) in moved {
                     *gradient += z_r * row.f_s.dot(&on(&rows, &axes[r].y_dot[j]));
                 }
             }
-            moments.add(posterior.node_weights[*node], moved, &row);
+            moments.add(posterior.node_weights[node], moved, &row);
         }
         let seconds = moments.seconds(axes, mode, pairs, &rows);
         Ok(NodeSums { gradients, seconds })
@@ -1125,7 +1121,8 @@ mod mixed_axis_second_order_tests {
     }
 
     fn cost(rule: &MixedAxisRule, theta: [f64; 2]) -> f64 {
-        let excesses: Vec<f64> = rule.nodes.columns().into_iter().map(|z| excess(z, theta)).collect();
+        let nodes = rule.coordinates(4);
+        let excesses: Vec<f64> = nodes.columns().into_iter().map(|z| excess(z, theta)).collect();
         -rule.posterior(&excesses).expect("posterior").value
     }
 
@@ -1136,7 +1133,7 @@ mod mixed_axis_second_order_tests {
         // An infeasible node's rows are NaN: the assembly must never read them.
         let mut gradients = Array2::<f64>::from_elem((q, 2), f64::NAN);
         let mut seconds = Array2::<f64>::from_elem((q, pairs.len()), f64::NAN);
-        for (node, z) in rule.nodes.columns().into_iter().enumerate() {
+        for (node, z) in rule.coordinates(4).columns().into_iter().enumerate() {
             excesses[node] = excess(z, theta);
             if !excesses[node].is_finite() {
                 continue;
@@ -1164,7 +1161,7 @@ mod mixed_axis_second_order_tests {
 
     #[test]
     fn assembly_matches_central_differences_of_the_cost() {
-        let rule = MixedAxisRule::new(4);
+        let rule = MixedAxisRule::over(&CoupledSets::all(4).sets);
         let theta = [0.3, -0.4];
         let (gradient, hessian) = assembled(&rule, theta);
         let h = 1e-5;

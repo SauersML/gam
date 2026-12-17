@@ -646,7 +646,8 @@ impl std::fmt::Display for LikelierOptimum {
 /// `Δ_b` is integrated by a latched Gauss--Hermite rule per axis, and `error`
 /// is the bound that rule's own paired difference with the next lower rule
 /// certified at admission, summed over the separately integrated pieces because
-/// their errors add in `Δ_b`. The criterion carries `−Δ_b`, so this is `V`'s
+/// their errors add in `Δ_b`, with what the pairs and triples of axes left out of the
+/// mixed-axis part add up to. The criterion carries `−Δ_b`, so this is `V`'s
 /// error in `V`'s own units and adds to `band_f` like any other term.
 ///
 /// It is published on EVERY evaluation whose splice engages, not only on audited

@@ -17,6 +17,7 @@ use super::*;
 use gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector;
 use ndarray::ShapeBuilder;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 #[path = "block_quadrature_correction_tests.rs"]
@@ -802,8 +803,9 @@ impl<'a> RemlState<'a> {
         // three axes, the O(n_eff⁻³ᐟ²) ones are odd and vanish, so the truncation
         // is O(n_eff⁻²) — the order the quadrature is asked to resolve. Ψ is a
         // combination of log-integrals of e^{−ΔF}, bounded along a soft axis as
-        // the Δ_r are. The cost is Σ_r o_r nodes plus
-        // 1 + 2m + 4·C(m,2) + 8·C(m,3) for Ψ.
+        // the Δ_r are. The cost is Σ_r o_r nodes plus, for Ψ, four for each pair
+        // and eight for each triple of axes that carries more than the criterion
+        // resolves ([`CoupledSets`]).
         //
         // Ψ's rule is exact on the interactions only when the excess starts at
         // cubic order: the exported curvature is the likelihood's own, observed
@@ -939,10 +941,29 @@ impl<'a> RemlState<'a> {
         }
 
         let x = x_dense.as_ref();
-        let mixed = if m >= 2 {
-            Some(mixed_axis_term(&target, c_weights)?)
-        } else {
+        let coupled = match &latched_quadrature {
+            Some(latch) => Arc::clone(&latch.coupled),
+            // The derivatives at the mode do not see the end of a truncated axis.
+            None if piece_rules
+                .iter()
+                .any(|rule| matches!(rule, LatchedPieceRule::GaussHermite { .. })) =>
+            {
+                Arc::new(CoupledSets::all(m))
+            }
+            None => {
+                let inv_sqrt = target.block_lambdas.mapv(|lambda| lambda.sqrt().recip());
+                Arc::new(CoupledSets::of_rows(
+                    &(&target.block_design.product * &inv_sqrt),
+                    c_weights,
+                    &pirls_result.solve_d_array.to_owned(),
+                    resolution_band,
+                ))
+            }
+        };
+        let mixed = if coupled.sets.is_empty() {
             None
+        } else {
+            Some(mixed_axis_term(&target, &coupled.sets, c_weights)?)
         };
 
         let delta_b = pieces.iter().map(|piece| piece.quadrature.value).sum::<f64>()
@@ -951,11 +972,12 @@ impl<'a> RemlState<'a> {
             .iter()
             .flat_map(|piece| piece.quadrature.axis_quadrature_errors.iter().copied())
             .collect();
-        // The pieces' errors add in Δ_b, so their sum bounds its error.
+        // The pieces' errors and what Ψ leaves out add in Δ_b, so their sum bounds its error.
         let quadrature_error: f64 = pieces
             .iter()
             .map(|piece| piece.quadrature.quadrature_error)
-            .sum();
+            .sum::<f64>()
+            + coupled.left_out;
         let node_count: usize = pieces.iter().map(|piece| piece.quadrature.node_count).sum::<usize>()
             + mixed.as_ref().map_or(0, |term| term.rule.node_count());
         let abs_value = delta_b.abs();
@@ -1032,6 +1054,7 @@ impl<'a> RemlState<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockQuadratureLatch {
                 block_positions: block_positions.clone(),
                 pieces: piece_rules,
+                coupled: Arc::clone(&coupled),
             });
             let mut decision = self.block_correction_decision_guard();
             if *decision == BlockCorrectionDecision::DecidingAtOptimum {
@@ -1051,12 +1074,15 @@ impl<'a> RemlState<'a> {
         log::debug!(
             "[#784] deterministic block-local Gauss-Hermite correction ENGAGED: \
              m={m}, max|γ|={:.3}, τ={:.3}, Δ_b={:.4e} \
-             (mixed-axis Ψ={:.4e}), axis orders={:?}, nodes={node_count} \
+             (mixed-axis Ψ={:.4e} over {} coupled sets, {:.2e} left out), \
+             axis orders={:?}, nodes={node_count} \
              [paired-rule error={:.4e}, error/|Δ_b|={:.3e}, 1/n_eff={:.3e}]",
             verdict.max_abs_skewness,
             verdict.threshold,
             delta_b,
             mixed.as_ref().map_or(0.0, |term| term.posterior.value),
+            coupled.sets.len(),
+            coupled.left_out,
             axis_orders,
             quadrature_error,
             relative_error,
@@ -1551,12 +1577,12 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
     }
 }
 
-/// How many block axes one term of the mixed-axis part couples.
+/// Two or three axes of a block, ascending.
 ///
-/// With `z ~ N(0, I_m)` the whitened block coordinates and `ΔF = ΔF₃ + ΔF₄ + …`
-/// the excess by its order in `z` (the mode condition cancels the linear term
-/// and `W = ψ''(η̂)` the quadratic one), the cumulant expansion of the block
-/// marginal is
+/// No term of the mixed-axis part couples more. With `z ~ N(0, I_m)` the whitened block
+/// coordinates and `ΔF = ΔF₃ + ΔF₄ + …` the excess by its order in `z` (the mode
+/// condition cancels the linear term and `W = ψ''(η̂)` the quadratic one), the cumulant
+/// expansion of the block marginal is
 ///
 ///   log E[e^{−ΔF}] = −E[ΔF₄] + ½ E[ΔF₃²] + O(n_eff⁻²),
 ///
@@ -1566,13 +1592,133 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
 /// couples more than three axes. The anchored ANOVA of the marginal over the
 /// axis subsets, truncated past three-axis interactions, is therefore exact to
 /// the same `O(n_eff⁻²)` the certified single-axis rules resolve.
-const MIXED_AXIS_COUPLING: usize = 3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AxisSet {
+    Pair([usize; 2]),
+    Triple([usize; 3]),
+}
+
+impl AxisSet {
+    fn axes(&self) -> &[usize] {
+        match self {
+            Self::Pair(axes) => axes,
+            Self::Triple(axes) => axes,
+        }
+    }
+}
+
+/// The sets of axes whose joint parts `Ψ` carries. Chosen at admission and latched with
+/// the block, since a set that comes and goes with ρ is a jump of the criterion (#2748).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CoupledSets {
+    pub(super) sets: Vec<AxisSet>,
+    /// What the second-order terms of the other sets add up to in size.
+    pub(super) left_out: f64,
+}
+
+impl CoupledSets {
+    /// Every pair and triple of `m` axes.
+    pub(super) fn all(m: usize) -> Self {
+        let mut sets = Vec::new();
+        for r in 0..m {
+            for s in r + 1..m {
+                sets.push(AxisSet::Pair([r, s]));
+                sets.extend((s + 1..m).map(|t| AxisSet::Triple([r, s, t])));
+            }
+        }
+        Self { sets, left_out: 0.0 }
+    }
+
+    /// The sets of an excess whose rows move by `rows·z` and have the third and fourth
+    /// derivatives `c` and `d` at the mode. The smallest are left out as long as their
+    /// second-order terms add up to no more than `tolerance` in size, the error that each
+    /// axis's own rule may have too. Hundreds of axes have millions of triples, nearly all
+    /// of them next to nothing.
+    pub(super) fn of_rows(
+        rows: &Array2<f64>,
+        c: &Array1<f64>,
+        d: &Array1<f64>,
+        tolerance: f64,
+    ) -> Self {
+        let m = rows.ncols();
+        let pairs = m * m.saturating_sub(1) / 2;
+        // Sets below their share need no place in the order: together they stay below the
+        // tolerance.
+        let share = tolerance / (pairs + pairs * m.saturating_sub(2) / 3) as f64;
+        let mut left_out = 0.0;
+        let mut larger: Vec<(f64, AxisSet)> = Vec::new();
+        visit_second_order_terms(rows, c, d, |set, term| {
+            if term.abs() <= share {
+                left_out += term.abs();
+            } else {
+                larger.push((term.abs(), set));
+            }
+        });
+        // A term that is not a number comes last, and is carried.
+        larger.sort_by(|one, other| one.0.total_cmp(&other.0));
+        let mut small = 0;
+        while small < larger.len() && left_out + larger[small].0 <= tolerance {
+            left_out += larger[small].0;
+            small += 1;
+        }
+        let sets = larger[small..].iter().map(|&(_, set)| set).collect();
+        Self { sets, left_out }
+    }
+}
+
+/// The part of `−E[ΔF₄] + ½E[ΔF₃²]` ([`AxisSet`]) that couples exactly the axes of a set,
+/// for every pair and triple. With `T_rst = Σ_i c_i a_ir a_is a_it` and
+/// `Q_rs = Σ_i d_i a_ir² a_is²` over the rows `a`,
+///
+/// ```text
+///   {r, s}:    ⅜(T_rrs² + T_ssr²) + ¼(T_rrr T_ssr + T_sss T_rrs − Q_rs),
+///   {r, s, t}: ½T_rst² + ¼(T_rrt T_sst + T_rrs T_tts + T_ssr T_ttr).
+/// ```
+fn visit_second_order_terms(
+    rows: &Array2<f64>,
+    c: &Array1<f64>,
+    d: &Array1<f64>,
+    mut visit: impl FnMut(AxisSet, f64),
+) {
+    use gam_linalg::faer_ndarray::fast_atb;
+    use ndarray::{Axis, s};
+    let m = rows.ncols();
+    let squares = rows * rows;
+    // `twice[(r, s)] = T_rrs` and `quartic[(r, s)] = Q_rs`.
+    let twice = fast_atb(&(&squares * &c.view().insert_axis(Axis(1))), rows);
+    let quartic = fast_atb(&(&squares * &d.view().insert_axis(Axis(1))), &squares);
+    for r in 0..m {
+        let later = rows.slice(s![.., r + 1..]);
+        // `joint[(s − r − 1, t − r − 1)] = T_rst`.
+        let joint = if later.ncols() > 1 {
+            let carried = &later * &(&rows.column(r) * c).insert_axis(Axis(1));
+            fast_atb(&carried, &later)
+        } else {
+            Array2::zeros((later.ncols(), later.ncols()))
+        };
+        for s in r + 1..m {
+            let pair = 0.375 * (twice[(r, s)].powi(2) + twice[(s, r)].powi(2))
+                + 0.25
+                    * (twice[(r, r)] * twice[(s, r)] + twice[(s, s)] * twice[(r, s)]
+                        - quartic[(r, s)]);
+            visit(AxisSet::Pair([r, s]), pair);
+            for t in s + 1..m {
+                let triple = 0.5 * joint[(s - r - 1, t - r - 1)].powi(2)
+                    + 0.25
+                        * (twice[(r, t)] * twice[(s, t)]
+                            + twice[(r, s)] * twice[(t, s)]
+                            + twice[(s, r)] * twice[(t, r)]);
+                visit(AxisSet::Triple([r, s, t]), triple);
+            }
+        }
+    }
+}
 
 /// The three-point Gauss–Hermite rule for the standard normal, in closed form:
 /// the nodes are the zeros of `He₃(z) = z³ − 3z`, `{0, ±√3}`, and the weights
 /// `3!/(3² He₂(z_k)²)` with `He₂ = z² − 1`, `{2/3, 1/6, 1/6}`. It integrates
 /// every polynomial of degree at most five exactly, which covers each axis's
-/// degree (at most four) in the mixed monomials of [`MIXED_AXIS_COUPLING`]. The
+/// degree (at most four) in the mixed monomials of an [`AxisSet`]. The
 /// middle node is the anchor `z = 0` exactly, so a piece's nodes restricted to
 /// fewer axes are the smaller pieces' nodes.
 fn three_point_rule() -> [(f64, f64); 3] {
@@ -1580,72 +1726,28 @@ fn three_point_rule() -> [(f64, f64); 3] {
     [(0.0, 2.0 / 3.0), (-root, 1.0 / 6.0), (root, 1.0 / 6.0)]
 }
 
-fn binomial_coefficient(n: usize, k: usize) -> i64 {
-    if k > n {
-        return 0;
-    }
-    let k = k.min(n - k);
-    let mut value: i64 = 1;
-    for j in 0..k {
-        value = value * (n - j) as i64 / (j + 1) as i64;
-    }
-    value
-}
-
-/// The coefficient `κ_T` of an axis subset of size `size` in the mixed-axis
-/// part `Ψ = Σ_T κ_T f_T` of an `m`-axis block.
+/// The deterministic rule for the mixed-axis part of a split block over chosen sets of
+/// axes.
 ///
-/// Möbius inversion over the subsets writes the block marginal `f_{[m]}` as
-/// `Σ_U g_U` with `g_U = Σ_{V⊆U} (−1)^{|U∖V|} f_V`. Keeping `|U| ≤ K` and
-/// collecting each `f_V` gives `f_{[m]} ≈ Σ_{|V|≤K} c_{|V|} f_V` with
-/// `c_k = Σ_{j=0}^{K−k} (−1)^j C(m−k, j)`. The single-axis pieces are the
-/// certified `Δ_r`, so the three-point rule carries `κ = c_k − [k = 1]`, and
-/// `Σ_{T⊇U} κ_T = [|U| ≥ 2]` for every `1 ≤ |U| ≤ K`: every single-axis part
-/// of the three-point pieces cancels, its rule error with it, and every mixed
-/// part is counted once.
-fn mixed_axis_piece_coefficient(m: usize, size: usize) -> i64 {
-    let coupling = MIXED_AXIS_COUPLING.min(m);
-    let mut c = 0_i64;
-    for j in 0..=coupling - size {
-        let term = binomial_coefficient(m - size, j);
-        c += if j % 2 == 0 { term } else { -term };
-    }
-    c - i64::from(size == 1)
-}
-
-/// Call `visit` with every size-`size` subset of `0..m`, in lexicographic order.
-fn for_each_axis_subset(m: usize, size: usize, mut visit: impl FnMut(&[usize])) {
-    let mut subset: Vec<usize> = (0..size).collect();
-    'next: loop {
-        visit(&subset);
-        let mut i = size;
-        while i > 0 {
-            i -= 1;
-            if subset[i] != i + m - size {
-                subset[i] += 1;
-                for j in i + 1..size {
-                    subset[j] = subset[j - 1] + 1;
-                }
-                continue 'next;
-            }
-        }
-        break;
-    }
-}
-
-/// The deterministic rule for the mixed-axis part of a split block.
+/// Möbius inversion over the subsets writes the block marginal `f_{[m]}` as `Σ_U g_U`
+/// with `g_U = Σ_{V⊆U} (−1)^{|U∖V|} f_V`, and `Ψ` is the sum of `g_U` over the sets `U`
+/// it carries. Collecting each `f_T` gives `Ψ = Σ_T κ_T f_T` with
+/// `κ_T = Σ_{U⊇T} (−1)^{|U∖T|}` over those sets. For a `T` of one axis or more,
+/// `Σ_{V⊇T} κ_V` is one where `T` is among them and zero everywhere else: every joint
+/// part is counted once, and every single-axis part cancels, its rule error with it. The
+/// certified `Δ_r` carry those.
 ///
-/// Each axis subset `T` with `1 ≤ |T| ≤ min(K, m)` and `κ_T ≠ 0` is a piece:
-/// the three-point tensor rule over the axes in `T`, anchored at `z = 0` on
-/// the others,
+/// Each `T` with `κ_T ≠ 0` is a piece: the three-point tensor rule over the axes in `T`,
+/// anchored at `z = 0` on the others,
 ///
-///   f_T = log Σ_z w_T(z) e^{−ΔF(z)} − log Σ_z w_T(z),
+///   f_T = log Σ_z w_T(z) e^{−ΔF(z)} − log Σ_z w_T(z).
 ///
-/// and `Ψ = Σ_T κ_T f_T`. The pieces share their nodes, so the rule holds each
-/// distinct node once: `1 + 2m + 4·C(m,2) + 8·C(m,3)` of them.
+/// The pieces share their nodes, so the rule holds each distinct node once. Node zero is
+/// the anchor.
 pub(super) struct MixedAxisRule {
-    /// Standard-normal node coordinates `z`, one node per column (`m × q`).
-    pub(super) nodes: Array2<f64>,
+    /// The axes that each node moves with their standard-normal coordinates `z`, at most
+    /// three. The others stay at the mode.
+    pub(super) nodes: Vec<Vec<(usize, f64)>>,
     pub(super) pieces: Vec<MixedAxisPiece>,
 }
 
@@ -1677,53 +1779,73 @@ pub(super) struct MixedAxisPiecePosterior {
 }
 
 impl MixedAxisRule {
-    pub(super) fn new(m: usize) -> Self {
-        let rule = three_point_rule();
-        let mut keys: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut coordinates: Vec<Vec<u8>> = Vec::new();
-        let anchor = vec![0_u8; m];
-        keys.insert(anchor.clone(), 0);
-        coordinates.push(anchor);
-        let mut pieces = Vec::new();
-        for size in 1..=MIXED_AXIS_COUPLING.min(m) {
-            let coefficient = mixed_axis_piece_coefficient(m, size);
-            if coefficient == 0 {
-                continue;
+    pub(super) fn over(sets: &[AxisSet]) -> Self {
+        let mut coefficients: BTreeMap<Vec<usize>, i64> = BTreeMap::new();
+        for set in sets {
+            let axes = set.axes();
+            for members in 1..1_usize << axes.len() {
+                let part: Vec<usize> = axes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(place, _)| (members >> place) & 1 == 1)
+                    .map(|(_, &axis)| axis)
+                    .collect();
+                let sign = if (axes.len() - part.len()) % 2 == 0 { 1 } else { -1 };
+                *coefficients.entry(part).or_insert(0) += sign;
             }
-            let pattern_count = 3_usize.pow(size as u32);
-            for_each_axis_subset(m, size, |subset| {
-                let mut nodes = Vec::with_capacity(pattern_count);
-                for pattern in 0..pattern_count {
-                    let mut key = vec![0_u8; m];
-                    let mut log_weight = 0.0;
-                    let mut digits = pattern;
-                    for &axis in subset {
-                        let point = digits % 3;
-                        digits /= 3;
-                        key[axis] = point as u8;
-                        log_weight += rule[point].1.ln();
+        }
+        coefficients.retain(|_, coefficient| *coefficient != 0);
+
+        let rule = three_point_rule();
+        // A node by the axes it moves, each with whether it moves up.
+        let mut numbers: HashMap<Vec<(usize, bool)>, usize> = HashMap::from([(Vec::new(), 0)]);
+        let mut nodes: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
+        let mut pieces = Vec::with_capacity(coefficients.len());
+        for (axes, coefficient) in coefficients {
+            let pattern_count = 3_usize.pow(axes.len() as u32);
+            let mut piece_nodes = Vec::with_capacity(pattern_count);
+            for pattern in 0..pattern_count {
+                let mut moved = Vec::with_capacity(axes.len());
+                let mut log_weight = 0.0;
+                let mut digits = pattern;
+                for &axis in &axes {
+                    let (z, weight) = rule[digits % 3];
+                    digits /= 3;
+                    log_weight += weight.ln();
+                    if z != 0.0 {
+                        moved.push((axis, z));
                     }
-                    let next = coordinates.len();
-                    let node = *keys.entry(key.clone()).or_insert(next);
-                    if node == next {
-                        coordinates.push(key);
-                    }
-                    nodes.push((node, log_weight));
                 }
-                pieces.push(MixedAxisPiece {
-                    coefficient: coefficient as f64,
-                    nodes,
-                });
+                let next = nodes.len();
+                let key = moved.iter().map(|&(axis, z)| (axis, z > 0.0)).collect();
+                let node = *numbers.entry(key).or_insert(next);
+                if node == next {
+                    nodes.push(moved);
+                }
+                piece_nodes.push((node, log_weight));
+            }
+            pieces.push(MixedAxisPiece {
+                coefficient: coefficient as f64,
+                nodes: piece_nodes,
             });
         }
-        let nodes = Array2::from_shape_fn((m, coordinates.len()), |(r, node)| {
-            rule[usize::from(coordinates[node][r])].0
-        });
         Self { nodes, pieces }
     }
 
     pub(super) fn node_count(&self) -> usize {
-        self.nodes.ncols()
+        self.nodes.len()
+    }
+
+    /// The nodes as the columns of a matrix, on a block of `m` axes.
+    #[cfg(test)]
+    pub(super) fn coordinates(&self, m: usize) -> Array2<f64> {
+        let mut coordinates = Array2::<f64>::zeros((m, self.node_count()));
+        for (mut column, moved) in coordinates.columns_mut().into_iter().zip(&self.nodes) {
+            for &(axis, z) in moved {
+                column[axis] = z;
+            }
+        }
+        coordinates
     }
 
     /// `Ψ` and its node measure from the excess `ΔF` at every node. An
@@ -1798,7 +1920,7 @@ fn log_sum_exp(values: impl Iterator<Item = f64> + Clone) -> f64 {
 
 /// Evaluate the block target at every node of `rule`, in chunks whose working
 /// memory is reserved on the governor first, and hand each chunk to `visit` as
-/// `(first node, its z columns, its (excess, displaced score) results)`.
+/// `(first node, the chunk's nodes, their (excess, displaced score) results)`.
 /// `fixed_bytes` is what the caller holds live across the whole sweep.
 pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
     target: &T,
@@ -1807,7 +1929,7 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
     fixed_bytes: usize,
     mut visit: impl FnMut(
         usize,
-        ndarray::ArrayView2<'_, f64>,
+        &[Vec<(usize, f64)>],
         Vec<(f64, Option<Array1<f64>>)>,
     ) -> Result<(), EstimationError>,
 ) -> Result<(), EstimationError> {
@@ -1816,19 +1938,13 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
             "#784 mixed-axis rule: working memory refused: {reason}"
         ))
     };
-    let m = rule.nodes.nrows();
     let q = rule.node_count();
     let inv_sqrt: Vec<f64> = target
         .block_curvatures()
         .iter()
         .map(|lambda| lambda.sqrt().recip())
         .collect();
-    if inv_sqrt.len() != m {
-        crate::bail_invalid_estim!(
-            "#784 mixed-axis rule: {m}-axis rule on a {}-axis target",
-            inv_sqrt.len()
-        );
-    }
+    let m = inv_sqrt.len();
     let node_bytes = target
         .node_working_bytes()
         .and_then(|bytes| bytes.checked_add(m.checked_mul(std::mem::size_of::<f64>())?))
@@ -1853,8 +1969,13 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
                 Err(_) => chunk -= 1,
             }
         };
-        let z = rule.nodes.slice(ndarray::s![.., start..start + chunk]);
-        let draws = Array2::from_shape_fn((m, chunk), |(r, k)| z[(r, k)] * inv_sqrt[r]);
+        let nodes = &rule.nodes[start..start + chunk];
+        let mut draws = Array2::<f64>::zeros((m, chunk));
+        for (mut draw, moved) in draws.columns_mut().into_iter().zip(nodes) {
+            for &(r, z) in moved {
+                draw[r] = z * inv_sqrt[r];
+            }
+        }
         let results = if with_scores {
             target.excess_with_displaced_neg_score_batch(&draws)
         } else {
@@ -1870,7 +1991,7 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
                 results.len()
             );
         }
-        visit(start, z, results)?;
+        visit(start, nodes, results)?;
         // The chunk's working memory is the governor's again before the next
         // chunk measures the pool, so the next width is read against what is
         // free and not against this chunk's own reservation. The guard is held
@@ -1917,11 +2038,12 @@ struct MixedAxisTerm {
 /// under the signed measure `ω`, whose total is `Σ_T κ_T` rather than one.
 fn mixed_axis_term(
     target: &Gam784BlockTarget<'_>,
+    sets: &[AxisSet],
     c_weights: &Array1<f64>,
 ) -> Result<MixedAxisTerm, EstimationError> {
     let m = target.block_dim();
     let n = target.eta_hat.len();
-    let rule = MixedAxisRule::new(m);
+    let rule = MixedAxisRule::over(sets);
     let (excesses, posterior) = mixed_axis_posterior(target, &rule)?;
     let inv_sqrt: Vec<f64> = target
         .block_lambdas
@@ -1935,7 +2057,7 @@ fn mixed_axis_term(
     let fixed_bytes = n
         .saturating_mul(m + 1)
         .saturating_mul(std::mem::size_of::<f64>());
-    visit_mixed_axis_nodes(target, &rule, true, fixed_bytes, |start, z, results| {
+    visit_mixed_axis_nodes(target, &rule, true, fixed_bytes, |start, nodes, results| {
         let mut displaced = Vec::with_capacity(results.len());
         for (k, (_, score)) in results.into_iter().enumerate() {
             let node = start + k;
@@ -1948,23 +2070,25 @@ fn mixed_axis_term(
                 );
             };
             let weight = posterior.node_weights[node];
-            let t = Array1::from_shape_fn(m, |r| z[(r, k)] * inv_sqrt[r]);
-            e_t.scaled_add(weight, &t);
-            for a in 0..m {
-                for b in 0..m {
-                    e_tt[(a, b)] += weight * t[a] * t[b];
+            let moved: Vec<(usize, f64)> =
+                nodes[k].iter().map(|&(r, z)| (r, z * inv_sqrt[r])).collect();
+            for &(a, t_a) in &moved {
+                e_t[a] += weight * t_a;
+                for &(b, t_b) in &moved {
+                    e_tt[(a, b)] += weight * t_a * t_b;
                 }
             }
-            displaced.push((weight, t, score));
+            displaced.push((weight, moved, score));
         }
         // One worker per moment, each over the nodes in order.
         let mut moments = vec![e_neg_score.view_mut()];
         moments.extend(e_t_neg_score.columns_mut());
         moments.into_par_iter().enumerate().for_each(|(moment, mut total)| {
-            for (weight, t, score) in &displaced {
-                let share = if moment == 0 { *weight } else { weight * t[moment - 1] };
-                if share != 0.0 {
-                    total.scaled_add(share, score);
+            for (weight, moved, score) in &displaced {
+                let along = |r: usize| moved.iter().find(|&&(axis, _)| axis == r).map(|&(_, t)| t);
+                let factor = if moment == 0 { Some(1.0) } else { along(moment - 1) };
+                if let Some(factor) = factor {
+                    total.scaled_add(weight * factor, score);
                 }
             }
         });
@@ -1984,39 +2108,58 @@ fn mixed_axis_term(
 mod mixed_axis_rule_tests {
     use super::*;
 
-    fn excesses(rule: &MixedAxisRule, excess: impl Fn(ndarray::ArrayView1<'_, f64>) -> f64) -> Vec<f64> {
-        rule.nodes.columns().into_iter().map(excess).collect()
+    fn over_all(m: usize) -> MixedAxisRule {
+        MixedAxisRule::over(&CoupledSets::all(m).sets)
+    }
+
+    fn excesses(
+        rule: &MixedAxisRule,
+        m: usize,
+        excess: impl Fn(ndarray::ArrayView1<'_, f64>) -> f64,
+    ) -> Vec<f64> {
+        rule.coordinates(m).columns().into_iter().map(excess).collect()
     }
 
     #[test]
     fn coefficients_count_every_mixed_part_once_and_no_single_axis_part() {
-        for m in 1..=8usize {
-            let coupling = MIXED_AXIS_COUPLING.min(m);
-            // Σ_{T⊇U} κ_T over the subsets of size ≤ K depends only on |U|.
-            for u in 1..=coupling {
-                let total: i64 = (u..=coupling)
-                    .map(|size| {
-                        binomial_coefficient(m - u, size - u) * mixed_axis_piece_coefficient(m, size)
-                    })
-                    .sum();
-                assert_eq!(total, i64::from(u >= 2), "m={m}, |U|={u}");
+        let chosen = vec![AxisSet::Pair([0, 3]), AxisSet::Pair([1, 2]), AxisSet::Triple([1, 2, 4])];
+        for (m, sets) in [(5, chosen), (2, CoupledSets::all(2).sets), (6, CoupledSets::all(6).sets)] {
+            let rule = MixedAxisRule::over(&sets);
+            let pieces: Vec<(Vec<usize>, f64)> = rule
+                .pieces
+                .iter()
+                .map(|piece| {
+                    let moved = piece.nodes.iter().flat_map(|&(node, _)| &rule.nodes[node]);
+                    let mut axes: Vec<usize> = moved.map(|&(axis, _)| axis).collect();
+                    axes.sort_unstable();
+                    axes.dedup();
+                    (axes, piece.coefficient)
+                })
+                .collect();
+            // Σ_{T⊇U} κ_T for every U of one to three axes.
+            for a in 0..m {
+                for b in a..m {
+                    for c in b..m {
+                        let mut part = vec![a, b, c];
+                        part.dedup();
+                        let holds = |axes: &[usize]| part.iter().all(|axis| axes.contains(axis));
+                        let total: f64 =
+                            pieces.iter().filter(|(axes, _)| holds(axes)).map(|&(_, kappa)| kappa).sum();
+                        let carried = sets.iter().any(|set| set.axes() == part);
+                        assert_eq!(total, f64::from(u8::from(carried)), "{part:?} of {m} axes");
+                    }
+                }
             }
-            if m < 2 {
-                continue;
-            }
-            let rule = MixedAxisRule::new(m);
-            let expected = (0..=coupling)
-                .map(|k| binomial_coefficient(m, k) as usize * 2_usize.pow(k as u32))
-                .sum::<usize>();
-            assert_eq!(rule.node_count(), expected, "m={m}");
         }
+        // 1 + 2m + 4·C(m,2) + 8·C(m,3) distinct nodes.
+        assert_eq!(over_all(6).node_count(), 1 + 12 + 60 + 160);
     }
 
     #[test]
     fn a_separable_excess_has_no_mixed_part() {
         for m in 2..=5usize {
-            let rule = MixedAxisRule::new(m);
-            let values = excesses(&rule, |z| {
+            let rule = over_all(m);
+            let values = excesses(&rule, m, |z| {
                 z.iter()
                     .enumerate()
                     .map(|(r, &v)| 0.3 * (r as f64 + 1.0) * v.powi(3) + 0.1 * v.powi(4))
@@ -2062,11 +2205,11 @@ mod mixed_axis_rule_tests {
             .sum();
         let mixed = pairwise_second_order(&a, &c, &d) - single;
         assert!(mixed.abs() > 1e-3, "fixture has no mixed part: {mixed}");
-        let rule = MixedAxisRule::new(m);
+        let rule = over_all(m);
         // ΔF = ε ΔF₃ + ε² ΔF₄: the mixed part is ε²·mixed, the odd ε³ terms vanish,
         // and what is left is O(ε⁴).
         let error = |eps: f64| {
-            let values = excesses(&rule, |z| {
+            let values = excesses(&rule, m, |z| {
                 let s = a.dot(&z);
                 (0..n)
                     .map(|i| eps * c[i] * s[i].powi(3) / 6.0 + eps * eps * d[i] * s[i].powi(4) / 24.0)
@@ -2080,6 +2223,48 @@ mod mixed_axis_rule_tests {
             "Ψ less the expansion's mixed part does not fall at fourth order: {coarse:.3e} at \
              ε=0.2, {fine:.3e} at ε=0.1"
         );
+        let mut terms = 0.0;
+        visit_second_order_terms(&a, &c, &d, |_, term| terms += term);
+        assert!((terms - mixed).abs() < 1e-12, "the sets' terms add up to {terms}, not to {mixed}");
+    }
+
+    /// Eight curves of decreasing height over the same rows. What the chosen sets leave out
+    /// of `Ψ` stays within what they say it is, and every set they carry is needed for that.
+    #[test]
+    fn the_sets_left_out_add_up_to_less_than_the_tolerance() {
+        let (n, m) = (60usize, 8usize);
+        let a = Array2::from_shape_fn((n, m), |(i, r)| {
+            0.25 * 0.6_f64.powi(r as i32) * ((i * (r + 2)) as f64 * 0.37 + r as f64).sin()
+        });
+        let c = Array1::from_shape_fn(n, |i| (i as f64 * 1.3).cos() * 0.4);
+        let d = Array1::from_shape_fn(n, |i| 0.2 + (i as f64 * 0.9).sin() * 0.1);
+        let psi = |sets: &[AxisSet]| {
+            let rule = MixedAxisRule::over(sets);
+            let values = excesses(&rule, m, |z| {
+                let s = a.dot(&z);
+                (0..n).map(|i| c[i] * s[i].powi(3) / 6.0 + d[i] * s[i].powi(4) / 24.0).sum()
+            });
+            rule.posterior(&values).unwrap().value
+        };
+        let all = CoupledSets::all(m).sets;
+        let tolerance = 1e-4;
+        let chosen = CoupledSets::of_rows(&a, &c, &d, tolerance);
+        assert!(
+            !chosen.sets.is_empty() && 4 * chosen.sets.len() < all.len(),
+            "{} of {} sets carried",
+            chosen.sets.len(),
+            all.len()
+        );
+        assert!(chosen.left_out > 0.0 && chosen.left_out <= tolerance);
+        let missing = (psi(&all) - psi(&chosen.sets)).abs();
+        assert!(missing <= tolerance, "{missing:.2e} missing of Ψ, {:.2e} stated", chosen.left_out);
+        let mut smallest = f64::INFINITY;
+        visit_second_order_terms(&a, &c, &d, |set, term| {
+            if chosen.sets.contains(&set) {
+                smallest = smallest.min(term.abs());
+            }
+        });
+        assert!(chosen.left_out + smallest > tolerance, "a set of {smallest:.2e} could go too");
     }
 
     /// Saturated softplus rows, whose curvature `W_i = ψ''(η̂_i)` vanishes as
@@ -2091,7 +2276,7 @@ mod mixed_axis_rule_tests {
         let softplus = |x: f64| if x > 0.0 { x + (-x).exp().ln_1p() } else { x.exp().ln_1p() };
         let sig = |e: f64| 1.0 / (1.0 + (-e).exp());
         let x = [[1.0, 0.3], [0.2, 1.0], [0.8, -0.6], [-0.4, 0.9]];
-        let rule = MixedAxisRule::new(2);
+        let rule = over_all(2);
         let mut expansions = Vec::new();
         for saturation in [2.0_f64, 6.0, 10.0, 14.0] {
             let eta = [-saturation, saturation, -saturation, saturation];
@@ -2114,7 +2299,7 @@ mod mixed_axis_rule_tests {
                 let a0 = x[i][0] / l00;
                 if r == 0 { a0 } else { (x[i][1] - l10 * a0) / l11 }
             });
-            let values = excesses(&rule, |z| {
+            let values = excesses(&rule, 2, |z| {
                 let s = a.dot(&z);
                 (0..4)
                     .map(|i| {
@@ -2154,7 +2339,7 @@ mod mixed_axis_rule_tests {
     #[test]
     fn node_measure_is_the_derivative_of_psi() {
         let m = 3usize;
-        let rule = MixedAxisRule::new(m);
+        let rule = over_all(m);
         // ΔF(z; θ) = θ₀ z₀z₁z₂ + θ₁ z₀²z₁² + θ₀θ₁ z₁³ + ¼(z·z)²θ₁², with node
         // derivative ∂ΔF/∂θ.
         let excess = |z: ndarray::ArrayView1<'_, f64>, theta: [f64; 2]| {
@@ -2166,12 +2351,12 @@ mod mixed_axis_rule_tests {
         };
         let theta = [0.21, 0.13];
         let posterior = rule
-            .posterior(&excesses(&rule, |z| excess(z, theta)))
+            .posterior(&excesses(&rule, m, |z| excess(z, theta)))
             .unwrap();
         let h = 1e-6;
         for j in 0..2 {
             let mut analytic = 0.0;
-            for (node, z) in rule.nodes.columns().into_iter().enumerate() {
+            for (node, z) in rule.coordinates(m).columns().into_iter().enumerate() {
                 let (mut plus, mut minus) = (theta, theta);
                 plus[j] += h;
                 minus[j] -= h;
@@ -2181,7 +2366,7 @@ mod mixed_axis_rule_tests {
             let (mut plus, mut minus) = (theta, theta);
             plus[j] += h;
             minus[j] -= h;
-            let at = |t: [f64; 2]| rule.posterior(&excesses(&rule, |z| excess(z, t))).unwrap().value;
+            let at = |t: [f64; 2]| rule.posterior(&excesses(&rule, m, |z| excess(z, t))).unwrap().value;
             let fd = -(at(plus) - at(minus)) / (2.0 * h);
             assert!((fd - analytic).abs() <= 1e-7, "∂(−Ψ)/∂θ_{j}: {analytic} against {fd}");
         }
@@ -2191,11 +2376,10 @@ mod mixed_axis_rule_tests {
 
     #[test]
     fn infeasible_nodes_leave_their_pieces() {
-        let rule = MixedAxisRule::new(2);
-        let mut values = excesses(&rule, |z| 0.1 * z[0] * z[0] * z[1]);
-        let dropped = (0..rule.node_count())
-            .find(|&node| rule.nodes[(0, node)] > 0.0 && rule.nodes[(1, node)] > 0.0)
-            .unwrap();
+        let rule = over_all(2);
+        let mut values = excesses(&rule, 2, |z| 0.1 * z[0] * z[0] * z[1]);
+        let dropped = rule.coordinates(2).columns().into_iter().position(|z| z[0] > 0.0 && z[1] > 0.0);
+        let dropped = dropped.unwrap();
         values[dropped] = f64::INFINITY;
         let posterior = rule.posterior(&values).unwrap();
         assert!(posterior.value.is_finite());
