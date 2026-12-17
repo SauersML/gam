@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
+  the constraints one after another and used to subtract each from the covariance of the rest. With
+  more constraints than free directions one of them can have next to no variance left, and the rule
+  divided by it. In three interval-censored fits on 300 simulated rows the rule then worked with a
+  covariance that was wrong by 0.1 to 9 variances. gam refused those fits; a smaller error of this kind
+  would have gone unnoticed. The rule now turns the coordinates instead, which loses nothing.
 - **The p-values of terms in the mean of a fit with `noise_formula` are read from the mean alone.** The
   test of a smooth read the observed curvature of the mean and the noise together. Without its
   penalties that need not be a covariance, and such a row had no p-value (`indefinite_curvature`). The
