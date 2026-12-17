@@ -1929,7 +1929,8 @@ pub(crate) fn duchon_matern_kernel_general_from_distance(
 /// ```
 ///
 /// The second one belongs to partial fractions `r^{2n} ln r` without a term `r^{2n}`. `r` may
-/// be 0 for the orders `k < b`; the others are infinite there. The series is made for `κr ≤ 1`.
+/// be 0 for the orders `k < b`; the others have no value there, and what `out` then holds for
+/// them is not finite. The series is made for `κr ≤ 1`.
 pub(crate) fn duchon_center_expansion(
     r: f64,
     kappa: f64,
@@ -1995,8 +1996,10 @@ pub(crate) fn duchon_center_expansion(
         } else {
             add(out, 2.0 * j, 0.0, even);
         }
-        // Past `p + s` the terms fall like those of an exponential series.
-        if step > p_order + s_order && *out == before[..out.len()] {
+        // Past `p + s` the terms fall like those of an exponential series. An order without a
+        // value at the center adds up infinities of both signs, and `NaN` equals nothing.
+        let settled = out.iter().zip(&before).all(|(now, then)| now == then || !now.is_finite());
+        if step > p_order + s_order && settled {
             break;
         }
         before[..out.len()].copy_from_slice(out);

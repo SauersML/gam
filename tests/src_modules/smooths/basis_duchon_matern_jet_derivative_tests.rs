@@ -117,6 +117,29 @@ fn duchon_radial_jets_are_exact_near_a_center() {
     }
 }
 
+/// The slope in the length scale reads the kernel's radial derivatives, which are infinite at the
+/// center of a kernel this rough. The slope itself is finite there and is the limit from outside.
+#[test]
+fn the_length_scale_slope_of_a_rough_kernel_has_its_limit_at_a_center() {
+    for (p, s, d) in [(2, 1, 4), (2, 0, 2), (2, 1, 3), (2, 1, 2), (3, 2, 4)] {
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
+        let coefficients = kernel.coefficients();
+        let at = |r: f64| {
+            duchon_partial_fraction_kernel_psi_triplet(r, 0.85, p, s, d, &coefficients)
+                .expect("the kernel and its slopes")
+        };
+        let ((value, first, second), beside) = (at(0.0), at(1e-7));
+        for (order, (center, near)) in
+            [(value, beside.0), (first, beside.1), (second, beside.2)].into_iter().enumerate()
+        {
+            assert!(
+                (center - near).abs() < 1e-6,
+                "({p}, {s}, {d}), order {order}: {center:e} at the center, {near:e} beside it"
+            );
+        }
+    }
+}
+
 /// `q = φ'/r` and `t = q'/r`.
 #[test]
 fn duchon_radial_jets_are_derivatives() {
