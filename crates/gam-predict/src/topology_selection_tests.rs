@@ -6,7 +6,7 @@ use crate::topology_selection::{
 };
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::FitConfig;
-use gam_models::inference::saved_summary::saved_model_summary;
+use gam_models::inference::saved_summary::{compare_saved_models, saved_model_summary};
 use serde_json::json;
 
 /// A periodic signal in an angle on `[0, 2π)` with a small deterministic residual.
@@ -103,6 +103,32 @@ fn candidates_rank_on_their_own_summaries() {
     let failed = defaults.failures.iter().map(|row| row.name.as_str());
     let raced: std::collections::BTreeSet<&str> = ranked.chain(failed).collect();
     assert_eq!(raced, ["circle", "euclidean"].into());
+}
+
+/// A gamma fit estimates its own scale. A score without what the scale does to the density ranks the
+/// noisier candidate first, however well the other one follows the signal.
+#[test]
+fn a_gamma_signal_wins_the_race_and_the_comparison() {
+    let headers = ["y", "theta"].map(str::to_string).to_vec();
+    let records = (0..400)
+        .map(|row| {
+            let row = f64::from(row);
+            let theta = std::f64::consts::TAU * (row + 0.5) / 400.0;
+            let y = (0.7 * (10.0 * theta).sin()).exp() * (1.0 + 0.14 * (12.9898 * row + 1.0).sin());
+            csv::StringRecord::from(vec![format!("{y:.17e}"), format!("{theta:.17e}")])
+        })
+        .collect();
+    let dataset = encode_recordswith_inferred_schema(headers, records).expect("encode the waves");
+    let smooth = |knots: usize| json!({"BSpline": {"knots": knots, "period": std::f64::consts::TAU}});
+    let candidates = json!([["flat", smooth(6)], ["waves", smooth(60)]]);
+    let candidates = serde_json::from_value(candidates).expect("the candidates");
+    let config = Some(r#"{"family": "gamma"}"#);
+    let found = select_topology(&dataset, FORMULA, candidates, config).expect("the race runs");
+    let models: Vec<_> = found.ranked.iter().map(|row| (row.name.clone(), &row.model)).collect();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].0, "waves");
+    let compared = compare_saved_models(&models).expect("both fits have an AIC");
+    assert_eq!(compared.winner, "waves");
 }
 
 /// Without the null-space term a criterion is on a scale of its own, so such a model gets no score to
