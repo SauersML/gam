@@ -2844,7 +2844,6 @@ fn survival_unified_fit_result(
                                 &slopes,
                                 walls,
                             )
-                            .map(|averaged| averaged.map(|averaged| averaged.matrix))
                         };
                         let averaged = match constrained_posterior.as_ref() {
                             Some(law) => law.averaged_correction(&ambient_conditional, average),
@@ -2853,12 +2852,7 @@ fn survival_unified_fit_result(
                         .map_err(failed)?;
                         use gam_solve::model_types::SmoothingCorrectionMethod;
                         let corrected = match averaged {
-                            Some(averaged) => {
-                                let method = SmoothingCorrectionMethod::AveragedOverStrengths {
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (averaged, (method, Some(first_order)))
-                            }
+                            Some(averaged) => (averaged.matrix, (averaged.method, Some(first_order))),
                             None => {
                                 let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                                     active_rank: inverted.root.ncols(),

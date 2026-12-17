@@ -655,13 +655,13 @@ impl CoefficientCovariance {
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
     /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
-    /// the first-order correction, and so does one whose average misses its precision.
+    /// the first-order correction.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
     /// a constraint, the parameters of the constrained coefficients keep their part
     /// ([`ConstrainedPosteriorGeometry::averaged_correction`]).
     ///
-    /// Returns the averaged correction of a fit without constraints.
+    /// Returns the averaged correction.
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
@@ -690,26 +690,16 @@ impl CoefficientCovariance {
             )
             .map_err(|error| error.to_string())
         };
-        let (law, matrix) = match constrained {
-            Some((posterior, _)) => {
-                let matrix = |walls: Option<&crate::strength_average::Walls>| {
-                    average(walls).map(|averaged| averaged.map(|averaged| averaged.matrix))
-                };
-                (None, posterior.averaged_correction(ambient, matrix).map_err(failed)?)
-            }
-            None => {
-                let law = average(None).map_err(failed)?;
-                let matrix = law.as_ref().map(|law| law.matrix.clone());
-                (law, matrix)
-            }
-        };
-        if matrix.is_some() {
-            self.first_order_correction = std::mem::replace(&mut self.correction, matrix);
-            self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
-                rho_dimension: fit.rho.len(),
-            });
+        let averaged = match constrained {
+            Some((posterior, _)) => posterior.averaged_correction(ambient, average),
+            None => average(None),
         }
-        Ok(law)
+        .map_err(failed)?;
+        if let Some(averaged) = &averaged {
+            self.first_order_correction = self.correction.replace(averaged.matrix.clone());
+            self.correction_method = Some(averaged.method);
+        }
+        Ok(averaged)
     }
 
     /// `Vp` where `Vb` is a matrix.

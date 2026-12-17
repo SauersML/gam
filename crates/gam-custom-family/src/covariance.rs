@@ -2417,7 +2417,6 @@ pub(crate) fn smoothing_corrected(
             noise: NoiseVariance::Known(1.0),
         }
         .averaged_correction(&ambient, &rho_covariance, &slopes, walls)
-        .map(|averaged| averaged.map(|averaged| averaged.matrix))
     };
     let averaged = match posterior {
         Some(posterior) => posterior.averaged_correction(&ambient, average),
@@ -2425,11 +2424,7 @@ pub(crate) fn smoothing_corrected(
     }
     .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {
-        Some(averaged) if count > 0 => (
-            own + &averaged,
-            SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count },
-            Some(first_order),
-        ),
+        Some(averaged) if count > 0 => (own + &averaged.matrix, averaged.method, Some(first_order)),
         _ => {
             let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                 active_rank: inverted.root.ncols(),

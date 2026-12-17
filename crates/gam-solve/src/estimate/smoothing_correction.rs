@@ -408,8 +408,8 @@ pub(crate) fn first_order_correction(
 }
 
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter whose
-/// coefficients have no constraint, on the variance scale. `None` where there is none, or one misses
-/// its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
+/// coefficients have no constraint, on the variance scale. `None` where there is none
+/// ([`crate::strength_average`]). `scale` is the coefficients' covariance scale.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,

@@ -226,8 +226,8 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
     .expect("the line has an average")
     .expect("the data see the slope");
     let direction = average.directions[[0, 0]];
-    let between = average.between.row(0).dot(&average.between.row(0));
-    let law = average.noise * factor + direction * direction * (between + average.change()[0]);
+    let law = average.noise * factor
+        + direction * direction * (average.between[[0, 0]] + average.change()[0]);
     assert!((law / variance - 1.0).abs() <= 1e-3, "variance {law} against {variance}");
     let gap = (away + average.shift[0] - mean).abs();
     assert!(gap <= 1e-3 * variance.sqrt(), "the mean is off by {gap}, the variance is {variance}");
@@ -409,7 +409,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
     let rho_covariance = Array2::from_diag(&array![0.5, 0.3, 0.7]);
     let corrected = |example: &Example| {
         let count = example.penalties.len();
-        QuadraticFit {
+        let averaged = QuadraticFit {
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,
@@ -422,9 +422,10 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
             &Array2::zeros((4, count)),
             None,
         )
-        .expect("a correction")
-        .matrix
-            + &inverse * 0.4
+        .expect("a correction");
+        let every = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: count, first_order: 0 };
+        assert_eq!(averaged.method, every);
+        averaged.matrix + &inverse * 0.4
     };
     let without = corrected(&example);
     example.penalties.push(penalty(Array2::zeros((0, 3)), 1, 4));
@@ -463,11 +464,12 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     assert!(fit.averaged_over(0, None).expect("no failure").is_none());
     let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
     let slopes = array![[0.0], [-0.4], [-0.6]];
-    let correction = fit
+    let averaged = fit
         .smoothing_correction(&inverse, &array![[0.7]], &slopes, None)
-        .expect("a correction")
-        .matrix;
-    assert_close(&(&correction + &inverse), &(slopes.dot(&slopes.t()) * 0.7 + &inverse), 1e-14);
+        .expect("a correction");
+    let kept = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1, first_order: 1 };
+    assert_eq!(averaged.method, kept);
+    assert_close(&(&averaged.matrix + &inverse), &(slopes.dot(&slopes.t()) * 0.7 + &inverse), 1e-14);
 }
 
 /// The strength of a constrained coefficient keeps its first-order correction, here
@@ -493,10 +495,13 @@ fn a_strength_of_a_constrained_coefficient_has_no_average() {
         constrained: constrained.to_vec(),
         free: Array2::eye(2),
     };
-    let [free, held] = [None, Some(&walls([true, false]))].map(|walls| {
-        fit.smoothing_correction(&inverse, &rho_covariance, &slopes, walls)
-            .expect("a correction")
-            .matrix
+    let [free, held] = [(None, 0), (Some(&walls([true, false])), 1)].map(|(walls, first_order)| {
+        let averaged = fit
+            .smoothing_correction(&inverse, &rho_covariance, &slopes, walls)
+            .expect("a correction");
+        let expected = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 2, first_order };
+        assert_eq!(averaged.method, expected);
+        averaged.matrix
     });
     assert!((held[[0, 0]] - 0.0072).abs() <= 1e-15, "{held}");
     assert!((free[[0, 0]] - 0.0072).abs() > 1e-3, "{free}");
@@ -540,8 +545,7 @@ fn a_held_coefficient_is_an_offset_of_the_others() {
         };
         let [held, expected] = [(&whole, Some(&walls)), (&without, None)].map(|(fit, walls)| {
             let average = fit.averaged_over(0, walls).expect("no failure").expect("an average");
-            let spread =
-                average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
+            let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
             let added = average.directions.dot(&spread).dot(&average.directions.t());
             (average.shift, added)
         });
