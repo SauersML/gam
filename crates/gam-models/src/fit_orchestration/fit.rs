@@ -2826,6 +2826,14 @@ fn survival_unified_fit_result(
                         let factor = slopes.dot(&inverted.root);
                         let mut first_order = factor.dot(&factor.t());
                         gam_linalg::matrix::symmetrize_in_place(&mut first_order);
+                        let inverse_root = {
+                            use gam_linalg::faer_ndarray::{FaerCholesky, inverse_of_upper};
+                            let factor = penalized_hessian
+                                .as_array()
+                                .cholesky(faer::Side::Lower)
+                                .map_err(|error| failed(error.to_string()))?;
+                            inverse_of_upper(&factor.lower_triangular().reversed_axes())
+                        };
                         let average = |walls: Option<&gam_solve::strength_average::Walls>| {
                             let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
                             gam_solve::strength_average::QuadraticFit {
@@ -2836,7 +2844,7 @@ fn survival_unified_fit_result(
                                 noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
                             }
                             .averaged_correction(
-                                &ambient_conditional,
+                                &inverse_root,
                                 &inverted.inverse(),
                                 &slopes,
                                 walls,
