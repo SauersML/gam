@@ -621,7 +621,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
     let by_degree = Array2::from_diag(&Array1::from_shape_fn(powers, |power| (power as f64 + 1.0).powi(2)));
     let roots = [by_degree, Array2::eye(powers)];
     let example = Example::of(design.clone(), y, roots.iter().map(|root| penalty(root.clone(), 0, powers)).collect());
-    for strengths in [[1e-3, 1e-3], [1e-6, 1e-9], [1e-9, 1e-6], [1e-12, 1e-12]] {
+    for strengths in [[1e-3_f64, 1e-3], [1e-6, 1e-9], [1e-9, 1e-6], [1e-12, 1e-12]] {
         let strengths = Array1::from_iter(strengths);
         let penalized = stacked(
             (&roots[0] * strengths[0].sqrt()).view(),
