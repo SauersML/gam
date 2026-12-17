@@ -140,36 +140,41 @@ pub(crate) fn penalized_block_rho_domain<'a>(
     (lower, upper)
 }
 
-/// Whether the fit at the length scales a joint search found lies outside the box `lower..upper`
-/// that the search had for the smoothing strengths, with a criterion lower than the search could
-/// reach by more than the criterion resolves.
+/// The strengths that a joint search left on an edge of its box `lower..upper` although the
+/// criterion falls on past that edge by more than it resolves.
 ///
-/// The edges of that box say where the data stop deciding a strength, for the design the search
-/// started from. The penalties change with the length scale, and with them the edges. A search
-/// that moves far then ends on an edge that is none at its own length scale, and holds that point
-/// for an optimum: the criterion falls on past the edge, and with it along the length scale.
-fn outgrew_strength_box(
-    fit: &UnifiedFitResult,
-    lower: ArrayView1<'_, f64>,
-    upper: ArrayView1<'_, f64>,
-    searched_value: f64,
+/// An edge says where the data stop deciding a strength. Beyond it the criterion only approaches
+/// a limit, exponentially in the log strength, so its slope there is what is left to gain and has
+/// to be nothing. But the box is that of the design the search started from, and the edges move
+/// with the length scale. The certificate leaves out a slope that points out of the box, so a
+/// search that went far can end, certified, on an edge that is none at its own length scale.
+fn strengths_held_by_the_box(
+    result: &gam_solve::rho_optimizer::OuterResult,
+    lower: &Array1<f64>,
+    upper: &Array1<f64>,
     n_obs: usize,
-) -> bool {
-    use gam_solve::rho_optimizer::{criterion_statistical_resolution, outer_value_agreement_bound};
-    let value = fit_score(fit);
-    let resolution = criterion_statistical_resolution(n_obs).unwrap_or(0.0)
-        + outer_value_agreement_bound(value, searched_value);
-    searched_value - value > resolution
-        && fit
-            .search_seed_log_lambdas()
-            .iter()
-            .zip(lower.iter().zip(upper))
-            .any(|(strength, (lower, upper))| strength < lower || strength > upper)
+) -> Vec<usize> {
+    let (Some(slope), Some(certificate)) =
+        (result.final_gradient(), result.criterion_certificate.as_ref())
+    else {
+        return Vec::new();
+    };
+    let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(n_obs)
+        .unwrap_or(0.0)
+        + certificate.value_band.unwrap_or(0.0);
+    let past_the_edge = |k: usize| {
+        let at_the_lower = result.rho[k] - lower[k] < upper[k] - result.rho[k];
+        if at_the_lower { slope[k] } else { -slope[k] }
+    };
+    let mut held = certificate.lambdas_railed.clone();
+    held.retain(|&k| past_the_edge(k) > resolution);
+    held
 }
 
 /// Search the length scales jointly with the smoothing strengths and return the better of two
 /// fits by the criterion each ships with: the one at the length scales found, and the incumbent.
-/// Also returns whether that fit outgrew the box of the search ([`outgrew_strength_box`]).
+/// Also returns whether the search has to go on from that fit: whether one of the
+/// [`strengths_held_by_the_box`] went past the edge once it had the box of its own length scale.
 fn try_exact_joint_spatial_length_scale_optimization(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -233,7 +238,13 @@ fn try_exact_joint_spatial_length_scale_optimization(
     //  term, isotropic one log-κ per term. `outer_strategy` handles the
     //  centralized degradation path when the analytic Hessian is unavailable.
     // ───────────────────────────────────────────────────────────────────────
-    let (theta_star, joint_final_value, joint_seed_value, kappa_timing) = run_exact_joint_spatial_optimization(
+    let JointSpatialSearch {
+        theta: theta_star,
+        value: joint_final_value,
+        seed_value: joint_seed_value,
+        held,
+        timing: kappa_timing,
+    } = run_exact_joint_spatial_optimization(
         kind,
         data,
         y,
@@ -314,7 +325,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // construction rather than checked after the fact. The regression is still
     // a solver defect and must stay visible, so it is logged with both values
     // and the rejected checkpoint rather than silently absorbed.
-    let (theta_star, joint_final_value) = if joint_final_value > joint_seed_value {
+    let (theta_star, held) = if joint_final_value > joint_seed_value {
         log::debug!(
             "[spatial-kappa] the exact joint search terminated ABOVE its own seed \
              (seed={joint_seed_value:.12e}, final={joint_final_value:.12e}, \
@@ -326,9 +337,9 @@ fn try_exact_joint_spatial_length_scale_optimization(
             joint_final_value - joint_seed_value,
             theta_star.to_vec(),
         );
-        (theta0.clone(), joint_seed_value)
+        (theta0.clone(), Vec::new())
     } else {
-        (theta_star, joint_final_value)
+        (theta_star, held)
     };
 
     // The refit reads its warm start in log λ (#1340); a physical λ there starts
@@ -407,12 +418,12 @@ fn try_exact_joint_spatial_length_scale_optimization(
             FittedTermCollectionWithSpec { kappa_timing: Some(kappa_timing), ..incumbent };
         return Ok((incumbent, false));
     }
-    let outgrew = outgrew_strength_box(
-        &optimized.fit,
-        lower.slice(s![..rho_dim]),
-        upper.slice(s![..rho_dim]),
-        joint_final_value,
-        data.nrows(),
+    let strengths = optimized.fit.search_seed_log_lambdas();
+    let goes_on = held.iter().any(|&k| strengths[k] < lower[k] || strengths[k] > upper[k]);
+    log::debug!(
+        "[spatial-kappa] the search left strengths {held:?} on edges the criterion falls past; the \
+         fit at the length scales found has criterion {optimized_score:.6} and log strengths \
+         {strengths:.3}, goes on: {goes_on}"
     );
 
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
@@ -430,7 +441,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
         resolvedspec,
         kappa_timing: Some(kappa_timing),
     };
-    Ok((optimized, outgrew))
+    Ok((optimized, goes_on))
 }
 
 /// The joint [ρ, ψ] route's seed and search box, derived from the scalar-ρ
@@ -949,6 +960,17 @@ impl SearchClock {
     }
 }
 
+/// Where a joint search of the smoothing strengths and length scales ended.
+struct JointSpatialSearch {
+    theta: Array1<f64>,
+    value: f64,
+    /// The criterion where the search began.
+    seed_value: f64,
+    /// See [`strengths_held_by_the_box`].
+    held: Vec<usize>,
+    timing: SpatialLengthScaleOptimizationTiming,
+}
+
 fn run_exact_joint_spatial_optimization(
     kind: SpatialHyperKind,
     data: ArrayView2<'_, f64>,
@@ -966,7 +988,7 @@ fn run_exact_joint_spatial_optimization(
     upper: &Array1<f64>,
     rho_dim: usize,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-) -> Result<(Array1<f64>, f64, f64, SpatialLengthScaleOptimizationTiming), EstimationError> {
+) -> Result<JointSpatialSearch, EstimationError> {
     let label = kind.label();
     let inputs =
         exact_joint_spatial_inputs(label, y, weights, offset, baseline_design, &family, options)?;
@@ -1179,8 +1201,13 @@ fn run_exact_joint_spatial_optimization(
     // No sum-to-zero enforcement needed: ψ coordinates are unconstrained during
     // optimization. For the anisotropic kind the decomposition into (ψ̄, η)
     // happens later in apply_tospec.
-    let theta_star = result.rho;
-    Ok((theta_star, result.final_value, seed_value, timing))
+    Ok(JointSpatialSearch {
+        held: strengths_held_by_the_box(&result, lower, upper, data.nrows()),
+        theta: result.rho,
+        value: result.final_value,
+        seed_value,
+        timing,
+    })
 }
 
 /// The joint [ρ, ψ] route's owned inputs, in the units of the scalar-ρ route's fit
@@ -3799,10 +3826,9 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
             spatial_terms,
         } => (resolvedspec, best, spatial_terms),
     };
-    // Each search has the box of the fit it starts from, and goes on from its own result as long
-    // as that has outgrown the box.
+    // Each search has the box of the fit it starts from.
     for _ in 0..kappa_options.max_outer_iter {
-        let (found, outgrew) = try_exact_joint_spatial_length_scale_optimization(
+        let (found, goes_on) = try_exact_joint_spatial_length_scale_optimization(
             data,
             y.view(),
             weights.view(),
@@ -3814,19 +3840,14 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
             kappa_options,
             &spatial_terms,
         )?;
-        if !outgrew {
+        if !goes_on {
             return Ok(found);
         }
-        log::debug!(
-            "[spatial-kappa] the fit at the length scales found, criterion {:.6}, lies outside the \
-             smoothing box of the search; going on from there with its own box",
-            fit_score(&found.fit)
-        );
         resolvedspec = found.resolvedspec;
         best = FittedTermCollection { fit: found.fit, design: found.design };
     }
     Err(EstimationError::RemlOptimizationFailed(format!(
-        "the joint search of length scales and smoothing strengths outgrew the box of its \
+        "the joint search of length scales and smoothing strengths moved the box of its \
          strengths {} times and has not ended (criterion {:.6})",
         kappa_options.max_outer_iter,
         fit_score(&best.fit)

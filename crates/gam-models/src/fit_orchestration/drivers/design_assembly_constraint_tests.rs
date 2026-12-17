@@ -2636,7 +2636,7 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
             rho_dim,
             &kappa_options,
         )
-        .map(|(theta_star, final_value, _seed_value, _timing)| (theta_star, final_value))
+        .map(|search| (search.theta, search.value))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact joint spatial optimization", e))
     };
 
