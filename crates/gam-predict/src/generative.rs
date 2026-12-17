@@ -44,7 +44,7 @@ pub fn generative_spec_for_saved_model(
         PredictModelClass::Survival => window_law(model, table, col_map),
         PredictModelClass::TransformationNormal => {
             let grid = RowInputs::new(model, table, col_map, &PredictOptions::default())?
-                .transformation_normal_law(model, 0..table.values.nrows())?;
+                .transformation_normal_law()?;
             Ok(GenerativeSpec {
                 mean: grid.conditional_mean,
                 noise: NoiseModel::TransformationNormalQuantile { table: grid.table },
