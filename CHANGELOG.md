@@ -21,6 +21,9 @@
   the fit's own error is about half a unit for each degree of freedom, and this is what 1 % more of
   that error is worth. A Gaussian fit with 20 smooths and 10,000 rows takes 8.1 seconds instead of
   21.0, a yes/no fit with four smooths 4.5 instead of 10.2, with the same error against the truth.
+- **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
+  covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
+  zero when the size of its basis was chosen, so the size could be wrong.
 - **The posterior of a constrained fit keeps its covariance.** The integration rule behind it takes
   the constraints one after another and used to subtract each from the covariance of the rest. With
   more constraints than free directions one of them can have next to no variance left, and the rule

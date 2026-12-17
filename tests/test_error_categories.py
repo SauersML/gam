@@ -191,8 +191,8 @@ def test_an_array_in_place_of_a_column_name_is_named(option):
     ("term", "message"),
     [
         ("offset(x)", "option of the fit"),
-        ("log(x)", "add a transformed column to the table"),
-        ("-x", "'-x' is neither a column name nor a term"),
+        ("log(x)", "compute the column in the data"),
+        ("-x", "`-x` is not a column name"),
         ("s(x, bs=xx)", "'xx'; bs= takes ps, cr"),
     ],
 )
