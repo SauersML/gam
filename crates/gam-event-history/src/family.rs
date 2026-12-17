@@ -2924,7 +2924,9 @@ fn propose_atom(
     for d in 0..marks {
         let scale = (atom.ridge.mode_scale.powi(2) + 1.0 / (1.0 + values[d].abs())).sqrt();
         let mut profile = DirectionProfile::at_origin();
-        probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale))?;
+        if let Err(error) = probe.extend(&mut profile, vectors.column(d), scale / 4.0, 1.0 / (scale * scale)) {
+            return unresolved_sample(error);
+        }
         profiles.push(profile);
     }
     let evidence = |profiles: &[DirectionProfile]| {
@@ -2940,7 +2942,9 @@ fn propose_atom(
             break refined;
         }
         for d in unresolved {
-            probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda)?;
+            if let Err(error) = probe.extend(&mut profiles[d], vectors.column(d), 0.0, lambda) {
+                return unresolved_sample(error);
+            }
         }
     };
     let lambda = refined.log_lambda.exp();
@@ -3064,6 +3068,17 @@ fn propose_atom(
         .collect();
     atom.ridge = refined;
     Ok(Proposal::Resolved(atom))
+}
+
+/// A profile sample the filter cannot integrate at this order is read at the next one. Any other
+/// failure is no matter of the order.
+fn unresolved_sample(error: EventHistoryError) -> Result<Proposal, EventHistoryError> {
+    match error {
+        EventHistoryError::NumericalFailure { reason } => {
+            Ok(Proposal::Unresolved(DecisionIntegral::DirectionalProfile, Rung::GaussHermite, reason))
+        }
+        error => Err(error),
+    }
 }
 
 /// How far under its penalised peak a sampled profile's tail must reach before
@@ -3219,6 +3234,12 @@ fn fit_event_history_on_grid(
     // growth as unresolved ([`RankOutcome::Unresolved`]).
     let mut rank_spec = spec.clone();
     let mut fit = certified_rank(cohort, &rank_spec, 0, None, None, 0, reference_refinement)?;
+    // Where nobody had an event or a reading, the likelihood rises along every loading towards
+    // its limit, with all of the rate on people nobody saw. The wider the loadings' prior, the
+    // higher its evidence: no finite prior is best, and there is no factor to find.
+    if cohort.subjects.iter().all(|subject| subject.events.is_empty() && subject.readings.is_empty()) {
+        return Ok(fit);
+    }
     let mut rank_path: Vec<RankStep> = Vec::new();
     loop {
         let rank = fit.rank();
