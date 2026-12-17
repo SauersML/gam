@@ -641,9 +641,9 @@ pub fn poisson_moment_matched_content(
 /// `Binomial(m, μ)`, and with `m = 1` it is `Bernoulli(μ)` for every `v`,
 /// because a single trial sees only the mean of `p`.
 ///
-/// Rows of few trials are walked count by count ([`walked_count_band`]); past
-/// [`WALKED_TRIALS`] the tails come from a sum whose length does not depend on
-/// `m` ([`beta_binomial::count_band`]). Both give the same edges.
+/// Rows of few trials are walked count by count (`walked_count_band`); past
+/// `WALKED_TRIALS` the tails come from a sum whose length does not depend on
+/// `m` (`beta_binomial::count_band`). Both give the same edges.
 ///
 /// Returns `None` when the inputs are not the moments of a probability (negative
 /// or non-finite, or a variance at or past the Bernoulli ceiling `μ(1−μ)`,

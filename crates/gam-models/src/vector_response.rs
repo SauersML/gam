@@ -120,7 +120,7 @@ fn validate_row_weights(weights: &Array1<f64>, n: usize) -> Result<(), Estimatio
 /// ```
 ///
 /// This is the standard reference-coded multinomial-logit GLM. The dense
-/// per-row block flows through [`Self::value_gradient_hessian`] into
+/// per-row block flows through `Self::value_gradient_hessian` into
 /// [`gam_solve::pirls::dense_block_xtwx`], which builds the stacked
 /// `XᵀWX` in output-major coefficient ordering `β = [β_0; β_1; …; β_{K-2}]`
 /// with each per-class block of size `(P, P)`.
