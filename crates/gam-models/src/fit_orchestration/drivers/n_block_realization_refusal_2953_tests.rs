@@ -1,9 +1,10 @@
 // #2953: the n-block exact-joint design cache keeps a realizer's trial refusal
-// typed. README.md:201's CTN fit died at an ARC trial, ψ = 21.09, whose Matérn
+// typed. The README's CTN fit once died at an ARC trial, ψ = 21.09, whose Matérn
 // rebuild dropped its odd-order blocks. The realizer refused the trial, but
 // `ExactJointDesignCache::ensure_theta` turned the error into a string and the
 // n-block closures raised it again as InvalidInput, which aborted the fit instead
-// of the trial (MSI job 1245518). Self-contained `#[cfg(test)] mod`.
+// of the trial. Those blocks now exist at every length scale, so this test moves
+// the centers onto one point instead, where they are zero at any ψ.
 #[cfg(test)]
 mod n_block_realization_refusal_2953_tests {
     use super::*;
@@ -63,13 +64,24 @@ mod n_block_realization_refusal_2953_tests {
         let theta0 = joint_setup.theta0();
         cache.ensure_theta(&theta0).expect("the seed realizes");
 
-        // ψ = 21 on every axis of the mean term: ℓ = e^{−21}, far below the
-        // center spacing, where the kernel underflows between centers and the
-        // odd-order collocation Grams are exactly zero, so the rebuild drops the
-        // cached tension block and the realizer refuses the trial.
+        // The first derivatives of a radial kernel are zero at its center. With every
+        // center of the mean term on one point the rebuild has no tension block, the
+        // cached one has no matrix at the trial, and the realizer refuses it.
+        let SmoothBasisSpec::Matern { spec: frozen, .. } =
+            &mut cache.realizers[0].spec.smooth_terms[0].basis
+        else {
+            panic!("the mean term is a Matérn smooth");
+        };
+        let CenterStrategy::UserProvided(centers) = &mut frozen.center_strategy else {
+            panic!("a frozen term keeps its centers");
+        };
+        let point = centers.row(0).to_owned();
+        for mut center in centers.rows_mut() {
+            center.assign(&point);
+        }
         let mut trial = theta0.clone();
         for axis in 0..joint_setup.log_kappa_dims_per_term()[0] {
-            trial[joint_setup.rho_dim() + axis] = 21.0;
+            trial[joint_setup.rho_dim() + axis] += 0.5;
         }
         let error = cache.ensure_theta(&trial).expect_err("the trial must not realize");
         assert!(
