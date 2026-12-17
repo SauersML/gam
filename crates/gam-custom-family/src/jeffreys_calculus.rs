@@ -579,7 +579,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         {
             return Ok(());
         }
-        // A unit direction moves its predictor by one in root mean square.
         let still = f64::EPSILON.sqrt();
         let ranges = block_param_ranges(&self.specs);
         let refuse = |block: usize, what: &str| CustomFamilyError::UnsupportedConfiguration {
@@ -607,7 +606,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 )?;
                 for direction in directions.columns() {
                     let moved = design.forward_mul(direction)?;
-                    if moved.dot(&moved) > still * still * rows as f64 {
+                    let predictor = self.specs[block].design.apply_view(direction);
+                    if moved.dot(&moved) > still * still * predictor.dot(&predictor) {
                         return Err(refuse(block, "design"));
                     }
                 }

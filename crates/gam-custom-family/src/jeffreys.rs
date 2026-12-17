@@ -44,17 +44,22 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     Ok((basis.ncols() > 0).then_some(basis))
 }
 
-/// `ker(S_b)` of every block `b`, with `Zᵀ·(X_bᵀX_b/n_b)·Z = I`.
+/// `ker(S_b)` of every block `b`, scaled so that the information on it counts the observations
+/// that inform each direction: `Zᵀ·M_b·Z = I`.
 ///
-/// A unit step along such a direction moves the block's predictor by one in root mean square over
-/// its `n_b` rows, so the information on it counts observations, in whatever units the covariates
-/// are. With a smooth whose kernel is a fixed set of functions of the data the span does not move
-/// with the smooth's own hyperparameters either. A direction the design does not move carries no
-/// predictor and is left out.
-pub(crate) fn unpenalized_directions(specs: &[ParameterBlockSpec]) -> Result<Array2<f64>, String> {
+/// `M_b = Σ_i h_i·x_i x_iᵀ` over the block's rows on that kernel, with `h_i` the leverage of row
+/// `i`. Along one direction it is `Σv⁴/Σv²`, the squared size of the predictor `v` where the
+/// direction moves it. The level of a factor counts the rows it has and an intercept counts all
+/// of them, under any coding of the factor and in any unit of a covariate. The mean square over
+/// all rows, `X_bᵀX_b/n_b`, would count every row for a level that only a few have.
+///
+/// `M_b` follows a linear change of the coefficients, so with a smooth whose kernel is a fixed set
+/// of functions of the data the span does not move with the smooth's own hyperparameters. A
+/// direction the design does not move carries no predictor and is left out.
+pub fn unpenalized_directions(specs: &[ParameterBlockSpec]) -> Result<Array2<f64>, String> {
     let ranges = block_param_ranges(specs);
     let total_p = ranges.last().map_or(0, |range| range.1);
-    let mut columns: Vec<Array1<f64>> = Vec::new();
+    let mut blocks: Vec<(usize, Array2<f64>)> = Vec::new();
     for (spec, &(start, end)) in specs.iter().zip(&ranges) {
         let mut penalty = Array2::<f64>::zeros((end - start, end - start));
         for part in &spec.penalties {
@@ -66,38 +71,57 @@ pub(crate) fn unpenalized_directions(specs: &[ParameterBlockSpec]) -> Result<Arr
             }
         }
         let mut kernel = jeffreys_subspace_from_penalty(penalty.view())?;
-        let rows = spec.design.nrows();
-        let mut moved = Array2::<f64>::zeros((rows, kernel.ncols()));
+        if kernel.ncols() == 0 {
+            continue;
+        }
+        let mut moved = Array2::<f64>::zeros((spec.design.nrows(), kernel.ncols()));
         for (mut direction, mut image) in kernel.columns_mut().into_iter().zip(moved.columns_mut()) {
             spec.design.apply_view_into(direction.view(), image.view_mut());
             // Units first: the Gram matrix below then holds correlations.
-            let size = (image.dot(&image) / rows as f64).sqrt();
+            let size = image.dot(&image).sqrt();
             if size > 0.0 {
                 image /= size;
                 direction /= size;
             }
         }
-        if kernel.ncols() == 0 || rows == 0 {
+        // The rule by which a penalty's eigenvalue counts as zero.
+        let zero = 100.0 * kernel.ncols() as f64 * f64::EPSILON;
+        let orthonormal = inverse_root(&moved.t().dot(&moved), zero)?;
+        if orthonormal.ncols() == 0 {
             continue;
         }
-        let gram = moved.t().dot(&moved) / rows as f64;
-        let (sizes, rotation) = gram
-            .eigh(faer::Side::Lower)
-            .map_err(|error| format!("the Gram matrix of the unpenalized directions: {error}"))?;
-        let largest = sizes.iter().fold(0.0_f64, |largest, &size| largest.max(size));
-        // The rule by which a penalty's eigenvalue counts as zero.
-        let zero = 100.0 * sizes.len() as f64 * f64::EPSILON * largest;
-        for (&size, axis) in sizes.iter().zip(rotation.columns()).filter(|(size, _)| **size > zero) {
-            let mut column = Array1::zeros(total_p);
-            column.slice_mut(s![start..end]).assign(&(kernel.dot(&axis) / size.sqrt()));
-            columns.push(column);
+        let predictors = moved.dot(&orthonormal);
+        let mut weighted = predictors.clone();
+        for (mut row, predictor) in weighted.rows_mut().into_iter().zip(predictors.rows()) {
+            row *= predictor.dot(&predictor);
         }
+        let counted = inverse_root(&predictors.t().dot(&weighted), 0.0)?;
+        blocks.push((start, kernel.dot(&orthonormal).dot(&counted)));
     }
-    let mut basis = Array2::zeros((total_p, columns.len()));
-    for (mut target, column) in basis.columns_mut().into_iter().zip(&columns) {
-        target.assign(column);
+    let width = blocks.iter().map(|(_, block)| block.ncols()).sum();
+    let mut basis = Array2::zeros((total_p, width));
+    let mut column = 0;
+    for (start, block) in blocks {
+        let (rows, columns) = block.dim();
+        basis
+            .slice_mut(s![start..start + rows, column..column + columns])
+            .assign(&block);
+        column += columns;
     }
     Ok(basis)
+}
+
+/// `R` with `Rᵀ·A·R = I` on the eigenvectors of the positive semidefinite `A` whose eigenvalue
+/// exceeds `zero` of the largest.
+fn inverse_root(matrix: &Array2<f64>, zero: f64) -> Result<Array2<f64>, String> {
+    let (values, vectors) = matrix
+        .eigh(faer::Side::Lower)
+        .map_err(|error| format!("a Gram matrix of the unpenalized directions: {error}"))?;
+    let largest = values.iter().fold(0.0_f64, |largest, &value| largest.max(value));
+    let kept: Vec<usize> = (0..values.len()).filter(|&i| values[i] > zero * largest).collect();
+    Ok(Array2::from_shape_fn((vectors.nrows(), kept.len()), |(row, column)| {
+        vectors[[row, kept[column]]] / values[kept[column]].sqrt()
+    }))
 }
 
 /// `strength · Φ` at one coefficient vector, and the rounding one evaluation of it carries
@@ -262,33 +286,74 @@ mod tests {
     use gam_problem::test_support::spec_from_dense;
     use ndarray::array;
 
-    /// The span is each block's own kernel, whatever the units of its columns, and it leaves out
-    /// what the design does not move.
+    /// `Zᵀ XᵀX Z` in ascending order: the information of unit weights on one block's span.
+    fn counts(spec: ParameterBlockSpec, design: &Array2<f64>) -> Vec<f64> {
+        let span = unpenalized_directions(&[spec]).expect("span");
+        let predictors = design.dot(&span);
+        let (values, _) = predictors.t().dot(&predictors).eigh(faer::Side::Lower).expect("spectrum");
+        values.to_vec()
+    }
+
+    fn assert_counts(what: &str, actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len(), "{what}");
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual / expected - 1.0).abs() < 1e-9, "{what}: {actual} for {expected}");
+        }
+    }
+
+    /// Levels with 3, 7 and 40 rows count 3, 7 and 40 observations, coded as indicators or as an
+    /// intercept with two contrasts, and in any unit.
+    #[test]
+    fn a_level_counts_its_own_rows() {
+        let level = |row: usize| if row < 3 { 0 } else if row < 10 { 1 } else { 2 };
+        let is = |row: usize, column: usize| f64::from(u8::from(level(row) == column));
+        for unit in [1e-7, 1.0, 1e7] {
+            let indicators = Array2::from_shape_fn((50, 3), |(row, column)| unit * is(row, column));
+            let contrasts = Array2::from_shape_fn((50, 3), |(row, column)| match column {
+                2 => 1.0,
+                _ => unit * is(row, column),
+            });
+            for (coding, design) in [("indicators", indicators), ("contrasts", contrasts)] {
+                let counts = counts(spec_from_dense(coding, design.clone()), &design);
+                assert_counts(&format!("{coding}, unit {unit}"), &counts, &[3.0, 7.0, 40.0]);
+            }
+        }
+    }
+
+    /// A smooth's own line and constant: the penalized column is left out, the unit of the line
+    /// does not matter, and twice the data count twice.
     #[test]
     fn the_span_counts_observations_in_any_unit() {
-        let rows = 50;
-        let x = |row: usize| row as f64 / rows as f64 - 0.4;
-        for unit in [1e-9, 1.0, 1e7] {
-            let smooth = Array2::from_shape_fn((rows, 3), |(row, column)| match column {
+        let x = |row: usize| row as f64 / 50.0 - 0.4;
+        let of = |rows: usize, unit: f64| {
+            let design = Array2::from_shape_fn((rows, 3), |(row, column)| match column {
                 0 => 1.0,
-                1 => unit * x(row),
-                _ => (9.0 * x(row)).sin(),
+                1 => unit * x(row % 50),
+                _ => (9.0 * x(row % 50)).sin(),
             });
-            let bent = ParameterBlockSpec {
+            let spec = ParameterBlockSpec {
                 penalties: vec![PenaltyMatrix::Dense(Array2::from_diag(&array![0.0, 0.0, 3.0]))],
-                ..spec_from_dense("bent", smooth.clone())
+                ..spec_from_dense("bent", design.clone())
             };
-            let still = spec_from_dense(
-                "still",
-                Array2::from_shape_fn((rows, 2), |(row, column)| x(row) * column as f64),
-            );
-            let span = unpenalized_directions(&[bent, still]).expect("span");
-            assert_eq!(span.dim(), (5, 3));
-            let predictors = smooth.dot(&span.slice(s![..3, ..2]));
-            let gram = predictors.t().dot(&predictors) / rows as f64;
-            let error = (gram - Array2::<f64>::eye(2)).iter().fold(0.0_f64, |e, v| e.max(v.abs()));
-            assert!(error < 1e-10, "unit {unit}: {error}");
-            assert!(span.row(2).iter().chain(span.row(3)).all(|value| value.abs() < 1e-12));
+            counts(spec, &design)
+        };
+        let once = of(50, 1.0);
+        assert!(once.len() == 2 && once.iter().all(|&count| count > 1.0 && count <= 50.0));
+        for unit in [1e-7, 1e7] {
+            assert_counts("another unit", &of(50, unit), &once);
         }
+        let twice: Vec<f64> = once.iter().map(|count| 2.0 * count).collect();
+        assert_counts("twice the data", &of(100, 1.0), &twice);
+    }
+
+    /// Every block keeps its own rows of the basis, and a column of zeros has no direction.
+    #[test]
+    fn blocks_stand_beside_each_other() {
+        let first = spec_from_dense("first", array![[1.0], [1.0]]);
+        let still = spec_from_dense("still", array![[0.0, 2.0], [0.0, -2.0]]);
+        let span = unpenalized_directions(&[first, still]).expect("span");
+        assert_eq!(span.dim(), (3, 2));
+        let expected = array![[1.0, 0.0], [0.0, 0.0], [0.0, 0.5]];
+        assert!((span.mapv(f64::abs) - expected).iter().all(|value| value.abs() < 1e-12));
     }
 }
