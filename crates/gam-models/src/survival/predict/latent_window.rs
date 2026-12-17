@@ -296,7 +296,8 @@ impl LatentWindows {
         (0..eta.len())
             .into_par_iter()
             .map(|row| {
-                self.survival(stack, row, [eta[row], q_entry[row], q_exit[row]], self.sigma)
+                let q_entry = stack.latent_entry_log_mass(row, q_entry[row]);
+                self.survival(stack, row, [eta[row], q_entry, q_exit[row]], self.sigma)
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Array1::from)
@@ -348,6 +349,7 @@ impl LatentWindows {
                 },
                 &|(indices, sigma): &([Array2<f64>; 3], Array1<f64>), node, row, values| {
                     let [eta, q_entry, q_exit] = indices.each_ref().map(|index| index[[row, node]]);
+                    let q_entry = stack.latent_entry_log_mass(start + row, q_entry);
                     // A fit on no constraint has a normal law, whose far tail lets the cumulative
                     // hazard fall: such a window holds no event.
                     values[0] = self

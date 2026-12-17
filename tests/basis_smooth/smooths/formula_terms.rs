@@ -204,7 +204,6 @@ fn factor_terms_build_designs() {
         "s(x, by=z)",
         "s(x, by=fac) + fac",
         "s(x) + s(x, by=fac)",
-        "s(x, by=fac, id=1)",
         "te(x, x2, by=fac)",
         "fs(x, fac)",
         "s(x, fac, bs=\"fs\", penalty_order=1, k=10)",

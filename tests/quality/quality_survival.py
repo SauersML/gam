@@ -211,7 +211,8 @@ def test_recovers_varying_scale(quality: Quality) -> None:
     options = {"survival_likelihood": "location-scale", "noise_formula": "s(x)", "config": {"survival_distribution": "gaussian"}}
     gam = [rmse(curves(fit(s, "Surv(t, event) ~ s(x)", **options), grid, TIMES), truth) for s in splits]
     body = r_times(TIMES) + """
-  gen.cens(LOGNO, type = "right", envir = environment())
+  # gen.cens() writes into its caller's frame, predict() looks the family up from outside this function
+  evalq(gen.cens(LOGNO, type = "right"), globalenv())
   m <- gamlss(Surv(t, event) ~ pb(x), sigma.formula = ~ pb(x), family = LOGNOrc, data = train,
               control = gamlss.control(trace = FALSE, n.cyc = 200))
   mu <- predict(m, what = "mu", newdata = test, data = train, type = "response")
