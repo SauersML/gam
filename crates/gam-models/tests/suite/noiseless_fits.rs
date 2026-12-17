@@ -170,3 +170,75 @@ fn a_curve_against_its_fixed_ends_does_not_grow_the_basis_for_ever() {
     let half = relative_error(&half, &headers, &rows).expect("a fit of half the size");
     assert!(error <= 1.0e-3 && half > 1.0e-3, "{columns} columns miss {error:e}, half {half:e}");
 }
+
+/// The criterion of a learned length scale is at most `resolved` above the best one of a row of
+/// given lengths, or the reason why it is not.
+fn learned_against_given(
+    smooth: &str,
+    headers: &[&str],
+    rows: &[Vec<f64>],
+    resolved: f64,
+) -> Result<(), String> {
+    let criterion = |formula: &str| {
+        let (result, _) = fit_of(formula, headers, rows)?;
+        Ok::<f64, String>(result.fit.reml_score().expect("a criterion"))
+    };
+    let mut best = (f64::INFINITY, 0.0);
+    for power in -2..=5 {
+        let length = 2.0_f64.powi(power);
+        let value = criterion(&format!("y ~ matern({smooth}, length_scale={length})"))?;
+        println!("matern({smooth}), {} rows, length {length}: {value}", rows.len());
+        if value < best.0 {
+            best = (value, length);
+        }
+    }
+    let learned = criterion(&format!("y ~ matern({smooth})"))?;
+    println!("matern({smooth}), {} rows, learned: {learned}", rows.len());
+    if learned <= best.0 + resolved {
+        return Ok(());
+    }
+    Err(format!("matern({smooth}): learned {learned}, but {} at the length {}", best.0, best.1))
+}
+
+/// Half a unit of the criterion is a likelihood ratio that no data tell apart.
+const NO_DATA_TELL: f64 = 0.5;
+
+/// A smooth surface is best fitted with a long kernel. The search began at a short one and kept the
+/// limits that the strengths had there, so it ended at a length near 3.5 whatever the data (#2668).
+#[test]
+fn a_learned_length_scale_of_a_surface_is_no_worse_than_a_given_one() {
+    let mut failures = Vec::new();
+    for (count, noise) in [(150_i32, 0.1), (150, 1.0e-3), (400, 0.1), (400, 1.0e-3)] {
+        let rows: Vec<Vec<f64>> = (0..count)
+            .map(|i| {
+                let step = |size: f64| (0.5 + size * f64::from(i)).fract();
+                let (x, z) = (step(0.754_877_666_246_693), step(0.569_840_290_998_053));
+                let (a, b) = (2.0 * x - 1.0, 2.0 * z - 1.0);
+                let truth = (2.0 * a).sin() + (1.5 * b).cos() + 0.5 * a * b;
+                vec![x, z, truth + noise * (f64::from(i * 7919 % 101) / 50.0 - 1.0)]
+            })
+            .collect();
+        if let Err(why) = learned_against_given("x, z", &["x", "z", "y"], &rows, NO_DATA_TELL) {
+            failures.push(format!("{count} rows, noise {noise}: {why}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same for a line.
+#[test]
+fn a_learned_length_scale_of_a_line_is_no_worse_than_a_given_one() {
+    let mut failures = Vec::new();
+    for noise in [1.0e-3, 1.0e-2, 1.0e-1] {
+        let rows: Vec<Vec<f64>> = (0..200)
+            .map(|i| {
+                let x = 2.0 * f64::from(i) / 199.0;
+                vec![x, 0.5 + 1.25 * x + noise * (f64::from(i * 7919 % 101) / 50.0 - 1.0)]
+            })
+            .collect();
+        if let Err(why) = learned_against_given("x", &["x", "y"], &rows, NO_DATA_TELL) {
+            failures.push(format!("noise {noise}: {why}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
