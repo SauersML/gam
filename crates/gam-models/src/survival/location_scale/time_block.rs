@@ -450,25 +450,16 @@ pub(crate) fn structural_time_coefficient_lower_bounds_with_monotone_time_wiggle
     Ok(lower_bounds)
 }
 
-/// Project `beta0` (or the origin when `beta0` is `None`) onto the feasible
-/// polytope `{x : A x >= b}`.
+/// The start nearest to `beta0` (or to the origin) that lies inside `{x : A x ≥ b}`.
 ///
-/// Rows are one-sided half-spaces. An equality `cᵀx = d` must therefore be
-/// supplied as the opposing pair `cᵀx >= d` and `-cᵀx >= -d`; a single
-/// zero-right-hand-side row such as `cᵀx >= 0` remains a genuine inequality, so
-/// projecting an already-feasible seed against that row is intentionally a
-/// no-op.
+/// Every row keeps a small margin, so that a solve from this start begins with an empty active
+/// set and clears the feasibility gate of the solver. An equality `cᵀx = d` is the opposing pair
+/// `cᵀx ≥ d`, `−cᵀx ≥ −d`; such a pair stays tight. The derivative guard has one row per
+/// observation, and rows of tied times are nearly parallel, which the solver's own rank
+/// reduction handles (#1108).
 ///
-/// The geometry only makes sense when every operand lives in the same
-/// `dim`-dimensional space, so the function validates its three independent
-/// dimensions up front rather than letting an ndarray broadcast mismatch
-/// `unwrap()` into a process-wide panic (see issue #374: a stale, lower-
-/// dimensional warm-start hint reached this projection with `beta0.len() !=
-/// dim` and the `&beta + &corrections.row(i)` add panicked with
-/// `IncompatibleShape`). A length mismatch is a caller contract violation,
-/// so it is surfaced as a structured `Result::Err` that the marginal-slope /
-/// location-scale pipelines turn into a clean `GamfitError` instead of a panic
-/// crossing the Rust/Python boundary.
+/// A `beta0` of another length is refused: it once reached the arithmetic below and ended the
+/// process (#374).
 pub fn project_onto_linear_constraints(
     dim: usize,
     constraints: &LinearInequalityConstraints,
@@ -500,86 +491,16 @@ pub fn project_onto_linear_constraints(
         return Ok(beta0_vec);
     }
 
-    // EXACT projection of the seed onto the feasible polytope `{β : Aβ ≥ b}`.
-    //
-    // The monotone time-derivative guard emits ONE constraint row per
-    // observation, so a survival fit on a discrete / tied inspection grid (the
-    // interval-censored `SurvInterval(L, R, event)` path) hands this O(n)
-    // heavily near-parallel rows — and they are NOT bit-identical (per-row
-    // offsets / covariate-dependent derivative designs make tied-time rows
-    // distinct but nearly collinear). Dykstra alternating projection over such
-    // a system converges only LINEARLY and, at any finite sweep cap, stalls far
-    // above tolerance (5e-3..2e-2 at 100 sweeps); the previous implementation
-    // then SILENTLY returned that infeasible point, which the downstream
-    // active-set QP entry gate (`check_linear_feasibility`, `tol = 1e-8`)
-    // rejected as an "infeasible iterate" — aborting the whole interval
-    // warm start (#1108).
-    //
-    // The active-set QP solves the projection `min ½‖β − β0‖²  s.t.  Aβ ≥ b`
-    // EXACTLY in a single solve, rank-reducing the dependent guard rows
-    // internally (pivoted QR + Bland anti-cycling), so it does not stall on
-    // redundancy. Take the STRICTLY-INTERIOR projection first: it returns the
-    // nearest point whose every row clears the `1e-6` scaled interior margin,
-    // so the seed clears the downstream raw `1e-8` gate with ~100× room. If the
-    // margin-shifted system has empty interior, fall back to the exact boundary
-    // projection (`H = I`). If BOTH exact solves refuse, the constraint system
-    // has no certified feasible point and we return a HARD ERROR with the
-    // residual — never a silently-accepted infeasible seed.
-    let n_rows = constraints.a.nrows();
-    // Accept a candidate projection iff it clears the downstream feasibility
-    // gate (`check_linear_feasibility`, raw absolute `1e-8`) — the exact
-    // contract the consumer enforces. The strict-interior projection clears it
-    // by orders of magnitude; the boundary projection sits at the gate, so we
-    // accept it only when it genuinely lands inside.
-    const DOWNSTREAM_FEASIBILITY_GATE_TOL: f64 = MONOTONE_CONE_FEASIBILITY_GATE_TOL;
-    let worst_raw_violation = |b: &Array1<f64>| -> (f64, usize) {
-        let mut worst = 0.0_f64;
-        let mut worst_row = 0usize;
-        for i in 0..n_rows {
-            let slack = constraints.a.row(i).dot(b) - constraints.b[i];
-            let viol = (-slack).max(0.0);
-            if viol > worst {
-                worst = viol;
-                worst_row = i;
+    gam_solve::active_set::project_point_strictly_into_feasible_cone(&beta0_vec, constraints)
+        .ok_or_else(|| {
+            SurvivalLocationScaleError::ConstraintViolation {
+                reason: format!(
+                    "no start lies inside the {} monotonicity constraints of the time block",
+                    constraints.a.nrows()
+                ),
             }
-        }
-        (worst, worst_row)
-    };
-
-    if let Some(interior) =
-        gam_solve::active_set::project_point_strictly_into_feasible_cone(&beta0_vec, constraints)
-        && worst_raw_violation(&interior).0 <= DOWNSTREAM_FEASIBILITY_GATE_TOL
-    {
-        return Ok(interior);
-    }
-    let identity = Array2::<f64>::eye(dim);
-    let boundary_refusal = match gam_solve::active_set::solve_quadratic_with_linear_constraints(
-        &identity,
-        &beta0_vec,
-        &beta0_vec,
-        constraints,
-        None,
-    ) {
-        Ok((boundary, _active)) => {
-            let (worst, worst_row) = worst_raw_violation(&boundary);
-            if worst <= DOWNSTREAM_FEASIBILITY_GATE_TOL {
-                return Ok(boundary);
-            }
-            format!("its solution violates row {worst_row} by {worst:.3e}")
-        }
-        Err(error) => format!("it refused: {error}"),
-    };
-    Err(SurvivalLocationScaleError::ConstraintViolation {
-        reason: format!(
-            "project_onto_linear_constraints could not certify a feasible projection of the \
-             seed onto the monotone time-derivative cone ({n_rows} guard rows): the \
-             strict-interior projection found no interior point clearing the downstream gate \
-             tol={DOWNSTREAM_FEASIBILITY_GATE_TOL:.1e}, and the exact boundary projection \
-             {boundary_refusal}. This is a genuine feasibility failure of the constraint \
-             system, surfaced rather than silently returning an infeasible seed."
-        ),
-    }
-    .into())
+            .into()
+        })
 }
 
 /// The ONE round-off allowance every post-update feasibility check in this

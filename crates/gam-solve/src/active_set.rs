@@ -847,7 +847,6 @@ pub fn project_point_strictly_into_feasible_cone(
     point: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Option<Array1<f64>> {
-    const ANTIPARALLEL_COS_TOL: f64 = -1.0 + 1e-9;
     let p = point.len();
     let m = constraints.a.nrows();
     if constraints.a.ncols() != p || m == 0 || constraints.b.len() != m {
@@ -858,18 +857,11 @@ pub fn project_point_strictly_into_feasible_cone(
     // keeps the shifted slab non-empty. A clamped boundary condition is such a pair
     // of zero width, `{rᵀβ ≥ t, −rᵀβ ≥ −t}`: it keeps no margin and stays tight.
     let mut margin = vec![ACTIVE_SET_INTERIOR_SEED_MARGIN; m];
-    for i in 0..m {
-        for j in (i + 1)..m {
-            let scale = norms[i] * norms[j];
-            if scale > 0.0
-                && constraints.a.row(i).dot(&constraints.a.row(j)) <= ANTIPARALLEL_COS_TOL * scale
-            {
-                let width = -constraints.b[j] / norms[j] - constraints.b[i] / norms[i];
-                let cap = (width / 3.0).max(0.0);
-                margin[i] = margin[i].min(cap);
-                margin[j] = margin[j].min(cap);
-            }
-        }
+    for (i, j) in antiparallel_rows(&constraints.a, &norms) {
+        let width = -constraints.b[j] / norms[j] - constraints.b[i] / norms[i];
+        let cap = (width / 3.0).max(0.0);
+        margin[i] = margin[i].min(cap);
+        margin[j] = margin[j].min(cap);
     }
     let shifted = Array1::from_shape_fn(m, |i| constraints.b[i] + margin[i] * norms[i]);
     let interior = LinearInequalityConstraints::new(constraints.a.clone(), shifted).ok()?;
@@ -894,6 +886,46 @@ pub fn project_point_strictly_into_feasible_cone(
 /// Euclidean norm of every row.
 fn row_norms(rows: &Array2<f64>) -> Vec<f64> {
     rows.rows().into_iter().map(|row| row.dot(&row).sqrt()).collect()
+}
+
+/// Every pair `(i, j)`, `i < j`, of rows that point in opposite directions.
+///
+/// Unit rows `u`, `w` with `uᵀw ≤ −1 + τ` have `‖u + w‖ ≤ √(2τ)`, so along any unit axis their
+/// positions cancel to within that. The rows are sorted by their position along their mean
+/// direction and only those at the opposite position are compared. A cone with one row per
+/// observation has all its rows on one side of that axis, and then none are.
+fn antiparallel_rows(rows: &Array2<f64>, norms: &[f64]) -> Vec<(usize, usize)> {
+    const COS_TOL: f64 = 1e-9;
+    let mut axis = Array1::<f64>::zeros(rows.ncols());
+    for (row, &norm) in rows.rows().into_iter().zip(norms) {
+        if norm > 0.0 {
+            axis.scaled_add(norm.recip(), &row);
+        }
+    }
+    let length = axis.dot(&axis).sqrt();
+    if length > 0.0 {
+        axis /= length;
+    }
+    let mut along: Vec<(f64, usize)> = (0..norms.len())
+        .filter(|&i| norms[i] > 0.0)
+        .map(|i| (rows.row(i).dot(&axis) / norms[i], i))
+        .collect();
+    along.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Twice the bound leaves room for the rounding of the positions.
+    let reach = 2.0 * (2.0 * COS_TOL).sqrt();
+    let mut pairs = Vec::new();
+    for &(position, i) in &along {
+        let first = along.partition_point(|&(other, _)| other < -position - reach);
+        for &(other, j) in &along[first..] {
+            if other > -position + reach {
+                break;
+            }
+            if i < j && rows.row(i).dot(&rows.row(j)) <= (COS_TOL - 1.0) * norms[i] * norms[j] {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
 }
 
 /// Per-row signed scaled slack: `(a_i·beta - b_i) / ‖a_i‖`. A degenerate row
@@ -3388,6 +3420,41 @@ mod tests {
             "boundary equality must be enforced, got β_0 = {:.3e}",
             seed[0]
         );
+    }
+
+    /// The sorted search finds the pairs a comparison of every two rows finds: exact and nearly
+    /// opposite ones at any scale, never a zero row, also where the mean direction is zero.
+    #[test]
+    fn opposite_rows_are_the_ones_a_comparison_of_every_pair_finds() {
+        let mut a = Array2::<f64>::zeros((60, 4));
+        for i in 0..60 {
+            for j in 0..4 {
+                a[[i, j]] = ((i * 7 + j * 13) as f64 * 0.731).sin();
+            }
+        }
+        for (copy, of, scale) in [(3, 11, -2.5), (40, 5, -1e-3), (41, 5, -7.0), (59, 0, -1.0)] {
+            let row = &a.row(of) * scale;
+            a.row_mut(copy).assign(&row);
+        }
+        a[[41, 2]] += 1e-6;
+        a.row_mut(20).fill(0.0);
+        let centred = ndarray::concatenate![ndarray::Axis(0), a, -&a];
+        for rows in [a, centred] {
+            let norms = super::row_norms(&rows);
+            let mut expected = Vec::new();
+            for i in 0..rows.nrows() {
+                for j in (i + 1)..rows.nrows() {
+                    let scale = norms[i] * norms[j];
+                    if scale > 0.0 && rows.row(i).dot(&rows.row(j)) <= (1e-9 - 1.0) * scale {
+                        expected.push((i, j));
+                    }
+                }
+            }
+            let mut found = super::antiparallel_rows(&rows, &norms);
+            found.sort_unstable();
+            assert!(expected.len() >= 4, "{expected:?}");
+            assert_eq!(found, expected);
+        }
     }
 
     /// A seed that already carries genuine (concave) curvature and clears the
