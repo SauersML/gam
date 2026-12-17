@@ -475,7 +475,7 @@ impl DenseSpectralOperator {
         else {
             return self;
         };
-        let inverse_trace: f64 = factor.inverse_root.iter().map(|entry| entry * entry).sum();
+        let inverse_trace: f64 = factor.inverse_root.factor.iter().map(|entry| entry * entry).sum();
         self.softest_floor = Some((1.0 - cholesky_error) / inverse_trace)
             .filter(|floor| floor.is_finite() && *floor > 0.0);
         let (smoothing, smoothing_error) = if self.epsilon == 0.0 {
@@ -511,18 +511,6 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// Penalty `penalty`'s rows `U_k` of the root's left factor, or `None` unless this
-    /// operator was priced from a root that carried it at exactly `λ = scale`.
-    pub(crate) fn root_penalty_rows(
-        &self,
-        penalty: usize,
-        scale: f64,
-    ) -> Option<ndarray::ArrayView2<'_, f64>> {
-        let root = self.root.as_ref()?;
-        let (rows, lambda) = root.penalties.get(penalty)?.as_ref()?;
-        (*lambda == scale).then(|| root.left.slice(ndarray::s![rows.clone(), ..]))
-    }
-
     /// Penalty `penalty`'s per-mode terms of `tr(H⁻¹·λ S)` at `λ = scale`, read off
     /// the root's left singular vectors: `λ·v_jᵀ S v_j / σ_j = ‖U_k[:, j]‖²`.
     ///
@@ -532,7 +520,7 @@ impl DenseSpectralOperator {
     /// ρ₁ = 17.2 (lane probe job 1220428), with a penalty railed at λ = 2.95e7
     /// beside a mode at σ ≈ 3e-7.
     pub(crate) fn root_penalty_mode_terms(&self, penalty: usize, scale: f64) -> Option<Array1<f64>> {
-        Some(column_energies(self.root_penalty_rows(penalty, scale)?))
+        Some(column_energies(self.penalty_range(penalty, scale)?.rows()))
     }
 
     /// Per-mode terms `λ·g_jᵀSg_j = λ‖Rg_j‖²` of `tr(G_ε·λS)`, from the root's left singular
@@ -700,17 +688,8 @@ impl DenseSpectralOperator {
         penalty: usize,
         drift: &BlockRootDrift<'_>,
     ) -> f64 {
-        if let (Some(root), Some(rows)) = (&self.root, self.root_penalty_rows(penalty, drift.scale))
-        {
-            // `tr L − tr L² = tr L(I − L)` with `L = U_kᵀU_k`, and `I − L` is the Gram
-            // of every other row of `U`.
-            let own = &root.penalties[penalty].as_ref().expect("its rows were read").0;
-            return rows
-                .dot(&root.left.t())
-                .indexed_iter()
-                .filter(|((_, row), _)| !own.contains(row))
-                .map(|(_, value)| value * value)
-                .sum();
+        if let Some(range) = self.penalty_range(penalty, drift.scale) {
+            return range.curvature();
         }
         let mut a_tilde =
             gam_linalg::faer_ndarray::fast_ata(&Self::block_root_through(&self.eigenvectors, drift));
@@ -1005,9 +984,9 @@ impl DenseSpectralOperator {
                     rotated.push(r);
                 }
                 EigenbasisDrift::Root { penalty, root } => {
-                    let carried = penalty.and_then(|k| self.root_penalty_rows(k, root.scale));
+                    let carried = penalty.and_then(|k| self.penalty_range(k, root.scale));
                     let (b, scale) = match carried {
-                        Some(rows) => (rows.to_owned(), 1.0),
+                        Some(range) => (range.rows().to_owned(), 1.0),
                         None => (Self::block_root_through(w, &root), root.scale),
                     };
                     let first = root_rows.last().map_or(0, |&(_, end)| end);
@@ -1195,6 +1174,10 @@ impl HessianFactorization for DenseSpectralOperator {
 
     fn as_exact_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
         Some(self)
+    }
+
+    fn root_range(&self) -> Option<RootRange<'_>> {
+        self.root.as_ref().map(|root| (&root.left, root.penalties.as_slice()))
     }
 
     fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {

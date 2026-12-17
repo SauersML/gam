@@ -174,23 +174,20 @@ fn row_block(p: usize) -> usize {
 /// Each Householder QR of an `m × p` block moves column `j` by at most `γ_(mp)·‖b_j‖` (Higham,
 /// Theorem 19.4), and the tree of `weighted_row_root` applies one to a block of rows and one to
 /// `2p` rows on each level above. To first order `Δ log|H| = 2·tr(B⁺ΔB)`. Row `j` of `B⁺` has the
-/// length `(H⁻¹)_jj^½`, so that is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the columns' units.
-fn rows_logdet_error(data: &DataRoot, singular: &Array1<f64>, vectors_t: &Array2<f64>) -> f64 {
-    let p = data.column_norms.len();
+/// length `(H⁻¹)_jj^½`, given as `spread`, so that is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the
+/// columns' units.
+pub(crate) fn rows_logdet_error(
+    column_norms: &Array1<f64>,
+    source_rows: usize,
+    spread: &Array1<f64>,
+) -> f64 {
+    let p = column_norms.len();
     let block = row_block(p);
-    let levels = data.source_rows.div_ceil(block).next_power_of_two().ilog2() as usize;
+    let levels = source_rows.div_ceil(block).next_power_of_two().ilog2() as usize;
     let growth = gam_math::roundoff::accumulation_growth(
-        data.source_rows.min(block).max(1) * p + levels * 2 * p * p,
+        source_rows.min(block).max(1) * p + levels * 2 * p * p,
     );
-    let reach: f64 = vectors_t
-        .columns()
-        .into_iter()
-        .zip(&data.column_norms)
-        .map(|(v, norm)| {
-            norm * v.iter().zip(singular).map(|(v, sigma)| (v / sigma).powi(2)).sum::<f64>().sqrt()
-        })
-        .sum();
-    2.0 * growth * reach
+    2.0 * growth * column_norms.dot(spread)
 }
 
 /// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
@@ -551,7 +548,10 @@ fn root_scale_hessian_operator_inner(
     //    `√λ_k·‖R_k‖/σ_j`, and by the square of that through the block `R_kᵀR_k`.
     let vectors_t =
         vectors_t.ok_or_else(|| "root SVD omitted requested right vectors".to_string())?;
-    let rows_error = rows_logdet_error(&data_root, &singular, &vectors_t);
+    let spread = vectors_t.map_axis(ndarray::Axis(0), |v| {
+        v.iter().zip(&singular).map(|(v, sigma)| (v / sigma).powi(2)).sum::<f64>().sqrt()
+    });
+    let rows_error = rows_logdet_error(&data_root.column_norms, data_root.source_rows, &spread);
     Ok(DenseSpectralOperator::from_eigenpairs(
         h_assembled,
         singular.mapv(|sigma| sigma * sigma),

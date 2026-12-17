@@ -33,6 +33,62 @@ impl BlockRootDrift<'_> {
     }
 }
 
+/// `F` with `H₊⁻¹ = F·Fᵀ`, and the products with it that are kept. Every trace goes through it, as
+/// `tr(H₊⁻¹A) = tr(FᵀAF)`, so that neither `H⁻¹` nor a drift is formed.
+pub struct InverseRoot {
+    pub(crate) factor: Array2<f64>,
+    pub(crate) products: ProjectedFactorCache,
+}
+
+impl InverseRoot {
+    pub(crate) fn new(factor: Array2<f64>) -> Self {
+        Self { factor, products: ProjectedFactorCache::default() }
+    }
+
+    /// `FᵀAF`.
+    pub(crate) fn projected(&self, matrix: &Array2<f64>) -> Array2<f64> {
+        let image = gam_linalg::faer_ndarray::fast_ab(matrix, &self.factor);
+        gam_linalg::faer_ndarray::fast_atb(&self.factor, &image)
+    }
+
+    pub(crate) fn trace(&self, matrix: &Array2<f64>) -> f64 {
+        let image = gam_linalg::faer_ndarray::fast_ab(matrix, &self.factor);
+        self.factor.iter().zip(&image).map(|(left, right)| left * right).sum()
+    }
+}
+
+/// An orthonormal basis of the range of a root `B` with `H = BᵀB`, a row for each row of `B`, and
+/// each penalty's rows there with its strength.
+pub type RootRange<'a> = (&'a Array2<f64>, &'a [Option<(std::ops::Range<usize>, f64)>]);
+
+/// A penalty's rows `Q_k` of an orthonormal basis of the range of a root `B` with `H = BᵀB`, whose
+/// rows hold `√λ·R_k`: `λ·tr(H₊⁻¹S_k) = ‖Q_k‖²`.
+pub struct PenaltyRange<'a> {
+    /// A row for each row of `B`.
+    pub(crate) basis: &'a Array2<f64>,
+    pub(crate) own: std::ops::Range<usize>,
+}
+
+impl PenaltyRange<'_> {
+    pub(crate) fn rows(&self) -> ArrayView2<'_, f64> {
+        self.basis.slice(ndarray::s![self.own.clone(), ..])
+    }
+
+    pub(crate) fn trace(&self) -> f64 {
+        self.rows().iter().map(|value| value * value).sum()
+    }
+
+    /// `tr L − tr L²` with `L = Q_kᵀQ_k`, the second derivative of `log|H|₊` in `log λ`. The Gram of
+    /// all other rows is `I − L`, so it is a sum of squares, which neither cancels nor changes sign.
+    pub(crate) fn curvature(&self) -> f64 {
+        gam_linalg::faer_ndarray::fast_abt(&self.rows(), self.basis)
+            .indexed_iter()
+            .filter(|((_, row), _)| !self.own.contains(row))
+            .map(|(_, value)| value * value)
+            .sum()
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  Core traits
 // ═══════════════════════════════════════════════════════════════════════════
@@ -45,6 +101,7 @@ impl BlockRootDrift<'_> {
 /// Implementors:
 /// - `DenseSpectralOperator`: eigendecomposition of dense H
 /// - `DenseCholeskyOperator`: exact LLT of dense positive-definite H
+/// - `PenalizedRoot`: the orthogonal factorization a Gaussian fit was solved with
 /// - `SparseCholeskyOperator`: sparse LLT of positive-definite H
 /// - `FaceModeResponse`: the mode response on an active constraint face
 pub trait HessianFactorization: Send + Sync {
@@ -64,11 +121,38 @@ pub trait HessianFactorization: Send + Sync {
         None
     }
 
+    /// `F` with `H₊⁻¹ = F·Fᵀ`, where this backend prices `log|H|₊` itself and holds it. The traces
+    /// below then go through it.
+    fn inverse_root(&self) -> Option<&InverseRoot> {
+        None
+    }
+
     /// `F` with `G = F·Fᵀ` for the kernel `G` of `∂log|H| = tr(G·∂H)`, and the products with it that
     /// are kept. A row kernel that is given `F` answers every pair's trace in one pass over the rows.
     fn trace_factor(&self) -> Option<(&Array2<f64>, &ProjectedFactorCache)> {
+        if let Some(root) = self.inverse_root() {
+            return Some((&root.factor, &root.products));
+        }
         self.as_exact_dense_spectral()
             .map(|spectral| (spectral.logdet_gradient_factor(), &spectral.projected_factor_cache))
+    }
+
+    /// The orthonormal factor of the root of `H`, where this backend factored one.
+    fn root_range(&self) -> Option<RootRange<'_>> {
+        None
+    }
+
+    /// Penalty `penalty`'s rows of [`Self::root_range`], or `None` without one that holds the
+    /// penalty at the strength `scale`.
+    fn penalty_range(&self, penalty: usize, scale: f64) -> Option<PenaltyRange<'_>> {
+        let (basis, penalties) = self.root_range()?;
+        let (own, lambda) = penalties.get(penalty)?.as_ref()?;
+        (*lambda == scale).then(|| PenaltyRange { basis, own: own.clone() })
+    }
+
+    /// An orthonormal basis of the directions that [`Self::inverse_root`] leaves out.
+    fn left_out(&self) -> Option<&Array2<f64>> {
+        None
     }
 
     /// The orthonormal basis and the eigenvalues this backend's `solve` divides by on it
@@ -100,6 +184,9 @@ pub trait HessianFactorization: Send + Sync {
     /// Default implementation materializes `B` densely. Backends with
     /// native operator traces (notably sparse Cholesky) should override it.
     fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
+        if let Some(root) = self.inverse_root() {
+            return op.trace_projected_factor_cached(&root.factor, &root.products);
+        }
         if op.is_implicit() {
             log::debug!(
                 "trace_hinv_operator: materializing implicit HyperOperator — \
@@ -122,6 +209,13 @@ pub trait HessianFactorization: Send + Sync {
     /// both solved column stacks exactly and contracts them as
     /// `tr((H⁻¹A)(H⁻¹B))`.
     fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
+        if let Some(root) = self.inverse_root() {
+            let left = root.projected(a);
+            if std::ptr::eq(a, b) {
+                return dense::trace_product(&left, &left);
+            }
+            return dense::trace_product(&left, &root.projected(b));
+        }
         let solved_a = self.solve_multi(a);
         if std::ptr::eq(a, b) {
             return dense::trace_product(&solved_a, &solved_a);
@@ -140,6 +234,10 @@ pub trait HessianFactorization: Send + Sync {
         matrix: &Array2<f64>,
         op: &dyn HyperOperator,
     ) -> f64 {
+        if let Some(root) = self.inverse_root() {
+            let right = op.projected_matrix(&root.factor);
+            return dense::trace_product(&root.projected(matrix), &right);
+        }
         if op.is_implicit() {
             log::debug!(
                 "trace_hinv_matrix_operator_cross: materializing implicit HyperOperator — \
@@ -158,6 +256,13 @@ pub trait HessianFactorization: Send + Sync {
         left: &dyn HyperOperator,
         right: &dyn HyperOperator,
     ) -> f64 {
+        if let Some(root) = self.inverse_root() {
+            let projected = left.projected_matrix(&root.factor);
+            if std::ptr::addr_eq(left, right) {
+                return dense::trace_product(&projected, &projected);
+            }
+            return dense::trace_product(&projected, &right.projected_matrix(&root.factor));
+        }
         if left.is_implicit() || right.is_implicit() {
             log::debug!(
                 "trace_hinv_operator_cross: materializing implicit HyperOperator(s) — \
@@ -227,6 +332,9 @@ pub trait HessianFactorization: Send + Sync {
     /// Default implementation materializes `B` densely. For Cholesky-based
     /// backends this equals `trace_hinv_operator`.
     fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
+        if self.inverse_root().is_some() {
+            return self.trace_hinv_operator(op);
+        }
         if op.is_implicit() {
             log::debug!(
                 "trace_logdet_operator: materializing implicit HyperOperator — \
@@ -259,6 +367,10 @@ pub trait HessianFactorization: Send + Sync {
         start: usize,
         end: usize,
     ) -> f64 {
+        if let Some(inverse) = self.inverse_root() {
+            let image = root.dot(&inverse.factor.slice(ndarray::s![start..end, ..]));
+            return image.iter().map(|value| value * value).sum();
+        }
         let block = root.t().dot(&root);
         self.trace_logdet_block_local(&block, 1.0, start, end)
     }
@@ -277,6 +389,12 @@ pub trait HessianFactorization: Send + Sync {
         start: usize,
         end: usize,
     ) -> f64 {
+        if let Some(inverse) = self.inverse_root() {
+            assert_eq!(block.dim(), (end - start, end - start));
+            let factor = inverse.factor.slice(ndarray::s![start..end, ..]);
+            let image = gam_linalg::faer_ndarray::fast_ab(block, &factor);
+            return scale * factor.iter().zip(&image).map(|(left, right)| left * right).sum::<f64>();
+        }
         let p = self.dim();
         let mut full = Array2::<f64>::zeros((p, p));
         let bs = end - start;

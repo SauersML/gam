@@ -1,10 +1,12 @@
 use crate::estimate::EstimationError;
+use crate::estimate::reml::penalized_root::{PenalizedFit, PenalizedRoot};
 use gam_linalg::faer_ndarray::{FaerSymmetricFactor, array2_to_matmut};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_linalg::sparse_exact::{SparseExactFactor, solve_sparse_spdmulti};
 use gam_problem::Coefficients;
 use ndarray::Array2;
+use std::sync::Arc;
 
 use super::PirlsPenalty;
 
@@ -17,6 +19,8 @@ pub(crate) struct StablePLSResult {
     pub penalized_hessian: SymmetricMatrix,
     /// Effective degrees of freedom
     pub edf: f64,
+    /// The factorization of a dense solve and what the fit reads off it.
+    pub root: Option<(Arc<PenalizedRoot>, PenalizedFit)>,
 }
 
 /// EDF from the factorization of a dense penalized Hessian.

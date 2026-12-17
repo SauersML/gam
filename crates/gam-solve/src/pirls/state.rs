@@ -1,5 +1,6 @@
 use crate::active_set::ConstraintKktDiagnostics;
 use crate::estimate::EstimationError;
+use crate::estimate::reml::penalized_root::PenalizedRoot;
 use gam_linalg::matrix::{DesignMatrix, ReparamOperator, SignedWeightsView, SymmetricMatrix};
 use gam_problem::LinearInequalityConstraints;
 use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor};
@@ -533,6 +534,9 @@ pub struct PirlsResult {
     /// Mirrors `WorkingModelPirlsResult::min_penalized_deviance`; reported in
     /// inner-solve diagnostics.
     pub min_penalized_deviance: f64,
+    /// The factorization a dense Gaussian fit without constraints was solved with, on which the
+    /// outer criterion is priced.
+    pub(crate) penalized_root: Option<Arc<PenalizedRoot>>,
 }
 
 impl PirlsResult {
@@ -640,6 +644,7 @@ impl PirlsResult {
             coordinate_frame: self.coordinate_frame,
             cache_compacted: true,
             min_penalized_deviance: self.min_penalized_deviance,
+            penalized_root: self.penalized_root.clone(),
         }
     }
 
@@ -736,6 +741,7 @@ impl PirlsResult {
             coordinate_frame: self.coordinate_frame,
             cache_compacted: false,
             min_penalized_deviance: self.min_penalized_deviance,
+            penalized_root: self.penalized_root.clone(),
         })
     }
 }

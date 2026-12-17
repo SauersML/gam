@@ -807,8 +807,7 @@ pub(crate) struct DenseCholeskyOperator {
     /// Upper-triangular `F = L⁻ᵀ`, where `H = L Lᵀ`, so
     /// `H⁻¹ = F Fᵀ`. Operator traces use exact projected contractions through
     /// this factor instead of materializing each Hessian drift.
-    pub(crate) inverse_root: Array2<f64>,
-    projected_factor_cache: ProjectedFactorCache,
+    pub(crate) inverse_root: InverseRoot,
 }
 
 impl DenseCholeskyOperator {
@@ -832,18 +831,6 @@ impl DenseCholeskyOperator {
             target /= lower[[row, row]];
         }
         lower_inverse.t().as_standard_layout().into_owned()
-    }
-
-    /// `Fᵀ A F = L⁻¹ A L⁻ᵀ`.
-    #[inline]
-    pub(crate) fn projected_dense(&self, matrix: &Array2<f64>) -> Array2<f64> {
-        let matrix_factor = gam_linalg::faer_ndarray::fast_ab(matrix, &self.inverse_root);
-        gam_linalg::faer_ndarray::fast_atb(&self.inverse_root, &matrix_factor)
-    }
-
-    #[inline]
-    fn projected_cross(left: &Array2<f64>, right: &Array2<f64>) -> f64 {
-        dense::trace_product(left, right)
     }
 
     /// Factorize `h` via LLT and cache the exact log-determinant, for
@@ -900,14 +887,13 @@ impl DenseCholeskyOperator {
             .map_err(|e| format!("DenseCholeskyOperator LLT failed: {e}"))?;
         let diag = chol.diag();
         let cached_logdet = 2.0 * diag.iter().map(|&d| d.ln()).sum::<f64>();
-        let inverse_root = Self::inverse_transpose_root(&chol.lower_triangular());
+        let inverse_root = InverseRoot::new(Self::inverse_transpose_root(&chol.lower_triangular()));
         Ok(Self {
             chol,
             cached_logdet,
             n_dim: n,
             matrix,
             inverse_root,
-            projected_factor_cache: ProjectedFactorCache::default(),
         })
     }
 }
@@ -929,7 +915,7 @@ impl HessianFactorization for DenseCholeskyOperator {
     /// penalty carries in a row that should be zero is part of the matrix that was factored.
     fn inverted_span(&self) -> Option<InvertedSpan> {
         use gam_linalg::faer_ndarray::FaerSvd;
-        let (basis, singular, _) = self.inverse_root.svd(true, false).ok()?;
+        let (basis, singular, _) = self.inverse_root.factor.svd(true, false).ok()?;
         let eigenvalues: Vec<f64> = singular.iter().map(|s| (s * s).recip()).collect();
         let softest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
         Some(InvertedSpan {
@@ -944,24 +930,11 @@ impl HessianFactorization for DenseCholeskyOperator {
     }
 
     fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        let a_factor = gam_linalg::faer_ndarray::fast_ab(a, &self.inverse_root);
-        self.inverse_root
-            .iter()
-            .zip(a_factor.iter())
-            .map(|(&factor, &a_factor)| factor * a_factor)
-            .sum()
+        self.inverse_root.trace(a)
     }
 
-    fn trace_factor(&self) -> Option<(&Array2<f64>, &ProjectedFactorCache)> {
-        Some((&self.inverse_root, &self.projected_factor_cache))
-    }
-
-    fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        op.trace_projected_factor_cached(&self.inverse_root, &self.projected_factor_cache)
-    }
-
-    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        self.trace_hinv_operator(op)
+    fn inverse_root(&self) -> Option<&InverseRoot> {
+        Some(&self.inverse_root)
     }
 
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
@@ -970,67 +943,6 @@ impl HessianFactorization for DenseCholeskyOperator {
 
     fn solve_multi(&self, rhs: &Array2<f64>) -> Array2<f64> {
         self.chol.solve_mat(rhs)
-    }
-
-    fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        let projected_a = self.projected_dense(a);
-        if std::ptr::eq(a, b) {
-            return Self::projected_cross(&projected_a, &projected_a);
-        }
-        let projected_b = self.projected_dense(b);
-        Self::projected_cross(&projected_a, &projected_b)
-    }
-
-    fn trace_hinv_matrix_operator_cross(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        let projected_matrix = self.projected_dense(matrix);
-        let projected_operator = op.projected_matrix(&self.inverse_root);
-        Self::projected_cross(&projected_matrix, &projected_operator)
-    }
-
-    fn trace_hinv_operator_cross(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        let projected_left = left.projected_matrix(&self.inverse_root);
-        if std::ptr::addr_eq(left, right) {
-            return Self::projected_cross(&projected_left, &projected_left);
-        }
-        let projected_right = right.projected_matrix(&self.inverse_root);
-        Self::projected_cross(&projected_left, &projected_right)
-    }
-
-    /// `tr(H⁻¹RᵀR) = ‖R·F_block‖_F²`, without squaring `R` (#2644).
-    fn trace_logdet_block_root(
-        &self,
-        root: ArrayView2<'_, f64>,
-        start: usize,
-        end: usize,
-    ) -> f64 {
-        let factor_block = self.inverse_root.slice(ndarray::s![start..end, ..]);
-        root.dot(&factor_block).iter().map(|&v| v * v).sum()
-    }
-
-    fn trace_logdet_block_local(
-        &self,
-        block: &Array2<f64>,
-        scale: f64,
-        start: usize,
-        end: usize,
-    ) -> f64 {
-        assert_eq!(block.dim(), (end - start, end - start));
-        let factor_block = self.inverse_root.slice(ndarray::s![start..end, ..]);
-        let block_factor = gam_linalg::faer_ndarray::fast_ab(block, &factor_block);
-        scale
-            * factor_block
-                .iter()
-                .zip(block_factor.iter())
-                .map(|(&factor, &block_factor)| factor * block_factor)
-                .sum::<f64>()
     }
 
     fn active_rank(&self) -> usize {
@@ -1052,17 +964,12 @@ impl HessianFactorization for DenseCholeskyOperator {
     /// `‖H̃⁻¹‖_F = ‖(D·L⁻ᵀ)(D·L⁻ᵀ)ᵀ‖_F ≤ ‖D·L⁻ᵀ‖_F²` from the inverse root in hand.
     fn logdet_forward_error(&self) -> Option<f64> {
         let p = self.n_dim;
-        if self.matrix.nrows() != p || self.inverse_root.nrows() != p {
-            return None;
-        }
-        let mut scaled_inverse_root = 0.0_f64;
-        for i in 0..p {
-            let scale = self.matrix[[i, i]].abs();
-            for j in 0..self.inverse_root.ncols() {
-                let entry = self.inverse_root[[i, j]];
-                scaled_inverse_root += scale * entry * entry;
-            }
-        }
+        let scaled_inverse_root: f64 = self
+            .inverse_root
+            .factor
+            .indexed_iter()
+            .map(|((row, _), entry)| self.matrix[[row, row]].abs() * entry * entry)
+            .sum();
         let bound =
             p as f64 * gam_linalg::roundoff::accumulation_growth(p + 1) * scaled_inverse_root;
         (bound.is_finite() && bound > 0.0).then_some(bound)
