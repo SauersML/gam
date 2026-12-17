@@ -268,6 +268,10 @@ pub struct InnerSolution<'dp> {
     /// for non-canonical links. Using expected Fisher H_Fisher = X'W_Fisher X + S
     /// would make this a PQL surrogate rather than the exact Laplace approximation.
     /// See response.md Section 3 for the mathematical justification.
+    ///
+    /// The exception is a family with a `CustomFamily::criterion_curvature_family` (gam#2748),
+    /// whose Hessian has a term that can cancel the curvature at the mode without widening the
+    /// likelihood. This operator leaves that term out and [`Self::mode_response_op`] has it.
     pub hessian_op: Arc<dyn HessianFactorization>,
 
     /// OPTIONAL distinct operator for the IFT mode response `v_k = ∂β̂/∂θ_k`.
@@ -279,7 +283,8 @@ pub struct InnerSolution<'dp> {
     ///
     /// The two part company when the criterion's `log|·|` is deliberately taken
     /// on a curvature surrogate rather than on the inner objective's true
-    /// Hessian. The Jeffreys/Firth path is the live case (#2612): the LAML
+    /// Hessian. A `CustomFamily::criterion_curvature_family` is one case (gam#2748). The
+    /// Jeffreys/Firth path is the other (#2612): the LAML
     /// logdet and its trace kernel share the divided-difference
     /// `M_DD = H + S_λ + H_Φ`, because folding the second-order completion into
     /// the scalar would need the completion's own β-drift (third directional

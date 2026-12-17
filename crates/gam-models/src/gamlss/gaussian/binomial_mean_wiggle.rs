@@ -240,7 +240,8 @@ impl CustomFamily for BinomialMeanWiggleFamily {
     /// and the warp, has the sign of the row's residual. It can cancel the first at the mode, but
     /// not in a neighbourhood of it: the loss keeps rising there, and a determinant of the sum
     /// falls without limit while the integral it stands for does not (gam#2748). The criterion
-    /// therefore reads the first part alone.
+    /// therefore reads the first part alone. That part is never negative for the log-concave
+    /// links (all but cauchit), and for cauchit it is what a fit with the link fixed at `q` has.
     fn criterion_curvature_family(&self) -> Option<Self> {
         Some(Self { straight: true, ..self.clone() })
     }
