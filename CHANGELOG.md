@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A learned length scale is refused where its search ended on a limit that is none.** The smoothing
+  strengths are searched between limits taken at the starting length. Where the best length lay far
+  from it, the search could end on such a limit with the criterion still falling, and was called
+  certified (#2668). Such a fit is now refused, and the message names the limit. Give the length
+  with `length_scale=` to fit it.
 - **Latent survival models no longer condition on surviving the first instant.** A row without
   delayed entry enters at time 0. The latent and latent-binary models read that as an entry at 1e-9
   and conditioned on surviving until then, which costs nothing at ordinary shapes but most of the
