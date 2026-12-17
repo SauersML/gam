@@ -135,9 +135,6 @@ impl ActiveFace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg::triangular::{
-        CholeskyGuard, cholesky_factor_in_place, cholesky_solve_matrix,
-    };
     use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
     use gam_terms::smooth::BlockwisePenalty;
     use ndarray::array;
@@ -155,11 +152,21 @@ mod tests {
             array![0.0],
         )
         .expect("one bound on one coefficient");
+        fit_columns(x, y, family, Some(bound))
+    }
+
+    /// The fit of `y` on the columns of `x`, the second under a ridge.
+    fn fit_columns(
+        x: &Array2<f64>,
+        y: &Array1<f64>,
+        family: LikelihoodSpec,
+        linear_constraints: Option<gam_problem::LinearInequalityConstraints>,
+    ) -> UnifiedFitResult {
         let options = FitOptions {
             max_iter: 200,
             tol: 1e-10,
             nullspace_dims: vec![0],
-            linear_constraints: Some(bound),
+            linear_constraints,
             ..FitOptions::default()
         };
         fit_gamwith_heuristic_log_lambdas(
@@ -172,7 +179,7 @@ mod tests {
             family,
             &options,
         )
-        .expect("a bounded fit")
+        .expect("a fit of a few columns")
     }
 
     /// The mode of a bounded fit. Its published coefficients are the posterior mean, which lies
@@ -270,10 +277,10 @@ mod tests {
         assert!((total / y.sum() - 1.0).abs() < 1e-6, "{total} against {}", y.sum());
     }
 
-    /// A slope that may not rise leaves the rise of a Gamma response in the residuals. It is
-    /// no noise, so the shape is that of the fit without the bound.
+    /// A slope that may not rise leaves the rise of a Gamma response in the residuals, and the
+    /// intervals of the fit have to allow for them. Its shape is that of the fit without the column.
     #[test]
-    fn a_binding_bound_leaves_the_gamma_shape_alone() {
+    fn a_binding_bound_leaves_its_misfit_in_the_gamma_shape() {
         let n = 400;
         let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
             0 => 1.0,
@@ -287,20 +294,62 @@ mod tests {
         let family =
             LikelihoodSpec::new(ResponseFamily::Gamma, InverseLink::Standard(StandardLink::Log));
         let slack = bounded_fit(&x, &y, family.clone(), 1.0);
-        let binding = bounded_fit(&x, &y, family, -1.0);
+        let binding = bounded_fit(&x, &y, family.clone(), -1.0);
+        let without = fit_columns(&x.slice(s![.., 0..2]).to_owned(), &y, family, None);
         assert!(slack.beta_flat()[2] > 1.0, "the bound is far from the fit");
         assert_eq!(mode(&binding)[2], 0.0, "the slope sits on its bound");
-        assert_eq!(binding.likelihood_scale, slack.likelihood_scale);
-        let gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape } =
-            binding.likelihood_scale
-        else {
-            panic!("an estimated shape, not {:?}", binding.likelihood_scale);
-        };
-        assert!((25.0..100.0).contains(&shape), "the noise has shape 50, not {shape}");
+        let [slack, binding, without] = [&slack, &binding, &without].map(|fit| {
+            let gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape } =
+                fit.likelihood_scale
+            else {
+                panic!("an estimated shape, not {:?}", fit.likelihood_scale);
+            };
+            shape
+        });
+        assert!((25.0..100.0).contains(&slack), "the noise has shape 50, not {slack}");
+        assert!(
+            (binding / without - 1.0).abs() < 1e-2,
+            "shape {binding} on the bound, {without} without the column"
+        );
+    }
+
+    /// A bound that no draw reaches changes no standard error, and one that the draws meet keeps
+    /// the average over the ridge's strength out of them.
+    #[test]
+    fn only_a_bound_within_reach_changes_the_correction() {
+        use crate::model_types::SmoothingCorrectionMethod;
+        let n = 40;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            1 => (5.0 * i as f64).cos(),
+            _ => (3.0 * i as f64).sin(),
+        });
+        let family = LikelihoodSpec::new(
+            ResponseFamily::Gaussian,
+            InverseLink::Standard(StandardLink::Identity),
+        );
+        for (slope, met) in [(1.5, false), (0.1, true), (-0.6, true)] {
+            let y = Array1::from_shape_fn(n, |i| {
+                1.0 + 0.1 * x[[i, 1]] + slope * x[[i, 2]] + 0.3 * (1.7 * (i * i) as f64).sin()
+            });
+            let bounded = bounded_fit(&x, &y, family.clone(), 1.0);
+            let averaged = matches!(
+                bounded.smoothing_correction_method(),
+                Some(SmoothingCorrectionMethod::AveragedOverStrengths { .. })
+            );
+            assert_eq!(averaged, !met, "slope {slope}");
+            if !met {
+                let free = fit_columns(&x, &y, family.clone(), None);
+                let errors = [&bounded, &free]
+                    .map(|fit| fit.beta_standard_errors_corrected().expect("corrected errors"));
+                let gap = &errors[0] / &errors[1] - 1.0;
+                assert!(gap.iter().all(|gap| gap.abs() < 1e-3), "{errors:?}");
+            }
+        }
     }
 
     /// `β₂ ≥ 0` binds, so the degrees of freedom are those of the ridge fit on the other
-    /// two columns, while `σ̂²` is that of the fit without the bound.
+    /// two columns, and so is `σ̂²`: what the bound keeps the fit from is in its residuals.
     #[test]
     fn a_binding_bound_spends_no_degree_of_freedom() {
         let n = 40;
@@ -323,15 +372,8 @@ mod tests {
         let (a, b, d) = (gram[[0, 0]], gram[[0, 1]], gram[[1, 1]] + fit.lambdas[0]);
         let inverse = array![[d, -b], [-b, a]] / (a * d - b * b);
         let expected_edf = inverse.dot(&gram).diag().sum();
-        let gram = x.t().dot(&x);
-        let mut precision = gram.clone();
-        precision[[1, 1]] += fit.lambdas[0];
-        let root = cholesky_factor_in_place(precision.view(), CholeskyGuard::FiniteStrict)
-            .expect("a definite precision");
-        let unbounded = cholesky_solve_matrix(&root, &Array2::eye(3));
-        let residual = &y - &x.dot(&unbounded.dot(&x.t().dot(&y)));
-        let unbounded_edf = unbounded.dot(&gram).diag().sum();
-        let expected_variance = residual.dot(&residual) / (n as f64 - unbounded_edf);
+        let residual = &y - &free.dot(&inverse.dot(&free.t().dot(&y)));
+        let expected_variance = residual.dot(&residual) / (n as f64 - expected_edf);
 
         let close = |got: f64, want: f64, what: &str| {
             assert!((got - want).abs() <= 1e-8 * want.abs(), "{what}: {got} against {want}");

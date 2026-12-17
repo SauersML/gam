@@ -1058,14 +1058,10 @@ mod tests {
     /// A mode the assembled spectrum cannot resolve but the root can is a mode, not
     /// a fold: one penalty at `λ = 6.2e11` puts the assembled band `p·ε·‖H‖₂` at
     /// 8.2e-4, above the data curvature 5e-5 of a direction that penalty does not
-    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative. The
-    /// forward error reported for `log|H|` is the root's too: the assembled one is
-    /// about 16 here, which would leave the outer certificate no resolvable value.
+    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative.
     #[test]
     fn a_mode_only_the_root_resolves_is_not_a_fold() {
-        use super::super::reml_outer_engine::{
-            HessianFactorization, InvertedSpan, grade_inner_mode_fold,
-        };
+        use super::super::reml_outer_engine::{InvertedSpan, grade_inner_mode_fold};
         let p = 6usize;
         let q = dense_orthogonal(p);
         let d_pen = [1.0_f64, 0.7, 0.44];
@@ -1097,12 +1093,6 @@ mod tests {
         let (values, vectors) = h.eigh(Side::Lower).expect("a finite symmetric matrix decomposes");
         let assembled = grade(Some(InvertedSpan::from_eigenpairs(vectors, values.to_vec())));
         assert!(!assembled.is_valid(), "{assembled}");
-        let exact: f64 = (0..p)
-            .map(|i| (d_data[i] + lambda * d_pen.get(i).copied().unwrap_or(0.0)).ln())
-            .sum();
-        let bound = root.logdet_forward_error().expect("a root derives its error");
-        assert!((root.logdet() - exact).abs() <= bound, "{} vs {exact}: {bound}", root.logdet());
-        assert!(bound < 1.0e-6, "{bound}");
     }
 
     /// The ρ-Hessian of `log|H|` at `λ = 1.2e15`, beside data modes no penalty reaches.

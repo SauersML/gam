@@ -23,6 +23,12 @@ def commands(workflows: list[str], tool: str) -> list[str]:
     return [line for line in lines if re.search(tool, line) and not line.startswith("#")]
 
 
+def named_files(workflows: list[str]) -> list[str]:
+    """The files that a run names, alone or by a pattern. Pytest reads them whatever they are called."""
+    text = " ".join(commands(workflows, "-m pytest "))
+    return re.findall(r"[\w./*-]+\.py\b", text.replace('"$GITHUB_WORKSPACE"/', ""))
+
+
 def unreached(workflows: list[str], tests: list[str]) -> list[str]:
     """The tests outside all files and folders that run, and the markers left out of every run."""
     named: set[str] = set()
@@ -56,7 +62,12 @@ def test_every_python_test_runs_by_itself(pytestconfig: Any) -> None:
     ]
     patterns = pytestconfig.getini("python_files")
     collected = [name for name in tests if any(fnmatch(Path(name).name, p) for p in patterns)]
-    hidden = [name for name in set(tests) - set(collected) if name.startswith("tests/")]
+    named = named_files(WORKFLOWS)
+    hidden = [
+        name
+        for name in sorted(set(tests) - set(collected))
+        if name.startswith("tests/") and not any(fnmatch(name, pattern) for pattern in named)
+    ]
     assert not hidden, f"pytest passes over files with these names: {hidden}"
     assert len(collected) > 100
     assert not unreached(WORKFLOWS, collected)
@@ -68,6 +79,17 @@ def test_a_lost_test_and_a_lost_marker_are_found() -> None:
     tests = ["tests/deep/test_a.py", "tools/test_b.py"]
     assert unreached([by_hand, daily], tests) == ["tools/test_b.py", "slow"]
     assert unreached([daily, daily.replace("not slow", "slow")], tests[:1]) == []
+
+
+def test_a_file_that_pytest_passes_over_needs_a_run_that_names_it() -> None:
+    daily = """on:
+  schedule:
+    run: python -m pytest \\
+      "$GITHUB_WORKSPACE"/tests/deep/deep_*.py
+"""
+    assert named_files([daily]) == ["tests/deep/deep_*.py"]
+    assert named_files([daily.replace("schedule", "workflow_dispatch")]) == []
+    assert named_files([daily.replace("deep/deep_*.py", "")]) == []
 
 
 def test_a_slow_rust_test_is_stopped_alone() -> None:

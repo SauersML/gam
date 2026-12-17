@@ -2423,7 +2423,6 @@ mod latent_saved_baseline_tests {
         let FitRequest::LatentSurvival(request) = materialized.request else {
             panic!("survival_likelihood=latent must materialize a latent survival request");
         };
-        let time_design_entry = request.spec.time_block.design_entry.clone();
         let time_design_exit = request.spec.time_block.design_exit.clone();
         // The fit selects its baseline together with ρ (#2714), so the request's
         // prepared offsets belong to the seed baseline. The in-memory side realizes
@@ -2481,13 +2480,13 @@ mod latent_saved_baseline_tests {
             .beta
             .clone();
         let eta = result.design.design.dot(&mean_beta) + &mean_offset;
-        let q_entry = time_design_entry.dot(&time_beta) + &fitted_offsets.offset_entry;
         let q_exit = time_design_exit.dot(&time_beta) + &fitted_offsets.offset_exit;
         let quadrature = gam_solve::quadrature::QuadratureContext::new();
         let in_memory_log_survival = Array1::from_shape_fn(n, |row| {
             crate::survival::latent::latent_window_log_survival(
                 &quadrature,
-                (q_entry[row], q_exit[row]),
+                // Every row enters at time zero.
+                (f64::NEG_INFINITY, q_exit[row]),
                 (unloaded_entry[row], unloaded_exit[row]),
                 eta[row],
                 sigma,

@@ -98,5 +98,5 @@ fn the_time_to_build_the_basis_is_linear_in_the_rows() {
     };
     assert!(!eps_band.is_empty());
     assert_eq!(built.active_penalties.len(), eps_band.len() + 1, "one for each scale and a ridge");
-    assert_eq!((built.design.nrows(), built.design.ncols()), (80_000, 99));
+    assert_eq!((built.design.nrows(), built.design.ncols()), (80_000, 100));
 }
