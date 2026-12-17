@@ -1363,6 +1363,9 @@ pub(crate) struct LikelihoodQuadratic {
     pub(crate) mode: Array1<f64>,
     pub(crate) gram: Array2<f64>,
     pub(crate) response: Array1<f64>,
+    /// The curvature the criterion reads, where the family has another for it
+    /// ([`CustomFamily::criterion_curvature_family`]).
+    pub(crate) criterion_gram: Option<Array2<f64>>,
 }
 
 /// Whether a certified unarmed mode's Laplace posterior is improper on the
@@ -1701,9 +1704,20 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         .iter()
         .map(|spec| spec.design.ncols())
         .collect::<Vec<_>>();
+    let criterion_gram = match family.criterion_curvature_family() {
+        Some(criterion) => exact_newton_joint_hessian_symmetrized(
+            &criterion,
+            states,
+            specs,
+            p,
+            "the criterion's curvature at the mode",
+        )?,
+        None => None,
+    };
     let quadratic = |likelihood_score: &Array1<f64>| LikelihoodQuadratic {
         mode: mode.clone(),
         gram: gram.clone(),
+        criterion_gram: criterion_gram.clone(),
         response: gram.dot(&mode) + likelihood_score + &jeffreys_gradient,
     };
     let mut improper_posterior = None;
@@ -2203,6 +2217,8 @@ pub struct SmoothingCorrected {
     /// `J·V_θ·Jᵀ` with `J = ∂β̂/∂θ` beside an averaged `correction`, for the corrected degrees of
     /// freedom.
     pub first_order: Option<Array2<f64>>,
+    /// See [`gam_solve::model_types::FitArtifacts::criterion_correction_trace`].
+    pub criterion_trace: Option<f64>,
     /// `Σ + correction`, truncated to the constraints of a constrained fit.
     pub covariance: Array2<f64>,
 }
@@ -2319,7 +2335,7 @@ pub(crate) fn smoothing_corrected(
             ));
         }
     };
-    let LikelihoodQuadratic { mode, gram, response } = likelihood.ok_or_else(|| {
+    let LikelihoodQuadratic { mode, gram, response, criterion_gram } = likelihood.ok_or_else(|| {
         CustomFamilyError::trial_point("a covariance came without the likelihood at its mode")
     })?;
     let (strengths, penalties) = outer.penalties()?;
@@ -2360,6 +2376,16 @@ pub(crate) fn smoothing_corrected(
     let slopes = -ambient.dot(&scores);
     let mut first_order = slopes.dot(&theta_covariance).dot(&slopes.t());
     symmetrize_dense_in_place(&mut first_order);
+    let criterion_trace = criterion_gram
+        .map(|gram| {
+            gam_solve::inference::information_criteria::wps_correction_term(
+                gram.view(),
+                first_order.view(),
+                1.0,
+            )
+        })
+        .transpose()
+        .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
 
     // `V_θ = Var(ρ | ψ) + Var(ψ, with ρ following)`. The average takes the place of the first.
     let mut rho_covariance = theta_covariance.slice(s![..count, ..count]).to_owned();
@@ -2425,6 +2451,7 @@ pub(crate) fn smoothing_corrected(
             correction,
             method,
             first_order,
+            criterion_trace,
             covariance,
         })
         .map_err(|detail| SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail }))
