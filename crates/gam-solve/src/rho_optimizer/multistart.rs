@@ -23,6 +23,11 @@
 //! not of the objective, so a released seed is one the optimizer's own model says has nothing left
 //! to find, not one proved unable to find it.
 //!
+//! A seed's search ends at the point it certifies. Whether the criterion falls further out along a
+//! coordinate that shows no minimum there ([`flat_tail`](crate::rho_optimizer::flat_tail)) is asked
+//! once, from the winner, in a run of its own ([`TailWalk`]): the winner stands unless that run
+//! certifies a lower optimum.
+//!
 //! A finished run's payload (for a custom family, its terminal inner mode and
 //! every O(n) buffer that carries) is kept only while it can still be the one
 //! published, and it keeps its search's grant on the ledger until it is dropped
@@ -35,7 +40,8 @@ use super::*;
 /// ran.
 pub struct MultistartOutcome<R> {
     pub seeds: Vec<Array1<f64>>,
-    /// Every seed's outcome, in seed order.
+    /// Every seed's outcome, in seed order. The winner's is the lower optimum that the walk from it
+    /// led to, where there is one.
     pub outcomes: Vec<Result<CertifiedOuterResult, EstimationError>>,
     pub winner: Option<usize>,
     /// The caller's payload from the winner's run or, when no seed certified,
@@ -985,7 +991,7 @@ impl OuterProblem {
         {
             let mut resume = self.clone().with_initial_rho(warm_start.theta.clone());
             resume.resume_only = true;
-            let attempt = Self::run_seed_problems(
+            let (attempt, lane) = Self::run_seed_problems(
                 governor,
                 context,
                 serial_available_bytes,
@@ -994,6 +1000,7 @@ impl OuterProblem {
                 vec![resume],
                 &run_seed,
             )?;
+            lane.release_grant();
             if attempt.winner.is_some() {
                 return Ok(attempt);
             }
@@ -1018,10 +1025,14 @@ impl OuterProblem {
         }
         // One problem per seed, started there. The joined point's inner mode seeds
         // only its own run.
+        let several = seeds.len() > 1;
         let problems = seeds
             .iter()
             .map(|seed| {
                 let mut problem = cold.clone().with_initial_rho(seed.clone());
+                if several {
+                    problem.tails = TailWalk::LeftToMultistart;
+                }
                 problem.warm_start =
                     joined
                         .filter(|warm_start| &warm_start.theta == seed)
@@ -1032,7 +1043,7 @@ impl OuterProblem {
                 problem
             })
             .collect();
-        Self::run_seed_problems(
+        let (mut outcome, lane) = Self::run_seed_problems(
             governor,
             context,
             serial_available_bytes,
@@ -1040,12 +1051,43 @@ impl OuterProblem {
             seeds,
             problems,
             &run_seed,
-        )
+        )?;
+        let best = outcome
+            .winner
+            .filter(|_| several && !cold.preliminary)
+            .and_then(|winner| Some((winner, &outcome.outcomes[winner].as_ref().ok()?.result)))
+            .filter(|(_, best)| {
+                let rho_dim = cold.n_params - cold.psi_dim;
+                crate::rho_optimizer::flat_tail::shows_level_coordinates(&cold.config(), rho_dim, best)
+            });
+        if let Some((winner, best)) = best {
+            let mut below = cold.clone();
+            below.tails = TailWalk::From(Box::new(best.clone()));
+            // The winner's payload stays on the ledger beside this run, as a finished seed's does.
+            let (mut walked, walked_lane) = Self::run_seed_problems(
+                governor,
+                context,
+                serial_available_bytes,
+                working_set_bytes,
+                vec![best.rho.clone()],
+                vec![below],
+                &|_, problem, lane| run_seed(winner, problem, lane),
+            )?;
+            walked_lane.release_grant();
+            if walked.winner.is_some() {
+                outcome.outcomes[winner] = walked.outcomes.swap_remove(0);
+                outcome.payload = walked.payload;
+            }
+        }
+        // From here the payload is the caller's, as a lone search's state is.
+        lane.release_grant();
+        Ok(outcome)
     }
 
     /// Run `problems[i]`, the search from `seeds[i]`, by `run_seed` on lanes the
     /// memory governor admits, and pick the keep-best winner among the certified
-    /// runs.
+    /// runs. The lane is the published payload's: its grant charges that payload until
+    /// the caller releases it.
     fn run_seed_problems<R, Run>(
         governor: &gam_runtime::resource::MemoryGovernor,
         context: &str,
@@ -1054,7 +1096,10 @@ impl OuterProblem {
         seeds: Vec<Array1<f64>>,
         problems: Vec<OuterProblem>,
         run_seed: &Run,
-    ) -> Result<MultistartOutcome<R>, EstimationError>
+    ) -> Result<
+        (MultistartOutcome<R>, std::sync::Arc<gam_runtime::resource::SearchLaneBudget>),
+        EstimationError,
+    >
     where
         R: Send,
         Run: Fn(
@@ -1156,8 +1201,6 @@ impl OuterProblem {
                 "{context}: multistart seed {published}'s payload was dropped before publication"
             ))
         })?;
-        // From here the payload is the caller's, as a lone search's state is.
-        published_lane.release_grant();
         match winner {
             Some(index) => log::debug!(
                 "[OUTER] {context}: multistart winner is seed {index} of {} (value={:.9e}) \
@@ -1175,14 +1218,15 @@ impl OuterProblem {
                 started.elapsed().as_secs_f64(),
             ),
         }
-        Ok(MultistartOutcome {
+        let outcome = MultistartOutcome {
             seeds,
             outcomes,
             winner,
             payload,
             lanes: concurrency,
             most_live,
-        })
+        };
+        Ok((outcome, published_lane))
     }
 }
 
