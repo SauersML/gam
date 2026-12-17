@@ -362,7 +362,7 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
         "binomial_logit_first_outer_line_search_ladder_1575",
     )
     .expect("the three P-spline penalties canonicalize");
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x_dm, &specs);
+    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
     let x_fit = conditioning.apply_to_design(&x_dm);
     let mut state = RemlState::newwith_offset(
         y.view(),
@@ -535,7 +535,7 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
         "binomial_logit_outer_objective_is_a_function_of_rho_1575",
     )
     .expect("the three P-spline penalties canonicalize");
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x_dm, &specs);
+    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
     let x_fit = conditioning.apply_to_design(&x_dm);
     let mut state = RemlState::newwith_offset(
         y.view(),
@@ -696,7 +696,7 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
         "binomial_logit_inner_solve_refusal_is_carried_state_1575",
     )
     .expect("the three P-spline penalties canonicalize");
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x_dm, &specs);
+    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
     let x_fit = conditioning.apply_to_design(&x_dm);
     let mut state = RemlState::newwith_offset(
         y.view(),
@@ -912,7 +912,7 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         "binomial_logit_inner_refusal_names_its_carried_datum_1575",
     )
     .expect("the three P-spline penalties canonicalize");
-    let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x_dm, &specs);
+    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
     let rho0 = Array1::from(vec![
         -0.7060116450326054,
         -0.11090597501554852,
