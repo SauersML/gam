@@ -1357,7 +1357,7 @@ impl FixedPenaltyLogdetGeometry {
         &self,
         lambdas: &[f64],
         ridge: f64,
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
+    ) -> Result<(f64, f64, Array1<f64>, Array2<f64>), String> {
         use gam_linalg::faer_ndarray::{FaerQr, fast_ab, fast_atb};
 
         if lambdas.len() != self.reduced_roots.len() {
@@ -1384,6 +1384,7 @@ impl FixedPenaltyLogdetGeometry {
         if self.rank == 0 {
             return Ok((
                 0.0,
+                0.0,
                 Array1::zeros(component_count),
                 Array2::zeros((component_count, component_count)),
             ));
@@ -1398,6 +1399,8 @@ impl FixedPenaltyLogdetGeometry {
         {
             return Ok((
                 unit_logdet + (self.rank as f64) * lambdas[0].ln(),
+                // `λ` moves every value by the same number, so the unit penalty's error stays.
+                gam_linalg::roundoff::accumulation_growth(self.rank) * unit_logdet.abs(),
                 Array1::from_elem(1, self.rank as f64),
                 Array2::zeros((1, 1)),
             ));
@@ -1476,6 +1479,17 @@ impl FixedPenaltyLogdetGeometry {
             }
         }
 
+        // The QR moves column `j` by at most `γ·‖a_j‖`, and `log|S|` by `2·tr(A⁺ΔA)`. Row `j` of
+        // `A⁺ = R⁻¹Qᵀ` is as long as that row of `R⁻¹`.
+        let logdet_error = 2.0
+            * gam_linalg::roundoff::accumulation_growth(stacked.len())
+            * stacked
+                .columns()
+                .into_iter()
+                .zip(inverse_upper.rows())
+                .map(|(column, row)| (column.dot(&column) * row.dot(&row)).sqrt())
+                .sum::<f64>();
+
         let projected_components: Vec<Array2<f64>> = self
             .reduced_roots
             .iter()
@@ -1503,7 +1517,7 @@ impl FixedPenaltyLogdetGeometry {
                     - scaled_lambdas[k] * scaled_lambdas[l] * cross;
             }
         }
-        Ok((logdet, first, second))
+        Ok((logdet, logdet_error, first, second))
     }
 }
 
@@ -1586,6 +1600,7 @@ impl BlockPenaltyLogdetGeometry {
         struct BlockResult {
             offset: usize,
             value: f64,
+            value_error: f64,
             first: Array1<f64>,
             second: Array2<f64>,
         }
@@ -1610,11 +1625,12 @@ impl BlockPenaltyLogdetGeometry {
             }
             let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())
                 .map_err(|error| format!("penalty-logdet block {block_index}: {error}"))?;
-            let (value, first, second) = match &block.geometry {
+            let (value, value_error, first, second) = match &block.geometry {
                 Some(geometry) => geometry
                     .evaluate(&lambdas, ridge)
                     .map_err(|error| format!("penalty-logdet block {block_index}: {error}"))?,
                 None => (
+                    0.0,
                     0.0,
                     Array1::<f64>::zeros(block.coordinate_count),
                     Array2::<f64>::zeros((block.coordinate_count, block.coordinate_count)),
@@ -1623,6 +1639,7 @@ impl BlockPenaltyLogdetGeometry {
             Ok(BlockResult {
                 offset: offsets[block_index],
                 value,
+                value_error,
                 first,
                 second,
             })
@@ -1646,10 +1663,12 @@ impl BlockPenaltyLogdetGeometry {
 
         let total_coordinates: usize = self.blocks.iter().map(|block| block.coordinate_count).sum();
         let mut value = 0.0;
+        let mut value_error = 0.0;
         let mut first = Array1::<f64>::zeros(total_coordinates);
         let mut second = Array2::<f64>::zeros((total_coordinates, total_coordinates));
         for block in block_results {
             value += block.value;
+            value_error += block.value_error;
             for k in 0..block.first.len() {
                 first[block.offset + k] = block.first[k];
                 for l in 0..block.first.len() {
@@ -1659,6 +1678,7 @@ impl BlockPenaltyLogdetGeometry {
         }
         Ok(PenaltyLogdetDerivs {
             value,
+            value_error,
             first,
             second: Some(second),
         })

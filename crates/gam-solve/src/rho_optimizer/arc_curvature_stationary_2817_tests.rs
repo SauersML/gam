@@ -819,6 +819,7 @@ fn certifying_verdict_2954() -> (
     };
     let factor = crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 1.0e-4,
+        penalty_forward_error: 0.0,
     };
     let evidence = published_evidence_2954(CERTIFIED_GRADIENT_2954, Some((criterion, factor)));
     let decision = crate::rho_optimizer::decrement_bands::outer_decrement_verdict(

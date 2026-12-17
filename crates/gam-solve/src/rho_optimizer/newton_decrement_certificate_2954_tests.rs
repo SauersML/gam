@@ -1028,6 +1028,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
     // A factor whose own forward error is negligible, so only the channels decide.
     let exact = Some(crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 0.0,
+        penalty_forward_error: 0.0,
     });
     let tau_stat = 0.5 / 1_000.0;
     let control = verdict(4.0e-4, None, None).expect("the parts cover the coordinate");
@@ -1055,6 +1056,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
     let plain = Some((0.5, 0.5));
     let factor = crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 4.0e-4,
+        penalty_forward_error: 0.0,
     };
     let channels_only = verdict(4.0e-4, plain, exact).expect("the parts cover the coordinate");
     assert!(
@@ -1077,6 +1079,7 @@ fn the_objective_band_charges_the_channels_and_the_inner_factor_2954() {
     // noise: no verdict is taken, and nothing is certified.
     let vacuous = crate::estimate::outer_eval_capture::InnerFactorCondition {
         logdet_forward_error: 1.0,
+        penalty_forward_error: 0.0,
     };
     let refused =
         verdict(4.0e-4, plain, Some(vacuous)).expect_err("a vacuous band takes no verdict");

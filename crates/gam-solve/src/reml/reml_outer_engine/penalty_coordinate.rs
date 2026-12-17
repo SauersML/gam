@@ -29,6 +29,8 @@ pub struct PenaltyLogdetDerivs {
     /// L(S) = Σ_{σ_i > ε} log σ_i, where ε is a relative threshold that
     /// identifies the structural nullspace directly from the eigenspectrum.
     pub value: f64,
+    /// How far rounding can have moved `value`, to first order.
+    pub value_error: f64,
     /// ∂/∂ρₖ L(S) — first derivatives (one per smoothing parameter).
     ///
     /// ∂_k L = tr(S⁺ Aₖ) where Aₖ = λₖ Sₖ and S⁺ is the pseudoinverse
