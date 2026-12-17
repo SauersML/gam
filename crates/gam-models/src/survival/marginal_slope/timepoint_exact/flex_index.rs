@@ -42,6 +42,8 @@ impl<'a> CalibrationLaw<'a> {
 
 /// A stretch of the score axis on which `η` is one polynomial, or one atom of a finite law.
 struct Piece<'n> {
+    /// A score inside, at which the deviations' polynomials are read.
+    probe: f64,
     warp: Span,
     link: Span,
     /// `(z, ln weight)`.
@@ -76,6 +78,17 @@ impl SurvivalMarginalSlopeFamily {
             link: self.link_dev.as_ref().zip(beta_w),
         })
     }
+}
+
+/// The polynomial of every basis function of `deviation` at `x`.
+fn basis(deviation: Option<Deviation<'_>>, x: f64) -> Result<Vec<Span>, String> {
+    let Some((runtime, _)) = deviation else { return Ok(Vec::new()) };
+    let mut spans = vec![Span { left: x, right: x, coefficients: [0.0; TERMS] }; runtime.basis_dim()];
+    runtime.for_each_basis_polynomial_at::<TERMS>(x, |j, span| {
+        spans[j] = span;
+        Ok(())
+    })?;
+    Ok(spans)
 }
 
 /// `exp(log_unit)·sums`, a sum of terms in the unit of its largest one, so that nothing underflows
@@ -132,6 +145,26 @@ impl FlexIndex<'_> {
         Ok([eta, eta_a, eta_b])
     }
 
+    /// The score warp's basis at the score `z` and the link deviation's at `u(z)`.
+    fn bases(&self, a: f64, z: f64) -> Result<[Vec<Span>; 2], String> {
+        Ok([basis(self.warp, z)?, basis(self.link, a + self.slope * z)?])
+    }
+
+    /// `η`'s derivatives at the score `z` in the coefficients of the score warp, then of the link
+    /// deviation, on the polynomials `bases` of their basis functions there.
+    fn on_bases(&self, a: f64, z: f64, [warp, link]: &[Vec<Span>; 2]) -> impl Iterator<Item = f64> {
+        let (scale, slope) = (self.scale, self.slope);
+        let u = a + slope * z;
+        let warp = warp.iter().map(move |span| scale * slope * about(span, z)[0]);
+        warp.chain(link.iter().map(move |span| scale * about(span, u)[0]))
+    }
+
+    /// `η`'s derivatives at the score `z` in the coefficients of the score warp, then of the link
+    /// deviation.
+    pub(crate) fn by_coefficients(&self, a: f64, z: f64) -> Result<Array1<f64>, String> {
+        Ok(self.on_bases(a, z, &self.bases(a, z)?).collect())
+    }
+
     /// `η` as a polynomial in `t`, `z = mean + sd·t`, on the spans `warp` and `link`.
     fn polynomial(&self, a: f64, mean: f64, sd: f64, warp: &Span, link: &Span) -> [f64; TERMS] {
         let u = a + self.slope * mean;
@@ -154,13 +187,13 @@ impl FlexIndex<'_> {
         law: CalibrationLaw<'_>,
         a: f64,
         sign: f64,
-        mut visit: impl FnMut(Piece<'_>),
+        mut visit: impl FnMut(Piece<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         let (mean, sd) = match law {
             CalibrationLaw::Finite(grid) => {
                 for (&z, &log_weight) in grid.nodes.iter().zip(grid.log_weights) {
                     let (warp, link) = self.spans(a, z)?;
-                    visit(Piece { warp, link, nodes: &[(z, log_weight)] });
+                    visit(Piece { probe: z, warp, link, nodes: &[(z, log_weight)] })?;
                 }
                 return Ok(());
             }
@@ -190,7 +223,7 @@ impl FlexIndex<'_> {
             exact_kernel::visit_polynomial_log_quadrature(ends, index, NODE_DEGREE, |t, weight| {
                 nodes.push((mean + sd * t, weight));
             })?;
-            visit(Piece { warp, link, nodes: &nodes });
+            visit(Piece { probe, warp, link, nodes: &nodes })?;
         }
         Ok(())
     }
@@ -231,6 +264,7 @@ impl FlexIndex<'_> {
                 });
             }
             total.add(sum);
+            Ok(())
         })?;
         let [tail, slopes @ ..] = total.sums;
         let log_tail = total.log_unit + tail.ln();
@@ -242,6 +276,32 @@ impl FlexIndex<'_> {
         }
         let [by_a, by_aa, by_b] = slopes.map(|slope| slope / tail);
         Ok([log_tail, by_a, by_aa, by_b])
+    }
+
+    /// `T`'s derivatives over `T` ([`Self::log_tail`]) at the fixed intercept `a`, in the
+    /// coefficients of the score warp, then of the link deviation.
+    pub(crate) fn log_tail_by_coefficients(
+        &self,
+        law: CalibrationLaw<'_>,
+        a: f64,
+        sign: f64,
+    ) -> Result<Array1<f64>, String> {
+        let [log_tail, ..] = self.log_tail(law, a, sign)?;
+        let width = |deviation: Option<Deviation<'_>>| deviation.map_or(0, |(d, _)| d.basis_dim());
+        let mut sums = Array1::zeros(width(self.warp) + width(self.link));
+        self.for_each_piece(law, a, sign, |piece| {
+            let bases = self.bases(a, piece.probe)?;
+            for &(z, log_weight) in piece.nodes {
+                let [eta, ..] = self.on_spans(a, z, &piece.warp, &piece.link);
+                let (log_probability, mills) = signed_probit_logcdf_and_mills_ratio(sign * eta);
+                let density = sign * mills * (log_weight + log_probability - log_tail).exp();
+                for (sum, by) in sums.iter_mut().zip(self.on_bases(a, z, &bases)) {
+                    *sum += density * by;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(sums)
     }
 
     /// The intercept `a` at which `E[Φ(η(Z))] = Φ(q)`, searched from `start`, and `T_a/T` there,
