@@ -27,15 +27,18 @@ struct Problem {
 fn problem() -> Problem {
     let entry = Array1::from_shape_fn(ROWS, |i| 0.10 + 0.05 * (i % 5) as f64);
     let exit = Array1::from_shape_fn(ROWS, |i| 0.6 + 0.45 * ((7 * i) % ROWS) as f64);
-    // Two functions of `x = ln t`, and their derivatives in `t`.
+    // Two functions of `x = ln t`, and their derivatives in `t`. The second one
+    // bends only past the first exit, so a rate that is positive at every exit is
+    // positive at every age: the guard then keeps each row's `q_exit ≥ q_entry`,
+    // without which its likelihood does not exist.
+    let bend = |age: f64| (age.ln() - exit[0].ln()).max(0.0);
     let basis = |ages: &Array1<f64>| {
         Array2::from_shape_fn((ROWS, 2), |(i, j)| {
-            let x = ages[i].ln();
-            if j == 0 { x } else { 0.25 * x * x }
+            if j == 0 { ages[i].ln() } else { 0.25 * bend(ages[i]).powi(2) }
         })
     };
     let rate = Array2::from_shape_fn((ROWS, 2), |(i, j)| {
-        if j == 0 { 1.0 / exit[i] } else { 0.5 * exit[i].ln() / exit[i] }
+        if j == 0 { 1.0 / exit[i] } else { 0.5 * bend(exit[i]) / exit[i] }
     });
     let seed = SurvivalBaselineConfig {
         target: SurvivalBaselineTarget::Weibull,
@@ -155,15 +158,12 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
     }
 }
 
-fn targets() -> Array1<u8> {
-    Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0))
-}
-
 #[test]
 fn latent_binary_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     let family = LatentBinaryFamily {
-        event_target: targets(),
+        // Events spread over all exit ages, which keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 0)),
         weights: Array1::ones(ROWS),
         latent_sd: 0.5,
         hazard_loading: HazardLoading::Full,
@@ -185,7 +185,8 @@ fn latent_survival_criterion_differentiates_the_moving_guard() {
     let problem = problem();
     let zeros = Array1::<f64>::zeros(ROWS);
     let family = LatentSurvivalFamily {
-        event_target: targets(),
+        // The first and the last exit are events, whose `ln q̇` keeps the rate off its guard.
+        event_target: Array1::from_shape_fn(ROWS, |i| u8::from(i % 3 != 1)),
         weights: Array1::ones(ROWS),
         latent_sd_fixed: Some(0.5),
         hazard_loading: HazardLoading::Full,
