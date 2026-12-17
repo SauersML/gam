@@ -488,6 +488,40 @@ pub fn penalized_term_switch_off_rho(design: &DesignMatrix, penalty: &Array2<f64
     resolvability_interval(&gammas).map(|(_, upper)| upper.min(gam_problem::LOG_STRENGTH_MAX))
 }
 
+/// For each penalty of block `block`, the log strength at which it weighs as much as the data do over
+/// the columns it acts on, read at the coefficients the blocks start from. `None` for a penalty whose
+/// columns carry no curvature there.
+pub fn balanced_block_start<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    block: usize,
+) -> Result<Vec<Option<f64>>, CustomFamilyError> {
+    let mut states = crate::blockwise_solve::buildblock_states(family, specs)?;
+    crate::blockwise_solve::refresh_all_block_etas(family, specs, &mut states)?;
+    let evaluation = family.evaluate(&states).map_err(CustomFamilyError::trial_point)?;
+    let spec = &specs[block];
+    let curvature = match &evaluation.blockworking_sets[block] {
+        BlockWorkingSet::Diagonal { working_weights: weights, .. }
+        | BlockWorkingSet::NaturalDiagonal { observed_curvature: weights, .. } => {
+            spec.design.diag_gram(weights).map_err(CustomFamilyError::trial_point)?
+        }
+        BlockWorkingSet::ExactNewton { hessian, .. } => hessian.to_dense().diag().to_owned(),
+    };
+    Ok(spec
+        .penalties
+        .iter()
+        .map(|penalty| {
+            let penalty = penalty.to_dense();
+            let trace = penalty.diag();
+            gam_solve::seeding::commensurate_curvature_rho(
+                curvature.view(),
+                (0..trace.len()).filter(|&column| trace[column] > 0.0),
+                trace.sum(),
+            )
+        })
+        .collect())
+}
+
 fn include_interval(slot: &mut (f64, f64), seen: &mut bool, interval: (f64, f64)) {
     if *seen {
         slot.0 = slot.0.min(interval.0);

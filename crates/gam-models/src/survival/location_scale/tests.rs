@@ -7689,6 +7689,9 @@ fn a_row_entering_at_the_origin_carries_no_entry_factor_2695() {
 /// gam#2695 degree ladder (child module so this file stays under the line gate).
 mod knot_ladder_2695;
 
+/// gam#2695: where the search for a link warp's strengths starts.
+mod warp_start_2695;
+
 /// #3090: the direct parametric-AFT step on an indefinite Hessian.
 mod absolute_newton_3090;
 

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A survival fit with a link warp finds the likelier of two fits.** The search for the strengths of
+  `linkwiggle(...)` started from one fixed value and could settle in a less likely optimum. It now
+  starts where the warp's penalties weigh as much as the data (gam#2695).
+
 - **A fit with a learned link is searched from two starts.** On some data the search ran to a place
   where one mode of the coefficients vanishes and the criterion falls without limit, and the fit was
   refused although it has a good optimum. A second search now starts from the fit with the plain
