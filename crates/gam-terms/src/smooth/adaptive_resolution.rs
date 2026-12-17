@@ -17,16 +17,18 @@ use serde::{Deserialize, Serialize};
 
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotPlacement, BSplineKnotSpec, CenterStrategy, DuchonNullspaceOrder,
+    BSplineKnotPlacement, BSplineKnotSpec, BasisMetadata, CenterStrategy, DuchonNullspaceOrder,
     OneDimensionalBoundary, SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
-    default_spherical_harmonic_degree, duchon_nullspace_dimension, penalized_resolution_rank,
+    default_num_centers, default_spherical_harmonic_degree, duchon_nullspace_dimension,
+    minimal_embedding_order, penalized_resolution_rank,
     realized_center_strategy, refined_harmonic_degree, refined_internal_knots, refined_num_centers,
     refined_periodic_basis, starting_num_centers, thin_plate_polynomial_basis_dimension,
 };
 use crate::term_builder::{
     default_tensor_margin_sizes, factor_smooth_pilot_internal_knots, pilot_cyclic_basis_dim,
     pilot_duchon_center_count, pilot_internal_knots, pilot_univariate_spline_basis_dim,
+    tensor_margin_sizes,
 };
 
 /// The resolution coordinate of one adaptive smooth basis.
@@ -601,6 +603,35 @@ pub fn starting_resolution(
     };
     let support = adaptive_resolution_support(basis, data)?;
     Some(start.capped_by(&support))
+}
+
+/// A bound on the bends of a basis at its [`starting_resolution`], from what a built basis says of
+/// itself: `rows` observations never start it with more, beside the functions its penalties leave
+/// free. `None` for a basis whose size stays as it was asked for, for the sphere, a curved space
+/// and a measure jet, and for a factor smooth: the random curves of `fs` keep their whole prior
+/// as it is.
+pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
+    let resolved = |covariates| {
+        penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))
+    };
+    match metadata {
+        BasisMetadata::BSpline1D { .. } | BasisMetadata::CubicRegression1D { .. } => {
+            Some(resolved(1))
+        }
+        BasisMetadata::ThinPlate { centers, .. } => Some(resolved(centers.ncols())),
+        // Its penalties can charge the constant and the lines too.
+        BasisMetadata::Duchon { centers, .. } => {
+            Some(resolved(centers.ncols()) + centers.ncols() + 1)
+        }
+        BasisMetadata::TensorBSpline { feature_cols, .. } => {
+            let margins = feature_cols.len();
+            let budget = default_num_centers(rows, margins);
+            let sizes = tensor_margin_sizes(&vec![rows; margins], budget);
+            // Without the constant.
+            Some(sizes.iter().product::<usize>().max(budget).saturating_sub(1))
+        }
+        _ => None,
+    }
 }
 
 /// One level of nested refinement of `current` inside the data's `support`
