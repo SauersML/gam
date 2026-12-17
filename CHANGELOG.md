@@ -8,6 +8,11 @@
 - **A smooth beside a penalized slope gets the same basis in any unit of the slope's covariate.** On a
   covariate of size 1e8, such as a position in base pairs, the smooth's own penalties were taken for
   zero when the size of its basis was chosen. The size could be wrong, and the slope with it.
+- **A latent survival fit whose events do not depend on time ends.** Its Weibull shape goes to 0,
+  and the scale leaves the range of a double long before that. The latent models searched past that
+  point, where every step is refused, and the fit was refused after many of them. They now search
+  the range that the other survival models use, which ends where the scale can still be saved.
+
 - **The check for level stretches of the criterion takes fewer trials.** Before a fit is certified,
   gam follows the criterion along every smoothing parameter that shows no minimum. It now reads from
   the terms each slope is the sum of how far no slope can show, and leaves out the way beyond a limit
