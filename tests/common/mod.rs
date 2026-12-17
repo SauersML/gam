@@ -55,20 +55,6 @@ pub(crate) fn spectrum(matrix: &Array2<f64>) -> (f64, f64) {
     values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
 }
 
-/// Signed ulp distance between two `f64`s, using the monotone ordering of their
-/// bit patterns so the count stays meaningful across zero.
-pub(crate) fn ulp_distance(left: f64, right: f64) -> i128 {
-    let order = |value: f64| -> i128 {
-        let bits = value.to_bits() as i64;
-        if bits < 0 {
-            (i64::MIN - bits) as i128
-        } else {
-            bits as i128
-        }
-    };
-    order(left) - order(right)
-}
-
 /// The default configuration with `family` named.
 pub(crate) fn config(family: &str) -> FitConfig {
     FitConfig { family: Some(family.to_string()), ..FitConfig::default() }

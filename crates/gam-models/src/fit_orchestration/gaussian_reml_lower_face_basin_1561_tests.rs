@@ -244,12 +244,14 @@ fn a_straight_line_is_certified_with_an_infinite_curvature_penalty() {
     assert!(certificate(&fit).certifies(), "ln lambda {:?}", fit.log_lambdas);
 }
 
-/// One smoothing parameter with one interior optimum is where the search left it before the
-/// certificate asked about tails.
+/// One smoothing parameter with one interior optimum: the fit is at that optimum. The number is the
+/// zero of the restricted likelihood's slope, found by bisection in 60 digits from this fit's
+/// design, penalty and response alone (rank 10, curvature 4.72 there), so it does not depend on
+/// where a search stops. At 2.334238, where the search used to stop, the slope is 1.0e-2.
 #[test]
 fn a_single_interior_optimum_is_not_moved() {
     let (x, y) = fixed_noise(300, one_period, 0.1);
     let (fit, _, _) = fit_smooth("y ~ s(x, bs=cr, k=12, double_penalty=false)", &x, &y, one_period);
     assert_eq!(fit.log_lambdas.len(), 1);
-    assert!((fit.log_lambdas[0] - 2.334_238).abs() < 1.0e-4, "ln lambda {}", fit.log_lambdas[0]);
+    assert!((fit.log_lambdas[0] - 2.332_095_6).abs() < 1.0e-4, "ln lambda {}", fit.log_lambdas[0]);
 }

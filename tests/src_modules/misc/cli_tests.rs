@@ -70,16 +70,17 @@ use gam::types::{
     ResponseColumnKind, ResponseFamily, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
-    FittedModelPredictExt, PredictOptions, Predictor,
+    FittedModelPredictExt, PredictOptions,
     generative_spec_for_saved_model, predict_table,
 };
-use ndarray::{Array1, Array2, ArrayView1, array, s};
+use ndarray::{Array1, Array2, ArrayView1, array};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::tempdir;
 
 /// Saved-fit fixtures: rebuild a `UnifiedFitResult` from saved summary parts, the

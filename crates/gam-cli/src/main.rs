@@ -41,7 +41,7 @@ pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for
 pub(crate) use gam::term_builder::resolve_role_col;
 
 pub(crate) use gam::families::fit_orchestration::{
-    FitConfig, FitResult, WorkflowError, fit_required_columns, formula_columns,
+    FitConfig, WorkflowError, fit_required_columns, formula_columns,
     resolve_offset_column,
 };
 

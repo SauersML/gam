@@ -1315,7 +1315,14 @@ fn place_smooth_terms(
             }
             None => {
                 let owners = term_owners[idx].iter().map(owner).collect::<Result<_, _>>()?;
-                new_collection_frame(data, linear_terms, termspec, owners, &local)?
+                let frame = new_collection_frame(data, linear_terms, termspec, owners, &local)?;
+                if frame.is_some() && demand == SmoothPenaltyDemand::DesignOnly {
+                    crate::bail_invalid_basis!(
+                        "smooth term '{}' shares columns with other terms, and its saved spec does not say how they were divided",
+                        termspec.name
+                    );
+                }
+                frame
             }
         };
         placed[idx] = Some(place_in_collection(termspec, local, frame, demand)?);

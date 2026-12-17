@@ -172,6 +172,7 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn spec(&self) -> &TermCollectionSpec {
         self.realizer.spec()
     }
