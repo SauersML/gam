@@ -149,7 +149,9 @@ fn fit_term_collection_on_realized_design(
                 .zip(&design.penaltyinfo)
                 .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
                 .collect::<Vec<_>>()
-        });
+        })
+        // A scale too small for `f64` is recorded as zero, and no strength is known through it.
+        .filter(|start| start.iter().all(|value| value.is_finite()));
     let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
@@ -4829,6 +4831,79 @@ mod refit_seed_2902_tests {
         assert!(design <= 1e-9, "the shipped spec replays another design: {design:.3e}");
         assert!(predicted <= 1e-9, "a training row is not predicted as fitted: {predicted:.3e}");
         assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
+    }
+
+    /// Far below the distance of its centers a Matérn smooth records the scales of its tension
+    /// and its third-order penalty as zero. A refit then starts where a first fit does, and not
+    /// at a start with `NaN` in it.
+    #[test]
+    fn a_refit_carries_no_start_through_a_scale_recorded_as_zero() {
+        let sites = ndarray::array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [1.4, 1.5], [2.2, 0.4]];
+        let n = 60;
+        let data = Array2::from_shape_fn((n, 2), |(row, axis)| sites[[row % 5, axis]]);
+        let y = Array1::from_shape_fn(n, |row| (row % 5) as f64 + 0.1 * (row as f64).sin());
+        let (weights, offset) = (Array1::<f64>::ones(n), Array1::<f64>::zeros(n));
+        let spec = TermCollectionSpec {
+            linear_terms: vec![],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0, 1],
+                    spec: gam_terms::basis::MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: gam_terms::basis::CenterStrategy::UserProvided(sites),
+                        length_scale: gam_terms::basis::MaternLengthScale::fixed(1e-6),
+                        nu: gam_terms::basis::MaternNu::FiveHalves,
+                        include_intercept: false,
+                        identifiability: gam_terms::basis::MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+            }],
+            level: Default::default(),
+        };
+        let design = build_term_collection_design(data.view(), &spec).expect("a Matérn design");
+        let strengths: Vec<f64> = design
+            .penaltyinfo
+            .iter()
+            .map(|block| 1.0 - block.penalty.normalization_scale.ln())
+            .collect();
+        assert!(strengths.contains(&f64::INFINITY), "a scale must be zero here: {strengths:?}");
+        let start_of = |start_log_strengths: Option<Vec<f64>>| {
+            let seen: Arc<Mutex<Option<OuterSeedLayout>>> = Arc::new(Mutex::new(None));
+            let sink = Arc::clone(&seen);
+            observe_next_outer_seed(
+                0,
+                Box::new(
+                    move |probe: &mut dyn OuterSeedProbe| -> Result<(), EstimationError> {
+                        *sink.lock().expect("the observer sink lock is not poisoned") = Some(probe.layout().clone());
+                        Ok(())
+                    },
+                ),
+            );
+            let fitted = fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                weights.view(),
+                offset.view(),
+                &spec,
+                LikelihoodSpec::new(
+                    ResponseFamily::Gaussian,
+                    InverseLink::Standard(StandardLink::Identity),
+                ),
+                &FitOptions { start_log_strengths, ..FitOptions::default() },
+            );
+            let layout = seen
+                .lock().expect("the observer sink lock is not poisoned")
+                .take()
+                .expect("the outer search entered a seed");
+            (layout.seed.to_vec(), fitted.is_ok())
+        };
+        assert_eq!(start_of(Some(strengths)), start_of(None));
     }
 
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at
