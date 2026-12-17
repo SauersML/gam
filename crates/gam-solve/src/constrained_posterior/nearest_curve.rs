@@ -27,10 +27,11 @@
 //!
 //! # Uncertain strengths
 //!
-//! The strengths of the penalties are estimated, and in the fit without the shape that adds a
-//! covariance `C` to the coefficients. The curve then is the one nearest to `v + e`, `e ~ N(0, C)`
-//! independent of `v`. It keeps its shape and its flat stretches, and where nothing is held this is
-//! the law without the shape. The shape itself does not weigh the strengths again.
+//! The strengths of the penalties are estimated. In the fit without the shape that turns the
+//! covariance `Σ` of `v` into another one, `Σ'`, which can be smaller in some directions. The curve
+//! then is the one nearest to `v̄ + K·(v − v̄)`, with `v̄` the posterior mean of `v` and `K` the
+//! symmetric matrix with `K·Σ·K = Σ'`. It keeps its shape and its flat stretches, and where nothing
+//! is held this is the law without the shape. The shape itself does not weigh the strengths again.
 //!
 //! # Drawing from it
 //!
@@ -203,8 +204,6 @@ struct ScaledLaw {
     /// The free fit: its mean, and the lower Cholesky factor of its covariance.
     center: Vec<f64>,
     factor: Square,
-    /// A root of the covariance `C` the uncertain strengths add.
-    added: Option<Square>,
 }
 
 impl ScaledLaw {
@@ -259,7 +258,7 @@ impl ScaledLaw {
         let mut at = Nearest { values: vec![0.0; side], free: vec![true; side], table };
         at.renew_table(&self.metric);
         self.place(&v, &mut at)?;
-        let mut chain = Chain { v, at, random, nodes: Vec::new() };
+        let mut chain = Chain { v, at, random, free: Vec::new(), nodes: Vec::new() };
         for _ in 0..SETTLING_NODES {
             self.advance(&mut chain)?;
         }
@@ -293,32 +292,14 @@ impl ScaledLaw {
         chain.at.renew_table(&self.metric);
         (0..STEPS_PER_NODE).try_for_each(|_| self.slice(chain))
     }
-
-    /// Take `chain` on until it has `count` nodes.
-    fn extend(&self, chain: &mut Chain, count: usize) -> Result<(), String> {
-        while chain.nodes.len() < count * self.bounded.len() {
-            self.advance(chain)?;
-            let curve = match &self.added {
-                None => chain.at.curve(),
-                Some(added) => {
-                    let mut moved = chain.v.clone();
-                    add_scaled(&mut moved, 1.0, &added.draw(&mut chain.random)?);
-                    let mut at = chain.at.clone();
-                    self.place(&moved, &mut at)?;
-                    at.curve()
-                }
-            };
-            chain.nodes.extend(curve);
-        }
-        Ok(())
-    }
 }
 
-/// One chain, and the curves at its nodes so far.
+/// One chain, and its nodes so far: `v` in `free`, and the curves in `nodes`.
 struct Chain {
     v: Vec<f64>,
     at: Nearest,
     random: u64,
+    free: Vec<f64>,
     nodes: Vec<f64>,
 }
 
@@ -494,7 +475,7 @@ impl ShapedCurves {
             metric: self.metric.clone(),
             prior: seen(&penalty),
             data: seen(&data),
-            added: None,
+            uncertain: None,
         };
         Ok((coordinates, law))
     }
@@ -512,8 +493,8 @@ pub struct NearestCurveLaw {
     prior: Array2<f64>,
     /// `G`, the information of the data with the other coefficients integrated out.
     data: Array2<f64>,
-    /// `C`, what the uncertain strengths of the penalties add to the covariance of `v`.
-    added: Option<Array2<f64>>,
+    /// `Σ'`, the covariance the uncertain strengths of the penalties give the free fit.
+    uncertain: Option<Array2<f64>>,
 }
 
 impl NearestCurveLaw {
@@ -522,23 +503,21 @@ impl NearestCurveLaw {
     }
 
     pub(super) fn tables(&self) -> impl Iterator<Item = &Array2<f64>> {
-        [&self.metric, &self.prior, &self.data].into_iter().chain(&self.added)
+        [&self.metric, &self.prior, &self.data].into_iter().chain(&self.uncertain)
     }
 
     /// The same law of coefficients `scale` times as large.
     pub(super) fn rescale(&mut self, scale: f64) {
         self.prior /= scale * scale;
         self.data /= scale * scale;
-        if let Some(added) = &mut self.added {
-            *added *= scale * scale;
+        if let Some(uncertain) = &mut self.uncertain {
+            *uncertain *= scale * scale;
         }
     }
 
-    /// This law where the free fit's coordinates have the covariance `covariance`, which the
-    /// uncertain strengths made larger.
-    pub(super) fn widened(&self, covariance: &Array2<f64>) -> Result<Self, String> {
-        let own = inverse(&(&self.prior + &self.data), "the information")?;
-        Ok(Self { added: Some(covariance - &own), ..self.clone() })
+    /// This law where the uncertain strengths give the free fit's coordinates this covariance.
+    pub(super) fn under(&self, covariance: Array2<f64>) -> Self {
+        Self { uncertain: Some(covariance), ..self.clone() }
     }
 
     /// The moments of the coefficients under this law. `coordinates` are the rows `T`, `normals` is
@@ -588,21 +567,26 @@ impl NearestCurveLaw {
         let factor = correlation
             .cholesky(faer::Side::Lower)
             .map_err(|_| "the free fit of the smooths with a shape is singular".to_string())?;
-        let added = self.added.as_ref().map(|added| {
-            // A difference of two covariances, so rounding can leave a direction below zero.
-            let (values, vectors) = relative(added)
+        // `K = L⁻ᵀ·(Lᵀ·Σ'·L)^½·L⁻¹` with `Σ = L·Lᵀ`.
+        let root = factor.lower_triangular();
+        let map = self.uncertain.as_ref().map(|uncertain| {
+            let seen = root.t().dot(&relative(uncertain)).dot(&root);
+            let (values, vectors) = seen
                 .eigh(faer::Side::Lower)
-                .map_err(|error| format!("the covariance of uncertain strengths: {error:?}"))?;
-            Ok::<_, String>(Square::of(&(&vectors * &values.mapv(|value| value.max(0.0).sqrt()))))
+                .map_err(|error| format!("the covariance with uncertain strengths: {error:?}"))?;
+            if values.iter().any(|&value| value.is_nan() || value <= 0.0) {
+                return Err("the covariance with uncertain strengths is singular".to_string());
+            }
+            let back = factor.solve_mat(&root.dot(&vectors));
+            Ok(Square::of(&(&back * &values.mapv(f64::sqrt)).dot(&back.t())))
         });
         let law = ScaledLaw {
             bounded: (0..side).map(|k| k + self.free.nrows() < side).collect(),
             score: ((&self.prior + &self.data).dot(center) * &units).to_vec(),
-            factor: Square::of(&factor.lower_triangular()),
+            factor: Square::of(&root),
             center: (center / &units).to_vec(),
             metric: Square::of(&metric),
             data: Square::of(&scaled(&self.data)),
-            added: added.transpose()?,
         };
         let chains = (0..CHAINS as u64)
             .into_par_iter()
@@ -611,7 +595,12 @@ impl NearestCurveLaw {
                 law.start(splitmix64(&mut random)).map(Mutex::new)
             })
             .collect::<Result<_, String>>()?;
-        Ok(NearestCurveRule { law, units, correlation, chains })
+        let mut rule = NearestCurveRule { law, units, correlation, chains, uncertain: None };
+        if let Some(map) = map.transpose()? {
+            let count = rule.certified_nodes()?;
+            rule.uncertain = Some((rule.forget_curves(count), map));
+        }
+        Ok(rule)
     }
 }
 
@@ -622,6 +611,8 @@ pub(super) struct NearestCurveRule {
     /// The correlation of the free fit.
     correlation: Array2<f64>,
     chains: Vec<Mutex<Chain>>,
+    /// `v̄` and `K`.
+    uncertain: Option<(Vec<f64>, Square)>,
 }
 
 /// The moments of `u`, and how many nodes of each chain they took.
@@ -632,11 +623,51 @@ pub(super) struct NearestCurveMoments {
 }
 
 impl NearestCurveRule {
+    /// Take `chain` on until it has `count` nodes.
+    fn extend(&self, chain: &mut Chain, count: usize) -> Result<(), String> {
+        let side = self.units.len();
+        while chain.free.len() < count * side {
+            self.law.advance(chain)?;
+            chain.free.extend(&chain.v);
+        }
+        let mut at = chain.at.clone();
+        while chain.nodes.len() < count * side {
+            let v = &chain.free[chain.nodes.len()..][..side];
+            at.renew_table(&self.law.metric);
+            match &self.uncertain {
+                None => self.law.place(v, &mut at)?,
+                Some((middle, map)) => {
+                    let away: Vec<f64> = v.iter().zip(middle).map(|(v, middle)| v - middle).collect();
+                    let mut moved = vec![0.0; side];
+                    map.times(&away, &mut moved);
+                    add_scaled(&mut moved, 1.0, middle);
+                    self.law.place(&moved, &mut at)?;
+                }
+            }
+            chain.nodes.extend(at.curve());
+        }
+        Ok(())
+    }
+
+    /// The mean of `v` over the first `count` nodes of all chains, whose curves are dropped.
+    fn forget_curves(&mut self, count: usize) -> Vec<f64> {
+        let side = self.units.len();
+        let mut mean = vec![0.0; side];
+        for chain in &mut self.chains {
+            let chain = chain.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+            chain.nodes.clear();
+            for v in chain.free[..count * side].chunks(side) {
+                add_scaled(&mut mean, 1.0 / (count * CHAINS) as f64, v);
+            }
+        }
+        mean
+    }
+
     /// Nodes `first..last` of one chain, a row for each, all of one weight.
     pub(super) fn nodes(&self, chain: usize, first: usize, last: usize) -> Result<Array2<f64>, String> {
         let side = self.units.len();
         let mut chain = self.chains[chain].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.law.extend(&mut chain, last)?;
+        self.extend(&mut chain, last)?;
         let nodes = chain.nodes[first * side..last * side].to_vec();
         let nodes = Array2::from_shape_vec((last - first, side), nodes);
         Ok(nodes.map_err(|error| error.to_string())? * &self.units)
@@ -658,7 +689,7 @@ impl NearestCurveRule {
                 .map(|chain| {
                     let mut chain =
                         self.chains[chain].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    self.law.extend(&mut chain, count)?;
+                    self.extend(&mut chain, count)?;
                     let mut moments = Moments::new(side);
                     chain.nodes[..count * side].chunks(side).for_each(|curve| moments.add(curve));
                     Ok(moments)
@@ -734,13 +765,17 @@ mod tests {
             metric: sorted(metric),
             prior: sorted(prior),
             data: sorted(data),
-            added: None,
+            uncertain: None,
         };
         (law, order)
     }
 
     /// The chains that give the moments of `law` to `error`.
-    fn chains(law: &NearestCurveLaw, center: &Array1<f64>, error: f64) -> (NearestCurveMoments, Vec<Array2<f64>>) {
+    fn chains(
+        law: &NearestCurveLaw,
+        center: &Array1<f64>,
+        error: f64,
+    ) -> (NearestCurveMoments, Vec<Array2<f64>>) {
         let rule = law.rule(center, 0).expect("chains");
         let moments = rule.moments(error).expect("moments");
         let nodes = (0..CHAINS).map(|chain| rule.nodes(chain, 0, moments.nodes).expect("nodes"));
@@ -857,7 +892,7 @@ mod tests {
         let center = Array1::from_shape_fn(STEPS, |step| 0.05 * ((step * 7 % 5) as f64 - 2.0));
         let start = std::time::Instant::now();
         let (mut law, _) = law(&[true; STEPS], &metric, &prior, &data);
-        let moments = law.rule(&center, 0).and_then(|rule| rule.moments(MEAN_STANDARD_ERROR)).expect("moments");
+        let (moments, _) = chains(&law, &center, MEAN_STANDARD_ERROR);
         println!(
             "ten steps: {} nodes in each of {CHAINS} chains, {:?} on {} threads",
             moments.nodes,
@@ -866,10 +901,7 @@ mod tests {
         );
         let unit = 1024.0;
         law.rescale(unit);
-        let same = law
-            .rule(&(&center * unit), 0)
-            .and_then(|rule| rule.moments(MEAN_STANDARD_ERROR))
-            .expect("moments in other units");
+        let (same, _) = chains(&law, &(&center * unit), MEAN_STANDARD_ERROR);
         for (one, other) in moments.mean.iter().zip(&same.mean) {
             assert!((one * unit - other).abs() <= 1e-9 * other.abs(), "{one} and {other}");
         }
@@ -883,8 +915,8 @@ mod tests {
         let data = array![[6.0, -1.0, 0.3], [-1.0, 5.0, 0.0], [0.3, 0.0, 3.0]];
         let (law, _) = law(&[true, true, false], &metric, &prior, &data);
         let own = inverse(&(&prior + &data), "the information").expect("a covariance");
-        let covariance = &own + &array![[0.10, 0.03, 0.0], [0.03, 0.05, 0.0], [0.0, 0.0, 0.2]];
-        let law = law.widened(&covariance).expect("a wider law");
+        let covariance = &own + &array![[0.10, 0.03, 0.0], [0.03, -0.05, 0.0], [0.0, 0.0, 0.2]];
+        let law = law.under(covariance.clone());
         let center = array![30.0, 40.0, -5.0];
         let (moments, nodes) = chains(&law, &center, 5e-3);
         assert_eq!(share_held(&nodes, 2, &[]).0, 1.0);

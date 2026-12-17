@@ -930,11 +930,7 @@ fn sample_nearest_curves(
     gauge: &gam_problem::gauge::Gauge,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
-    let mode = if fit.beta_covariance_corrected().is_some() {
-        InferenceCovarianceMode::SmoothingCorrected
-    } else {
-        InferenceCovarianceMode::Conditional
-    };
+    let mode = fit.published_covariance_mode();
     let (ambient, law) = fit.constrained_law(mode).map_err(|error| error.to_string())?;
     let count = NUTS_CHAINS * cfg.n_samples;
     let seed = chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14Du64);

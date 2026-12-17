@@ -937,7 +937,9 @@ impl ConstrainedPosteriorGeometry {
         {
             let (rows, bounds) = correction.coordinates(&self.constraints)?;
             let center = rows.dot(self.unconstrained_center()?) - bounds;
-            let law = law.widened(&rows.dot(&normals))?;
+            let mut covariance = rows.dot(&normals);
+            gam_linalg::matrix::symmetrize_in_place(&mut covariance);
+            let law = law.under(covariance);
             return Ok(Self {
                 correction: Some(law.correction(&rows, normals, &center)?),
                 ..self.clone()
