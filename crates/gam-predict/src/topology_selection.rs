@@ -83,7 +83,7 @@ pub(crate) fn auto_topology_formula(
 
 /// The candidates share the formula's constraints, so their scores rank them even where the
 /// summary publishes none for the comparison with other models.
-fn comparable_score(model: &FittedModel) -> Result<f64, String> {
+pub(crate) fn comparable_score(model: &FittedModel) -> Result<f64, String> {
     if let Some(fit) = model.unified()
         && let Some(score) = fit.normalized_reml_score()?
     {

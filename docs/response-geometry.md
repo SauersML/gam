@@ -2,8 +2,8 @@
 
 `gamfit.fit` models a response that lies on a manifold: a direction, a composition, a
 covariance matrix. `response_geometry=` names the manifold and `response_columns=` the columns
-of the response. The left side of the formula is then only a label, and `composition ~ .` takes
-every column that is not in `response_columns`.
+of the response. The left side of the formula is then only a label, which may be left out, and
+`composition ~ .` takes every column that is not in `response_columns`.
 
 | `response_geometry` | Response, one row of columns |
 | --- | --- |

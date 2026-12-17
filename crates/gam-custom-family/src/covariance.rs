@@ -2387,7 +2387,8 @@ pub(crate) fn smoothing_corrected(
         strengths: &strengths,
         noise: NoiseVariance::Known(1.0),
     }
-    .averaged_correction(&ambient, &rho_covariance);
+    .averaged_correction(&ambient, &rho_covariance)
+    .map_err(CustomFamilyError::trial_point)?;
     let (mut correction, method, first_order) = match averaged {
         Some(averaged) if count > 0 => (
             own + &averaged,
