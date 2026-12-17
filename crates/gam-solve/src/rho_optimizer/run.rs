@@ -3087,14 +3087,15 @@ fn fall_from_certified_point(
 /// Walk from a multistart's certified `winner` ([`TailWalk::From`]), and search from the lower
 /// state the walk finds. The error says that nothing lower was certified, so the winner stands:
 /// it is certified without this run.
+///
+/// The objective is a new one. If the winner's search had switched to cold inner solves (#2349),
+/// this run does not know, and may miss a fall that a cold solve would show.
 fn search_below_the_winner(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     winner: &OuterResult,
     context: &str,
 ) -> Result<OuterResult, EstimationError> {
-    // The winner was certified on the exact measure, and its value is compared with the walk's.
-    obj.begin_exact_polish();
     let FlatTail::Falls { rho, .. } =
         super::flat_tail::walk_tails(obj, config, context, winner, None)
     else {
