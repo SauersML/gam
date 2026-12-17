@@ -528,10 +528,7 @@ fn a_projected_log_determinant_is_exact_under_a_strong_penalty_3209() {
         let (logdet, kernel) = projected_log_determinant(&parts, &penalty, tangent.as_ref())
             .expect("projection builds")
             .expect("a positive definite precision has a kernel");
-        let stated = kernel.determinant_forward_error(None).expect("the factor states its error");
-        let gap = (logdet - determinant.ln()).abs();
-        assert!(stated < 1e-12, "stated {stated:.3e}");
-        assert!(gap <= stated + 8.0 * f64::EPSILON * logdet, "off by {gap:.3e}, stated {stated:.3e}");
+        assert_relative_eq!(logdet, determinant.ln(), epsilon = 1e-12);
         // `∂log|C + λvvᵀ|/∂C₁₁ = (3 + 0.64·λ)/|C + λvvᵀ|`.
         let mut drift = Array2::zeros(penalty.dim());
         drift[[0, 0]] = 1.0;

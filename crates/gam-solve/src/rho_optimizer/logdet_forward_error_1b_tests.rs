@@ -11,7 +11,6 @@ fn kernel(logdet_correction: f64) -> PenaltySubspaceTrace {
         u_s: Array2::eye(2),
         h_proj_inverse: Array2::eye(2),
         logdet_correction,
-        logdet_error: None,
     }
 }
 
@@ -26,7 +25,4 @@ fn a_kernel_that_replaces_the_determinant_charges_no_operator_bound_2954() {
     // A kernel that adds nothing to the operator's determinant leaves the
     // operator's bound in force.
     assert_eq!(kernel(0.0).determinant_forward_error(operator), operator);
-    // A kernel with a bound of its own states that one.
-    let resolved = PenaltySubspaceTrace { logdet_error: Some(2.0e-15), ..kernel(-0.25) };
-    assert_eq!(resolved.determinant_forward_error(operator), Some(2.0e-15));
 }

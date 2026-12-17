@@ -127,7 +127,6 @@ pub(crate) fn xt_projected_kernel_diagonal_iterator_matches_scalar_reference_bit
         u_s: u_s.clone(),
         h_proj_inverse: h_proj_inverse.clone(),
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     let x = Array2::from_shape_fn((5, 4), |(i, j)| {
         ((i as f64 + 0.3) * 0.19 - (j as f64 + 0.6) * 0.37).sin()
@@ -174,7 +173,6 @@ pub(crate) fn pseudo_logdet_cross_differentiates_the_kept_spectrum_logdet_2952()
         dropped_basis: q0.slice(ndarray::s![.., 2..3]).to_owned(),
         dropped_eigenvalues: array![-0.3],
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     let (reduced_e, reduced_g) = (kernel.reduce(&e), kernel.reduce(&g));
     let analytic = kernel
@@ -249,7 +247,6 @@ pub(crate) fn projected_logdet_cross_reduced_uses_trace_product_reference() {
         u_s: Array2::<f64>::eye(3),
         h_proj_inverse: array![[1.4, 0.2, -0.1], [0.2, 1.9, 0.3], [-0.1, 0.3, 1.6]],
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     let ra = Array2::from_shape_fn((3, 3), |(i, j)| {
         ((i as f64 + 0.6) * 0.22 - (j as f64 + 0.3) * 0.35).sin()
@@ -1488,7 +1485,6 @@ pub(crate) fn batched_penalty_subspace_traces_match_exact_kernel_on_ill_conditio
         u_s: u_s.clone(),
         h_proj_inverse: m,
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     // Drift concentrated on the STIFFEST direction (kernel eval 1e-6):
     // A = σ_max · u₃u₃ᵀ + a mild symmetric background.
@@ -1646,7 +1642,6 @@ pub(crate) fn active_projected_kkt_residual_drops_gauge_mass_of_any_magnitude() 
         u_s: array![[1.0], [0.0]],
         h_proj_inverse: array![[0.25]],
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     let active =
         ProjectedKktResidual::from_active_projected(array![3.0, 4.0]).with_metadata(1.0e-6, 1);
@@ -1675,7 +1670,6 @@ pub(crate) fn active_projected_kkt_residual_rejects_retained_range_leak() {
         u_s: array![[2.0], [0.0]],
         h_proj_inverse: array![[0.25]],
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     let active =
         ProjectedKktResidual::from_active_projected(array![3.0, 4.0]).with_metadata(1.0e-6, 1);
@@ -1732,7 +1726,6 @@ pub(crate) fn build_subspace_kernel(
         u_s: u_s.clone(),
         h_proj_inverse,
         logdet_correction: 0.0,
-        logdet_error: None,
     }
 }
 
@@ -3666,7 +3659,6 @@ pub(crate) fn subspace_projected_leverage_and_adjoint_shortcut_match_dense() {
         u_s: u_s.clone(),
         h_proj_inverse: h_proj_inverse.clone(),
         logdet_correction: 0.0,
-        logdet_error: None,
     };
 
     let x_data = array![
@@ -3793,7 +3785,6 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
             u_s,
             h_proj_inverse,
             logdet_correction: 0.0,
-            logdet_error: None,
         })),
         n_observations: 4,
         nullspace_dim: 2.0,
@@ -3846,7 +3837,6 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
             u_s: array![[0.0], [1.0]],
             h_proj_inverse: array![[1.0 / h_proj]],
             logdet_correction: 0.0,
-            logdet_error: None,
         })),
         n_observations: 4,
         nullspace_dim: 1.0,
@@ -3896,7 +3886,6 @@ pub(crate) fn penalty_subspace_batched_reduction_matches_serial_operator_reducti
         u_s: array![[1.0, 0.0], [0.2, 0.8], [-0.1, 0.6]],
         h_proj_inverse: array![[0.8, 0.1], [0.1, 0.6]],
         logdet_correction: 0.0,
-        logdet_error: None,
     };
     let dense = array![[0.4, 0.1, -0.2], [0.1, 0.7, 0.3], [-0.2, 0.3, 0.5]];
     let op_matrix = array![[0.3, -0.2, 0.1], [-0.2, 0.9, 0.4], [0.1, 0.4, 0.8]];
@@ -4426,7 +4415,6 @@ pub(crate) fn build_projected_rho_gradient_solution(rho: f64) -> InnerSolution<'
             u_s: array![[0.0], [1.0]],
             h_proj_inverse: array![[1.0 / h[[1, 1]]]],
             logdet_correction: 0.0,
-            logdet_error: None,
         })),
         n_observations: 10,
         nullspace_dim: 1.0,
@@ -6116,7 +6104,6 @@ pub(crate) fn build_leak_proof_solution(
             u_s,
             h_proj_inverse: h_proj_inv,
             logdet_correction: 0.0,
-            logdet_error: None,
         }))
     } else {
         None

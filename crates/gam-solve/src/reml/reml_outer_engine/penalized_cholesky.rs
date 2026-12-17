@@ -68,7 +68,6 @@ impl PenalizedCurvature {
             dropped_basis: Array2::zeros((factor.dim(), 0)),
             dropped_eigenvalues: Array1::zeros(0),
             logdet_correction: 0.0,
-            logdet_error: factor.logdet_forward_error(),
         };
         Some((factor.logdet, kernel))
     }

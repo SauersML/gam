@@ -600,10 +600,9 @@ pub(crate) fn install_reported_posterior_mean<F: CustomFamily + Clone + Send + S
 /// normalizer of a constrained mode integrates the face alone, so there value and kernel are those
 /// of `Zᵀ M Z` (gam#2894); with `Z = I` they are the full-space ones bit for bit.
 ///
-/// Where the factor of its parts proves `M` positive definite, every direction counts and value,
-/// error and kernel come from that factor (#3209). Elsewhere they come from the eigenpairs of the
-/// sum, of which at least the penalty's rank on the same geometry is kept, since
-/// `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
+/// Where the factor of its parts proves `M` positive definite, every direction counts and value and
+/// kernel come from that factor (#3209). Elsewhere they come from the eigenpairs of the sum, of
+/// which at least the penalty's rank on the same geometry is kept, since `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
 pub(crate) fn projected_log_determinant(
     precision: &PenalizedCurvature,
     penalty: &Array2<f64>,
@@ -653,7 +652,6 @@ pub(crate) fn projected_log_determinant(
             dropped_eigenvalues: eigenvalues.select(ndarray::Axis(0), &dropped),
             // The caller holds the operator whose log-determinant this one replaces.
             logdet_correction: 0.0,
-            logdet_error: None,
         },
     )))
 }
