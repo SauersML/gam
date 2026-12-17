@@ -69,6 +69,77 @@ impl Hybrid {
     }
 }
 
+/// `φ, q, t, t', t''` at a part of the length scale: the sums of the kernel's parts with 150 digits,
+/// `NAN` where they have no finite limit at the center. With `2p < d` the library takes the constant
+/// `φ(0)` off the value, which no constrained basis sees, and the table has no value either.
+#[test]
+fn duchon_radial_jets_are_exact_near_a_center() {
+    const NAN: f64 = f64::NAN;
+    let table = [
+        (2, 3, 4, 0.0, [-0.005748286044745337, -0.00041320539936482874, 9.531843122602739e-05, NAN, NAN]),
+        (2, 3, 4, 2e-05, [-0.005748286044805045, -0.0004132053993510552, 9.531843111424388e-05, -1.2590304843091547e-08, -0.0006746418550658351]),
+        (2, 3, 4, 0.01, [-0.005748300971728196, -0.00041320195623454443, 9.530529440447455e-05, -2.810692462361824e-06, -0.0002647161667392774]),
+        (2, 3, 4, 1.0, [-0.005892060568059317, -0.0003841419316172705, 7.074811454170126e-05, -3.477707823178864e-05, 5.756958741153179e-06]),
+        (2, 1, 4, 0.0, [-0.004148983335452923, NAN, NAN, NAN, NAN]),
+        (2, 1, 4, 2e-05, [-0.004148983341028232, -0.037000310896423284, 10956010.333291305, -1288942393127.422, 2.274604223216586e+17]),
+        (2, 1, 4, 0.01, [-0.00414966632575356, -0.017323240082455726, 43.81992350930026, -10311.453222060147, 3639356.647233003]),
+        (2, 1, 4, 1.0, [-0.00579841029079546, -0.003162206243580502, 0.0035501969762682145, -0.009586260419964975, 0.03533455139214573]),
+        (3, 2, 2, 0.0, [-0.015622868202767405, -0.07223509283561871, -0.020286159188225482, 0.0, -0.0011978067331655665]),
+        (3, 2, 2, 2e-05, [-0.015622868213205377, -0.07223509283855006, -0.020286159188398566, -2.0362714451620034e-08, -0.0011978067310734694]),
+        (3, 2, 2, 0.01, [-0.015625477708732977, -0.07223582567390095, -0.020286202457367605, -1.0180623817815923e-05, -0.0011975628528396631]),
+        (3, 2, 2, 1.0, [-0.04305038216954997, -0.07963632973733147, -0.020679033245287155, -0.0008593466048336265, -0.0007670980495096838]),
+        (2, 1, 3, 0.0, [-0.04887051471315511, -0.02254695027135184, NAN, NAN, NAN]),
+        (2, 1, 3, 2e-05, [-0.04887051471641313, -0.02254678117012668, 585.1222259183063, -34419321.60062394, 4049331953284.533]),
+        (2, 1, 3, 0.01, [-0.048871327189527976, -0.022462624208412926, 1.1640350239640704, -137.67500225130738, 32394.654398922514]),
+        (2, 1, 3, 1.0, [-0.05532731442729641, -0.015946931388643528, 0.007036154670879874, -0.012285145092887136, 0.03166798237319731]),
+        (2, 3, 1, 0.0, [0.5066620699945067, 0.3005410202636718, 0.027731582031249997, 0.0, -0.0025588541666666663]),
+        (2, 3, 1, 2e-05, [0.5066620700379348, 0.30054102026767904, 0.02773158203088024, -4.350052082960475e-08, -0.002558854166008684]),
+        (2, 3, 1, 0.01, [0.5066729270569588, 0.30054202206540304, 0.027731489593629796, -2.1749796598850144e-05, -0.0025586907312898036]),
+        (2, 3, 1, 1.0, [0.6170227253607924, 0.3104007493024794, 0.026875456701006894, -0.001882374658127467, -0.0016790664398410008]),
+        (1, 9, 3, 0.0, [NAN, -3.0336126328967637e-05, 1.937894681648186e-06, 0.0, -1.7416929687216877e-07]),
+        (1, 9, 3, 2e-05, [NAN, -3.0336126328687615e-05, 1.9378946816230183e-06, -2.9608780467756935e-12, -1.7416929686313776e-07]),
+        (1, 9, 3, 0.01, [NAN, -3.0336056322635912e-05, 1.9378883897959296e-06, -1.4804326264733839e-09, -1.7416703913301963e-07]),
+        (1, 9, 3, 1.0, [NAN, -2.9647265221081245e-05, 1.8763094408321625e-06, -1.418287738724989e-07, -1.526497957509236e-07]),
+        (1, 9, 16, 2e-05, [NAN, -1.8010195714636004e-15, 2.4354305652302247e-14, -1.3034042627365297e-10, 7.667083928772384e-06]),
+        (1, 9, 16, 0.01, [NAN, -1.8005971980314034e-15, 1.058434397529888e-14, -2.606190188962452e-13, 3.067423036571903e-11]),
+        (1, 9, 16, 1.0, [NAN, -1.129644484904836e-15, 1.0097778469111175e-15, -1.627989124230774e-15, 3.163257783526846e-15]),
+    ];
+    for (p, s, d, part, exact) in table {
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
+        let r = part * kernel.length_scale;
+        let jets = kernel.jets(r);
+        let got = [jets.phi, jets.q, jets.t, jets.t_r, jets.t_rr, kernel.value(r)];
+        for (order, (got, exact)) in got.into_iter().zip(exact.into_iter().chain([exact[0]])).enumerate() {
+            if !exact.is_nan() {
+                assert_near(got, exact, 1e-12, format_args!("({p}, {s}, {d}) at {part}, {order}"));
+            }
+        }
+    }
+}
+
+/// The slope in the length scale reads the kernel's radial derivatives, which are infinite at the
+/// center of a kernel this rough. The slope itself is finite there and is the limit from outside.
+#[test]
+fn the_length_scale_slope_of_a_rough_kernel_has_its_limit_at_a_center() {
+    for (p, s, d) in [(2, 1, 4), (2, 0, 2), (2, 1, 3), (2, 1, 2), (3, 2, 4)] {
+        let kernel = Hybrid { p, s, d, length_scale: 0.85 };
+        let coefficients = kernel.coefficients();
+        let at = |r: f64| {
+            duchon_partial_fraction_kernel_psi_triplet(r, 0.85, p, s, d, &coefficients)
+                .expect("the kernel and its slopes")
+        };
+        let ((value, first, second), beside) = (at(0.0), at(1e-7));
+        for (order, (center, near)) in
+            [(value, beside.0), (first, beside.1), (second, beside.2)].into_iter().enumerate()
+        {
+            assert!(
+                (center - near).abs() < 1e-6,
+                "({p}, {s}, {d}), order {order}: {center:e} at the center, {near:e} beside it"
+            );
+        }
+    }
+}
+
 /// `q = φ'/r` and `t = q'/r`.
 #[test]
 fn duchon_radial_jets_are_derivatives() {
@@ -82,12 +153,6 @@ fn duchon_radial_jets_are_derivatives() {
         let t_rr = slope(|h| kernel.jets(r + h).t_r, 1e-2 * r);
         assert_near(jets.t_rr, t_rr, 1e-6, format_args!("t'' at {r}"));
     }
-    // At 0.1 parts near 1e9 cancel to 1e-4, and a difference quotient of t' is 2 % off. These
-    // are the sums of the same parts with 60 digits.
-    let jets = kernel.jets(0.1);
-    assert_near(jets.t, 9.431196787092521e-5, 1e-5, "t at 0.1");
-    assert_near(jets.t_r, -1.6853196075952552e-5, 1e-2, "t' at 0.1");
-    assert_near(jets.t_rr, -0.00010338531058149263, 1e-2, "t'' at 0.1");
 }
 
 #[test]
@@ -96,10 +161,18 @@ fn duchon_radial_jets_have_their_limits_at_a_center() {
     let smooth = kernel(4);
     assert_near(smooth.jets(0.0).t, smooth.jets(0.85e-4).t, 1e-2, "t");
     let smoother = kernel(5);
-    let sixth = duchon_phi_rrrrrr_collision(0.85, 2, 5, 4, &smoother.coefficients());
+    let coefficients = smoother.coefficients();
+    let sixth = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
+        0.85,
+        2,
+        5,
+        4,
+        &coefficients,
+        3,
+    );
     let jets = smoother.jets(0.0);
     assert!(jets.t_r.abs() < 1e-12, "t' is {}", jets.t_r);
-    assert!((jets.t_rr - sixth.expect("the limit") / 15.0).abs() < 1e-12, "t'' is {}", jets.t_rr);
+    assert!((jets.t_rr - sixth.expect("the limit").0 / 15.0).abs() < 1e-12, "t'' is {}", jets.t_rr);
     let (_, first, second) = kernel(3).triplet(0.0);
     let limit = duchonphi_rr_collision_psi_triplet(0.85, 2, 3, 4, &kernel(3).coefficients());
     assert!(first.abs() < 1e-12, "φ' is {first}");
@@ -403,8 +476,7 @@ fn given_contrasts_are_centered() {
     }
 }
 
-/// In even dimensions the terms with `r^{2j}` have logarithms that cancel. The differences
-/// stay out of the range where the kernel itself is made from these derivatives (#2315).
+/// In even dimensions the terms with `r^{2j}` have logarithms that cancel (#2315).
 #[test]
 fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
     for (d, p, s, j, h, limit) in [
@@ -418,8 +490,7 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
         let (pure, logarithm) =
             super::duchon_psi_derivatives::duchon_polyharmonic_block_taylor_r2j(d / 2 + j, d, j);
         assert!(pure == 0.0 && logarithm != 0.0 && coefficients.a[d / 2 + j] != 0.0);
-        assert!(0.5 * h > super::duchon_kernel_math::DUCHON_COLLISION_TAYLOR_REL);
-        let got = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision(
+        let got = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
             1.0,
             p,
             s,
@@ -427,7 +498,8 @@ fn even_derivatives_at_a_center_are_derivatives_in_even_dimensions_2315() {
             &coefficients,
             j,
         )
-        .expect("a derivative");
+        .expect("a derivative")
+        .0;
         let center = kernel.value(0.0);
         let expected = if j == 1 {
             2.0 * (kernel.value(h) - center) / (h * h)

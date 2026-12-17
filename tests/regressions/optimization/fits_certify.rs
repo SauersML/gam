@@ -218,10 +218,10 @@ fn pairs_of_trials(seed: u64) -> EncodedDataset {
 /// (#2412).
 #[test]
 fn groups_without_an_effect_certify_2412() {
+    let mut without_limit = 0;
     let formula = "y ~ x1 + x2 + x3 + group(a) + group(b) + group(c) + s(t, k=6) \
                    + s(t, c, bs=fs, k=4)";
     let weighted = FitConfig { weight_column: Some("trials".to_string()), ..config("binomial") };
-    let mut without_limit = 0;
     for seed in 0..3 {
         let fit = fit_standard(formula, &pairs_of_trials(seed), &weighted).fit;
         let evidence = fit.convergence_evidence();

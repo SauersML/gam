@@ -4940,9 +4940,16 @@ fn test_duchon_radial_jets_use_collision_limits_at_origin() {
     let (phi_rr, _, _) =
         duchonphi_rr_collision_psi_triplet(length_scale, p_order, s_order, k_dim, &coeffs)
             .expect("collision phi_rr");
-    let t_collision = duchon_phi_rrrr_collision(length_scale, p_order, s_order, k_dim, &coeffs)
-        .expect("collision phi''''")
-        / 3.0;
+    let t_collision = super::duchon_psi_derivatives::duchon_phi_even_derivative_collision_psi_triplet(
+        length_scale,
+        p_order,
+        s_order,
+        k_dim,
+        &coeffs,
+        2,
+    )
+    .expect("collision phi''''")
+    .0 / 3.0;
 
     assert!(jets.phi_r.abs() < 1e-12);
     assert!((jets.q - phi_rr).abs() < 1e-12);
