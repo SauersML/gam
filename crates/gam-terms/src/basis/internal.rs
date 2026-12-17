@@ -1,5 +1,9 @@
-//! Clamped knot-vector generation: uniform, quantile and refined-uniform
-//! placement of the interior knots.
+//! Clamped knot-vector generation: interior knots placed evenly, at
+//! quantiles, or one after the other in the fullest interval.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::ops::Range;
 
 use super::*;
 
@@ -163,55 +167,43 @@ pub(super) fn generate_full_knot_vector_quantile(
     Ok(Array::from_vec(knots))
 }
 
-/// The clamped knot vector of [`BSplineKnotPlacement::UniformRefined`]: the
-/// uniform grid of `num_internal_knots.min(root)` internal knots on
-/// `data_range`, refined level by level, where one level gives every knot
-/// interval that holds at least two distinct values of `data` one knot at
-/// its coarsest separating dyadic point. A partial level refines the
-/// intervals holding the most distinct values first (ties left to right), so
-/// the internal knots at `K` are a subset of those at `K + 1`.
+/// The clamped knot vector of [`BSplineKnotPlacement::Fullest`] on `data_range`:
+/// one internal knot at a time in the interval that holds the most distinct
+/// values of `data` (ties left to right), at its coarsest separating dyadic
+/// point.
 ///
 /// Intervals are half-open `[t_j, t_{j+1})` except the last, which also holds
 /// the range maximum, the same convention the basis evaluation uses.
-pub(super) fn generate_full_knot_vector_refined_uniform(
+pub(super) fn generate_full_knot_vector_fullest(
     data: ArrayView1<'_, f64>,
     data_range: (f64, f64),
-    root: usize,
     num_internal_knots: usize,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
-    let uniform = generate_full_knot_vector(data_range, num_internal_knots.min(root), degree)?;
-    if num_internal_knots <= root {
-        return Ok(uniform);
+    if data_range.0 == data_range.1 {
+        return Err(BasisError::DegenerateRange(num_internal_knots));
     }
-    let mut internal: Vec<f64> = uniform
-        .slice(s![degree + 1..uniform.len() - degree - 1])
-        .to_vec();
     let mut distinct: Vec<f64> = data.iter().copied().collect();
     distinct.sort_by(f64::total_cmp);
     distinct.dedup();
-    while internal.len() < num_internal_knots {
-        // (distinct values held, interval position, separating knot)
-        let mut splits: Vec<(usize, usize, f64)> = Vec::with_capacity(internal.len() + 1);
-        let mut lo = 0usize;
-        for j in 0..=internal.len() {
-            let left = if j == 0 { data_range.0 } else { internal[j - 1] };
-            let last = j == internal.len();
-            let right = if last { data_range.1 } else { internal[j] };
-            let hi = if last {
-                distinct.len()
-            } else {
-                lo + distinct[lo..].partition_point(|&v| v < right)
-            };
-            let held = &distinct[lo..hi];
+    // The intervals that a knot can split, each with that knot, and which of them holds most.
+    let mut splits: Vec<(Range<usize>, [f64; 3])> = Vec::new();
+    let mut fullest: BinaryHeap<(usize, Reverse<usize>, usize)> = BinaryHeap::new();
+    let mut internal: Vec<f64> = Vec::with_capacity(num_internal_knots);
+    let mut offered = vec![(0..distinct.len(), data_range.0, data_range.1)];
+    loop {
+        for (held, left, right) in offered.drain(..) {
             if held.len() >= 2
-                && let Some(knot) = separating_dyadic_point(left, right, held)
+                && let Some(knot) = separating_dyadic_point(left, right, &distinct[held.clone()])
             {
-                splits.push((held.len(), j, knot));
+                fullest.push((held.len(), Reverse(held.start), splits.len()));
+                splits.push((held, [left, knot, right]));
             }
-            lo = hi;
         }
-        if splits.is_empty() {
+        if internal.len() == num_internal_knots {
+            break;
+        }
+        let Some((_, _, place)) = fullest.pop() else {
             crate::bail_invalid_basis!(
                 "no knot interval of {} internal knots holds two separable distinct values; \
                  {} internal knots exceed what the {} distinct covariate values resolve",
@@ -219,12 +211,14 @@ pub(super) fn generate_full_knot_vector_refined_uniform(
                 num_internal_knots,
                 distinct.len()
             );
-        }
-        splits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let take = (num_internal_knots - internal.len()).min(splits.len());
-        internal.extend(splits[..take].iter().map(|&(_, _, knot)| knot));
-        internal.sort_by(f64::total_cmp);
+        };
+        let (held, [left, knot, right]) = splits[place].clone();
+        let middle = held.start + distinct[held.clone()].partition_point(|&value| value < knot);
+        internal.push(knot);
+        offered.push((held.start..middle, left, knot));
+        offered.push((middle..held.end, knot, right));
     }
+    internal.sort_by(f64::total_cmp);
     let mut knots = Vec::with_capacity(num_internal_knots + 2 * (degree + 1));
     knots.extend(std::iter::repeat_n(data_range.0, degree + 1));
     knots.extend(internal);

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotPlacement, BSplineKnotSpec, CenterStrategy, DuchonNullspaceOrder,
-    OneDimensionalBoundary, SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
+    BSplineKnotSpec, CenterStrategy, DuchonNullspaceOrder, OneDimensionalBoundary,
+    SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
     default_spherical_harmonic_degree, duchon_nullspace_dimension, penalized_resolution_rank,
     realized_center_strategy, refined_harmonic_degree, refined_internal_knots, refined_num_centers,
@@ -607,7 +607,7 @@ pub fn starting_resolution(
 /// ([`adaptive_resolution_support`]): every knot interval split once, every
 /// center cell given one new center, the harmonic span paired with one new
 /// direction per existing one. An open B-spline's split lands where its
-/// interval's data can resolve it ([`BSplineKnotPlacement::UniformRefined`]).
+/// interval's data can resolve it ([`crate::basis::BSplineKnotPlacement::Fullest`]).
 ///
 /// A level that would leave the support is not taken, since a level clamped to
 /// it would not be nested in the chain: a scalar resolution then stays at
@@ -779,29 +779,22 @@ pub fn adaptive_resolution_width(
 }
 
 /// Write `resolution` into `basis`, keeping its adaptive provenance so every
-/// refit stays owned by the same loop. `start` is the loop's starting
-/// resolution ([`starting_resolution`]), the root the refinement grows from:
-/// a uniform open B-spline keeps its uniform grid up to `start` and refines
-/// past it along the data-bearing chain
-/// ([`BSplineKnotPlacement::UniformRefined`]), so every resolution the loop
-/// proposes is nested in the next (#3993).
+/// refit stays owned by the same loop.
 pub fn apply_adaptive_resolution(
     basis: &mut SmoothBasisSpec,
     data: ArrayView2<'_, f64>,
-    start: &AdaptiveResolution,
     resolution: &AdaptiveResolution,
 ) -> Result<(), String> {
     use SmoothBasisSpec as B;
     if let B::ByVariable { inner, .. } = basis {
-        return apply_adaptive_resolution(inner, data, start, resolution);
+        return apply_adaptive_resolution(inner, data, resolution);
     }
     let current = adaptive_resolution_of(basis).ok_or_else(|| {
         "adaptive resolution requested for a basis nobody left unsized".to_string()
     })?;
-    if !current.same_kind(resolution) || !current.same_kind(start) {
+    if !current.same_kind(resolution) {
         return Err(format!(
-            "adaptive resolution {resolution:?} from {start:?} does not match the basis \
-             resolution {current:?}"
+            "adaptive resolution {resolution:?} does not match the basis resolution {current:?}"
         ));
     }
     if let AdaptiveResolution::Centers(centers) = resolution {
@@ -818,21 +811,8 @@ pub fn apply_adaptive_resolution(
         (B::BSpline1D { spec, .. }, AdaptiveResolution::InternalKnots(k)) => {
             match &mut spec.knotspec {
                 BSplineKnotSpec::Automatic {
-                    num_internal_knots,
-                    placement,
-                    ..
-                } => {
-                    *num_internal_knots = *k;
-                    if matches!(
-                        placement,
-                        BSplineKnotPlacement::Uniform | BSplineKnotPlacement::UniformRefined { .. }
-                    ) {
-                        let AdaptiveResolution::InternalKnots(root) = start else {
-                            return Err(format!("B-spline refinement rooted at {start:?}"));
-                        };
-                        *placement = BSplineKnotPlacement::UniformRefined { root: *root };
-                    }
-                }
+                    num_internal_knots, ..
+                } => *num_internal_knots = *k,
                 other => return Err(unsupported(&format!("B-spline {other:?}"))),
             }
         }

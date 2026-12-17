@@ -2115,7 +2115,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                 }
                 // A cached block the rebuild DROPPED at this psi is a trial whose
                 // rho coordinate has no matrix behind it, not a broken invariant.
-                // MSI job 602008 (`y ~ matern(x, periodic=true, period=2π)`,
+                // A run (`y ~ matern(x, periodic=true, period=2π)`,
                 // n = 400) reached this branch at an ARC trial with psi = 9.43,
                 // where the rebuild kept originals [0, 2] of the 4 cached and the
                 // InvalidInput aborted the whole fit.
@@ -2744,7 +2744,7 @@ mod penalty_alignment_2953_tests {
     }
 
     /// A cached block the rebuild recorded as dropped at this psi is a trial the
-    /// search steps away from, not an inconsistency (MSI 602008).
+    /// search steps away from, not an inconsistency.
     #[test]
     fn a_cached_block_recorded_as_dropped_is_a_trial_refusal_2953() {
         let cached = [

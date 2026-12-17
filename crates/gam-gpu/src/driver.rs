@@ -296,7 +296,7 @@ fn nvrtc_paths_for_runtime(cudart: &Path) -> Option<Vec<PathBuf>> {
 /// directories does not carry NVRTC, so on a pip install NVRTC was unreachable:
 /// the sparse-dictionary device score block refused at its compile with "could
 /// not load any of: libnvrtc.so, …" on an A100 whose environment ships
-/// `nvidia/cuda_nvrtc/lib/libnvrtc.so.12` (job 1253972). Mapped here in the global
+/// `nvidia/cuda_nvrtc/lib/libnvrtc.so.12`. Mapped here in the global
 /// scope the stack preload uses, the bare-soname open then binds to it. When no
 /// runtime is mapped, or NVRTC is already mapped, or no NVRTC sits beside the
 /// runtime, nothing is loaded and cudarc's own walk decides; the searched paths

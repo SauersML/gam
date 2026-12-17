@@ -55,6 +55,22 @@ impl InverseRoot {
         let image = gam_linalg::faer_ndarray::fast_ab(matrix, &self.factor);
         self.factor.iter().zip(&image).map(|(left, right)| left * right).sum()
     }
+
+    /// `F`'s singular values are `1/√σ_i`, and its largest is `H`'s softest mode (gam#2765), which
+    /// is resolved from zero when `relative_error`, that of every `σ_i` (Ostrowski), is below one.
+    ///
+    /// Read only the softest pair: the SVD resolves a stiffer `σ_i` only to a relative
+    /// `p·ε·√(σ_i/σ_min)`.
+    pub(crate) fn span(&self, relative_error: f64) -> Option<InvertedSpan> {
+        let (basis, singular, _) = self.factor.svd(true, false).ok()?;
+        let eigenvalues: Vec<f64> = singular.iter().map(|s| (s * s).recip()).collect();
+        let softest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+        Some(InvertedSpan {
+            basis: basis?,
+            eigenvalues,
+            rounding_band: softest * relative_error,
+        })
+    }
 }
 
 /// An orthonormal basis of the range of a root `B` with `H = BᵀB`, a row for each row of `B`, and
@@ -101,6 +117,7 @@ impl PenaltyRange<'_> {
 /// Implementors:
 /// - `DenseSpectralOperator`: eigendecomposition of dense H
 /// - `DenseCholeskyOperator`: exact LLT of dense positive-definite H
+/// - `PenalizedCholeskyOperator`: the same for `H = C + EᵀE` from its parts
 /// - `PenalizedRoot`: the orthogonal factorization a Gaussian fit was solved with
 /// - `SparseCholeskyOperator`: sparse LLT of positive-definite H
 /// - `FaceModeResponse`: the mode response on an active constraint face
@@ -135,6 +152,11 @@ pub trait HessianFactorization: Send + Sync {
         }
         self.as_exact_dense_spectral()
             .map(|spectral| (spectral.logdet_gradient_factor(), &spectral.projected_factor_cache))
+    }
+
+    /// The parts `H = C + EᵀE` that this operator was built from, where it was.
+    fn penalized_parts(&self) -> Option<&PenalizedCurvature> {
+        None
     }
 
     /// The orthonormal factor of the root of `H`, where this backend factored one.

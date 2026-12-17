@@ -608,7 +608,7 @@ fn only_a_cleared_measured_verdict_publishes_its_shift_1561() {
 /// along it, the verdict is withdrawn as `CriterionContradicted` together with
 /// its floor clearance, and the point ships. The correction then had no
 /// forwarded standard and refused `σ = −1.651e-6` against a bar of `1.333e-7`
-/// (`quality_vs_inla_binomial_smooth_probability`, MSI job 555236). The
+/// (`quality_vs_inla_binomial_smooth_probability`). The
 /// contradiction measured the matrix wrong along that direction by `|λ_min|`,
 /// and that travels as a measured component of `‖δH‖₂`.
 #[test]

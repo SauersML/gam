@@ -2485,7 +2485,7 @@ mod gram_inner_contraction_tests {
         let (n, p) = (64, 8);
         // The synthetic designs draw every entry from [−0.5, 0), and on this kernel
         // every product then shares a sign within its coordinate: absolute and
-        // signed sums agreed to rounding (job 1219893). Alternating the design's sign
+        // signed sums agreed to rounding. Alternating the design's sign
         // across rows and columns gives each coordinate products of both signs.
         let mut kernel = SyntheticKernel::new(n, p, 0x2976);
         for design in kernel.designs.iter_mut() {

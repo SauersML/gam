@@ -3941,10 +3941,16 @@ impl HyperPenaltyDerivative {
     }
 }
 
+impl From<gam_terms::basis::PenaltyPsiDerivative> for HyperPenaltyDerivative {
+    fn from(value: gam_terms::basis::PenaltyPsiDerivative) -> Self {
+        let total_dim = value.matrix.nrows();
+        Self::from_embedded(value, 0..total_dim, total_dim)
+    }
+}
+
 impl From<Array2<f64>> for HyperPenaltyDerivative {
     fn from(value: Array2<f64>) -> Self {
-        let total_dim = value.nrows();
-        Self::from_embedded(value, 0..total_dim, total_dim)
+        gam_terms::basis::PenaltyPsiDerivative::from(value).into()
     }
 }
 
@@ -5216,8 +5222,8 @@ impl RemlArena {
 /// `gam_tensor_te_2d_poisson_matches_mgcv` the verdict engaged at the first
 /// evaluation (`max|γ| = 0.238` against `τ = 0.126`) and not at the Laplace
 /// optimum (`0.066`), so that latch integrated an `m = 8` block at every one of
-/// 132 later inner solutions for a correction the published ρ declines (job
-/// 1246493). A search therefore prices the Laplace criterion, decides once at
+/// 132 later inner solutions for a correction the published ρ declines (cluster
+/// run). A search therefore prices the Laplace criterion, decides once at
 /// its certified optimum, and either declines there or latches and continues
 /// the corrected search from that optimum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

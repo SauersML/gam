@@ -666,8 +666,8 @@ pub struct MultinomialSavedModel {
     /// matrix. It used to recover the matrix as the inverse of the saved covariance
     /// instead, which is a second numerical route to one quantity (#1082). That
     /// inversion's error grows with the covariance's condition number, which the
-    /// selected λ sets (up to 4.9e10 on the penguins real-data fit, pool job
-    /// 580128), and the predictive subtracts the likelihood curvature `XᵀWX` from it.
+    /// selected λ sets (up to 4.9e10 on the penguins real-data fit, cluster
+    /// run), and the predictive subtracts the likelihood curvature `XᵀWX` from it.
     #[serde(default)]
     pub terminal_precision_flat: Option<Vec<f64>>,
     /// Joint coefficient-space influence matrix `F = H⁻¹ X'WX` (#1101),
@@ -1937,10 +1937,12 @@ fn scale_multinomial_formula_penalty(penalty: PenaltyMatrix, scale: f64) -> Pena
         },
         PenaltyMatrix::Blockwise {
             local,
+            factor,
             col_range,
             total_dim,
         } => PenaltyMatrix::Blockwise {
             local: local.mapv(|v| v * scale),
+            factor: factor.map(|factor| Arc::new(&*factor * scale.sqrt())),
             col_range,
             total_dim,
         },

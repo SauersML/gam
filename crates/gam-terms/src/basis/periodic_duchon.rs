@@ -1999,7 +1999,7 @@ pub(crate) fn duchon_operator_penalty_candidates(
 /// Forming the Gram first and passing it through
 /// `ConstructiveQuadratic::try_from_dense_psd` dropped every mode below that
 /// bridge's `dim·1e-10·λ_max` cutoff, which is a topology decision relative to
-/// the spectrum. On the #2735 stress term (MSI 1244869) each axis's factor
+/// the spectrum. On the #2735 stress term each axis's factor
 /// resolved 494 modes, and so did its Gram, but the bridge kept 488 or 483
 /// (axis 1: 484). The kept count then flipped 484 ↔ 483 as ℓ moved by 0.4%,
 /// because λ₄₈₃/λ_max went 5.057e-8 → 4.958e-8 across the 5.000e-8 cutoff, and
@@ -2024,7 +2024,7 @@ mod axis_relevance_factor_rank_2735_tests {
     use super::*;
     use ndarray::Array2;
 
-    /// The rank flip #2735's seed 0 hit (MSI 1244869), rebuilt on a factor whose
+    /// The rank flip #2735's seed 0 hit, rebuilt on a factor whose
     /// spectrum is set instead of searched for. On the stress term's 500-column
     /// relevance Gram of axis 1, `λ₄₈₃/λ_max` was 5.057e-8, 5.013e-8 and
     /// 4.958e-8 at ℓ = 1.0004, 0.9970 and 0.9929 (builds 1, 6 and 7). The dense

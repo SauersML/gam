@@ -3959,7 +3959,7 @@ mod tests {
     #[test]
     fn normal_logcdf_fifth_matches_high_precision_reference_979() {
         // mpmath 1.3, 100 decimal digits, independently differentiating
-        // log(erfc(-x/sqrt(2))/2) five times on MSI. Includes both tails and
+        // log(erfc(-x/sqrt(2))/2) five times on the cluster. Includes both tails and
         // both sign changes of the fifth derivative.
         for (x, reference) in [
             (-100.0, 2.3928167627876771971e-9_f64),
@@ -4009,7 +4009,7 @@ mod tests {
     #[test]
     fn normal_logcdf_sixth_matches_high_precision_reference_2894() {
         // mpmath 1.3, 100 decimal digits, independently differentiating
-        // log(ncdf(x)) six times on MSI. The same run reproduced every fifth
+        // log(ncdf(x)) six times on the cluster. The same run reproduced every fifth
         // reference above digit for digit.
         for (x, reference) in [
             (-100.0, 1.1949750790831413317e-10_f64),
@@ -4199,7 +4199,7 @@ mod tests {
     /// less passes it unexamined. Every entry here is held to that table's `1e-11`
     /// relative contract with no floor, across the continued-fraction left tail,
     /// the origin, and the signed log-magnitude right tail. mpmath 1.3, 100 decimal
-    /// digits, independently differentiating `log(ncdf(x))` on MSI; the same run
+    /// digits, independently differentiating `log(ncdf(x))` on the cluster; the same run
     /// reproduced the table above at `x = −4, −2, 2` digit for digit.
     #[test]
     fn normal_logcdf_derivatives_match_high_precision_reference_in_both_tails_932() {

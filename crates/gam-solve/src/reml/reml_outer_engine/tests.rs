@@ -2852,7 +2852,7 @@ pub(crate) fn envelope_inconsistent_gradient_skips_outer_hessian_assembly() {
 fn a_suppressed_envelope_gradient_is_refused_never_zeroed_979() {
     // A caller that turned the suppressed gradient into zeros handed the outer optimizer a
     // stationary point: BFGS converged on ||g|| = 0 and the screening certificate called it
-    // stationary (#979, job 1131465). Every derivative-bearing mode must refuse, and only a
+    // stationary (#979). Every derivative-bearing mode must refuse, and only a
     // value-only evaluation, whose gradient slot nobody reads, gets the zero placeholder.
     let solution = build_sentinel_tripwire_solution(DispersionHandling::ProfiledGaussian, None);
     for mode in [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian] {
@@ -2967,8 +2967,8 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
 fn an_outer_search_refuses_where_the_envelope_tripwire_fires_979() {
     // Every derivative-bearing evaluation of this objective trips the envelope tripwire. A
     // search that took the suppressed gradient as zeros converged on its first gradient
-    // evaluation and certified |g| = 0; the #979 160x6 survival repro did exactly that (job
-    // 1131465). The search must instead meet the refusal and return no converged result.
+    // evaluation and certified |g| = 0; the #979 160x6 survival repro did exactly that (cluster
+    // run). The search must instead meet the refusal and return no converged result.
     let mut objective = TripwireOuterObjective {
         solution: build_sentinel_tripwire_solution(DispersionHandling::ProfiledGaussian, None),
         derivative_refusals: 0,
@@ -8229,6 +8229,101 @@ pub(crate) fn the_cone_normalizer_outer_derivatives_hold_where_a_normal_curvatur
     }
 }
 
+/// The solution an engine caller hands over at the constrained mode `beta`, with its term priced.
+fn priced_cone_solution(
+    point: &[f64],
+    beta: Array1<f64>,
+    hessian_op: Arc<dyn HessianFactorization>,
+    cone: ConeNormalizerInput,
+) -> InnerSolution<'static> {
+    let plain = build_gaussian_solution_at_beta(point, beta, false);
+    crate::estimate::reml::assembly::InnerAssembly {
+        log_likelihood: plain.log_likelihood,
+        penalty_quadratic: plain.penalty_quadratic,
+        beta: plain.beta,
+        n_observations: plain.n_observations,
+        hessian_op,
+        mode_response_op: None,
+        penalty_coords: plain.penalty_coords,
+        penalty_logdet: plain.penalty_logdet,
+        dispersion: DispersionHandling::Fixed {
+            phi: 1.0,
+            include_logdet_h: true,
+            include_logdet_s: true,
+        },
+        rho_curvature_scale: 1.0,
+        rho_prior: gam_problem::RhoPrior::Flat,
+        hessian_logdet_correction: 0.0,
+        penalty_subspace_trace: None,
+        deriv_provider: None,
+        firth: None,
+        nullspace_dim: None,
+        kkt_residual: None,
+        active_constraints: None,
+        cone_normalizer: Some(Arc::new(cone)),
+        ext_coords: Vec::new(),
+        ext_coord_pair_fn: None,
+        rho_ext_pair_fn: None,
+        fixed_drift_deriv: None,
+        contracted_psi_second_order: None,
+    }
+    .build()
+    .unwrap_or_else(|error| panic!("the constrained mode prices its term: {error}"))
+}
+
+/// gam#3209: a penalty of strength `e³¹` along no axis leaves the constrained term's log-determinant
+/// exact. Its rounding in the sum `Λ` is larger than the resolution of the outer search, so the
+/// installed operator is the one of the parts.
+///
+/// The penalty's row `u` is orthogonal to the mode, which therefore stays the mode with the same
+/// gradient. With `N` everything in `Λ` but that penalty, `ln|Λ| = ln|N| + ln(1 + λ·uᵀN⁻¹u)`.
+#[test]
+fn a_constrained_log_determinant_is_exact_under_a_strong_penalty_3209() {
+    let mut fixture = ConeFaceSwitchFixture::dented(false);
+    fixture.dent = 0.0;
+    let point = fixture.switch;
+    let (beta, active) = fixture.constrained_mode(&point);
+    assert_eq!(active, vec![0], "the first row alone binds");
+    let precision = fixture.precision(&point);
+    let gradient = precision.dot(&beta) - &fixture.xty;
+    // `β × (1, 1, 1)`.
+    let across = array![beta[1] - beta[2], beta[2] - beta[0], beta[0] - beta[1]];
+    let across = &across / across.dot(&across).sqrt();
+    let strength = 31.0_f64.exp();
+    let root = (&across * strength.sqrt()).insert_axis(ndarray::Axis(0));
+    let parts = PenalizedCurvature::new(precision.clone(), root);
+    let solution = priced_cone_solution(
+        &point,
+        beta,
+        factor_penalized_curvature(parts, PseudoLogdetMode::Smooth)
+            .expect("a finite precision decomposes"),
+        ConeNormalizerInput {
+            rows: fixture.rows.clone(),
+            bounds: fixture.bounds.clone(),
+            gradient,
+            constraint_motion: None,
+            profiled_scale: None,
+        },
+    );
+    let term = solution.cone_normalizer.as_ref().expect("the term is priced");
+    let rest = DenseCholeskyOperator::from_positive_definite(&(precision + term.added_precision()))
+        .expect("the rest is positive definite");
+    let exact = rest.logdet() + (strength * across.dot(&rest.solve(&across))).ln_1p();
+    let installed = solution.hessian_op.as_ref();
+    let stated = installed.logdet_forward_error().expect("a factor states its error");
+    assert!(stated < 1e-10, "stated {stated:.3e}");
+    let bar = stated
+        + rest.logdet_forward_error().expect("a factor states its error")
+        + 64.0 * f64::EPSILON * exact.abs();
+    let gap = (installed.logdet() - exact).abs();
+    assert!(gap <= bar, "ln|Λ| is off by {gap:.3e}, stated {stated:.3e}");
+    let summed = installed.assemble_h_dense_for_tangent_projection().expect("a dense operator");
+    let summed = factor_joint_hessian(&summed, PseudoLogdetMode::PositiveDefinite)
+        .expect("the sum still factors");
+    let before = summed.logdet_forward_error().expect("an LLT states it");
+    assert!(before > 1e6 * stated, "the sum states {before:.3e}, the parts {stated:.3e}");
+}
+
 /// gam#4567: recording one coefficient in units `2²⁰` times larger moves the constrained
 /// criterion's `log|Λ|` by exactly `40·ln 2`, and neither its stated error nor its traces. An
 /// eigensolver's error follows `‖Λ‖₂` instead: there it states a thousandth in place of `1e-14`.
@@ -8257,46 +8352,19 @@ pub(crate) fn a_constrained_log_determinant_does_not_depend_on_coefficient_units
         assert_eq!(kept, graded, "{mode:?}");
     }
 
-    let plain = build_gaussian_solution_at_beta(&point, &beta / &units, false);
-    let solution = crate::estimate::reml::assembly::InnerAssembly {
-        log_likelihood: plain.log_likelihood,
-        penalty_quadratic: plain.penalty_quadratic,
-        beta: plain.beta,
-        n_observations: plain.n_observations,
-        hessian_op: factor_joint_hessian(&graded, PseudoLogdetMode::Smooth)
+    let solution = priced_cone_solution(
+        &point,
+        &beta / &units,
+        factor_joint_hessian(&graded, PseudoLogdetMode::Smooth)
             .expect("a finite precision decomposes"),
-        mode_response_op: None,
-        penalty_coords: plain.penalty_coords,
-        penalty_logdet: plain.penalty_logdet,
-        dispersion: DispersionHandling::Fixed {
-            phi: 1.0,
-            include_logdet_h: true,
-            include_logdet_s: true,
-        },
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        deriv_provider: None,
-        firth: None,
-        nullspace_dim: None,
-        kkt_residual: None,
-        active_constraints: None,
-        cone_normalizer: Some(Arc::new(ConeNormalizerInput {
+        ConeNormalizerInput {
             rows: &fixture.rows * &units,
             bounds: fixture.bounds.clone(),
             gradient: &gradient * &units,
             constraint_motion: None,
             profiled_scale: None,
-        })),
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-    }
-    .build()
-    .unwrap_or_else(|error| panic!("the graded mode prices its term: {error}"));
+        },
+    );
     let installed = solution.hessian_op.as_ref();
     let lambda = installed
         .assemble_h_dense_for_tangent_projection()

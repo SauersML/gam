@@ -217,7 +217,7 @@ fn separated_global_empirical_fit_certifies_its_finite_mode_3467() {
 /// gam#2945, gam#2938: a learned Gaussian frailty σ on this fixture is refused once, by name, before
 /// the smoothing search. Its slope carries an intercept and a constant offset, so the likelihood
 /// reads σ only as the observed slope `s(σ)·g` and does not identify it: the inner objective was
-/// flat in σ to seven figures while the criterion fell (gam#2938, job 1230170).
+/// flat in σ to seven figures while the criterion fell (gam#2938).
 #[test]
 fn covariate_constant_slope_learned_sigma_is_refused_by_name_2945() {
     use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};

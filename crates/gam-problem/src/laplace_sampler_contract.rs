@@ -338,9 +338,9 @@ fn axis_resolved(paired_error: f64, resolution_target: f64) -> bool {
 /// has the size of the lower rules' own errors, and a ratio of two of them measures which
 /// degrees rules two orders apart integrate, not how fast the axis contracts. On the q5
 /// fixture's eight axes the first judged ratio, 4 → 5, was ×0.45 to ×0.94, and the next,
-/// 5 → 6, was ×0.044 to ×0.14 (job 1215221). A stop that projected from the first ratio
+/// 5 → 6, was ×0.044 to ×0.14. A stop that projected from the first ratio
 /// refused the q6 and q8 blocks at order 5, where each axis's own one-dimensional ladder
-/// at the mode resolves at order 9 or 11 (job 1232529).
+/// at the mode resolves at order 9 or 11.
 pub fn select_block_quadrature_orders(
     corrector: &dyn LaplaceMarginalCorrector,
     target: &dyn BlockExcessTarget,

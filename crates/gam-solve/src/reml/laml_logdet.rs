@@ -330,8 +330,8 @@ pub(crate) fn assembled_logdet_is_resolved(spectrum: &[f64], assembled_logdet: f
 /// root settles which: if `B` reproduces the caller's `H` to roundoff and resolves
 /// every singular value, `H = BᵀB` is positive definite and is priced from `B`.
 ///
-/// Both verdicts are reached by assembly error alone. Measured on
-/// `large_scale_reml_stress_main` (spec-scale job 658032, p = 500, λ₀ = 1.4e12,
+/// Both verdicts are reached by assembly error alone. Measured on a Duchon smooth of six
+/// variables and 50,000 rows (p = 500, λ₀ = 1.4e12,
 /// ‖H‖₂ = 1.73e11): the refused eigenvalue was −3.69e1 against a band of 1.92e-2,
 /// and `‖√W·X·v‖² + ‖E·Qsᵀ·v‖²` of its eigenvector was +8.82 (gam#2735). On
 /// `large_scale_perf_mixed_three_smooths_n100k` (λ = 1.2e15, band 6.2) the sign of

@@ -241,7 +241,7 @@ key_files0() {
 # images (e.g. HPC compute nodes) ship `sha1sum` but not `shasum`. A missing
 # hasher must be a hard error, never an empty string: an empty digest collapses
 # EVERY cache key to one shared entry, so every request — any args, any tree —
-# serves the same stale exit code and log (observed on MSI compute nodes: a
+# serves the same stale exit code and log (observed on cluster compute nodes: a
 # whole CI loop fake-greened by one cached `cargo update` log).
 if command -v shasum >/dev/null 2>&1; then SHA1_BIN=shasum
 elif command -v sha1sum >/dev/null 2>&1; then SHA1_BIN=sha1sum

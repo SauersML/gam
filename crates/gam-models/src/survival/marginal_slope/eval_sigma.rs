@@ -817,7 +817,7 @@ mod sigma_parameter_jet_release_tests {
     /// caches every distinct required mixed partial, reuses Hessian symmetry,
     /// crosses the same outlined ABI, and returns the same complete 21-scalar
     /// bundle. The contenders alternate sampling order and fold every result
-    /// channel into the feedback checksum. The MSI release harness fails closed
+    /// channel into the feedback checksum. The cluster release harness fails closed
     /// whenever median strongest-hand time over production time is `<= 1`.
     ///
     /// The feedback barrier (no `std::hint::black_box`) nudges the observed

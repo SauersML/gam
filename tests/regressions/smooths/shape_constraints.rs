@@ -211,10 +211,15 @@ fn a_shaped_term_keeps_its_shape_beside_a_free_one() {
 /// trend stays in the residuals, and the free smooth beside it has the errors of the fit without
 /// that term. The slope has no penalty: without its limit it would follow the trend, and the
 /// smooth's strength would be averaged with far smaller residuals.
+///
+/// The two fits can choose different strengths for the free smooth, and then up to one error in twenty
+/// differs by more than a tenth. The median over eight data sets does not. At the chosen strength
+/// alone, without the average over all of them, the errors would be a sixth smaller.
 #[test]
 fn a_free_term_beside_a_flat_one_has_the_errors_of_the_fit_without_it() {
     let flat = ["s(x, shape=monotone_increasing)", "linear(x, min=0, double_penalty=false)"];
-    for (seed, term) in [41, 42, 43].into_iter().flat_map(|seed| flat.map(|term| (seed, term))) {
+    let mut ratios: [Vec<f64>; 2] = Default::default();
+    for seed in 41..49 {
         let mut rng = TestRng::new(seed);
         let [mut x, mut z, mut y] = [(); 3].map(|()| Vec::new());
         for _ in 0..200 {
@@ -225,8 +230,8 @@ fn a_free_term_beside_a_flat_one_has_the_errors_of_the_fit_without_it() {
         }
         let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
         let points = [0.5, 0.05, 0.25, 0.75, 0.95];
-        let [beside, alone] = [format!("y ~ {term} + s(z)"), "y ~ s(z)".to_string()].map(|formula| {
-            let fit = fit_standard(&formula, &data, &FitConfig::default());
+        let errors = |formula: &str| {
+            let fit = fit_standard(formula, &data, &FitConfig::default());
             let design = design_at(&fit, 3, &[(1, &points)]);
             let covariance = fit.fit.beta_covariance_corrected().expect("a corrected covariance");
             [1, 2, 3, 4].map(|point| {
@@ -238,10 +243,17 @@ fn a_free_term_beside_a_flat_one_has_the_errors_of_the_fit_without_it() {
                     covariance.columns().into_iter().map(|column| contrast(column.to_owned())).collect();
                 contrast(half).sqrt()
             })
-        });
-        let ratios: Vec<f64> = beside.iter().zip(&alone).map(|(beside, alone)| beside / alone).collect();
-        let same = ratios.iter().all(|ratio| (0.9..1.1).contains(ratio));
-        assert!(same, "seed {seed}: the errors are {ratios:?} times those without `{term}`");
+        };
+        let alone = errors("y ~ s(z)");
+        for (term, ratios) in flat.iter().zip(&mut ratios) {
+            let beside = errors(&format!("y ~ {term} + s(z)"));
+            ratios.extend(beside.iter().zip(&alone).map(|(beside, alone)| beside / alone));
+        }
+    }
+    for (term, mut ratios) in flat.into_iter().zip(ratios) {
+        ratios.sort_by(f64::total_cmp);
+        let median = 0.5 * (ratios[15] + ratios[16]);
+        assert!((0.97..1.03).contains(&median), "`{term}`: median {median} of {ratios:?}");
     }
 }
 

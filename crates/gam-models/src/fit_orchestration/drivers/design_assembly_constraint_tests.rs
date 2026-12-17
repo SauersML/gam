@@ -3370,7 +3370,7 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
 /// instead of failing the fit (gam#2959). The κ search of this fixture proposed
 /// ψ = −18.269, where the realized block's orthogonality residual against the
 /// collection's constraint block is 9.919e-1, and the untyped error ended the fit
-/// (lane probe job 1255824). The seed itself still places.
+/// (measured). The seed itself still places.
 #[test]
 fn a_trial_the_collection_gauge_cannot_place_refuses_instead_of_failing_2959() {
     let data = array![
@@ -3523,7 +3523,7 @@ fn duchon_terms_participate_in_kappa_optimization() {
     // rows' first coordinate is exactly linear in the row index, so a linspace
     // response lay inside that null space, a zero-residual fit. Its certified κ
     // optimum rested on the primary penalty's leaked null-space mass (8.4e-11
-    // beside 1, gam#2959 lane probe job 1261298): with exact nulls and nothing
+    // beside 1, gam#2959): with exact nulls and nothing
     // else changed, the search railed a smoothing parameter at e^18 and declined
     // to certify.
     let y = data.column(0).mapv(|x: f64| (3.0 * x).sin()) + &data.column(1).mapv(|x: f64| 0.25 * x);
@@ -4150,7 +4150,7 @@ fn a_block_carries_the_factor_of_its_own_matrix_at_every_length_scale() {
     };
     let factor_matches_matrix = |design: &TermCollectionDesign, at: &str| {
         for (index, block) in design.penalties.iter().enumerate() {
-            let Some(gam_terms::smooth::PenaltyStructureHint::EnergyFactor(factor)) =
+            let Some(gam_terms::smooth::PenaltyStructureHint::EnergyFactor { factor, .. }) =
                 &block.structure_hint
             else {
                 panic!("{at}: penalty {index} came without its energy factor");

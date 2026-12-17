@@ -820,7 +820,7 @@ fn prefit_binomial_separation_reads_a_smooth_penalty_null_space_only() {
     ));
 }
 
-/// F4 (bench/pygam_audit): a smooth's null space is penalized only by its
+/// A smooth's null space is penalized only by its
 /// double-penalty ridge, which REML releases along a separator, so a separator
 /// in that null space certifies like one in a parametric column, and so does a
 /// quasi-complete one (margin zero) that the strict certificate cannot claim. A
@@ -1445,7 +1445,7 @@ fn a_second_coefficient_uncertainty_store_is_a_typed_fit_result_invariant_2937()
     // uncertainty store is the factorized standard errors, which may stand in
     // for a covariance but never sit beside one. Publishing both is the engine
     // breaking its own contract, and it must say so in its type rather than as
-    // `InvalidInput` (#2937). Restated from gam-2929's version of this test.
+    // `InvalidInput` (#2937).
     let mut parts = decode_invariant_test_parts();
     assert!(
         parts.covariance_conditional.is_some(),

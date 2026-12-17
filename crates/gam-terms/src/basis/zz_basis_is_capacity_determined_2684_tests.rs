@@ -33,7 +33,7 @@ use ndarray::Array2;
 /// The design the issue reports being refused: 300 rows x 12 f64 columns.
 const REPORTED_DESIGN_BYTES: usize = 300 * 12 * std::mem::size_of::<f64>();
 
-/// Host numbers measured on the MSI compute node in the report: a `--mem=6g`
+/// Host numbers measured on the cluster compute node in the report: a `--mem=6g`
 /// job on a box with ~448 GB free of ~503 GiB total.
 const HOST_AVAILABLE_BYTES: u64 = 448_648_040_448;
 const HOST_TOTAL_BYTES: u64 = 527_799_400 * 1024;

@@ -2015,7 +2015,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
     // ψ rebuild. At `2(p+s) = d+2` stiffness is disabled while its closed-form
     // q=2 predicate still converges; on the `large_scale_reml_stress` κ phase
     // that block was materially indefinite at a trial ψ the value realized
-    // cleanly (MSI job 628719: minimum eigenvalue −3.219e-3 against tolerance
+    // cleanly (minimum eigenvalue −3.219e-3 against tolerance
     // 1.779e-8), and every such refusal halved the outer line search. Pushing
     // each survivor together with its derivatives also makes `original_index`
     // the derivative map by construction, not by the disabled block sitting last.

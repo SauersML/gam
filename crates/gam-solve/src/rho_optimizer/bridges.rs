@@ -2133,7 +2133,7 @@ impl OuterSecondOrderBridge<'_> {
     /// declined adjudication leaves the escape standing, and the objective is
     /// re-evaluated at `x` so ARC's next trial starts from the state it holds.
     ///
-    /// Measured on the penguin real-data arm at `de5cc1107` (pool job 506845):
+    /// Measured on the penguin real-data arm at `de5cc1107`:
     /// seed 1 refused its incumbent `V = 1.092247e1` (`|g| = 6.593e-4`, band
     /// `2.290e-3`) at `λ_min = −3.991e-4` against resolution `2.384e-4` and ran to
     /// `max_iter`. Seeds 2 and 3 and the budget retry followed, and only then did
@@ -3415,7 +3415,7 @@ pub(crate) fn rail_projected_gradient_norm(
 /// anywhere in the range that could falsify it. Counting such a direction as a
 /// strict saddle is what kept the penguin probe's cost-stall guard granting
 /// escapes that each bought ~3e-5 of a 2.5e-5 resolution until the seed ran out
-/// of iterations (λ_min = −6.7e−7, job 383312). `0.0` is the arithmetic shift
+/// of iterations (λ_min = −6.7e−7). `0.0` is the arithmetic shift
 /// alone, the historical verdict bit for bit.
 pub(crate) fn reduced_hessian_psd_at_point(
     x: &Array1<f64>,

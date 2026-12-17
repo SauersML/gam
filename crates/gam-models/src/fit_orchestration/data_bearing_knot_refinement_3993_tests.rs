@@ -2,12 +2,12 @@
 //!
 //! A covariate stretched by one outlier (`x ~ U(0, 1)` plus `x = 1e6`) puts
 //! every uniform knot in the data-free span, and uniform `2K + 1` refinement
-//! needs about `log2(1e6) = 20` levels before the bulk gains a single knot.
-//! [`BSplineKnotPlacement::UniformRefined`] keeps the uniform pilot grid and
-//! splits, per level, only intervals whose observations a knot can separate,
-//! at their coarsest separating dyadic point. These tests pin the chain's
-//! three properties (uniform on covered data, nested in `K`, the bulk resolved
-//! on the outlier design) and the issue's end-to-end reproducer.
+//! needs about `log2(1e6) = 20` levels before the bulk gains a single knot. A
+//! skewed covariate does the same less extremely.
+//! [`BSplineKnotPlacement::Fullest`] puts each knot into the interval that holds
+//! the most distinct values, at its coarsest separating dyadic point. These
+//! tests pin the chain's properties (uniform on covered data, nested in `K`, the
+//! bulk resolved) and the issue's end-to-end reproducer.
 
 use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
@@ -34,14 +34,14 @@ fn outlier_covariate(n: usize, seed: u64) -> Vec<f64> {
     x
 }
 
-/// The internal knots the chain realizes for `num_internal_knots` from `root`.
-fn chain_internal_knots(x: &[f64], root: usize, num_internal_knots: usize) -> Vec<f64> {
+/// The chain's first `num_internal_knots` internal knots.
+fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
     let spec = BSplineBasisSpec {
         degree: DEGREE,
         penalty_order: 2,
         knotspec: BSplineKnotSpec::Automatic {
             num_internal_knots,
-            placement: BSplineKnotPlacement::UniformRefined { root },
+            placement: BSplineKnotPlacement::Fullest,
             adaptive: false,
         },
         double_penalty: false,
@@ -53,7 +53,7 @@ fn chain_internal_knots(x: &[f64], root: usize, num_internal_knots: usize) -> Ve
     // SAFETY: test helper; a chain that cannot build, or builds a basis other
     // than the 1-D B-spline it was asked for, is a fixture defect.
     let built = build_bspline_basis_1d(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("chain at K={num_internal_knots} from root {root}: {e:?}"));
+        .unwrap_or_else(|e| panic!("chain at K={num_internal_knots}: {e:?}"));
     let BasisMetadata::BSpline1D { knots, .. } = built.metadata else {
         panic!("expected BSpline1D metadata");
     };
@@ -63,11 +63,11 @@ fn chain_internal_knots(x: &[f64], root: usize, num_internal_knots: usize) -> Ve
 
 #[test]
 fn chain_is_the_uniform_refinement_on_covered_data_3993() {
-    // Every interval of every level holds data on both sides of its midpoint,
-    // so each level is exactly the uniform `2K + 1` grid (#3078's designs).
+    // Every interval of a level holds more values than any of the next, so
+    // `2^j - 1` knots are exactly the uniform grid (#3078's designs).
     let x: Vec<f64> = (0..=2000).map(|i| i as f64 / 2000.0).collect();
-    for &k in &[15usize, 31, 63] {
-        let chain = chain_internal_knots(&x, 7, k);
+    for k in [1, 3, 7, 15, 31, 63] {
+        let chain = chain_internal_knots(&x, k);
         let uniform = generate_full_knot_vector((0.0, 1.0), k, DEGREE).expect("uniform grid");
         let uniform = &uniform.as_slice().unwrap()[DEGREE + 1..uniform.len() - DEGREE - 1];
         for (a, b) in chain.iter().zip(uniform) {
@@ -76,21 +76,14 @@ fn chain_is_the_uniform_refinement_on_covered_data_3993() {
             assert!((a - b).abs() <= 4.0 * f64::EPSILON, "K={k}: {a} vs {b}");
         }
     }
-    // At or below its root the chain is the uniform grid itself.
-    let root = chain_internal_knots(&x, 7, 7);
-    assert_eq!(root.len(), 7);
-    for (i, knot) in root.iter().enumerate() {
-        assert!((knot - (i + 1) as f64 / 8.0).abs() <= 4.0 * f64::EPSILON);
-    }
 }
 
 #[test]
 fn chain_is_nested_in_the_knot_count_3993() {
     let x = outlier_covariate(300, 3993);
-    let root = 7;
-    let mut previous = chain_internal_knots(&x, root, root);
-    for k in root + 1..=60 {
-        let next = chain_internal_knots(&x, root, k);
+    let mut previous = chain_internal_knots(&x, 1);
+    for k in 2..=60 {
+        let next = chain_internal_knots(&x, k);
         assert!(
             previous.iter().all(|knot| next.contains(knot)),
             "the chain at K={k} must keep every knot of K={}",
@@ -101,24 +94,35 @@ fn chain_is_nested_in_the_knot_count_3993() {
 }
 
 #[test]
-fn chain_spends_its_refinement_on_the_bulk_3993() {
+fn chain_spends_its_knots_on_the_bulk_3993() {
     let x = outlier_covariate(300, 3993);
-    let root = 7;
-    let root_knots = chain_internal_knots(&x, root, root);
-    // Uniform on [min, 1e6]: every pilot knot sits in the data-free span.
-    assert!(root_knots.iter().all(|&knot| knot > 1.0));
-    // One refinement level (7 -> 15): the only intervals holding two
-    // separable values are in the bulk, so every new knot lands in [0, 1].
-    let refined = chain_internal_knots(&x, root, 15);
-    let bulk = refined.iter().filter(|&&knot| knot < 1.0).count();
-    assert_eq!(bulk, 15 - root, "refined knots: {refined:?}");
+    // The first knot parts the outlier from the bulk, and all others part the bulk.
+    for k in [1, 7, 15, 60] {
+        let knots = chain_internal_knots(&x, k);
+        let bulk = knots.iter().filter(|&&knot| knot < 1.0).count();
+        assert_eq!(bulk, k - 1, "{knots:?}");
+    }
     // The chain reaches the support bound K = u - degree - 1.
     let mut distinct = x.clone();
     distinct.sort_by(f64::total_cmp);
     distinct.dedup();
     let support = distinct.len() - DEGREE - 1;
-    let saturated = chain_internal_knots(&x, root, support);
+    let saturated = chain_internal_knots(&x, support);
     assert!(saturated.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn chain_of_a_skewed_covariate_lies_where_its_rows_are() {
+    let mut rng = StdRng::seed_from_u64(1);
+    let normal = Normal::new(0.0_f64, 1.2).expect("a positive spread");
+    let mut x: Vec<f64> = (0..4000).map(|_| normal.sample(&mut rng).exp()).collect();
+    x.sort_by(f64::total_cmp);
+    // Of as many even knots about one and three lie among the lowest 95 % of the rows.
+    for k in [15, 31] {
+        let knots = chain_internal_knots(&x, k);
+        let low = knots.iter().filter(|&&knot| knot <= x[3799]).count();
+        assert!(2 * low > k, "only {low} of {k} knots lie where 95 % of the rows are");
+    }
 }
 
 fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f64>, f64) {
@@ -156,8 +160,6 @@ fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f
 
 #[test]
 fn default_smooth_resolves_the_bulk_behind_an_outlier_3993() {
-    // The first basis has no knot in the bulk, so its best smoothing parameter
-    // can sit at the edge of the range. Growth has to go on from there too.
     (0..8).for_each(resolves_the_bulk);
 }
 

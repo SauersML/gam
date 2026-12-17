@@ -2173,7 +2173,7 @@ fn direction_product(
 /// location-scale third at zero has four negative channels over two axes. Raced
 /// against the hand schedule, a copy of its emitted schedule lost
 /// (`median_ratio` 0.957 and 0.965), and the same copy with the signs on the
-/// direction won (1.033 and 1.041; job 1273155, #932). The move is taken only
+/// direction won (1.033 and 1.041; #932). The move is taken only
 /// when it strictly lowers the count of distinct negations the surface
 /// evaluates, so a surface without negative channels is emitted unchanged.
 ///

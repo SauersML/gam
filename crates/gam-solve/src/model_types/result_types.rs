@@ -3746,7 +3746,7 @@ mod assembly_inner_status_gate_tests {
         }
 
         // A roundoff-sized negative diagonal is inside `se_from_covariance`'s own
-        // band: it mints and derives a zero standard error (gam-2929's arm).
+        // band: it mints and derives a zero standard error.
         let mut parts = parts_with_inner_status(PirlsStatus::Converged);
         parts.covariance_conditional =
             Some(Array2::from_shape_vec((2, 2), vec![2.0, 0.0, 0.0, -1.0e-17]).expect("2x2"));

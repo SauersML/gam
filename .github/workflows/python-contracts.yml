@@ -1,11 +1,9 @@
 name: Python Contracts
 
-# The daily run of every Python test on a fresh wheel, and the same on pull
-# requests that touch Python. Slow tests run in test.yml.
+# Every Python test on a fresh wheel, on pull requests that touch Python and by hand.
+# Slow tests run in test.yml.
 
 on:
-  schedule:
-    - cron: '0 12 * * *'
   workflow_dispatch:
   pull_request:
     paths:
@@ -26,7 +24,7 @@ on:
       - ".github/workflows/python-contracts.yml"
 
 concurrency:
-  # Keyed on the event too, so a dispatch never cancels the scheduled run.
+  # Keyed on the event too, so a pull request never cancels a run started by hand.
   group: python-contracts-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -39,15 +37,7 @@ env:
   SCCACHE_GHA_ENABLED: "true"
 
 jobs:
-  changed:
-    uses: ./.github/workflows/changed-code-gate.yml
-    permissions:
-      actions: read
-      contents: read
-
   python-contracts:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     permissions:
       contents: write
       actions: read
@@ -195,8 +185,6 @@ jobs:
             ${{ runner.temp }}/py1512_memory.log
 
   script-units:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     name: Script unit tests (scripts/tests)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -213,8 +201,6 @@ jobs:
         run: python -m unittest discover -s scripts/tests -v
 
   static-typing:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     name: Static typing (mypy --strict)
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -913,7 +913,7 @@ fn penalty_spec_ridge(spec: &crate::PenaltySpec) -> Option<f64> {
 fn penalty_spec_energy_factor(spec: &crate::PenaltySpec) -> Option<&Array2<f64>> {
     match spec {
         crate::PenaltySpec::Block {
-            structure_hint: Some(PenaltyStructureHint::EnergyFactor(factor)),
+            structure_hint: Some(PenaltyStructureHint::EnergyFactor { factor, .. }),
             ..
         } => Some(factor),
         _ => None,
@@ -1923,9 +1923,10 @@ mod tests {
         let with_factor = crate::PenaltySpec::Block {
             local: local.clone(),
             col_range: 0..dim,
-            structure_hint: Some(crate::smooth::PenaltyStructureHint::EnergyFactor(
-                factor.clone(),
-            )),
+            structure_hint: Some(crate::smooth::PenaltyStructureHint::EnergyFactor {
+                factor: factor.clone(),
+                declared_nullity: 0,
+            }),
         };
         let without_factor = crate::PenaltySpec::Block {
             local: local.clone(),

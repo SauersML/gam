@@ -138,6 +138,7 @@ mod inner_solution;
 mod objective;
 mod outer_derivatives;
 mod outer_entry_helpers;
+mod penalized_cholesky;
 mod penalty_coordinate;
 mod sparse_cholesky_backends;
 
@@ -159,6 +160,7 @@ pub use inner_solution::*;
 pub(crate) use objective::*;
 pub(crate) use outer_derivatives::*;
 pub use outer_entry_helpers::*;
+pub use penalized_cholesky::*;
 pub use penalty_coordinate::*;
 pub use sparse_cholesky_backends::*;
 

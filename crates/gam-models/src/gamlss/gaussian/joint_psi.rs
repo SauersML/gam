@@ -693,7 +693,7 @@ mod observed_single_source_oracle_tests {
         /// specialization must beat; #932 keeps no separate `cfg(test)` hand
         /// restatement for this family. Emits one harness-parsed
         /// `generic_tower_over_production` diagnostic (generic-tower time over production
-        /// time) per derivative channel; the MSI release harness fails closed
+        /// time) per derivative channel; the cluster release harness fails closed
         /// whenever any measured cell is `<= 1`.
         ///
         /// The batch carries distinct certified per-row scalars and distinct

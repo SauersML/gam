@@ -2738,7 +2738,7 @@ mod jet_tower_oracle_tests {
     /// rounding steps of at most ε/2 each, so it is exact to about 7.5ε relative;
     /// two programs make 15ε. The probit stack amplifies a relative error in the
     /// margin by at most about |m| ≲ 3 on this grid, so the bound is 45ε, and the
-    /// band is 64ε relative. Pool job 603819 measured the worst entry at 8.3e-16
+    /// band is 64ε relative. A run measured the worst entry at 8.3e-16
     /// (3.75ε) over 98 entries, with the value bit-identical. The previous band,
     /// `1e-12 + 1e-9·max(|a|, |b|)`, admitted a defect five orders larger than
     /// that. A one-part-in-10¹² corruption of `q1` must trip the band on every row.

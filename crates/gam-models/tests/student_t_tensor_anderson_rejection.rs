@@ -10,8 +10,8 @@
 //! solve crawled, the outer ARC saw an objective the inner solve had not resolved, and the fit
 //! refused with `trust_region_reject_floor` at `|Pg| = 3.1e1` after 67 outer iterations.
 //!
-//! A rejected AA trial now retries the plain LM step at the same damping. The fixture is the
-//! sweep's seed-2 n = 100 `te` cell, exported from `bench/pygam_compare/worker.py::make_data`.
+//! A rejected AA trial now retries the plain LM step at the same damping. The fixture is
+//! one simulated data set (seed 2, n = 100, `te`) of a comparison with pyGAM.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};

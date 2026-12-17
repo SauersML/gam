@@ -1,6 +1,6 @@
 """Model comparison ranks on the smoothing-corrected AIC, in one Rust function.
 
-pyGAM audit d11 (bench/pygam_audit, slop.md G2): ``gamfit.compare_models`` and
+Found in a comparison with pyGAM: ``gamfit.compare_models`` and
 ``Model.evidence`` ranked fits on an uncorrected ``-2*loglik + 2*edf`` that the
 Python FFI assembled from summary fields. It counted no scale parameter and no
 Wood-Pya-Saefken correction for having estimated the smoothing parameters, so on

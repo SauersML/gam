@@ -87,6 +87,22 @@ impl PenaltySpec {
         }
     }
 
+    /// This penalty on a custom family's block of `total_dim` coefficients.
+    pub fn to_penalty_matrix(&self, total_dim: usize) -> gam_problem::PenaltyMatrix {
+        match self {
+            PenaltySpec::Block { local, col_range, structure_hint } => {
+                let hint = structure_hint.as_ref();
+                gam_problem::PenaltyMatrix::Blockwise {
+                    local: local.clone(),
+                    factor: hint.and_then(PenaltyStructureHint::undeclared_factor),
+                    col_range: col_range.clone(),
+                    total_dim,
+                }
+            }
+            PenaltySpec::Dense(matrix) => gam_problem::PenaltyMatrix::Dense(matrix.clone()),
+        }
+    }
+
     /// Materialize the full `p x p` dense penalty matrix.
     /// For `Dense`, this is a clone.  For `Block`, this embeds `local` into a
     /// zero matrix at the given `col_range`.

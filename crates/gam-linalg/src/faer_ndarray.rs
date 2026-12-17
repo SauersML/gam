@@ -229,7 +229,7 @@ impl std::fmt::Display for ParallelismSnapshot {
 ///
 /// These kernels give identical bits at every degree and every pool width (GEMM
 /// 2000, LLT 2000 and Gram 200k×100 at degrees Seq/4/8/16/24/48 on pools of
-/// 1/4/24 threads; pool job 1120486), so the degree moves only the wall time.
+/// 1/4/24 threads), so the degree moves only the wall time.
 #[inline]
 pub fn pool_parallelism() -> Par {
     if in_nested_parallel_region() || faer_sequential_scope_depth() > 0 {
@@ -244,8 +244,8 @@ pub fn pool_parallelism() -> Par {
 /// call.
 ///
 /// A decomposition's arithmetic partition follows its degree — thin QR and SVD
-/// split at `min(degree, K, 4)`, the self-adjoint EVD at every degree ≥ 2 (pool
-/// jobs 1101442 and 1120486) — so a degree read from the pool made a fit a
+/// split at `min(degree, K, 4)`, the self-adjoint EVD at every degree ≥ 2 (two
+/// cluster runs) — so a degree read from the pool made a fit a
 /// function of `RAYON_NUM_THREADS`. On one core sequential is also the fastest
 /// degree; at production sizes it costs 1.2× on QR (50k×200) and nothing on
 /// the SVD.
@@ -262,8 +262,8 @@ pub fn decomposition_parallelism() -> Par {
 /// partitioned at, not the number of threads that execute it, so the degree has
 /// to be a constant of the call and never a runtime quantity such as the pool
 /// width (`Par::rayon(0)`). At n = 7692 degree 24 gave identical words on pools
-/// of width 24, 8 and 1 on EPYC 9534 (job 1161259), EPYC 7702 (job 1159471) and
-/// EPYC 7763 (job 1180582), which also shows identical words across pools at
+/// of width 24, 8 and 1 on EPYC 9534, EPYC 7702 and
+/// EPYC 7763, which also shows identical words across pools at
 /// n = 1500 and 3000 for every fixed degree it measured.
 ///
 /// Up to the size at which faer's tridiagonal reduction starts to split, a team
@@ -291,7 +291,7 @@ pub fn evd_parallelism(n: usize) -> Par {
 /// one pool-independent degree faer's structure offers is the one whose chunks
 /// each carry faer's grain at the first reduction step,
 /// `max(1, ⌊n²/(2·192·256)⌋)`. It loses to task-spawn overhead at production
-/// size (job 1180582, EPYC 7763, faer 0.24.4, median wall time):
+/// size (EPYC 7763, faer 0.24.4, median wall time):
 ///
 /// | n    | pool | degree 24 | grain degree        |
 /// |------|------|-----------|---------------------|
@@ -299,12 +299,12 @@ pub fn evd_parallelism(n: usize) -> Par {
 /// | 7692 | 8    | 42.7 s    | 76.1 s (degree 601) |
 /// | 7692 | 24   | 27.8 s    | 79.6 s (degree 601) |
 ///
-/// **Why 24.** Measured on EPYC 7763 with faer 0.24.4 (job 1180582), at n = 7692,
+/// **Why 24.** Measured on EPYC 7763 with faer 0.24.4, at n = 7692,
 /// the dense exact-A dimension of the manifold-SAE criterion: 4.67× faster than
 /// sequential on a pool of 24 threads, 3.03× on 8, and +0.3% on one thread
 /// (129.9 s against 129.5 s). Earlier cells: +3.5% at n = 1024 and +2.6% at
-/// n = 1500 on one thread (job 1161804), and 8.5× and 5.7× on 24 and 8 threads on
-/// EPYC 9534 (job 1161259). A pool wider than 24 runs the EVD at 24.
+/// n = 1500 on one thread, and 8.5× and 5.7× on 24 and 8 threads on
+/// EPYC 9534. A pool wider than 24 runs the EVD at 24.
 ///
 /// **A deployment choice.** Nothing numerical depends on the value; the words
 /// pin and `evd_deployment_degree_reaches_faer_as_its_chunk_count_2627` gate it.
@@ -2138,6 +2138,29 @@ fn rrqr_nullspace_basis_inner<S: Data<Elem = f64>>(
     Ok((z, rank))
 }
 
+/// `Qᵀ` and `Qᵀ·Eᵀ` for an orthogonal `Q` in which the rows of `E` lie along the leading
+/// coordinates, the longest first (the column-pivoted QR of `Eᵀ`).
+///
+/// `Qᵀ·Eᵀ` is exactly zero past its staircase. `EᵀE + C` rounds at `ε·‖E‖²` in every direction;
+/// in these coordinates it does so only along those that the long rows reach.
+pub fn graded_basis(rows: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
+    let (count, width) = rows.dim();
+    let mut turned = Array2::<f64>::zeros((width, count));
+    if rows.iter().all(|value| *value == 0.0) {
+        return (Array2::eye(width), turned);
+    }
+    let columns = rows.t();
+    let qr = ColumnPivotedQr::new(FaerArrayView::new(&columns).as_ref());
+    let mut turn = Mat::<f64>::from_fn(width, width, |i, j| if i == j { 1.0 } else { 0.0 });
+    apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turn.as_mut());
+    for (column, &row) in qr.forward.iter().enumerate() {
+        for line in 0..qr.r.nrows().min(column + 1) {
+            turned[[line, row]] = qr.r[(line, column)];
+        }
+    }
+    (mat_to_array(turn.as_ref()), turned)
+}
+
 /// Result of a column-pivoted QR with rank detection and column permutation.
 ///
 /// `A · P = Q · R` where the permutation `P` is exposed as the forward index
@@ -2914,7 +2937,7 @@ mod evd_degree_2627_tests {
     /// The deployment degree reaches faer as the chunk count of its tridiagonal
     /// reduction. At n = 1500, above faer's parallel grain, a neighbouring degree
     /// partitions the trailing matvec differently and gives different words (degree
-    /// 22 against 24 in job 1180582). If a faer change stopped reading the degree,
+    /// 22 against 24). If a faer change stopped reading the degree,
     /// or capped its split count below it, these words would agree, and the words
     /// pin above could keep passing with the deployment degree inert.
     #[test]

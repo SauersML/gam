@@ -1051,7 +1051,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     // The coefficient mode every evaluation starts from is the certified mode of
     // the accepted outer iterate, never the last trial's (#2714). This used to
     // be a slot every successful evaluation overwrote, including a BFGS trial
-    // the line search then rejected. Job 657828 measured the cost on
+    // the line search then rejected. A run measured the cost on
     // `latent_loaded_vs_unloaded_fit_selects_its_background_with_rho_2714`: seed
     // 0's first trial at shape 0.70 solved at a higher cost, and every
     // backtracking probe toward shape 0.01 then started from that trial's mode.
@@ -4418,9 +4418,6 @@ use baseline_chart_pairs::{
 };
 use jeffreys_rotated::LatentRotatedRows;
 use row_passes::{LatentPassRow, LatentRowFamily, RowResult, unit_axis};
-
-#[cfg(test)]
-mod tests_rho_domain_2902;
 
 #[cfg(test)]
 mod tests_jeffreys_rotated_2992;

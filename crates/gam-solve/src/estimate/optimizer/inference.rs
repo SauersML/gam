@@ -478,13 +478,14 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
+            let inverse_root = inverse_root(fit, factor)?;
             let averaged = covariance.average_over_strengths(
                 fit,
                 dispersion,
+                &inverse_root,
                 posterior.zip(untruncated.as_ref()),
             )?;
             if posterior.is_none() {
-                let inverse_root = inverse_root(fit, factor)?;
                 let conditional = &inverse_root * dispersion.covariance_scale.sqrt();
                 covariance.roots.corrected = match averaged {
                     Some(averaged) => Some(averaged.covariance_root(&inverse_root)),
@@ -655,7 +656,7 @@ impl CoefficientCovariance {
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
     /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
-    /// the first-order correction.
+    /// the first-order correction. `inverse_root` is a `Z` with `Z·Zᵀ = H⁻¹`.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
     /// a constraint, the parameters of the constrained coefficients keep their part
@@ -666,14 +667,12 @@ impl CoefficientCovariance {
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
+        inverse_root: &Array2<f64>,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<Option<AveragedCorrection>, EstimationError> {
-        let (Some(ambient), Some(rho_covariance), Some(slopes), false) = (
-            constrained.map(|(_, untruncated)| untruncated).or(self.conditional.as_ref()),
-            &self.rho_covariance,
-            &self.slopes,
-            dispersion.is_zero,
-        ) else {
+        let (Some(rho_covariance), Some(slopes), false) =
+            (&self.rho_covariance, &self.slopes, dispersion.is_zero)
+        else {
             return Ok(None);
         };
         let average = |walls: Option<&crate::strength_average::Walls>| {
@@ -683,7 +682,7 @@ impl CoefficientCovariance {
                 fit.lambdas,
                 dispersion.covariance_scale,
                 fit.hessian,
-                &(ambient / dispersion.covariance_scale),
+                inverse_root,
                 rho_covariance,
                 slopes,
                 walls,
@@ -691,7 +690,7 @@ impl CoefficientCovariance {
             .map_err(|error| error.to_string())
         };
         let averaged = match constrained {
-            Some((posterior, _)) => posterior.averaged_correction(ambient, average),
+            Some((posterior, untruncated)) => posterior.averaged_correction(untruncated, average),
             None => average(None),
         }
         .map_err(failed)?;

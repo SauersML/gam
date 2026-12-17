@@ -1,4 +1,4 @@
-"""The daily Rust run counts as measured only when every test of the archive ran (#2705, #2818)."""
+"""The full Rust run counts as measured only when every test of the archive ran (#2705, #2818)."""
 
 from __future__ import annotations
 

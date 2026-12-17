@@ -308,9 +308,9 @@ fn heteroscedastic_records(
 /// surfaces, `Σ d·ln λ(t) + ln S(t)` equals `UnifiedFitResult::log_likelihood`. Before
 /// #2695 the family conditioned every row entering at the origin on `S(entry)`, a factor
 /// that base.rs's origin contract and the prediction route both omit. At main 1a092c7443
-/// these three fits predicted 215.3, 182.8 and 155.3 nats below their own fit (lane probe
-/// job 1279302), and with the whole-residual kernel and the origin rule they agree to four
-/// decimals (1280044).
+/// these three fits predicted 215.3, 182.8 and 155.3 nats below their own fit (in one
+/// run), and with the whole-residual kernel and the origin rule they agree to four
+/// decimals.
 ///
 /// Only the monotone-warp route is covered. The reduced parametric-AFT route (constant-scale
 /// data, no noise formula) predicts 2177 nats below its fit, both on main (1279302) and with

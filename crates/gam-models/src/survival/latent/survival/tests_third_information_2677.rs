@@ -24,7 +24,7 @@ const ABSOLUTE_TOLERANCE: f64 = 1.0e-9;
 /// The production contracted derivatives read cumulants out of a moment table
 /// through cancellation, so one evaluation carries far more rounding than
 /// `ε·max|F|`, and the stencil amplifies it by `1/h`. The two steps' disagreement
-/// measures the oracle's own resolution, truncation included. Job 1223327 measured
+/// measures the oracle's own resolution, truncation included. A run measured
 /// the exact-event row's log-σ channel: the estimates scatter by about ±3e-9 (2e-6
 /// to 4e-6 relative) around the exact fifth for `h` from 4e-3 to 1e-3, alternating
 /// in sign, and grow as `h` shrinks below that.

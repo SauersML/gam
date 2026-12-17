@@ -2022,15 +2022,12 @@ pub(crate) fn automatic_knot_vector(
         BSplineKnotPlacement::Quantile => {
             internal::generate_full_knot_vector_quantile(data, num_internal_knots, degree)
         }
-        BSplineKnotPlacement::UniformRefined { root } => {
-            internal::generate_full_knot_vector_refined_uniform(
-                data,
-                finite_data_range(data)?,
-                root,
-                num_internal_knots,
-                degree,
-            )
-        }
+        BSplineKnotPlacement::Fullest => internal::generate_full_knot_vector_fullest(
+            data,
+            finite_data_range(data)?,
+            num_internal_knots,
+            degree,
+        ),
     }
 }
 

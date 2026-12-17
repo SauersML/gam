@@ -77,7 +77,7 @@ impl RemlLamlResult {
     /// envelope-gradient tripwire suppressed an invalid descent direction. There is no
     /// gradient at that θ, and zeros would say the point is stationary. On the #979
     /// 160×6 survival repro they did: BFGS reported "Converged by gradient ||g||=0" and
-    /// the screening certificate read |g| = 0 as stationary (job 1131465). That
+    /// the screening certificate read |g| = 0 as stationary. That
     /// evaluation is refused instead, so the outer search retreats from the trial or
     /// rejects the seed, which is what the tripwire exists to cause.
     pub fn gradient_for_mode(&mut self, mode: EvalMode, dim: usize) -> Result<Array1<f64>, String> {
@@ -106,7 +106,7 @@ impl RemlLamlResult {
 /// before anything is priced. The cubic share `5t₃²/(24σ³)` is a RECORD, not a refusal. It
 /// measures how non-Gaussian the posterior is along `v` at one point, which does not tell a mode
 /// folding along the search path (`σ → 0`) from a well-conditioned mode with a large third
-/// derivative. Refusing on it was measured wrong (gate job 1219877): a mode at `σ = 2`, `t₃ = 8.5`
+/// derivative. Refusing on it was measured wrong: a mode at `σ = 2`, `t₃ = 8.5`
 /// (share 1.875) was refused; on the #2894 repro 122 of 387 graded evaluations refused, 80 of them
 /// at `σ ≥ 0.1`; and six custom-family pins went red. A fold test compares the fold distance
 /// `σ/|t₃|` with the inner mode's motion along `v`, and is its own derivation.
@@ -169,7 +169,7 @@ impl InnerModeFold {
     /// the term it corrects is not a correction, and that is the whole of it.
     ///
     /// This is a DISCOVERY condition and never a refusal. Refusing on the same share was measured
-    /// wrong (gate job 1219877: a mode at `σ = 2`, `t₃ = 8.5` refused; 122 of 387 graded
+    /// wrong (a mode at `σ = 2`, `t₃ = 8.5` refused; 122 of 387 graded
     /// evaluations refused on the #2894 repro, 80 of them at `σ ≥ 0.1`; six custom-family pins
     /// red), and that measurement stands — a well-conditioned mode with a large third derivative
     /// is not at a fold. What the share does say is where looking for another basin is worth one

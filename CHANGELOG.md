@@ -1,9 +1,9 @@
 ## Unreleased
 
-- **Quantiles, means and draws of a transformation-normal model are exact.** They were read from a
-  table of the transformation with 28 steps between two knots, off by about 1e-5. They now come from
-  the transformation itself. In a gap of the response the uncertainty of the mean no longer loses
-  digits.
+- **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
+  the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
+  larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
+  data get almost the same knots as before. `knot_placement=uniform` now keeps even knots at every size.
 
 - **A learned link beside smooths of default size takes one fit less.** The size of the smooths is
   chosen by fitting the model at several sizes. The fit at the chosen size was then done once more,
@@ -20,6 +20,11 @@
   averaged over a plain normal law. Far outside the data the average can hang on just the curves that
   the fit excludes, and then the mean survival rose. The fit now keeps its bounds, and the prediction
   stays inside them wherever its average reaches them. The refusal itself is as strict as before.
+
+- **Quantiles, means and draws of a transformation-normal model are exact.** They were read from a
+  table of the transformation with 28 steps between two knots, off by about 1e-5. They now come from
+  the transformation itself. In a gap of the response the uncertainty of the mean no longer loses
+  digits.
 
 <!--
 One line per change that a user can notice: what is different, not how it was done.

@@ -1648,7 +1648,7 @@ impl DuchonHybridEvaluator {
     /// with it and projecting afterwards cancels about `2b · log₁₀ ℓ` digits. At
     /// `d = 6`, `p = s = 2`, `ℓ ≈ 2e7`, `max|K_CC|` was 1e11 against
     /// `max|Zᵀ K Z|` ≈ 1e-2, and the constrained penalty went indefinite
-    /// (gam#2735, MSI job 1152423). The represented function differs from `φ`
+    /// (gam#2735). The represented function differs from `φ`
     /// by that constant alone, so every projected quantity is unchanged in
     /// exact arithmetic. The scaling-law ψ derivative `δ φ + r φ_r` also stays
     /// exact for it, because `∂/∂ln κ` of `c₀ κ^δ` is `δ c₀ κ^δ`. A kernel

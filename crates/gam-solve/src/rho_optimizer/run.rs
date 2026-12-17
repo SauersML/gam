@@ -7877,7 +7877,7 @@ pub(crate) fn run_fixed_point_outer_solver(
             // L2 test. A small step is not stationarity. The EFS update is a ratio
             // of traces whose ZERO is the stationarity equation, but its magnitude
             // is not denominated in the gradient the certificate bounds. On an SAE
-            // manifold fit (sw7-logs/m4_A_info.log) the walk stopped after 7m32s and
+            // manifold fit the walk stopped after 7m32s and
             // screening then refused the point at |Pg| = 2.010 against a band of
             // 9.699e-5. The seed was abandoned there, and the refuted checkpoint
             // reached the analytic-gradient plan only after every remaining seed

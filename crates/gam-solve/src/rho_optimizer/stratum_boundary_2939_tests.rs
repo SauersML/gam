@@ -199,7 +199,7 @@ fn a_search_pinned_at_its_rank_boundary_crosses_after_one_window_2939() {
     // just inside the boundary, and the first ones are lower than the search's incumbent
     // at the time. On main at d2f73efe17 the seed escaped window after window, pinned
     // at the boundary with |Pg| growing from 3.6 to 8.7, and the fit refused after 116
-    // requests (job 1201363).
+    // requests.
     let fixture = StratumFixture {
         cutoff: 0.05,
         center0: 4.0,

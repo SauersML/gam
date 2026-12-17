@@ -12,7 +12,7 @@ import pytest
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 # An example whose measured cost is legitimate but too large for the default job is
-# marked slow, beside its measurement, and runs where slow tests are scheduled.
+# marked slow, beside its measurement, and runs with the slow tests in test.yml.
 SLOW_EXAMPLES = {
     # 42.3 s end to end on a cluster node at RAYON_NUM_THREADS=4 against the 60 s cap below.
     # 31.28 s of it is the torus te(k=[20, 20]) candidate: p = 400 dense
