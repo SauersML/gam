@@ -913,15 +913,17 @@ mod learned_link_tests {
                     row,
                 )
                 .expect("the traces of all pairs");
-            for (index, &(a, b)) in pairs.iter().enumerate() {
-                let u = second_modes.column(index).to_owned();
-                let (a, b) = (directions.column(a).to_owned(), directions.column(b).to_owned());
-                let first = channels
-                    .hessian_along::<5, MeanWiggleRow>(&u, Some(&sample), row)
-                    .expect("the drift along the second mode");
-                let second = channels
-                    .hessian_along_both::<5, MeanWiggleRow>(&a, &b, Some(&sample), row)
-                    .expect("the drift along both directions");
+            let modes: Vec<Array1<f64>> =
+                second_modes.columns().into_iter().map(|mode| mode.to_owned()).collect();
+            let both = pairs
+                .map(|(a, b)| (directions.column(a).to_owned(), directions.column(b).to_owned()));
+            let first = channels
+                .hessians_along::<5, MeanWiggleRow>(&modes, Some(&sample), row)
+                .expect("the drifts along the second modes");
+            let second = channels
+                .hessians_along_both::<5, MeanWiggleRow>(&both, Some(&sample), row)
+                .expect("the drifts along both directions");
+            for (index, (first, second)) in first.iter().zip(&second).enumerate() {
                 let parts = [first, second].map(|part| part.trace_projected_factor(&factor));
                 let expected: f64 = parts.iter().sum();
                 let scale = parts[0].abs() + parts[1].abs();

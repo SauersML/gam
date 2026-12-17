@@ -177,6 +177,10 @@ impl<const K: usize, F: ChannelRowFamily<K>> WiggleHessianWorkspace<K, F> {
     }
 }
 
+fn shared(operator: RowCoeffOperator) -> Option<Arc<dyn gam_problem::HyperOperator>> {
+    Some(Arc::new(operator))
+}
+
 impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
     for WiggleHessianWorkspace<K, F>
 {
@@ -227,13 +231,17 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         &self,
         u: &Array1<f64>,
     ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
+        Ok(self.directional_derivative_operators(std::slice::from_ref(u))?.remove(0))
+    }
+
+    fn directional_derivative_operators(
+        &self,
+        directions: &[Array1<f64>],
+    ) -> Result<Vec<Option<Arc<dyn gam_problem::HyperOperator>>>, String> {
         let (channels, rows) = self.derivatives()?;
-        let operator = channels.hessian_along::<K, F::Row>(
-            u,
-            self.row_factor.as_ref(),
-            |i| Ok(rows[i]),
-        )?;
-        Ok(Some(Arc::new(operator)))
+        let factor = self.row_factor.as_ref();
+        let operators = channels.hessians_along::<K, F::Row>(directions, factor, |i| Ok(rows[i]))?;
+        Ok(operators.into_iter().map(shared).collect())
     }
 
     fn second_directional_derivative(
@@ -251,14 +259,18 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
+        let pair = (u.clone(), v.clone());
+        Ok(self.second_directional_derivative_operators(&[pair])?.remove(0))
+    }
+
+    fn second_directional_derivative_operators(
+        &self,
+        pairs: &[(Array1<f64>, Array1<f64>)],
+    ) -> Result<Vec<Option<Arc<dyn gam_problem::HyperOperator>>>, String> {
         let (channels, rows) = self.derivatives()?;
-        let operator = channels.hessian_along_both::<K, F::Row>(
-            u,
-            v,
-            self.row_factor.as_ref(),
-            |i| Ok(rows[i]),
-        )?;
-        Ok(Some(Arc::new(operator)))
+        let factor = self.row_factor.as_ref();
+        let operators = channels.hessians_along_both::<K, F::Row>(pairs, factor, |i| Ok(rows[i]))?;
+        Ok(operators.into_iter().map(shared).collect())
     }
 
     fn projected_second_correction_traces(
