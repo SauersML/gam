@@ -611,7 +611,7 @@ mod tests {
     pub(crate) fn beta_original_from_bundle(bundle: &EvalShared) -> Array1<f64> {
         let pr = bundle.pirls_result.as_ref();
         match pr.coordinate_frame {
-            PirlsCoordinateFrame::OriginalSparseNative => pr.beta_transformed.as_ref().clone(),
+            PirlsCoordinateFrame::Original => pr.beta_transformed.as_ref().clone(),
             PirlsCoordinateFrame::TransformedQs => {
                 pr.reparam_result.qs.dot(pr.beta_transformed.as_ref())
             }
@@ -647,7 +647,7 @@ mod tests {
     pub(crate) fn h_original_from_bundle(bundle: &EvalShared) -> Array2<f64> {
         let pr = bundle.pirls_result.as_ref();
         match pr.coordinate_frame {
-            PirlsCoordinateFrame::OriginalSparseNative => bundle.h_total.as_ref().clone(),
+            PirlsCoordinateFrame::Original => bundle.h_total.as_ref().clone(),
             PirlsCoordinateFrame::TransformedQs => {
                 let qs = &pr.reparam_result.qs;
                 let tmp = gam_linalg::faer_ndarray::fast_ab(qs, bundle.h_total.as_ref());

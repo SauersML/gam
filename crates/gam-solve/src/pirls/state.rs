@@ -18,11 +18,12 @@ pub enum PirlsLinearSolvePath {
     SparseNative,
 }
 
-/// Coordinate frame for the PIRLS inner iteration.
+/// The basis of a P-IRLS result: the reparameterization's `Qs`, or the design's own (`Qs = I`), in
+/// which a sparse solve and a Gaussian fit without constraints stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PirlsCoordinateFrame {
     TransformedQs,
-    OriginalSparseNative,
+    Original,
 }
 
 /// Firth bias-reduction diagnostics at convergence.
@@ -699,8 +700,15 @@ impl PirlsResult {
                 score_d_array.clone().into(),
             )
         };
-        // Lazy rehydration: wrap in ReparamOperator instead of materializing X·Qs.
-        let qs_arc = Arc::new(self.reparam_result.qs.clone());
+        // `X·Qs` stays a lazy operator.
+        let x_transformed = match self.coordinate_frame {
+            PirlsCoordinateFrame::Original => x_original.clone(),
+            PirlsCoordinateFrame::TransformedQs => {
+                let qs = Arc::new(self.reparam_result.qs.clone());
+                let product = ReparamOperator::new(x_original.clone(), qs);
+                DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(product)))
+            }
+        };
         Ok(Self {
             likelihood: self.likelihood.clone(),
             beta_transformed: self.beta_transformed.clone(),
@@ -742,9 +750,7 @@ impl PirlsResult {
             constraint_kkt: self.constraint_kkt.clone(),
             linear_constraints_transformed: self.linear_constraints_transformed.clone(),
             reparam_result: self.reparam_result.clone(),
-            x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Arc::new(ReparamOperator::new(x_original.clone(), qs_arc)),
-            )),
+            x_transformed,
             coordinate_frame: self.coordinate_frame,
             cache_compacted: false,
             min_penalized_deviance: self.min_penalized_deviance,

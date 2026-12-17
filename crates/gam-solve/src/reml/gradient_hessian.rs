@@ -58,7 +58,7 @@ impl<'a> RemlState<'a> {
         vector: &Array1<f64>,
     ) -> Array1<f64> {
         match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => vector.clone(),
+            pirls::PirlsCoordinateFrame::Original => vector.clone(),
             pirls::PirlsCoordinateFrame::TransformedQs => {
                 pirls_result.reparam_result.qs.dot(vector)
             }
@@ -72,7 +72,7 @@ impl<'a> RemlState<'a> {
         rows: &Array2<f64>,
     ) -> Array2<f64> {
         match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => rows.clone(),
+            pirls::PirlsCoordinateFrame::Original => rows.clone(),
             pirls::PirlsCoordinateFrame::TransformedQs => {
                 gam_linalg::faer_ndarray::fast_abt(rows, &pirls_result.reparam_result.qs)
             }
@@ -85,7 +85,7 @@ impl<'a> RemlState<'a> {
         matrix: &Array2<f64>,
     ) -> Array2<f64> {
         match pirls_result.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => matrix.clone(),
+            pirls::PirlsCoordinateFrame::Original => matrix.clone(),
             pirls::PirlsCoordinateFrame::TransformedQs => {
                 let qs = &pirls_result.reparam_result.qs;
                 let tmp = gam_linalg::faer_ndarray::fast_ab(qs, matrix);
@@ -1716,7 +1716,7 @@ impl<'a> RemlState<'a> {
             pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
                 self.update_flat_glm_first_step_gram_from(pr);
                 let beta_original = match pr.coordinate_frame {
-                    pirls::PirlsCoordinateFrame::OriginalSparseNative => {
+                    pirls::PirlsCoordinateFrame::Original => {
                         pr.beta_transformed.as_ref().clone()
                     }
                     pirls::PirlsCoordinateFrame::TransformedQs => {
@@ -1763,7 +1763,7 @@ impl<'a> RemlState<'a> {
         gam_linalg::matrix::symmetrize_in_place(&mut gram_transformed);
 
         let mut gram_original = match pr.coordinate_frame {
-            pirls::PirlsCoordinateFrame::OriginalSparseNative => gram_transformed,
+            pirls::PirlsCoordinateFrame::Original => gram_transformed,
             pirls::PirlsCoordinateFrame::TransformedQs => {
                 let left =
                     gam_linalg::faer_ndarray::fast_ab(&pr.reparam_result.qs, &gram_transformed);
@@ -2229,7 +2229,7 @@ impl<'a> RemlState<'a> {
         if let Some(firth_op) = firth_dense_operator.as_ref() {
             let hphi = firth_op.hphi_at_mode()?;
             h_total -= &match pirls_result.coordinate_frame {
-                pirls::PirlsCoordinateFrame::OriginalSparseNative => hphi,
+                pirls::PirlsCoordinateFrame::Original => hphi,
                 pirls::PirlsCoordinateFrame::TransformedQs => {
                     let qs = &pirls_result.reparam_result.qs;
                     gam_linalg::faer_ndarray::fast_atb(
@@ -2255,9 +2255,9 @@ impl<'a> RemlState<'a> {
         })
     }
 
-    /// The sparse exact-SPD bundle at `rho`, or `None` when the inner solve
-    /// returned its mode outside the sparse-native frame. P-IRLS routes its own
-    /// linear solve, so such a mode has no sparse exact system to assemble.
+    /// The sparse exact-SPD bundle at `rho`, or `None` when the inner solve was
+    /// not a sparse one. P-IRLS routes its own linear solve, so such a mode has
+    /// no sparse exact system to assemble.
     /// Every other failure is an error of this evaluation and is returned as one
     /// (#3636).
     pub(super) fn prepare_sparse_eval_bundlewithkey(
@@ -2273,10 +2273,9 @@ impl<'a> RemlState<'a> {
             crate::bail_invalid_estim!("sparse exact geometry does not support coefficient constraints");
         }
         let (pirls_result, rows) = self.execute_pirls_if_needed(rho, rows)?;
-        if !matches!(
-            pirls_result.coordinate_frame,
-            pirls::PirlsCoordinateFrame::OriginalSparseNative
-        ) {
+        if pirls_result.coordinate_frame != pirls::PirlsCoordinateFrame::Original
+            || pirls_result.penalized_root.is_some()
+        {
             return Ok(None);
         }
         let x_sparse = self.x().as_sparse().ok_or_else(|| {

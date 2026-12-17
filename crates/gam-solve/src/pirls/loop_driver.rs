@@ -563,14 +563,24 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let use_sparse_native = matches!(solver_decision.path, PirlsLinearSolvePath::SparseNative);
 
+    // A Gaussian identity fit without a bound is linear, so one solve is the exact minimizer. Other
+    // responses with an identity link are not quadratic, and a bound makes it an active-set problem.
+    let is_one_solve = matches!(link_function, LinkFunction::Identity)
+        && likelihood.spec.is_gaussian_identity()
+        && penalty.linear_constraints_original.is_none()
+        && !penalty
+            .coefficient_lower_bounds
+            .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
+
     // The weighted penalty with its root, log-determinant and derivatives. REML reads this same
-    // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. The
-    // sparse solve stays in the design's coordinates (`qs = I`), and its penalty is decomposed
-    // block by block: a random effect with thousands of levels never meets a p×p factorization.
-    let frame = if use_sparse_native {
-        PenaltyFrame::Original
+    // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. A sparse
+    // solve and a single one stay in the design's coordinates (`qs = I`), and their penalty is
+    // decomposed block by block: a random effect with thousands of levels never meets a p×p
+    // factorization.
+    let (frame, coordinate_frame) = if use_sparse_native || is_one_solve {
+        (PenaltyFrame::Original, PirlsCoordinateFrame::Original)
     } else {
-        PenaltyFrame::Transformed
+        (PenaltyFrame::Transformed, PirlsCoordinateFrame::TransformedQs)
     };
     let reparam = stable_reparameterization(
         penalty.canonical_penalties,
@@ -579,8 +589,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         penalty.reparam_invariant,
         frame,
     )?;
-    let transform_active =
-        (!use_sparse_native).then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
+    let transform_active = (coordinate_frame == PirlsCoordinateFrame::TransformedQs)
+        .then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
     let penalty_active = PirlsPenalty {
         gram: reparam.s_transformed.clone(),
         root: reparam.e_transformed.clone(),
@@ -590,84 +600,36 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?,
     )?;
 
-    let coordinate_frame = if use_sparse_native {
-        PirlsCoordinateFrame::OriginalSparseNative
-    } else {
-        PirlsCoordinateFrame::TransformedQs
-    };
-    if matches!(link_function, LinkFunction::Identity)
-        && likelihood.spec.is_gaussian_identity()
-        && linear_constraints.is_none()
-    {
-        // Gaussian-Identity zero-iteration exact solve. The unconstrained
-        // penalized least-squares system is linear, so for a Gaussian identity
-        // model a single solve is the exact minimizer and no PIRLS iteration is
-        // needed. Other identity-link families (Student-t) have a non-quadratic
-        // likelihood and take the iterative loop below.
-        //
-        // This shortcut is only valid in the *unconstrained* convex program.
-        // When shape/box/linear inequality constraints are present (e.g. a
-        // `shape=monotone_increasing` smooth, whose cumulative-sum box-reparam
-        // bounds `γ_j ≥ 0` are folded into `linear_constraints` above), the
-        // minimizer is the solution of an inequality-constrained QP, not the
-        // plain normal-equations solve. Taking this branch then returns the
-        // unconstrained β, which generically violates the constraints and is
-        // rejected by the REML startup KKT gate (`enforce_constraint_kkt`),
-        // aborting the whole fit. Gating on `linear_constraints.is_none()`
-        // routes every constrained Identity fit to the iterative loop below,
-        // which builds a feasible initial point and solves the exact QP via
-        // the active-set solver.
-        //
-        // Apply the Gaussian-Identity fixed-data cache only when every
-        // precondition for the short-circuit's exact reuse holds: the family
-        // really is Gaussian (z = y), there is no Firth bias-reduction term,
-        // no coefficient lower bounds, and no linear inequality constraints
-        // — anything that would change the right-hand side or the system
-        // beyond the additive penalty would invalidate the cache.
-        let cache_eligible = gaussian_fixed_cache.is_some()
-            && likelihood.spec.is_gaussian_identity()
-            && !config.firth_bias_reduction
-            && penalty.coefficient_lower_bounds.is_none()
-            && penalty.linear_constraints_original.is_none();
-        let cache_for_solve = if cache_eligible {
-            gaussian_fixed_cache
-        } else {
+    if is_one_solve {
+        // Without the Jeffreys term all that moves between two strengths is the penalty.
+        let cache_for_solve = gaussian_fixed_cache.filter(|_| !config.firth_bias_reduction);
+        let components = if use_sparse_native {
             None
-        };
-        let components = PenaltyComponents {
-            canonical: penalty.canonical_penalties,
-            projected: if use_sparse_native {
-                None
-            } else {
-                projected_canonical_penalties(&reparam, penalty.canonical_penalties)?
-            },
-            lambdas: lambdas_slice,
+        } else {
+            Some(PenaltyComponents {
+                canonical: penalty.canonical_penalties,
+                projected: projected_canonical_penalties(&reparam, penalty.canonical_penalties)?,
+                lambdas: lambdas_slice,
+            })
         };
         let pls_result = solve_penalized_least_squares_implicit(
             &x_original,
-            transform_active.as_ref(),
             || &y - &offset,
             priorweights,
             &penalty_active,
-            &components,
+            components.as_ref(),
             cache_for_solve,
         )?;
 
-        let beta_transformed = pls_result.beta;
+        let beta = pls_result.beta;
         let penalized_hessian = pls_result.penalized_hessian;
         let edf = pls_result.edf;
         // A dense solve knows the deviance, the penalty and both scores from its factor, without the
         // rounding of the coefficients. A sparse one forms them from the coefficients.
         let (penalized_root, read) = pls_result.root.unzip();
 
-        // eta = offset + X Qs beta (composed, no materialization). A pure-rho
-        // criterion evaluation skips it: the Gaussian objective and gradient are
-        // fully determined by what the cache holds of the rows.
-        let qbeta = match (&read, transform_active.as_ref()) {
-            (Some(read), _) => read.beta.clone(),
-            (None, Some(transform)) => transform.apply(beta_transformed.as_ref()),
-            (None, None) => beta_transformed.as_ref().clone(),
-        };
+        // A pure-rho criterion evaluation skips `η = offset + Xβ`: the Gaussian objective and
+        // gradient are fully determined by what the cache holds of the rows.
         let sufficient_statistics = cache_for_solve.zip(cost_only_gaussian_rows);
 
         // The length-`n` row arrays of the zero-iteration synthesis, in one
@@ -688,27 +650,18 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             /// reads it; the freshly realised η on the exact path.
             working_eta: LinearPredictor,
             gradient_data: Array1<f64>,
-            /// The data score's operands `XᵀWη` and `XᵀWz` in the active basis, up to
-            /// the offset's share of both, whose difference is `gradient_data`: the
-            /// natural gradient scale is built from them (#3339).
+            /// The data score's operands `XᵀWη` and `XᵀWz`, up to the offset's share of
+            /// both, whose difference is `gradient_data`: the natural gradient scale is
+            /// built from them (#3339).
             score_operands: [Array1<f64>; 2],
             deviance: f64,
             log_likelihood: f64,
             max_abs_eta: f64,
         }
 
-        // Original-basis coefficient vectors to the active basis the gradient
-        // is reported in.
-        let to_active_basis = |v: Array1<f64>| {
-            transform_active
-                .as_ref()
-                .map(|transform| transform.apply_transpose(&v))
-                .unwrap_or(v)
-        };
         let from_the_factor = read.as_ref().map(|read| {
-            let gradient = to_active_basis(read.data_score.clone());
-            let response = to_active_basis(read.response_score.clone());
-            (gradient.clone(), [&gradient + &response, response], read.weighted_rss)
+            let operands = [&read.data_score + &read.response_score, read.response_score.clone()];
+            (read.data_score.clone(), operands, read.weighted_rss)
         });
         let rows = if let Some((cache, bundle)) = sufficient_statistics {
             // The criterion, gradient and inner solve are served from what the
@@ -716,12 +669,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // placeholders shared from the once-built bundle.
             let (gradient_data, score_operands, weighted_rss) =
                 from_the_factor.unwrap_or_else(|| {
-                    let (grad_orig, weighted_rss) = cache.score_and_weighted_rss(&qbeta);
-                    let score_operands = [
-                        to_active_basis(&grad_orig + &cache.xtwy_orig),
-                        to_active_basis(cache.xtwy_orig.clone()),
-                    ];
-                    (to_active_basis(grad_orig), score_operands, weighted_rss)
+                    let (score, weighted_rss) = cache.score_and_weighted_rss(beta.as_ref());
+                    let operands = [&score + &cache.xtwy_orig, cache.xtwy_orig.clone()];
+                    (score, operands, weighted_rss)
                 });
             match resolved_likelihood_scale {
                 ResolvedLikelihoodScale::ProfiledGaussian
@@ -759,7 +709,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         } else {
             // Exact path: rows are freshly realised from the design.
             let priorweights_owned = priorweights.to_owned();
-            let mut final_eta = x_original.apply(&qbeta);
+            let mut final_eta = x_original.apply(beta.as_ref());
             final_eta += &offset;
 
             let (gradient_data, score_operands, deviance) = match from_the_factor {
@@ -767,11 +717,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 None => {
                     let mut weighted_residual = &final_eta - &y;
                     weighted_residual *= &priorweights_owned;
-                    // gradient = Qs^T X^T (w * residual) (composed)
-                    let xt_wr = x_original.apply_transpose(&weighted_residual);
-                    let gradient_data = to_active_basis(xt_wr);
+                    let gradient_data = x_original.apply_transpose(&weighted_residual);
                     let weighted_fit = &final_eta * &priorweights_owned;
-                    let xt_w_eta = to_active_basis(x_original.apply_transpose(&weighted_fit));
+                    let xt_w_eta = x_original.apply_transpose(&weighted_fit);
                     let xt_w_y = &xt_w_eta - &gradient_data;
                     let deviance = calculate_deviance_from_eta(
                         y,
@@ -840,11 +788,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             max_abs_eta,
         } = rows;
         let (s_beta, penalty_term) = match &read {
-            Some(read) => (to_active_basis(read.penalty_score.clone()), read.penalty),
-            None => (
-                penalty_active.apply(beta_transformed.as_ref()),
-                penalty_active.quadratic(beta_transformed.as_ref()),
-            ),
+            Some(read) => (read.penalty_score.clone(), read.penalty),
+            None => {
+                (penalty_active.apply(beta.as_ref()), penalty_active.quadratic(beta.as_ref()))
+            }
         };
         let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
         let mut gradient = gradient_data;
@@ -872,7 +819,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
         let zero_iter_penalized = deviance + penalty_term;
         let working_summary = WorkingModelPirlsResult {
-            beta: beta_transformed.clone(),
+            beta: beta.clone(),
             state: working_state,
             status: PirlsStatus::Converged,
             iterations: 1,
@@ -881,14 +828,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             last_step_size: 1.0,
             last_step_halving: 0,
             max_abs_eta,
-            constraint_kkt: linear_constraints.as_ref().map(|lin| {
-                compute_constraint_kkt_diagnostics(
-                    beta_transformed.as_ref(),
-                    &gradient,
-                    gradient_natural_scale,
-                    lin,
-                )
-            }),
+            constraint_kkt: None,
             min_penalized_deviance: if zero_iter_penalized.is_finite() {
                 zero_iter_penalized
             } else {
@@ -916,7 +856,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         // that used to run here is folded into that synthesis.
         let pirls_result = PirlsResult {
             likelihood: config.likelihood.clone(),
-            beta_transformed,
+            beta_transformed: beta,
             penalized_hessian_transformed: penalized_hessian,
             stabilizedhessian_transformed: stabilizedhessian,
             deviance,
@@ -948,11 +888,11 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
             final_lm_lambda: working_summary.final_lm_lambda,
             final_accept_rho: working_summary.final_accept_rho,
-            constraint_kkt: working_summary.constraint_kkt.clone(),
-        final_kkt_tolerance: working_summary.final_kkt_tolerance,
-            linear_constraints_transformed: linear_constraints.clone(),
+            constraint_kkt: None,
+            final_kkt_tolerance: working_summary.final_kkt_tolerance,
+            linear_constraints_transformed: None,
             reparam_result: reparam,
-            x_transformed: make_reparam_operator(&x_original, transform_active.as_ref()),
+            x_transformed: x_original,
             coordinate_frame,
             cache_compacted: false,
             min_penalized_deviance: working_summary.min_penalized_deviance,
