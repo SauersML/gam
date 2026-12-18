@@ -11,36 +11,28 @@ pub struct BasisOptions {
 }
 
 impl BasisOptions {
+    const fn new(derivative_order: usize, basis_family: BasisFamily) -> Self {
+        Self { derivative_order, basis_family }
+    }
+
     /// The values of B-splines.
     pub const fn value() -> Self {
-        Self {
-            derivative_order: 0,
-            basis_family: BasisFamily::BSpline,
-        }
+        Self::new(0, BasisFamily::BSpline)
     }
 
     /// Their first derivatives.
     pub const fn first_derivative() -> Self {
-        Self {
-            derivative_order: 1,
-            basis_family: BasisFamily::BSpline,
-        }
+        Self::new(1, BasisFamily::BSpline)
     }
 
     /// Their second derivatives.
     pub const fn second_derivative() -> Self {
-        Self {
-            derivative_order: 2,
-            basis_family: BasisFamily::BSpline,
-        }
+        Self::new(2, BasisFamily::BSpline)
     }
 
     /// The values of I-splines.
     pub const fn i_spline() -> Self {
-        Self {
-            derivative_order: 0,
-            basis_family: BasisFamily::ISpline,
-        }
+        Self::new(0, BasisFamily::ISpline)
     }
 }
 
@@ -119,11 +111,6 @@ impl MaternNu {
             MaternNu::FiveHalves | MaternNu::SevenHalves | MaternNu::NineHalves => 0..=3,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct DuchonBasisDesign {
-    pub(crate) basis: Array2<f64>,
 }
 
 /// Whether a smooth of one covariate ends or goes round.
@@ -326,6 +313,20 @@ impl CenterStrategy {
             Self::UniformGrid { points_per_dim } => {
                 points_per_dim.saturating_pow(d.clamp(1, u32::MAX as usize) as u32)
             }
+        }
+    }
+
+    /// The number a refinement of this plan changes. Given centers have none, and a grid over
+    /// several axes has no single one.
+    fn count_mut(&mut self, d: usize) -> Option<&mut usize> {
+        match self {
+            Self::Auto(plan) | Self::DuchonSpectral { knots: plan, .. } => plan.count_mut(d),
+            Self::EqualMass { num_centers }
+            | Self::EqualMassCovarRepresentative { num_centers }
+            | Self::FarthestPoint { num_centers }
+            | Self::KMeans { num_centers, .. } => Some(num_centers),
+            Self::UniformGrid { points_per_dim } if d == 1 => Some(points_per_dim),
+            Self::UserProvided(_) | Self::UniformGrid { .. } => None,
         }
     }
 }
@@ -546,15 +547,9 @@ mod duchon_center_state_tests {
 }
 
 pub fn center_strategy_num_centers(strategy: &CenterStrategy) -> Option<usize> {
-    match strategy {
-        CenterStrategy::Auto(inner) => center_strategy_num_centers(inner.as_ref()),
-        CenterStrategy::DuchonSpectral { knots, .. } => center_strategy_num_centers(knots),
-        CenterStrategy::UserProvided(centers) => Some(centers.nrows()),
-        CenterStrategy::EqualMass { num_centers }
-        | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-        | CenterStrategy::FarthestPoint { num_centers }
-        | CenterStrategy::KMeans { num_centers, .. } => Some(*num_centers),
+    match realized_center_strategy(strategy) {
         CenterStrategy::UniformGrid { .. } => None,
+        plan => Some(plan.planned_num_centers(1)),
     }
 }
 
@@ -564,44 +559,14 @@ pub fn center_strategy_with_num_centers(
     d: usize,
 ) -> Result<CenterStrategy, BasisError> {
     validate_center_count(num_centers)?;
-    fn rebuild_inner(
-        strategy: &CenterStrategy,
-        num_centers: usize,
-        d: usize,
-    ) -> Result<CenterStrategy, BasisError> {
-        match strategy {
-            CenterStrategy::Auto(inner) => rebuild_inner(inner.as_ref(), num_centers, d),
-            CenterStrategy::DuchonSpectral { knots, basis } => Ok(CenterStrategy::DuchonSpectral {
-                knots: Box::new(rebuild_inner(knots, num_centers, d)?),
-                basis: basis.clone(),
-            }),
-            CenterStrategy::EqualMass { .. } => Ok(CenterStrategy::EqualMass { num_centers }),
-            CenterStrategy::EqualMassCovarRepresentative { .. } => {
-                Ok(CenterStrategy::EqualMassCovarRepresentative { num_centers })
-            }
-            CenterStrategy::FarthestPoint { .. } => {
-                Ok(CenterStrategy::FarthestPoint { num_centers })
-            }
-            CenterStrategy::KMeans { max_iter, .. } => Ok(CenterStrategy::KMeans {
-                num_centers,
-                max_iter: *max_iter,
-            }),
-            CenterStrategy::UniformGrid { .. } if d == 1 => Ok(CenterStrategy::UniformGrid {
-                points_per_dim: num_centers,
-            }),
-            CenterStrategy::UserProvided(_) | CenterStrategy::UniformGrid { .. } => {
-                Err(BasisError::InvalidInput(
-                    "given centers and a grid over several axes have no count to replace"
-                        .to_string(),
-                ))
-            }
-        }
-    }
-    let rebuilt = rebuild_inner(strategy, num_centers, d)?;
-    Ok(match strategy {
-        CenterStrategy::Auto(_) => CenterStrategy::Auto(Box::new(rebuilt)),
-        _ => rebuilt,
-    })
+    let mut resized = strategy.clone();
+    let count = resized.count_mut(d).ok_or_else(|| {
+        BasisError::InvalidInput(
+            "given centers and a grid over several axes have no count to replace".to_string(),
+        )
+    })?;
+    *count = num_centers;
+    Ok(resized)
 }
 
 /// A thin-plate smooth.
@@ -1020,7 +985,7 @@ pub enum BasisMetadata {
 }
 
 /// A built basis.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct BasisBuildResult {
     pub design: DesignMatrix,
     /// A known function that the basis adds to `design·β`, from an end fixed at a value other than
@@ -1030,21 +995,6 @@ pub struct BasisBuildResult {
     /// Penalties that turned out empty. They get no smoothing parameter.
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
-}
-
-impl std::fmt::Debug for BasisBuildResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BasisBuildResult")
-            .field("design", &self.design)
-            .field(
-                "affine_offset_len",
-                &self.affine_offset.as_ref().map(|offset| offset.len()),
-            )
-            .field("active_penalties", &self.active_penalties)
-            .field("dropped_penalties", &self.dropped_penalties)
-            .field("metadata", &self.metadata)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1127,7 +1077,7 @@ pub struct DroppedPenaltyInfo {
 }
 
 /// A penalty with a smoothing parameter. All that belongs to it moves with it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ActivePenalty {
     pub matrix: Array2<f64>,
     pub nullity: usize,
@@ -1162,19 +1112,6 @@ impl ActivePenalty {
             self.info.normalization_scale *= norm;
         }
         self
-    }
-}
-
-impl std::fmt::Debug for ActivePenalty {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ActivePenalty")
-            .field(
-                "matrix",
-                &format_args!("{}×{}", self.matrix.nrows(), self.matrix.ncols()),
-            )
-            .field("nullity", &self.nullity)
-            .field("info", &self.info)
-            .finish()
     }
 }
 
@@ -1213,7 +1150,7 @@ impl FilteredPenalties {
 /// A penalty `‖A·β‖²`, positive semidefinite because it is built from its factor `A`. The matrix
 /// `AᵀA` is kept for those who need one. Ranks and null spaces come from the factor, never from the
 /// signs of a rounded matrix's eigenvalues (#2318).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ConstructiveQuadratic {
     factor: Array2<f64>,
     matrix: Array2<f64>,
@@ -1492,28 +1429,6 @@ fn transport_structural_null_frame(
         .map(|(null, _)| null)
 }
 
-impl std::fmt::Debug for ConstructiveQuadratic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConstructiveQuadratic")
-            .field(
-                "factor",
-                &format_args!("{}×{}", self.factor.nrows(), self.factor.ncols()),
-            )
-            .field(
-                "matrix",
-                &format_args!("{}×{}", self.matrix.nrows(), self.matrix.ncols()),
-            )
-            .field(
-                "structural_null_frame",
-                &self
-                    .structural_null_frame
-                    .as_ref()
-                    .map(|frame| format!("{}×{}", frame.nrows(), frame.ncols())),
-            )
-            .finish()
-    }
-}
-
 impl std::ops::Deref for ConstructiveQuadratic {
     type Target = Array2<f64>;
 
@@ -1522,27 +1437,14 @@ impl std::ops::Deref for ConstructiveQuadratic {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PenaltyCandidate {
     pub matrix: ConstructiveQuadratic,
     pub source: PenaltySource,
     pub normalization_scale: f64,
 }
 
-impl std::fmt::Debug for PenaltyCandidate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PenaltyCandidate")
-            .field(
-                "matrix",
-                &format_args!("{}×{}", self.matrix.nrows(), self.matrix.ncols()),
-            )
-            .field("source", &self.source)
-            .field("normalization_scale", &self.normalization_scale)
-            .finish()
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CanonicalPenaltyBlock {
     pub sym_penalty: Array2<f64>,
     pub eigenvalues: Array1<f64>,
@@ -1555,32 +1457,6 @@ pub struct CanonicalPenaltyBlock {
     pub rank_tol: f64,
     pub noise_tol: f64,
     pub iszero: bool,
-}
-
-impl std::fmt::Debug for CanonicalPenaltyBlock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CanonicalPenaltyBlock")
-            .field(
-                "sym_penalty",
-                &format_args!("{}×{}", self.sym_penalty.nrows(), self.sym_penalty.ncols()),
-            )
-            .field("eigenvalues", &self.eigenvalues)
-            .field(
-                "eigenvectors",
-                &format_args!(
-                    "{}×{}",
-                    self.eigenvectors.nrows(),
-                    self.eigenvectors.ncols()
-                ),
-            )
-            .field("rank", &self.rank)
-            .field("nullity", &self.nullity)
-            .field("negative_dim", &self.negative_dim)
-            .field("rank_tol", &self.rank_tol)
-            .field("noise_tol", &self.noise_tol)
-            .field("iszero", &self.iszero)
-            .finish()
-    }
 }
 
 pub use gam_problem::PenaltyPsiDerivative;
@@ -1727,34 +1603,25 @@ pub(crate) fn should_cache_implicit_radial_components(
     implicit_radial_cache_bytes(n, k, n_axes) <= policy.max_operator_cache_bytes
 }
 
+/// Refuse dense first and second derivatives of an `n × p` design by `d_pc` axes that the default
+/// policy wants as an operator: all of them, or those above its budget for one matrix.
 pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_pc: usize) {
-    let first = dense_design_bytes(n, p).saturating_mul(d_pc);
-    let second = dense_design_bytes(n, p).saturating_mul(d_pc.saturating_mul(d_pc));
-    // A policy that demands operators refuses every dense derivative, the default one only those
-    // that together exceed the budget for one matrix.
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let budget = policy.max_single_materialization_bytes;
-    let needed = first.saturating_add(second);
-    match policy.derivative_storage_mode {
-        gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired => {
-            // SAFETY: the caller has built what the policy forbids.
-            panic!(
-                "spatial PC Duchon derivative designs must remain operator-backed; refused persistent dense derivative materialization (n={n}, p={p}, d_pc={d_pc}, first_order={:.1} MiB, second_order={:.1} MiB)",
-                first as f64 / (1024.0 * 1024.0),
-                second as f64 / (1024.0 * 1024.0),
-            );
-        }
-        gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => {
-            // SAFETY: the caller should have taken the operator.
-            assert!(
-                needed <= budget,
-                "spatial PC Duchon derivative designs would exceed the single-materialization budget; refused persistent dense derivative materialization (n={n}, p={p}, d_pc={d_pc}, first_order={:.1} MiB, second_order={:.1} MiB, budget={:.1} MiB)",
-                first as f64 / (1024.0 * 1024.0),
-                second as f64 / (1024.0 * 1024.0),
-                budget as f64 / (1024.0 * 1024.0),
-            );
-        }
-    }
+    use gam_runtime::resource::{DerivativeStorageMode, ResourcePolicy};
+    let one = dense_design_bytes(n, p);
+    let needed = one.saturating_mul(d_pc.saturating_mul(d_pc.saturating_add(1)));
+    let policy = ResourcePolicy::default_library();
+    let budget = match policy.derivative_storage_mode {
+        DerivativeStorageMode::AnalyticOperatorRequired => 0,
+        DerivativeStorageMode::MaterializeIfSmall => policy.max_single_materialization_bytes,
+    };
+    // SAFETY: the caller should have taken the operator, which holds the same derivatives.
+    assert!(
+        needed <= budget,
+        "the derivatives of a {n} x {p} spatial design by {d_pc} axes must stay an operator: as \
+         matrices they take {:.1} MiB, and {:.1} MiB are allowed",
+        needed as f64 / (1024.0 * 1024.0),
+        budget as f64 / (1024.0 * 1024.0),
+    );
 }
 
 pub(crate) fn assert_spatial_centers_below_large_scale_cap(
