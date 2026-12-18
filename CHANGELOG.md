@@ -19,8 +19,9 @@
   being read as constant.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
   from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
-  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. They now come from
-  the traces of the penalties, as the total does, and the terms add up to it.
+  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
+  comes from the root of the covariance and keeps its digits, and so do the frequentist covariance and the
+  reference degrees of freedom, which are read from it.
 - **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
