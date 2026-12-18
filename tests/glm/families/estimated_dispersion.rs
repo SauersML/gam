@@ -20,7 +20,11 @@ use gam_inference::predict::{
     BandRequest, InferenceCovarianceMode, IntervalReference, RowTerms, predict_gam_posterior,
 };
 use ndarray::{Array1, Array2, Axis, array};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution as _, Gamma, Poisson, Uniform};
 use statrs::function::beta::beta_reg;
+use std::f64::consts::PI;
 
 const POWER: f64 = 1.5;
 const ROWS: usize = 4000;
@@ -302,6 +306,37 @@ fn theta_of_family(fit: &StandardFitResult) -> f64 {
     match fit.fit.likelihood_family.as_ref().expect("a family").response {
         ResponseFamily::NegativeBinomial { theta, .. } => theta,
         ref other => panic!("the family is {other:?}"),
+    }
+}
+
+/// θ and the smoothing parameters are one optimum, so a fit with the estimated θ given finds the
+/// same ones. A search that took an early θ and estimated it once more at its end missed them by
+/// 0.8 on the log scale (#1448).
+#[test]
+fn an_estimated_theta_and_the_smoothing_are_one_optimum_1448() {
+    let mut rng = StdRng::seed_from_u64(55);
+    let range = Uniform::new(0.0_f64, 10.0).expect("a range");
+    let (x, y): (Vec<f64>, Vec<f64>) = (0..700)
+        .map(|_| {
+            let x = range.sample(&mut rng);
+            let mean = (3.0 + 2.5 * (PI * x).sin()).exp();
+            let rate = Gamma::new(6.0, mean / 6.0).expect("a gamma law").sample(&mut rng);
+            (x, Poisson::new(rate.max(1e-12)).expect("a rate").sample(&mut rng))
+        })
+        .unzip();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let fit = |theta| {
+        let config =
+            FitConfig { negative_binomial_theta: theta, ..config("negative-binomial") };
+        fit_standard("y ~ s(x, k=20)", &data, &config).fit
+    };
+    let estimated = fit(None);
+    let theta = estimated.likelihood_scale.negbin_theta().expect("θ");
+    assert!((4.0..9.0).contains(&theta), "θ is {theta}, not 6");
+    let given = fit(Some(theta));
+    assert_eq!(estimated.log_lambdas.len(), given.log_lambdas.len());
+    for (one, other) in estimated.log_lambdas.iter().zip(&given.log_lambdas) {
+        assert!((one - other).abs() <= 0.05, "{one} with θ estimated, {other} with θ = {theta}");
     }
 }
 
