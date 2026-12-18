@@ -287,7 +287,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
 }
 
 use approx::assert_relative_eq;
-use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, Array2, array};
 
@@ -302,26 +301,6 @@ pub(crate) fn joint_preconditioner_preserves_negative_observed_curvature_scale()
     // In particular, -12 is a magnitude-12 trust scale rather than a direction
     // collapsed to the floor.
     assert_eq!(diagonal, array![15.0, 6.0, 0.5]);
-}
-
-pub(crate) fn solve_blockweighted_system(
-    x: &DesignMatrix,
-    y_star: &Array1<f64>,
-    w: &Array1<f64>,
-    s_lambda: &Array2<f64>,
-    ridge_floor: f64,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let n = x.nrows();
-    if y_star.len() != n || w.len() != n {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "weighted-system dimension mismatch".to_string(),
-        });
-    }
-    let xtwy = x.compute_xtwy(w, y_star)?;
-    x.solve_system_with_ridge_floor(w, &xtwy, Some(s_lambda), ridge_floor)
-        .map_err(|_| CustomFamilyError::NumericalFailure {
-            reason: "block solve failed after ridge retries".to_string(),
-        })
 }
 
 /// Intercept and slope at six points of [-1, 1] under one ridge, at log strength and start 0.

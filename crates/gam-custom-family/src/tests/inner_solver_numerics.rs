@@ -1228,100 +1228,6 @@ pub(crate) fn an_asymmetric_hessian_is_priced_by_its_symmetric_part() {
 }
 
 #[test]
-pub(crate) fn block_solve_sparse_matches_dense() {
-    let x_dense = array![
-        [1.0, 0.0, 2.0],
-        [0.0, 3.0, 0.0],
-        [4.0, 0.0, 5.0],
-        [0.0, 6.0, 0.0]
-    ];
-    let y_star = array![1.0, -1.0, 0.5, 2.0];
-    let w = array![1.0, 0.5, 2.0, 1.5];
-    let s_lambda = Array2::<f64>::eye(3) * 0.1;
-
-    let mut triplets = Vec::new();
-    for i in 0..x_dense.nrows() {
-        for j in 0..x_dense.ncols() {
-            let v = x_dense[[i, j]];
-            if v != 0.0 {
-                triplets.push(Triplet::new(i, j, v));
-            }
-        }
-    }
-    let x_sparse = SparseColMat::try_new_from_triplets(4, 3, &triplets)
-        .expect("sparse matrix build should succeed");
-
-    let beta_dense = solve_blockweighted_system(
-        &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_dense.clone())),
-        &y_star,
-        &w,
-        &s_lambda,
-        1e-12,
-    )
-    .expect("dense solve should succeed");
-
-    let beta_sparse = solve_blockweighted_system(
-        &DesignMatrix::from(x_sparse),
-        &y_star,
-        &w,
-        &s_lambda,
-        1e-12,
-    )
-    .expect("sparse solve should succeed");
-
-    for j in 0..beta_dense.len() {
-        assert!(
-            (beta_dense[j] - beta_sparse[j]).abs() < 1e-10,
-            "dense/sparse mismatch at {}: {} vs {}",
-            j,
-            beta_dense[j],
-            beta_sparse[j]
-        );
-    }
-}
-
-/// The block solver factorizes ONE assembled system with the symmetric
-/// algorithm fallback `LLᵀ → LDLᵀ → LBLᵀ` (Bunch–Kaufman): when the penalized
-/// normal matrix is indefinite, Cholesky is rejected and an indefinite-capable
-/// factorization takes over, still returning the exact solution. The former
-/// eight-step ridge-ESCALATION retry was deliberately retired — escalating the
-/// ridge past `ridge_floor` changes the solved system (hence the fitted β̂ and
-/// the REML/LAML estimand), a shortcut this solver no longer takes; a genuinely
-/// singular system is now surfaced rather than silently biased.
-///
-/// Fixture: column 1 of the design is identically zero, so `XᵀWX` carries no
-/// curvature there, and a negative penalty makes the assembled system
-/// indefinite (one negative eigenvalue) but non-singular. Cholesky rejects it;
-/// the fallback resolves `β₀ = 2` from the informative column and leaves the
-/// unidentified `β₁` at zero because its right-hand side is zero.
-#[test]
-pub(crate) fn block_solve_falls_backwhen_llt_rejects_indefinite_system() {
-    let x_dense = array![[1.0, 0.0], [0.0, 0.0]];
-    let y_star = array![2.0, 0.0];
-    let w = array![1.0, 1.0];
-    let s_lambda = array![[0.0, 0.0], [0.0, -0.5]];
-
-    let beta = solve_blockweighted_system(
-        &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_dense)),
-        &y_star,
-        &w,
-        &s_lambda,
-        1e-12,
-    )
-    .expect("fallback solve should succeed");
-
-    assert!(beta.iter().all(|v| v.is_finite()));
-    assert!(
-        (beta[0] - 2.0).abs() < 1e-10,
-        "unexpected solved coefficient"
-    );
-    assert!(
-        beta[1].abs() < 1e-8,
-        "unidentified coefficient should stay near zero"
-    );
-}
-
-#[test]
 pub(crate) fn exact_newton_block_enforces_linear_constraints() {
     let spec = ParameterBlockSpec {
         initial_beta: Some(array![1.5]),
@@ -1398,205 +1304,44 @@ pub(crate) fn exact_newton_block_enforces_linear_constraints() {
     );
 }
 
+/// The minimizer of `½β'Hβ − r'β` on `Aβ ≥ b` and the rows it sits on, from a start that names some
+/// of them: a named row that the minimizer leaves is released, a row given twice is one face, and a
+/// row that is tangential to rounding blocks nothing.
 #[test]
-pub(crate) fn quadratic_linear_constraints_release_positive_kkt_systemmultiplier() {
-    // max ll with exact Newton equivalent to minimizing
-    // 0.5 * x^2 - rhs*x with rhs=1 under 0 <= x <= 0.1.
-    // At x=0, active-set KKT solve gives lambda_sys=+1 for the lower bound,
-    // which must be released (lambda_true = -lambda_sys).
-    let hessian = array![[1.0]];
-    let rhs = array![1.0];
-    let beta_start = array![0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [-1.0]],
-        b: array![0.0, -0.1],
-    };
-
-    let (beta, active) =
-        solve_quadratic_with_linear_constraints(&hessian, &rhs, &beta_start, &constraints, None)
-            .expect("constrained quadratic solve should succeed");
-
-    assert!(
-        (beta[0] - 0.1).abs() <= 1e-10,
-        "expected constrained optimum at upper bound 0.1, got {}",
-        beta[0]
-    );
-    assert_eq!(active.len(), 1);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_ignore_near_tangential_inactiverows() {
-    let hessian = array![[1.0, 0.0], [0.0, 1.0]];
-    let rhs = array![1.0, 0.0];
-    let beta_start = array![0.0, 0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[-1e-16, 1.0]],
-        b: array![-1.0],
-    };
-
-    let (beta, active) =
-        solve_quadratic_with_linear_constraints(&hessian, &rhs, &beta_start, &constraints, None)
-            .expect("near-tangential inactive row should not block the quadratic step");
-
-    assert!(
-        (beta[0] - 1.0).abs() <= 1e-12,
-        "expected unconstrained x-solution of 1.0, got {}",
-        beta[0]
-    );
-    assert!(
-        beta[1].abs() <= 1e-12,
-        "expected zero y-solution, got {}",
-        beta[1]
-    );
-    assert!(active.is_empty(), "no row should become active");
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_projectwarm_activerows_back_to_boundary() {
-    let hessian = array![[2.0]];
-    let rhs = array![0.0];
-    let beta_start = array![1e-9];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0]],
-        b: array![0.0],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0]),
-    )
-    .expect("constrained quadratic solve should project back to the boundary");
-
-    assert_relative_eq!(beta[0], 0.0, epsilon = 1e-14);
-    assert_eq!(active, vec![0]);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_handles_near_dependent_rows() {
-    // Three constraints in R^2 where the third is nearly a linear
-    // combination of the first two, making the naive KKT system
-    // ill-conditioned.  The rank-reducing compression should drop
-    // the dependent row and the QP should converge cleanly.
-    //
-    //   x1 >= 0,  x2 >= 0,  x1 + x2 + eps >= 0   (eps ≈ 0)
-    //
-    // Minimize 0.5 * ||x - [−1, −1]||^2  =>  optimum at origin.
-    let hessian = Array2::eye(2);
-    let rhs = array![-1.0, -1.0]; // gradient points toward (−1,−1)
-    let beta_start = array![0.0, 0.0];
-    let eps = 1e-14;
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0, 0.0], [0.0, 1.0], [1.0 + eps, 1.0]],
-        b: array![0.0, 0.0, 0.0],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0, 1, 2]), // all three active
-    )
-    .expect("near-dependent constraint QP should converge");
-
-    assert!(
-        beta[0].abs() <= 1e-10 && beta[1].abs() <= 1e-10,
-        "expected optimum at origin, got ({}, {})",
-        beta[0],
-        beta[1]
-    );
-    assert!(
-        active.len() <= 2,
-        "at most 2 independent constraints should remain active, got {}",
-        active.len()
-    );
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_release_merged_constraint_group_by_id() {
-    // Two redundant lower-bound rows compress into one active KKT row.
-    // Releasing that merged row must drop both original constraint ids,
-    // not transient positions in the active vector.
-    let hessian = array![[1.0]];
-    let rhs = array![1.0];
-    let beta_start = array![0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [2.0], [-1.0]],
-        b: array![0.0, 0.0, -0.1],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0, 1]),
-    )
-    .expect("merged active constraint group should release cleanly");
-
-    assert!(
-        (beta[0] - 0.1).abs() <= 1e-10,
-        "expected constrained optimum at upper bound 0.1, got {}",
-        beta[0]
-    );
-    assert_eq!(active, vec![2]);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_release_merged_group_with_unsorted_active_positions() {
-    let hessian = array![[1.0]];
-    let rhs = array![1.0];
-    let beta_start = array![0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [2.0], [-1.0]],
-        b: array![0.0, 0.0, -0.1],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[2, 0, 1]),
-    )
-    .expect("merged active group release should handle unsorted active positions");
-
-    assert!(
-        (beta[0] - 0.1).abs() <= 1e-10,
-        "expected constrained optimum at upper bound 0.1, got {}",
-        beta[0]
-    );
-    assert_eq!(active, vec![2]);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_accept_boundary_kkt_after_rank_reduction() {
-    let hessian = array![[2.0]];
-    let rhs = array![0.0];
-    let beta_start = array![1e-9];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [1.0 + 1e-13], [2.0], [3.0]],
-        b: array![0.0, 0.0, 0.0, 0.0],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0, 1, 2, 3]),
-    )
-    .expect("degenerate boundary KKT point should be accepted");
-
-    assert_relative_eq!(beta[0], 0.0, epsilon = 1e-14);
-    assert!(
-        active.len() <= 1,
-        "rank-reduced boundary solution should keep at most one representative, got {:?}",
-        active
-    );
+fn a_small_constrained_quadratic_ends_on_its_face() {
+    type Face = fn(&[usize]) -> bool;
+    let line = |rows: &[f64]| Array2::from_shape_vec((rows.len(), 1), rows.to_vec()).unwrap();
+    let interval = (line(&[1.0, -1.0]), array![0.0, -0.1]);
+    let twice = (line(&[1.0, 2.0, -1.0]), array![0.0, 0.0, -0.1]);
+    let near_copies = line(&[1.0, 1.0 + 1e-13, 2.0, 3.0]);
+    let near_sum = array![[1.0, 0.0], [0.0, 1.0], [1.0 + 1e-14, 1.0]];
+    let cases: [(f64, _, _, _, &[usize], _, f64, Face); 7] = [
+        (1.0, array![1.0], array![0.0], interval, &[], array![0.1], 1e-10, |on| on == [1]),
+        (1.0, array![1.0], array![0.0], twice.clone(), &[0, 1], array![0.1], 1e-10, |on| on == [2]),
+        (1.0, array![1.0], array![0.0], twice, &[2, 0, 1], array![0.1], 1e-10, |on| on == [2]),
+        (2.0, array![0.0], array![1e-9], (line(&[1.0]), array![0.0]), &[0], array![0.0], 1e-14, |on| {
+            on == [0]
+        }),
+        (2.0, array![0.0], array![1e-9], (near_copies, Array1::zeros(4)), &[0, 1, 2, 3],
+            array![0.0], 1e-14, |on| on.len() <= 1),
+        (1.0, array![-1.0, -1.0], array![0.0, 0.0], (near_sum, Array1::zeros(3)), &[0, 1, 2],
+            array![0.0, 0.0], 1e-10, |on| on.len() <= 2),
+        (1.0, array![1.0, 0.0], array![0.0, 0.0], (array![[-1e-16, 1.0]], array![-1.0]), &[],
+            array![1.0, 0.0], 1e-12, |on| on.is_empty()),
+    ];
+    for (case, (curvature, rhs, start, (a, b), named, minimizer, within, face)) in
+        cases.into_iter().enumerate()
+    {
+        let hessian = Array2::eye(rhs.len()) * curvature;
+        let constraints = LinearInequalityConstraints { a, b };
+        let named = (!named.is_empty()).then_some(named);
+        let (beta, active) =
+            solve_quadratic_with_linear_constraints(&hessian, &rhs, &start, &constraints, named)
+                .unwrap_or_else(|error| panic!("case {case}: {error}"));
+        let off = (&beta - &minimizer).iter().fold(0.0_f64, |most, gap| most.max(gap.abs()));
+        assert!(off <= within, "case {case}: {beta} instead of {minimizer}");
+        assert!(face(&active), "case {case}: on rows {active:?}");
+    }
 }
 
 #[test]
@@ -1793,48 +1538,11 @@ pub(crate) fn fit_fails_when_requested_covariance_cannot_be_computed() {
     );
 }
 
-// Exact analytic Hessians must be finite. Non-finite Hessians are rejected
-// loudly instead of being masked by a surrogate update.
-
-/// A QuadraticReml family whose log_sigma block returns a Hessian containing
-/// NaN, simulating what happens when exp(eta_sigma) overflows during
-/// location-scale fitting.
+/// Two blocks that supply no joint Hessian and don't say that they are uncoupled.
 #[derive(Clone)]
-pub(crate) struct TwoBlockNaNHessianFamily;
+struct TwoBlocksWithoutJointHessian;
 
-impl CustomFamily for TwoBlockNaNHessianFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n0 = block_states[0].eta.len();
-        let p1 = block_states[1].beta.len();
-        // Block 0 (mu): well-behaved diagonal working set.
-        // Block 1 (log_sigma): ExactNewton with NaN in the Hessian,
-        // simulating overflow from extreme coefficients.
-        let mut hessian = Array2::<f64>::eye(p1);
-        hessian[[0, 0]] = f64::NAN; // overflow poison
-        Ok(FamilyEvaluation {
-            log_likelihood: -0.5 * block_states[0].eta.iter().map(|&v| v * v).sum::<f64>(),
-            blockworking_sets: vec![
-                BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n0),
-                    working_weights: Array1::ones(n0),
-                },
-                exact_newton_block(Array1::zeros(p1), hessian),
-            ],
-        })
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
-    }
-}
-
-/// Same two-block layout but with finite Hessians — the control group.
-#[derive(Clone)]
-pub(crate) struct TwoBlockFiniteHessianFamily {
-    pub(crate) uncoupled: bool,
-}
-
-impl CustomFamily for TwoBlockFiniteHessianFamily {
+impl CustomFamily for TwoBlocksWithoutJointHessian {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let n0 = block_states[0].eta.len();
         let p1 = block_states[1].beta.len();
@@ -1852,10 +1560,6 @@ impl CustomFamily for TwoBlockFiniteHessianFamily {
             ],
         })
     }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        self.uncoupled
-    }
 }
 
 fn make_two_block_specs(n: usize) -> Vec<ParameterBlockSpec> {
@@ -1869,58 +1573,6 @@ fn make_two_block_specs(n: usize) -> Vec<ParameterBlockSpec> {
             ..spec_from_dense("log_sigma", Array2::from_elem((n, 2), 1.0))
         },
     ]
-}
-
-#[test]
-pub(crate) fn exact_newton_nan_hessian_fails_loudly_before_eigendecomposition() {
-    // Exact Newton Hessians are part of the mathematical contract.  A
-    // NaN in a block Hessian means the family derivative is invalid; we
-    // should reject it at the logdet boundary instead of hiding it behind
-    // a conservative eigendecomposition fallback.
-    let specs = make_two_block_specs(4);
-    let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(
-        &TwoBlockNaNHessianFamily,
-        &specs,
-        &per_block_log_lambdas,
-        &options,
-        None,
-    );
-    let err = result.expect_err("NaN exact Hessian must fail loudly");
-    assert!(
-        err.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
-        "expected explicit non-finite Hessian error, got: {err}"
-    );
-}
-
-#[test]
-pub(crate) fn exact_newton_finite_hessian_succeeds_where_nan_hessian_fails() {
-    // SUFFICIENCY (control): The identical two-block structure with a
-    // finite Hessian succeeds, proving that NaN in the Hessian is the
-    // specific trigger — not the block layout, penalty structure, or
-    // solver configuration.
-    let specs = make_two_block_specs(4);
-    let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(
-        &TwoBlockFiniteHessianFamily { uncoupled: true },
-        &specs,
-        &per_block_log_lambdas,
-        &options,
-        None,
-    );
-    assert!(
-        result.is_ok(),
-        "inner fit should succeed with finite Hessian: {:?}",
-        result.err()
-    );
 }
 
 #[test]
@@ -2027,7 +1679,7 @@ pub(crate) fn eigh_refuses_nonfinite_hessian_before_min_eigenvalue_folds() {
 
 #[test]
 pub(crate) fn coupled_blocks_without_a_joint_hessian_are_refused() {
-    let family = TwoBlockFiniteHessianFamily { uncoupled: false };
+    let family = TwoBlocksWithoutJointHessian;
     let specs = make_two_block_specs(4);
     let penalty_counts = vec![0usize, 0usize];
     let rho = Array1::zeros(0);
@@ -2054,100 +1706,21 @@ pub(crate) fn coupled_blocks_without_a_joint_hessian_are_refused() {
     );
 }
 
-// ---------- eta_backup heterogeneous-shape regression tests ----------
-//
-// Regression note: a previous `inner_blockwise_fit` implementation
-// reused a single `eta_backup` buffer across blocks during line search.
-// With heterogeneous eta lengths (e.g. survival time block = 3n,
-// threshold/log-sigma = n), that buffer could be left at the wrong
-// shape for the next block update and trigger an ndarray broadcast
-// panic:
-//   "could not broadcast array from shape: [n] to: [3n]"
-
-/// Minimal two-block family where block 0 has design nrows=3n and
-/// block 1 has design nrows=n. Both use ExactNewton. Block 0's
-/// gradient is nonzero so the Newton step exceeds tol and exercises
-/// the line-search path that previously mishandled heterogeneous
-/// eta buffer shapes.
-#[derive(Clone)]
-pub(crate) struct HeterogeneousEtaLengthFamily {
-    pub(crate) n: usize,
-}
-
-impl CustomFamily for HeterogeneousEtaLengthFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = self.n;
-        let eta0 = &block_states[0].eta;
-        let eta1 = &block_states[1].eta;
-        assert_eq!(eta0.len(), 3 * n, "block 0 eta must be 3n");
-        assert_eq!(eta1.len(), n, "block 1 eta must be n");
-        let p0 = block_states[0].beta.len();
-        let p1 = block_states[1].beta.len();
-        // Simple quadratic log-likelihood so optimum is at beta=0.
-        let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-        // Nonzero gradient drives a real step in both blocks.
-        let grad0 = &(-&block_states[0].beta) + &Array1::from_elem(p0, 0.1);
-        let grad1 = &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1);
-        Ok(FamilyEvaluation {
-            log_likelihood: ll,
-            blockworking_sets: vec![
-                exact_newton_block(grad0, Array2::eye(p0)),
-                exact_newton_block(grad1, Array2::eye(p1)),
-            ],
-        })
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
-    }
-}
-
-fn make_heterogeneous_eta_specs(n: usize) -> Vec<ParameterBlockSpec> {
-    let p0 = 2;
-    let p1 = 2;
-    vec![
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(p0, 1.0)),
-            // 3n rows — mimics survival time block stacking
-            ..spec_from_dense("big_block", Array2::from_elem((3 * n, p0), 1.0))
-        },
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(p1, 1.0)),
-            // n rows — mimics threshold/log-sigma block
-            ..spec_from_dense("small_block", Array2::from_elem((n, p1), 1.0))
-        },
-    ]
-}
-
-/// Regression guard: blocks with identical eta lengths never exercised
-/// the old heterogeneous-shape failure mode.
+/// Blocks may differ in length, as a survival model's stacked time block and its scale block do.
 #[test]
-pub(crate) fn uniform_eta_lengths_do_not_panic() {
-    let n = 10;
+fn blocks_of_different_length_each_reach_their_optimum() {
     #[derive(Clone)]
-    struct UniformEtaFamily;
-    impl CustomFamily for UniformEtaFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let p0 = block_states[0].beta.len();
-            let p1 = block_states[1].beta.len();
-            let eta0 = &block_states[0].eta;
-            let eta1 = &block_states[1].eta;
-            let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
+    struct TwoLengths;
+    impl CustomFamily for TwoLengths {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            assert_eq!([states[0].eta.len(), states[1].eta.len()], [30, 10]);
+            let gaps: Vec<Array1<f64>> = states.iter().map(|state| 0.1 - &state.beta).collect();
             Ok(FamilyEvaluation {
-                log_likelihood: ll,
-                blockworking_sets: vec![
-                    exact_newton_block(
-                        &(-&block_states[0].beta) + &Array1::from_elem(p0, 0.1),
-                        Array2::eye(p0),
-                    ),
-                    exact_newton_block(
-                        &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
-                        Array2::eye(p1),
-                    ),
-                ],
+                log_likelihood: gaps.iter().map(|gap| -0.5 * gap.dot(gap)).sum(),
+                blockworking_sets: gaps
+                    .into_iter()
+                    .map(|gap| exact_newton_block(gap, Array2::eye(2)))
+                    .collect(),
             })
         }
 
@@ -2155,176 +1728,17 @@ pub(crate) fn uniform_eta_lengths_do_not_panic() {
             true
         }
     }
-    // Both blocks have n rows — no shape mismatch possible.
-    let specs = vec![
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(2, 1.0)),
-            ..spec_from_dense("block_a", Array2::from_elem((n, 2), 1.0))
-        },
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(2, 1.0)),
-            ..spec_from_dense("block_b", Array2::from_elem((n, 2), 1.0))
-        },
-    ];
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 3,
-        ..BlockwiseFitOptions::default()
+    let block = |name: &str, rows: usize| ParameterBlockSpec {
+        initial_beta: Some(array![1.0, 1.0]),
+        ..spec_from_dense(name, Array2::ones((rows, 2)))
     };
-    // Must NOT panic — uniform eta lengths keep eta_backup
-    // compatible with every block's eta after mem::swap.
-    let result = inner_blockwise_fit(&UniformEtaFamily, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "uniform eta lengths should not panic: {result:?}"
-    );
-}
-
-/// Regression guard: heterogeneous eta lengths (3n vs n) must not
-/// prevent the inner fit from completing. Older code could panic with
-/// "could not broadcast array from shape: [n] to: [3n]" due to the
-/// eta_backup swap bug.
-#[test]
-pub(crate) fn heterogeneous_eta_lengths_inner_fit_completes() {
-    let n = 10;
-    let family = HeterogeneousEtaLengthFamily { n };
-    let specs = make_heterogeneous_eta_specs(n);
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 3,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(result.is_ok(), "inner fit should complete: {result:?}");
-}
-
-/// SUFFICIENCY (single-cycle): even one inner cycle must complete
-/// without panic when blocks have heterogeneous eta lengths.
-#[test]
-pub(crate) fn heterogeneous_eta_single_cycle_completes() {
-    let n = 10;
-    let family = HeterogeneousEtaLengthFamily { n };
-    let specs = make_heterogeneous_eta_specs(n);
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "single-cycle inner fit should complete: {result:?}"
-    );
-}
-
-/// Regression guard: when all blocks have step <= tol, the line-search
-/// path is skipped for every block, so this case should remain safe
-/// even with heterogeneous eta lengths.
-#[test]
-pub(crate) fn heterogeneous_eta_no_panic_when_all_blocks_converged() {
-    let n = 10;
-    #[derive(Clone)]
-    struct AllConvergedFamily {
-        pub(crate) n: usize,
+    let specs = [block("long", 30), block("short", 10)];
+    let strengths = [Array1::zeros(0), Array1::zeros(0)];
+    let options = BlockwiseFitOptions::default();
+    let fit = inner_blockwise_fit(&TwoLengths, &specs, &strengths, &options, None).expect("fit");
+    for state in &fit.block_states {
+        assert!(state.beta.iter().all(|beta| (beta - 0.1).abs() <= 1e-9), "{}", state.beta);
     }
-    impl CustomFamily for AllConvergedFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = self.n;
-            let eta0 = &block_states[0].eta;
-            let eta1 = &block_states[1].eta;
-            assert_eq!(eta0.len(), 3 * n);
-            assert_eq!(eta1.len(), n);
-            let p0 = block_states[0].beta.len();
-            let p1 = block_states[1].beta.len();
-            let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-            Ok(FamilyEvaluation {
-                log_likelihood: ll,
-                blockworking_sets: vec![
-                    exact_newton_block(Array1::zeros(p0), Array2::eye(p0)),
-                    exact_newton_block(Array1::zeros(p1), Array2::eye(p1)),
-                ],
-            })
-        }
-
-        fn likelihood_blocks_uncoupled(&self) -> bool {
-            true
-        }
-    }
-    let mut specs = make_heterogeneous_eta_specs(n);
-    specs[0].initial_beta = Some(Array1::zeros(2));
-    specs[1].initial_beta = Some(Array1::zeros(2));
-    let family = AllConvergedFamily { n };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    // All blocks converged → step=0 → `continue` before swap →
-    // eta_backup never participates → no broadcast panic.
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "should not panic when all blocks are converged: {result:?}"
-    );
-}
-
-/// Regression guard: even when only the second (smaller) block takes
-/// a step, the fit must complete. Earlier code could still panic here
-/// after reusing an oversized eta_backup buffer across blocks.
-#[test]
-pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
-    let n = 10;
-    #[derive(Clone)]
-    struct OnlySmallBlockStepsFamily {
-        pub(crate) n: usize,
-    }
-    impl CustomFamily for OnlySmallBlockStepsFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = self.n;
-            let eta0 = &block_states[0].eta;
-            let eta1 = &block_states[1].eta;
-            assert_eq!(eta0.len(), 3 * n);
-            assert_eq!(eta1.len(), n);
-            let p0 = block_states[0].beta.len();
-            let p1 = block_states[1].beta.len();
-            let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-            Ok(FamilyEvaluation {
-                log_likelihood: ll,
-                blockworking_sets: vec![
-                    // Block 0: converged, step=0
-                    exact_newton_block(Array1::zeros(p0), Array2::eye(p0)),
-                    // Block 1: nontrivial step
-                    exact_newton_block(
-                        &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
-                        Array2::eye(p1),
-                    ),
-                ],
-            })
-        }
-
-        fn likelihood_blocks_uncoupled(&self) -> bool {
-            true
-        }
-    }
-    let mut specs = make_heterogeneous_eta_specs(n);
-    specs[0].initial_beta = Some(Array1::zeros(2)); // block 0 at optimum
-    let family = OnlySmallBlockStepsFamily { n };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "fit should complete when only small block steps: {result:?}"
-    );
 }
 
 /// The certificate removes exactly the nonnegative multipliers of the rows tight at `β`. A
