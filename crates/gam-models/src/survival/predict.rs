@@ -11,7 +11,7 @@ use ndarray::{Array1, Array2, ArrayView2, s};
 
 use crate::fit_orchestration::prepare_survival_time_stack;
 use crate::inference::model::{
-    FittedModel as SavedModel, SavedBaselineTimeWiggleRuntime, load_survival_time_basis_config_from_model,
+    FittedModel as SavedModel, load_survival_time_basis_config_from_model,
     survival_baseline_config_from_model,
 };
 use gam_data::EncodedDataset;
@@ -20,7 +20,7 @@ use crate::probability::signed_probit_logcdf_and_mills_ratio;
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
     add_survival_time_derivative_guard_offset, build_survival_time_basis,
-    build_survival_time_offsets_for_likelihood, build_survival_timewiggle_derivative_design,
+    build_survival_time_offsets_for_likelihood,
     center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
     normalize_survival_time_pair, parse_survival_likelihood_mode,
     require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build,
@@ -1744,7 +1744,7 @@ pub fn require_saved_survival_likelihood_mode(
 }
 
 /// Baseline config persisted by the saved survival model.
-pub fn saved_survival_runtime_baseline_config(
+pub(crate) fn saved_survival_runtime_baseline_config(
     model: &SavedModel,
 ) -> Result<SurvivalBaselineConfig, SurvivalPredictError> {
     survival_baseline_config_from_model(model).map_err(SurvivalPredictError::from)
@@ -1851,67 +1851,6 @@ pub fn resolve_survival_inverse_link_from_saved(
     Err(SurvivalPredictError::MissingFitMetadata {
         reason: "saved survival model is missing link metadata; refit".to_string(),
     })
-}
-
-/// Rebuild the saved baseline-timewiggle entry/exit/derivative design blocks
-/// from the saved runtime metadata. Returns `None` when the saved model has no
-/// baseline-timewiggle.
-pub fn saved_baseline_timewiggle_components(
-    eta_entry: &Array1<f64>,
-    eta_exit: &Array1<f64>,
-    derivative_exit: &Array1<f64>,
-    model: &SavedModel,
-) -> Result<Option<(Array2<f64>, Array2<f64>, Array2<f64>)>, SurvivalPredictError> {
-    match model.saved_baseline_time_wiggle()? {
-        None => Ok(None),
-        Some(runtime) => {
-            runtime.validate_global_monotonicity()?;
-            let SavedBaselineTimeWiggleRuntime {
-                knots,
-                degree,
-                beta,
-                ..
-            } = runtime;
-            let knots = Array1::from_vec(knots);
-            let entry =
-                monotone_wiggle_basis_with_derivative_order(eta_entry.view(), &knots, degree, 0)?;
-            let exit =
-                monotone_wiggle_basis_with_derivative_order(eta_exit.view(), &knots, degree, 0)?;
-            let betaw = beta;
-            if entry.ncols() != betaw.len() || exit.ncols() != betaw.len() {
-                return Err(SurvivalPredictError::IncompatibleSchema {
-                    reason: format!(
-                        "saved baseline-timewiggle dimension mismatch: coefficients have {} entries but basis has entry={} exit={}",
-                        betaw.len(),
-                        entry.ncols(),
-                        exit.ncols()
-                    ),
-                });
-            }
-            let derivative = build_survival_timewiggle_derivative_design(
-                eta_exit,
-                derivative_exit,
-                &knots,
-                degree,
-            )
-            .map_err(|e| {
-                e.replace(
-                    "build baseline-timewiggle",
-                    "evaluate saved baseline-timewiggle",
-                )
-            })?;
-            if derivative.ncols() != betaw.len() {
-                return Err(SurvivalPredictError::IncompatibleSchema {
-                    reason: format!(
-                        "saved baseline-timewiggle derivative dimension mismatch: coefficients have {} entries but derivative basis has {} columns",
-                        betaw.len(),
-                        derivative.ncols()
-                    ),
-                });
-            }
-            Ok(Some((entry, exit, derivative)))
-        }
-    }
 }
 
 #[cfg(test)]

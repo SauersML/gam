@@ -92,7 +92,7 @@ impl LocationScalePosterior {
         let mut blocks: Vec<DesignMatrix> = designs.iter().map(|x| x.matrix().clone()).collect();
         // The rows evaluate the wiggle at their own index. Its block has no fixed design.
         if let Some(warp) = &warp {
-            blocks.push(Array2::zeros((rows.response.len(), warp.beta.len())).into());
+            blocks.push(Array2::<f64>::zeros((rows.response.len(), warp.beta.len())).into());
         }
         let knots = warp.map(|warp| (Array1::from_vec(warp.knots), warp.degree));
 

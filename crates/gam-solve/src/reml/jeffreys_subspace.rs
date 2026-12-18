@@ -408,17 +408,6 @@ impl JointJeffreysPlan {
         }
     }
 
-    /// `∇Φ` from the rows that [`Self::term_from_rotated_rows`] reads.
-    pub fn score_from_rotated_rows(&self, rows: &Array2<f64>) -> Result<Array1<f64>, String> {
-        self.expect_rotated_rows(rows)?;
-        let m = self.evals.len();
-        let slopes = self.differences.slopes();
-        Ok(rows
-            .outer_iter()
-            .map(|row| 0.5 * (0..m).map(|i| slopes[i] * row[i * m + i]).sum::<f64>())
-            .collect())
-    }
-
     /// The term from the information's coefficient-axis derivatives: row `k` of `rows` is
     /// `vec(sym(Uᵀ D I[e_k] U))`.
     ///
@@ -426,8 +415,14 @@ impl JointJeffreysPlan {
     /// `E`, `‖E‖₂ ≤ b`, and `K` moves by `U(Ψ ∘ UᵀEU)Uᵀ` with `Ψ` the divided differences of `d`,
     /// so `|δ∇Φ_k| ≤ ½·b·Σ_ij |Ψ_ij|·|rows[k]_ij|`.
     pub fn term_from_rotated_rows(&self, rows: &Array2<f64>) -> Result<JointJeffreysTerm, String> {
-        let gradient = self.score_from_rotated_rows(rows)?;
+        self.expect_rotated_rows(rows)?;
+        let m = self.evals.len();
+        let slopes = self.differences.slopes();
         let weighted = self.differences.first_order_rows(rows);
+        let gradient = rows
+            .outer_iter()
+            .map(|row| 0.5 * (0..m).map(|i| slopes[i] * row[i * m + i]).sum::<f64>())
+            .collect();
         let score_rounding_band = weighted
             .outer_iter()
             .map(|row| {

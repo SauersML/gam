@@ -126,7 +126,7 @@ impl LatentSurvivalPosterior {
         };
         let mut blocks = vec![time.exit.clone(), mean.clone()];
         if learned {
-            blocks.push(Array2::ones((n, 1)).into());
+            blocks.push(Array2::<f64>::ones((n, 1)).into());
         }
         let jeffreys = FittedJeffreysPrior::of_fit(fit, blocks)?;
         let prior = SavedPrior::of_fit(fit)?;

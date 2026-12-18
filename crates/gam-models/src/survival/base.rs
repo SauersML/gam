@@ -3,7 +3,7 @@ use crate::custom_family::{
     projected_linear_constraint_stationarity_vector,
 };
 use crate::model_types::EstimationError;
-use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_av_into, fast_xt_diag_x, fast_xt_diag_y};
+use gam_linalg::faer_ndarray::{fast_ab, fast_atv, fast_av, fast_av_into, fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::{Coefficients, LinearPredictor};
 use gam_row_macros::row_atom;
@@ -135,7 +135,7 @@ pub struct CovariatePenaltyBlock<'a> {
 /// covariate width, each a plain quadratic `λ βᵀSβ`. The fit and the saved-model sampler both
 /// read the penalty set from here, so a rebuild carries exactly the covariate blocks the fit
 /// optimized, in the fit's order.
-pub fn covariate_penalty_blocks<'a>(
+pub(crate) fn covariate_penalty_blocks<'a>(
     penalties: &'a [gam_terms::smooth::BlockwisePenalty],
     nullspace_dims: &[usize],
     p_cov: usize,
@@ -1011,6 +1011,55 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         self.joint_hessian_drift(block_states, d_beta_flat, None).map(Some)
     }
 
+    /// A row's loss is a sum over its three primaries, so it adds its third derivative in each,
+    /// times `xᵀWx` for the design row `x` of that primary.
+    fn joint_jeffreys_information_trace_slope_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[crate::custom_family::ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let total: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+        if weight.dim() != (total, total) {
+            return Err(SurvivalError::CauseSpecificDimensionMismatch {
+                reason: format!("a trace of {total} coefficients weighted by {:?}", weight.dim()),
+            }
+            .into());
+        }
+        let mut slope = Array1::zeros(total);
+        let mut start = 0;
+        for index in 0..block_states.len() {
+            let (block, state) = self.block_at(block_states, index)?;
+            let own = start..start + state.beta.len();
+            start = own.end;
+            let mut third: [Array1<f64>; 3] =
+                std::array::from_fn(|_| Array1::zeros(block.event_target.len()));
+            for row in block.rows(&state.beta)? {
+                let (row, input) = row?;
+                let [exit, entry, derivative] = input.primary;
+                third[0][row] = input.weight * exit.exp();
+                if input.entry_active {
+                    third[1][row] = -input.weight * entry.exp();
+                }
+                if input.event {
+                    third[2][row] = -2.0 * input.weight * derivative.powi(3).recip();
+                }
+            }
+            let weight = weight.slice(s![own.clone(), own.clone()]);
+            for (design, mut third) in block.designs().into_iter().zip(third) {
+                let weighted = fast_ab(design, &weight);
+                for ((third, left), right) in
+                    third.iter_mut().zip(weighted.rows()).zip(design.rows())
+                {
+                    *third *= left.dot(&right);
+                }
+                let mut slope = slope.slice_mut(s![own.clone()]);
+                slope += &fast_atv(design, &third);
+            }
+        }
+        Ok(Some(slope))
+    }
+
     fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -1264,7 +1313,7 @@ pub struct SurvivalPosteriorWorkspace {
 impl SurvivalPosteriorWorkspace {
     /// The [exposure](WorkingModelSurvival::exposure) and its gradient where the posterior was
     /// evaluated last.
-    pub fn exposure(&self) -> (f64, &Array1<f64>) {
+    pub(crate) fn exposure(&self) -> (f64, &Array1<f64>) {
         (self.exposure, &self.exposure_gradient)
     }
 }
@@ -1879,7 +1928,7 @@ impl WorkingModelSurvival {
 
     /// This model with other event indicators, one per row: a competing-risks fit takes
     /// one cause's events and treats the rest as censored.
-    pub fn with_events(mut self, event_target: Array1<u8>) -> Self {
+    pub(crate) fn with_events(mut self, event_target: Array1<u8>) -> Self {
         self.event_target = event_target;
         self
     }
@@ -1898,7 +1947,7 @@ impl WorkingModelSurvival {
     }
 
     /// The weighted number of events.
-    pub fn weighted_events(&self) -> f64 {
+    pub(crate) fn weighted_events(&self) -> f64 {
         self.sampleweight
             .iter()
             .zip(self.event_target.iter())
@@ -2207,7 +2256,7 @@ impl WorkingModelSurvival {
     }
 
     /// Buffers for [`Self::log_posterior_and_gradient`].
-    pub fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
+    pub(crate) fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
         let n = self.nrows();
         let events = Array1::from_shape_fn(n, |i| {
             self.sampleweight[i].max(0.0) * f64::from(self.event_target[i])
@@ -2249,7 +2298,7 @@ impl WorkingModelSurvival {
 
     /// `G(β) = Σ w·(e^{η_exit} − e^{η_entry})`, the cumulative hazard the rows collect, which the
     /// log likelihood subtracts. It is not a number where an event has no hazard.
-    pub fn exposure(
+    pub(crate) fn exposure(
         &self,
         beta: ArrayView1<'_, f64>,
         workspace: &mut SurvivalPosteriorWorkspace,
@@ -2275,7 +2324,7 @@ impl WorkingModelSurvival {
     /// forms the `O(n·p²)` curvature; a sampler needs only the value and the
     /// gradient, `O(n·p)`, at each step. A `β` at which the model is not a
     /// survival function is refused with the error `update_state` gives.
-    pub fn log_posterior_and_gradient(
+    pub(crate) fn log_posterior_and_gradient(
         &self,
         beta: &Array1<f64>,
         workspace: &mut SurvivalPosteriorWorkspace,

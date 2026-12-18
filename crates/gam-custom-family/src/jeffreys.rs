@@ -276,10 +276,11 @@ impl FittedJeffreysPrior {
         if !information.is_active() {
             return Ok((value, slopes));
         }
-        let basis = information.plan.ambient_eigenbasis().view();
-        let rows = jeffreys_first_rotated_rows(family, states, &self.specs, basis, None)?;
-        let score = information.plan.score_from_rotated_rows(&rows)?;
-        Ok((value, slopes + score * information.strength))
+        let weight = information.plan.contracted_trace_weight();
+        let slope = family
+            .joint_jeffreys_information_trace_slope_with_specs(states, &self.specs, &weight)?
+            .ok_or_else(|| CustomFamilyError::trial_point("the family's information has no slope"))?;
+        Ok((value, slopes + slope * (0.5 * information.strength)))
     }
 }
 
