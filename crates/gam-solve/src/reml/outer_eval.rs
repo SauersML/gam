@@ -31,7 +31,7 @@ pub(crate) use std::sync::Arc;
 #[path = "gradient_hessian.rs"]
 mod gradient_hessian;
 #[path = "objective.rs"]
-pub(crate) mod objective;
+mod objective;
 #[path = "rail_face_limit.rs"]
 mod rail_face_limit;
 #[path = "skewed_posterior.rs"]
@@ -41,6 +41,5 @@ mod skewness_correction;
 #[path = "state_caches.rs"]
 mod state_caches;
 
-pub(crate) use objective::*;
 pub(crate) use skewness_correction::{CorrectionStore, LaplaceValue, SkewedDirections};
 pub(crate) use state_caches::*;
