@@ -1190,7 +1190,7 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
     };
 
     assert!(
-        err.contains("the Jeffreys prior requires a Binomial inverse link"),
+        err.contains("the Jeffreys prior requires a fixed Binomial inverse link"),
         "unexpected error: {err}"
     );
 }
