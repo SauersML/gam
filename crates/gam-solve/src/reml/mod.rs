@@ -1554,7 +1554,8 @@ impl EvalCacheManager {
 /// Reusable scratch/runtime memory that should not be part of mathematical
 /// state invariants.
 pub(crate) struct RemlArena {
-    pub(crate) cost_eval_count: RwLock<u64>,
+    /// Every request for the value alone.
+    pub(crate) cost_eval_count: AtomicU64,
     /// The inner solves that were really run, while `cost_eval_count` counts every request, also
     /// those a cache answers (#1575). About two for each value is healthy; many more mean that warm
     /// starts fail or solves are repeated. For diagnosis only.
@@ -1564,7 +1565,7 @@ pub(crate) struct RemlArena {
 impl RemlArena {
     pub(crate) fn new() -> Self {
         Self {
-            cost_eval_count: RwLock::new(0),
+            cost_eval_count: AtomicU64::new(0),
             inner_pirls_solve_count: AtomicU64::new(0),
         }
     }

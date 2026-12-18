@@ -70,9 +70,8 @@ pub struct ZeroSmoothingFace {
     pub slopes: Vec<f64>,
     /// Rigorous rounding band `τ_j` of each `c′_j`, in `face` order.
     pub slope_bands: Vec<f64>,
-    /// The zero-smoothing fit `β̂₀ = H₀⁻¹XᵀWy`.
-    pub limit_beta: Array1<f64>,
-    /// `‖β̂(ρ̂) − β̂₀‖ = ‖(H₀ + S_L)⁻¹S_Lβ̂₀‖`, exact at the certified `λ_L`.
+    /// `‖β̂(ρ̂) − β̂₀‖ = ‖(H₀ + S_L)⁻¹S_Lβ̂₀‖`, exact at the certified `λ_L`, with the
+    /// zero-smoothing fit `β̂₀ = H₀⁻¹XᵀWy`.
     pub estimand_travel: f64,
 }
 
@@ -370,7 +369,6 @@ pub(crate) fn gaussian_zero_smoothing_face(
         face_rho,
         slopes,
         slope_bands,
-        limit_beta,
         estimand_travel,
     })
 }
@@ -386,7 +384,6 @@ mod zero_smoothing_face_tests {
             face_rho: vec![-10.0; m],
             slopes,
             slope_bands: bands,
-            limit_beta: Array1::zeros(0),
             estimand_travel: 0.0,
         }
     }

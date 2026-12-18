@@ -458,7 +458,6 @@ pub(crate) fn optimize_external_design_with_specs(
         // zero is a measured count (#2622).
         iterations: outer.iterations,
         finalgrad_norm,
-        outer_converged: true,
         pirls_status: accepted.status,
         deviance,
         stable_penalty_term: penalty,
@@ -491,14 +490,8 @@ pub(crate) fn optimize_external_design_with_specs(
             covariance_roots: covariance.roots,
             ..Default::default()
         },
-        outer_cost_evals: usize::try_from(
-            *state
-                .arena
-                .cost_eval_count
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-        .unwrap_or(usize::MAX),
+        outer_cost_evals: usize::try_from(state.arena.cost_eval_count.load(Ordering::Relaxed))
+            .unwrap_or(usize::MAX),
         inner_pirls_solves: usize::try_from(
             state.arena.inner_pirls_solve_count.load(Ordering::Relaxed),
         )

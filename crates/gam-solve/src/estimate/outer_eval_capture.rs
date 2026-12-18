@@ -308,7 +308,6 @@ pub(crate) fn record_criterion(result: &RemlLamlResult) {
         logdet_h: components.logdet_h,
         logdet_s: components.logdet_s,
         kkt: components.kkt,
-        inner_residual_energy: result.ift_residual_energy,
     });
 }
 
@@ -320,9 +319,6 @@ pub struct CertificateCriterion {
     pub logdet_h: f64,
     pub logdet_s: f64,
     pub kkt: f64,
-    /// `½·rᵀH_β⁻¹r` of the inner mode's residual `r`, with the response of the log-determinant
-    /// where the family's Hessian moves with `β`. `None` when the evaluation formed none.
-    pub inner_residual_energy: Option<f64>,
 }
 
 /// What one evaluation publishes to an armed certificate capture (#2954).

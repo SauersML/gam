@@ -63,7 +63,6 @@ fn survival_pirls_options(
         max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
         convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
         max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-        firth_bias_reduction: false,
         coefficient_lower_bounds: lower_bounds.cloned(),
         linear_constraints: None,
     }
@@ -1777,7 +1776,6 @@ fn survival_unified_fit_result(
         // The counts are the selection's, not those of the inner solve (#2301). A fit without a
         // smoothing coordinate has only the inner residual to report.
         outer_iterations,
-        outer_converged: true,
         outer_gradient_norm: criterion_certificate
             .as_ref()
             .map(|certificate| certificate.stationarity.projected_norm())
@@ -1791,7 +1789,6 @@ fn survival_unified_fit_result(
         block_states: Vec::new(),
         pirls_status,
         max_abs_eta: solved.iter().map(|one| one.summary.max_abs_eta).fold(0.0, f64::max),
-        constraint_kkt: None,
         artifacts: gam_solve::estimate::FitArtifacts {
             criterion_certificate,
             ..Default::default()

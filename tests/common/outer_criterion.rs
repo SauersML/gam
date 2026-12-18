@@ -194,9 +194,8 @@ impl Problem {
             first.as_deref(),
             &options,
         )
-        .expect("the outer search");
+        .unwrap_or_else(|error| panic!("the search from {start:?}: {error}"));
         let audit = take_rho_outer_audit().expect("the search ran on this thread");
-        assert!(fit.outer_converged, "the search from {start:?} did not converge");
         Optimum {
             log_lambdas: fit.log_lambdas.to_vec(),
             criterion: fit.reml_score.expect("the fit has a criterion"),

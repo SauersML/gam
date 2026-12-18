@@ -180,7 +180,7 @@ fn enforce_term_constraint_feasibility(
 ) -> Result<(), EstimationError> {
     // Geometric (per-row-scaled) tolerance: the solver's own primal-feasibility
     // contract `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, which the in-solver acceptance
-    // gate and the `fit.constraint_kkt` diagnostic both read. Lower-bound rows are
+    // gate reads. Lower-bound rows are
     // unit-norm (a_i = e_i), so the scaled and raw violations coincide there, and
     // linear-inequality rows are divided by ‖a_i‖ below. A B-spline
     // endpoint-derivative clamp at k = 12 carries ‖a_i‖ ≈ 38, so a raw residual of
@@ -225,25 +225,11 @@ fn enforce_term_constraint_feasibility(
     }
 
     if !violations.is_empty() {
-        let mut msg = format!(
+        return Err(EstimationError::ParameterConstraintViolation(format!(
             "constraint violation after fit ({} violating term constraints): {}",
             violations.len(),
             violations.join(" | ")
-        );
-        if let Some(kkt) = fit.constraint_kkt.as_ref() {
-            msg.push_str(&format!(
-                "; KKT[primal={:.3e}, dual={:.3e}, comp={:.3e}, stat={:.3e}]{}",
-                kkt.primal_feasibility,
-                kkt.dual_feasibility,
-                kkt.complementarity,
-                kkt.stationarity,
-                // `stat` here is `‖grad − Aᵀλ‖∞`; on a refused cone projection
-                // no λ was ever computed, so say so rather than letting the
-                // number stand as a residual (#2601).
-                kkt.cone_projection_note()
-            ));
-        }
-        return Err(EstimationError::ParameterConstraintViolation(msg));
+        )));
     }
     Ok(())
 }

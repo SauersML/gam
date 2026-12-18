@@ -1,26 +1,14 @@
-//! The [`WorkingModel`] trait, trial evaluations, the accepted-state
-//! cache key, and the caller-owned derivative buffers of a working state.
+//! The [`WorkingModel`] trait and what a model answers at a trial point.
 
 use super::*;
 
 pub trait WorkingModel {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError>;
-
-    fn update_with_curvature(
-        &mut self,
-        beta: &Coefficients,
-        _: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
-        self.update(beta)
-    }
-
-    fn update_candidate(
+    /// The state at `beta`, its Hessian with the curvature asked for where the model has both.
+    fn update(
         &mut self,
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, curvature)
-    }
+    ) -> Result<WorkingState, EstimationError>;
 
     /// Evaluate a trial point. A model that can stop once the objective is known
     /// returns `CandidateEvaluation::Rows`; the step search then either drops the
@@ -30,8 +18,7 @@ pub trait WorkingModel {
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
     ) -> Result<CandidateEvaluation, EstimationError> {
-        self.update_candidate(beta, curvature)
-            .map(CandidateEvaluation::Full)
+        self.update(beta, curvature).map(CandidateEvaluation::Full)
     }
 
     /// Assemble the state of the trial point `evaluate_candidate` was last called
@@ -41,51 +28,25 @@ pub trait WorkingModel {
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
     ) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, curvature)
+        self.update(beta, curvature)
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
         false
     }
 
-    /// Solve the unconstrained LM system in the model's native numerical
-    /// representation.  Generic working models own only an assembled Hessian;
-    /// concrete models that retain a better-conditioned square root can
-    /// override this atom without changing constraints or trust-region logic.
-    fn solve_unconstrained_direction(
+    /// The damped Newton direction `(H + λD² − HΦ)·d = −g` from a square root of the model's
+    /// Hessian, whose condition is not squared. `false` where the model has none for this state:
+    /// the loop then solves the assembled system.
+    fn solve_direction_from_root(
         &mut self,
-        beta: &Coefficients,
-        state: &WorkingState,
-        loop_lambda: f64,
-        lm_d2: &Array1<f64>,
-        regularized_hessian: &Array2<f64>,
-        direction_out: &mut Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        if beta.as_ref().len() != state.gradient.len() {
-            crate::bail_invalid_estim!(
-                "PIRLS coefficient length {} does not match gradient length {}",
-                beta.as_ref().len(),
-                state.gradient.len()
-            );
-        }
-        if !(loop_lambda.is_finite() && loop_lambda >= 0.0) {
-            crate::bail_invalid_estim!(
-                "PIRLS LM damping must be finite and nonnegative, got {loop_lambda}"
-            );
-        }
-        if lm_d2.len() != state.gradient.len() {
-            crate::bail_invalid_estim!(
-                "PIRLS LM diagonal length {} does not match gradient length {}",
-                lm_d2.len(),
-                state.gradient.len()
-            );
-        }
-        let curvature = objective_curvature_for_direction(
-            regularized_hessian,
-            self.objective_hessian_matrix_correction(),
-        )?;
-        solve_newton_direction_dense(curvature.as_ref(), &state.gradient, direction_out)?;
-        Ok(())
+        _: &Coefficients,
+        _: &WorkingState,
+        _: f64,
+        _: &Array1<f64>,
+        _: &mut Array1<f64>,
+    ) -> Result<bool, EstimationError> {
+        Ok(false)
     }
 
     /// Return an exact squared Newton decrement for the supplied coefficient
@@ -97,49 +58,20 @@ pub trait WorkingModel {
     /// after that step has changed the coefficients.
     fn exact_unconstrained_decrement_sq(
         &mut self,
-        beta: &Coefficients,
-        state: &WorkingState,
+        _: &Coefficients,
+        _: &WorkingState,
     ) -> Result<Option<f64>, EstimationError> {
-        if beta.as_ref().len() != state.gradient.len() {
-            crate::bail_invalid_estim!(
-                "PIRLS coefficient length {} does not match gradient length {}",
-                beta.as_ref().len(),
-                state.gradient.len()
-            );
-        }
         Ok(None)
     }
 
-    /// Add the model-specific curvature term omitted from `WorkingState`'s
-    /// assembled statistical/penalty Hessian when evaluating the bare
-    /// objective quadratic `dᵀ H d`.
+    /// The curvature that `WorkingState::hessian` holds and the objective doesn't have, or `None`
+    /// where the two agree.
     ///
-    /// Most models store the complete objective Hessian and return zero.  Firth
-    /// keeps `HΦ` beside its cancellation-safe root operands because the outer
-    /// Laplace layer also consumes `H₀` and `HΦ` separately; its correction is
-    /// therefore `-dᵀHΦd`.
-    fn objective_hessian_quadratic_correction(
-        &self,
-        direction: &Array1<f64>,
-    ) -> Result<f64, EstimationError> {
-        assert!(array_is_finite(direction));
-        Ok(0.0)
-    }
-
-    /// The same omitted curvature term as a MATRIX, so the linear system the
-    /// direction solves can describe the same objective the quadratic model
-    /// scores (#2273).
-    ///
-    /// `objective_hessian_quadratic_correction` corrects `dᵀHd`; this atom
-    /// corrects `H` itself. A model that returns `Some(HΦ)` from one must return
-    /// the matrix behind it here, or the step direction and the merit test are
-    /// built from two different curvatures — which is not a Newton step for
-    /// either objective, and converges linearly at best.
-    ///
-    /// Sign convention, fixed here so it cannot drift: the returned matrix is
-    /// SUBTRACTED from the assembled Hessian, matching the `-dᵀHΦd` sign of the
-    /// quadratic correction. PIRLS minimizes `-ℓ - Φ + ½βᵀSβ`, whose curvature
-    /// is `XᵀWX + S - HΦ`.
+    /// Firth keeps the Jeffreys term's `HΦ` beside `XᵀWX + S`, because the outer Laplace layer
+    /// reads the two separately. The matrix is SUBTRACTED: the inner solve minimizes
+    /// `−ℓ − Φ + ½βᵀSβ`, whose curvature is `XᵀWX + S − HΦ`. The direction and the predicted
+    /// reduction both read it from here, or a step would not be Newton's for the objective that
+    /// judges it (#2273).
     fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
         None
     }
@@ -173,22 +105,13 @@ pub enum CandidateEvaluation {
 }
 
 impl CandidateEvaluation {
-    /// The penalized objective `½(dev_scale·deviance + penalty)` (minus the Firth
-    /// Jeffreys term when active). `dev_scale` is the family dispersion factor
-    /// `k` (see `WorkingModel::penalized_deviance_scale`): the trial's deviance
-    /// must be scaled by the SAME `k` the accepted state's is, so the LM
-    /// gain-ratio compares like with like (issue #2128).
+    /// The trial's [`WorkingState::penalized_objective_at_scale`]. Rows alone come only from a
+    /// model without a Jeffreys term.
     #[inline]
-    pub(crate) fn penalized_objective(&self, firth_bias_reduction: bool, dev_scale: f64) -> f64 {
+    pub(crate) fn penalized_objective_at_scale(&self, deviance_scale: f64) -> f64 {
         match self {
-            Self::Rows(rows) => 0.5 * (dev_scale * rows.deviance + rows.penalty_term),
-            Self::Full(state) => {
-                let mut value = 0.5 * (dev_scale * state.deviance + state.penalty_term);
-                if firth_bias_reduction && let Some(j) = state.jeffreys_logdet() {
-                    value -= j;
-                }
-                value
-            }
+            Self::Rows(rows) => 0.5 * (deviance_scale * rows.deviance + rows.penalty_term),
+            Self::Full(state) => state.penalized_objective_at_scale(deviance_scale),
         }
     }
 
@@ -197,43 +120,6 @@ impl CandidateEvaluation {
         match self {
             Self::Rows(rows) => rows.arithmetic_finite,
             Self::Full(state) => state.gradient.iter().all(|g| g.is_finite()),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PirlsAcceptedStateCacheKey {
-    curvature: HessianCurvatureKind,
-    firth_active: bool,
-    beta_bits: Vec<u64>,
-}
-
-impl PirlsAcceptedStateCacheKey {
-    pub(crate) fn requested(
-        beta: &Coefficients,
-        curvature: HessianCurvatureKind,
-        options: &WorkingModelPirlsOptions,
-    ) -> Self {
-        Self::new(beta, curvature, options.firth_bias_reduction)
-    }
-
-    pub(crate) fn accepted(beta: &Coefficients, state: &WorkingState) -> Self {
-        Self::new(
-            beta,
-            state.hessian_curvature,
-            matches!(state.firth, FirthDiagnostics::Active { .. }),
-        )
-    }
-
-    pub(crate) fn new(
-        beta: &Coefficients,
-        curvature: HessianCurvatureKind,
-        firth_active: bool,
-    ) -> Self {
-        Self {
-            curvature,
-            firth_active,
-            beta_bits: beta.as_ref().iter().map(|value| value.to_bits()).collect(),
         }
     }
 }

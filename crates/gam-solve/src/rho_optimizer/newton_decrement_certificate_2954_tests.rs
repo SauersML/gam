@@ -171,7 +171,6 @@ fn the_error_of_the_value_is_charged_term_by_term_2954() {
                 logdet_h,
                 logdet_s: 0.0,
                 kkt: 0.0,
-                inner_residual_energy: None,
             }),
             inner_factor: factor.map(|logdet_forward_error| InnerFactorCondition {
                 logdet_forward_error,
@@ -321,7 +320,6 @@ fn a_step_whose_decrease_is_below_the_rounding_settles_the_point_3012() {
             logdet_h: 0.0,
             logdet_s: 0.0,
             kkt: 0.0,
-            inner_residual_energy: None,
         });
     };
     let (polish, end) = Claim { rows, published, ..CLAIM }.polished(start, quadratic);

@@ -571,10 +571,6 @@ impl HessianFactorization for PenalizedRoot {
         Some(self.inverse())
     }
 
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        self.inverse().trace(a)
-    }
-
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
         let root = &self.inverse().factor;
         root.dot(&root.t().dot(rhs))
@@ -1108,7 +1104,7 @@ mod tests {
         let components = PenaltyComponents { canonical: &[], projected: None, lambdas: &[] };
         let (root, _) = PenalizedRoot::new(&rows, &components).expect("the factorization");
         let turning = DriftDerivResult::Dense(array![[0.0, 1.0], [1.0, 0.0]]);
-        let own = root.trace_hinv_product(&array![[-2.0, 0.0], [0.0, 2.0]]);
+        let own = root.trace_logdet_gradient(&array![[-2.0, 0.0], [0.0, 2.0]]);
         let through = root.trace_factor().expect("an inverse root");
         let cross = factor_cross_traces(&root, through, &[(None, Some(&turning))], &[(0, 0)]);
         assert!((own + 2.0).abs() < 1e-14, "{own}");

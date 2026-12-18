@@ -463,7 +463,6 @@ mod tests {
             outer_iterations: 0,
             outer_gradient_norm: None,
             criterion_certificate: None,
-            outer_converged: true,
             covariance_conditional: Some(covariance.clone()),
             covariance_corrected: None,
             smoothing_correction: None,

@@ -2545,10 +2545,8 @@ mod formula_fit_tests {
     fn formula_multinomial_accepts_finite_saturated_logits() {
         // A saturated-but-FINITE logit surface can be a valid formula REML mode
         // (the #715 penguins regime: bill/flipper cleanly separate the species,
-        // so fitted logits can legitimately exceed ±25). `outer_converged ==
-        // false` then signals only that the driver auto-escalated to never-fail
-        // posterior sampling about that finite mode (gam#860), NOT a separation
-        // artifact — the adapter must accept it, never raise
+        // so fitted logits can legitimately exceed ±25). It is no separation
+        // artifact (gam#860): the adapter must accept it, never raise
         // `MultinomialSeparationDetected`.
         let saturated_states = vec![
             ParameterBlockState {

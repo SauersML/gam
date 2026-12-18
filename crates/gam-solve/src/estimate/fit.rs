@@ -130,7 +130,6 @@ fn fit_penalized_design(
         stable_penalty_term: result.stable_penalty_term,
         penalized_objective: result.reml_score,
         outer_iterations: result.iterations,
-        outer_converged: result.outer_converged,
         outer_gradient_norm: Some(result.finalgrad_norm),
         standard_deviation: result.standard_deviation,
         covariance_conditional: result.covariance_conditional,
@@ -141,7 +140,6 @@ fn fit_penalized_design(
         block_states: Vec::new(),
         pirls_status: result.pirls_status,
         max_abs_eta: result.max_abs_eta,
-        constraint_kkt: None,
         // The accept fit is the inner solve the result reports.
         inner_cycles: result
             .artifacts
