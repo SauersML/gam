@@ -1997,7 +1997,7 @@ impl WorkingModelSurvival {
             .iter()
             .map(|b| b.nullspace_dim)
             .collect();
-        let (canonical_penalties, _canonical_nullspace) = canonicalize_penalty_specs(
+        let canonical_penalties = canonicalize_penalty_specs(
             &penalty_specs,
             &nullspace_dims,
             p,
@@ -3094,7 +3094,6 @@ mod tests {
                 &mut candidate,
                 gam_problem::Coefficients::new(array![-0.7_f64, 0.6]),
                 &options,
-                None,
             )
             .expect("inner solve");
             assert!(

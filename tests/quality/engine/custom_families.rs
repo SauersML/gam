@@ -368,7 +368,6 @@ fn p_spline(x: Vec<f64>, knots: usize) -> (Array2<f64>, Vec<(PenaltyMatrix, usiz
         },
         double_penalty: false,
         identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-        boundary: Default::default(),
         boundary_conditions: Default::default(),
     };
     let basis = build_bspline_basis_1d(Array1::from(x).view(), &spec).expect("the basis builds");

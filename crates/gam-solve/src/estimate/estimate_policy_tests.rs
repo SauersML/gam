@@ -54,7 +54,6 @@ fn penalties(p: usize, blocks: Vec<(Array2<f64>, Range<usize>)>) -> Vec<Canonica
     let free = vec![0; specs.len()];
     gam_terms::construction::canonicalize_penalty_specs(&specs, &free, p, "a test's penalties")
         .expect("penalties inside the design")
-        .0
 }
 
 /// Every family's smoothing parameters are searched with the exact outer Hessian, which takes about
@@ -696,10 +695,8 @@ fn state<'a>(
     let mut ridge = Array2::<f64>::eye(p);
     ridge[[0, 0]] = 0.0;
     let ridge = penalties(p, vec![(ridge, 0..p)]);
-    RemlState::newwith_offset(
-        y.view(), x.clone(), w.view(), offset.view(), ridge, p, cfg, Some(vec![1]), None,
-    )
-    .expect("a state")
+    RemlState::new(y.view(), x.clone(), w.view(), offset.view(), ridge, cfg.clone(), None)
+        .expect("a state")
 }
 
 /// The fits around the optimum evaluate the criterion of the search, so they hold its precision and

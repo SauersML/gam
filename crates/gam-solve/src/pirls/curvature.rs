@@ -152,10 +152,9 @@ pub(crate) fn penalized_objective_deviance_scale(
 #[inline]
 pub(crate) fn supports_observed_hessian_curvature_for_likelihood(
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
 ) -> bool {
     !matches!(
-        (&likelihood.spec.response, inverse_link),
+        (&likelihood.spec.response, &likelihood.spec.link),
         (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit))
             | (ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log))
             | (ResponseFamily::Gaussian, InverseLink::Standard(StandardLink::Identity))
@@ -170,7 +169,6 @@ pub(crate) fn supports_observed_hessian_curvature_for_likelihood(
 /// refused.
 pub(crate) fn compute_observed_hessian_curvature_arrays_into(
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     eta: &Array1<f64>,
     y: ArrayView1<'_, f64>,
     priorweights: ArrayView1<'_, f64>,
@@ -178,7 +176,7 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
     hessian_c: &mut Array1<f64>,
     hessian_d: &mut Array1<f64>,
 ) -> Result<(), EstimationError> {
-    let rule = WorkingRowRule::new(likelihood, inverse_link)?;
+    let rule = WorkingRowRule::new(likelihood)?;
     let rows = super::par_certified_rows(eta.len(), |i| {
         rule.observed_row(i, y[i], eta[i], priorweights[i])
     })?;
@@ -213,9 +211,8 @@ pub fn likelihood_rows(
     priorweights: ArrayView1<'_, f64>,
     likelihood: &GlmLikelihoodSpec,
 ) -> Result<LikelihoodRows, EstimationError> {
-    let link = &likelihood.spec.link;
-    let (expected, response) = super::working_rows(y, eta, priorweights, likelihood, link)?;
-    let rule = WorkingRowRule::new(likelihood, link)?;
+    let (expected, response) = super::working_rows(y, eta, priorweights, likelihood)?;
+    let rule = WorkingRowRule::new(likelihood)?;
     let curvature = super::par_certified_rows(eta.len(), |i| {
         let row = rule.observed_row(i, y[i], eta[i], priorweights[i])?;
         finite_row_value(i, "observed Hessian d3W/deta3", eta[i], row[3])?;
@@ -225,8 +222,7 @@ pub fn likelihood_rows(
         Ok(gam_problem::ResolvedLikelihoodScale::ProfiledGaussian) => 0.0,
         _ => eta_log_measure_scale(likelihood)?,
     };
-    let (rows, values) =
-        log_likelihood_rows(y, eta, likelihood, link, priorweights, log_measure_scale)?;
+    let (rows, values) = log_likelihood_rows(y, eta, likelihood, priorweights, log_measure_scale)?;
     Ok(LikelihoodRows {
         log_likelihood: stable_finite_signed_sum(&values, "log-likelihood reduction")?,
         score: rows.iter().map(|row| -row.eta_score).collect(),
@@ -238,7 +234,6 @@ pub fn likelihood_rows(
 
 pub(crate) fn compute_observed_hessian_curvature_arrays(
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     eta: &Array1<f64>,
     y: ArrayView1<'_, f64>,
     priorweights: ArrayView1<'_, f64>,
@@ -249,7 +244,6 @@ pub(crate) fn compute_observed_hessian_curvature_arrays(
     let mut hessian_d = Array1::<f64>::zeros(n);
     compute_observed_hessian_curvature_arrays_into(
         likelihood,
-        inverse_link,
         eta,
         y,
         priorweights,

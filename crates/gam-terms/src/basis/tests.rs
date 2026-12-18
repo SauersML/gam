@@ -410,7 +410,6 @@ fn periodic_splines_wrap_around() {
             double_penalty,
             identifiability,
             boundary_conditions: Default::default(),
-            boundary: OneDimensionalBoundary::Open,
         };
         let basis = build_bspline_basis_1d(x.view(), &spec).expect("a basis");
         let design = basis.design.to_dense();
@@ -467,27 +466,32 @@ fn a_thin_plate_has_the_kernel_of_its_dimension() {
 fn a_double_penalty_leaves_no_function_free() {
     let x = Array1::linspace(0.0, 1.0, 64);
     let centered = BSplineIdentifiability::WeightedSumToZero { weights: None };
-    let circle = OneDimensionalBoundary::Cyclic { start: 0.0, end: 1.0 };
-    let line = OneDimensionalBoundary::Open;
+    let line = |num_internal_knots| BSplineKnotSpec::Generate {
+        data_range: (0.0, 1.0),
+        num_internal_knots,
+    };
+    let circle = BSplineKnotSpec::PeriodicUniform {
+        data_range: (0.0, 1.0),
+        num_basis: 9,
+        adaptive: false,
+    };
     let (open, flat) =
         (BSplineEndpointBoundaryCondition::Free, BSplineEndpointBoundaryCondition::Clamped);
-    for (identifiability, boundary, left, num_internal_knots, free) in [
-        (centered.clone(), line.clone(), open, 4, 1),
-        (centered.clone(), line.clone(), open, 16, 1),
-        (BSplineIdentifiability::None, line.clone(), open, 6, 2),
-        (BSplineIdentifiability::None, line, flat, 5, 1),
-        (centered, circle.clone(), open, 8, 2),
-        (BSplineIdentifiability::None, circle, open, 8, 3),
+    for (identifiability, knotspec, left, free) in [
+        (centered.clone(), line(4), open, 1),
+        (centered.clone(), line(16), open, 1),
+        (BSplineIdentifiability::None, line(6), open, 2),
+        (BSplineIdentifiability::None, line(5), flat, 1),
+        (centered, circle.clone(), open, 2),
+        (BSplineIdentifiability::None, circle, open, 3),
     ] {
-        let case =
-            format!("{identifiability:?}, {boundary:?}, {left:?}, {num_internal_knots} knots");
+        let case = format!("{identifiability:?}, {knotspec:?}, {left:?}");
         let spec = BSplineBasisSpec {
             degree: 3,
             penalty_order: 2,
-            knotspec: BSplineKnotSpec::Generate { data_range: (0.0, 1.0), num_internal_knots },
+            knotspec,
             double_penalty: true,
             identifiability,
-            boundary,
             boundary_conditions: BSplineBoundaryConditions { left, right: open },
         };
         let built = build_bspline_basis_1d(x.view(), &spec).expect("a basis");
@@ -517,7 +521,6 @@ fn a_centered_smooth_has_no_weighted_mean() {
         identifiability: BSplineIdentifiability::WeightedSumToZero {
             weights: Some(weights.clone()),
         },
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
     let design = build_bspline_basis_1d(x.view(), &spec).expect("a basis").design.to_dense();

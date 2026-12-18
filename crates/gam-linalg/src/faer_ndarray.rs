@@ -970,6 +970,25 @@ pub struct ShortestLeastSquares {
     pub unseen: Array2<f64>,
 }
 
+/// What the entries of a matrix were rounded at: the one in row `i` and column `j` at
+/// `hypot(by_column[i]·size[j], by_row[i])`, with the lengths `size` that the columns are measured by.
+///
+/// A row out of a factorization carries in each column the rounding of that column's size. Any other
+/// carries that of its own length, however small a column is beside it. No entry is larger than what
+/// it was rounded at.
+pub struct RowRounding {
+    pub by_column: Array1<f64>,
+    pub by_row: Array1<f64>,
+}
+
+impl RowRounding {
+    /// Every row at its own length.
+    pub fn of_lengths(a: &Array2<f64>) -> Self {
+        let by_row = a.map_axis(ndarray::Axis(1), |row| row.dot(&row).sqrt());
+        Self { by_column: Array1::zeros(by_row.len()), by_row }
+    }
+}
+
 /// `A P = Q R` on the directions that `A` sees, and `Qᵀb`.
 struct RankedQr {
     range: Mat<f64>,
@@ -979,7 +998,8 @@ struct RankedQr {
 }
 
 impl RankedQr {
-    /// The rows of `a` stand in the order of their length. Row `i` was rounded at `rounded_at[i]`.
+    /// The rows of `a` stand in the order of their length, and its columns are divided by `size`. The
+    /// two numbers of row `i` in `rounded_at` are those of [`RowRounding`].
     ///
     /// A row that holds no more than `growth` times that is done. A pivot counts when it is above
     /// `growth` times the length of the rows that are left. But the rounding of the rows that are done
@@ -987,24 +1007,38 @@ impl RankedQr {
     /// done go on alone. So a direction counts however weak the only row is that sees it, and it
     /// counts for what that row holds. A reflector gives a row a share of the others and of their
     /// rounding, so what remains of a row is no direction where it is the rounding of another.
-    fn new(a: MatRef<'_, f64>, b: &[f64], rounded_at: &[f64], growth: f64) -> Self {
+    ///
+    /// The reflectors are the same in all units of the columns, and so is what they round a column at.
+    /// A column that the data hardly touch has entries of any size here. They say nothing of the
+    /// other entries in their row.
+    fn new(
+        a: MatRef<'_, f64>,
+        b: &[f64],
+        rounded_at: &[[f64; 2]],
+        size: &[f64],
+        growth: f64,
+    ) -> Self {
         let (m, n) = a.shape();
         let qr = ColumnPivotedQr::new(a);
         let r = qr.thin_r();
         // What reflector `k` leaves the rows below it rounded at.
-        let mix = |own: &mut [f64], k: usize| {
+        let mix = |own: &mut [[f64; 2]], k: usize| {
             let below = || (k + 1..m).map(|i| (i, qr.basis[(i, k)]));
-            let (squares, shares) = below().fold((1.0_f64, own[k]), |(squares, shares), (i, v)| {
-                (squares + v * v, shares.hypot(v * own[i]))
-            });
-            for (i, v) in below() {
-                own[i] = own[i].hypot(2.0 / squares * v * shares);
+            let squares = below().fold(1.0_f64, |squares, (_, v)| squares + v * v);
+            for part in 0..2 {
+                let shares =
+                    below().fold(own[k][part], |shares, (i, v)| shares.hypot(v * own[i][part]));
+                for (i, v) in below() {
+                    own[i][part] = own[i][part].hypot(2.0 / squares * v * shares);
+                }
             }
         };
+        let at_pivot =
+            |[by_column, by_row]: [f64; 2], k: usize| by_column.hypot(by_row / size[qr.forward[k]]);
         let mut own = rounded_at.to_vec();
         let left: Vec<f64> = (0..m.min(n))
             .map(|k| {
-                let length = own[k..].iter().fold(0.0_f64, |length, &row| length.hypot(row));
+                let length = own[k..].iter().fold(0.0_f64, |sum, &row| sum.hypot(at_pivot(row, k)));
                 mix(&mut own, k);
                 length
             })
@@ -1027,8 +1061,13 @@ impl RankedQr {
             apply_householder_transpose_on_the_left(basis, coeff, rest.as_mut());
             let mut own = rounded_at.to_vec();
             (0..rank).for_each(|k| mix(&mut own, k));
-            let holds = |i: usize| (0..free).fold(0.0_f64, |held, j| held.hypot(rest[(i, j)]));
-            let weak: Vec<usize> = (rank..m).filter(|&i| holds(i) > growth * own[i]).collect();
+            // In units of its rounding.
+            let holds = |i: usize| {
+                let entries = (0..free).filter(|&j| rest[(i, j)] != 0.0);
+                let shares = entries.map(|j| rest[(i, j)] / at_pivot(own[i], rank + j));
+                shares.fold(0.0_f64, f64::hypot)
+            };
+            let weak: Vec<usize> = (rank..m).filter(|&i| holds(i) > growth).collect();
             (rest, own, weak)
         };
         let (clear, counted) = (above(growth / f64::EPSILON.sqrt()), above(growth));
@@ -1046,8 +1085,9 @@ impl RankedQr {
         let alone = (!weak.is_empty()).then(|| {
             let a = Mat::<f64>::from_fn(weak.len(), free, |i, j| rest[(weak[i], j)]);
             let b: Vec<f64> = weak.iter().map(|&i| rest[(i, free)]).collect();
-            let own: Vec<f64> = weak.iter().map(|&i| own[i]).collect();
-            Self::new(a.as_ref(), &b, &own, growth)
+            let own: Vec<[f64; 2]> = weak.iter().map(|&i| own[i]).collect();
+            let size: Vec<f64> = qr.forward[rank..].iter().map(|&column| size[column]).collect();
+            Self::new(a.as_ref(), &b, &own, &size, growth)
         });
 
         let mut order = qr.forward[..rank].to_vec();
@@ -1094,20 +1134,21 @@ impl RankedQr {
 /// `max(m, n)·ε` times the length of the rows that are left, and a direction that only a weak row
 /// sees counts at any weight.
 ///
-/// A row that comes out of a calculation was rounded there, and not at its own length. `rounded_at`
-/// is the length it was rounded at, in units of the columns' sizes, and counts where it is longer.
+/// `rounded_at` says what the rows carried when they came. The solution rounds them once more in the
+/// same way.
 pub fn shortest_least_squares(
     a: &Array2<f64>,
     b: &Array1<f64>,
     size: &Array1<f64>,
-    rounded_at: &Array1<f64>,
+    rounded_at: &RowRounding,
 ) -> Result<ShortestLeastSquares, FaerLinalgError> {
     let (m, n) = a.dim();
-    if b.len() != m
-        || rounded_at.len() != m
+    let RowRounding { by_column, by_row } = rounded_at;
+    let given = || a.iter().chain(b).chain(size).chain(by_column).chain(by_row);
+    if [b.len(), by_column.len(), by_row.len()] != [m; 3]
         || size.len() != n
         || size.iter().any(|&length| !(length > 0.0))
-        || a.iter().chain(b).chain(size).chain(rounded_at).any(|value| !value.is_finite())
+        || given().any(|value| !value.is_finite())
     {
         return Err(FaerLinalgError::FactorizationFailed {
             context: "shortest_least_squares: a non-finite input, or a row or column without its number",
@@ -1129,9 +1170,9 @@ pub fn shortest_least_squares(
 
     let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
     let right: Vec<f64> = order.iter().map(|&row| b[row]).collect();
-    let own: Vec<f64> = order.iter().map(|&row| lengths[row].max(rounded_at[row])).collect();
+    let own: Vec<[f64; 2]> = order.iter().map(|&row| [by_column[row], by_row[row]]).collect();
     let growth = m.max(n) as f64 * f64::EPSILON;
-    let qr = RankedQr::new(sorted.as_ref(), &right, &own, growth);
+    let qr = RankedQr::new(sorted.as_ref(), &right, &own, &size.to_vec(), growth);
     let (r, rank) = (qr.factor.as_ref(), qr.turned.len());
     // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
     // the other columns at zero, the rest say what those columns are made of.
@@ -2214,7 +2255,7 @@ mod tests {
             // `x_2 + 8 x_3 = 0` holds for the expected solution, so its weight changes nothing.
             a[[tie, 2]] = 1e12;
             a[[tie, 3]] = 8e12;
-            let fit = shortest_least_squares(&a, &b, &Array1::ones(4), &Array1::zeros(5))
+            let fit = shortest_least_squares(&a, &b, &Array1::ones(4), &RowRounding::of_lengths(&a))
                 .expect("a finite system");
             assert_eq!(fit.range.ncols(), 3, "heavy row {tie}");
             let gap = &fit.solution - &expected;
@@ -2248,7 +2289,8 @@ mod tests {
             for (mut row, of) in a.rows_mut().into_iter().zip([&weak, &one, &both, &two]) {
                 row.assign(of);
             }
-            let fit = shortest_least_squares(&a, &a.dot(&expected), &Array1::ones(3), &Array1::zeros(4))
+            let own = RowRounding::of_lengths(&a);
+            let fit = shortest_least_squares(&a, &a.dot(&expected), &Array1::ones(3), &own)
                 .expect("a finite system");
             assert_eq!(fit.range.ncols(), 3, "weight {weight:e}");
             assert_orthonormal(&fit.range);

@@ -322,7 +322,7 @@ mod spatial_psi_bound_coordinate_tests {
 mod tensor_function_space_runtime_tests {
     use super::*;
     use crate::basis::{
-        BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, OneDimensionalBoundary,
+        BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     };
     use ndarray::array;
 
@@ -336,7 +336,6 @@ mod tensor_function_space_runtime_tests {
             },
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }
@@ -370,7 +369,6 @@ mod tensor_function_space_runtime_tests {
         ];
         let mut spec = TensorBSplineSpec {
             marginalspecs: vec![marginal(), marginal()],
-            periods: Vec::new(),
             double_penalty: true,
             identifiability: TensorBSplineIdentifiability::None,
             penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -462,7 +460,6 @@ mod tensor_function_space_runtime_tests {
             },
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }
@@ -512,7 +509,6 @@ mod tensor_function_space_runtime_tests {
             let label = format!("{identifiability:?}");
             let spec = TensorBSplineSpec {
                 marginalspecs: vec![cubic_marginal(), cubic_marginal()],
-                periods: Vec::new(),
                 double_penalty: true,
                 identifiability,
                 penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -573,7 +569,6 @@ mod tensor_function_space_runtime_tests {
         ];
         let mut spec = TensorBSplineSpec {
             marginalspecs: vec![cubic_marginal(), cubic_marginal()],
-            periods: Vec::new(),
             double_penalty: true,
             identifiability: TensorBSplineIdentifiability::SumToZero,
             penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -632,7 +627,6 @@ mod tensor_function_space_runtime_tests {
             BSplineEndpointBoundaryCondition::Anchored { value: 1.25 };
         let spec = TensorBSplineSpec {
             marginalspecs: vec![anchored, marginal()],
-            periods: Vec::new(),
             double_penalty: false,
             identifiability: TensorBSplineIdentifiability::None,
             penalty_decomposition: TensorBSplinePenaltyDecomposition::MarginalKroneckerSum,
@@ -778,7 +772,7 @@ mod pca_function_mass_tests {
 #[cfg(test)]
 mod factor_smooth_null_component_tests {
     use super::*;
-    use crate::basis::{BasisOptions, BasisWorkspace, Dense, KnotSource};
+    use crate::basis::{BasisOptions, Dense, KnotSource};
     use gam_linalg::faer_ndarray::FaerCholesky;
     use ndarray::{Array1, Array2};
 
@@ -800,7 +794,6 @@ mod factor_smooth_null_component_tests {
             knotspec: BSplineKnotSpec::Provided(knots()),
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: crate::basis::OneDimensionalBoundary::Open,
             boundary_conditions: crate::basis::BSplineBoundaryConditions::default(),
         }
     }
@@ -816,7 +809,7 @@ mod factor_smooth_null_component_tests {
         })
     }
 
-    fn build(flavour: FactorSmoothFlavour, n_levels: usize) -> LocalSmoothTermBuild {
+    fn build(flavour: FactorSmoothFlavour, n_levels: usize) -> BasisBuildResult {
         let spec = FactorSmoothSpec {
             feature_col: 0,
             group_col: 1,
@@ -829,7 +822,6 @@ mod factor_smooth_null_component_tests {
             grouped_data(n_levels).view(),
             &spec,
             "null_components",
-            &mut BasisWorkspace::new(),
             true,
         )
         .expect("build factor smooth")
@@ -1042,7 +1034,6 @@ mod factor_smooth_null_component_tests {
 #[cfg(test)]
 mod factor_smooth_heldout_group_tests {
     use super::*;
-    use crate::basis::BasisWorkspace;
     use ndarray::{Array1, array};
 
     fn pinned_marginal() -> BSplineBasisSpec {
@@ -1054,7 +1045,6 @@ mod factor_smooth_heldout_group_tests {
             ])),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: crate::basis::OneDimensionalBoundary::Open,
             boundary_conditions: crate::basis::BSplineBoundaryConditions::default(),
         }
     }
@@ -1090,8 +1080,7 @@ mod factor_smooth_heldout_group_tests {
     fn fs_heldout_group_stays_strict() {
         let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
         let term = factor_smooth_term(Some(frozen_bits()));
-        let mut workspace = BasisWorkspace::default();
-        let err = match build_single_local_smooth_term(data.view(), &term, &mut workspace) {
+        let err = match build_single_local_smooth_term(data.view(), &term) {
             Ok(_) => panic!("fs must reject an unseen grouping level"),
             Err(err) => err,
         };
@@ -1151,7 +1140,6 @@ mod frozen_factor_level_collection_tests {
             ])),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: crate::basis::OneDimensionalBoundary::Open,
             boundary_conditions: crate::basis::BSplineBoundaryConditions::default(),
         }
     }

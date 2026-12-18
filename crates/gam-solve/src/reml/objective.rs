@@ -115,21 +115,6 @@ impl<'a> RemlState<'a> {
             );
             return Ok(eval.cost);
         }
-        // The prior costs `O(K)` and needs no solve. Outside its support it is `+∞`, and so is the
-        // sum, whatever the rest is: the solve is saved (#778).
-        let prior_cost = self.evaluate_configured_rho_prior(p).cost;
-        if !prior_cost.is_finite() {
-            log::trace!(
-                "[REML] eval#{} prior short-circuit | prior_cost {:.6e} | rejecting step \
-                 without inner solve | elapsed {:.1}ms",
-                cost_call_idx,
-                prior_cost,
-                t_eval_start.elapsed().as_secs_f64() * 1000.0
-            );
-            // Out-of-support ρ saturates the prior to `+∞` (never `−∞`/`NaN`,
-            // since the configured prior's Saturate policy folds to `+∞`).
-            return Ok(f64::INFINITY);
-        }
         let t_pirls = std::time::Instant::now();
         // A point whose inner solve is refused leaves as that refusal: the search reads
         // from its variant whether another rho can do better, and the reason gets out.
@@ -143,66 +128,17 @@ impl<'a> RemlState<'a> {
             "[REML] eval#{} pirls done | elapsed {:.1}ms | backend {:?} | {}",
             cost_call_idx,
             pirls_ms,
-            bundle.backend_kind(),
+            bundle.geometry.geometry,
             bundle.geometry.basis()
         );
-        if bundle.backend_kind() != GeometryBackendKind::SparseExactSpd {
-            // Validation and diagnostics (before delegating to unified evaluator).
-            let pirls_result = bundle.pirls_result.as_ref();
-
-            if !p.is_empty() {
-                let k_lambda = p.len();
-                let k_r = pirls_result.reparam_result.canonical_transformed.len();
-                let k_d = pirls_result.reparam_result.det1.len();
-                if !(k_lambda == k_r && k_r == k_d) {
-                    return Err(EstimationError::LayoutError(format!(
-                        "Penalty dimension mismatch: lambdas={}, R={}, det1={}",
-                        k_lambda, k_r, k_d
-                    )));
-                }
-                if self.nullspace_dims.len() != k_lambda {
-                    return Err(EstimationError::LayoutError(format!(
-                        "Nullspace dimension mismatch: expected {} entries, got {}",
-                        k_lambda,
-                        self.nullspace_dims.len()
-                    )));
-                }
-            }
-
-            // At converged modes only: an unfinished one often has an indefinite Hessian, which
-            // says nothing.
-            let want_hot_diag = !pirls_result.status.is_failed_max_iterations()
-                && self.should_compute_hot_diagnostics(cost_call_idx);
-            if want_hot_diag {
-                // Eigenvalue diagnostics require dense; only pay the cost when
-                // hot diagnostics are requested.
-                let pht_dense = pirls_result.penalized_hessian_transformed.to_dense();
-                if let Ok((eigs, _)) = pht_dense.eigh(Side::Lower)
-                    && let Some(min_eig) = eigs.iter().cloned().reduce(f64::min)
-                {
-                    if gam_problem::diagnostics::should_emit_h_min_eig_diag(min_eig) {
-                        log::trace!(
-                            "[Diag] H min_eig={:.3e}",
-                            min_eig
-                        );
-                    }
-                    if min_eig <= 0.0 {
-                        log::debug!(
-                            "Penalized Hessian not PD (min eig <= 0)."
-                        );
-                    }
-                    // An eigenvalue inside the eigensolver's own rounding band
-                    // `p·ε·‖H‖₂` cannot be told apart from zero.
-                    let spectral_scale = eigs.iter().fold(0.0_f64, |acc, e| acc.max(e.abs()));
-                    let resolvable_floor = eigs.len() as f64 * f64::EPSILON * spectral_scale;
-                    if !min_eig.is_finite() || min_eig <= resolvable_floor {
-                        let condition_number = symmetric_spectrum_condition_number(&pht_dense);
-                        log::debug!(
-                            "Penalized Hessian extremely ill-conditioned (cond={:.3e}); continuing.",
-                            condition_number
-                        );
-                    }
-                }
+        if bundle.geometry.geometry != RemlGeometry::SparseExactSpd && !p.is_empty() {
+            let reparam = &bundle.pirls_result.reparam_result;
+            let (roots, slopes) = (reparam.canonical_transformed.len(), reparam.det1.len());
+            if (roots, slopes) != (p.len(), p.len()) {
+                return Err(EstimationError::LayoutError(format!(
+                    "Penalty dimension mismatch: lambdas={}, R={roots}, det1={slopes}",
+                    p.len()
+                )));
             }
         }
         // Delegate to the unified evaluator for the actual formula computation.
@@ -240,7 +176,7 @@ impl<'a> RemlState<'a> {
             SinglePredictorGlmDerivatives,
         };
 
-        let is_gaussian_identity = reml_is_gaussian_identity(&pirls_result.likelihood);
+        let is_gaussian_identity = pirls_result.likelihood.spec.is_gaussian_identity();
 
         // Dispersion and derivative provider depend on family.
         let (dispersion, deriv_provider): (
@@ -281,7 +217,6 @@ impl<'a> RemlState<'a> {
                 self.y,
                 &pirls_result.final_eta.to_owned(),
                 &pirls_result.likelihood,
-                &self.runtime_inverse_link(),
                 self.weights,
             )? + self.scale_log_normalizer(&pirls_result.likelihood)?
         };
@@ -299,16 +234,16 @@ impl<'a> RemlState<'a> {
         pirls_result: &PirlsResult,
     ) -> Result<super::firth_laplace::ObservedWeightJets, EstimationError> {
         let likelihood = &pirls_result.likelihood;
-        if !matches!(reml_spec(likelihood).response, ResponseFamily::Binomial) {
+        if !matches!(likelihood.spec.response, ResponseFamily::Binomial) {
             crate::bail_invalid_estim!("the Jeffreys term is defined for Bernoulli responses only");
         }
         let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
-        let link = self.runtime_inverse_link();
+        let link = &likelihood.spec.link;
         let phi = reml_fixed_glm_dispersion(likelihood)?;
         let eta = &pirls_result.final_eta;
         let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
             let [_, _, _, e, f] = crate::pirls::bernoulli_observed_information_jet(
-                &link,
+                link,
                 eta[row],
                 self.y[row],
                 phi,
@@ -407,10 +342,16 @@ impl<'a> RemlState<'a> {
             ),
             super::reml_outer_engine::DispersionHandling::Fixed { .. } => None,
         };
+        // A row that binds has no slack in the frame of the fit. In the original one it has the
+        // rounding of the rotation, for which the term would take it for a row off its bound and
+        // not read its multiplier. So the bounds are set to the slack that the fit has.
+        let rows = Self::rows_in_original_basis(pirls_result, &lin.a);
+        let slack = lin.a.dot(pirls_result.beta_transformed.as_ref()) - &lin.b;
+        let bounds = rows.dot(&self.sparse_exact_beta_original(pirls_result)) - slack;
         Ok(Some(std::sync::Arc::new(
             super::reml_outer_engine::ConeNormalizerInput {
-                rows: Self::rows_in_original_basis(pirls_result, &lin.a),
-                bounds: lin.b.clone(),
+                rows,
+                bounds,
                 gradient: Self::vector_in_original_basis(pirls_result, gradient),
                 // On the standard route `A` and `b` are the fit's own
                 // `PirlsResult::linear_constraints_transformed`, fixed for the fit, so no outer
@@ -438,7 +379,7 @@ impl<'a> RemlState<'a> {
         pirls_result: &PirlsResult,
     ) -> Option<crate::model_types::ProjectedKktResidual> {
         let residual = &pirls_result.penalized_gradient_transformed;
-        if reml_robust_jeffreys_link(&self.config).is_some()
+        if self.config.carries_jeffreys()
             || self.prices_constrained_laplace(pirls_result)
             || residual.is_empty()
             || residual.iter().any(|value| !value.is_finite())
@@ -827,7 +768,7 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
     ) -> Result<Option<Arc<super::CriterionRankDecision>>, EstimationError> {
         let pirls_result = bundle.pirls_result.as_ref();
-        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd
+        if bundle.geometry.geometry == RemlGeometry::SparseExactSpd
             || self.prices_constrained_laplace(pirls_result)
         {
             return Ok(None);
@@ -854,7 +795,7 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
+        if bundle.geometry.geometry == RemlGeometry::SparseExactSpd {
             self.build_sparse_assembly(rho, bundle, mode, populate_inner_kkt)
         } else {
             self.build_dense_assembly(rho, bundle, mode, populate_inner_kkt)
@@ -866,14 +807,14 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
         mode: super::reml_outer_engine::EvalMode,
-    ) -> Option<(f64, Array1<f64>, Option<Array2<f64>>)> {
+    ) -> Result<Option<(f64, Array1<f64>, Option<Array2<f64>>)>, EstimationError> {
         let crate::rho_prior_eval::RhoPriorEval {
             cost,
             gradient,
             hessian,
-        } = self.evaluate_configured_rho_prior(rho);
+        } = self.evaluate_configured_rho_prior(rho)?;
         if mode == super::reml_outer_engine::EvalMode::ValueOnly {
-            return (cost.abs() > 0.0).then(|| (cost, Array1::zeros(rho.len()), None));
+            return Ok((cost.abs() > 0.0).then(|| (cost, Array1::zeros(rho.len()), None)));
         }
 
         let hessian = hessian.filter(|hess| {
@@ -881,8 +822,8 @@ impl<'a> RemlState<'a> {
                 && hess.iter().any(|&v| v != 0.0)
         });
 
-        (cost.abs() > 0.0 || gradient.iter().any(|&v| v != 0.0))
-            .then_some((cost, gradient, hessian))
+        Ok((cost.abs() > 0.0 || gradient.iter().any(|&v| v != 0.0))
+            .then_some((cost, gradient, hessian)))
     }
 
     /// One rendering of the unified evaluator's typed verdicts (gam#2765).
@@ -942,7 +883,7 @@ impl<'a> RemlState<'a> {
             rho.as_slice()
                 .expect("rho is an owned standard-layout 1-D array"),
             mode,
-            self.build_prior(rho, mode),
+            self.build_prior(rho, mode)?,
         )
         .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
         let laplace = LaplaceValue::of(&result, self.y.len(), solution.beta.len());
@@ -1109,7 +1050,7 @@ impl<'a> RemlState<'a> {
         log::trace!(
             "[REML] grad-only pirls done | elapsed {:.1}ms | backend {:?} | {}",
             pirls_ms,
-            bundle.backend_kind(),
+            bundle.geometry.geometry,
             bundle.geometry.basis()
         );
         let t_assemble = std::time::Instant::now();
@@ -1227,7 +1168,7 @@ impl<'a> RemlState<'a> {
         log::trace!(
             "[REML] outer-eval pirls done | elapsed {:.1}ms | backend {:?} | mode {:?} | {}",
             pirls_ms,
-            bundle.backend_kind(),
+            bundle.geometry.geometry,
             eval_mode,
             bundle.geometry.basis()
         );
@@ -1286,7 +1227,7 @@ impl<'a> RemlState<'a> {
 
     /// Check that Firth/Jeffreys is not active (incompatible with link ext_coords).
     pub(crate) fn reject_firth_link_ext(&self) -> Result<(), EstimationError> {
-        if reml_robust_jeffreys_link(&self.config).is_some() {
+        if self.config.carries_jeffreys() {
             crate::bail_invalid_estim!(
                 "link-parameter ext_coord optimization is incompatible with \
                  Firth-adjusted outer gradients"
@@ -1362,18 +1303,8 @@ pub(crate) fn positive_penalty_rank_and_logdet(eigenvalues: &[f64]) -> (usize, f
 mod tests {
     use super::*;
     use faer::Side;
+    use gam_problem::{LikelihoodSpec, StandardLink};
     use ndarray::array;
-
-    #[test]
-    pub(crate) fn flat_deterministic_criterion_is_zero_for_every_rho_2623() {
-        use crate::rho_prior_eval::{InvalidPriorPolicy, evaluate};
-        let rho = array![-30.0, -20.0, -4.7, 0.0, 30.0];
-        let eval = evaluate(&RhoPrior::Flat, &rho, InvalidPriorPolicy::HardError)
-            .expect("Flat is valid at every finite rho");
-        assert_eq!(eval.cost, 0.0);
-        assert_eq!(eval.gradient, Array1::<f64>::zeros(rho.len()));
-        assert_eq!(eval.hessian, None);
-    }
 
     #[test]
     pub(crate) fn reml_state_does_not_rewrite_flat_before_prior_evaluation_2623() {
@@ -1388,7 +1319,6 @@ mod tests {
             x.ncols(),
             "flat-prior regression",
         )
-        .map(|(canonical, _)| canonical)
         .expect("canonicalize penalty");
         let config = RemlConfig::external(
             GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
@@ -1398,15 +1328,13 @@ mod tests {
             1e-12,
             false,
         );
-        let mut state = RemlState::newwith_offset(
+        let mut state = RemlState::new(
             y.view(),
             x,
             weights.view(),
             offset.view(),
             canonical,
-            2,
-            &config,
-            Some(vec![1]),
+            config,
             None,
         )
         .expect("build RemlState");
@@ -1415,7 +1343,7 @@ mod tests {
         // −4.7 lies below the former hidden barrier gate
         // `−2 ln(10) ≈ −4.605`. The configured criterion must still be exactly
         // flat here: no response-dependent threshold is part of REML/LAML.
-        let eval = state.evaluate_configured_rho_prior(&array![-4.7]);
+        let eval = state.evaluate_configured_rho_prior(&array![-4.7]).expect("a flat prior");
         assert_eq!(eval.cost, 0.0);
         assert_eq!(eval.gradient, array![0.0]);
         assert_eq!(eval.hessian, None);

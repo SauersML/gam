@@ -22,7 +22,7 @@ use faer::sparse::SparseColMat;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper;
 use gam_linalg::utils::inf_norm;
-use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink};
+use gam_problem::{Coefficients, GlmLikelihoodSpec};
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use std::sync::{Arc, OnceLock};
 
@@ -70,12 +70,10 @@ impl GaussianFrozenRows {
         y: ArrayView1<'_, f64>,
         weights: ArrayView1<'_, f64>,
         likelihood: &GlmLikelihoodSpec,
-        inverse_link: &InverseLink,
     ) -> Result<Self, EstimationError> {
         let eta_owned = offset.to_owned();
         let (solve_c_array, solve_d_array) = computeworkingweight_derivatives_from_eta(
             likelihood,
-            inverse_link,
             y,
             &eta_owned,
             weights,
@@ -84,14 +82,12 @@ impl GaussianFrozenRows {
             y.view(),
             &eta_owned,
             likelihood,
-            inverse_link,
             weights.view(),
         )?;
         let log_likelihood = pirls_data_log_kernel_from_eta(
             y,
             &eta_owned,
             likelihood,
-            inverse_link,
             weights,
             deviance,
         )?;

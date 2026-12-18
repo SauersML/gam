@@ -323,15 +323,6 @@ mod test_support {
     use crate::double_double::{DoubleDouble, SMALLEST_SUBNORMAL};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};
 
-    /// `p = fl(ab)` and the remainder `e = fma(a, b, −p)`: `|p + e − ab| ≤ η/2`.
-    fn two_product(a: f64, b: f64) -> DoubleDouble {
-        let product = a * b;
-        DoubleDouble {
-            high: product,
-            low: a.mul_add(b, -product),
-        }
-    }
-
     /// A double-double value with a rigorous bound on its distance from the exact result.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct BoundedDoubleDouble {
@@ -382,7 +373,7 @@ mod test_support {
         /// `2Prod` of the high word; the low word's product and the carry are rounded once each.
         /// `m = 8`: six rounded operations and two charged magnitudes.
         pub(crate) fn mul_f64(self, factor: f64) -> Self {
-            let head = two_product(self.value.high, factor);
+            let head = DoubleDouble::product(self.value.high, factor);
             let low_product = self.value.low * factor;
             let carry = head.low + low_product;
             let result = DoubleDouble::two_sum(head.high, carry);
@@ -401,7 +392,7 @@ mod test_support {
         /// and charged whole. The inputs' bounds enter through `δa·b + a·δb + δa·δb`.
         /// `m = 21`: sixteen rounded operations and five charged magnitudes.
         pub(crate) fn mul(self, other: Self) -> Self {
-            let head = two_product(self.value.high, other.value.high);
+            let head = DoubleDouble::product(self.value.high, other.value.high);
             let cross_first = self.value.high * other.value.low;
             let cross_second = self.value.low * other.value.high;
             let cross = cross_first + cross_second;
@@ -430,7 +421,7 @@ mod test_support {
         /// `m = 14`: ten rounded operations and four charged magnitudes.
         pub(crate) fn div_f64(self, divisor: f64) -> Self {
             let quotient = self.value.high / divisor;
-            let product = two_product(quotient, divisor);
+            let product = DoubleDouble::product(quotient, divisor);
             let remainder_high = self.value.high - product.high;
             let remainder_low = self.value.low - product.low;
             let remainder = remainder_high + remainder_low;
@@ -450,10 +441,10 @@ mod test_support {
             }
         }
 
-        /// `ab` through [`two_product`], within `η/2`.
+        /// `ab` through [`DoubleDouble::product`], within `η/2`.
         pub(crate) fn product(a: f64, b: f64) -> Self {
             Self {
-                value: two_product(a, b),
+                value: DoubleDouble::product(a, b),
                 rounding: SMALLEST_SUBNORMAL,
             }
         }

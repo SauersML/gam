@@ -50,8 +50,8 @@
 
 use gam_linalg::utils::frobenius_norm;
 use super::rail_face::{
-    FaceOutcome, RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split,
-    split_face_penalties, symmetric_eigh, weighted_normal_equations,
+    FaceDecline, basis_columns, criterion_residual_dof, range_null_split, split_face_penalties,
+    symmetric_eigh, weighted_normal_equations,
 };
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
@@ -74,23 +74,6 @@ pub struct ZeroSmoothingFace {
     pub limit_beta: Array1<f64>,
     /// `‖β̂(ρ̂) − β̂₀‖ = ‖(H₀ + S_L)⁻¹S_Lβ̂₀‖`, exact at the certified `λ_L`.
     pub estimand_travel: f64,
-}
-
-/// The law at `λ → 0` along a face.
-pub type ZeroSmoothingFaceOutcome = FaceOutcome<ZeroSmoothingFace>;
-
-impl From<RailFaceLimitOutcome> for ZeroSmoothingFaceOutcome {
-    fn from(outcome: RailFaceLimitOutcome) -> Self {
-        match outcome {
-            RailFaceLimitOutcome::OutsideClosedForm { reason } => {
-                Self::OutsideClosedForm { reason }
-            }
-            RailFaceLimitOutcome::FaceUnavailable { reason } => Self::FaceUnavailable { reason },
-            RailFaceLimitOutcome::Available(_) => Self::FaceUnavailable {
-                reason: "the face split returned a lambda = infinity limit".to_string(),
-            },
-        }
-    }
 }
 
 /// A proven zero-smoothing face.
@@ -189,28 +172,25 @@ pub(crate) fn gaussian_zero_smoothing_face(
     rho: &Array1<f64>,
     face: &[usize],
     prior_rates: &[f64],
-) -> ZeroSmoothingFaceOutcome {
+) -> Result<ZeroSmoothingFace, FaceDecline> {
     let p = design.ncols();
     let n = design.nrows();
     if p == 0 || n == 0 || response.len() != n || weights.len() != n {
-        return ZeroSmoothingFaceOutcome::OutsideClosedForm {
-            reason: "zero-smoothing face inputs are shape-inconsistent or empty".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "zero-smoothing face inputs are shape-inconsistent or empty".into(),
+        ));
     }
     if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-        return ZeroSmoothingFaceOutcome::OutsideClosedForm {
-            reason: "prior weights are not finite and non-negative".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "prior weights are not finite and non-negative".into(),
+        ));
     }
     if prior_rates.len() != face.len() || prior_rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
-        return ZeroSmoothingFaceOutcome::OutsideClosedForm {
-            reason: "the rho-prior slopes do not match the face".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "the rho-prior slopes do not match the face".into(),
+        ));
     }
-    let split = match split_face_penalties(penalties, rho, face, p) {
-        Ok(split) => split,
-        Err(outcome) => return outcome.into(),
-    };
+    let split = split_face_penalties(penalties, rho, face, p)?;
     let face_prior: Vec<f64> = split
         .face_sorted
         .iter()
@@ -222,10 +202,9 @@ pub(crate) fn gaussian_zero_smoothing_face(
         .collect();
     let face_norm = frobenius_norm(&split.s_face_unit);
     if !(face_norm > 0.0) {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: "the face's penalties are zero: lambda = 0 there says nothing about the model"
-                .to_string(),
-        };
+        return Err(FaceDecline::FaceUnavailable(
+            "the face's penalties are zero: lambda = 0 there says nothing about the model".into(),
+        ));
     }
 
     // ── coverage: every face penalty inside the survivors' range ────────
@@ -243,15 +222,8 @@ pub(crate) fn gaussian_zero_smoothing_face(
             }
         }
     }
-    let (survivor_values, survivor_vectors) = match symmetric_eigh(&s_survivor_unit) {
-        Some(pair) => pair,
-        None => {
-            return ZeroSmoothingFaceOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the survivor geometry failed"
-                    .to_string(),
-            };
-        }
-    };
+    let (survivor_values, survivor_vectors) =
+        symmetric_eigh(&s_survivor_unit, "the survivor geometry")?;
     let survivor_cut = range_null_split(&survivor_values);
     let range_cols: Vec<usize> = (0..p)
         .filter(|&i| survivor_values[i] > survivor_cut)
@@ -262,38 +234,26 @@ pub(crate) fn gaussian_zero_smoothing_face(
     let null_basis = basis_columns(&survivor_vectors, &null_cols);
     let leak = frobenius_norm(&null_basis.t().dot(&split.s_face_unit).dot(&null_basis));
     if leak > f64::EPSILON.sqrt() * face_norm {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: format!(
-                "the face penalties reach outside the surviving penalties' range (leak \
-                 {:.3e} of their norm): log|S|+ loses rank as lambda -> 0, so V -> +infinity \
-                 there — a barrier, not a minimizer",
-                leak / face_norm
-            ),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the face penalties reach outside the surviving penalties' range (leak \
+             {:.3e} of their norm): log|S|+ loses rank as lambda -> 0, so V -> +infinity \
+             there — a barrier, not a minimizer",
+            leak / face_norm
+        )));
     }
     let range_basis = basis_columns(&survivor_vectors, &range_cols);
 
     // ── the zero-smoothing model: H₀ = XᵀWX + S_R and its fit ───────────
     let (xtwx, xtwy) = weighted_normal_equations(design, response, weights);
     let h0 = &xtwx + &split.s_rest;
-    let (h_values, h_vectors) = match symmetric_eigh(&h0) {
-        Some(pair) => pair,
-        None => {
-            return ZeroSmoothingFaceOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the zero-smoothing Hessian failed"
-                    .to_string(),
-            };
-        }
-    };
+    let (h_values, h_vectors) = symmetric_eigh(&h0, "the zero-smoothing Hessian")?;
     let h_largest = h_values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     let h_smallest = h_values.iter().fold(f64::INFINITY, |acc, v| acc.min(*v));
     if !(h_smallest > f64::EPSILON.sqrt() * h_largest) || !(h_largest > 0.0) {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: format!(
-                "the lambda = 0 model is not identified: XᵀWX + S_R spans \
-                 {h_smallest:.3e}..{h_largest:.3e}"
-            ),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the lambda = 0 model is not identified: XᵀWX + S_R spans \
+             {h_smallest:.3e}..{h_largest:.3e}"
+        )));
     }
     let limit_beta = solve_on_spectrum(&h_values, &h_vectors, &xtwy);
 
@@ -304,10 +264,7 @@ pub(crate) fn gaussian_zero_smoothing_face(
     let penalty_energy = limit_beta.dot(&split.s_rest.dot(&limit_beta));
     let deviance = weighted_rss + penalty_energy;
     // The same count as the λ=∞ form; it does not move on a covered face.
-    let half_dof = match criterion_residual_dof(weights, penalties, p) {
-        Ok(dof) => 0.5 * dof,
-        Err(reason) => return ZeroSmoothingFaceOutcome::FaceUnavailable { reason },
-    };
+    let half_dof = 0.5 * criterion_residual_dof(weights, penalties, p)?;
 
     // ── rounding of the fit and the deviance ────────────────────────────
     // `γ` is Wilkinson's accumulation growth for the longest inner product;
@@ -340,32 +297,21 @@ pub(crate) fn gaussian_zero_smoothing_face(
         + gamma * rss_abs
         + gamma * beta_abs.dot(&s_rest_abs.dot(&beta_abs));
     if !(deviance > 0.0) || !(deviance_error < deviance) || !deviance_error.is_finite() {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: format!(
-                "the lambda = 0 fit is exact: profiled deviance {deviance:.3e} does not clear \
-                 its rounding {deviance_error:.3e}, so V -> -infinity on this face"
-            ),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the lambda = 0 fit is exact: profiled deviance {deviance:.3e} does not clear \
+             its rounding {deviance_error:.3e}, so V -> -infinity on this face"
+        )));
     }
 
     // ── the survivors' pseudo-inverse on their fixed range ──────────────
     let survivor_block = range_basis.t().dot(&split.s_rest).dot(&range_basis);
-    let (block_values, block_vectors) = match symmetric_eigh(&survivor_block) {
-        Some(pair) => pair,
-        None => {
-            return ZeroSmoothingFaceOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the survivor block failed".to_string(),
-            };
-        }
-    };
+    let (block_values, block_vectors) = symmetric_eigh(&survivor_block, "the survivor block")?;
     let block_smallest = block_values.iter().fold(f64::INFINITY, |acc, v| acc.min(*v));
     if !(block_smallest > 0.0) {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: format!(
-                "the surviving penalties are not positive on their own range: smallest \
-                 eigenvalue {block_smallest:.3e}"
-            ),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the surviving penalties are not positive on their own range: smallest \
+             eigenvalue {block_smallest:.3e}"
+        )));
     }
     let block_conditioning = frobenius_norm(&survivor_block) / block_smallest;
 
@@ -397,9 +343,9 @@ pub(crate) fn gaussian_zero_smoothing_face(
         slope_bands.push(fit_band + hessian_band + survivor_band + sum_band);
     }
     if slopes.iter().chain(slope_bands.iter()).any(|v| !v.is_finite()) {
-        return ZeroSmoothingFaceOutcome::FaceUnavailable {
-            reason: "the zero-smoothing slopes or their bands are not finite".to_string(),
-        };
+        return Err(FaceDecline::FaceUnavailable(
+            "the zero-smoothing slopes or their bands are not finite".into(),
+        ));
     }
 
     // ── the shipped fit's exact distance from the limit ─────────────────
@@ -409,28 +355,24 @@ pub(crate) fn gaussian_zero_smoothing_face(
         s_face_weighted.scaled_add(rho[j].exp(), s_j);
     }
     let shipped_hessian = &h0 + &s_face_weighted;
-    let estimand_travel = match symmetric_eigh(&shipped_hessian) {
-        Some((values, vectors)) if values.iter().all(|v| *v > 0.0) => {
-            let offset =
-                solve_on_spectrum(&values, &vectors, &s_face_weighted.dot(&limit_beta));
-            offset.dot(&offset).sqrt()
-        }
-        _ => {
-            return ZeroSmoothingFaceOutcome::FaceUnavailable {
-                reason: "the shipped Hessian is not positive definite".to_string(),
-            };
-        }
-    };
+    let (values, vectors) = symmetric_eigh(&shipped_hessian, "the shipped Hessian")?;
+    if !values.iter().all(|v| *v > 0.0) {
+        return Err(FaceDecline::FaceUnavailable(
+            "the shipped Hessian is not positive definite".into(),
+        ));
+    }
+    let offset = solve_on_spectrum(&values, &vectors, &s_face_weighted.dot(&limit_beta));
+    let estimand_travel = offset.dot(&offset).sqrt();
 
     let face_rho: Vec<f64> = split.face_sorted.iter().map(|&j| rho[j]).collect();
-    ZeroSmoothingFaceOutcome::Available(Box::new(ZeroSmoothingFace {
+    Ok(ZeroSmoothingFace {
         face: split.face_sorted,
         face_rho,
         slopes,
         slope_bands,
         limit_beta,
         estimand_travel,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -495,10 +437,8 @@ mod zero_smoothing_face_tests {
             let far = super::super::rail_face::gaussian_rail_face_limit(
                 x.view(), y.view(), w.view(), &penalties, &rho, &[0],
             );
-            let near = near.available().expect("the near face has a law");
-            let RailFaceLimitOutcome::Available(far) = far else {
-                panic!("the far face has a law: {far:?}");
-            };
+            let near = near.expect("the near face has a law");
+            let far = far.expect("the far face has a law");
             (near.slopes[0], near.slope_bands[0], far.limit_dispersion)
         };
         let beta = 40.0 / 41.0;

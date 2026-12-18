@@ -440,13 +440,6 @@ pub fn row_mismatch_message(
     })
 }
 
-/// `λ_max / λ_min` of a matrix the caller knows to be positive definite, with no floor under
-/// `λ_min`: a nearly singular matrix has a huge ratio, which is what callers ask for. `NaN` when
-/// the spectrum is unavailable. [`symmetric_extremes`] serves a matrix of unknown signs.
-pub fn symmetric_spectrum_condition_number(matrix: &Array2<f64>) -> f64 {
-    symmetric_extremes(matrix).map_or(f64::NAN, |(min, max)| max / min)
-}
-
 /// `(λ_min, λ_max)` of a symmetric matrix, or `None` when it is empty or its eigensolve fails.
 pub fn symmetric_extremes(matrix: &Array2<f64>) -> Option<(f64, f64)> {
     let (ascending, _) = matrix.eigh(Side::Lower).ok()?;

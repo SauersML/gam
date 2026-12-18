@@ -27,10 +27,10 @@ use crate::survival::construction::{
     survival_derivative_guard_for_likelihood, survival_likelihood_modename,
 };
 use crate::survival::latent::fixed_latent_hazard_frailty;
+use crate::survival::location_scale::LinkLog;
 use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::{InverseLink, StandardLink};
-use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 use gam_terms::smooth::TermCollectionSpec;
 use gam_terms::smooth::build_term_collection_design;
 use gam_terms::term_builder::resolve_role_col;
@@ -477,7 +477,7 @@ fn survival_family<'a>(
 /// - A marginal-slope model of one score without a time wiggle, score warp or
 ///   link deviation has `S = Φ(−η(q, b))`, and under a normal posterior `(q, b)`
 ///   is bivariate normal. The band is the central interval of that law
-///   ([`gam_solve::quadrature::central_response_interval_on_a_monotone_axis`]),
+///   ([`gam_solve::quadrature::central_response_interval`]),
 ///   taken on `η` and carried through the decreasing map `S = Φ(−η)`, which
 ///   preserves quantiles and keeps both ends resolved where `S` is within
 ///   rounding of a rail.
@@ -1677,6 +1677,8 @@ fn royston_parmar_survival_hazard_components(
     Ok((cumulative_hazard, hazard))
 }
 
+/// `−d log S/dt` where the index has the rate `eta_derivative`, from the logarithm that the fit
+/// itself takes. It keeps its digits where `1 − S` rounds to one.
 fn location_scale_hazard_component(
     eta: f64,
     eta_derivative: f64,
@@ -1687,47 +1689,16 @@ fn location_scale_hazard_component(
             "survival location-scale hazard requires finite eta and positive eta_t, got eta={eta}, eta_t={eta_derivative}"
         ));
     }
-    match inverse_link {
-        InverseLink::Standard(StandardLink::Probit) => {
-            let (_, hazard) = probit_survival_hazard_components(eta, eta_derivative)?;
-            Ok(hazard)
-        }
-        InverseLink::Standard(StandardLink::CLogLog) => {
-            let (_, hazard) = royston_parmar_survival_hazard_components(eta, eta_derivative)?;
-            Ok(hazard)
-        }
-        InverseLink::Standard(StandardLink::Logit) => {
-            let failure = if eta >= 0.0 {
-                1.0 / (1.0 + (-eta).exp())
-            } else {
-                let exp_eta = eta.exp();
-                exp_eta / (1.0 + exp_eta)
-            };
-            Ok(failure * eta_derivative)
-        }
-        InverseLink::Standard(StandardLink::Identity) => {
-            let survival = 1.0 - eta;
-            if !(survival.is_finite() && survival > 0.0) {
-                return Err(format!(
-                    "survival location-scale identity link produced invalid survival={survival} at eta={eta}"
-                ));
-            }
-            Ok(eta_derivative / survival)
-        }
-        _ => {
-            let jet = inverse_link_jet_for_inverse_link(inverse_link, eta)
-                .map_err(|err| format!("survival location-scale inverse-link jet failed: {err}"))?;
-            let survival = 1.0 - jet.mu;
-            let hazard = jet.d1 * eta_derivative / survival;
-            if !(survival.is_finite() && survival > 0.0 && hazard.is_finite() && hazard >= 0.0) {
-                return Err(format!(
-                    "survival location-scale inverse link produced invalid hazard components: eta={eta}, eta_t={eta_derivative}, failure={}, d_failure={}, survival={survival}, hazard={hazard}",
-                    jet.mu, jet.d1
-                ));
-            }
-            Ok(hazard)
-        }
+    let [_, slope, ..] = LinkLog::Survival.jet(inverse_link, eta)?;
+    let hazard = -slope * eta_derivative;
+    // It is infinite where the cumulative hazard is. Beyond the end of the identity link's uniform
+    // law it is negative.
+    if !(hazard >= 0.0) {
+        return Err(format!(
+            "survival location-scale model has no hazard at eta={eta}, eta_t={eta_derivative}: {hazard}"
+        ));
     }
+    Ok(hazard)
 }
 
 // ---------------------------------------------------------------------------

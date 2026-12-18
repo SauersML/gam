@@ -7,7 +7,7 @@ impl SpatialIdentifiability {
     /// `beside_intercept` makes the frame whose functions average to zero over the rows.
     ///
     /// Only the constant goes here. The kernel is already free of the other polynomials
-    /// (`kernel_constraint_nullspace`), which are columns of their own. Two smooths that hold the
+    /// (`duchon_side_conditions`), which are columns of their own. Two smooths that hold the
     /// same functions, such as one in the marginal and one in the slope formula, are told apart by
     /// the audit of the whole model (`audit_identifiability`).
     pub(crate) fn transform(

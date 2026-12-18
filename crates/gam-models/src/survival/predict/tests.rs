@@ -7,6 +7,8 @@ use crate::inference::predict_io::{
     BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
 };
 use crate::probability::{normal_cdf, normal_pdf};
+use crate::survival::construction::{SurvivalInverseLinkInput, parse_survival_inverse_link};
+use crate::survival::location_scale::inverse_link_log_survival_checked;
 
 /// gam#4086: a functional that is constant over the nodes has zero posterior variance at any node
 /// count. The raw `E f² − (E f)²` of the same nodes cancels to a negative number.
@@ -51,49 +53,119 @@ fn posterior_moment_merge_matches_two_pass_moments() {
     }
 }
 
-#[test]
-fn probit_survival_hazard_uses_density_over_survival() {
-    let eta = 2.0;
-    let eta_t = 0.3;
-
-    let (cum, hazard) =
-        probit_survival_hazard_components(eta, eta_t).expect("valid components");
-
-    let survival = normal_cdf(-eta);
-    let expected_cum = -survival.ln();
-    let expected_hazard = normal_pdf(eta) * eta_t / survival;
-    assert!((cum - expected_cum).abs() <= 1e-14);
-    assert!((hazard - expected_hazard).abs() <= 1e-14);
+/// `f′(0)` by a Richardson-extrapolated central difference, with an error of `O(δ⁴)`.
+fn slope_at_zero(f: impl Fn(f64) -> f64) -> f64 {
+    let delta = 1e-3;
+    let central = |h: f64| (f(h) - f(-h)) / (2.0 * h);
+    (4.0 * central(delta) - central(2.0 * delta)) / 3.0
 }
 
+/// The cumulative hazard and the hazard of a law, from an index and its rate.
+type HazardLaw = fn(f64, f64) -> Result<(f64, f64), SurvivalPredictError>;
+
+/// The hazard is the derivative of the cumulative hazard beside it, on the index `a + c·log t`,
+/// from one tail to the other. Where the index falls the hazard is the negative number that it is:
+/// only then is an average of `S·h` over coefficients the density of the average survival (#3026,
+/// #3575).
 #[test]
-fn probit_survival_hazard_stays_finite_in_right_tail() {
-    let eta = 40.0;
-    let eta_t = 9.694_340_360_912_401e-5;
-
-    let event_density =
-        (-0.5_f64 * eta * eta).exp() / (2.0 * std::f64::consts::PI).sqrt() * eta_t;
-    assert_eq!(event_density, 0.0);
-
-    let (cum, hazard) =
-        probit_survival_hazard_components(eta, eta_t).expect("valid tail components");
-    assert!(cum > 800.0, "right-tail cumulative hazard was {cum}");
-    assert!(
-        (3.87e-3..3.89e-3).contains(&hazard),
-        "right-tail hazard was {hazard}"
-    );
+fn a_hazard_is_the_slope_of_its_cumulative_hazard_3026() {
+    let laws: [(&str, HazardLaw); 2] = [
+        ("normal", probit_survival_hazard_components),
+        ("log cumulative hazard", royston_parmar_survival_hazard_components),
+    ];
+    for (name, law) in laws {
+        for (a, c) in [(-1.15, 0.95), (0.4, -0.3)] {
+            for t in [1e-4_f64, 1e-2, 0.3, 1.0, 5.0, 40.0, 1e3] {
+                let at = |step: f64| {
+                    let t = t * step.exp();
+                    law(a + c * t.ln(), c / t).expect("a finite index")
+                };
+                let (hazard, slope) = (at(0.0).1, slope_at_zero(|step| at(step).0) / t);
+                assert!(
+                    hazard.signum() == f64::signum(c)
+                        && (hazard - slope).abs() <= 1e-8 * slope.abs(),
+                    "{name} law, slope {c}, t = {t}: hazard {hazard}, but the curve has {slope}"
+                );
+            }
+        }
+    }
 }
 
+/// Where no difference reaches: far in both tails, on the flat stretch that follows the last knot
+/// of a monotone curve (#1564), and where the cumulative hazard is beyond the doubles, which a
+/// saturated fit asks for. A flat stretch has no hazard there either, where the plain product is
+/// `∞·0`. An index or a rate that is no number has no hazard at all.
 #[test]
-fn probit_survival_hazard_accepts_zero_time_derivative_as_flat_hazard() {
-    let (cum, hazard) =
-        probit_survival_hazard_components(1.0, 0.0).expect("zero derivative is flat hazard");
-    assert!(cum > 0.0);
-    assert_eq!(hazard, 0.0);
+fn a_hazard_has_its_limits_in_the_tails_and_on_a_flat_curve_1564() {
+    let normal: HazardLaw = probit_survival_hazard_components;
+    let log_hazard: HazardLaw = royston_parmar_survival_hazard_components;
+    let infinite = f64::INFINITY;
+    let bulk = normal_cdf(-2.0);
+    for (law, index, rate, cumulative, hazard) in [
+        (normal, 2.0, 0.3, -bulk.ln(), normal_pdf(2.0) * 0.3 / bulk),
+        // The density alone is zero here.
+        (normal, 40.0, 9.694_340_360_912_401e-5, 804.608_442_013_753_8, 3.880_156_709_397_429e-3),
+        (normal, -40.0, 1.5, 0.0, 0.0),
+        (normal, 1.0, 0.0, -normal_cdf(-1.0).ln(), 0.0),
+        (log_hazard, 2.0_f64.ln(), 0.25, 2.0, 0.5),
+        (log_hazard, 1.990_901_945_744_597_1, 0.0, 1.990_901_945_744_597_1_f64.exp(), 0.0),
+        (log_hazard, 1000.0, 0.0, infinite, 0.0),
+        (log_hazard, 1000.0, 0.5, infinite, infinite),
+        (log_hazard, -1000.0, 2.0, 0.0, 0.0),
+    ] {
+        let found = law(index, rate).expect("a law at a finite index");
+        for (found, exact) in [(found.0, cumulative), (found.1, hazard)] {
+            let band = 1e-14_f64.max(4.0 * f64::EPSILON * exact);
+            assert!(
+                found == exact || (found - exact).abs() <= band && band.is_finite(),
+                "index {index}, rate {rate}: {found:e}, exactly {exact:e}"
+            );
+        }
+    }
+    for (law, name) in
+        [(normal, "survival index derivative"), (log_hazard, "log-cumulative-hazard derivative")]
+    {
+        for (index, rate) in [(f64::NAN, 0.5), (1.0, f64::NAN), (1.0, infinite)] {
+            let refusal = law(index, rate).expect_err("no hazard without a number").to_string();
+            assert!(refusal.contains(&format!("invalid {name}")), "{refusal}");
+        }
+    }
 }
 
+/// The hazard of a location-scale model is the slope of its cumulative hazard for every link that
+/// a user can name, also where the probability of the event rounds to one and a survival taken as
+/// one less that probability would be zero.
 #[test]
-fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
+fn a_location_scale_hazard_belongs_to_its_survival_for_every_link() {
+    let mixed = "blended(logit,loglog)";
+    for name in ["probit", "logit", "cloglog", "loglog", "cauchit", "beta-logistic", mixed] {
+        let link = parse_survival_inverse_link(SurvivalInverseLinkInput {
+            link: Some(name),
+            mixture_rho: None,
+            beta_logistic_init: None,
+            survival_distribution: "gaussian",
+        })
+        .expect("a survival link");
+        for index in [-40.0, -3.0, -0.4, 0.7, 3.0, 12.0, 40.0] {
+            let rate = 0.4;
+            let hazard = location_scale_hazard_component(index, rate, &link)
+                .unwrap_or_else(|refusal| panic!("{name} at {index}: {refusal}"));
+            let slope = rate
+                * slope_at_zero(|step| {
+                    -inverse_link_log_survival_checked(&link, index + step).expect("log survival")
+                });
+            assert!(
+                (hazard - slope).abs() <= 1e-8 * slope.abs() + 1e-11,
+                "{name} at {index}: hazard {hazard:e}, but the curve has {slope:e}"
+            );
+        }
+    }
+}
+
+/// A slope that changes along follow-up moves the index of a saved marginal-slope model through
+/// `∂η/∂b·b′` too, not only through the baseline (#2767).
+#[test]
+fn the_index_of_a_saved_model_moves_with_its_slope_2767() {
     let predictor = BernoulliMarginalSlopePredictor {
         beta_marginal: ndarray::array![1.0],
         beta_slope: ndarray::array![1.0],
@@ -113,417 +185,80 @@ fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
         residual_repair: None,
         beta_residual: None,
     };
-    let z = 1.1;
-    let q = 0.8;
-    let b = 0.65;
-    let q_t = 0.31;
-    let b_t = 0.22;
+    let (q, b, q_rate, b_rate) = (0.8, 0.65, 0.31, 0.22);
     let input = PredictInput {
         design: DesignMatrix::from(ndarray::array![[q]]),
         offset: ndarray::array![0.0],
         design_noise: Some(DesignMatrix::from(ndarray::array![[b]])),
         offset_noise: Some(ndarray::array![0.0]),
-        auxiliary_scalar: Some(ndarray::array![z]),
+        auxiliary_scalar: Some(ndarray::array![1.1]),
         auxiliary_matrix: None,
     };
     let kernel = predictor.anchored_row_kernels(&input).expect("row kernel").remove(0);
-    let (eta, by_q, by_b) = kernel.eta_and_partials(q, b).expect("index and partials");
-    let eta_t = by_q * q_t + by_b * b_t;
-    let step = 1e-6;
-    let at = |s: f64| kernel.eta(q + s * q_t, b + s * b_t).expect("index along follow-up");
-    let eta_t_fd = (at(step) - at(-step)) / (2.0 * step);
-    assert!(
-        (eta_t - eta_t_fd).abs() <= 2e-9 * (1.0 + eta_t_fd.abs()),
-        "complete saved eta tangent {eta_t} != centered FD {eta_t_fd}"
-    );
-
-    let eta_q = (1.0_f64 + b * b).sqrt();
-    let omitted_slope_chain = eta_q * q_t;
-    assert!(
-        (eta_t - omitted_slope_chain).abs() > 0.1,
-        "fixture must detect omission of eta_b*b_t"
-    );
-    let (_, analytic_hazard) = probit_survival_hazard_components(eta, eta_t)
-        .expect("positive analytic hazard");
-    let (_, fd_hazard) = probit_survival_hazard_components(eta, eta_t_fd)
-        .expect("positive finite-difference hazard");
-    assert!(
-        (analytic_hazard - fd_hazard).abs() <= 2e-9 * (1.0 + fd_hazard.abs()),
-        "analytic saved hazard {analytic_hazard} != FD hazard {fd_hazard}"
-    );
+    let (_, by_q, by_b) = kernel.eta_and_partials(q, b).expect("index and partials");
+    let rate = by_q * q_rate + by_b * b_rate;
+    let slope =
+        slope_at_zero(|s| kernel.eta(q + s * q_rate, b + s * b_rate).expect("index at follow-up"));
+    assert!((rate - slope).abs() <= 2e-9 * (1.0 + slope.abs()), "{rate} against {slope}");
+    assert!((by_b * b_rate).abs() > 0.1, "the slope must move the index");
 }
 
-/// gam#3026: the hazard is the derivative of the cumulative hazard reported
-/// beside it, on both tails and through the bulk. `η(t) = a + c·log t` with
-/// `c > 0`, `H(t) = −log Φ(−η(t))`, and `dH/dt` by a Richardson-extrapolated
-/// central difference in `log t`, whose truncation error is `O(δ⁴)`.
+/// gam#3026: the posterior's density is `−d/dt E[S]`, so the hazard `E f / E S` is the slope of
+/// the published cumulative hazard. In the law here, `q(t) = u + v·log t` with `(u, v)` bivariate
+/// normal, a fifth of the coefficients let the survival rise: a rule that clamps their rate at
+/// zero is off by more than a thousandth. On the rigid frame with `b = 0`, `η = q`, `η_q = 1` and
+/// `η_b = 0`. Given `q(t)`, `v` has mean `m_v + β(q − m_q)`. `E[S]` and `E[f]` are integrated by
+/// one trapezoid over `q`, which is spectrally accurate for a normal weight.
 #[test]
-fn probit_survival_hazard_is_the_derivative_of_its_cumulative_hazard_3026() {
-    let (a, c) = (-1.15, 0.95);
-    let cumulative = |t: f64| {
-        probit_survival_hazard_components(a + c * t.ln(), c / t)
-            .expect("increasing index")
-            .0
-    };
-    let delta = 1e-3;
-    for t in [1e-4_f64, 1e-2, 0.3, 1.0, 5.0, 40.0, 1e3] {
-        let (_, hazard) =
-            probit_survival_hazard_components(a + c * t.ln(), c / t).expect("increasing index");
-        let at = |m: f64| cumulative(t * (m * delta).exp());
-        let d1 = (at(1.0) - at(-1.0)) / (2.0 * delta);
-        let d2 = (at(2.0) - at(-2.0)) / (4.0 * delta);
-        let derivative = (4.0 * d1 - d2) / 3.0 / t;
-        assert!(
-            (hazard - derivative).abs() <= 1e-8 * derivative.abs(),
-            "at t={t}: hazard {hazard} is not dH/dt {derivative}"
-        );
-    }
-}
-
-/// gam#3026: where the index decreases the kernel returns the negative
-/// hazard it is, still `dH/dt`, instead of a flat hazard:
-/// `η(t) = a − c·log t` with `c > 0`, `dH/dt` by the same Richardson
-/// difference in `log t`. The rate `−1.35e-3` is the one the deleted
-/// clamp's test recorded (#1040), where the clamp reported `h = 0` beside
-/// an `H` whose derivative is negative.
-#[test]
-fn probit_survival_hazard_is_signed_where_the_index_decreases_3026() {
-    let (a, c) = (0.4, 0.3);
-    let cumulative = |t: f64| {
-        probit_survival_hazard_components(a - c * t.ln(), -c / t)
-            .expect("finite index")
-            .0
-    };
-    let delta = 1e-3;
-    for t in [1e-2_f64, 0.3, 1.0, 5.0, 40.0] {
-        let (_, hazard) =
-            probit_survival_hazard_components(a - c * t.ln(), -c / t).expect("finite index");
-        let at = |m: f64| cumulative(t * (m * delta).exp());
-        let d1 = (at(1.0) - at(-1.0)) / (2.0 * delta);
-        let d2 = (at(2.0) - at(-2.0)) / (4.0 * delta);
-        let derivative = (4.0 * d1 - d2) / 3.0 / t;
-        assert!(
-            hazard < 0.0 && (hazard - derivative).abs() <= 1e-8 * derivative.abs(),
-            "at t={t}: hazard {hazard} is not dH/dt {derivative}"
-        );
-    }
-    let (cumulative, hazard) =
-        probit_survival_hazard_components(-0.563, -1.35e-3).expect("finite index");
-    let (log_survival, mills_ratio) = signed_probit_logcdf_and_mills_ratio(0.563);
-    assert_eq!((cumulative, hazard), (-log_survival, mills_ratio * -1.35e-3));
-}
-
-/// gam#3026: a plug-in surface that reports a negative hazard at any cell
-/// is refused by name, naming the cell, and one whose hazards are all
-/// non-negative (a flat stretch's `0` included) publishes.
-#[test]
-fn a_surface_whose_survival_increases_is_refused_by_name_3026() {
-    let surface = |hazard: Array2<f64>| SurvivalPredictResult {
-        times: vec![1.0, 2.0],
-        survival: Array2::from_elem((2, 2), 0.5),
-        cumulative_hazard: Array2::from_elem((2, 2), 2.0_f64.ln()),
-        hazard,
-        linear_predictor: Array1::zeros(2),
-        likelihood_mode: SurvivalLikelihoodMode::MarginalSlope,
-        survival_se: None,
-        eta_se: None,
-        covariance_source: None,
-        survival_plugin: None,
-        survival_lower: None,
-        survival_upper: None,
-    };
-    refuse_decreasing_survival(&surface(ndarray::array![[0.3, 0.0], [0.1, 0.2]]))
-        .expect("non-negative hazards publish");
-    match refuse_decreasing_survival(&surface(ndarray::array![[0.3, 0.2], [0.1, -4.0e-3]])) {
-        Err(SurvivalPredictError::DecreasingSurvival { reason }) => assert!(
-            reason.contains("row 1, time column 1"),
-            "the refusal must name the cell: {reason}"
-        ),
-        other => panic!("a negative hazard must be refused by name, got {other:?}"),
-    }
-}
-
-/// gam#3026: the exact anchored posterior's density is `−d/dt E[S]`, so the
-/// published hazard `E f / E S` is `dH̄/dt`. The law makes the rate negative
-/// with visible probability: `q(t) = u + v·log t` with `(u, v)` bivariate
-/// normal and `P(v < 0) = Φ(−0.5/0.6) ≈ 0.20`. On the rigid frame with
-/// `b = 0`, `η = q`, `η_q = 1` and `η_b = 0`. Given `q(t)`, `v` has mean
-/// `m_v + β(q − m_q)`, and `E[S]` and `E[f]` are integrated by the same
-/// trapezoid over `q`, which is spectrally accurate for a Gaussian weight.
-/// The positive-part rule the node replaced is measured too, so the fixture
-/// can tell the two apart.
-#[test]
-fn exact_anchor_node_density_is_the_derivative_of_the_posterior_survival_3026() {
+fn a_posterior_density_is_the_slope_of_the_posterior_survival_3026() {
     let (m_u, m_v) = (-0.4, 0.5);
     let (s_u, s_v, rho) = (0.7_f64, 0.6_f64, -0.3_f64);
-    // Moments of (q(t), v) at log t = x.
-    let law = |x: f64| {
-        let mean_q = m_u + m_v * x;
-        let var_q = s_u * s_u + 2.0 * rho * s_u * s_v * x + s_v * s_v * x * x;
-        let cov_vq = rho * s_u * s_v + s_v * s_v * x;
-        let var_v_given_q = s_v * s_v - cov_vq * cov_vq / var_q;
-        (mean_q, var_q, cov_vq / var_q, var_v_given_q)
-    };
     let nodes = 4001;
-    let integrate = |t: f64, signed: bool| -> (f64, f64) {
+    let survival_and_density = |t: f64| {
         let x = t.ln();
-        let (mean_q, var_q, beta, var_v_given_q) = law(x);
-        let sd_q = var_q.sqrt();
+        let mean_q = m_u + m_v * x;
+        let variance_q = s_u * s_u + 2.0 * rho * s_u * s_v * x + s_v * s_v * x * x;
+        let beta = (rho * s_u * s_v + s_v * s_v * x) / variance_q;
         let (mut survival, mut density) = (0.0, 0.0);
         for k in 0..nodes {
             let w = -12.0 + 24.0 * k as f64 / (nodes - 1) as f64;
-            let q = mean_q + sd_q * w;
+            let q = mean_q + variance_q.sqrt() * w;
             let weight = normal_pdf(w) * 24.0 / (nodes - 1) as f64;
-            // d q / d t = v / t, so the tangent's conditional mean is E[v | q] / t.
-            let v_mean = m_v + beta * (q - mean_q);
-            let rate = if signed {
-                v_mean / t
-            } else {
-                let sd = var_v_given_q.max(0.0).sqrt();
-                (v_mean * normal_cdf(v_mean / sd) + sd * normal_pdf(v_mean / sd)) / t
-            };
+            // `dq/dt = v/t`, with the mean of `v` given `q`.
+            let rate = (m_v + beta * (q - mean_q)) / t;
             let moments = cell_node_moments(q, [1.0, 0.0], [rate, 0.0]);
             survival += weight * moments.survival.mean();
             density += weight * moments.density;
         }
         (survival, density)
     };
-    let delta = 1e-3;
-    let mut positive_part_gap = 0.0_f64;
     for t in [0.2_f64, 1.0, 3.0, 12.0] {
-        let (survival, density) = integrate(t, true);
-        let at = |m: f64| -(integrate(t * (m * delta).exp(), true).0).ln();
-        let d1 = (at(1.0) - at(-1.0)) / (2.0 * delta);
-        let d2 = (at(2.0) - at(-2.0)) / (4.0 * delta);
-        let derivative = (4.0 * d1 - d2) / 3.0 / t;
+        let (survival, density) = survival_and_density(t);
+        let slope = slope_at_zero(|step| -survival_and_density(t * step.exp()).0.ln()) / t;
         let hazard = density / survival;
         assert!(
-            (hazard - derivative).abs() <= 1e-7 * derivative.abs(),
-            "at t={t}: posterior hazard E f / E S = {hazard} is not dH̄/dt = {derivative}"
+            (hazard - slope).abs() <= 1e-7 * slope.abs(),
+            "at t = {t}: E f / E S = {hazard}, but the published curve has {slope}"
         );
-        let (_, positive_density) = integrate(t, false);
-        positive_part_gap =
-            positive_part_gap.max((positive_density / survival - derivative).abs() / derivative);
     }
-    assert!(
-        positive_part_gap > 1e-3,
-        "the fixture must separate the signed density from the positive-part rule; the gap \
-         was {positive_part_gap:.3e}"
-    );
 }
 
+/// A surface whose hazard is negative at some cell is refused with the name of the cell. A flat
+/// stretch, with a hazard of zero, is published (#3026).
 #[test]
-fn probit_survival_hazard_rejects_infinite_time_derivative() {
-    let err = probit_survival_hazard_components(1.0, f64::INFINITY)
-        .expect_err("infinite derivative should be invalid");
-    assert!(
-        err.to_string()
-            .contains("invalid survival index derivative")
-    );
-}
-
-#[test]
-fn probit_survival_hazard_rejects_nan_inputs() {
-    // The upstream input gate is the only line that rejects NaN — the
-    // output gate (`>= 0.0`) is dead-code for finite input because
-    // `signed_probit_logcdf_and_mills_ratio` is provably NaN-free on the
-    // finite domain (every internal branch clamps `erfcx`/`cdf` away from
-    // zero). Pin both NaN slots so the input gate cannot regress.
-    let err_eta =
-        probit_survival_hazard_components(f64::NAN, 0.5).expect_err("NaN eta must be rejected");
-    assert!(
-        err_eta
-            .to_string()
-            .contains("invalid survival index derivative")
-    );
-    let err_dt = probit_survival_hazard_components(1.0, f64::NAN)
-        .expect_err("NaN eta_derivative must be rejected");
-    assert!(
-        err_dt
-            .to_string()
-            .contains("invalid survival index derivative")
-    );
-}
-
-#[test]
-fn royston_parmar_hazard_is_cumulative_hazard_derivative() {
-    let eta = 2.0_f64.ln();
-    let eta_t = 0.25;
-
-    let (cum, hazard) =
-        royston_parmar_survival_hazard_components(eta, eta_t).expect("valid components");
-
-    assert!((cum - 2.0).abs() <= 1e-14);
-    assert!((hazard - 0.5).abs() <= 1e-14);
-    assert_ne!(hazard, cum);
-}
-
-#[test]
-fn royston_parmar_hazard_keeps_the_sign_of_a_negative_log_hazard_derivative() {
-    // A negative time-derivative of log Λ(t) is a falling cumulative hazard: the
-    // component returns the negative `dΛ/dt` it is, so a posterior rule's
-    // `Σ S·h` stays `−d/dt Σ S` (gam#3575). Publication refuses it
-    // (`refuse_decreasing_survival`); the component does not.
-    let (cum, hazard) = royston_parmar_survival_hazard_components(0.0, -0.5)
-        .expect("a finite negative derivative is a signed hazard");
-    assert_eq!(cum, 1.0);
-    assert_eq!(hazard, -0.5);
-    let err = royston_parmar_survival_hazard_components(0.0, f64::NAN)
-        .expect_err("a NaN derivative is not a hazard");
-    assert!(
-        err.to_string()
-            .contains("invalid log-cumulative-hazard derivative")
-    );
-}
-
-#[test]
-fn royston_parmar_hazard_accepts_zero_derivative_as_flat_boundary() {
-    // #1564: a monotone I-spline cumulative hazard is flat beyond its last
-    // interior knot, so `d(log Λ)/dt == 0` exactly on any grid node past the
-    // training support. That is a *valid* prediction (zero instantaneous
-    // hazard, locally constant survival), not a numerical failure. The old
-    // strict `> 0.0` gate rejected it and crashed saved-model RP predict.
-    let eta = 1.9909019457445971_f64; // the exact η from the #1564 report
-    let (cum, hazard) = royston_parmar_survival_hazard_components(eta, 0.0)
-        .expect("zero derivative is a valid flat boundary, not an error");
-    assert!((cum - eta.exp()).abs() <= 1e-12, "cum = Λ(t) = exp(η)");
-    assert_eq!(
-        hazard, 0.0,
-        "flat cumulative hazard ⇒ zero instantaneous hazard"
-    );
-    // Survival is finite and well-defined at the boundary.
-    let survival = (-cum).exp().clamp(0.0, 1.0);
-    assert!(survival.is_finite() && (0.0..=1.0).contains(&survival));
-}
-
-#[test]
-fn royston_parmar_hazard_zero_derivative_in_saturated_tail_is_zero_not_nan() {
-    // The dangerous corner: a saturated tail (η large ⇒ Λ = exp(η) = +∞) that
-    // also lands past the I-spline support (derivative == 0). The naive
-    // product `+∞ * 0.0` is `NaN`, which would (a) trip the components guard
-    // and (b) serialize to JSON `null` and break the Python parse (#1564,
-    // bug 1). The hazard must resolve to the mathematically correct `0`.
-    let eta = 1000.0_f64;
-    assert!(
-        eta.exp().is_infinite(),
-        "test premise: exp(1000) overflows to +∞"
-    );
-    assert!(
-        (f64::INFINITY * 0.0).is_nan(),
-        "test premise: the naive product is NaN"
-    );
-    let (cum, hazard) = royston_parmar_survival_hazard_components(eta, 0.0)
-        .expect("saturated + flat boundary must be valid");
-    assert!(cum.is_infinite() && cum > 0.0, "cum saturates to +∞");
-    assert_eq!(hazard, 0.0, "hazard at a flat boundary is 0, never NaN");
-}
-
-#[test]
-fn royston_parmar_hazard_propagates_saturation_as_infinity() {
-    // η = log Λ(t); a saturated RP fit can drive η well past the
-    // exp(709.78)≈f64::MAX boundary in the right tail. The math is
-    // S(t)→0, h(t)→∞; the helper must not reject this regime, because the
-    // inner solver has already accepted the underlying fit.
-    let eta = 1000.0_f64;
-    let eta_t = 0.5_f64;
-    assert!(eta.exp().is_infinite(), "test premise: exp(1000) overflows");
-
-    let (cum, hazard) = royston_parmar_survival_hazard_components(eta, eta_t)
-        .expect("saturated RP fit must yield a result, not an error");
-    assert!(cum.is_infinite() && cum > 0.0, "expected +∞ cum, got {cum}");
-    assert!(
-        hazard.is_infinite() && hazard > 0.0,
-        "expected +∞ hazard, got {hazard}"
-    );
-
-    // Consumer materializes survival via exp(-cum).clamp(0,1).
-    let survival = (-cum).exp().clamp(0.0, 1.0);
-    assert_eq!(survival, 0.0, "saturated cum_hazard must give survival 0");
-}
-
-#[test]
-fn royston_parmar_hazard_rejects_nan_eta() {
-    let err = royston_parmar_survival_hazard_components(f64::NAN, 0.5)
-        .expect_err("NaN eta should be invalid");
-    assert!(
-        err.to_string()
-            .contains("invalid log-cumulative-hazard derivative")
-    );
-}
-
-#[test]
-fn royston_parmar_hazard_left_tail_collapses_to_zero() {
-    // η = log Λ(t); η → -∞ means Λ(t) → 0, so cum_hazard underflows to 0
-    // and hazard rate underflows to 0. Survival → 1. No error.
-    let eta = -1000.0_f64;
-    let eta_t = 2.0_f64;
-    assert_eq!(eta.exp(), 0.0, "test premise: exp(-1000) underflows to 0");
-
-    let (cum, hazard) = royston_parmar_survival_hazard_components(eta, eta_t)
-        .expect("RP left tail must remain valid");
-    assert_eq!(
-        cum, 0.0,
-        "left-tail cum_hazard should underflow to 0, got {cum}"
-    );
-    assert_eq!(
-        hazard, 0.0,
-        "left-tail hazard should underflow to 0, got {hazard}"
-    );
-
-    // Consumer: survival = exp(-0) = 1.
-    let survival = (-cum).exp().clamp(0.0, 1.0);
-    assert_eq!(survival, 1.0);
-}
-
-#[test]
-fn probit_survival_hazard_left_tail_collapses_to_zero() {
-    // η→-∞ mirror of the right-tail test: survival → 1, hazard → 0.
-    // Asymptote: Mills(η) = φ(η)/Φ(-η) → 0 as η → -∞ (φ underflows,
-    // Φ(-η) → 1).  No error, no NaN, no spurious negativity.
-    let eta = -40.0_f64;
-    let eta_t = 1.5_f64;
-
-    let (cum, hazard) =
-        probit_survival_hazard_components(eta, eta_t).expect("left tail must remain valid");
-    assert!(
-        (0.0..1e-300).contains(&cum),
-        "left-tail cum should be ~0, got {cum}"
-    );
-    assert_eq!(
-        hazard, 0.0,
-        "left-tail hazard should underflow to 0, got {hazard}"
-    );
-}
-
-#[test]
-fn location_scale_logit_hazard_is_failure_slope_over_survival() {
-    let eta = 0.7;
-    let eta_t = 0.4;
-
-    let hazard = location_scale_hazard_component(
-        eta,
-        eta_t,
-        &InverseLink::Standard(StandardLink::Logit),
-    )
-    .expect("valid logit hazard");
-
-    let failure = 1.0 / (1.0 + (-eta).exp());
-    assert!((hazard - failure * eta_t).abs() <= 1e-14);
-}
-
-#[test]
-fn location_scale_cloglog_hazard_matches_log_cumulative_hazard_derivative() {
-    let eta = 1.5;
-    let eta_t = 0.2;
-
-    let hazard = location_scale_hazard_component(
-        eta,
-        eta_t,
-        &InverseLink::Standard(StandardLink::CLogLog),
-    )
-    .expect("valid cloglog hazard");
-
-    assert!((hazard - eta.exp() * eta_t).abs() <= 1e-14);
+fn a_surface_whose_survival_increases_is_refused_by_name_3026() {
+    let surface = |hazard: Array2<f64>| SurvivalPredictResult {
+        hazard,
+        ..exponential_survival(vec![1.0, 2.0], 0.2, 2)
+    };
+    refuse_decreasing_survival(&surface(ndarray::array![[0.3, 0.0], [0.1, 0.2]]))
+        .expect("non-negative hazards publish");
+    match refuse_decreasing_survival(&surface(ndarray::array![[0.3, 0.2], [0.1, -4.0e-3]])) {
+        Err(SurvivalPredictError::DecreasingSurvival { reason }) => {
+            assert!(reason.contains("row 1, time column 1"), "{reason}");
+        }
+        other => panic!("a negative hazard must be refused by name, got {other:?}"),
+    }
 }
 
 // ---- Held-out survival scoring, one owner for every front door (#2899) --
@@ -541,91 +276,157 @@ fn survival_score_grid_spans_zero_to_the_largest_time_strictly_increasing() {
     assert_eq!(survival_score_grid(&[f64::NAN, -1.0]), vec![0.0, 1.0]);
 }
 
+/// Every score of a prediction is there, alone and beside a null prediction, and the lift of the
+/// Brier score is the share of the null's score that the model takes away.
+///
+/// A grid has to start at time zero, where everyone is alive, and to increase. From a later start
+/// the hazard before the first point would be dropped, and an event before it would read a
+/// negative one, so there is no score at all (#3609).
 #[test]
-fn survival_prediction_scores_integrate_the_ipcw_brier_and_lift_it_over_the_null() {
+fn a_prediction_is_scored_alone_and_against_the_null_3609() {
     let time = [2.0, 8.0, 10.0, 3.0, 6.0, 1.5];
     let event = [1.0, 1.0, 0.0, 1.0, 0.0, 1.0];
     let grid = [0.0, 1.0, 2.0, 3.0, 5.0, 7.0];
     // Rows that are already survival paths, so the repair leaves them as they are.
-    let model = Array2::from_shape_fn((6, 6), |(row, col)| {
-        1.0 - col as f64 * (0.05 + 0.02 * row as f64)
+    let model = Array2::from_shape_fn((6, 6), |(row, column)| {
+        1.0 - column as f64 * (0.05 + 0.02 * row as f64)
     });
-    let null = Array2::from_shape_fn((6, 6), |(_, col)| 1.0 - 0.1 * col as f64);
+    let null = Array2::from_shape_fn((6, 6), |(_, column)| 1.0 - 0.1 * column as f64);
+    let censoring = KaplanMeier::fit_censoring(&time, &event);
+    let brier = |survival: &Array2<f64>| {
+        integrated_ipcw_brier_score(survival.view(), &time, &event, &grid, 10.0, &censoring)
+            .expect("an integrated Brier score")
+    };
     let scores =
         survival_prediction_scores(&time, &event, &grid, model.view(), Some(null.view()));
-    let censoring = KaplanMeier::fit_censoring(&time, &event);
-    let model_ibs =
-        integrated_ipcw_brier_score(model.view(), &time, &event, &grid, 10.0, &censoring)
-            .expect("model integrated Brier");
-    let null_ibs =
-        integrated_ipcw_brier_score(null.view(), &time, &event, &grid, 10.0, &censoring)
-            .expect("null integrated Brier");
-    assert_eq!(scores.brier, Some(model_ibs));
-    let lifted = scores.lifted_brier.expect("lifted Brier");
-    assert!((lifted - (null_ibs - model_ibs) / null_ibs.abs()).abs() <= 1e-15);
-    assert!(scores.hazard_quadratic_score.is_some() && scores.logloss.is_some());
-    assert!(scores.lifted_hazard_quadratic_score.is_some());
-    assert!(scores.lifted_logloss.is_some());
-    let alone = survival_prediction_scores(&time, &event, &grid, model.view(), None);
-    assert_eq!(alone.brier, scores.brier);
-    assert_eq!(alone.logloss, scores.logloss);
-    assert_eq!(alone.lifted_brier, None);
-    assert_eq!(alone.nagelkerke_r2, None);
-    let repeated_knot = [0.0, 1.0, 1.0, 3.0, 5.0, 7.0];
-    assert_eq!(
-        survival_prediction_scores(&time, &event, &repeated_knot, model.view(), None),
-        SurvivalPredictionScores::default()
-    );
-}
+    assert_eq!(scores.brier, Some(brier(&model)));
+    let lift = (brier(&null) - brier(&model)) / brier(&null);
+    assert!((scores.lifted_brier.expect("lifted Brier") - lift).abs() <= 1e-15);
+    assert!(scores.lifted_hazard_quadratic_score.is_some() && scores.lifted_logloss.is_some());
 
-#[test]
-fn a_scoring_grid_that_does_not_start_at_the_origin_is_refused_3609() {
-    // S = 1 holds only at t = 0. On a grid starting at 1.0 the repair would
-    // pin the model's S(1.0) < 1 to 1, dropping −ln S(1.0) from every H(T_i),
-    // and the event at T = 0.5 would sit before the first interval and read a
-    // negative cumulative hazard.
-    let time = [0.5, 2.0, 8.0, 3.0];
-    let event = [1.0, 1.0, 0.0, 1.0];
-    let origin = [0.0, 1.0, 2.0, 3.0, 5.0];
-    let model = Array2::from_shape_fn((4, 5), |(row, col)| {
-        1.0 - col as f64 * (0.05 + 0.02 * row as f64)
-    });
-    let scored = survival_prediction_scores(&time, &event, &origin, model.view(), None);
-    assert!(scored.brier.is_some() && scored.logloss.is_some());
-    for late in [[1.0, 2.0, 3.0, 5.0, 7.0], [-1.0, 1.0, 2.0, 3.0, 5.0]] {
+    let alone = survival_prediction_scores(&time, &event, &grid, model.view(), None);
+    assert!(alone.hazard_quadratic_score.is_some() && alone.logloss.is_some());
+    let without_null = SurvivalPredictionScores {
+        lifted_brier: None,
+        lifted_hazard_quadratic_score: None,
+        lifted_logloss: None,
+        nagelkerke_r2: None,
+        ..scores
+    };
+    assert_eq!(alone, without_null);
+
+    for grid in [
+        [1.0, 2.0, 3.0, 5.0, 7.0, 9.0],
+        [-1.0, 1.0, 2.0, 3.0, 5.0, 7.0],
+        [0.0, 1.0, 1.0, 3.0, 5.0, 7.0],
+    ] {
         assert_eq!(
-            survival_prediction_scores(&time, &event, &late, model.view(), None),
+            survival_prediction_scores(&time, &event, &grid, model.view(), None),
             SurvivalPredictionScores::default(),
-            "grid {late:?}"
+            "grid {grid:?}"
         );
     }
 }
 
-// ---- IPCW Brier score (Graf et al. 1999) -------------------------------
-
+/// The censoring curve steps where someone is lost and nowhere else, and it has the value after
+/// the step at the step. A death that ties with a loss leaves the risk set first.
 #[test]
-fn kaplan_meier_censoring_is_right_continuous_step() {
-    // Two censorings (events flipped) at t=4 and t=8; deaths at t=2,6.
-    let time = [2.0, 4.0, 6.0, 8.0];
-    let event = [1.0, 0.0, 1.0, 0.0];
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    // Before the first censoring the censoring-survival is 1.
-    assert!((g.at(0.0) - 1.0).abs() <= 1e-15);
-    assert!((g.at(2.0) - 1.0).abs() <= 1e-15);
-    assert!((g.at(3.999) - 1.0).abs() <= 1e-15);
-    // At t=4 the at-risk set {4,6,8} loses one to censoring: G = 2/3.
-    assert!((g.at(4.0) - 2.0 / 3.0).abs() <= 1e-12);
-    assert!((g.at(5.0) - 2.0 / 3.0).abs() <= 1e-12);
-    // A death at t=6 does not move the censoring KM.
-    assert!((g.at(6.0) - 2.0 / 3.0).abs() <= 1e-12);
-    // At t=8 the last (sole) at-risk subject is censored: G collapses to 0.
-    assert!(g.at(8.0).abs() <= 1e-15);
-    // `on_grid` is `at` mapped over the grid, NaN included (it precedes no step).
-    let probe = [f64::NAN, -1.0, 0.0, 3.999, 4.0, 7.5, 8.0, 9.0, f64::INFINITY];
-    let mapped: Vec<f64> = probe.iter().map(|&t| g.at(t)).collect();
-    assert_eq!(g.on_grid(&probe), mapped);
-    assert_eq!(g.at(f64::NAN), 1.0);
-    assert_eq!(g.at(f64::INFINITY), 0.0);
+fn the_censoring_curve_steps_where_someone_is_lost() {
+    let lost_at_4_and_8 =
+        KaplanMeier::fit_censoring(&[2.0, 4.0, 6.0, 8.0], &[1.0, 0.0, 1.0, 0.0]);
+    let times = [f64::NAN, -1.0, 0.0, 2.0, 3.999, 4.0, 5.0, 6.0, 7.5, 8.0, 9.0, f64::INFINITY];
+    let third = 2.0 / 3.0;
+    let exact = [1.0, 1.0, 1.0, 1.0, 1.0, third, third, third, third, 0.0, 0.0, 0.0];
+    for ((time, found), exact) in times.iter().zip(lost_at_4_and_8.on_grid(&times)).zip(exact) {
+        assert!((found - exact).abs() <= 1e-15, "at {time}: {found}, exactly {exact}");
+    }
+
+    let (time, event) = ([2.0, 2.0, 5.0, 5.0, 7.0], [1.0, 0.0, 1.0, 0.0, 1.0]);
+    let tied = KaplanMeier::fit_censoring(&time, &event);
+    for (time, before, at) in [(2.0, 1.0, 0.75), (5.0, 0.75, 0.375)] {
+        assert!((tied.before(time) - before).abs() <= 1e-15, "before {time}");
+        assert!((tied.at(time) - at).abs() <= 1e-15, "at {time}");
+    }
+    // The curves of deaths and of losses multiply to the share that is still followed.
+    let deaths = KaplanMeier::fit(&time, &event);
+    for (time, followed) in [(1.0, 1.0), (3.0, 0.6), (5.0, 0.2)] {
+        assert!((deaths.at(time) * tied.at(time) - followed).abs() <= 1e-12, "at {time}");
+    }
+}
+
+/// Graf's estimator by hand. A death by the horizon has the weight `1/G(T−)`, whoever is alive
+/// after it `1/G(τ)`, and someone lost before it only counts in the denominator. A row without a
+/// time counts nowhere.
+#[test]
+fn the_brier_score_is_grafs_estimator() {
+    type Row = (f64, f64, f64);
+    // A row is the predicted survival, the time and whether it ended in an event.
+    let complete: &[Row] = &[(0.3, 2.0, 1.0), (0.7, 8.0, 1.0), (0.6, 10.0, 0.0), (0.2, 3.0, 1.0)];
+    let censored: &[Row] = &[(0.4, 2.0, 1.0), (0.5, 4.0, 0.0), (0.7, 6.0, 1.0), (0.8, 8.0, 0.0)];
+    let tied: &[Row] = &[
+        (0.4, 2.0, 1.0),
+        (0.6, 2.0, 0.0),
+        (0.7, 5.0, 1.0),
+        (0.8, 5.0, 0.0),
+        (0.9, 7.0, 1.0),
+    ];
+    let without_a_time: &[Row] =
+        &[(0.3, 2.0, 1.0), (0.7, 8.0, 1.0), (0.5, f64::NAN, 1.0), (0.5, -1.0, 0.0)];
+    let score = |rows: &[Row], horizon: f64, predicted: &dyn Fn(&Row) -> f64| {
+        let time: Vec<f64> = rows.iter().map(|row| row.1).collect();
+        let event: Vec<f64> = rows.iter().map(|row| row.2).collect();
+        let predicted: Vec<f64> = rows.iter().map(predicted).collect();
+        let censoring = KaplanMeier::fit_censoring(&time, &event);
+        ipcw_brier_score(&predicted, &time, &event, horizon, &censoring).expect("a Brier score")
+    };
+    for (rows, horizon, exact) in [
+        // No one is lost by the horizon: the plain Brier score.
+        (complete, 5.0, (0.09 + 0.09 + 0.16 + 0.04) / 4.0),
+        // `G(2−) = 1` and `G(5) = 2/3`.
+        (censored, 5.0, (0.16 + 1.5 * 0.09 + 1.5 * 0.04) / 4.0),
+        // `G(2−) = 1` and `G(3) = 3/4`.
+        (tied, 3.0, (0.16 + (0.09 + 0.04 + 0.01) / 0.75) / 5.0),
+        // `G(5−) = 3/4` and `G(5) = 3/8`.
+        (tied, 5.0, (0.16 + 0.49 / 0.75 + 0.01 / 0.375) / 5.0),
+        (without_a_time, 5.0, (0.09 + 0.09) / 2.0),
+    ] {
+        let found = score(rows, horizon, &|row| row.0);
+        assert!((found - exact).abs() <= 1e-12, "horizon {horizon}: {found}, exactly {exact}");
+    }
+    // Each residual of a prediction that is wrong with certainty is one, so its score is the mean
+    // weight: one, at every horizon that someone outlives.
+    for horizon in [1.0, 3.0, 5.0] {
+        let found = score(tied, horizon, &|row| if row.1 > horizon { 0.0 } else { 1.0 });
+        assert!((found - 1.0).abs() <= 1e-12, "mean weight {found} at {horizon}");
+    }
+}
+
+/// The integrated score is the trapezoid of the score over the grid, up to the horizon, divided by
+/// its length. A grid that does not increase or does not fit the prediction has none.
+#[test]
+fn an_integrated_brier_score_stops_at_the_horizon() {
+    let (time, event) = ([2.0, 8.0, 10.0, 3.0], [1.0, 1.0, 0.0, 1.0]);
+    let predicted = [0.3, 0.7, 0.6, 0.2];
+    let survival = Array2::from_shape_fn((4, 4), |(row, _)| predicted[row]);
+    let censoring = KaplanMeier::fit_censoring(&time, &event);
+    let integrated = |grid: &[f64], horizon: f64| {
+        integrated_ipcw_brier_score(survival.view(), &time, &event, grid, horizon, &censoring)
+    };
+    let grid = [0.0, 2.0, 4.0, 9.0];
+    for (horizon, inside) in [(f64::INFINITY, 4), (5.0, 3)] {
+        let points = grid[..inside].iter().map(|&at| {
+            let score = ipcw_brier_score(&predicted, &time, &event, at, &censoring);
+            (at, score.expect("a Brier score"))
+        });
+        let points: Vec<(f64, f64)> = points.collect();
+        let area: f64 =
+            points.windows(2).map(|w| 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0)).sum();
+        let exact = area / grid[inside - 1];
+        let found = integrated(&grid, horizon).expect("an integrated Brier score");
+        assert!((found - exact).abs() <= 1e-12, "horizon {horizon}: {found}, exactly {exact}");
+    }
+    assert!(integrated(&[0.0, 4.0, 2.0, 9.0], f64::INFINITY).is_none());
+    assert!(integrated(&[0.0, 2.0, 4.0], f64::INFINITY).is_none());
 }
 
 /// The pair-loop definition of Harrell's C, written independently of the
@@ -649,272 +450,61 @@ fn harrell_concordance_by_pairs(time: &[f64], event: &[f64], risk: &[f64]) -> Op
             }
         }
     }
-    if comparable > 0.0 {
-        Some(concordant / comparable)
-    } else {
-        None
-    }
+    (comparable > 0.0).then(|| concordant / comparable)
 }
 
 #[test]
 fn harrell_concordance_tie_rules_match_hand_count() {
-    // Tied block at t=2: two events (rows 1, 2) and one censoring (row 3).
-    // Comparable pairs (early, late): row 0 with all four later rows
-    // (risk 5 beats 4, 1, 3, 2: 4 concordant); rows 1 and 2 with the tied
-    // censoring row 3 (4>3 concordant, 1<3 discordant) and with row 4
-    // (4>2 concordant, 1<2 discordant). The tied event pair (1, 2) is not
-    // comparable, and row 3 (censored) orders nothing after it.
-    // C = (4 + 1 + 1) / (4 + 2 + 2) = 0.75.
+    // Two events and a censoring tie at t = 2. The first row is above all four later ones, the
+    // events at 2 are above and below the censoring there, and above and below the last row. The
+    // two events at 2 order nothing between them, and neither does the censored row after it:
+    // (4 + 1 + 1) / (4 + 2 + 2).
     let time = [1.0, 2.0, 2.0, 2.0, 3.0];
     let event = [1.0, 1.0, 1.0, 0.0, 0.0];
     let risk = [5.0, 4.0, 1.0, 3.0, 2.0];
     assert_eq!(harrell_concordance(&time, &event, &risk), Some(0.75));
 
-    // Two events at the same time are not comparable: nothing is orderable.
-    assert_eq!(harrell_concordance(&[2.0, 2.0], &[1.0, 1.0], &[1.0, 0.0]), None);
-    // An event tied with a censoring is comparable; the censored subject
-    // outlived the death, so the larger risk on the event is concordant.
-    assert_eq!(harrell_concordance(&[2.0, 2.0], &[0.0, 1.0], &[1.0, 3.0]), Some(1.0));
-    // Equal risks score half credit.
-    assert_eq!(harrell_concordance(&[1.0, 2.0], &[1.0, 1.0], &[7.0, 7.0]), Some(0.5));
-    // All censored: no comparable pair.
-    assert_eq!(harrell_concordance(&[1.0, 2.0], &[0.0, 0.0], &[1.0, 2.0]), None);
-    // Non-finite inputs have no defined ordering.
-    assert_eq!(harrell_concordance(&[1.0, f64::NAN], &[1.0, 1.0], &[1.0, 2.0]), None);
-    assert_eq!(harrell_concordance(&[1.0, 2.0], &[1.0, 1.0], &[f64::NAN, 2.0]), None);
-    // Length mismatch.
-    assert_eq!(harrell_concordance(&[1.0, 2.0], &[1.0], &[1.0, 2.0]), None);
+    let (one_two, both, nan) = ([1.0, 2.0], [1.0, 1.0], f64::NAN);
+    for (what, time, event, risk, concordance) in [
+        ("two events at one time", [2.0, 2.0], both, [1.0, 0.0], None),
+        ("an event tied with a censoring", [2.0, 2.0], [0.0, 1.0], [1.0, 3.0], Some(1.0)),
+        ("equal risks", one_two, both, [7.0, 7.0], Some(0.5)),
+        ("everyone censored", one_two, [0.0, 0.0], one_two, None),
+        ("a time that is no number", [1.0, nan], both, one_two, None),
+        ("a risk that is no number", one_two, both, [nan, 2.0], None),
+    ] {
+        assert_eq!(harrell_concordance(&time, &event, &risk), concordance, "{what}");
+    }
+    assert_eq!(harrell_concordance(&one_two, &[1.0], &one_two), None);
 }
 
+/// Coarse integer times and risks force many tied time blocks and tied risks. Both sides are one
+/// correctly rounded division of the same exact counts, so they are equal to the last bit.
 #[test]
 fn harrell_concordance_sweep_equals_pair_definition_under_heavy_ties() {
-    // Coarse integer times and risks force many tied time blocks and tied
-    // risks; the O(n log n) sweep must reproduce the pair loop exactly.
-    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next = |modulus: u64| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (state >> 33) % modulus
-    };
+    let mut rng = Lcg3038(0x9E37_79B9_7F4A_7C15);
+    let mut below = |bound: usize| (rng.unit() * bound as f64) as usize;
     for trial in 0..200 {
-        let n = (next(40) + 1) as usize;
-        let time: Vec<f64> = (0..n).map(|_| (next(6) + 1) as f64).collect();
-        let event: Vec<f64> = (0..n)
-            .map(|_| if next(5) < 3 { 1.0 } else { 0.0 })
-            .collect();
-        let risk: Vec<f64> = (0..n).map(|_| next(5) as f64 - 2.0).collect();
-        let sweep = harrell_concordance(&time, &event, &risk);
-        let pairs = harrell_concordance_by_pairs(&time, &event, &risk);
-        // Both are one correctly rounded division of the same exact rational
-        // (the numerators are integer and half-integer counts), so they are
-        // bitwise equal, not merely close.
-        assert_eq!(sweep, pairs, "trial {trial}");
+        let n = below(40) + 1;
+        let time: Vec<f64> = (0..n).map(|_| (below(6) + 1) as f64).collect();
+        let event: Vec<f64> = (0..n).map(|_| f64::from(u8::from(below(5) < 3))).collect();
+        let risk: Vec<f64> = (0..n).map(|_| below(5) as f64 - 2.0).collect();
+        assert_eq!(
+            harrell_concordance(&time, &event, &risk),
+            harrell_concordance_by_pairs(&time, &event, &risk),
+            "trial {trial}"
+        );
     }
 }
 
-#[test]
-fn ipcw_brier_no_censoring_reduces_to_plain_brier() {
-    // With no censoring G(t) ≡ 1, so the IPCW Brier is the ordinary Brier of
-    // the predicted survival against the alive-indicator I(T_i > tau).
-    let s_pred = [0.3, 0.7, 0.6, 0.2];
-    let time = [2.0, 8.0, 10.0, 3.0];
-    let event = [1.0, 1.0, 0.0, 1.0];
-    let tau = 5.0;
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    let bs = ipcw_brier_score(&s_pred, &time, &event, tau, &g).unwrap();
-    // targets: dead→0 (subj1,4), alive→1 (subj2,3).
-    let expected =
-        (0.3f64.powi(2) + (1.0 - 0.7f64).powi(2) + (1.0 - 0.6f64).powi(2) + 0.2f64.powi(2))
-            / 4.0;
-    assert!(
-        (bs - expected).abs() <= 1e-12,
-        "bs={bs} expected={expected}"
-    );
-}
-
-#[test]
-fn ipcw_brier_reweights_by_inverse_censoring_probability() {
-    // Hand-computed Graf estimator with real censoring weights.
-    // times/events: death@2, cens@4, death@6, cens@8; tau=5.
-    // Censoring KM: G(5)=2/3 (one censoring at t=4 among {4,6,8}); G(2)=1.
-    let s_pred = [0.4, 0.5, 0.7, 0.8];
-    let time = [2.0, 4.0, 6.0, 8.0];
-    let event = [1.0, 0.0, 1.0, 0.0];
-    let tau = 5.0;
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    let bs = ipcw_brier_score(&s_pred, &time, &event, tau, &g).unwrap();
-    // subj1 dead by 5: weight 1/G(2)=1, contrib 0.4²=0.16.
-    // subj2 censored before 5: contributes 0.
-    // subj3 alive: weight 1/G(5)=1.5, contrib 1.5·0.3²=0.135.
-    // subj4 alive: weight 1/G(5)=1.5, contrib 1.5·0.2²=0.06.
-    let expected = (0.16 + 0.0 + 0.135 + 0.06) / 4.0;
-    assert!(
-        (bs - expected).abs() <= 1e-12,
-        "bs={bs} expected={expected}"
-    );
-}
-
-#[test]
-fn ipcw_brier_weights_an_event_tied_with_a_censoring_by_the_left_limit() {
-    // Discretised follow-up: a death and a censoring tie at t = 2, and again
-    // at t = 5. The tied death leaves the censoring risk set first, so the
-    // censoring KM steps by 1/4 at 2 and by 1/2 at 5 (G(2) = 3/4, G(5) = 3/8).
-    // A death at T was observed because C ≥ T, whose probability is the left
-    // limit G(T−) (G(2−) = 1, G(5−) = 3/4).
-    let s_pred = [0.4, 0.6, 0.7, 0.8, 0.9];
-    let time = [2.0, 2.0, 5.0, 5.0, 7.0];
-    let event = [1.0, 0.0, 1.0, 0.0, 1.0];
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    assert_eq!(g.before(2.0), 1.0);
-    assert!((g.at(2.0) - 0.75).abs() <= 1e-15);
-    assert!((g.before(5.0) - 0.75).abs() <= 1e-15);
-    assert!((g.at(5.0) - 0.375).abs() <= 1e-15);
-    // tau = 3: subj1 dead, weight 1/G(2−) = 1, contrib 0.4²; subj2 censored
-    // at 2 contributes 0; subj3..5 alive, weight 1/G(3) = 4/3.
-    let bs = ipcw_brier_score(&s_pred, &time, &event, 3.0, &g).unwrap();
-    let expected = (0.16 + (0.09 + 0.04 + 0.01) / 0.75) / 5.0;
-    assert!((bs - expected).abs() <= 1e-12, "bs={bs} expected={expected}");
-    // tau = 5: subj3 dead at the tie, weight 1/G(5−) = 4/3; subj5 alive,
-    // weight 1/G(5) = 8/3; the two censored subjects contribute 0.
-    let bs = ipcw_brier_score(&s_pred, &time, &event, 5.0, &g).unwrap();
-    let expected = (0.16 + 0.49 / 0.75 + 0.01 / 0.375) / 5.0;
-    assert!((bs - expected).abs() <= 1e-12, "bs={bs} expected={expected}");
-    // Every residual is one when the prediction is wrong with certainty, so the
-    // score is the mean weight: one, at every horizon with a subject left. The
-    // two product-limit estimates multiply to the fraction still followed.
-    let deaths = KaplanMeier::fit(&time, &event);
-    for (tau, followed) in [(1.0, 1.0), (3.0, 0.6), (5.0, 0.2)] {
-        let wrong = time.map(|t| if t > tau { 0.0 } else { 1.0 });
-        let bs = ipcw_brier_score(&wrong, &time, &event, tau, &g).unwrap();
-        assert!((bs - 1.0).abs() <= 1e-12, "mean weight {bs} at tau = {tau}");
-        assert!((deaths.at(tau) * g.at(tau) - followed).abs() <= 1e-12, "tau = {tau}");
-    }
-}
-
-#[test]
-fn ipcw_brier_drops_invalid_rows_from_both_numerator_and_denominator() {
-    // A NaN-time row and a non-positive-time row must not be counted at all.
-    let s_pred = [0.3, 0.7, 0.5, 0.5];
-    let time = [2.0, 8.0, f64::NAN, -1.0];
-    let event = [1.0, 1.0, 1.0, 0.0];
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    let bs = ipcw_brier_score(&s_pred, &time, &event, 5.0, &g).unwrap();
-    // Only subj1 (dead, contrib 0.3²) and subj2 (alive, contrib 0.3²) count;
-    // censoring KM has no censorings so G≡1.
-    let expected = (0.3f64.powi(2) + (1.0 - 0.7f64).powi(2)) / 2.0;
-    assert!(
-        (bs - expected).abs() <= 1e-12,
-        "bs={bs} expected={expected}"
-    );
-}
-
-#[test]
-fn integrated_ipcw_brier_of_constant_brier_is_that_constant() {
-    // A survival matrix whose every column equals a perfect classifier yields
-    // BS(t)=0 at every grid point, so the integral is 0.
-    let time = [2.0, 8.0, 10.0, 3.0];
-    let event = [1.0, 1.0, 0.0, 1.0];
-    let grid = [0.0, 1.0, 2.5, 4.0, 6.0];
-    // Perfect prediction at every grid time given the (no-censoring) data is
-    // not generally achievable, so instead test the integral of a literally
-    // constant-in-time Brier: replicate one column across the grid.
-    let col = [0.3, 0.7, 0.6, 0.2];
-    let mut surv = Array2::<f64>::zeros((4, grid.len()));
-    for k in 0..grid.len() {
-        for i in 0..4 {
-            surv[[i, k]] = col[i];
-        }
-    }
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    let per_time = ipcw_brier_score(&col, &time, &event, grid[2], &g).unwrap();
-    // Because the predicted survival is identical at every grid time, BS(t)
-    // is *not* constant (tau changes which subjects are "alive"), so use a
-    // direct trapezoid as the oracle.
-    let mut oracle_pts = Vec::new();
-    for k in 0..grid.len() {
-        oracle_pts.push((
-            grid[k],
-            ipcw_brier_score(&col, &time, &event, grid[k], &g).unwrap(),
-        ));
-    }
-    let mut integral = 0.0;
-    for w in oracle_pts.windows(2) {
-        integral += 0.5 * (w[0].1 + w[1].1) * (w[1].0 - w[0].0);
-    }
-    let oracle = integral / (grid[grid.len() - 1] - grid[0]);
-    let ibs =
-        integrated_ipcw_brier_score(surv.view(), &time, &event, &grid, f64::INFINITY, &g)
-            .unwrap();
-    assert!((ibs - oracle).abs() <= 1e-12, "ibs={ibs} oracle={oracle}");
-    // Sanity: per-time value is in a sensible [0,1]-ish range.
-    assert!(per_time >= 0.0);
-}
-
-#[test]
-fn integrated_ipcw_brier_respects_the_horizon_cutoff() {
-    let time = [2.0, 8.0, 10.0, 3.0];
-    let event = [1.0, 1.0, 0.0, 1.0];
-    let grid = [0.0, 2.0, 4.0, 100.0];
-    let col = [0.3, 0.7, 0.6, 0.2];
-    let mut surv = Array2::<f64>::zeros((4, grid.len()));
-    for k in 0..grid.len() {
-        for i in 0..4 {
-            surv[[i, k]] = col[i];
-        }
-    }
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    // Horizon 5 drops the extrapolation point at t=100: integral runs [0,4].
-    let restricted =
-        integrated_ipcw_brier_score(surv.view(), &time, &event, &grid, 5.0, &g).unwrap();
-    let full =
-        integrated_ipcw_brier_score(surv.view(), &time, &event, &grid, f64::INFINITY, &g)
-            .unwrap();
-    // The huge [4,100] tail interval dominates the full integral, so the two
-    // must differ substantially — the horizon guard is doing real work.
-    assert!(
-        (restricted - full).abs() > 1e-3,
-        "horizon cutoff had no effect: restricted={restricted} full={full}"
-    );
-}
-
-#[test]
-fn integrated_ipcw_brier_rejects_malformed_grids() {
-    let time = [2.0, 8.0];
-    let event = [1.0, 0.0];
-    let surv = Array2::<f64>::from_elem((2, 3), 0.5);
-    let g = KaplanMeier::fit_censoring(&time, &event);
-    // Non-increasing grid.
-    let bad = [0.0, 2.0, 1.0];
-    assert!(
-        integrated_ipcw_brier_score(surv.view(), &time, &event, &bad, f64::INFINITY, &g)
-            .is_none()
-    );
-    // Grid width mismatched to the survival matrix.
-    let short = [0.0, 1.0];
-    assert!(
-        integrated_ipcw_brier_score(surv.view(), &time, &event, &short, f64::INFINITY, &g)
-            .is_none()
-    );
-}
-
-/// `S(t) = exp(-rate*t)` sampled on `times`, one identical row per subject.
-fn exponential_survival_result(times: Vec<f64>, rate: f64, rows: usize) -> SurvivalPredictResult {
-    let t = times.len();
-    let mut survival = Array2::<f64>::zeros((rows, t));
-    let mut hazard = Array2::<f64>::zeros((rows, t));
-    let mut cumulative_hazard = Array2::<f64>::zeros((rows, t));
-    for i in 0..rows {
-        for (j, &time) in times.iter().enumerate() {
-            survival[[i, j]] = (-rate * time).exp();
-            hazard[[i, j]] = rate;
-            cumulative_hazard[[i, j]] = rate * time;
-        }
-    }
+/// `S(t) = e^{−rate·t}` on `times`, the same in every row.
+fn exponential_survival(times: Vec<f64>, rate: f64, rows: usize) -> SurvivalPredictResult {
+    let shape = (rows, times.len());
+    let cumulative_hazard = Array2::from_shape_fn(shape, |(_, column)| rate * times[column]);
     SurvivalPredictResult {
         times,
-        hazard,
-        survival,
+        hazard: Array2::from_elem(shape, rate),
+        survival: cumulative_hazard.mapv(|cumulative| (-cumulative).exp()),
         cumulative_hazard,
         linear_predictor: Array1::zeros(rows),
         likelihood_mode: SurvivalLikelihoodMode::MarginalSlope,
@@ -927,104 +517,30 @@ fn exponential_survival_result(times: Vec<f64>, rate: f64, rows: usize) -> Survi
     }
 }
 
+/// The restricted mean survival time of an exponential law is `(1 − e^{−rate·τ})/rate`: up to the
+/// last time of the table, up to a horizon between two of its times, and for several causes over
+/// the survival of all of them together. A table without a span, or with a cell that is no number,
+/// has none.
 #[test]
-fn rmst_over_prediction_horizon_matches_the_exponential_closed_form() {
-    // For S(t) = exp(-rate*t) the restricted mean has a closed form,
-    // RMST(tau) = (1 - exp(-rate*tau)) / rate, so the trapezoid sum is
-    // checked against an exact value rather than against itself.
-    let rate = 0.35_f64;
-    let tau = 4.0_f64;
-    let steps = 4000_usize;
-    let times: Vec<f64> = (1..=steps)
-        .map(|k| tau * (k as f64) / (steps as f64))
-        .collect();
-    let result = exponential_survival_result(times, rate, 3);
+fn a_restricted_mean_is_the_area_under_the_survival_curve() {
+    let (rate, last) = (0.35_f64, 4.0_f64);
+    let steps = 4000;
+    let times: Vec<f64> = (1..=steps).map(|k| last * f64::from(k) / f64::from(steps)).collect();
+    let single = exponential_survival(times.clone(), rate, 3);
+    let whole = single.rmst_over_prediction_horizon().expect("a table with a span");
+    let between = 2.5003;
+    let part = single.restricted_mean_survival_time(between).expect("a horizon in the table");
 
-    let rmst = result
-        .rmst_over_prediction_horizon()
-        .expect("a positive finite grid yields an RMST column");
-    let expected = (1.0 - (-rate * tau).exp()) / rate;
-
-    assert!((rmst.tau - tau).abs() < 1e-12, "tau = {}", rmst.tau);
-    assert_eq!(rmst.values.len(), 3);
-    for value in rmst.values.iter() {
-        // Trapezoid error on a convex curve is O(h^2); h = tau/steps here,
-        // so 1e-6 is several orders above the discretization floor and
-        // still far below any difference that would matter clinically.
-        assert!(
-            (value - expected).abs() < 1e-6,
-            "rmst {value} vs closed form {expected}"
-        );
-    }
-}
-
-#[test]
-fn rmst_over_prediction_horizon_integrates_to_the_last_grid_time() {
-    let times = vec![0.5, 1.0, 2.5, 6.0];
-    let result = exponential_survival_result(times.clone(), 0.2, 2);
-
-    let horizon = result
-        .rmst_over_prediction_horizon()
-        .expect("non-empty grid");
-    let explicit = result
-        .restricted_mean_survival_time(6.0)
-        .expect("explicit tau at the same horizon");
-
-    assert_eq!(horizon.tau, 6.0, "tau is the last grid point");
-    assert_eq!(horizon.values, explicit, "no second integration policy");
-}
-
-#[test]
-fn rmst_over_prediction_horizon_declines_an_empty_or_degenerate_grid() {
-    let empty = exponential_survival_result(Vec::new(), 0.2, 2);
-    assert!(empty.rmst_over_prediction_horizon().is_none(), "empty grid");
-
-    // A grid whose only point is the time origin encloses no area.
-    let origin_only = exponential_survival_result(vec![0.0], 0.2, 2);
-    assert!(
-        origin_only.rmst_over_prediction_horizon().is_none(),
-        "tau = 0 encloses no area"
-    );
-}
-
-#[test]
-fn rmst_over_prediction_horizon_declines_a_non_finite_curve() {
-    let mut result = exponential_survival_result(vec![1.0, 2.0], 0.2, 2);
-    result.survival[[1, 0]] = f64::NAN;
-    assert!(
-        result.rmst_over_prediction_horizon().is_none(),
-        "a NaN anywhere on the integrated span refuses the whole column"
-    );
-}
-
-#[test]
-fn overall_rmst_over_prediction_horizon_reads_the_all_cause_surface() {
-    // Two endpoints, each with constant hazard `rate`, so the all-cause
-    // survival is exp(-2*rate*t) and the closed form applies to it.
-    let rate = 0.25_f64;
-    let tau = 3.0_f64;
-    let steps = 3000_usize;
-    let times: Vec<f64> = (1..=steps)
-        .map(|k| tau * (k as f64) / (steps as f64))
-        .collect();
-    let rows = 2_usize;
-    let t = times.len();
-    let mut overall_survival = Array2::<f64>::zeros((rows, t));
-    for i in 0..rows {
-        for (j, &time) in times.iter().enumerate() {
-            overall_survival[[i, j]] = (-2.0 * rate * time).exp();
-        }
-    }
-    let per_cause = Array2::<f64>::zeros((rows, t));
-    let result = CompetingRisksPredictResult {
-        times,
+    let empty = || vec![Array2::zeros((2, times.len())); 2];
+    let all_causes = CompetingRisksPredictResult {
         endpoint_names: vec!["a".to_string(), "b".to_string()],
-        hazard: vec![per_cause.clone(), per_cause.clone()],
-        survival: vec![per_cause.clone(), per_cause.clone()],
-        cumulative_hazard: vec![per_cause.clone(), per_cause.clone()],
-        cif: vec![per_cause.clone(), per_cause],
-        overall_survival,
-        linear_predictor: vec![Array1::zeros(rows), Array1::zeros(rows)],
+        hazard: empty(),
+        survival: empty(),
+        cumulative_hazard: empty(),
+        cif: empty(),
+        overall_survival: exponential_survival(times.clone(), 2.0 * rate, 2).survival,
+        times,
+        linear_predictor: vec![Array1::zeros(2); 2],
         likelihood_mode: SurvivalLikelihoodMode::MarginalSlope,
         covariance_source: None,
         hazard_se: None,
@@ -1034,19 +550,28 @@ fn overall_rmst_over_prediction_horizon_reads_the_all_cause_surface() {
         overall_survival_se: None,
         eta_se: None,
         bands: None,
-    };
+    }
+    .overall_rmst_over_prediction_horizon()
+    .expect("a table with a span");
+    assert_eq!((whole.tau, all_causes.tau), (last, last));
+    for (values, rows, rate, horizon) in [
+        (whole.values, 3, rate, last),
+        (part, 3, rate, between),
+        (all_causes.values, 2, 2.0 * rate, last),
+    ] {
+        let exact = (1.0 - (-rate * horizon).exp()) / rate;
+        assert_eq!(values.len(), rows);
+        assert!(values.iter().all(|area| (area - exact).abs() < 1e-6), "{values}, exactly {exact}");
+    }
 
-    let rmst = result
-        .overall_rmst_over_prediction_horizon()
-        .expect("all-cause RMST over a positive grid");
-    let expected = (1.0 - (-2.0 * rate * tau).exp()) / (2.0 * rate);
-
-    assert!((rmst.tau - tau).abs() < 1e-12);
-    for value in rmst.values.iter() {
-        assert!(
-            (value - expected).abs() < 1e-6,
-            "all-cause rmst {value} vs closed form {expected}"
-        );
+    let mut broken = exponential_survival(vec![1.0, 2.0], rate, 2);
+    broken.survival[[1, 0]] = f64::NAN;
+    for table in [
+        broken,
+        exponential_survival(Vec::new(), rate, 2),
+        exponential_survival(vec![0.0], rate, 2),
+    ] {
+        assert!(table.rmst_over_prediction_horizon().is_none(), "times {:?}", table.times);
     }
 }
 

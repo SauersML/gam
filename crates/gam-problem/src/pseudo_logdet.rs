@@ -5,8 +5,8 @@ pub enum PseudoLogdetMode {
     /// Keep every eigenpair, regularized smoothly.
     #[default]
     Smooth,
-    /// Leave out the numerical null directions, both from the log-determinant and from its
-    /// derivative traces.
+    /// Leave out the directions without curvature, from the log-determinant, its derivative traces and
+    /// the solves: no penalty reaches them, and the other curvature is flat along them.
     HardPseudo,
     /// Require a positive definite Hessian and regularize nothing. This is what a Laplace
     /// approximation needs at a certified local mode; an indefinite stationary point is refused,

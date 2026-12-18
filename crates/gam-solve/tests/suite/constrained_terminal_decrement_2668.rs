@@ -74,7 +74,6 @@ fn terminal_face_decrement_certifies_a_representable_quadratic_minimum() {
             &mut RoundedQuadratic,
             Coefficients::new(array![0.0, 100_001.0]),
             &options,
-            None,
         )
         .expect("a finite convex quadratic has a constrained minimum");
         assert_eq!(

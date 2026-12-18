@@ -8,9 +8,10 @@ question left in $OUT. While a question is being answered, its answer says "star
 another one. Refs outside refs/heads and refs/tags start no workflow and no clone fetches them. Whoever asked
 deletes the answer once it is read; what nobody fetched goes after two days.
 
-Questions that measure time are the refs refs/ask/timed/NAME. Only the runner started with TIMED=1 takes them, and it takes nothing
+Questions that measure time are the refs refs/ask/timed/NAME. Only a runner started with TIMED=1 takes them, and it takes nothing
 else: what it keeps built is release-dev, optimized and without debug assertions, which shares nothing with the test build. The
 optimized `gam` of the commit is built before the question's own time begins, because a new commit takes up to ten minutes.
+Two such runners can differ in speed, so questions whose names begin with the same word, like fit-before and fit-after, go to the same one.
 
 A question with a file `verdict` also gets its result written on the commit, as a check run of that name: this is how main gets the
 verdict `builds`, for a crash of the compiler that a check can't see because it generates no code.
@@ -87,23 +88,27 @@ def state(name, **facts):
     return folder
 
 
+def word(name): return re.split("[-.]", name)[0]
+
+
 def look():
     """The questions nobody is answering, the next one first: (name, its commit, the answer to replace)."""
     p = mail("fetch", "-q", "--prune", "--no-tags", ORIGIN, f"+{QUESTIONS}/*:{QUESTIONS}/*")
     if p.returncode: print("fetch:", p.stderr.strip(), flush=True); return []
     taken = dict(reversed(l.split("\t")) for l in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines())
-    found, elsewhere = [], set()
+    found, elsewhere, theirs = [], set(), set()
     for line in mail("for-each-ref", "--sort=creatordate", "--format=%(objectname) %(refname)", QUESTIONS).stdout.splitlines():
         oid, ref = line.split(); name = ref[len(QUESTIONS) + 1:]; old = taken.get("refs/ask/answers/" + name, "")
         if old:  # someone is at it, unless that runner has died
             mail("fetch", "-q", "--no-tags", ORIGIN, old)
             try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * (s["minutes"] + BUILD * TIMED) + 600
             except (ValueError, KeyError): alive = False
-            if alive: elsewhere.add(s["sha"]); continue
+            if alive: elsewhere.add(s["sha"]); theirs.add(word(name)); continue
         found.append((name, oid, old))
+    if TIMED: found = [f for f in found if word(f[0]) == at or word(f[0]) not in theirs]
     def turn(question):  # among equals first what is built here, last what another runner is building; else the oldest
         sha = mail("show", question[1] + ":sha").stdout.strip()
-        return mail("show", question[1] + ":order").stdout.strip() or "2", 0 if sha == here else 2 if sha in elsewhere else 1
+        return mail("show", question[1] + ":order").stdout.strip() or "2", TIMED and word(question[0]) != at, 0 if sha == here else 2 if sha in elsewhere else 1
     return sorted(found, key=turn)
 
 
@@ -169,13 +174,13 @@ def processors():
 
 
 def answer(name, oid, old):
-    global here
+    global here, at
     part = lambda f: mail("show", f"{oid}:{f}").stdout
     sha, minutes, asked = part("sha").strip(), min(int(part("minutes") or 15), 15), int(mail("show", "-s", "--format=%ct", oid).stdout)
     facts = {"sha": sha, "minutes": minutes, "waited": int(time.time()) - asked}
     claim = commit(state(name, state="started", **facts), old)
     if mail("push", "-q", f"--force-with-lease=refs/ask/answers/{name}:{old}", ORIGIN, f"{claim}:refs/ask/answers/{name}").returncode: return  # another runner was faster
-    began = time.time(); busy, idle = processors(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
+    at = word(name); began = time.time(); busy, idle = processors(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
     folder = state(name, state="answered", **facts); out = TEMP + "/out"; tmp = TEMP + "/tmp"
     for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d); own(d, AS)
     here = sha
@@ -226,7 +231,7 @@ if "--give-back" in sys.argv:  # this runner was ended in the middle of a questi
         if (s.get("state"), s.get("run")) == ("started", RUN):
             mail("push", "-q", f"--force-with-lease={ref}:{oid}", ORIGIN, ":" + ref); print("given back:", s["name"])
     sys.exit()
-sweep(); last, here, built, build = time.time(), "", "", None
+sweep(); last, here, at, built, build = time.time(), "", "", "", None
 while time.time() - last < IDLE and time.time() - START < LONGEST and shutil.disk_usage(".").free > ROOM:
     waiting = look()
     if waiting:

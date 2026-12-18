@@ -277,7 +277,6 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
     centers: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
     identifiability_transform: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
     directions: &[DuchonPsiDirection],
 ) -> Result<Vec<PenaltyDerivatives>, BasisError> {
     let (duchon, blended) = DuchonKernel::in_search(centers, spec)?;
@@ -285,7 +284,7 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
     let (count, dim) = centers.dim();
     // The kernel columns of the design are rotated, so those of the penalty are too (#1355).
     let z = duchon_frozen_radial_chart(
-        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
+        duchon_side_conditions(centers, spec.nullspace_order)?,
         spec,
         "native penalty",
     )?;
@@ -568,8 +567,7 @@ mod native_penalty_tests {
         ];
         let order = DuchonNullspaceOrder::Linear;
         let poly_cols = polynomial_block_from_order(centers.view(), order).ncols();
-        let mut workspace = BasisWorkspace::default();
-        let z = kernel_constraint_nullspace(centers.view(), order, &mut workspace.cache)
+        let z = duchon_side_conditions(centers.view(), order)
             .expect("kernel constraint nullspace must build");
         let n_kernel = z.ncols();
         let kernel =
@@ -611,8 +609,7 @@ mod native_penalty_tests {
             [0.2, 0.7],
         ];
         let order = DuchonNullspaceOrder::Linear;
-        let mut workspace = BasisWorkspace::default();
-        let z = kernel_constraint_nullspace(centers.view(), order, &mut workspace.cache)
+        let z = duchon_side_conditions(centers.view(), order)
             .expect("kernel constraint nullspace");
         let n_kernel = z.ncols();
         let kernel =

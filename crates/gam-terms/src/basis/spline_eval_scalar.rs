@@ -82,9 +82,11 @@ pub(crate) fn create_ispline_dense(
 
     // The sums `R_j(right) = Σ_{m≥j} B_m(right)`, as `1 − Σ_{m<j} B_m(right)`, so that they are
     // exactly 1 for all columns that end before `right`, and for every column on clamped knots. On
-    // open knots the last `bs_degree` columns have less.
-    let mut right_mass = vec![1.0_f64; num_bspline_basis];
+    // open knots the last `bs_degree` columns have less. A column that only starts at `right`, where
+    // that knot is repeated, has nothing.
+    let mut right_mass = vec![0.0_f64; num_bspline_basis];
     let right_start = bsplines.row(right, &mut local);
+    right_mass[..right_start].fill(1.0);
     let mut below = 0.0_f64;
     for (offset, &b) in local.iter().enumerate() {
         right_mass[right_start + offset] = 1.0 - below;

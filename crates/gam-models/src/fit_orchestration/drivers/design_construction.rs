@@ -430,6 +430,21 @@ fn external_opts_for_design(
     }
 }
 
+/// The surface of a trial point whose length scales gave `design`.
+fn trial_surface<'t>(
+    design: &'t TermCollectionDesign,
+    revision: Option<u64>,
+    context: &'t str,
+) -> gam_solve::estimate::TrialSurface<'t> {
+    gam_solve::estimate::TrialSurface {
+        x: &design.design,
+        s_list: &design.penalties,
+        linear_constraints: design.linear_constraints.as_ref(),
+        revision,
+        context,
+    }
+}
+
 /// Evaluate the joint REML cost, gradient, and Hessian result at a given θ = [ρ, ψ]
 /// for a single-block term collection with spatial hyperparameters.
 ///
@@ -441,25 +456,14 @@ fn evaluate_joint_reml_outer_eval_at_theta(
     evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
     design: &TermCollectionDesign,
     theta: &Array1<f64>,
-    rho_dim: usize,
     hyper_dirs: Vec<gam_solve::estimate::reml::DirectionalHyperParam>,
     warm_start_beta: Option<ArrayView1<'_, f64>>,
     order: gam_solve::rho_optimizer::OuterEvalOrder,
     design_revision: Option<u64>,
 ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
-    evaluator.evaluate_with_order(
-        &design.design,
-        &design.penalties,
-        &design.nullspace_dims,
-        design.linear_constraints.as_ref(),
-        theta,
-        rho_dim,
-        hyper_dirs,
-        warm_start_beta,
-        "evaluate_joint_reml_outer_eval_at_theta",
-        order,
-        design_revision,
-    )
+    let surface =
+        trial_surface(design, design_revision, "evaluate_joint_reml_outer_eval_at_theta");
+    evaluator.evaluate_with_order(surface, theta, hyper_dirs, warm_start_beta, order)
 }
 
 /// The error an incremental κ rebuild reports when the realizer cannot put a
@@ -711,7 +715,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                 &spec_local,
                 centers.view(),
                 identifiability_transform.as_ref(),
-                &mut BasisWorkspace::default(),
             )
             .map_err(EstimationError::from)?
         }
@@ -962,7 +965,6 @@ mod refit_seed_2902_tests {
     };
     use gam_terms::basis::{
         BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-        OneDimensionalBoundary,
     };
     use std::sync::{Arc, Mutex};
 
@@ -1169,7 +1171,6 @@ mod refit_seed_2902_tests {
                         identifiability: BSplineIdentifiability::WeightedSumToZero {
                             weights: None,
                         },
-                        boundary: OneDimensionalBoundary::Open,
                         boundary_conditions: BSplineBoundaryConditions::default(),
                     },
                 },

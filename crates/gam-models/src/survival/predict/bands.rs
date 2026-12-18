@@ -41,7 +41,7 @@ pub(super) fn bivariate_central_interval(
 ) -> Result<(f64, f64), String> {
     let interval = match gam_solve::quadrature::BivariateNormalSupport::of(cov) {
         gam_solve::quadrature::BivariateNormalSupport::Plane => {
-            gam_solve::quadrature::central_response_interval_on_a_monotone_axis::<2, _, String>(
+            gam_solve::quadrature::central_response_interval::<2, _, String>(
                 quadctx,
                 mu,
                 cov,
@@ -55,7 +55,6 @@ pub(super) fn bivariate_central_interval(
                 quadctx,
                 [0.0],
                 [[variance]],
-                0,
                 21,
                 level,
                 |t| g(mu[0] + axis[0] * t[0], mu[1] + axis[1] * t[0]),

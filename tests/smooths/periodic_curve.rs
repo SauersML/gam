@@ -1,7 +1,7 @@
 use crate::common::{dataset, grid, term_spec};
 use gam::terms::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy, MaternBasisSpec,
-    MaternIdentifiability, MaternNu, OneDimensionalBoundary, build_bspline_basis_1d,
+    MaternIdentifiability, MaternNu, build_bspline_basis_1d,
     cyclic_bspline_derivative_penalty_matrix,
 };
 use gam::terms::smooth::{
@@ -46,7 +46,6 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
                 },
                 double_penalty: true,
                 identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
         },
@@ -161,7 +160,6 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
             },
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: Default::default(),
         },
     )

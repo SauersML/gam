@@ -16,13 +16,13 @@
 //! at which an odd derivative could differ from zero.
 
 use super::*;
-use crate::basis::{BasisWorkspace, MaternIdentifiability, MaternNu};
+use crate::basis::{MaternIdentifiability, MaternNu};
 use ndarray::{array, s};
 
 type Numbering = Vec<(usize, PenaltySource)>;
 
 /// A build's active and dropped blocks as `(original_index, source)`.
-fn numbering(build: &LocalSmoothTermBuild) -> (Numbering, Numbering) {
+fn numbering(build: &BasisBuildResult) -> (Numbering, Numbering) {
     let active = build
         .active_penalties
         .iter()
@@ -68,9 +68,7 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
             },
             shape: ShapeConstraint::None.into(),
         };
-        let mut workspace = BasisWorkspace::default();
-        build_single_local_smooth_term(data.view(), &term, &mut workspace)
-            .expect("term-local Matérn build")
+        build_single_local_smooth_term(data.view(), &term).expect("term-local Matérn build")
     };
 
     let (cold_active, cold_dropped) = numbering(&build_at(centers.view(), 1.0));
