@@ -129,7 +129,10 @@ pub(crate) mod channel_rows;
 use channel_rows::ChannelRow;
 
 pub(crate) mod likelihood_rows;
-use likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows, joint_hessian_hooks};
+use likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, JeffreysInformation, LikelihoodRows,
+    jeffreys_information_forms, jeffreys_information_hooks, joint_hessian_hooks,
+};
 
 pub(crate) mod design_motion;
 use design_motion::design_motion_hooks;

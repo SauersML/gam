@@ -522,7 +522,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         x_original
     } else {
         let auto_sparse = x_original
-            .as_dense()
+            .as_dense_ref()
             .and_then(|dense| sparse_from_denseview(dense.view()));
         auto_sparse.unwrap_or(x_original)
     };

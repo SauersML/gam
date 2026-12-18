@@ -64,10 +64,7 @@ pub struct SurvivalMarginalSlopeTermSpec {
     pub slope_template: SurvivalCovariateTermBlockTemplate,
     pub score_warp: Option<DeviationBlockConfig>,
     pub link_dev: Option<DeviationBlockConfig>,
-    /// Policy for the latent score `z`: the normalisation applied first (the
-    /// default `Frozen { mean: 0, sd: 1 }` is an identity that only checks and
-    /// warns), the standard-normal adequacy thresholds, and — through its
-    /// `latent_measure` — whether the AUTOMATIC latent-measure gate runs.
+    /// The law of the latent score the row index is anchored on.
     ///
     /// This family runs the SAME latent-law gate the Bernoulli marginal-slope
     /// runs (gam#2768, gam#2926). Under the default `LatentMeasureSpec::Auto`
@@ -86,13 +83,13 @@ pub struct SurvivalMarginalSlopeTermSpec {
     /// `SurvivalMarginalSlopeFitResult::latent_z_calibrations`, persisted
     /// through `persisted_latent_z_calibrations`, and replayed at predict
     /// against the marginal block of the q-design.
-    pub latent_z_policy: LatentZPolicy,
+    pub latent_measure: LatentMeasureSpec,
     /// A DECLARED finite law of the latent score (gam#2923): nodes and weights
     /// the row index is anchored on as given, in place of anything the
     /// automatic gate would decide. The score is taken as supplied — no
     /// pre-transform is fitted to it, because the law is the caller's
     /// statement about that very score — and the fit persists the law as its
-    /// latent measure. `None` leaves the measure to `latent_z_policy`.
+    /// latent measure. `None` leaves the measure to `latent_measure`.
     pub declared_latent_law: Option<crate::bms::EmpiricalZGrid>,
 }
 

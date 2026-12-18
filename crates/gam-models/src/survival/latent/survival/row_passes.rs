@@ -483,27 +483,6 @@ pub(super) trait LatentRowFamily: Sync {
         })
     }
 
-    /// `H v` without the `p × p` matrix.
-    fn joint_hessian_product(
-        &self,
-        block_states: &[ParameterBlockState],
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        let slices = self.slices_for("Hessian product", &[v])?;
-        let product = self.sum_rows(
-            block_states,
-            || Array1::<f64>::zeros(slices.total),
-            |at, weight, product| {
-                let (_, _, information) = self.row_channels(at)?;
-                let moved = information.dot(&self.row_primary_direction_from_flat(at.row_idx, &slices, v));
-                self.add_pullback_primary_gradient(product, at.row_idx, &slices, &moved, weight)
-            },
-            |product, chunk| *product += &chunk,
-        )?;
-        require_finite_likelihood_vector(&product, "Hessian product")?;
-        Ok(product)
-    }
-
     /// `D_β H[d]`.
     fn exact_newton_joint_hessian_directional_derivative_dense(
         &self,

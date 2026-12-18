@@ -45,7 +45,7 @@ fn bench_spatial_basis_construction(c: &mut Criterion) {
             nullspace_order: DuchonNullspaceOrder::Linear,
             identifiability: Default::default(),
             aniso_log_scales: Some(vec![0.15, -0.05, 0.0]),
-            operator_penalties: DuchonOperatorPenaltySpec::default(),
+            operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
             periodic: None,
             boundary: OneDimensionalBoundary::Open,
         };

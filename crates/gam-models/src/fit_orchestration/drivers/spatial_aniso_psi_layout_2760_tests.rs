@@ -45,14 +45,13 @@ mod spatial_aniso_psi_layout_2760_tests {
                         center_strategy: CenterStrategy::FarthestPoint { num_centers: 24 },
                         periodic: None,
                         length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
-                        // The smallest power whose kernel has the first derivatives that the
-                        // default penalties need: 2·(2 + power) > AXES + 1.
+                        // The smallest power whose kernel has a value: 2·(2 + power) > AXES.
                         power: 2.0,
                         nullspace_order: DuchonNullspaceOrder::Linear,
                         identifiability: SpatialIdentifiability::default(),
                         // The `--scale-dimensions` request: one log-scale per axis.
                         aniso_log_scales: Some(vec![0.0; AXES]),
-                        operator_penalties: DuchonOperatorPenaltySpec::default(),
+                        operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                         boundary: OneDimensionalBoundary::Open,
                     },
                     input_scale: None,

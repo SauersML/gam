@@ -662,7 +662,8 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             Some((name, (by_col, ColumnKindTag::Categorical))) => {
                 self.push_curve_per_level(label, name, by_col, &basis, &shape);
             }
-            Some((_, (by_col, kind))) => {
+            Some((name, (by_col, kind))) => {
+                self.refuse_numbers_of_a_group(label, name)?;
                 // In `f(x)·z` a constant `f` is a slope of `z` and not the intercept, so it stays
                 // in the smooth. A binary `z` is a factor, as in `s(x, by=g) + g`.
                 if kind == ColumnKindTag::Continuous && default_centring {
@@ -745,6 +746,25 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             })
     }
 
+    /// Refuses `term`, which would multiply by the numbers in `name`, if the formula also has an
+    /// effect for each of them: whoever writes `group(year)` may mean a curve per year by
+    /// `s(x, by=year)`, and a curve times the year is another model.
+    fn refuse_numbers_of_a_group(&self, term: &str, name: &str) -> Result<(), TermBuilderError> {
+        let written = self.terms.iter().find_map(|other| match other {
+            ParsedTerm::RandomEffect { name: group, lenient_unseen } if group == name => {
+                Some(if *lenient_unseen { "group" } else { "factor" })
+            }
+            _ => None,
+        });
+        let Some(wrapper) = written else { return Ok(()) };
+        Err(TermBuilderError::incompatible_config(format!(
+            "`{name}` is a column of numbers here, so `{term}` would multiply by them, while \
+             {wrapper}({name}) has an effect for each. If `{term}` should have one for each as \
+             well, add a column with the levels of `{name}` as text and use it in both terms. If \
+             it should multiply, use that column in {wrapper}() only"
+        )))
+    }
+
     /// Adds an interaction with a factor once, however many terms ask for it. Its effects are
     /// draws if one of them says so.
     fn push_interaction(&mut self, term: RandomEffectTermSpec) {
@@ -793,7 +813,10 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             let (col, kind) = self.column(var)?;
             let cols = match kind {
                 ColumnKindTag::Categorical => &mut factor_cols,
-                _ => &mut numeric_cols,
+                _ => {
+                    self.refuse_numbers_of_a_group(&label, var)?;
+                    &mut numeric_cols
+                }
             };
             cols.push(col);
         }
@@ -1401,13 +1424,14 @@ pub(crate) fn duchon_center_strategy(
     }
 }
 
-pub(crate) fn col_minmax(col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
+/// The least and the greatest value of the covariate `name`.
+pub(crate) fn col_minmax(name: &str, col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
     let min = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
     let max = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
     if !min.is_finite() || !max.is_finite() {
-        return Err(TermBuilderError::degenerate_data(
-            "non-finite data encountered while inferring knot range",
-        )
+        return Err(TermBuilderError::degenerate_data(format!(
+            "`{name}` has missing or infinite values, so a smooth of it has no range"
+        ))
         .to_string());
     }
     // A covariate with no spread supports no smooth: the basis builders refuse a
@@ -1415,9 +1439,10 @@ pub(crate) fn col_minmax(col: ArrayView1<'_, f64>) -> Result<(f64, f64), String>
     // whose every row sits at one end of its own basis. Any real spread, however
     // small in absolute units, is the covariate's range.
     if max == min {
-        return Err(TermBuilderError::degenerate_data(
-            "a smooth needs a covariate with spread, but this column is constant",
-        )
+        return Err(TermBuilderError::degenerate_data(format!(
+            "`{name}` is constant, and a smooth needs a covariate that varies; take it out of the \
+             term or check the data"
+        ))
         .to_string());
     }
     Ok((min, max))
@@ -1848,12 +1873,16 @@ pub(crate) fn validate_known_options(
         return Ok(());
     };
     let typed = key.to_ascii_lowercase();
-    // One name in the other, or three letters in common at the start.
+    // One name in the other, or three letters in common at the start. A single letter is in
+    // half of all names and hints at none.
+    fn within(part: &str, whole: &str) -> bool {
+        part.len() > 1 && whole.contains(part)
+    }
     let near: Vec<String> = known
         .iter()
         .filter(|name| {
             let common = typed.bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count();
-            common >= 3 || name.len() > 1 && (name.contains(&typed) || typed.contains(**name))
+            common >= 3 || within(&typed, name) || within(name, &typed)
         })
         .map(|name| format!("`{name}`"))
         .collect();

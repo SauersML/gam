@@ -7,13 +7,16 @@ use faer::Side;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::DesignMatrix;
+use gam_math::special::{logistic, softplus};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_predict::{
     BandRequest, InferenceCovarianceMode, PosteriorPrediction, RowTerms, predict_gam_posterior,
 };
-use gam_problem::EstimationError;
+use gam_problem::{EstimationError, InverseLink, StandardLink};
+use gam_solve::estimate::reml::JeffreysHalfLogDet;
 use gam_solve::model_types::PosteriorCenter;
-use ndarray::{Array1, Array2, Axis};
+use gam_test_support::rng::TestRng;
+use ndarray::{Array1, Array2, Axis, s};
 
 /// Evenly spaced rows with a response of one at `events` and zero elsewhere.
 fn data(rows: usize, events: &[usize]) -> EncodedDataset {
@@ -30,13 +33,22 @@ fn data(rows: usize, events: &[usize]) -> EncodedDataset {
 
 /// A smooth, or why the fit itself was refused.
 fn fitted(family: &str, rows: usize, events: &[usize]) -> Result<StandardFitResult, String> {
+    fitted_as("y ~ s(x)", family, rows, events)
+}
+
+fn fitted_as(
+    formula: &str,
+    family: &str,
+    rows: usize,
+    events: &[usize],
+) -> Result<StandardFitResult, String> {
     let config = FitConfig {
         family: Some(family.to_string()),
         ..FitConfig::default()
     };
-    match fit_from_formula("y ~ s(x)", &data(rows, events), &config) {
+    match fit_from_formula(formula, &data(rows, events), &config) {
         Ok(FitResult::Standard(fit)) => Ok(fit),
-        Ok(_) => panic!("a {family} smooth is a standard fit"),
+        Ok(_) => panic!("`{formula}` is a standard fit"),
         Err(error) => Err(format!("{family}, {rows} rows, events at {events:?}: {error}")),
     }
 }
@@ -183,6 +195,73 @@ fn a_row_that_is_hardly_known_does_not_touch_the_others() {
                 assert!(error <= 1e-9 * wanted[row].abs(), "{family}, row {row}: {error:e}");
             }
         }
+    }
+}
+
+/// The mean of every row of a yes/no fit with the Jeffreys prior, by weighted draws from a wide law
+/// about the normal the fit found, and how many draws the weights are worth.
+fn averaged_by_draws(model: &StandardFitResult, y: &Array1<f64>) -> (Array1<f64>, f64) {
+    const DRAWS: usize = 40_000;
+    const FREEDOM: usize = 6;
+    let (fit, x) = (&model.fit, model.design.design.to_dense());
+    let link = InverseLink::Standard(StandardLink::Logit);
+    let prior = JeffreysHalfLogDet::new(&link, &x).expect("the prior");
+    let mut penalty = Array2::<f64>::zeros((x.ncols(), x.ncols()));
+    for (block, &strength) in model.design.penalties.iter().zip(&fit.lambdas) {
+        let columns = block.col_range.clone();
+        penalty.slice_mut(s![columns.clone(), columns]).scaled_add(strength, &block.local);
+    }
+    let root = fit.nearest_normal().and_then(|nearest| nearest.conditional.clone());
+    let root = root.expect("another covariance than the mode's");
+    let center = &fit.beta + fit.posterior_shift().expect("a centre").expect("beside the mode");
+    let mut rng = TestRng::new(4656);
+    let mut draws = Vec::with_capacity(DRAWS);
+    for _ in 0..DRAWS {
+        let mut normal = Array1::from_shape_fn(root.ncols(), |_| rng.normal());
+        let chi: f64 = (0..FREEDOM).map(|_| rng.normal().powi(2)).sum();
+        normal *= (FREEDOM as f64 / chi).sqrt();
+        let beta = &center + &root.dot(&normal);
+        let eta = x.dot(&beta);
+        let likelihood = eta.iter().zip(y).map(|(eta, y)| y * eta - softplus(*eta)).sum::<f64>();
+        let target =
+            likelihood + prior.at(&eta).expect("its density") - 0.5 * beta.dot(&penalty.dot(&beta));
+        let power = 0.5 * (FREEDOM + root.ncols()) as f64;
+        let drawn = -power * (normal.dot(&normal) / FREEDOM as f64).ln_1p();
+        draws.push((target - drawn, eta.mapv(logistic)));
+    }
+    let highest = draws.iter().fold(f64::NEG_INFINITY, |highest, draw| highest.max(draw.0));
+    let (mut mean, mut mass, mut squares) = (Array1::<f64>::zeros(y.len()), 0.0, 0.0);
+    for (log_weight, means) in &draws {
+        let weight = (log_weight - highest).exp();
+        mean.scaled_add(weight, means);
+        mass += weight;
+        squares += weight * weight;
+    }
+    (mean / mass, mass * mass / squares)
+}
+
+/// Events that a straight line separates leave a fit to its Jeffreys prior. Averaged over the normal at
+/// the mode, 12 events came to 17.8 (#4656).
+#[test]
+fn a_separated_fit_averages_over_its_own_posterior() {
+    for (formula, rows, count) in [("y ~ x", 40, 4), ("y ~ s(x)", 300, 12), ("y ~ s(x)", 100, 30)] {
+        let events: Vec<usize> = (rows - count..rows).collect();
+        let model = fitted_as(formula, "binomial", rows, &events).expect("a fit");
+        assert!(model.fit.artifacts.firth_bias_reduction, "{formula}: the fit has no Jeffreys prior");
+        let y = Array1::from_shape_fn(rows, |row| f64::from(events.contains(&row)));
+        let found = predicted(&model).expect("a mean");
+        let (exact, worth) = averaged_by_draws(&model, &y);
+        let error = (&found.mean - &exact).fold(0.0_f64, |most, error| most.max(error.abs()));
+        eprintln!(
+            "[separated] {formula}, {count} of {rows}: exact {:.3}, averaged {:.3}, plug-in {:.3}, \
+             largest error {error:.4}, {worth:.0} draws",
+            exact.sum(),
+            found.mean.sum(),
+            found.mean_plugin.sum()
+        );
+        assert!(worth > 4_000.0, "{formula}: the draws are worth {worth}");
+        let off = (found.mean.sum() - exact.sum()).abs() / count as f64;
+        assert!(off < 0.05 && error < 0.03, "{formula}: off by {off} an event and {error} in a row");
     }
 }
 

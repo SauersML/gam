@@ -7,8 +7,8 @@ autobins = false
 description = "Generalized penalized likelihood engine"
 license = "AGPL-3.0-or-later"
 # Limit the published `.crate` to source + bench harnesses + license + readme.
-# Without this, `bench/large_scale/` (>1 GB of benchmark data) is bundled
-# into the package and crates.io rejects the upload at the 10 MiB limit.
+# Without this, the benchmarks' data and results are bundled into the
+# package and crates.io rejects the upload at the 10 MiB limit.
 # Patterns are gitignore-style; leading `/` anchors to crate root.
 # `src/lib.rs` embeds `docs/rust-library-surface.md` as the crate documentation
 # (`include_str!`), so the package must carry it or the library does not build.
@@ -39,8 +39,10 @@ resolver = "3"
 # Every crate inherits these with `[lints] workspace = true`. The clippy ones are
 # read by the `cargo clippy` of the compile gate; the group is off, so a lint is
 # on because it is listed here. Paths they forbid are in clippy.toml.
+# A leftover import stops no build, or it would hide the errors in every crate behind
+# it; the gate refuses all warnings on its own (CARGO_BUILD_WARNINGS=deny).
 [workspace.lints.rust]
-warnings = "deny"
+warnings = "warn"
 
 [workspace.lints.clippy]
 all = { level = "allow", priority = -1 }

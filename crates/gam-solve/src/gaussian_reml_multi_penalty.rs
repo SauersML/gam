@@ -383,7 +383,7 @@ impl GaussianRemlMultiPenaltyProblem {
             );
         }
         let unit = vec![1.0; penalties.len()];
-        let pseudo = PenaltyPseudologdet::from_components(penalties, &unit, 0.0)
+        let pseudo = PenaltyPseudologdet::from_components(penalties, &unit)
             .map_err(EstimationError::InvalidInput)?;
         if pseudo.rank() != partition.rank {
             crate::bail_invalid_estim!(
@@ -694,7 +694,7 @@ impl GaussianRemlMultiPenaltyProblem {
             Array1::from_iter(moved.iter().map(|block| frobenius_norm(block.view()).powi(2)));
 
         let lambdas = factor.lambdas.to_vec();
-        let pseudo = PenaltyPseudologdet::from_components(&self.penalties, &lambdas, 0.0)
+        let pseudo = PenaltyPseudologdet::from_components(&self.penalties, &lambdas)
             .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
         if pseudo.rank() != p - self.nullity {
             return Err(EstimationError::TrialPointRefused {

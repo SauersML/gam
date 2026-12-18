@@ -1,132 +1,46 @@
 //! Shared kernels and outer-evaluation infrastructure for the
 //! marginal-slope family of GAMs (BMS, survival, latent survival).
 
-use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
-use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
-use gam_math::nested_dual::JetField;
+use crate::custom_family::CustomFamilyBlockPsiDerivative;
+use crate::survival::lognormal_kernel::probit_frailty_scale_components;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
 pub fn probit_frailty_scale(gaussian_frailty_sd: Option<f64>) -> f64 {
-    let sigma = gaussian_frailty_sd.unwrap_or(0.0);
-    if sigma <= 0.0 {
-        1.0
-    } else {
-        crate::survival::lognormal_kernel::ProbitFrailtyScaleJet::from_log_sigma(sigma.ln()).s
-    }
+    probit_frailty_scale_components(gaussian_frailty_sd.unwrap_or(0.0)).0
 }
 
-/// One auxiliary-parameter channel's objective, full primary gradient, and
-/// symmetric primary Hessian.
-pub(crate) struct DirectionalPrimaryTerms {
-    pub(crate) objective: f64,
-    pub(crate) grad: Array1<f64>,
-    pub(crate) hess: Array2<f64>,
-}
-
-fn order2_primary_terms<const K: usize>(channel: Order2<K>) -> DirectionalPrimaryTerms {
-    let gradient = channel.g();
-    let hessian = channel.h();
-    DirectionalPrimaryTerms {
-        objective: channel.value(),
-        grad: Array1::from_vec(gradient.to_vec()),
-        hess: Array2::from_shape_fn((K, K), |(row, column)| hessian[row][column]),
-    }
-}
-
-/// Differentiate a generic order-two primary program once with respect to one
-/// auxiliary scalar parameter.
+/// The first or the second derivative of a row in the log frailty scale `log σ`.
 ///
-/// The primary variables carry their ordinary value/gradient/Hessian seeds in
-/// the [`OneSeed::base`] channel while `parameter` carries only the auxiliary
-/// derivative in [`OneSeed::eps`]. The resulting epsilon `Order2` therefore is
-/// the auxiliary derivative of the objective, its complete primary gradient,
-/// and its complete primary Hessian. This replaces the old
-/// `1 + K + K(K+1)/2` separate bitmask-jet evaluations with one evaluation of
-/// the same row expression.
-pub(crate) fn first_parameter_order2_terms<const K: usize, Eval>(
-    primaries: [f64; K],
-    parameter: f64,
-    parameter_first: f64,
-    eval: Eval,
-) -> Result<DirectionalPrimaryTerms, String>
-where
-    Eval: FnOnce(&[OneSeed<K>; K], &OneSeed<K>) -> Result<OneSeed<K>, String>,
-{
-    let zero = <Order2<K> as JetScalar<K>>::constant(0.0);
-    let variables = std::array::from_fn(|axis| OneSeed {
-        base: <Order2<K> as JetScalar<K>>::variable(primaries[axis], axis),
-        eps: zero,
-    });
-    let parameter_jet = OneSeed {
-        base: <Order2<K> as JetScalar<K>>::constant(parameter),
-        eps: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-    };
-    eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps))
+/// The frailty enters a marginal-slope row only as `s·g` on its slopes, so in `t = log s` the row is
+/// `ℓ(q, eᵗg)` and `∂_t` is the scaling `E = Σ g·∂_g` over them. A derivative taken `m` times in a
+/// slope carries `e^{mt}` as well: there `∂_t = m + E` and `∂_t² = m² + 2m·E + E²`. On any `f`,
+/// `E²f = g·∇f + gᵀ∇²f·g`.
+pub(crate) struct LogFrailtyDerivative {
+    by_t: f64,
+    by_tt: f64,
 }
 
-/// Differentiate a generic order-two primary program once to second order in
-/// one auxiliary scalar parameter.
-///
-/// Both nilpotent directions represent the same external coordinate. Seeding
-/// `eps_del` with the parameter's own second derivative supplies the complete
-/// chain rule, and the output `eps_del` channel contains the second auxiliary
-/// derivative of `(objective, primary gradient, primary Hessian)`.
-pub(crate) fn second_parameter_order2_terms<const K: usize, Eval>(
-    primaries: [f64; K],
-    parameter: f64,
-    parameter_first: f64,
-    parameter_second: f64,
-    eval: Eval,
-) -> Result<DirectionalPrimaryTerms, String>
-where
-    Eval: FnOnce(&[TwoSeed<K>; K], &TwoSeed<K>) -> Result<TwoSeed<K>, String>,
-{
-    let zero = <Order2<K> as JetScalar<K>>::constant(0.0);
-    let variables = std::array::from_fn(|axis| TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::variable(primaries[axis], axis),
-        eps: zero,
-        del: zero,
-        eps_del: zero,
-    });
-    let parameter_jet = TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::constant(parameter),
-        eps: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-        del: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-        eps_del: <Order2<K> as JetScalar<K>>::constant(parameter_second),
-    };
-    eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps_del))
-}
+impl LogFrailtyDerivative {
+    pub(crate) fn new(gaussian_frailty_sd: Option<f64>, second: bool) -> Result<Self, String> {
+        let sigma = gaussian_frailty_sd
+            .ok_or("a marginal-slope derivative in log sigma needs a Gaussian-shift frailty")?;
+        let (scale, share) = probit_frailty_scale_components(sigma);
+        // `d log s = −α·d log σ`, and `dα = 2α·s²·d log σ`.
+        let bend = -2.0 * share * scale * scale;
+        Ok(if second {
+            Self { by_t: bend, by_tt: share * share }
+        } else {
+            Self { by_t: -share, by_tt: 0.0 }
+        })
+    }
 
-/// Differentiate an order-two primary program once in an auxiliary parameter
-/// and once along a primary-space direction, in one [`TwoSeed`] evaluation.
-/// The mixed `eps_del` `Order2` supplies the directional derivative of the
-/// auxiliary objective/gradient/Hessian without rebuilding the row program for
-/// every unit primary axis.
-pub(crate) fn first_parameter_directional_order2_terms<const K: usize, Eval>(
-    primaries: [f64; K],
-    direction: &[f64; K],
-    parameter: f64,
-    parameter_first: f64,
-    eval: Eval,
-) -> Result<DirectionalPrimaryTerms, String>
-where
-    Eval: FnOnce(&[TwoSeed<K>; K], &TwoSeed<K>) -> Result<TwoSeed<K>, String>,
-{
-    let zero = <Order2<K> as JetScalar<K>>::constant(0.0);
-    let variables = std::array::from_fn(|axis| TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::variable(primaries[axis], axis),
-        eps: zero,
-        del: <Order2<K> as JetScalar<K>>::constant(direction[axis]),
-        eps_del: zero,
-    });
-    let parameter_jet = TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::constant(parameter),
-        eps: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-        del: zero,
-        eps_del: zero,
-    };
-    eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps_del))
+    /// Of a derivative `f` of the row, taken `slopes` times in a slope, from `once = g·∇f` and
+    /// `twice = gᵀ∇²f·g`, which only a second derivative reads.
+    pub(crate) fn of(&self, slopes: usize, f: f64, once: f64, twice: f64) -> f64 {
+        let m = slopes as f64;
+        self.by_t * (m * f + once) + self.by_tt * (m * (m * f + 2.0 * once) + once + twice)
+    }
 }
 
 pub(crate) fn psi_derivative_location(
@@ -141,20 +55,6 @@ pub(crate) fn psi_derivative_location(
         cursor += block.len();
     }
     None
-}
-
-/// Predicate used by every marginal-slope family's persistent-warm-start
-/// fingerprint guard: the caller's parameter blocks must each have row count
-/// matching the family's `n`, and the list must be non-empty.
-#[inline]
-pub(crate) fn parameter_block_specs_match_rows(
-    specs: &[ParameterBlockSpec],
-    expected_n: usize,
-) -> bool {
-    !specs.is_empty()
-        && specs
-            .iter()
-            .all(|spec| spec.design.nrows() == expected_n && spec.offset.len() == expected_n)
 }
 
 /// Shared monotonicity line-search safeguard for linear inequality constraints

@@ -11,6 +11,7 @@ use crate::PyObject;
 use crate::response_geometry::PyResponseGeometryModel;
 use crate::table::PyEncodedTable;
 use gam::event_history::EVENT_HISTORY_MODEL_KIND;
+use gam::families::fit_orchestration::schema_factor_columns;
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label,
     saved_model_summary,
@@ -29,6 +30,7 @@ use numpy::PyArray2;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyType};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
@@ -159,6 +161,15 @@ impl PyFittedModel {
     #[getter]
     fn training_headers(&self) -> Option<Vec<String>> {
         self.model.training_headers.clone()
+    }
+
+    /// The factors that new rows may hold as numbers.
+    #[getter]
+    fn factor_columns(&self) -> PyResult<BTreeSet<String>> {
+        let schema = self.model.require_data_schema().map_err(|error| {
+            py_value_error(error.to_string())
+        })?;
+        Ok(schema_factor_columns(schema))
     }
 
     #[getter]

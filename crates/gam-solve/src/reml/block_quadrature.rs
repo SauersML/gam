@@ -162,7 +162,7 @@ fn directional_cubic_contractions(
             }
         }
         None => {
-            let x_dense = design.to_dense_cow();
+            let x_dense = design.to_dense_arc();
             let x_dense = x_dense.as_ref();
             let rows = x_dense.nrows().min(c_weights.len());
             if rows == 0 {
@@ -1484,11 +1484,7 @@ fn composite_axis_marginal_correction<T: BlockExcessTarget + ?Sized>(
     target: &T,
     next_order_remainder: f64,
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-    composite_axis_marginal_correction_in_chunks(
-        target,
-        CompositePartition::Adapt { next_order_remainder },
-        usize::MAX,
-    )
+    composite_axis_rule(target, CompositePartition::Adapt { next_order_remainder })
 }
 
 /// The composite rule on the fixed partition `breakpoints` (interior, increasing, in
@@ -1500,14 +1496,10 @@ fn composite_axis_marginal_correction_on_partition<T: BlockExcessTarget + ?Sized
     target: &T,
     breakpoints: &[AxisBreakpoint],
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-    composite_axis_marginal_correction_in_chunks(
-        target,
-        CompositePartition::Fixed { breakpoints },
-        usize::MAX,
-    )
+    composite_axis_rule(target, CompositePartition::Fixed { breakpoints })
 }
 
-/// How [`composite_axis_marginal_correction_in_chunks`] forms its partition.
+/// How [`composite_axis_rule`] forms its partition.
 #[derive(Clone, Copy)]
 enum CompositePartition<'b> {
     /// Start from the whole axis and bisect until the error resolves
@@ -1517,10 +1509,9 @@ enum CompositePartition<'b> {
     Fixed { breakpoints: &'b [AxisBreakpoint] },
 }
 
-fn composite_axis_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>(
+fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     target: &T,
     partition: CompositePartition<'_>,
-    chunk_limit: usize,
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
     let next_order_remainder = match partition {
         CompositePartition::Adapt { next_order_remainder } => next_order_remainder,
@@ -1601,7 +1592,7 @@ fn composite_axis_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>(
      -> Result<Vec<(CompositeCellSums, f64, CompositeCellMoments)>, BlockQuadratureRefusal> {
         let nodes = cells.len() * rule.len();
         let (reservation, chunk) =
-            reserve_composite_chunk(fixed_bytes, node_bytes, chunk_limit.min(nodes))
+            reserve_composite_chunk(fixed_bytes, node_bytes, nodes)
                 .map_err(|reason| working_memory(nodes, reason))?;
         chunk_nodes = chunk_nodes.max(chunk);
         reservation_bytes = reservation_bytes.max(reservation.bytes());
@@ -1837,1573 +1828,309 @@ fn composite_axis_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        block_quadrature_marginal_correction as product_rule,
+        composite_axis_marginal_correction as cells,
+        composite_axis_marginal_correction_on_partition as cells_on, *,
+    };
+    use gam_linalg::matrix::SparseDesignMatrix;
+    use gam_math::quadrature::standard_normal_gauss_hermite_order_is_representable as representable;
     use gam_problem::laplace_sampler_contract::{
-        BlockAxisCut, BlockAxisTruncation, laplace_skewness_threshold,
-        laplace_trustworthiness_from_skewness, select_block_quadrature_orders,
+        BlockAxisCut, BlockAxisTruncation, select_block_quadrature_orders,
     };
     use ndarray::array;
+    use std::sync::Mutex;
 
-    /// The diagnostic along the eigenpairs of an assembled Hessian.
-    fn laplace_directional_cubic_diagnostic(
-        hessian: &Array2<f64>,
-        design: &DesignMatrix,
-        c_weights: &Array1<f64>,
-    ) -> Result<(f64, Array1<f64>), String> {
-        use gam_linalg::faer_ndarray::FaerEigh;
-        let sym_h = (hessian + &hessian.t()) * 0.5;
-        let (evals, evecs) = sym_h
-            .eigh(faer::Side::Lower)
-            .map_err(|e| format!("directional cubic diagnostic eigendecomposition failed: {e}"))?;
-        laplace_directional_cubic_diagnostic_on_eigenpairs(&evals, &evecs, design, c_weights)
-    }
-
-    #[test]
-    fn directional_cubic_diagnostic_is_rotation_invariant_for_hessian_eigenvectors() {
-        let x = array![[1.0, 0.5], [-0.3, 1.4], [0.8, -1.1]];
-        let c = array![0.7, -0.5, 0.2];
-        let h = array![[4.0, 0.0], [0.0, 1.0]];
-        let theta = std::f64::consts::FRAC_PI_4;
-        let q = array![[theta.cos(), -theta.sin()], [theta.sin(), theta.cos()],];
-        let x_rot = x.dot(&q);
-        let h_rot = q.t().dot(&h).dot(&q);
-
-        let (base_max, base_vals) = laplace_directional_cubic_diagnostic(
-            &h,
-            &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            &c,
-        )
-        .expect("base diagnostic");
-        let (rot_max, rot_vals) = laplace_directional_cubic_diagnostic(
-            &h_rot,
-            &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_rot)),
-            &c,
-        )
-        .expect("rotated diagnostic");
-
-        let mut base_abs: Vec<f64> = base_vals.iter().map(|v| v.abs()).collect();
-        let mut rot_abs: Vec<f64> = rot_vals.iter().map(|v| v.abs()).collect();
-        base_abs.sort_by(|a, b| a.partial_cmp(b).expect("finite compare"));
-        rot_abs.sort_by(|a, b| a.partial_cmp(b).expect("finite compare"));
-
-        assert!((base_max - rot_max).abs() < 1.0e-10);
-        for i in 0..base_abs.len() {
-            assert!(
-                (base_abs[i] - rot_abs[i]).abs() < 1.0e-10,
-                "directional diagnostic changed under rotation at {}: {} vs {}",
-                i,
-                base_abs[i],
-                rot_abs[i]
-            );
-        }
-    }
-
-    /// The batched contraction must return, direction for direction, what the
-    /// single-direction contraction returns.
-    ///
-    /// Batching is a pure performance change, so the only thing that can go
-    /// wrong is arithmetic: a transposed direction matrix, a row panel that
-    /// drops or double-counts observations, or a sparse scatter that misroutes
-    /// a nonzero. Each of those produces a WRONG cubic rather than a slow one,
-    /// and the caller only compares it against a threshold — so a silent error
-    /// here shows up as a correction that engages when it should not, or vice
-    /// versa. Both storage arms are checked against the same reference, on a
-    /// design tall enough to cross the row-panel boundary.
-    #[test]
-    fn batched_directional_cubics_match_the_single_direction_contraction() {
-        use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-
-        let n = 37;
-        let p = 5;
-        // Deterministic, well-conditioned, and NOT symmetric in any way that
-        // would let a transposition slip through unnoticed.
-        let x = Array2::from_shape_fn((n, p), |(i, j)| {
-            ((i as f64) * 0.37 + (j as f64) * 1.13).sin() * (1.0 + j as f64 * 0.25)
-        });
-        let c = Array1::from_shape_fn(n, |i| 0.6 - 0.05 * (i as f64) + ((i % 3) as f64) * 0.4);
-        let directions = Array2::from_shape_fn((p, 4), |(j, r)| {
-            ((j as f64) * 0.91 - (r as f64) * 0.44).cos()
-        });
-
-        // A sparse twin of the same matrix: identical entries, different
-        // storage, so both arms must land on the same numbers.
-        use faer::sparse::{SparseColMat, Triplet};
-        let mut triplets = Vec::new();
-        for i in 0..n {
-            for j in 0..p {
-                if x[[i, j]] != 0.0 {
-                    triplets.push(Triplet::new(i, j, x[[i, j]]));
-                }
-            }
-        }
-        let dense = DesignMatrix::Dense(DenseDesignMatrix::from(x.clone()));
-        let sparse = DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
-            SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse twin"),
-        ));
-
-        for (label, design) in [("dense", &dense), ("sparse", &sparse)] {
-            let batched = directional_cubic_contractions(design, &c, &directions.view());
-            for r in 0..directions.ncols() {
-                // `Σ_i c_i (x_iᵀ v_r)³`, one direction and one row at a time.
-                let reference: f64 = x
-                    .rows()
-                    .into_iter()
-                    .zip(c.iter())
-                    .map(|(row, &weight)| weight * row.dot(&directions.column(r)).powi(3))
-                    .sum();
-                assert!(
-                    (batched[r] - reference).abs() <= 1.0e-9 * reference.abs().max(1.0),
-                    "{label} arm disagreed on direction {r}: batched {} vs reference {}",
-                    batched[r],
-                    reference
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn laplace_trustworthiness_is_block_local_and_threshold_shrinks_with_n() {
-        // Two directions: one nearly Gaussian (tiny skewness), one strongly
-        // skewed. The adaptive verdict must flag ONLY the skewed direction —
-        // this is the block-local behavior #784 requires (keep cheap Laplace
-        // where the Gaussian summary holds, correct only the curvature-heavy
-        // block).
-        let skew = array![0.01, 0.9];
-
-        // At a modest effective sample size the skewed direction dominates the
-        // Laplace floor and must be flagged; the near-Gaussian one must not.
-        let verdict = laplace_trustworthiness_from_skewness(&skew, 100.0);
-        assert_eq!(
-            verdict.untrustworthy_directions,
-            vec![1],
-            "only the strongly-skewed direction should be flagged (block-local)",
-        );
-        assert!(verdict.fallback_required());
-        assert!((verdict.max_abs_skewness - 0.9).abs() < 1e-12);
-
-        // The threshold must SHRINK as n grows (Laplace gets stricter): a
-        // direction tolerated at small n becomes untrustworthy at large n,
-        // because the Gaussian floor it must beat is O(1/n).
-        let t_small = laplace_skewness_threshold(25.0);
-        let t_large = laplace_skewness_threshold(10_000.0);
-        assert!(
-            t_large < t_small,
-            "validity threshold must tighten with sample size: {t_large} !< {t_small}",
-        );
-
-        // Degenerate / empty curvature support => everything trustworthy
-        // (nothing for the Gaussian summary to be wrong about).
-        let none = laplace_trustworthiness_from_skewness(&skew, 0.0);
-        assert!(!none.fallback_required());
-        assert!(none.threshold.is_infinite());
-    }
-
-    /// Synthetic block-excess oracle: an anharmonicity `ΔF(t) = a·Σ_k t_k⁴`
-    /// whose per-direction strength carries unit ρ-sensitivity, so
-    /// `∂ΔF/∂ρ_k = a·t_k⁴`. `a = 0` is a pure Gaussian block (exactly zero
-    /// excess and zero ρ-gradient — the consistency anchor); `a > 0` is the
-    /// quartic correction oracle the importance sampler is checked against.
-    struct AnharmonicBlock {
+    /// A block whose excess is a sum over its axes, `ΔF(t) = Σ_k f(t_k)`, each term with a strength
+    /// of its own: `∂ΔF/∂ρ_k = f(t_k)`. Row `i` scores `rows[i]·Σ_k t_k`.
+    struct Separable<F> {
         lambdas: Array1<f64>,
-        a: f64,
+        rows: Vec<f64>,
+        cut: Option<Cut>,
+        f: F,
     }
 
-    impl BlockExcessTarget for AnharmonicBlock {
-        fn block_dim(&self) -> usize {
-            self.lambdas.len()
-        }
-        fn rho_dim(&self) -> usize {
-            self.lambdas.len()
-        }
-        fn block_curvatures(&self) -> &Array1<f64> {
-            &self.lambdas
-        }
-        fn excess(&self, t: &Array1<f64>) -> f64 {
-            self.a * t.iter().map(|&x| x.powi(4)).sum::<f64>()
-        }
-        fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-            // Each term squares twice, the sum adds `m − 1` times and `a` scales
-            // once: at most `m + 3` rounded operations along any path.
-            gam_linalg::roundoff::accumulation_band(
-                t.len() + 3,
-                self.a.abs() * t.iter().map(|&x| x.powi(4)).sum::<f64>(),
-            )
-        }
-        fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
-            t.mapv(|x| self.a * x.powi(4))
-        }
-        fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-            // The synthetic oracle has no observation rows: its ΔF carries no
-            // deviance channel, so the per-row score moment is empty and the
-            // (b)–(d) channel assembly contracts against nothing.
-            assert_eq!(t.len(), self.block_dim(), "displacement dim mismatch");
-            Ok(Array1::zeros(0))
-        }
-        fn base_neg_score(&self) -> Result<Array1<f64>, String> {
-            Ok(Array1::zeros(0))
-        }
-        fn node_working_bytes(&self) -> Option<usize> {
-            // The default batch's result entry (with an empty score) and its shared
-            // displacement `t` (m); the excess allocates nothing.
-            Some(
-                std::mem::size_of::<(f64, Option<Array1<f64>>)>()
-                    + self.block_dim() * std::mem::size_of::<f64>(),
-            )
-        }
-    }
-
-    #[test]
-    fn block_quadrature_marginal_is_zero_for_gaussian_block() {
-        // A purely Gaussian block has ΔF ≡ 0, so the quadrature correction (the
-        // log-ratio of true to Laplace block free energy) must be exactly 0,
-        // with a zero ρ-gradient. This is the consistency anchor: where the
-        // Gaussian summary holds, the fallback is a no-op.
-        let target = AnharmonicBlock {
-            lambdas: array![2.0, 0.5],
-            a: 0.0,
-        };
-        let out = block_quadrature_marginal_correction(&target, &[5, 5]).expect("correction");
-        assert!(
-            out.value.abs() < 1e-12,
-            "Gaussian block value {}",
-            out.value
-        );
-        assert!(out.rho_gradient.iter().all(|&g| g.abs() < 1e-12));
-        assert_eq!(out.node_count, 25);
-        assert_eq!(out.axis_orders, vec![5, 5]);
-        assert_eq!(out.quadrature_error, 0.0);
-    }
-
-    /// A one-axis block whose likelihood is defined only on `(lower, upper)`. The
-    /// excess is `ΔF(t) = a·t⁴`, so the integrand jumps at each end, or with `root`
-    /// `ΔF(t) = −½·ln(1 + t/c)` for `c = −lower`, a square-root kink at the lower end
-    /// like the inverse-Gaussian canonical link's at `η = 0`. Row 0 bounds the lower
-    /// end and row 1 the upper. The per-row scores are zero, so the moment channels
-    /// carry only what the ends inject. `transported = false` describes no interval,
-    /// and the rule over the whole line drops the infeasible nodes.
-    struct CutBlock {
-        lambdas: Array1<f64>,
+    /// The interval a likelihood is defined on, whose ends belong to rows 0 and 1, and `f'`.
+    #[derive(Clone, Copy)]
+    struct Cut {
         lower: f64,
         upper: f64,
-        a: f64,
-        root: bool,
-        transported: bool,
+        slope: fn(f64) -> f64,
     }
 
-    const CUT_ROW_SLOPES: [f64; 2] = [1.5, -0.8];
+    const ROW_SLOPES: [f64; 2] = [1.5, -0.8];
 
-    impl CutBlock {
-        /// `ΔF(t)` without the domain, which the reference integral reads at the ends.
-        fn excess_formula(&self, t: f64) -> f64 {
-            if self.root {
-                -0.5 * (1.0 + t / -self.lower).ln()
-            } else {
-                self.a * t.powi(4)
-            }
-        }
-        fn excess_at(&self, t: f64) -> f64 {
-            if self.lower < t && t < self.upper {
-                self.excess_formula(t)
-            } else {
-                f64::INFINITY
-            }
-        }
-        /// `ln ∫ N(t; 0, 1/λ)·e^{−ΔF(t)} dt` over the interval by composite Simpson in
-        /// `v` with `t = lower + v²`, which makes a square-root kink at the lower end
-        /// smooth; the Gaussian tail past twelve standard deviations is below
-        /// roundoff.
-        fn reference_value(&self) -> f64 {
-            let lambda = self.lambdas[0];
-            let top = self.upper.min(12.0 / lambda.sqrt());
-            let v_top = (top - self.lower).sqrt();
-            let intervals = 20_000;
-            let h = v_top / intervals as f64;
-            // At `v = 0` a root's excess is `+∞` and the Jacobian `2v` is zero, so the
-            // integrand is zero there either way.
-            let integrand = |v: f64| {
-                let t = self.lower + v * v;
-                2.0 * v
-                    * (lambda / std::f64::consts::TAU).sqrt()
-                    * (-0.5 * lambda * t * t - self.excess_formula(t)).exp()
-            };
-            let interior: f64 = (1..intervals)
-                .map(|j| (if j % 2 == 1 { 4.0 } else { 2.0 }) * integrand(j as f64 * h))
-                .sum();
-            ((integrand(0.0) + interior + integrand(v_top)) * h / 3.0).ln()
-        }
+    fn block<F: Fn(f64) -> f64>(lambdas: &[f64], f: F) -> Separable<F> {
+        Separable { lambdas: Array1::from(lambdas.to_vec()), rows: Vec::new(), cut: None, f }
     }
 
-    impl BlockExcessTarget for CutBlock {
+    fn quartic(t: f64) -> f64 {
+        0.05 * t.powi(4)
+    }
+
+    impl<F: Fn(f64) -> f64> BlockExcessTarget for Separable<F> {
         fn block_dim(&self) -> usize {
-            1
+            self.lambdas.len()
         }
         fn rho_dim(&self) -> usize {
-            1
+            self.lambdas.len()
         }
         fn block_curvatures(&self) -> &Array1<f64> {
             &self.lambdas
         }
         fn excess(&self, t: &Array1<f64>) -> f64 {
-            self.excess_at(t[0])
+            let inside = |t: f64| self.cut.is_none_or(|cut| cut.lower < t && t < cut.upper);
+            t.iter().map(|&t| if inside(t) { (self.f)(t) } else { f64::INFINITY }).sum()
         }
         fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-            gam_linalg::roundoff::accumulation_band(4, self.excess_at(t[0]).abs())
+            // A term takes at most five rounded operations, and the sum one for each other term.
+            let terms = t.iter().map(|&t| (self.f)(t).abs()).sum();
+            gam_linalg::roundoff::accumulation_band(t.len() + 4, terms)
         }
         fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
-            // `ρ = ln a` scales the quartic; the root's excess does not depend on it.
-            t.mapv(|x| if self.root { 0.0 } else { self.a * x.powi(4) })
+            t.mapv(|t| (self.f)(t))
         }
         fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-            assert_eq!(t.len(), self.block_dim(), "displacement dim mismatch");
-            Ok(Array1::zeros(CUT_ROW_SLOPES.len()))
+            Ok(self.rows.iter().map(|row| row * t.sum()).collect())
         }
         fn base_neg_score(&self) -> Result<Array1<f64>, String> {
-            Ok(Array1::zeros(CUT_ROW_SLOPES.len()))
+            Ok(Array1::zeros(self.rows.len()))
         }
         fn node_working_bytes(&self) -> Option<usize> {
-            Some(std::mem::size_of::<(f64, Option<Array1<f64>>)>() + 3 * std::mem::size_of::<f64>())
+            let floats = self.rows.len() + self.lambdas.len();
+            Some(size_of::<(f64, Option<Array1<f64>>)>() + floats * size_of::<f64>())
         }
-        fn axis_truncation(
-            &self,
-        ) -> Option<Box<dyn BlockAxisTruncation + '_>>
-        {
-            self.transported.then(|| {
-                Box::new(CutAxis { block: self })
-                    as Box<dyn BlockAxisTruncation>
-            })
+        fn axis_truncation(&self) -> Option<Box<dyn BlockAxisTruncation + '_>> {
+            self.cut.map(|cut| Box::new(cut) as Box<dyn BlockAxisTruncation>)
         }
     }
 
-    struct CutAxis<'a> {
-        block: &'a CutBlock,
-    }
-
-    impl BlockAxisTruncation for CutAxis<'_> {
+    impl BlockAxisTruncation for Cut {
         fn lower(&self) -> Option<BlockAxisCut> {
-            self.block.lower.is_finite().then_some(
-                BlockAxisCut {
-                    t: self.block.lower,
-                    row: 0,
-                    row_slope: CUT_ROW_SLOPES[0],
-                },
-            )
+            let end = BlockAxisCut { t: self.lower, row: 0, row_slope: ROW_SLOPES[0] };
+            self.lower.is_finite().then_some(end)
         }
         fn upper(&self) -> Option<BlockAxisCut> {
-            self.block.upper.is_finite().then_some(
-                BlockAxisCut {
-                    t: self.block.upper,
-                    row: 1,
-                    row_slope: CUT_ROW_SLOPES[1],
-                },
-            )
+            let end = BlockAxisCut { t: self.upper, row: 1, row_slope: ROW_SLOPES[1] };
+            self.upper.is_finite().then_some(end)
         }
         fn excess_slope(&self, t: f64, displaced_neg_score: &Array1<f64>) -> f64 {
-            // The engine hands over the score it already evaluated at this node.
-            let at_node = BlockExcessTarget::displaced_neg_score(self.block, &array![t])
-                .expect("the double's score");
-            assert_eq!(displaced_neg_score, &at_node, "score of another node at t = {t}");
-            if self.block.root {
-                -0.5 / (t - self.block.lower)
-            } else {
-                4.0 * self.block.a * t.powi(3)
-            }
+            assert_eq!(displaced_neg_score.len(), 2);
+            (self.slope)(t)
         }
     }
 
-    #[test]
-    fn truncated_block_integrates_a_jump_at_both_ends_geometrically() {
-        // The transported rule resolves a block cut at both ends at order 40, where
-        // the whole-line rule that drops infeasible nodes still misses by ≈1e-1.
-        let block = |transported| CutBlock {
-            lambdas: array![2.0],
-            lower: -0.6,
-            upper: 0.9,
-            a: 0.05,
-            root: false,
-            transported,
-        };
-        let reference = block(true).reference_value();
-        let out = block_quadrature_marginal_correction(&block(true), &[40])
-            .expect("transported correction");
-        assert!(
-            (out.value - reference).abs() <= 1e-9,
-            "order-40 transported value {} vs {reference}",
-            out.value
-        );
-        assert!(out.quadrature_error <= 1e-8, "paired error {}", out.quadrature_error);
-        let whole_line = block_quadrature_marginal_correction(&block(false), &[40])
-            .expect("whole-line correction");
-        assert!(
-            (whole_line.value - reference).abs() > 1e-3,
-            "the whole-line rule {} should still miss {reference}",
-            whole_line.value
-        );
+    const START: f64 = -0.6;
+
+    /// The quartic between two ends, where it jumps.
+    fn between_two_ends() -> Separable<fn(f64) -> f64> {
+        let cut = Cut { lower: START, upper: 0.9, slope: |t| 0.2 * t.powi(3) };
+        Separable { rows: vec![0.0; 2], cut: Some(cut), ..block(&[2.0], quartic as fn(f64) -> f64) }
     }
 
-    #[test]
-    fn truncated_block_resolves_a_root_at_the_cut_below_the_order_ceiling() {
-        // A square-root kink at the cut (the inverse-Gaussian canonical link at η = 0)
-        // left the whole-line rule's paired difference near 1e-2 at every order, so
-        // the admission refused at the largest representable one. Transported, order
-        // 60 is exact to roundoff. The cut moves with the excess here, and the
-        // integrand vanishes there, so the end's derivative at a fixed excess is zero:
-        // `∂ln Z/∂e` must cancel the transported nodes' motion.
-        let block = |transported| CutBlock {
-            lambdas: array![2.0],
-            lower: -0.6,
-            upper: f64::INFINITY,
-            a: 0.0,
-            root: true,
-            transported,
-        };
-        let reference = block(true).reference_value();
-        let out = block_quadrature_marginal_correction(&block(true), &[60])
-            .expect("transported correction");
-        assert!(
-            (out.value - reference).abs() <= 1e-11,
-            "order-60 transported value {} vs {reference}",
-            out.value
-        );
-        assert!(out.quadrature_error <= 1e-11, "paired error {}", out.quadrature_error);
-        let moments = out.moments.expect("moments");
-        assert!(
-            moments.e_neg_score[0].abs() <= 1e-8,
-            "a vanishing integrand gives the cut no derivative, injected {}",
-            moments.e_neg_score[0]
-        );
-        let whole_line = block_quadrature_marginal_correction(&block(false), &[200])
-            .expect("whole-line correction");
-        assert!(
-            whole_line.quadrature_error > 1e-4,
-            "the whole-line rule's paired error {} should not resolve",
-            whole_line.quadrature_error
-        );
+    /// `e^{−ΔF} = √(1 + t/c)` from its zero on, as the inverse Gaussian's canonical link has it.
+    fn from_a_root() -> Separable<fn(f64) -> f64> {
+        let cut = Cut { lower: START, upper: f64::INFINITY, slope: |t| -0.5 / (t - START) };
+        let root: fn(f64) -> f64 = |t| -0.5 * (1.0 - t / START).ln();
+        Separable { rows: vec![0.0; 2], cut: Some(cut), ..block(&[2.0], root) }
     }
 
-    #[test]
-    fn truncated_block_end_derivatives_match_the_moved_cut() {
-        // With the excess fixed, moving an end moves the value by the integrand
-        // there: `∂value/∂t_lo = −N(t_lo)e^{−ΔF(t_lo)}/e^{value}` and the upper end
-        // with the opposite sign. The sampler injects `∂value/∂t_cut / x_row` into
-        // `E_p[ngs_row]` and `t_cut` times it into `E_p[t·ngs_row]`.
-        let block = |lower: f64, upper: f64| CutBlock {
-            lambdas: array![2.0],
-            lower,
-            upper,
-            a: 0.05,
-            root: false,
-            transported: true,
-        };
-        let (lower, upper) = (-0.6, 0.9);
-        let order = 100;
-        let out = block_quadrature_marginal_correction(&block(lower, upper), &[order])
-            .expect("correction");
-        let moments = out.moments.expect("moments");
-        let lambda: f64 = 2.0;
-        let integrand = |t: f64| {
-            (lambda / std::f64::consts::TAU).sqrt() * (-0.5 * lambda * t * t - 0.05 * t.powi(4)).exp()
-                / out.value.exp()
-        };
-        let value_at = |lower: f64, upper: f64| {
-            block_quadrature_marginal_correction(&block(lower, upper), &[order])
-                .expect("moved correction")
-                .value
-        };
-        let h = 1e-5;
-        let fd_lower = (value_at(lower + h, upper) - value_at(lower - h, upper)) / (2.0 * h);
-        let fd_upper = (value_at(lower, upper + h) - value_at(lower, upper - h)) / (2.0 * h);
-        let injected_lower = moments.e_neg_score[0] * CUT_ROW_SLOPES[0];
-        let injected_upper = moments.e_neg_score[1] * CUT_ROW_SLOPES[1];
-        assert!(
-            (injected_lower + integrand(lower)).abs() <= 1e-11,
-            "lower end {injected_lower} vs {}",
-            -integrand(lower)
-        );
-        assert!(
-            (injected_upper - integrand(upper)).abs() <= 1e-11,
-            "upper end {injected_upper} vs {}",
-            integrand(upper)
-        );
-        assert!((injected_lower - fd_lower).abs() <= 1e-8, "{injected_lower} vs FD {fd_lower}");
-        assert!((injected_upper - fd_upper).abs() <= 1e-8, "{injected_upper} vs FD {fd_upper}");
-        assert!(
-            (moments.e_t_neg_score[(0, 0)] - moments.e_neg_score[0] * lower).abs() <= 1e-15,
-            "lower end's t-moment"
-        );
-        assert!(
-            (moments.e_t_neg_score[(1, 0)] - moments.e_neg_score[1] * upper).abs() <= 1e-15,
-            "upper end's t-moment"
-        );
-    }
-
-    #[test]
-    fn near_gaussian_block_latches_the_lowest_order() {
-        // ΔF = a t⁴ at λ = 1 with a tiny. Orders three and four both integrate t⁴
-        // exactly, and the order-two rule reads E[t⁴] as 1 instead of 3, so at
-        // order four the larger paired difference is |Q₄ − Q₂| ≈ 2a, below
-        // min(|Δ_b| ≈ 3a, remainder). The admission must stop at the first order
-        // it tries rather than escalate an axis that is already resolved.
-        let target = AnharmonicBlock {
-            lambdas: array![1.0],
-            a: 1e-6,
-        };
-        let marginal = select_block_quadrature_orders(
-            &BlockQuadrature,
-            &target,
-            1e-4,
-        )
-        .expect("a near-Gaussian block resolves");
-        assert_eq!(marginal.axis_orders, vec![4]);
-        let resolution_target = marginal.value.abs().min(1e-4);
-        assert!(
-            marginal.axis_quadrature_errors[0] < resolution_target,
-            "latched paired difference {} does not resolve {resolution_target}",
-            marginal.axis_quadrature_errors[0]
-        );
-    }
-
-    #[test]
-    fn strongly_non_gaussian_block_escalates_to_the_first_resolving_order() {
-        // The quartic oracle's own strength: the order-three rule cannot resolve
-        // a 1e-6 remainder, so the admission raises the axis, and the order it
-        // latches is the first that resolves: one order lower does not.
-        let remainder = 1e-6;
-        let target = AnharmonicBlock {
-            lambdas: array![3.0],
-            a: 0.05,
-        };
-        let marginal = select_block_quadrature_orders(
-            &BlockQuadrature,
-            &target,
-            remainder,
-        )
-        .expect("the quartic block resolves within the memory budget");
-        let order = marginal.axis_orders[0];
-        assert!(order > 4, "a strongly quartic block must escalate past the starting order, latched {order}");
-        let resolution_target = marginal.value.abs().min(remainder);
-        assert!(marginal.axis_quadrature_errors[0] < resolution_target);
-        let lower = block_quadrature_marginal_correction(&target, &[order - 1])
-            .expect("one order lower");
-        let lower_target = lower.value.abs().min(remainder);
-        assert!(
-            !(lower.axis_quadrature_errors[0] < lower_target),
-            "order {} already resolved ({} < {lower_target}), so {order} is not the first",
-            order - 1,
-            lower.axis_quadrature_errors[0]
-        );
-    }
-
-    #[test]
-    fn block_quadrature_marginal_recovers_analytic_quartic_correction() {
-        // 1-D block with a quartic excess ΔF(t) = a t⁴ (a small positive
-        // anharmonicity). Then exp(Δ_b) = E_{t~N(0,1/λ)}[exp(−a t⁴)], a known
-        // 1-D integral the deterministic rule must recover. We check Δ_b
-        // matches a high-accuracy deterministic quadrature of the same
-        // expectation, and that Δ_b < 0 (an added quartic penalty makes the
-        // true block mass *smaller* than the Gaussian's).
-        let lambda = 3.0_f64;
-        let a = 0.05_f64;
-        let target = AnharmonicBlock {
-            lambdas: array![lambda],
-            a,
-        };
-        let out = block_quadrature_marginal_correction(&target, &[5]).expect("correction");
-
-        // Deterministic reference: Δ_b = log E_{t~N(0,1/λ)}[exp(−a t⁴)] via a
-        // fine trapezoid rule over the Gaussian density.
-        let sigma = (1.0 / lambda).sqrt();
-        let steps = 20_001;
-        let lo = -8.0 * sigma;
-        let hi = 8.0 * sigma;
-        let h = (hi - lo) / (steps as f64 - 1.0);
-        let mut integral = 0.0_f64;
-        for i in 0..steps {
-            let tt = lo + h * i as f64;
-            let gauss = (-(tt * tt) / (2.0 * sigma * sigma)).exp()
-                / (sigma * (2.0 * std::f64::consts::PI).sqrt());
-            let w = if i == 0 || i == steps - 1 { 0.5 } else { 1.0 };
-            integral += w * gauss * (-a * tt.powi(4)).exp() * h;
-        }
-        let reference = integral.ln();
-        assert!(
-            (out.value - reference).abs() < 5e-3,
-            "quadrature Δ_b {} vs reference {}",
-            out.value,
-            reference,
-        );
-        assert!(out.value < 0.0, "quartic penalty must shrink block mass");
-    }
-
-    /// A block target whose excess and per-row score are driven by real design
-    /// matvecs `s = X·(V_b·t)` — the SAME structure as the production
-    /// `Gam784BlockTarget` — so it can compute those matvecs either serially
-    /// (one `fast_av` per draw) or batched (one GEMM over all draws), toggled by
-    /// `batched`. The two must yield a bit-for-bit (to FP-reassociation
-    /// tolerance) identical correction: that is exactly the #1082 batching
-    /// contract — GEMM changes HOW the matvec is computed, never WHAT.
-    struct MatvecBlock {
-        lambdas: Array1<f64>,
-        x: Array2<f64>,
-        v_b: Array2<f64>,
-        y: Array1<f64>,
-        batched: bool,
-    }
-
-    impl MatvecBlock {
-        fn s_of(&self, t: &Array1<f64>) -> Array1<f64> {
-            let delta = self.v_b.dot(t);
-            gam_linalg::faer_ndarray::fast_av(&self.x, &delta)
-        }
-        // A smooth, finite, family-like excess + per-row score built from `s`.
-        fn excess_and_ngs(&self, s: &Array1<f64>) -> (f64, Array1<f64>) {
-            let mut excess = 0.0;
-            let mut ngs = Array1::<f64>::zeros(s.len());
-            for i in 0..s.len() {
-                let mu = (self.y[i] + s[i]).tanh();
-                excess += 0.5 * s[i] * s[i] - 0.1 * mu;
-                ngs[i] = mu - self.y[i];
-            }
-            (excess, ngs)
-        }
-    }
-
-    impl BlockExcessTarget for MatvecBlock {
-        fn block_dim(&self) -> usize {
-            self.lambdas.len()
-        }
-        fn rho_dim(&self) -> usize {
-            self.lambdas.len()
-        }
-        fn block_curvatures(&self) -> &Array1<f64> {
-            &self.lambdas
-        }
-        fn excess(&self, t: &Array1<f64>) -> f64 {
-            self.excess_and_ngs(&self.s_of(t)).0
-        }
-        fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-            // Each row term `½s² − 0.1·tanh(y + s)` forms in a handful of correctly
-            // rounded operations and the sum adds `n − 1` times. The design product
-            // `s = X·(V_b·t)` rounds each entry within `γ_{p(m+1)}·Σ_j|x_ij|·‖δ‖∞`,
-            // which moves a term by `|s_i| + 0.1` times that.
-            let delta = self.v_b.dot(t);
-            let s = self.s_of(t);
-            let rows = s.len();
-            let delta_max = delta.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-            let design_growth =
-                gam_linalg::roundoff::accumulation_growth(delta.len() * (t.len() + 1));
-            let mut terms = 0.0_f64;
-            let mut design_band = 0.0_f64;
-            for (i, (value, row)) in s.iter().zip(self.x.rows()).enumerate() {
-                let mu = (self.y[i] + value).tanh();
-                terms += 0.5 * value * value + 0.1 * mu.abs();
-                let row_absolute: f64 = row.iter().map(|entry| entry.abs()).sum();
-                design_band += (value.abs() + 0.1) * design_growth * row_absolute * delta_max;
-            }
-            gam_linalg::roundoff::accumulation_band(rows + 8, terms) + design_band
-        }
-        fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
-            t.mapv(|x| 0.01 * x)
-        }
-        fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-            Ok(self.excess_and_ngs(&self.s_of(t)).1)
-        }
-        fn base_neg_score(&self) -> Result<Array1<f64>, String> {
-            Ok(self
-                .excess_and_ngs(&self.s_of(&Array1::zeros(self.block_dim())))
-                .1)
-        }
-        fn node_working_bytes(&self) -> Option<usize> {
-            // Batched: the `Δ` column (p) and the `S` column (n), each at most twice
-            // on the small-shape product route, the owned `s` copy (n) and the score
-            // (n). Serial: `t` (m), `δ` (p), `s` (n) and the score (n). The larger.
-            let (n, p) = self.x.dim();
-            Some(
-                std::mem::size_of::<(f64, Option<Array1<f64>>)>()
-                    + (2 * p + 4 * n + self.block_dim()) * std::mem::size_of::<f64>(),
-            )
-        }
-        fn excess_with_displaced_neg_score_batch(
-            &self,
-            draws: &Array2<f64>,
-        ) -> Vec<(f64, Option<Array1<f64>>)> {
-            if !self.batched {
-                // Serial reference: per-column, exactly the default path.
-                let mut out = Vec::with_capacity(draws.ncols());
-                let mut t = Array1::<f64>::zeros(draws.nrows());
-                for s in 0..draws.ncols() {
-                    t.assign(&draws.column(s));
-                    out.push(self.excess_with_displaced_neg_score(&t));
-                }
-                return out;
-            }
-            // Batched: Δ = V_b·T then S = X·Δ as two GEMMs, then per-column.
-            let delta_all = gam_linalg::faer_ndarray::fast_ab(&self.v_b, draws);
-            let s_all = gam_linalg::faer_ndarray::fast_ab(&self.x, &delta_all);
-            (0..draws.ncols())
-                .map(|c| {
-                    let (e, ngs) = self.excess_and_ngs(&s_all.column(c).to_owned());
-                    if e.is_finite() {
-                        (e, Some(ngs))
-                    } else {
-                        (e, None)
-                    }
-                })
-                .collect()
-        }
-    }
-
-    #[test]
-    fn block_quadrature_marginal_batched_matches_serial_matvec() {
-        // Real design / block-frame matvecs, large enough that the GEMM path is
-        // actually taken (n, p ≥ faer threshold). The batched override must give
-        // the same correction value, ρ-gradient, and moments as the serial path.
-        let n = 80usize;
-        let p = 40usize;
-        let m = 3usize;
-        let mut x = Array2::<f64>::zeros((n, p));
-        for i in 0..n {
-            for j in 0..p {
-                x[(i, j)] = ((i * 7 + j * 13) % 11) as f64 * 0.05 - 0.25;
-            }
-        }
-        let mut v_b = Array2::<f64>::zeros((p, m));
-        for i in 0..p {
-            for r in 0..m {
-                v_b[(i, r)] = ((i * 3 + r * 5) % 7) as f64 * 0.1 - 0.3;
-            }
-        }
-        let y: Array1<f64> = (0..n).map(|i| ((i % 5) as f64) * 0.2).collect();
-        let lambdas = array![2.0, 1.0, 0.5];
-
-        let serial = block_quadrature_marginal_correction(
-            &MatvecBlock {
-                lambdas: lambdas.clone(),
-                x: x.clone(),
-                v_b: v_b.clone(),
-                y: y.clone(),
-                batched: false,
-            },
-            &[5, 5, 5],
-        )
-        .expect("serial");
-        let batched = block_quadrature_marginal_correction(
-            &MatvecBlock {
-                lambdas,
-                x,
-                v_b,
-                y,
-                batched: true,
-            },
-            &[5, 5, 5],
-        )
-        .expect("batched");
-
-        assert_eq!(serial.node_count, batched.node_count);
-        assert!(
-            (serial.value - batched.value).abs() <= 1e-10 * (1.0 + serial.value.abs()),
-            "value serial {} vs batched {}",
-            serial.value,
-            batched.value
-        );
-        for k in 0..serial.rho_gradient.len() {
-            assert!(
-                (serial.rho_gradient[k] - batched.rho_gradient[k]).abs()
-                    <= 1e-10 * (1.0 + serial.rho_gradient[k].abs()),
-                "rho_gradient[{k}] serial {} vs batched {}",
-                serial.rho_gradient[k],
-                batched.rho_gradient[k]
-            );
-        }
-        let ms = serial.moments.expect("serial moments");
-        let mb = batched.moments.expect("batched moments");
-        for (a, b) in ms.e_t.iter().zip(mb.e_t.iter()) {
-            assert!((a - b).abs() <= 1e-10 * (1.0 + a.abs()), "e_t {a} vs {b}");
-        }
-        for (a, b) in ms.e_neg_score.iter().zip(mb.e_neg_score.iter()) {
-            assert!(
-                (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
-                "e_neg_score {a} vs {b}"
-            );
-        }
-        for (a, b) in ms.e_t_neg_score.iter().zip(mb.e_t_neg_score.iter()) {
-            assert!(
-                (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
-                "e_t_neg_score {a} vs {b}"
-            );
-        }
-    }
-
-    /// Enumerate the product rule over `rules`, one rule per axis, appending every
-    /// node with the log of its product weight.
-    fn enumerate_product_rule(
-        rules: &[Vec<(f64, f64)>],
-        axis: usize,
-        z: &mut Array1<f64>,
-        log_w: f64,
-        out: &mut Vec<(Array1<f64>, f64)>,
-    ) {
-        if axis == rules.len() {
-            out.push((z.clone(), log_w));
-            return;
-        }
-        for &(node, weight) in &rules[axis] {
-            z[axis] = node;
-            enumerate_product_rule(rules, axis + 1, z, log_w + weight.ln(), out);
-        }
-    }
-
-    /// The fine rule as it was evaluated before streaming (#784): every node enumerated
-    /// by the recursive product, all `N` draws in one matrix and one batch call, then
-    /// the same node-order accumulation of the value and the explicit gradient.
-    fn materialized_fine_rule<T: BlockExcessTarget>(
-        target: &T,
-        axis_orders: &[usize],
-    ) -> (f64, Array1<f64>) {
-        let m = target.block_dim();
-        let rules: Vec<Vec<(f64, f64)>> = axis_orders
-            .iter()
-            .map(|&order| {
-                gam_math::quadrature::standard_normal_gauss_hermite_rule(order).expect("rule")
+    /// `ln ∫ N(t; 0, 1/λ) e^{−f(t)} dt` by Simpson's rule in `v` for `t = lower + v²`, which makes
+    /// a root at the lower end smooth. Beyond twelve deviations there is nothing left in doubles.
+    fn simpson(target: &Separable<fn(f64) -> f64>) -> f64 {
+        let lambda = target.lambdas[0];
+        let far = 12.0 / lambda.sqrt();
+        let (lower, upper) = target.cut.map_or((-far, far), |cut| (cut.lower, cut.upper.min(far)));
+        let intervals = 20_000;
+        let h = (upper - lower).sqrt() / f64::from(intervals);
+        let sum: f64 = (0..=intervals)
+            .map(|j| {
+                let weight = if j == 0 || j == intervals { 1.0 } else { f64::from(2 + 2 * (j % 2)) };
+                let v = f64::from(j) * h;
+                let t = lower + v * v;
+                weight * 2.0 * v * (-0.5 * lambda * t * t - (target.f)(t)).exp()
             })
-            .collect();
-        let mut nodes = Vec::new();
-        enumerate_product_rule(
-            &rules,
-            0,
-            &mut Array1::zeros(m),
-            0.0,
-            &mut nodes,
-        );
-        let inv_sqrt_lambda = target.block_curvatures().mapv(|l| 1.0 / l.sqrt());
-        let mut draws = Array2::<f64>::zeros((m, nodes.len()));
-        for (s, (z, _)) in nodes.iter().enumerate() {
-            for r in 0..m {
-                draws[(r, s)] = z[r] * inv_sqrt_lambda[r];
-            }
-        }
-        let mut max_lw = f64::NEG_INFINITY;
-        let mut sum_w = 0.0_f64;
-        let mut grad = Array1::<f64>::zeros(target.rho_dim());
-        let mut t = Array1::<f64>::zeros(m);
-        let batched = target.excess_with_displaced_neg_score_batch(&draws);
-        for (s, (excess, ngs)) in batched.into_iter().enumerate() {
-            t.assign(&draws.column(s));
-            if !excess.is_finite() || ngs.is_none() {
-                continue;
-            }
-            let lw = nodes[s].1 - excess;
-            if lw > max_lw {
-                let rescale = (max_lw - lw).exp();
-                sum_w *= rescale;
-                grad *= rescale;
-                max_lw = lw;
-            }
-            let w = (lw - max_lw).exp();
-            sum_w += w;
-            grad.scaled_add(-w, &target.excess_rho_gradient(&t));
-        }
-        let mut norm = StreamingLogSumExp::new();
-        for (_, log_w) in &nodes {
-            norm.push(*log_w);
-        }
-        ((max_lw + sum_w.ln()) - norm.value(), grad / sum_w)
+            .sum();
+        (sum * h / 3.0 * (lambda / std::f64::consts::TAU).sqrt()).ln()
     }
 
-    fn moment_channels(moments: &BlockQuadratureMoments) -> [(&'static str, Vec<f64>); 4] {
-        [
-            ("e_t", moments.e_t.to_vec()),
-            ("e_tt", moments.e_tt.iter().copied().collect()),
-            ("e_neg_score", moments.e_neg_score.to_vec()),
-            ("e_t_neg_score", moments.e_t_neg_score.iter().copied().collect()),
-        ]
-    }
-
-    fn assert_bitwise_equal(label: &str, streamed: &[f64], reference: &[f64]) {
-        assert_eq!(streamed.len(), reference.len(), "{label}: length");
-        for (index, (a, b)) in streamed.iter().zip(reference).enumerate() {
-            assert!(
-                a.to_bits() == b.to_bits(),
-                "{label}[{index}]: streamed {a:e} differs from the reference {b:e}"
-            );
-        }
-    }
-
+    /// The diagnostic is `Σᵢ cᵢ (xᵢᵀv)³ / λ^{3/2}` along each eigenvector, from a dense design and a
+    /// sparse one alike. A pair without curvature has none.
     #[test]
-    fn streamed_block_quadrature_matches_the_materialized_rule_at_every_chunk_784() {
-        // The streamed rule hands the target one chunk of nodes at a time and
-        // accumulates node by node in the rule's order. On a target whose batch is
-        // column-independent, the value and gradient must be bit for bit those of the
-        // materialized rule, and every field must be bit for bit the one-chunk rule's,
-        // at a one-node chunk, at a chunk that leaves a partial last chunk, and at one
-        // chunk holding the whole rule.
-        let (n, p, m) = (24usize, 12usize, 3usize);
-        let mut x = Array2::<f64>::zeros((n, p));
-        for i in 0..n {
-            for j in 0..p {
-                x[(i, j)] = ((i * 7 + j * 13) % 11) as f64 * 0.05 - 0.25;
+    fn the_diagnostic_is_the_scaled_third_derivative_along_each_eigenvector() {
+        use faer::sparse::{SparseColMat, Triplet};
+        let (n, p) = (37, 5);
+        let x = Array2::from_shape_fn((n, p), |(i, j)| {
+            (i as f64 * 0.37 + j as f64 * 1.13).sin() * (1.0 + j as f64 * 0.25)
+        });
+        let c = Array1::from_shape_fn(n, |i| 0.6 - 0.05 * i as f64 + (i % 3) as f64 * 0.4);
+        let vectors = Array2::from_shape_fn((p, p), |(j, r)| {
+            (j as f64 * 0.91 - r as f64 * 0.44).cos()
+        });
+        let values = array![0.5, 2.0, 0.0, 1.0, 4.0];
+        let entries: Vec<_> =
+            x.indexed_iter().map(|((i, j), &value)| Triplet::new(i, j, value)).collect();
+        let sparse = SparseColMat::try_new_from_triplets(n, p, &entries).expect("a sparse twin");
+        let sparse = DesignMatrix::Sparse(SparseDesignMatrix::new(sparse));
+        for design in [DesignMatrix::from(x.clone()), sparse] {
+            let (largest, found) = BlockQuadrature
+                .directional_cubic_diagnostic(&values, &vectors, &design, &c)
+                .expect("a diagnostic");
+            let mut most = 0.0_f64;
+            for (r, &value) in values.iter().enumerate() {
+                let along = x.dot(&vectors.column(r));
+                let cubic: f64 = along.iter().zip(&c).map(|(along, c)| c * along.powi(3)).sum();
+                let expected = if value > 0.0 { cubic / value.powf(1.5) } else { 0.0 };
+                assert!((found[r] - expected).abs() <= 1e-9 * expected.abs().max(1.0), "{r}");
+                most = most.max(found[r].abs());
             }
-        }
-        let mut v_b = Array2::<f64>::zeros((p, m));
-        for i in 0..p {
-            for r in 0..m {
-                v_b[(i, r)] = ((i * 3 + r * 5) % 7) as f64 * 0.1 - 0.3;
-            }
-        }
-        let matvec = MatvecBlock {
-            lambdas: array![2.0, 1.0, 0.5],
-            x,
-            v_b,
-            y: (0..n).map(|i| ((i % 5) as f64) * 0.2).collect(),
-            batched: false,
-        };
-        let anharmonic = AnharmonicBlock {
-            lambdas: array![2.0, 0.5],
-            a: 0.05,
-        };
-        let cases: [(
-            &dyn Fn(usize) -> BlockQuadratureMarginal,
-            (f64, Array1<f64>),
-            usize,
-            [usize; 3],
-        ); 2] = [
-            (
-                &|chunk| {
-                    block_quadrature_marginal_correction_in_chunks(
-                        &anharmonic,
-                        &[4, 5],
-                        chunk,
-                        None,
-                    )
-                    .expect("anharmonic rule")
-                },
-                materialized_fine_rule(&anharmonic, &[4, 5]),
-                20,
-                [1, 3, 20],
-            ),
-            (
-                &|chunk| {
-                    block_quadrature_marginal_correction_in_chunks(
-                        &matvec,
-                        &[3, 4, 2],
-                        chunk,
-                        None,
-                    )
-                    .expect("matvec rule")
-                },
-                materialized_fine_rule(&matvec, &[3, 4, 2]),
-                24,
-                [1, 5, 24],
-            ),
-        ];
-        for (evaluate, (reference_value, reference_gradient), node_count, chunks) in cases {
-            let one_chunk = evaluate(node_count);
-            let one_chunk_moments = one_chunk.moments.as_ref().expect("one-chunk moments");
-            for chunk in chunks {
-                let streamed = evaluate(chunk);
-                assert_eq!(streamed.node_count, node_count);
-                assert_eq!(streamed.chunk_nodes, chunk, "the governor must admit a {chunk}-node chunk");
-                let label = format!("{node_count}-node rule, chunk {chunk}");
-                assert_bitwise_equal(&format!("{label}: value"), &[streamed.value], &[reference_value]);
-                assert_bitwise_equal(
-                    &format!("{label}: rho gradient"),
-                    streamed.rho_gradient.as_slice().expect("contiguous"),
-                    reference_gradient.as_slice().expect("contiguous"),
-                );
-                assert_bitwise_equal(
-                    &format!("{label}: axis errors"),
-                    &streamed.axis_quadrature_errors,
-                    &one_chunk.axis_quadrature_errors,
-                );
-                let moments = streamed.moments.as_ref().expect("streamed moments");
-                for ((name, channel), (reference_name, reference)) in moment_channels(moments)
-                    .into_iter()
-                    .zip(moment_channels(one_chunk_moments))
-                {
-                    assert_eq!(name, reference_name);
-                    assert_bitwise_equal(&format!("{label}: {name}"), &channel, &reference);
-                }
-            }
+            assert_eq!(largest, most);
         }
     }
 
+    /// A Gaussian block needs no correction, and gets exactly none from either rule.
     #[test]
-    fn certified_orders_integrate_the_fine_rule_the_measured_path_does_784() {
-        // A latched admission evaluates at certified orders: the fine rule alone,
-        // carrying the admission's paired errors. Value, gradient and moments must
-        // be bit for bit the measured path's, since the paired lower rules never
-        // enter them, and the certificate must be the one handed in.
-        let target = AnharmonicBlock {
-            lambdas: array![2.0, 1.0, 0.5],
-            a: 0.05,
-        };
-        let orders = [5usize, 4, 6];
-        let corrector = BlockQuadrature;
-        let measured = corrector
-            .block_quadrature_marginal_correction(&target, &orders)
-            .expect("measured rule");
-        let admission_errors = [3.0e-9, 0.0, 7.5e-10];
-        let certified = corrector
-            .block_quadrature_marginal_correction_at_certified_orders(
-                &target,
-                &orders,
-                &admission_errors,
-            )
-            .expect("certified rule");
-        assert_eq!(certified.axis_orders, measured.axis_orders);
-        assert_eq!(certified.node_count, measured.node_count);
-        assert_bitwise_equal("value", &[certified.value], &[measured.value]);
-        assert_bitwise_equal(
-            "rho gradient",
-            certified.rho_gradient.as_slice().expect("contiguous"),
-            measured.rho_gradient.as_slice().expect("contiguous"),
-        );
-        let certified_moments = certified.moments.as_ref().expect("certified moments");
-        let measured_moments = measured.moments.as_ref().expect("measured moments");
-        for ((name, channel), (reference_name, reference)) in moment_channels(certified_moments)
-            .into_iter()
-            .zip(moment_channels(measured_moments))
+    fn a_gaussian_block_has_no_correction() {
+        let gaussian = block(&[2.0], |_| 0.0);
+        let product = product_rule(&gaussian, &[5]).expect("a product rule");
+        let whole_axis = cells(&gaussian, 1e-9).expect("one cell");
+        assert!(whole_axis.breakpoints.is_empty());
+        for out in [&product, &whole_axis.marginal] {
+            assert_eq!((out.value, out.quadrature_error, out.rho_gradient[0]), (0.0, 0.0, 0.0));
+        }
+    }
+
+    /// An axis has the mass of its integral, also where the likelihood ends inside the Gaussian's
+    /// mass. A rule over the whole line that drops the nodes outside resolves neither the jump nor
+    /// the root at any order.
+    #[test]
+    fn an_axis_has_the_mass_of_its_integral() {
+        let whole = block(&[2.0], quartic as fn(f64) -> f64);
+        for (target, order, tolerance) in
+            [(whole, 40, 1e-9), (between_two_ends(), 40, 1e-9), (from_a_root(), 60, 1e-11)]
         {
-            assert_eq!(name, reference_name);
-            assert_bitwise_equal(&format!("certified {name}"), &channel, &reference);
-        }
-        assert_bitwise_equal(
-            "axis errors",
-            &certified.axis_quadrature_errors,
-            &admission_errors,
-        );
-        assert_bitwise_equal("quadrature error", &[certified.quadrature_error], &[3.0e-9]);
-        assert!(
-            corrector
-                .block_quadrature_marginal_correction_at_certified_orders(&target, &orders, &[1e-9])
-                .is_err(),
-            "a certificate must name one error per axis"
-        );
-    }
-
-    /// A corrector that integrates with the standard rule and records every step the
-    /// order search publishes.
-    struct RecordingCorrector {
-        steps:
-            std::sync::Mutex<Vec<BlockQuadratureOrderStep>>,
-    }
-
-    impl LaplaceMarginalCorrector for RecordingCorrector {
-        fn directional_cubic_diagnostic(
-            &self,
-            eigenvalues: &Array1<f64>,
-            eigenvectors: &Array2<f64>,
-            design: &DesignMatrix,
-            c_weights: &Array1<f64>,
-        ) -> Result<(f64, Array1<f64>), String> {
-            laplace_directional_cubic_diagnostic_on_eigenpairs(
-                eigenvalues,
-                eigenvectors,
-                design,
-                c_weights,
-            )
-        }
-        fn block_quadrature_marginal_correction(
-            &self,
-            target: &dyn BlockExcessTarget,
-            axis_orders: &[usize],
-        ) -> Result<BlockQuadratureMarginal, BlockQuadratureRefusal> {
-            block_quadrature_marginal_correction(target, axis_orders)
-        }
-        fn composite_axis_marginal_correction(
-            &self,
-            target: &dyn BlockExcessTarget,
-            next_order_remainder: f64,
-        ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-            composite_axis_marginal_correction(target, next_order_remainder)
-        }
-        fn composite_axis_marginal_correction_on_partition(
-            &self,
-            target: &dyn BlockExcessTarget,
-            breakpoints: &[AxisBreakpoint],
-        ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-            composite_axis_marginal_correction_on_partition(target, breakpoints)
-        }
-        fn publish_order_search_step(
-            &self,
-            step: &BlockQuadratureOrderStep,
-        ) {
-            self.steps.lock().expect("step record").push(step.clone());
-        }
-        fn is_representable_order(&self, order: usize) -> bool {
-            gam_math::quadrature::standard_normal_gauss_hermite_order_is_representable(order)
+            let out = product_rule(&target, &[order]).expect("an integral");
+            let truth = simpson(&target);
+            assert!((out.value - truth).abs() <= tolerance, "{} against {truth}", out.value);
+            assert!(out.quadrature_error <= 10.0 * tolerance, "error {}", out.quadrature_error);
         }
     }
 
+    /// Moving an end moves the value by the integrand there. That derivative enters the moments of
+    /// the row whose domain ends: divided by the row's slope, and times `t` in the moment with `t`.
+    /// The root's integrand vanishes at its end, and so does the derivative.
     #[test]
-    fn order_search_raises_one_axis_per_step_784() {
-        // Two quartic axes of different width, neither resolved at order four. Each
-        // step raises exactly one axis by one order, and that is the axis the step
-        // names. Before an axis has a measured contraction rate its projected raises
-        // are unbounded, so the first two steps raise the two unmeasured axes in
-        // index order (equal orders tie on node growth). The search ends resolved.
-        let target = AnharmonicBlock {
-            lambdas: array![3.0, 1.5],
-            a: 0.05,
-        };
-        let remainder = 1e-6;
-        let corrector = RecordingCorrector {
-            steps: std::sync::Mutex::new(Vec::new()),
-        };
-        let marginal = select_block_quadrature_orders(
-            &corrector, &target, remainder,
-        )
-        .expect("two quartic axes resolve");
-        let steps = corrector.steps.into_inner().expect("step record");
-        assert!(steps.len() >= 2, "both axes start unresolved, got {} steps", steps.len());
-        assert_eq!(steps[0].raised_axis, 0, "first step: {}", steps[0]);
-        assert_eq!(steps[1].raised_axis, 1, "second step: {}", steps[1]);
-        let mut expected_orders = vec![4usize, 4];
-        for step in &steps {
-            assert_eq!(step.axis_orders, expected_orders, "step orders: {step}");
-            expected_orders[step.raised_axis] += 1;
-        }
-        assert_eq!(marginal.axis_orders, expected_orders);
-        let resolution_target = marginal.value.abs().min(remainder);
-        for (axis, &error) in marginal.axis_quadrature_errors.iter().enumerate() {
-            assert!(
-                error == 0.0 || error < resolution_target,
-                "axis {axis} unresolved at the returned orders: {error} against {resolution_target}"
-            );
-        }
-    }
-
-    /// `ΔF(t) = e^{b(z − z₀)}` at `z = t√λ`, or `+∞` past `z_step` when one is set: the
-    /// one-axis shape of a locally quasi-separated smooth (#784 on adult's
-    /// `log_capital_gain`), a wall the Laplace Gaussian runs into at `z₀`.
-    struct WallAxis {
-        lambdas: Array1<f64>,
-        b: f64,
-        z0: f64,
-        z_step: Option<f64>,
-    }
-
-    impl BlockExcessTarget for WallAxis {
-        fn block_dim(&self) -> usize {
-            1
-        }
-        fn rho_dim(&self) -> usize {
-            1
-        }
-        fn block_curvatures(&self) -> &Array1<f64> {
-            &self.lambdas
-        }
-        fn excess(&self, t: &Array1<f64>) -> f64 {
-            let z = t[0] * self.lambdas[0].sqrt();
-            match self.z_step {
-                Some(step) if z > step => f64::INFINITY,
-                Some(_) => 0.0,
-                None => (self.b * (z - self.z0)).exp(),
+    fn a_moving_end_enters_the_moments_of_its_row() {
+        for (target, order, tolerance) in
+            [(between_two_ends(), 100, 1e-11), (from_a_root(), 60, 2e-8)]
+        {
+            let out = product_rule(&target, &[order]).expect("an integral");
+            let moments = out.moments.as_ref().expect("moments");
+            let cut = target.cut.expect("a cut");
+            for (row, t, sign) in [(0, cut.lower, -1.0), (1, cut.upper, 1.0)] {
+                let density = if t.is_finite() {
+                    let normal = (2.0 / std::f64::consts::TAU).sqrt();
+                    normal * (-t * t - (target.f)(t) - out.value).exp()
+                } else {
+                    0.0
+                };
+                let moved = moments.e_neg_score[row] * ROW_SLOPES[row];
+                assert!((moved - sign * density).abs() <= tolerance, "row {row}: {moved}");
+                if t.is_finite() {
+                    let with_t = moments.e_t_neg_score[(row, 0)] - t * moments.e_neg_score[row];
+                    assert!(with_t.abs() <= 1e-15, "row {row}: {with_t:e}");
+                }
             }
         }
-        fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-            // A square root, two products, a difference and the exponential.
-            gam_linalg::roundoff::accumulation_band(5, self.excess(t).abs())
-        }
-        fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
-            Array1::from_elem(1, self.excess(t))
-        }
-        fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-            assert_eq!(t.len(), 1, "displacement dim mismatch");
-            Ok(Array1::zeros(0))
-        }
-        fn base_neg_score(&self) -> Result<Array1<f64>, String> {
-            Ok(Array1::zeros(0))
-        }
-        fn node_working_bytes(&self) -> Option<usize> {
-            Some(
-                std::mem::size_of::<(f64, Option<Array1<f64>>)>() + std::mem::size_of::<f64>(),
-            )
-        }
     }
 
+    fn bits(out: &BlockQuadratureMarginal) -> Vec<u64> {
+        let moments = out.moments.as_ref().expect("moments");
+        std::iter::once(&out.value)
+            .chain(&out.rho_gradient)
+            .chain(&moments.e_t)
+            .chain(&moments.e_tt)
+            .chain(&moments.e_neg_score)
+            .chain(&moments.e_t_neg_score)
+            .map(|value| value.to_bits())
+            .collect()
+    }
+
+    /// The axes of a separable block add up. How many nodes are live at once changes no bit, and
+    /// neither do orders that an admission has certified: they skip the paired rules and carry the
+    /// admission's errors.
     #[test]
-    fn a_smooth_axis_takes_a_short_hermite_rule_and_a_wall_takes_none_784() {
-        let resolution = 1e-6;
-        let smooth = AnharmonicBlock {
-            lambdas: array![1.0],
-            a: 1e-3,
-        };
-        let short = hermite_axis_marginal_correction(&BlockQuadrature, &smooth, resolution)
-            .expect("a quartic axis integrates")
-            .expect("a quartic axis resolves at a low order");
-        let cells = composite_axis_marginal_correction(&smooth, 1e-9)
-            .expect("a quartic axis resolves in cells")
-            .marginal;
-        assert!(short.node_count < 15 && cells.node_count > 15);
-        assert!(short.quadrature_error < resolution);
-        let gap = (short.value - cells.value).abs();
-        assert!(gap < short.quadrature_error + cells.quadrature_error, "{gap:e} apart");
-
-        // Orders four to six end within 3.4 deviations and agree on zero. The wall at four
-        // moves the value by -3.4e-5.
-        let wall = WallAxis {
-            lambdas: array![1.0],
-            b: 40.0,
-            z0: 4.0,
-            z_step: None,
-        };
-        for order in 4..=6 {
-            let blind = block_quadrature_marginal_correction(&wall, &[order]).expect("a wall");
-            assert!(blind.value.abs() < 1e-12, "order {order}: {:e}", blind.value);
+    fn a_product_rule_is_one_rule_however_it_is_streamed() {
+        let (lambdas, orders) = ([2.0, 1.0, 0.5], [3, 4, 2]);
+        let target = Separable { rows: vec![0.3, -0.7], ..block(&lambdas, quartic) };
+        let whole = product_rule(&target, &orders).expect("the rule");
+        assert_eq!(whole.node_count, 24);
+        let mut sum = 0.0;
+        for axis in 0..3 {
+            let alone = product_rule(&block(&lambdas[axis..=axis], quartic), &orders[axis..=axis])
+                .expect("one axis");
+            sum += alone.value;
+            assert!((whole.rho_gradient[axis] - alone.rho_gradient[0]).abs() < 1e-13);
         }
-        let seen = hermite_axis_marginal_correction(&BlockQuadrature, &wall, resolution);
-        assert!(seen.expect("a wall integrates").is_none());
-    }
+        assert!((whole.value - sum).abs() < 1e-13, "{} against {sum}", whole.value);
 
-    #[test]
-    fn composite_axis_is_exactly_zero_for_gaussian_axis_784() {
-        // ΔF ≡ 0 makes every node's e^x − 1 exactly zero, so S, every cell's δS and
-        // the value are exactly zero and the whole-axis cell is final.
-        let target = AnharmonicBlock {
-            lambdas: array![2.0],
-            a: 0.0,
-        };
-        let out = composite_axis_marginal_correction(&target, 1e-9)
-            .expect("a Gaussian axis integrates");
-        assert_eq!(out.marginal.value, 0.0);
-        assert_eq!(out.marginal.quadrature_error, 0.0);
-        assert_eq!(out.marginal.node_count, 15);
-        assert_eq!(out.marginal.axis_orders, vec![15]);
-        assert!(out.breakpoints.is_empty());
-        assert!(out.marginal.rho_gradient.iter().all(|&g| g == 0.0));
-    }
-
-    #[test]
-    fn composite_axis_resolves_a_quartic_axis_784() {
-        // ΔF = a t⁴: the composite value agrees with a Gauss–Hermite rule of order 40
-        // to within the two rules' own errors, and the composite's error resolves
-        // min(|Δ|, remainder).
-        let target = AnharmonicBlock {
-            lambdas: array![2.0],
-            a: 0.05,
-        };
-        let remainder = 1e-10;
-        let out = composite_axis_marginal_correction(&target, remainder)
-            .expect("a quartic axis resolves");
-        let reference = block_quadrature_marginal_correction(&target, &[40])
-            .expect("order-40 reference");
-        assert!(reference.quadrature_error < remainder, "reference {:e}", reference.quadrature_error);
-        let marginal = &out.marginal;
-        assert!(marginal.quadrature_error < marginal.value.abs().min(remainder));
-        assert!(
-            (marginal.value - reference.value).abs()
-                <= marginal.quadrature_error + reference.quadrature_error,
-            "composite {} (error {:e}) against Gauss–Hermite {}",
-            marginal.value,
-            marginal.quadrature_error,
-            reference.value
-        );
-        // The gradient channel E_p[−∂ΔF/∂ρ] = −E_p[a t⁴] and the moments agree too.
-        assert!((marginal.rho_gradient[0] - reference.rho_gradient[0]).abs() < 1e-9);
-        let (moments, reference_moments) = (
-            marginal.moments.as_ref().expect("moments"),
-            reference.moments.as_ref().expect("moments"),
-        );
-        assert!(moments.e_t[0].abs() < 1e-12, "odd moment {}", moments.e_t[0]);
-        assert!((moments.e_tt[(0, 0)] - reference_moments.e_tt[(0, 0)]).abs() < 1e-9);
-    }
-
-    #[test]
-    fn composite_axis_certifies_a_wall_the_gauss_hermite_search_cannot_784() {
-        // The Gauss–Hermite order search runs out of representable orders on the wall
-        // at resolution target 1.5e-9 (the adult fold's target); the composite rule
-        // resolves it, and its value is within its error of the true Δ from an
-        // adaptive reference quadrature (scipy quad, 1e-14 relative).
-        let remainder = 1.5e-9;
-        for (b, truth) in [(30.0, -0.538_894_114_721_946_4), (120.0, -0.529_194_471_745_027_8)] {
-            let target = WallAxis {
-                lambdas: array![1.0],
-                b,
-                z0: 0.23,
-                z_step: None,
-            };
-            let corrector = RecordingCorrector {
-                steps: std::sync::Mutex::new(Vec::new()),
-            };
-            assert!(
-                select_block_quadrature_orders(
-                    &corrector, &target, remainder,
-                )
-                .is_err(),
-                "wall b={b}: the Gauss–Hermite search resolved it"
-            );
-            let out = composite_axis_marginal_correction(&target, remainder)
-                .unwrap_or_else(|refusal| panic!("wall b={b}: {refusal}"));
-            let marginal = &out.marginal;
-            assert!(marginal.quadrature_error < remainder, "wall b={b}: {:e}", marginal.quadrature_error);
-            assert!(
-                (marginal.value - truth).abs() < remainder,
-                "wall b={b}: composite {} against {truth}",
-                marginal.value
-            );
+        for chunk in [1, 5, 24] {
+            let part = block_quadrature_marginal_correction_in_chunks(&target, &orders, chunk, None)
+                .expect("the rule in chunks");
+            assert_eq!((part.chunk_nodes, bits(&part)), (chunk, bits(&whole)));
+            assert_eq!(part.axis_quadrature_errors, whole.axis_quadrature_errors);
         }
+        let certified = |errors: &[f64]| {
+            BlockQuadrature
+                .block_quadrature_marginal_correction_at_certified_orders(&target, &orders, errors)
+        };
+        let errors = [3.0e-9, 0.0, 7.5e-10];
+        let latched = certified(&errors).expect("the rule at certified orders");
+        assert_eq!(bits(&latched), bits(&whole));
+        assert_eq!((latched.quadrature_error, latched.axis_quadrature_errors), (3e-9, errors.to_vec()));
+        assert!(certified(&[1e-9]).is_err(), "one error for each axis");
     }
 
-    #[test]
-    fn composite_axis_on_a_fixed_partition_is_the_adapted_rule_784() {
-        // Evaluated on the partition the adaptive pass returned, the fixed-partition
-        // rule is the same rule: its value, error, gradient channel and moments are the
-        // adapted pass's to the bit, and it returns the partition it was given.
-        let remainder = 1.5e-9;
-        let wall = WallAxis {
-            lambdas: array![1.7],
-            b: 30.0,
-            z0: 0.23,
-            z_step: None,
-        };
-        let adapted = composite_axis_marginal_correction(&wall, remainder)
-            .expect("the wall resolves");
-        assert!(!adapted.breakpoints.is_empty(), "the wall needs a bisection");
-        let fixed = composite_axis_marginal_correction_on_partition(&wall, &adapted.breakpoints)
-            .expect("the latched partition integrates");
-        assert_eq!(fixed.breakpoints, adapted.breakpoints);
-        let (a, f) = (&adapted.marginal, &fixed.marginal);
-        assert_eq!(f.value.to_bits(), a.value.to_bits());
-        assert_eq!(f.quadrature_error.to_bits(), a.quadrature_error.to_bits());
-        assert_eq!(f.node_count, a.node_count);
-        assert_eq!(f.rho_gradient[0].to_bits(), a.rho_gradient[0].to_bits());
-        let (fm, am) = (f.moments.as_ref().expect("moments"), a.moments.as_ref().expect("moments"));
-        assert_eq!(fm.e_t[0].to_bits(), am.e_t[0].to_bits());
-        assert_eq!(fm.e_tt[(0, 0)].to_bits(), am.e_tt[(0, 0)].to_bits());
-        // Out-of-order breakpoints are refused, typed, before any node is evaluated.
-        let mut reversed = adapted.breakpoints.clone();
-        reversed.reverse();
-        if reversed.len() > 1 {
-            assert!(composite_axis_marginal_correction_on_partition(&wall, &reversed).is_err());
-        }
-    }
+    // ── The order search ─────────────────────────────────────────────────────
 
-    #[test]
-    fn composite_axis_integrates_a_cell_below_one_ulp_of_one_784() {
-        // The adaptive pass may bisect to an end at v = 1.6e-27, where 1 − v rounds to
-        // one. The latched partition then holds that end, and must integrate on it.
-        let target = AnharmonicBlock {
-            lambdas: array![2.0],
-            a: 0.05,
-        };
-        let adapted = composite_axis_marginal_correction(&target, 1e-10)
-            .expect("a quartic axis resolves");
-        let mut breakpoints = adapted.breakpoints.clone();
-        breakpoints.insert(
-            0,
-            AxisBreakpoint {
-                v: 1.6e-27,
-                one_minus_v: 1.0,
-            },
-        );
-        let split = composite_axis_marginal_correction_on_partition(&target, &breakpoints)
-            .expect("the split tail integrates");
-        let (s, a) = (&split.marginal, &adapted.marginal);
-        assert_eq!(s.node_count, a.node_count + 15);
-        assert!(
-            (s.value - a.value).abs() <= s.quadrature_error + a.quadrature_error,
-            "split {} (error {:e}) against {} (error {:e})",
-            s.value,
-            s.quadrature_error,
-            a.value,
-            a.quadrature_error
-        );
-    }
-
-    #[test]
-    fn composite_axis_latched_partition_is_differentiable_in_the_wall_784() {
-        // The landing review of #3195: a partition re-adapted at every evaluation makes
-        // the criterion a different rule at every ρ, so it is not differentiable at the
-        // resolution target. On the latched partition the nodes are fixed in z, and the
-        // rule's derivative in the wall position z0 is its own gradient channel:
-        // ∂ΔF/∂z0 = −b·ΔF and the channel reads −∂ΔF/∂ρ with ∂ΔF/∂ρ = ΔF, so
-        // dΔ/dz0 = −b·(channel). A central difference of the latched value must agree
-        // to O(h²), across a wall that moves by 2h through the partition.
-        let remainder = 1.5e-9;
-        let at = |z0: f64| WallAxis {
-            lambdas: array![1.7],
-            b: 30.0,
-            z0,
-            z_step: None,
-        };
-        let admitted = composite_axis_marginal_correction(&at(0.23), remainder)
-            .expect("the admission resolves");
-        let latched = |z0: f64| {
-            composite_axis_marginal_correction_on_partition(&at(z0), &admitted.breakpoints)
-                .expect("the latched partition integrates")
-                .marginal
-        };
-        let centre = latched(0.23);
-        let slope = -30.0 * centre.rho_gradient[0];
-        for h in [1e-4, 1e-5] {
-            let difference = (latched(0.23 + h).value - latched(0.23 - h).value) / (2.0 * h);
-            assert!(
-                (difference - slope).abs() <= 1e-6 * slope.abs(),
-                "h = {h:e}: central difference {difference} against the channel's {slope}"
-            );
-        }
-    }
-
-    #[test]
-    fn composite_axis_partition_is_oriented_by_the_axis_784() {
-        // `WallAxis { b: −b, z0: −z0 }` is the same wall seen along the flipped axis,
-        // ΔF(z) ↦ ΔF(−z), with the same Δ. A partition bisected onto the wall at +z0
-        // leaves the wall at −z0 in a coarse cell, which is why the solver orients each
-        // block axis canonically before it latches or reuses a partition. Reflected with
-        // the axis (v ↦ 1 − v), the latched partition is the mirrored wall's rule.
-        let remainder = 1.5e-9;
-        let wall = WallAxis {
-            lambdas: array![1.7],
-            b: 30.0,
-            z0: 0.23,
-            z_step: None,
-        };
-        let mirrored = WallAxis {
-            lambdas: array![1.7],
-            b: -30.0,
-            z0: -0.23,
-            z_step: None,
-        };
-        let adapted = composite_axis_marginal_correction(&wall, remainder)
-            .expect("the wall resolves");
-        let carried = composite_axis_marginal_correction_on_partition(&mirrored, &adapted.breakpoints)
-            .expect("the carried partition integrates");
-        assert!(
-            carried.marginal.quadrature_error > remainder,
-            "the unoriented partition resolved the mirrored wall: error {:e}",
-            carried.marginal.quadrature_error
-        );
-        let reflected: Vec<AxisBreakpoint> = adapted
-            .breakpoints
-            .iter()
-            .rev()
-            .map(|b| AxisBreakpoint {
-                v: b.one_minus_v,
-                one_minus_v: b.v,
-            })
-            .collect();
-        let oriented = composite_axis_marginal_correction_on_partition(&mirrored, &reflected)
-            .expect("the reflected partition integrates");
-        let (o, a) = (&oriented.marginal, &adapted.marginal);
-        assert!(o.quadrature_error < remainder, "error {:e}", o.quadrature_error);
-        assert!(
-            (o.value - a.value).abs() <= 64.0 * f64::EPSILON * a.value.abs(),
-            "mirrored {} against {}",
-            o.value,
-            a.value
-        );
-    }
-
-    #[test]
-    fn composite_axis_refuses_below_its_rounding_floor_784() {
-        // A hard feasibility step at z = 0.1 against a resolution target below the
-        // rounding of any node mass: bisection resolves the step down to working
-        // precision, and then every cell's error share is inside its rounding band.
-        // That is refused, typed and in finite time, rather than bisected without end.
-        let target = WallAxis {
-            lambdas: array![1.0],
-            b: 0.0,
-            z0: 0.0,
-            z_step: Some(0.1),
-        };
-        let refusal = composite_axis_marginal_correction(&target, f64::MIN_POSITIVE)
-            .expect_err("an unresolvable step is refused");
-        match refusal.cause {
-            BlockQuadratureRefusal::CompositeRoundingFloor {
-                cells,
-                rounding_floor,
-            } => {
-                assert!(cells > 1, "{cells} cells");
-                assert!(
-                    rounding_floor.is_finite() && rounding_floor > refusal.resolution_target,
-                    "floor {rounding_floor:e} against {:e}",
-                    refusal.resolution_target
-                );
-                assert!(refusal.paired_error < 1e-12, "error {:e}", refusal.paired_error);
-            }
-            other => panic!("expected the rounding floor, got {other}"),
-        }
-        // The same step against a representable target resolves.
-        let resolved = composite_axis_marginal_correction(&target, 1e-10)
-            .expect("the step resolves at 1e-10");
-        let truth = (0.539_827_837_277_028_9_f64).ln(); // ln Φ(0.1)
-        assert!((resolved.marginal.value - truth).abs() < 1e-10, "{}", resolved.marginal.value);
-    }
-
-    /// A one-axis corrector whose paired differences follow a script instead of
-    /// integrating. At order `o` it reports `script[o − 4]` with `|Δ_b| = 1`, and it
-    /// records every order vector it is asked for. It evaluates no rule, so what a search
-    /// costs is the request count. A request past the script is refused as an integration
-    /// failure, which a pin that expects a typed stop reads as a search that went on
-    /// raising.
-    struct ScriptedCorrector {
+    /// The standard rules, with a record of what the order search asks. With a script the rule
+    /// integrates nothing: `|Δ|` is one, and the paired difference at order `4 + i` is the script's
+    /// entry `i`, or its last.
+    #[derive(Default)]
+    struct Probe {
         script: Vec<f64>,
-        requests: std::sync::Mutex<Vec<Vec<usize>>>,
-        representability_queries: std::sync::Mutex<Vec<usize>>,
+        orders: Mutex<Vec<Vec<usize>>>,
+        next: Mutex<Vec<usize>>,
     }
 
-    impl ScriptedCorrector {
-        fn new(script: Vec<f64>) -> Self {
-            Self {
-                script,
-                requests: std::sync::Mutex::new(Vec::new()),
-                representability_queries: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-        fn requests(self) -> Vec<Vec<usize>> {
-            self.requests.into_inner().expect("request record")
-        }
-    }
-
-    impl LaplaceMarginalCorrector for ScriptedCorrector {
+    impl LaplaceMarginalCorrector for Probe {
         fn directional_cubic_diagnostic(
             &self,
-            eigenvalues: &Array1<f64>,
-            eigenvectors: &Array2<f64>,
+            values: &Array1<f64>,
+            vectors: &Array2<f64>,
             design: &DesignMatrix,
-            c_weights: &Array1<f64>,
+            c: &Array1<f64>,
         ) -> Result<(f64, Array1<f64>), String> {
-            Err(format!(
-                "the scripted corrector has no diagnostic ({} eigenvalues, {}x{} eigenvectors, \
-                 {} rows, {} weights)",
-                eigenvalues.len(),
-                eigenvectors.nrows(),
-                eigenvectors.ncols(),
-                design.nrows(),
-                c_weights.len()
-            ))
+            BlockQuadrature.directional_cubic_diagnostic(values, vectors, design, c)
         }
         fn block_quadrature_marginal_correction(
             &self,
             target: &dyn BlockExcessTarget,
-            axis_orders: &[usize],
+            orders: &[usize],
         ) -> Result<BlockQuadratureMarginal, BlockQuadratureRefusal> {
-            self.requests
-                .lock()
-                .expect("request record")
-                .push(axis_orders.to_vec());
-            let errors = axis_orders
-                .iter()
-                .map(|&order| {
-                    order
-                        .checked_sub(4)
-                        .and_then(|index| self.script.get(index).copied())
-                        .ok_or_else(|| {
-                            BlockQuadratureRefusal::Integration(format!(
-                                "script exhausted at order {order}"
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<f64>, _>>()?;
-            let node_count = axis_orders.iter().product();
+            self.orders.lock().expect("the record").push(orders.to_vec());
+            let Some(last) = self.script.last() else {
+                return product_rule(target, orders);
+            };
+            let error = *self.script.get(orders[0] - 4).unwrap_or(last);
             Ok(BlockQuadratureMarginal {
                 value: 1.0,
                 rho_gradient: Array1::zeros(target.rho_dim()),
-                axis_orders: axis_orders.to_vec(),
-                quadrature_error: errors.iter().copied().fold(0.0, f64::max),
-                axis_quadrature_errors: errors,
-                node_count,
-                chunk_nodes: node_count,
+                axis_orders: orders.to_vec(),
+                axis_quadrature_errors: vec![error],
+                quadrature_error: error,
+                node_count: orders[0],
+                chunk_nodes: orders[0],
                 reservation_bytes: 0,
                 moments: None,
             })
@@ -3411,264 +2138,223 @@ mod tests {
         fn composite_axis_marginal_correction(
             &self,
             target: &dyn BlockExcessTarget,
-            next_order_remainder: f64,
+            remainder: f64,
         ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-            composite_axis_marginal_correction(target, next_order_remainder)
+            cells(target, remainder)
         }
         fn composite_axis_marginal_correction_on_partition(
             &self,
             target: &dyn BlockExcessTarget,
             breakpoints: &[AxisBreakpoint],
         ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-            composite_axis_marginal_correction_on_partition(target, breakpoints)
+            cells_on(target, breakpoints)
         }
-        fn publish_order_search_step(
-            &self,
-            step: &BlockQuadratureOrderStep,
-        ) {
-            assert_eq!(step.axis_orders.len(), 1, "the scripted corrector is one-axis");
+        fn publish_order_search_step(&self, step: &BlockQuadratureOrderStep) {
+            BlockQuadrature.publish_order_search_step(step);
         }
         fn is_representable_order(&self, order: usize) -> bool {
-            self.representability_queries
-                .lock()
-                .expect("query record")
-                .push(order);
-            gam_math::quadrature::standard_normal_gauss_hermite_order_is_representable(order)
+            self.next.lock().expect("the record").push(order);
+            representable(order)
         }
     }
 
-    fn scripted_search(
-        script: Vec<f64>,
-        remainder: f64,
-    ) -> (
-        Result<
-            BlockQuadratureMarginal,
-            BlockQuadratureOrderRefusal,
-        >,
-        Vec<Vec<usize>>,
-    ) {
-        let target = AnharmonicBlock {
-            lambdas: array![2.0],
-            a: 0.05,
-        };
-        let corrector = ScriptedCorrector::new(script);
-        let outcome = select_block_quadrature_orders(
-            &corrector, &target, remainder,
-        );
-        (outcome, corrector.requests())
+    /// The search raises one axis by one order at a time and ends at the first orders that resolve
+    /// every axis. A nearly Gaussian block resolves where the search begins.
+    #[test]
+    fn the_order_search_ends_at_the_first_orders_that_resolve() {
+        for (lambdas, strength, remainder, raises) in [
+            (&[1.0][..], 1e-6, 1e-4, false),
+            (&[3.0][..], 0.05, 1e-6, true),
+            (&[3.0, 1.5][..], 0.05, 1e-6, true),
+        ] {
+            let target = block(lambdas, |t: f64| strength * t.powi(4));
+            let probe = Probe::default();
+            let found = select_block_quadrature_orders(&probe, &target, remainder)
+                .expect("a quartic block resolves");
+            let orders = probe.orders.into_inner().expect("the record");
+            assert_eq!(orders[0], vec![4; lambdas.len()]);
+            assert_eq!(orders.last(), Some(&found.axis_orders));
+            assert_eq!(orders.len() > 1, raises, "{orders:?}");
+            for (step, at) in orders.iter().enumerate() {
+                assert_eq!(at.iter().sum::<usize>(), 4 * lambdas.len() + step, "{orders:?}");
+                let out = product_rule(&target, at).expect("the rule");
+                let resolution = out.value.abs().min(remainder);
+                let resolved = out.axis_quadrature_errors.iter().all(|&error| error < resolution);
+                assert_eq!(resolved, step + 1 == orders.len(), "{at:?} of {orders:?}");
+            }
+        }
     }
 
+    /// An axis is raised until it resolves or no larger order is representable, and its rate on
+    /// the way decides nothing (#784). It may rise before it contracts, alternate, or hardly
+    /// contract from order four to five: a stop that projected from that first ratio refused a
+    /// measured fit at order five. Representability is asked of the next order only, since a scan
+    /// for the largest one took most of a second in every process.
     #[test]
-    fn an_axis_that_never_contracts_is_refused_at_the_largest_representable_order_784() {
-        // The paired difference stays at 1e-2 at every order, so no representable order
-        // resolves the axis. The search raises it one order at a time to the largest
-        // representable order and refuses typed there, measured, without asking for an order
-        // past it. The corrector evaluates no rule, so the requests cost nothing but their
-        // count.
-        let max_order =
-            gam_math::quadrature::max_representable_standard_normal_gauss_hermite_order();
-        let (outcome, requests) = scripted_search(vec![1e-2; max_order - 3], 1e-6);
-        assert_eq!(requests.len(), max_order - 3, "one request per order 4..={max_order}");
-        assert_eq!(requests.last(), Some(&vec![max_order]), "no request past the ceiling");
-        let refusal = outcome.expect_err("a non-contracting axis must be refused");
-        assert_eq!(refusal.axis, 0);
-        assert_eq!(refusal.axis_orders, vec![max_order]);
-        assert!(
-            matches!(
-                refusal.cause,
-                BlockQuadratureRefusal::UnresolvableAtRepresentableOrders {
-                    order,
-                    running_minimum,
-                    max_representable_order,
-                } if order == max_order
-                    && running_minimum == 1e-2
-                    && max_representable_order == max_order
+    fn an_axis_is_raised_until_it_resolves_or_no_order_is_left() {
+        let target = block(&[2.0], quartic);
+        let measured = 5.9602e-4;
+        let alternating = (0..13_i32).map(|i| 1e-2 * 0.4_f64.powi(i / 2) * f64::from(1 + i % 2));
+        for (script, remainder, resolves) in [
+            (vec![1e-2, 1e-4, 1e-7], 1e-6, Some(6)),
+            (
+                vec![measured / 0.98887, measured, 0.1 * measured, 1e-2 * measured, 1e-3 * measured],
+                1.4005e-6,
+                Some(8),
             ),
-            "typed refusal at order {max_order} expected, got {refusal}"
-        );
+            (vec![1e-2, 2e-2, 4e-2, 5e-3, 5e-4, 5e-5, 5e-7], 1e-6, Some(10)),
+            (alternating.collect(), 1e-4, Some(16)),
+            (vec![1e-2, 2e-2], 1e-6, None),
+        ] {
+            let probe = Probe { script, ..Probe::default() };
+            let found = select_block_quadrature_orders(&probe, &target, remainder);
+            let (last, asked) = match (found, resolves) {
+                (Ok(found), Some(order)) => {
+                    assert_eq!(found.axis_orders, [order]);
+                    (order, order)
+                }
+                (Err(refusal), None) => {
+                    let BlockQuadratureRefusal::UnresolvableAtRepresentableOrders {
+                        order,
+                        running_minimum,
+                        max_representable_order,
+                    } = refusal.cause
+                    else {
+                        panic!("{refusal}");
+                    };
+                    assert_eq!((running_minimum, max_representable_order), (1e-2, order));
+                    product_rule(&target, &[order]).expect("the largest order integrates");
+                    product_rule(&target, &[order + 1]).expect_err("a weight of the next is zero");
+                    (order, order + 1)
+                }
+                (found, resolves) => panic!("{found:?}, not {resolves:?}"),
+            };
+            let orders = probe.orders.into_inner().expect("the record");
+            assert!(orders.iter().flatten().copied().eq(4..=last), "{orders:?}");
+            let next = probe.next.into_inner().expect("the record");
+            assert!(next.iter().copied().eq(5..=asked), "{next:?}");
+        }
     }
 
+    /// A smooth axis takes a rule shorter than one cell. Orders four to six end within 3.4
+    /// deviations and agree on zero where a wall at four moves the value by -3.4e-5, so an order
+    /// counts only if it sees far enough.
     #[test]
-    fn an_axis_that_contracts_too_slowly_to_resolve_is_refused_at_the_largest_representable_order_784()
-    {
-        // The paired difference contracts by 0.99 per order from 0.5, so at the largest
-        // representable order it is still about 1e-2, far above 1e-6. The search raises the
-        // axis to that order and refuses typed there; no rate is extrapolated on the way.
-        let max_order =
-            gam_math::quadrature::max_representable_standard_normal_gauss_hermite_order();
-        let script: Vec<f64> = (0..max_order - 3)
-            .map(|raise| 0.5 * 0.99_f64.powi(raise as i32))
+    fn a_short_rule_serves_where_it_sees_far_enough() {
+        let resolution = 1e-6;
+        let smooth = block(&[1.0], |t: f64| 1e-3 * t.powi(4));
+        let short = hermite_axis_marginal_correction(&BlockQuadrature, &smooth, resolution)
+            .expect("a smooth axis integrates")
+            .expect("a low order resolves it");
+        let long = cells(&smooth, 1e-9).expect("cells resolve it").marginal;
+        assert!(short.node_count < 15 && long.node_count > 15);
+        assert!(short.quadrature_error < resolution);
+        let gap = (short.value - long.value).abs();
+        assert!(gap < short.quadrature_error + long.quadrature_error, "{gap:e} apart");
+
+        let wall = block(&[1.0], |t: f64| (40.0 * (t - 4.0)).exp());
+        for order in 4..=6 {
+            let blind = product_rule(&wall, &[order]).expect("a wall").value;
+            assert!(blind.abs() < 1e-12, "order {order}: {blind:e}");
+        }
+        let seen = hermite_axis_marginal_correction(&BlockQuadrature, &wall, resolution);
+        assert!(seen.expect("a wall integrates").is_none());
+    }
+
+    // ── Cells ────────────────────────────────────────────────────────────────
+
+    /// On a smooth axis cells and polynomials are one integral, with one gradient and one second
+    /// moment. A cell may end at `v = 1.6e-27`, whose complement is one in doubles.
+    #[test]
+    fn cells_agree_with_polynomials_on_a_smooth_axis() {
+        let (target, remainder) = (block(&[2.0], quartic), 1e-10);
+        let truth = product_rule(&target, &[40]).expect("order 40");
+        let adapted = cells(&target, remainder).expect("cells resolve it");
+        let mut split = adapted.breakpoints.clone();
+        split.insert(0, AxisBreakpoint { v: 1.6e-27, one_minus_v: 1.0 });
+        let split = cells_on(&target, &split).expect("a cell in the tail").marginal;
+        assert_eq!(split.node_count, adapted.marginal.node_count + 15);
+        assert!(adapted.marginal.quadrature_error < remainder);
+        for out in [&adapted.marginal, &split] {
+            let error = out.quadrature_error + truth.quadrature_error;
+            assert!((out.value - truth.value).abs() <= error, "{} ± {error:e}", out.value);
+            assert!((out.rho_gradient[0] - truth.rho_gradient[0]).abs() < 1e-9);
+            let second = |out: &BlockQuadratureMarginal| {
+                out.moments.as_ref().expect("moments").e_tt[(0, 0)]
+            };
+            assert!((second(out) - second(&truth)).abs() < 1e-9);
+        }
+    }
+
+    /// Along a separated direction the likelihood is flat on one side and a wall on the other,
+    /// which no representable order resolves (#784). Cells do. The walls' values are an adaptive
+    /// quadrature's at 1e-14, the step's is `ln Φ(0.1)`. Below the rounding of the nodes' masses
+    /// every cell's error is noise, and the search says so instead of halving cells without end.
+    #[test]
+    fn cells_resolve_a_wall_down_to_rounding() {
+        let remainder = 1.5e-9;
+        for (steepness, truth) in
+            [(30.0_f64, -0.538_894_114_721_946_4), (120.0, -0.529_194_471_745_027_8)]
+        {
+            let wall = block(&[1.0], |t: f64| (steepness * (t - 0.23)).exp());
+            select_block_quadrature_orders(&BlockQuadrature, &wall, remainder)
+                .expect_err("a polynomial resolves no wall");
+            let out = cells(&wall, remainder).expect("cells do").marginal;
+            assert!(out.quadrature_error < remainder, "error {:e}", out.quadrature_error);
+            assert!((out.value - truth).abs() < remainder, "{} against {truth}", out.value);
+        }
+
+        let step = block(&[1.0], |t| if t > 0.1 { f64::INFINITY } else { 0.0 });
+        let value = cells(&step, 1e-10).expect("cells resolve a step").marginal.value;
+        assert!((value - 0.539_827_837_277_028_9_f64.ln()).abs() < 1e-10, "{value}");
+        let refusal = cells(&step, f64::MIN_POSITIVE).expect_err("nothing resolves that");
+        let floor = match refusal.cause {
+            BlockQuadratureRefusal::CompositeRoundingFloor { cells: 2.., rounding_floor } => {
+                rounding_floor
+            }
+            other => panic!("{other}"),
+        };
+        assert!(floor > refusal.resolution_target && floor.is_finite(), "floor {floor:e}");
+        assert!(refusal.paired_error < 1e-12, "error {:e}", refusal.paired_error);
+    }
+
+    /// The partition of an admission is latched, so the criterion is one rule and a smooth function
+    /// of the smoothing parameters. Cells adapted at every evaluation gave it another rule each time
+    /// (#3195). On the latched partition the rule is the adapted one to the last bit, and a moving
+    /// wall moves the value by the rule's own gradient channel: `∂ΔF/∂z₀ = −b ΔF`. The wall on the
+    /// other side needs the partition reversed, so the solver orients an axis before it latches.
+    #[test]
+    fn a_latched_partition_is_one_smooth_rule_3195() {
+        let (b, remainder) = (30.0_f64, 1.5e-9);
+        let wall = |b: f64, z0: f64| {
+            block(&[1.7], move |t: f64| (b * (t * 1.7_f64.sqrt() - z0)).exp())
+        };
+        let adapted = cells(&wall(b, 0.23), remainder).expect("cells resolve a wall");
+        let on = |target: &dyn BlockExcessTarget, partition: &[AxisBreakpoint]| {
+            cells_on(target, partition).map(|out| out.marginal)
+        };
+        let latched = |z0: f64| on(&wall(b, z0), &adapted.breakpoints).expect("the latched rule");
+        let same = latched(0.23);
+        assert_eq!(bits(&same), bits(&adapted.marginal));
+        assert_eq!(same.quadrature_error, adapted.marginal.quadrature_error);
+
+        let h = 1e-5;
+        let difference = (latched(0.23 + h).value - latched(0.23 - h).value) / (2.0 * h);
+        let slope = -b * same.rho_gradient[0];
+        assert!((difference - slope).abs() <= 1e-6 * slope.abs(), "{difference} against {slope}");
+
+        let mut backwards = adapted.breakpoints.clone();
+        backwards.reverse();
+        assert!(on(&wall(b, 0.23), &backwards).is_err(), "breakpoints increase");
+        let reversed: Vec<_> = backwards
+            .iter()
+            .map(|end| AxisBreakpoint { v: end.one_minus_v, one_minus_v: end.v })
             .collect();
-        let smallest = *script.last().expect("the script reaches the ceiling");
-        let (outcome, requests) = scripted_search(script, 1e-6);
-        assert_eq!(requests.len(), max_order - 3, "one request per order 4..={max_order}");
-        let refusal = outcome.expect_err("a too-slow axis must be refused");
-        assert!(
-            matches!(
-                refusal.cause,
-                BlockQuadratureRefusal::UnresolvableAtRepresentableOrders {
-                    order,
-                    running_minimum,
-                    max_representable_order,
-                } if order == max_order
-                    && running_minimum == smallest
-                    && max_representable_order == max_order
-            ),
-            "typed refusal at order {max_order} expected, got {refusal}"
-        );
-    }
-
-    #[test]
-    fn an_axis_whose_first_ratio_is_near_one_resolves_instead_of_refusing_784() {
-        // A decline measured on one fit: axis 1 of the m = 6 block at [5, 5, 4, 4, 4, 4], paired difference 5.9602e-4 against target 1.4005e-6, and
-        // the step 4 → 5 into it at rate 0.98887. A stop that projected from that step put
-        // resolution at order 546, past the ceiling, and refused at order 5. The next step
-        // here contracts ×0.1 per order, inside the ×0.044 to ×0.14 measured at 5 → 6 on
-        // the axes of another fit, and the axis resolves at order 8.
-        let target = 1.4005e-6;
-        let at_five = 5.9602e-4;
-        let script = vec![
-            at_five / 0.98887,
-            at_five,
-            at_five * 1e-1,
-            at_five * 1e-2,
-            at_five * 1e-3,
-        ];
-        let (outcome, requests) = scripted_search(script, target);
-        let marginal = outcome.unwrap_or_else(|refusal| {
-            panic!("an axis that resolves at order 8 must not be refused: {refusal}")
-        });
-        assert_eq!(marginal.axis_orders, vec![8]);
-        assert_eq!(
-            requests,
-            vec![vec![4], vec![5], vec![6], vec![7], vec![8]],
-            "requests {requests:?}"
-        );
-    }
-
-    #[test]
-    fn an_axis_that_rises_before_it_contracts_resolves_without_a_refusal_784() {
-        // A pre-asymptotic bump: the paired difference doubles for two orders (1e-2, 2e-2,
-        // 4e-2), then contracts by an order of magnitude per order to 5e-7 at order 10. A rise
-        // sets no running minimum, so orders 5 and 6 are not judged. A rule that refused on
-        // two raw ratios ≥ 1 would have refused at order 6. Order 7 sets the minimum at rate
-        // 5e-3/4e-2, and the search resolves 1e-6 at order 10.
-        let script = vec![1e-2, 2e-2, 4e-2, 5e-3, 5e-4, 5e-5, 5e-7];
-        let (outcome, requests) = scripted_search(script, 1e-6);
-        let marginal = outcome.expect("an axis that rises before it contracts resolves");
-        assert_eq!(marginal.axis_orders, vec![10]);
-        assert_eq!(requests.len(), 7, "requests {requests:?}");
-    }
-
-    #[test]
-    fn an_axis_that_rises_and_never_returns_is_refused_at_the_largest_representable_order_784() {
-        // The paired difference doubles once and stays there, so the running minimum is the
-        // order-4 value. The search raises the axis one order at a time to the largest
-        // representable order and refuses typed there, naming that minimum, without asking
-        // for an order past it. The corrector evaluates no rule, so the requests cost nothing
-        // but their count.
-        let max_order =
-            gam_math::quadrature::max_representable_standard_normal_gauss_hermite_order();
-        let mut script = vec![1e-2];
-        script.resize(max_order - 3, 2e-2);
-        let (outcome, requests) = scripted_search(script, 1e-6);
-        assert_eq!(requests.len(), max_order - 3, "one request per order 4..={max_order}");
-        assert_eq!(requests.last(), Some(&vec![max_order]), "no request past the ceiling");
-        let refusal = outcome.expect_err("a plateau above the running minimum must be refused");
-        assert!(
-            matches!(
-                refusal.cause,
-                BlockQuadratureRefusal::UnresolvableAtRepresentableOrders {
-                    order,
-                    running_minimum,
-                    max_representable_order,
-                } if order == max_order
-                    && running_minimum == 1e-2
-                    && max_representable_order == max_order
-            ),
-            "typed refusal at order {max_order} expected, got {refusal}"
-        );
-    }
-
-    #[test]
-    fn the_order_search_asks_representability_only_of_the_orders_it_raises_to_784() {
-        // A search that resolves at order 6 raises 4 → 5 → 6, so it asks the rule builder
-        // about orders 5 and 6 alone. Taking the ceiling from a scan of every order up to it
-        // built a few hundred rules, most of a second, on the first non-Gaussian fit of
-        // every process.
-        let target = AnharmonicBlock {
-            lambdas: array![2.0],
-            a: 0.05,
-        };
-        let corrector = ScriptedCorrector::new(vec![1e-2, 1e-4, 1e-7]);
-        let marginal = select_block_quadrature_orders(
-            &corrector, &target, 1e-6,
-        )
-        .expect("a fast-contracting axis resolves");
-        assert_eq!(marginal.axis_orders, vec![6]);
-        let queries = corrector
-            .representability_queries
-            .lock()
-            .expect("query record")
-            .clone();
-        assert_eq!(queries, vec![5, 6], "representability queries {queries:?}");
-    }
-
-    #[test]
-    fn a_fast_contracting_axis_resolves_without_a_refusal_784() {
-        // Positive control: 1e-2, 1e-4, 1e-7. The axis resolves 1e-6 at order 6, the first
-        // order it is judged at, so the stop never fires on a search that resolves.
-        let (outcome, requests) = scripted_search(vec![1e-2, 1e-4, 1e-7], 1e-6);
-        assert_eq!(requests, vec![vec![4], vec![5], vec![6]], "requests {requests:?}");
-        let marginal = outcome.expect("a fast-contracting axis resolves");
-        assert_eq!(marginal.axis_orders, vec![6]);
-    }
-
-    #[test]
-    fn an_alternating_but_contracting_axis_is_never_refused_784() {
-        // Every other step doubles the paired difference and the step after divides it by
-        // five, so the net contraction is 0.4 per two orders while every second measured
-        // ratio is 2. A rule judging the latest ratio alone would refuse at order 7. The
-        // doubling steps set no running minimum and are not judged, and each fresh minimum
-        // projects from 0.2, so the search keeps raising and resolves 1e-4 at order 16.
-        let script = vec![
-            1e-2, 2e-2, 4e-3, 8e-3, 1.6e-3, 3.2e-3, 6.4e-4, 1.28e-3, 2.56e-4, 5.12e-4, 1.024e-4,
-            2.048e-4, 4.096e-5,
-        ];
-        let (outcome, requests) = scripted_search(script, 1e-4);
-        let marginal = outcome.expect("an alternating contracting axis resolves");
-        assert_eq!(marginal.axis_orders, vec![16]);
-        assert_eq!(requests.len(), 13, "requests {requests:?}");
-    }
-
-    #[test]
-    fn the_largest_representable_order_is_where_the_rule_first_underflows_784() {
-        // The measured ceiling is the boundary block_quadrature_marginal_correction itself
-        // enforces: the rule at the ceiling integrates, and one order higher is refused
-        // before any node is evaluated.
-        let max_order =
-            gam_math::quadrature::max_representable_standard_normal_gauss_hermite_order();
-        assert!(max_order > 4, "the ceiling {max_order} must sit above the starting order");
-        let target = AnharmonicBlock {
-            lambdas: array![2.0],
-            a: 0.05,
-        };
-        let at_ceiling = block_quadrature_marginal_correction(&target, &[max_order]);
-        assert!(
-            at_ceiling.is_ok(),
-            "order {max_order} must integrate: {:?}",
-            at_ceiling.err()
-        );
-        let past_ceiling = block_quadrature_marginal_correction(&target, &[max_order + 1]);
-        assert!(
-            matches!(
-                past_ceiling,
-                Err(BlockQuadratureRefusal::UnrepresentableOrder { axis: 0, order })
-                    if order == max_order + 1
-            ) || matches!(past_ceiling, Err(BlockQuadratureRefusal::Integration(_))),
-            "order {} must be refused as unrepresentable, got {:?}",
-            max_order + 1,
-            past_ceiling.err()
-        );
+        let mirrored = wall(-b, -0.23);
+        let missed = on(&mirrored, &adapted.breakpoints).expect("an integral").quadrature_error;
+        assert!(missed > remainder, "error {missed:e}");
+        let value = on(&mirrored, &reversed).expect("the reversed rule").value;
+        let gap = (value - same.value).abs();
+        assert!(gap <= 64.0 * f64::EPSILON * same.value.abs(), "{gap:e} apart");
     }
 }

@@ -1083,7 +1083,7 @@ pub(crate) fn certify_fitted_identified_rank(
             for (row, &value) in mass.iter().enumerate() {
                 if value > 0.0 {
                     design
-                        .syr_row_into(row, value, &mut gram)
+                        .syr_row_into_view(row, value, gram.view_mut())
                         .map_err(EstimationError::InvalidInput)?;
                 }
             }

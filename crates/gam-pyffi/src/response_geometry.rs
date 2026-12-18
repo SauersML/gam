@@ -7,6 +7,7 @@ use crate::errors::{
 };
 use crate::PyObject;
 use crate::table::PyEncodedTable;
+use gam::families::fit_orchestration::schema_factor_columns;
 use gam::geometry::{response_curvature, simplex, sphere};
 use gam_predict::response_geometry::{
     ResponseGeometryError, ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
@@ -15,6 +16,7 @@ use ndarray::{Array1, ArrayView1, ArrayView2};
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyType};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -60,6 +62,15 @@ impl PyResponseGeometryModel {
         slf: &Bound<'py, Self>,
     ) -> PyResult<(Bound<'py, PyType>, (Bound<'py, PyBytes>,))> {
         Ok((slf.get_type(), (slf.get().saved(slf.py())?,)))
+    }
+
+    /// The factors that new rows may hold as numbers.
+    #[getter]
+    fn factor_columns(&self) -> PyResult<BTreeSet<String>> {
+        let schema = self.model.template().require_data_schema().map_err(|error| {
+            py_value_error(error.to_string())
+        })?;
+        Ok(schema_factor_columns(schema))
     }
 
     #[getter]

@@ -147,7 +147,7 @@ impl CustomFamily for TransformationNormalFamily {
         // derivatives of the joint Hessian, called three times per inner
         // cycle (head-KKT gradient, joint Newton step RHS, post-step KKT
         // residual) and once per outer evaluation. At large scale —
-        // `bench/large_scale` `rust_margslope_aniso_duchon16d_*` with
+        // a Duchon smooth of 16 columns with
         // `p=144`, `n=20000` — that single source dominates each inner
         // cycle (~230 s/cycle observed in CI; ~5 700 cycles × 5.7 min
         // ⇒ multi-hour hang) and exhausts the 40-minute CI budget before
@@ -391,18 +391,6 @@ impl CustomFamily for TransformationNormalFamily {
     fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
         true
     }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        matches!(specs, [spec] if spec.design.ncols() == self.p_total())
-    }
-
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.inner_coefficient_hessian_hvp_available(specs)
-    }
-
-    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.inner_coefficient_hessian_hvp_available(specs)
-    }
 }
 
 fn single_block_beta(block_states: &[ParameterBlockState]) -> Result<&Array1<f64>, String> {
@@ -421,7 +409,7 @@ impl TransformationNormalFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<RowQuantities, String> {
-        if !self.inner_coefficient_hessian_hvp_available(specs) {
+        if !matches!(specs, [spec] if spec.design.ncols() == self.p_total()) {
             return Err(TransformationNormalError::InvalidInput {
                 reason: format!(
                     "TransformationNormalFamily expects one block of {} coefficients",

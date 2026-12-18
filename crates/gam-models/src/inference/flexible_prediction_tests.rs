@@ -11,9 +11,11 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{InverseLink, StandardLink};
 use ndarray::{Array1, Array2, array};
 
-/// A deviation on simple knots from −4.5 to 4.5. The coefficients keep `|w'|` below 0.3.
+/// A deviation on simple knots one apart, enough of them for its degree. The coefficients keep
+/// `|w'|` below 0.3.
 fn deviation(degree: usize, sign: f64) -> (DeviationRuntime, Array1<f64>) {
-    let knots = Array1::linspace(-4.5, 4.5, 10);
+    let end = degree as f64 + 1.5;
+    let knots = Array1::linspace(-end, end, 2 * degree + 4);
     let runtime = DeviationRuntime::try_new(knots, degree, 0.0, degree).expect("deviation");
     let width = runtime.basis_dim();
     let beta = Array1::from_shape_fn(width, |k| sign * [0.25, -0.2, 0.1, 0.28, -0.15][k % 5]);

@@ -11,7 +11,7 @@ use gam_math::special::{CertifiedGaussLegendreRule, gauss_legendre_certified, lo
 pub const TERMINAL_GL_ORDER: usize = 384;
 
 /// Node counts go in steps of this, so that few rules are built.
-const NODE_STEP: usize = 4;
+const NODE_STEP: usize = 2;
 
 /// The Gauss–Legendre rule on `[-1, 1]` with `order` nodes, a multiple of [`NODE_STEP`] up to
 /// [`TERMINAL_GL_ORDER`], built once per process by gam-math's certified construction. Its node and
@@ -75,19 +75,28 @@ pub fn shifted_polynomial<const TERMS: usize>(mut c: [f64; TERMS], by: f64) -> [
 /// `h·(64/15)·M·ρ^{−2m}/(1 − ρ^{−2})` (Trefethen, Approximation Theory and Approximation Practice,
 /// theorem 19.3). On the ellipse `|Re(z − c)| ≤ X = h(ρ + 1/ρ)/2` and `|Im z| ≤ Y = h(ρ − 1/ρ)/2`.
 ///
-/// **The integrand on the ellipse.** Write `w` for `e^{−η²/2}` or `Φ`. Both satisfy
-/// `|w(s + iy)| ≤ e^{y²/2}·w(s)`: for `Φ` because it integrates `φ` along a horizontal line. With
-/// `x = Re z` and `T_k` a bound on `|η⁽ᵏ⁾|/k!` over `|x − c| ≤ X`, Taylor's formula at `x` gives
-/// `|Re η(z) − η(x)| ≤ S = Y²T₂ + Y⁴T₄` and `|Im η(z)| ≤ I = YT₁ + Y³T₃ + Y⁵T₅` for an index of degree
-/// five at most. Let `H = T₀ + S` bound `|Re η|`. As `|(log w)′(s)| ≤ |s| + 1`,
-/// `|f(z)| ≤ |z|ᵏ·F(x)·exp(½Y² + ½I² + (H + 1)S)` with `F(x) = e^{−x²/2}·w(η(x))`.
-/// Beyond an edge of the cell `F` grows by at most `exp(g·Δ + ½Δ²·max(0, 2(H + 1)T₂ − 1))`,
-/// `Δ = X − h`, where `g ≥ 0` bounds the slope of `log F` outward at that edge, because
-/// `(log F)″ ≤ −1 + 2(H + 1)T₂`: `log w` is concave. At the edge itself `(log Φ)′(s)` lies between
-/// `max(0, −s)` and `max(0, −s) + 1`.
+/// **The integrand on the ellipse.** Its largest modulus is on the boundary, at `z = c + X·cos θ +
+/// iY·sin θ`. Write `w` for `e^{−η²/2}` or `Φ`. Both satisfy `|w(s + iy)| ≤ e^{y²/2}·w(s)`: for `Φ`
+/// because it integrates `φ` along a horizontal line. With `x = Re z`, `y = Im z` and `T_k` a bound on
+/// `|η⁽ᵏ⁾|/k!` over `|x − c| ≤ X|cos θ|`, Taylor's formula at `x` gives `|Re η(z) − η(x)| ≤ S = y²T₂ +
+/// y⁴T₄` and `|Im η(z)| ≤ I = |y|T₁ + |y|³T₃ + |y|⁵T₅` for an index of degree five at most. So
+/// `|f(z)| ≤ |z|ᵏ·e^{½y² + ½I²}·e^{−x²/2}·w(Re η)`, and there are two bounds on the last two factors:
+///
+/// * Let `H = T₀ + S` bound `|Re η|`. As `|(log w)′(s)| ≤ |s| + 1`, they are at most `F(x)·e^{(H + 1)S}`
+///   with `F(x) = e^{−x²/2}·w(η(x))`. Beyond an edge of the cell `F` grows by at most
+///   `exp(g·Δ + ½Δ²·max(0, 2(H + 1)T₂ − 1))`, `Δ = |x − c| − h`, where `g ≥ 0` bounds the slope of
+///   `log F` outward at that edge, because `(log F)″ ≤ −1 + 2(H + 1)T₂`: `log w` is concave. At the
+///   edge itself `(log Φ)′(s)` lies between `max(0, −s)` and `max(0, −s) + 1`.
+/// * As `w ≤ 1`, they are at most `e^{−x²/2}`, and so at most `F(c)·e^{D − x²/2}` with
+///   `D = ½c² + ½η(c)² + log(√τ(|η(c)| + 1))`: Mills' ratio is at least `1/(s + 1)`. Where the index
+///   bends or is steep this is far less than the first.
+///
+/// Where the ellipse is high it is not far from `c`, and the other way round. So each half of
+/// [`SECTORS`] is bounded by itself, and the larger bound counts.
 ///
 /// **The integral from below.** The maximum of `F` on the cell has at least `h` of it on one side, and
-/// `|(log F)′| ≤ Λ = |c| + X + (H + 1)T₁`, so `∫F ≥ max F·h/(1 + hΛ)`.
+/// `|(log F)′| ≤ Λ = |c| + h + (T₀ + 1)T₁` there, with `T_k` over the cell, so
+/// `∫F ≥ max F·h/(1 + hΛ)`.
 ///
 /// Every `ρ` gives a sufficient count. The radii go down from the one that suits a narrow cell, and
 /// the search ends where the count grows again.
@@ -96,7 +105,9 @@ fn finite_cell_order<const TERMS: usize>(
     index: &[f64; TERMS],
     max_degree: usize,
 ) -> usize {
-    const RADII: [f64; 7] = [16.0, 8.0, 4.0, 2.0, 1.5, 1.25, 1.125];
+    const RADII: [f64; 9] = [64.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.5, 1.25, 1.125];
+    /// Bounds on `|cos θ|` and `|sin θ|`: one of the two holds at every `θ`, as `0.7² + 0.7142² ≥ 1`.
+    const SECTORS: [[f64; 2]; 2] = [[0.7, 1.0], [1.0, 0.7142]];
     let center = 0.5 * (left + right);
     let half_width = 0.5 * (right - left);
     // The bound on the outward slope of `log F` at an edge, for both weights.
@@ -109,27 +120,40 @@ fn finite_cell_order<const TERMS: usize>(
     };
     let edge_slope = outward(left, -1.0).max(outward(right, 1.0));
     let sizes = shifted_polynomial(*index, center).map(f64::abs);
+    // The bounds `T_k` up to a distance from the center.
+    let within = |distance: f64| {
+        let bounds = shifted_polynomial(sizes, distance);
+        move |k: usize| bounds.get(k).copied().unwrap_or(0.0)
+    };
     let farthest = center.abs() + half_width;
     let nearest = (center.abs() - half_width).max(0.0);
     let scale = farthest.min(nearest.max(1.0));
+    let on_cell = within(half_width);
+    let share = 1.0 + half_width * (farthest + (on_cell(0) + 1.0) * on_cell(1));
+    let depth = 0.5 * (center * center + sizes[0] * sizes[0])
+        + ((sizes[0] + 1.0) * std::f64::consts::TAU.sqrt()).ln();
     let mut fewest = f64::INFINITY;
     for radius in RADII {
         let inverse = 1.0 / radius;
-        let (reach, rise) =
-            (0.5 * half_width * (radius + inverse), 0.5 * half_width * (radius - inverse));
-        let taylor = shifted_polynomial(sizes, reach);
-        let bound = |k: usize| taylor.get(k).copied().unwrap_or(0.0);
-        let square = rise * rise;
-        let shift = square * (bound(2) + square * bound(4));
-        let imaginary = rise * (bound(1) + square * (bound(3) + square * bound(5)));
-        let steepest = bound(0) + shift + 1.0;
-        let beyond = reach - half_width;
-        let growth = 0.5 * (square + imaginary * imaginary) + steepest * shift
-            + beyond * (edge_slope + 0.5 * beyond * (2.0 * steepest * bound(2) - 1.0).max(0.0))
-            + max_degree as f64 * ((center.abs() + reach + rise) / scale).ln();
-        let share = 1.0 + half_width * (center.abs() + reach + steepest * bound(1));
+        let growth = SECTORS.map(|[cosine, sine]| {
+            let reach = 0.5 * half_width * (radius + inverse) * cosine;
+            let rise = 0.5 * half_width * (radius - inverse) * sine;
+            let bound = within(reach);
+            let square = rise * rise;
+            let shift = square * (bound(2) + square * bound(4));
+            let imaginary = rise * (bound(1) + square * (bound(3) + square * bound(5)));
+            let steepest = bound(0) + shift + 1.0;
+            let beyond = (reach - half_width).max(0.0);
+            let followed = steepest * shift
+                + beyond * (edge_slope + 0.5 * beyond * (2.0 * steepest * bound(2) - 1.0).max(0.0));
+            let closest = (center.abs() - reach).max(0.0);
+            let below_one = depth - 0.5 * closest * closest;
+            0.5 * (square + imaginary * imaginary)
+                + followed.min(below_one)
+                + max_degree as f64 * ((center.abs() + reach).hypot(rise) / scale).ln()
+        });
         let constant = 64.0 / 15.0 * share / (UNIT_ROUNDOFF * (1.0 - inverse * inverse));
-        let nodes = (constant.ln() + growth) / (2.0 * radius.ln());
+        let nodes = (constant.ln() + growth[0].max(growth[1])) / (2.0 * radius.ln());
         if nodes < fewest {
             fewest = nodes;
         } else if fewest < f64::INFINITY {
@@ -143,25 +167,48 @@ fn finite_cell_order<const TERMS: usize>(
     }
 }
 
-/// The radius beyond which the sum of both absolute moment tails, through `max_degree`, rounds to zero
-/// in f64, whatever the index: `e^{−η²/2} ≤ 1`. For `z ≥ R > √k`, `log(zᵏ·e^{−z²/2})` is concave, so
-/// its tangent at `R` bounds the tail integral by `Rᵏ·e^{−R²/2}/(R − k/R)`; with `R ≥ 1` that also bounds
-/// every lower moment, and a factor two covers both tails. It keeps a far link-knot crossing from
-/// stretching a cell until all its nodes miss the Gaussian mass.
-fn gaussian_moment_underflow_radius(max_degree: usize) -> f64 {
-    let degree = max_degree as f64;
-    let mut radius = (degree + 1.0).sqrt();
-    let zero_rounding_log = f64::from_bits(1).ln() - std::f64::consts::LN_2;
-    loop {
-        let tail_bound_log =
-            degree * radius.ln() - 0.5 * radius * radius - (radius - degree / radius).ln()
-                + std::f64::consts::LN_2;
-        if tail_bound_log < zero_rounding_log {
-            break;
-        }
-        radius *= 2.0;
+/// The quadrature window `(l, r, log dropped)` of a curved cell: the cell clipped to `[−R, R]`, outside
+/// of which `φ(z)·Φ(η) ≤ φ(z)`. A link knot that a flat slope puts far away would else stretch a cell
+/// until all its nodes miss the Gaussian mass.
+///
+/// Let `p` be the cell's point nearest zero, `F = φ·Φ(η)`, and `k` the largest degree.
+///
+/// * The value from below. On the stretch of width `d ≤ 1` from `p` into the cell, `|(log F)′| ≤ Λ =
+///   |p| + d + (T₀ + 1)T₁`, where `T_j` bounds `|η⁽ʲ⁾|`. With `δ = min(d, 1/Λ)` the value is at least
+///   `δ·F(p)/e`.
+/// * What is outside. As `log(zᵏ·e^{−z²/2})` is concave beyond `√k`, its tangent at `R` bounds the
+///   integral of `(|z|/σ)ᵏ·φ(z)` over both tails by `2(R/σ)ᵏ·φ(R)/(R − k/R)`, which is at most
+///   `(R/σ)ᵏ·φ(R)` from `R = 1 + √(1 + k)` on. Here `σ = max(1, |p|)`, the scale of
+///   [`finite_cell_order`] for a cell that is clipped.
+///
+/// So what is dropped is at most one unit roundoff `u` of the value if `½R² − k·log(R/σ) ≥ L`, with
+/// `L = −log u − log δ + 1 + ½p² − log Φ(η(p))`. The logarithm lies below its tangent at `R₀ = √(2L)`,
+/// which leaves a quadratic equation; its root is at least `R₀`, and `R₀ > |p|`.
+fn curved_window<const TERMS: usize>(
+    [left, right]: [f64; 2],
+    index: &[f64; TERMS],
+    max_degree: usize,
+) -> (f64, f64, f64) {
+    // `R₀` is never smaller.
+    if left.abs().max(right.abs()) <= (-2.0 * UNIT_ROUNDOFF.ln()).sqrt() {
+        return (left, right, f64::NEG_INFINITY);
     }
-    radius
+    let nearest = 0.0_f64.clamp(left, right);
+    let about = shifted_polynomial(*index, nearest);
+    let width = (nearest - left).max(right - nearest).min(1.0);
+    let bounds = shifted_polynomial(about.map(f64::abs), width);
+    let steepest = nearest.abs() + width + (bounds[0] + 1.0) * bounds[1];
+    let step = width.min(1.0 / steepest);
+    let depth = 1.0 - UNIT_ROUNDOFF.ln() - step.ln() + 0.5 * nearest * nearest - normal_logcdf(about[0]);
+    let (degree, first) = (max_degree as f64, (2.0 * depth).sqrt());
+    let tangent = degree / first;
+    let grown = 2.0 * degree * (first / nearest.abs().max(1.0)).ln();
+    let radius = (tangent + ((first - tangent) * (first - tangent) + grown).sqrt())
+        .max(1.0 + (1.0 + degree).sqrt());
+    if -radius <= left && right <= radius {
+        return (left, right, f64::NEG_INFINITY);
+    }
+    (left.max(-radius), right.min(radius), std::f64::consts::LN_2 + normal_logcdf(-radius))
 }
 
 /// Visits `(z_j, log ω_j)` for the nodes of the cell on `[left, right]` whose index is `Σ_k c_k·zᵏ`, of
@@ -176,10 +223,8 @@ fn gaussian_moment_underflow_radius(max_degree: usize) -> f64 {
 /// log of a bound on the mass outside the window (`−∞` where the window is the whole cell), which the
 /// caller charges to the tail's rounding.
 ///
-/// * An affine cell, finite or not, takes the window of [`affine_log_window`], which drops at most one
-///   unit roundoff of the cell's value.
-/// * A curved cell is finite. Its window is the cell clipped to [`gaussian_moment_underflow_radius`]
-///   `R`. Beyond it `φ(z)·Φ(η) ≤ φ(z)`, so the dropped mass is at most `2Φ(−R)`.
+/// An affine cell, finite or not, takes the window of [`affine_log_window`], and a curved one, which is
+/// finite, that of [`curved_window`]. Either drops at most one unit roundoff of the cell's value.
 pub fn visit_polynomial_log_quadrature<const TERMS: usize>(
     [left, right]: [f64; 2],
     index: [f64; TERMS],
@@ -197,18 +242,8 @@ pub fn visit_polynomial_log_quadrature<const TERMS: usize>(
     }
     let (left, right, log_dropped) = if affine {
         affine_log_window([left, right], [index[0], index[1]])?
-    } else if left.abs().max(right.abs()) <= (max_degree as f64 + 1.0).sqrt() {
-        // The radius below is never smaller.
-        (left, right, f64::NEG_INFINITY)
     } else {
-        let radius = gaussian_moment_underflow_radius(max_degree);
-        let (inner_left, inner_right) = (left.max(-radius), right.min(radius));
-        let log_dropped = if inner_left > left || inner_right < right {
-            std::f64::consts::LN_2 + normal_logcdf(-radius)
-        } else {
-            f64::NEG_INFINITY
-        };
-        (inner_left, inner_right, log_dropped)
+        curved_window([left, right], &index, max_degree)
     };
     if !(left < right) {
         return Ok(log_dropped);
@@ -217,8 +252,9 @@ pub fn visit_polynomial_log_quadrature<const TERMS: usize>(
     Ok(log_dropped)
 }
 
-/// How often a cell is halved. A window is at most about twenty wide, so its smallest parts are 0.3
-/// wide, on which the largest rule resolves an index of slope 400.
+/// How often a cell is halved. A window is some twenty wide, and wider only deep in a tail or for
+/// moments of a high degree, so its smallest parts are about 0.3 wide, on which the largest rule
+/// resolves an index of slope 400.
 const HALVINGS: u32 = 6;
 
 /// Visits the nodes of a finite cell: those of its rule, or of its two halves where the largest rule
@@ -444,6 +480,39 @@ mod tests {
         }
     }
 
+    /// The window of a curved cell drops at most one unit roundoff of the cell and holds the rest,
+    /// however far the cell reaches and however far below the normal numbers it is.
+    #[test]
+    fn a_curved_window_drops_nothing_of_the_cell_979() {
+        for (ends, index) in [
+            ([-60.0, 60.0], [-64.0, 0.35, 1e-3, -1e-5]),
+            ([-185.0, -180.0], [1.0, 0.35, 1e-3, 0.0]),
+            ([30.0, 60.0], [-20.0, -0.3, 2e-3, 1e-5]),
+            ([-400.0, 250.0], [0.4, 0.01, 1e-5, 0.0]),
+        ] {
+            let log_value = |ends: [f64; 2]| {
+                let mut sum = f64::NEG_INFINITY;
+                visit_nodes(ends, &index, 9, HALVINGS, &mut |z: f64, log_weight: f64| {
+                    sum = logaddexp(sum, log_weight + normal_logcdf(polynomial_value(&index, z)));
+                });
+                sum
+            };
+            let (left, right, dropped) = curved_window(ends, &index, 9);
+            let value = log_value([left, right]);
+            assert!(
+                dropped - value <= UNIT_ROUNDOFF.ln(),
+                "{ends:?}: exp({dropped}) dropped of exp({value})"
+            );
+            let whole = log_value(ends);
+            assert!(
+                (value - whole).abs() <= 1e-9,
+                "{ends:?}: exp({value}) on [{left}, {right}], exp({whole}) on the cell"
+            );
+        }
+        let (left, right, _) = curved_window([-400.0, 250.0], &[0.4, 0.01, 1e-5], 9);
+        assert!(right - left <= 24.0, "[{left}, {right}] for a cell of ordinary size");
+    }
+
     /// A finite cell with the index `Σ_k local_k·δᵏ`, `δ = z − center`.
     #[derive(Clone, Copy, Debug)]
     struct Cell {
@@ -594,8 +663,10 @@ mod tests {
             let scale = left.abs().max(right.abs()).min(nearest.max(1.0));
             let sizes = [reference[0], reference[1], reference[1] * scale.powi(DEGREE)];
             for ((got, want), size) in integrals(left, right, order).iter().zip(reference).zip(sizes) {
+                // A moment far above the cell's scale is only as exact as its own sum.
+                let rounding = accumulation_growth(TERMINAL_GL_ORDER + DEGREE as usize) * want;
                 assert!(
-                    (got - want).abs() <= 1e-11 * size + f64::MIN_POSITIVE,
+                    (got - want).abs() <= 1e-11 * size + rounding.abs() + f64::MIN_POSITIVE,
                     "{got:e} against {want:e} with {order} nodes on [{left}, {right}], index {index:?}"
                 );
             }
@@ -657,7 +728,7 @@ mod tests {
             for slope in [-1.5, 0.3, 1.0] {
                 let cell = cell_about(center, 0.25, [slope * center, slope, 0.1, -0.05]);
                 let orders = [9, 16].map(|degree| cell.order(degree));
-                assert!(orders[0] <= 20 && orders[1] <= 28, "{orders:?} nodes for {cell:?}");
+                assert!(orders[0] <= 14 && orders[1] <= 16, "{orders:?} nodes for {cell:?}");
             }
         }
     }

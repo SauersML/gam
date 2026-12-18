@@ -1812,34 +1812,6 @@ pub(crate) fn row_primary_closed_form_vector_into(
     Ok(value)
 }
 
-/// Standardise every latent-score column under `policy` and return the map
-/// applied to each column, in column order. A vector score carries one unit
-/// map per coordinate (gam#4331): dropping the maps of columns `1..` would
-/// leave their standardised axes unrecoverable at save and predict time.
-pub(crate) fn standardize_latent_z_matrix_with_policy(
-    z: &Array2<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-    policy: &LatentZPolicy,
-) -> Result<(Array2<f64>, Vec<LatentZNormalization>), String> {
-    if z.ncols() == 0 {
-        return Err(SurvivalMarginalSlopeError::InvalidInput {
-            reason: format!("{context} requires at least one z column"),
-        }
-        .into());
-    }
-    let mut out = Array2::<f64>::zeros(z.raw_dim());
-    let mut normalizations = Vec::with_capacity(z.ncols());
-    for col in 0..z.ncols() {
-        let input = z.column(col).to_owned();
-        let (standardized, normalization) =
-            standardize_latent_z_with_policy(&input, weights, context, policy)?;
-        normalizations.push(normalization);
-        out.column_mut(col).assign(&standardized);
-    }
-    Ok((out, normalizations))
-}
-
 /// Derivatives of c(g) = √(1 + (s_f g)^2) up to 4th order in the raw slope g.
 #[inline]
 pub(crate) fn c_derivatives(g: f64, probit_scale: f64) -> (f64, f64, f64, f64, f64) {
@@ -2400,8 +2372,7 @@ mod tests {
         ];
         let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("RIGID-SCALAR-932"));
         for &(q0, q1, qd1, g, z, w, d, scale) in &cases {
-            // Parity pin on the exact benchmarked inputs (the richer sweep
-            // lives in `canonical_rigid_order2_matches_strongest_hand_schedule_932`).
+            // Parity pin on the exact benchmarked inputs.
             let canonical = row_primary_closed_form(q0, q1, qd1, g, z, 1.0, w, w, d, 1.0e-8, scale)
                 .expect("canonical rigid row");
             let hand = test_support::row_primary_closed_form_hand_reference(
@@ -2451,6 +2422,109 @@ mod tests {
         }
         if let Some(gate) = gate {
             gate.finish();
+        }
+    }
+
+    /// The gradient and the Hessian of a row are the differences of its value and of its gradient,
+    /// in every form of the covariance.
+    #[test]
+    fn row_derivatives_are_the_differences_of_the_value_in_every_covariance_form() {
+        let scores = [-1.1, 0.7, 0.4];
+        let factor = ndarray::array![[0.8, -0.1], [0.25, 0.7], [-0.45, 0.35]];
+        let full = factor.dot(&factor.t()) + Array2::<f64>::eye(3) * 0.3;
+        for covariance in [
+            MarginalSlopeCovariance::diagonal(ndarray::array![1.2, 0.8, 1.5]),
+            MarginalSlopeCovariance::full(full),
+            MarginalSlopeCovariance::low_rank(factor),
+        ] {
+            let covariance = covariance.expect("covariance");
+            let shape = covariance.shape();
+            let field = ScoreCovarianceField::pooled(covariance);
+            let values = RigidVectorValueWorkspace::new(&field);
+            let mut workspace = RigidVectorRowWorkspace::new(&field).expect("workspace");
+            for (event, at) in [
+                (0.0, [-0.28, 0.53, 1.18, 0.6, -0.4, 0.3]),
+                (1.0, [-0.28, 0.53, 1.18, 0.6, -0.4, 0.3]),
+                (0.0, [5.8, 6.2, 0.9, -0.5, 0.2, 0.7]),
+                (1.0, [-6.1, -5.5, 0.9, -0.5, 0.2, 0.7]),
+            ] {
+                let mut row = |p: [f64; 6]| {
+                    let value = row_primary_closed_form_vector_into(
+                        0, p[0], p[1], p[2], &p[3..], &scores, 1.2, 0.9, event, 1e-8, 0.87,
+                        &mut workspace,
+                    )
+                    .expect("row");
+                    let (gradient, hessian) = workspace.derivatives();
+                    (value, gradient.to_owned(), hessian.to_owned())
+                };
+                let value = |p: [f64; 6]| {
+                    survival_marginal_slope_vector_neglog(
+                        0, p[0], p[1], p[2], &p[3..], &scores, &values, 1.2, 0.9, event, 1e-8, 0.87,
+                    )
+                    .expect("value")
+                };
+                let (own, gradient, hessian) = row(at);
+                assert!((own - value(at)).abs() <= 1e-13 * (1.0 + own.abs()), "{shape:?}: value");
+                for axis in 0..6 {
+                    let mut central = |step: f64| {
+                        let [above, below] = [step, -step].map(|by| {
+                            let mut p = at;
+                            p[axis] += by;
+                            (value(p), row(p).1)
+                        });
+                        ((above.0 - below.0) / (2.0 * step), (above.1 - below.1) / (2.0 * step))
+                    };
+                    let (coarse, fine) = (central(1e-3), central(5e-4));
+                    let slope = (4.0 * fine.0 - coarse.0) / 3.0;
+                    let column = (fine.1 * 4.0 - coarse.1) / 3.0;
+                    let label = format!("{shape:?}, event {event}, primary {axis}");
+                    assert!(
+                        (gradient[axis] - slope).abs() <= 1e-9 * (1.0 + slope.abs()),
+                        "{label}: gradient {:e} against {slope:e}",
+                        gradient[axis]
+                    );
+                    for (other, &expected) in column.iter().enumerate() {
+                        assert!(
+                            (hessian[[axis, other]] - expected).abs() <= 1e-9 * (1.0 + expected.abs()),
+                            "{label}: Hessian with {other} {:e} against {expected:e}",
+                            hessian[[axis, other]]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row with one score is the same row in the scalar and in the vector lowering.
+    #[test]
+    fn a_row_with_one_score_is_the_scalar_row() {
+        let field = ScoreCovarianceField::pooled(
+            MarginalSlopeCovariance::diagonal(ndarray::array![1.3]).expect("covariance"),
+        );
+        let mut workspace = RigidVectorRowWorkspace::new(&field).expect("workspace");
+        for event in [0.0, 1.0] {
+            for [q0, q1, qd1, g, z] in [[-0.7, 0.4, 0.8, -0.3, 0.6], [6.2, 7.0, 0.15, 1.7, -2.0]] {
+                let (value, gradient, hessian) = row_primary_closed_form(
+                    q0, q1, qd1, g, z, 1.3, 1.2, 0.9, event, 1e-8, 0.75,
+                )
+                .expect("scalar row");
+                let vector = row_primary_closed_form_vector_into(
+                    0, q0, q1, qd1, &[g], &[z], 1.2, 0.9, event, 1e-8, 0.75, &mut workspace,
+                )
+                .expect("vector row");
+                let (vector_gradient, vector_hessian) = workspace.derivatives();
+                let close = |a: f64, b: f64| (a - b).abs() <= 1e-11 * (1.0 + a.abs());
+                assert!(close(value, vector), "event {event}: value {value:e} against {vector:e}");
+                for a in 0..N_PRIMARY {
+                    assert!(close(gradient[a], vector_gradient[a]), "event {event}: gradient {a}");
+                    for b in 0..N_PRIMARY {
+                        assert!(
+                            close(hessian[a][b], vector_hessian[[a, b]]),
+                            "event {event}: Hessian {a}, {b}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

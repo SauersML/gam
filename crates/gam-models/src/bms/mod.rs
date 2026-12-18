@@ -15,9 +15,7 @@ use crate::fit_orchestration::drivers::{
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    first_parameter_directional_order2_terms, first_parameter_order2_terms,
-    parameter_block_specs_match_rows, probit_frailty_scale,
-    psi_derivative_location, second_parameter_order2_terms,
+    LogFrailtyDerivative, probit_frailty_scale, psi_derivative_location,
 };
 use crate::model_types::UnifiedFitResult;
 use crate::parameter_block::ParameterBlockInput;
@@ -126,7 +124,8 @@ pub struct BernoulliMarginalSlopeTermSpec {
     pub frailty: FrailtySpec,
     pub score_warp: Option<DeviationBlockConfig>,
     pub link_dev: Option<DeviationBlockConfig>,
-    pub latent_z_policy: LatentZPolicy,
+    /// The law of the latent score the intercept is anchored on.
+    pub latent_measure: LatentMeasureSpec,
     /// Residual genetic repair block (gam#2924): `K` conditionally centred
     /// features entering the genetic drive with constant, ridge-shrunk
     /// coefficients, the anchor integrating the joint `(z, r)` law. `None` is
@@ -134,9 +133,9 @@ pub struct BernoulliMarginalSlopeTermSpec {
     pub residual: Option<residual_repair::ResidualRepairSpec>,
     /// A DECLARED finite law of the latent score (gam#2926): nodes and weights
     /// the intercept is anchored on as given, in place of anything
-    /// `latent_z_policy` would estimate or check. The score is taken as supplied
+    /// `latent_measure` would estimate or check. The score is taken as supplied
     /// and the law is persisted as the fit's latent measure. `None` leaves the
-    /// law to `latent_z_policy`.
+    /// law to `latent_measure`.
     pub declared_latent_law: Option<EmpiricalZGrid>,
     /// The multistart's levels beside the derived start (gnomon#2359); `None`
     /// is the family's own set.
@@ -188,20 +187,6 @@ pub struct BernoulliMarginalSlopeFitResult {
     /// conditional model when the pairwise gate escalated, and the centring
     /// p-values. The coefficients live in `fit.block_states[2]`.
     pub residual_repair: Option<residual_repair::ResidualRepairGeometry>,
-}
-
-#[derive(Clone, Debug)]
-pub enum LatentZCheckMode {
-    Strict,
-    WarnOnly,
-    Off,
-}
-
-#[derive(Clone, Debug)]
-pub enum LatentZNormalizationMode {
-    None,
-    FitWeighted,
-    Frozen { mean: f64, sd: f64 },
 }
 
 pub(crate) const DEFAULT_EMPIRICAL_LATENT_GRID_SIZE: usize = 65;
@@ -1646,68 +1631,10 @@ pub(crate) fn combine_empirical_grids(
     Ok(EmpiricalZGrid { nodes, weights })
 }
 
-#[derive(Clone, Debug)]
-pub struct LatentZPolicy {
-    pub check_mode: LatentZCheckMode,
-    pub normalization: LatentZNormalizationMode,
-    pub latent_measure: LatentMeasureSpec,
-    pub mean_tol_multiplier: f64,
-    pub sd_tol_multiplier: f64,
-    pub max_abs_skew: f64,
-    pub max_abs_excess_kurtosis: f64,
-}
-
-impl LatentZPolicy {
-    pub(crate) fn frozen_transformation_normal() -> Self {
-        // Defaults relaxed to `WarnOnly` with the same thresholds the
-        // exploratory-weighted preset uses (skew ≤ 4.0, |excess kurt| ≤ 20.0).
-        // Rationale: the upstream conditional transformation-normal
-        // preprocessor may be fit isotropically (no per-axis κ). At large-scale
-        // dimensionality (16 PCs, 15 ancestries) an isotropic fit can leave
-        // the global latent-z distribution mildly heavy-tailed (skew ≈ 4,
-        // excess kurt ≈ 30–40 in synthetic studies) without violating per-
-        // grouping mean/variance calibration. The downstream marginal-slope
-        // model still uses the latent-Gaussian probit/score-warp link; the
-        // emitted warning makes the deviation visible without aborting the
-        // fit. Callers that need strict enforcement can construct a custom
-        // `LatentZPolicy` with `check_mode: LatentZCheckMode::Strict`.
-        Self {
-            check_mode: LatentZCheckMode::WarnOnly,
-            normalization: LatentZNormalizationMode::Frozen { mean: 0.0, sd: 1.0 },
-            latent_measure: LatentMeasureSpec::auto_default(),
-            mean_tol_multiplier: 4.0,
-            sd_tol_multiplier: 4.0,
-            max_abs_skew: 4.0,
-            max_abs_excess_kurtosis: 20.0,
-        }
-    }
-}
-
-impl Default for LatentZPolicy {
-    fn default() -> Self {
-        Self::frozen_transformation_normal()
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatentZNormalization {
     pub mean: f64,
     pub sd: f64,
-}
-
-impl LatentZNormalization {
-    pub fn apply(&self, z: &Array1<f64>, context: &str) -> Result<Array1<f64>, String> {
-        if !(self.mean.is_finite() && self.sd.is_finite() && self.sd > 0.0) {
-            return Err(format!(
-                "{context} requires finite latent z normalization with sd > 0; got mean={} sd={}",
-                self.mean, self.sd
-            ));
-        }
-        if z.iter().any(|value| !value.is_finite()) {
-            return Err(format!("{context} requires finite z values"));
-        }
-        Ok(z.mapv(|zi| (zi - self.mean) / self.sd))
-    }
 }
 
 /// The map a fit applies to the latent score before the kernel runs. Only the
@@ -3041,7 +2968,7 @@ pub(crate) struct LatentMeasureDecision {
 pub(crate) fn build_latent_measure_decision(
     z: &Array1<f64>,
     weights: &Array1<f64>,
-    policy: &LatentZPolicy,
+    measure: LatentMeasureSpec,
     conditioning: Option<ArrayView2<'_, f64>>,
     local_context: Option<&estimated_latent_law::LocalLawContext<'_>>,
     support: EmpiricalLatentMeasureSupport,
@@ -3057,12 +2984,12 @@ pub(crate) fn build_latent_measure_decision(
         }
         Ok(())
     };
-    match policy.latent_measure {
+    match measure {
         LatentMeasureSpec::Auto { grid_size } => {
             let evidence =
                 estimated_latent_law::conditional_law_evidence(z, weights, conditioning)?;
             if !evidence.law_moves() {
-                let adequacy = latent_z_normal_adequacy(z, weights, policy)?;
+                let adequacy = latent_z_normal_adequacy(z, weights)?;
                 if adequacy.passes() {
                     // The screen says nothing directly about the anchoring error,
                     // so the closed form is provisional: the family measures each
@@ -3192,7 +3119,6 @@ pub(crate) fn build_latent_measure_decision(
                 a_block,
                 local,
                 grid_size,
-                policy,
                 evidence.clone(),
                 context,
             )
@@ -3228,7 +3154,7 @@ pub(crate) fn build_latent_measure_decision(
                 }
                 .to_string());
             }
-            let adequacy = latent_z_normal_adequacy(z, weights, policy)?;
+            let adequacy = latent_z_normal_adequacy(z, weights)?;
             if adequacy.passes() {
                 return Ok(LatentMeasureDecision {
                     kind: LatentMeasureKind::StandardNormal,
@@ -3455,9 +3381,9 @@ impl LatentNormalAdequacy {
 /// kurtosis the same over their exact normal-sample moments, the KS distance
 /// Kolmogorov's critical value in Stephens' finite-`n` form, each tail mass the
 /// Poisson upper quantile of its expected count, and `max |z|` the level `n` draws
-/// exceed with probability `α/8`. A stricter policy cap still binds the mean, sd,
-/// skewness and kurtosis. Skewness and kurtosis are not testable below four
-/// effective draws, and do not bound there.
+/// exceed with probability `α/8`. Below four effective draws skewness and excess kurtosis have
+/// no such quantile, and the screen refuses only a skewness beyond 4 or an excess kurtosis
+/// beyond 20.
 struct NormalScreenBounds {
     mean: f64,
     sd: f64,
@@ -3469,7 +3395,7 @@ struct NormalScreenBounds {
     max_abs: f64,
 }
 
-fn normal_screen_bounds(n: f64, policy: &LatentZPolicy) -> Result<NormalScreenBounds, String> {
+fn normal_screen_bounds(n: f64) -> Result<NormalScreenBounds, String> {
     let alpha = AUTO_Z_NORMAL_SCREEN_ALPHA / AUTO_Z_NORMAL_SCREEN_CLAUSES;
     let two_sided = standard_normal_quantile(1.0 - alpha / 2.0)?;
     let (skew, excess_kurtosis) = if n > 3.0 {
@@ -3483,7 +3409,7 @@ fn normal_screen_bounds(n: f64, policy: &LatentZPolicy) -> Result<NormalScreenBo
             kurtosis_mean.abs() + two_sided * kurtosis_sd,
         )
     } else {
-        (f64::INFINITY, f64::INFINITY)
+        (4.0, 20.0)
     };
     let root_n = n.sqrt();
     let ks = kolmogorov_upper_quantile(alpha) / (root_n + 0.12 + 0.11 / root_n);
@@ -3495,10 +3421,10 @@ fn normal_screen_bounds(n: f64, policy: &LatentZPolicy) -> Result<NormalScreenBo
     let per_draw = -((-alpha).ln_1p() / n).exp_m1();
     let max_abs = -standard_normal_quantile(per_draw / 2.0)?;
     Ok(NormalScreenBounds {
-        mean: policy.mean_tol_multiplier.min(two_sided) / root_n,
-        sd: policy.sd_tol_multiplier.min(two_sided) / (2.0 * (n - 1.0).max(1.0)).sqrt(),
-        skew: policy.max_abs_skew.min(skew),
-        excess_kurtosis: policy.max_abs_excess_kurtosis.min(excess_kurtosis),
+        mean: two_sided / root_n,
+        sd: two_sided / (2.0 * (n - 1.0).max(1.0)).sqrt(),
+        skew,
+        excess_kurtosis,
         ks,
         tail_inner: tail(AUTO_Z_NORMAL_TAIL_SIGMA_INNER),
         tail_outer: tail(AUTO_Z_NORMAL_TAIL_SIGMA_OUTER),
@@ -3564,7 +3490,6 @@ fn poisson_upper_quantile(mean: f64, alpha: f64) -> f64 {
 pub(crate) fn latent_z_normal_adequacy(
     z: &Array1<f64>,
     weights: &Array1<f64>,
-    policy: &LatentZPolicy,
 ) -> Result<LatentNormalAdequacy, String> {
     if z.len() != weights.len() {
         return Err(format!(
@@ -3604,7 +3529,7 @@ pub(crate) fn latent_z_normal_adequacy(
     let sd = var.sqrt();
     // Every bound depends only on the effective sample size, so they are formed
     // before the degeneracy check and stated once for both exits.
-    let bounds = normal_screen_bounds(effective_n, policy)?;
+    let bounds = normal_screen_bounds(effective_n)?;
     if !(mean.is_finite() && sd.is_finite() && sd > 0.0) {
         // A constant or non-finite sample has no shape: every standardized
         // statistic divides by `sd`, so skewness, kurtosis and the tail masses
@@ -3780,7 +3705,6 @@ mod axis_rows;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
-pub(crate) mod flex_row_program;
 pub(crate) mod gradient_paths;
 pub(crate) mod hessian_paths;
 pub(crate) mod install_flex;
@@ -4158,15 +4082,13 @@ mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
 #[cfg(test)]
-mod factored_link_block_3290_tests;
-#[cfg(test)]
 mod thread_count_sums_tests;
 #[cfg(test)]
 mod first_stage_variance_stage_tests;
 #[cfg(test)]
 mod flex_measure_932_tests;
 #[cfg(test)]
-mod flex_verify_932_tests;
+mod flex_row_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
 #[cfg(test)]
@@ -4183,8 +4105,6 @@ mod residual_score_zeta_2985_tests;
 mod rigid_row_tensors_3022_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod third_trace_2998_tests;
 
 pub(crate) use block_specs::finite_law_in_standard_units;
 pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;
@@ -4212,7 +4132,6 @@ pub(crate) use family::{
     build_score_warp_deviation_block_from_seed,
 };
 pub(crate) use gradient_paths::MarginalSlopeCovarianceRef;
-pub(crate) use gradient_paths::standardize_latent_z_with_policy;
 pub(crate) use gradient_paths::weighted_location_scale;
 pub(crate) use gradient_paths::{
     signed_probit_neglog_derivatives_up_to_fourth, unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,

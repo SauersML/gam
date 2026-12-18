@@ -1976,7 +1976,6 @@ fn survival_conditional_covariance_from_penalized_hessian(
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         "survival fit conditional covariance",
     )
-    .map(|certified| certified.into_inverse())
     .map_err(|error| error.to_string())
 }
 

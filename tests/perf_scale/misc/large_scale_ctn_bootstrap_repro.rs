@@ -51,7 +51,7 @@ fn duchon_pc_term(name: &str, d: usize, centers: usize, power: usize) -> SmoothT
                 nullspace_order: DuchonNullspaceOrder::Zero,
                 identifiability: SpatialIdentifiability::default(),
                 aniso_log_scales: Some(vec![0.0; d]),
-                operator_penalties: DuchonOperatorPenaltySpec::default(),
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                 boundary: Default::default(),
             },
             input_scale: None,

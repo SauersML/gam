@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Rust: a custom family has six methods fewer, and the curvature's derivatives have eight instead of
+  fifteen.** `CustomFamily` loses the flags `inner_coefficient_hessian_hvp_available`,
+  `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
+  `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
+  the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A
+  workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
+  leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
+  being read as constant.
+- **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
+  from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
+  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. They now come from
+  the traces of the penalties, as the total does, and the terms add up to it.
+- **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
+  prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
+  events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
+  posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
