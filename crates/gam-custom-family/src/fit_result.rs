@@ -8,7 +8,7 @@ use super::*;
 /// `eta = design · beta` is invariant under the transform, so the
 /// reduced-space `eta` field carries through unchanged.
 pub(crate) fn lift_block_states_to_raw(
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     reduced: Vec<ParameterBlockState>,
 ) -> Vec<ParameterBlockState> {
     let theta_blocks: Vec<Array1<f64>> = reduced.iter().map(|s| s.beta.clone()).collect();
@@ -28,7 +28,7 @@ pub(crate) fn lift_block_states_to_raw(
 fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     family: &F,
     raw_specs: &[ParameterBlockSpec],
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     reduced_states: &[ParameterBlockState],
 ) -> Result<(), CustomFamilyError> {
     let raw_states = lift_block_states_to_raw(canonical, reduced_states.to_vec());
@@ -42,7 +42,7 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
         return Ok(());
     };
     let beta = flatten_state_betas(&raw_states, raw_specs);
-    gam_identifiability::canonical::check_converged_identifiability(
+    crate::identifiability::canonical::check_converged_identifiability(
         raw_specs,
         canonical,
         &raw_joint_penalties(family)?,
@@ -71,7 +71,7 @@ pub(crate) struct CertifiedOuter<'a> {
 pub(crate) struct FitAtMode<'a> {
     pub(crate) route: &'static str,
     pub(crate) raw_specs: &'a [ParameterBlockSpec],
-    pub(crate) canonical: &'a gam_identifiability::canonical::CanonicalSpecs,
+    pub(crate) canonical: &'a crate::identifiability::canonical::CanonicalSpecs,
     pub(crate) specs: &'a [ParameterBlockSpec],
     pub(crate) options: &'a BlockwiseFitOptions,
     /// One log strength per per-block penalty.

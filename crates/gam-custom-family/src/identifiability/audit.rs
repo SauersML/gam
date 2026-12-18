@@ -982,7 +982,7 @@ mod tests {
             let covered = penalized(design.clone(), &[first.clone(), second]);
             assert_clean(&[covered.clone()]);
             let canonical =
-                crate::canonical::canonicalize_for_identifiability_with_operating_scalars(
+                crate::identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
                     &[covered],
                     &[gam_problem::CoefficientCoordinate::Spanning],
                     None,
