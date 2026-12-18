@@ -1071,69 +1071,49 @@ fn is_dispersion_location_scale_response(response: &ResponseFamily) -> bool {
     )
 }
 
+/// Refuses a saved covariance that is not over the `expected` coefficients of its fit.
+fn require_covariance_over(
+    fit: &UnifiedFitResult,
+    expected: usize,
+    model: &str,
+) -> Result<(), FittedModelError> {
+    for (kind, covariance) in [
+        ("conditional", fit.beta_covariance()),
+        ("corrected", fit.beta_covariance_corrected()),
+    ] {
+        if let Some(covariance) = covariance
+            && covariance.dim() != (expected, expected)
+        {
+            return Err(FittedModelError::mismatch(format!(
+                "{model} saved {kind} covariance shape mismatch: got {}x{}, expected \
+                 {expected}x{expected}",
+                covariance.nrows(),
+                covariance.ncols(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_location_scale_saved_fit(
     fit: &UnifiedFitResult,
     model_class: PredictModelClass,
     link_wiggle: Option<&SavedLinkWiggleRuntime>,
 ) -> Result<(), FittedModelError> {
+    let missing = |block: &str| {
+        FittedModelError::missing(format!("{model_class:?} saved fit is missing its {block} block"))
+    };
+    // The binomial threshold-scale model predicts from the threshold block, the Gaussian and the
+    // dispersion (#913) models predict the mean from the location block.
     let primary = match model_class {
-        // Gaussian and dispersion (#913) location-scale both predict the mean
-        // through the Location block; the binomial threshold-scale class reads
-        // the Threshold block instead.
-        PredictModelClass::GaussianLocationScale | PredictModelClass::DispersionLocationScale => {
-            gaussian_location_scale_mean_beta(fit)
+        PredictModelClass::BinomialLocationScale => {
+            binomial_location_scale_threshold_beta(fit).ok_or_else(|| missing("threshold"))
         }
-        PredictModelClass::BinomialLocationScale => binomial_location_scale_threshold_beta(fit),
-        _ => None,
-    }
-    .ok_or_else(|| FittedModelError::MissingField {
-        reason: match model_class {
-            PredictModelClass::GaussianLocationScale => {
-                "gaussian-location-scale saved fit is missing mean/location block".to_string()
-            }
-            PredictModelClass::DispersionLocationScale => {
-                "dispersion-location-scale saved fit is missing mean/location block".to_string()
-            }
-            PredictModelClass::BinomialLocationScale => {
-                "binomial-location-scale saved fit is missing threshold/location block".to_string()
-            }
-            _ => "location-scale saved fit is missing primary block".to_string(),
-        },
-    })?;
-
-    let scale = location_scale_noise_beta(fit).ok_or_else(|| FittedModelError::MissingField {
-        reason: "location-scale saved fit is missing scale block".to_string(),
-    })?;
-    let expected =
-        primary.len() + scale.len() + link_wiggle.map_or(0, |runtime| runtime.beta.len());
-
-    if let Some(cov) = fit.beta_covariance()
-        && (cov.nrows() != expected || cov.ncols() != expected)
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale saved conditional covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
-    }
-    if let Some(cov) = fit.beta_covariance_corrected()
-        && (cov.nrows() != expected || cov.ncols() != expected)
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale saved corrected covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
-    }
-    Ok(())
+        _ => gaussian_location_scale_mean_beta(fit).ok_or_else(|| missing("location")),
+    }?;
+    let scale = location_scale_noise_beta(fit).ok_or_else(|| missing("scale"))?;
+    let wiggle = link_wiggle.map_or(0, |runtime| runtime.beta.len());
+    require_covariance_over(fit, primary.len() + scale.len() + wiggle, "location-scale")
 }
 
 /// The saved σ floor of a Gaussian location-scale model, in standardized response
@@ -1181,49 +1161,43 @@ pub fn gaussian_location_scale_saved_response_scale(
     }
 }
 
-fn survival_saved_block_width(
-    fit: &UnifiedFitResult,
-    role: BlockRole,
+/// Refuses a follow-up margin that is no B-spline basis, or a block of `coefficients` that is no
+/// whole number of its functions: the block's design is `X ⊗ᵣ B(log t)`, so no covariate design
+/// could replay it, and a predictor would reshape the coefficients to a wrong one (#2765, #2767).
+fn validate_time_margin(
+    basis: &SurvivalCovariateTimeBasis,
+    coefficients: usize,
     label: &str,
-) -> Result<usize, FittedModelError> {
-    fit.block_by_role(role)
-        .map(|block| block.beta.len())
-        .ok_or_else(|| FittedModelError::MissingField {
-            reason: format!("location-scale survival saved fit is missing {label} block"),
-        })
+) -> Result<(), FittedModelError> {
+    let (knots, degree) = (&basis.knots, basis.degree);
+    if knots.len() < degree.saturating_add(2) {
+        return Err(FittedModelError::mismatch(format!(
+            "saved {label} time margin has {} knots, too few for degree {degree}",
+            knots.len()
+        )));
+    }
+    if knots.iter().any(|value| !value.is_finite())
+        || knots.windows(2).any(|pair| pair[1] < pair[0])
+        || knots.first() == knots.last()
+    {
+        return Err(FittedModelError::mismatch(format!(
+            "saved {label} time-margin knots must be finite, nondecreasing, and span a nonzero \
+             interval"
+        )));
+    }
+    let width = knots.len() - degree - 1;
+    if coefficients % width != 0 {
+        return Err(FittedModelError::mismatch(format!(
+            "saved {label} width {coefficients} is not divisible by its saved time-margin width \
+             {width}"
+        )));
+    }
+    Ok(())
 }
 
-fn validate_survival_covariate_time_basis(
-    basis: &SurvivalCovariateTimeBasis,
-    label: &str,
-) -> Result<usize, FittedModelError> {
-    let minimum_knots =
-        basis
-            .degree
-            .checked_add(2)
-            .ok_or_else(|| FittedModelError::SchemaMismatch {
-                reason: format!("saved {label} degree overflows"),
-            })?;
-    if basis.knots.len() < minimum_knots {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "saved {label} knot vector has length {}, but degree {} requires at least {minimum_knots}",
-                basis.knots.len(),
-                basis.degree
-            ),
-        });
-    }
-    if basis.knots.iter().any(|value| !value.is_finite())
-        || basis.knots.windows(2).any(|pair| pair[1] < pair[0])
-        || basis.knots.first() == basis.knots.last()
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "saved {label} knots must be finite, nondecreasing, and span a nonzero interval"
-            ),
-        });
-    }
-    Ok(basis.knots.len() - basis.degree - 1)
+/// Whether `block` ends in the coefficients `tail`.
+fn ends_in(block: &Array1<f64>, tail: &[f64]) -> bool {
+    block.len() >= tail.len() && block.iter().skip(block.len() - tail.len()).eq(tail)
 }
 
 fn validate_survival_location_scale_saved_fit(
@@ -1243,29 +1217,22 @@ fn validate_survival_location_scale_saved_fit(
             reason: "location-scale survival model is missing canonical fit_result payload"
                 .to_string(),
         })?;
-    let p_time = survival_saved_block_width(fit, BlockRole::Time, "time")?;
-    let p_threshold = survival_saved_block_width(fit, BlockRole::Threshold, "threshold")?;
-    let p_log_sigma = survival_saved_block_width(fit, BlockRole::Scale, "log-sigma")?;
-    if let Some(basis) = structure.threshold_time_basis.as_ref() {
-        let width =
-            validate_survival_covariate_time_basis(basis, "location-scale survival threshold time basis")?;
-        if p_threshold % width != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "location-scale survival threshold width {p_threshold} is not divisible by its saved time-basis width {width}"
-                ),
-            });
-        }
-    }
-    if let Some(basis) = structure.log_sigma_time_basis.as_ref() {
-        let width =
-            validate_survival_covariate_time_basis(basis, "location-scale survival log-sigma time basis")?;
-        if p_log_sigma % width != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "location-scale survival log-sigma width {p_log_sigma} is not divisible by its saved time-basis width {width}"
-                ),
-            });
+    let block = |role: BlockRole, name: &str| {
+        fit.block_by_role(role).map(|block| &block.beta).ok_or_else(|| {
+            FittedModelError::missing(format!(
+                "location-scale survival saved fit is missing {name} block"
+            ))
+        })
+    };
+    let time = block(BlockRole::Time, "time")?;
+    let threshold = block(BlockRole::Threshold, "threshold")?;
+    let log_sigma = block(BlockRole::Scale, "log-sigma")?;
+    for (basis, block, label) in [
+        (&structure.threshold_time_basis, threshold, "location-scale survival threshold"),
+        (&structure.log_sigma_time_basis, log_sigma, "location-scale survival log-sigma"),
+    ] {
+        if let Some(basis) = basis {
+            validate_time_margin(basis, block.len(), label)?;
         }
     }
     let p_wiggle = match link_wiggle {
@@ -1283,8 +1250,6 @@ fn validate_survival_location_scale_saved_fit(
             0
         }
     };
-    let expected = p_time + p_threshold + p_log_sigma + p_wiggle;
-
     match structure.time_parameterization {
         SurvivalLocationScaleTimeParameterization::MonotoneWarp => {}
         SurvivalLocationScaleTimeParameterization::ReducedParametricAft => {
@@ -1297,320 +1262,164 @@ fn validate_survival_location_scale_saved_fit(
                         .to_string(),
                 });
             }
-            let time = fit
-                .block_by_role(BlockRole::Time)
-                .expect("time block was validated above");
-            if time.beta.iter().any(|value| *value != 0.0) {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "reduced parametric-AFT location-scale survival time block must be the exact zero affine lift"
-                        .to_string(),
-                });
+            if time.iter().any(|value| *value != 0.0) {
+                return Err(FittedModelError::mismatch(
+                    "reduced parametric-AFT location-scale survival time block must be the exact \
+                     zero affine lift",
+                ));
             }
         }
     }
-    if let Some(timewiggle_beta) = payload.beta_baseline_timewiggle.as_ref() {
-        let time = fit
-            .block_by_role(BlockRole::Time)
-            .expect("time block was validated above");
-        if timewiggle_beta.len() > time.beta.len()
-            || time
-                .beta
-                .slice(ndarray::s![time.beta.len() - timewiggle_beta.len()..])
-                .to_vec()
-                != *timewiggle_beta
-        {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "location-scale survival baseline-timewiggle coefficients must equal the protected tail of the time block"
-                    .to_string(),
-            });
-        }
-    }
-
-    if let Some(cov) = fit.beta_covariance()
-        && (cov.nrows() != expected || cov.ncols() != expected)
+    if let Some(timewiggle) = payload.beta_baseline_timewiggle.as_ref()
+        && !ends_in(time, timewiggle)
     {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale survival saved conditional covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
+        return Err(FittedModelError::mismatch(
+            "location-scale survival baseline-timewiggle coefficients must equal the protected \
+             tail of the time block",
+        ));
     }
-    if let Some(cov) = fit.beta_covariance_corrected()
-        && (cov.nrows() != expected || cov.ncols() != expected)
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale survival saved corrected covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
-    }
-    Ok(())
+    let expected = time.len() + threshold.len() + log_sigma.len() + p_wiggle;
+    require_covariance_over(fit, expected, "location-scale survival")
 }
 
-fn validate_marginal_slope_saved_fit(
+/// Refuses a marginal-slope fit whose blocks are not those of `base` and then one for its residual
+/// repair (#2924) and for each deviation runtime, with the coefficients their saved geometry names.
+fn validate_marginal_slope_blocks(
     fit: &UnifiedFitResult,
+    family: &str,
+    base: &[&str],
     residual_repair: Option<&crate::bms::ResidualRepairGeometry>,
     score_warp: Option<&DeviationRuntime>,
     link_deviation: Option<&DeviationRuntime>,
-    fit_label: &str,
 ) -> Result<(), FittedModelError> {
-    validate_marginal_slope_saved_fit_impl(
-        fit,
-        residual_repair.map(crate::bms::ResidualRepairGeometry::width),
-        score_warp,
-        link_deviation,
-        fit_label,
-        "bernoulli",
-        2,
-        "marginal, slope",
-    )
-}
-
-fn validate_survival_marginal_slope_saved_fit(
-    payload: &FittedModelPayload,
-    fit: &UnifiedFitResult,
-    fit_label: &str,
-) -> Result<(), FittedModelError> {
-    validate_marginal_slope_saved_fit_impl(
-        fit,
-        None,
-        payload.score_warp_runtime.as_ref(),
-        payload.link_deviation_runtime.as_ref(),
-        fit_label,
-        "survival",
-        3,
-        "time, marginal, slope",
-    )
-    .and_then(|()| validate_survival_marginal_slope_replay_state(payload, fit, fit_label))
-}
-
-/// Shared block-count + coefficient-dimension validation for the bernoulli
-/// and survival marginal-slope saved-fit gates. The only family-specific
-/// inputs are the family kind string ("bernoulli" / "survival"), the base
-/// block count (2 for bernoulli, 3 for survival — the survival path has an
-/// extra time block), and the base-block role list rendered in the error
-/// message ("marginal, slope" / "time, marginal, slope"). The score-warp
-/// / link-deviation tail follows the same shape in both families.
-fn validate_marginal_slope_saved_fit_impl(
-    fit: &UnifiedFitResult,
-    residual_width: Option<usize>,
-    score_warp: Option<&DeviationRuntime>,
-    link_deviation: Option<&DeviationRuntime>,
-    fit_label: &str,
-    family_kind: &str,
-    base_block_count: usize,
-    base_block_role_list: &str,
-) -> Result<(), FittedModelError> {
-    let expected_blocks = base_block_count
-        + usize::from(residual_width.is_some())
-        + usize::from(score_warp.is_some())
-        + usize::from(link_deviation.is_some());
-    if fit.blocks.len() != expected_blocks {
-        let residual_suffix = if residual_width.is_some() {
-            ", residual-repair"
-        } else {
-            ""
-        };
-        let score_warp_suffix = if score_warp.is_some() {
-            ", score-warp"
-        } else {
-            ""
-        };
-        let link_deviation_suffix = if link_deviation.is_some() {
-            ", link-deviation"
-        } else {
-            ""
-        };
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "{family_kind} marginal-slope saved {fit_label} requires {expected_blocks} blocks [{base_block_role_list}{residual_suffix}{score_warp_suffix}{link_deviation_suffix}], got {}",
-                fit.blocks.len(),
-            ),
-        });
+    let extra: Vec<(&str, usize)> = [
+        ("residual-repair", residual_repair.map(crate::bms::ResidualRepairGeometry::width)),
+        ("score-warp", score_warp.map(DeviationRuntime::basis_dim)),
+        ("link-deviation", link_deviation.map(DeviationRuntime::basis_dim)),
+    ]
+    .into_iter()
+    .filter_map(|(name, width)| Some((name, width?)))
+    .collect();
+    if fit.blocks.len() != base.len() + extra.len() {
+        let names: Vec<&str> =
+            base.iter().copied().chain(extra.iter().map(|(name, _)| *name)).collect();
+        return Err(FittedModelError::mismatch(format!(
+            "{family} marginal-slope saved fit requires the {} blocks [{}], got {}",
+            names.len(),
+            names.join(", "),
+            fit.blocks.len(),
+        )));
     }
-    // The residual repair block (gam#2924) sits directly after the base
-    // blocks; the flex tail follows it.
-    if let Some(width) = residual_width {
-        let beta = &fit.blocks[base_block_count].beta;
-        if width == 0 || beta.len() != width {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} residual repair block has {} coefficients but the saved geometry names {width} columns",
-                    beta.len(),
-                ),
-            });
-        }
-    }
-    let base_block_count = base_block_count + usize::from(residual_width.is_some());
-    if let Some(runtime) = score_warp {
-        let beta = &fit.blocks[base_block_count].beta;
-        if beta.len() != runtime.basis_dim() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} score-warp coefficient mismatch: beta has {} entries but runtime expects {}",
-                    beta.len(),
-                    runtime.basis_dim()
-                ),
-            });
-        }
-    }
-    if let Some(runtime) = link_deviation {
-        let idx = base_block_count + usize::from(score_warp.is_some());
-        let beta = &fit.blocks[idx].beta;
-        if beta.len() != runtime.basis_dim() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} link-deviation coefficient mismatch: beta has {} entries but runtime expects {}",
-                    beta.len(),
-                    runtime.basis_dim()
-                ),
-            });
+    for ((name, width), block) in extra.iter().zip(&fit.blocks[base.len()..]) {
+        if *width == 0 || block.beta.len() != *width {
+            return Err(FittedModelError::mismatch(format!(
+                "{family} marginal-slope saved {name} coefficient mismatch: beta has {} entries \
+                 but the saved geometry names {width}",
+                block.beta.len(),
+            )));
         }
     }
     Ok(())
 }
 
-fn validate_survival_marginal_slope_replay_state(
+/// The blocks of a survival marginal-slope fit, and the state its rows are replayed from.
+fn validate_survival_marginal_slope_saved_fit(
     payload: &FittedModelPayload,
     fit: &UnifiedFitResult,
-    fit_label: &str,
 ) -> Result<(), FittedModelError> {
+    validate_marginal_slope_blocks(
+        fit,
+        "survival",
+        &["time", "marginal", "slope"],
+        None,
+        payload.score_warp_runtime.as_ref(),
+        payload.link_deviation_runtime.as_ref(),
+    )?;
+    let missing = |what: &str| {
+        FittedModelError::missing(format!("survival marginal-slope saved fit is missing its {what}"))
+    };
+    let mismatch = |what: String| {
+        Err(FittedModelError::mismatch(format!("survival marginal-slope saved fit {what}")))
+    };
     let score_covariance = payload
         .survival_marginal_slope_score_covariance
         .as_ref()
-        .ok_or_else(|| FittedModelError::MissingField {
-            reason: format!(
-                "survival marginal-slope saved {fit_label} is missing its exact latent-score covariance"
-            ),
-        })?;
+        .ok_or_else(|| missing("exact latent-score covariance"))?;
     if let Some(law) = payload.survival_marginal_slope_joint_latent_law.as_ref() {
         // gam#2929: a K ≥ 2 per-score model anchored on the joint law of its
         // score vector names K score columns, K slope surfaces and a K×K pooled
         // covariance, and its law must be admissible on its own terms.
-        law.validate(&format!("survival marginal-slope saved {fit_label} joint latent law"))
-            .map_err(|reason| FittedModelError::SchemaMismatch { reason })?;
+        law.validate("survival marginal-slope saved fit joint latent law")
+            .map_err(FittedModelError::mismatch)?;
         let k = law.score_dim;
-        let names = payload.z_columns.len();
-        let surfaces = payload.resolved_slopespecs.len();
+        let (names, surfaces) = (payload.z_columns.len(), payload.resolved_slopespecs.len());
         if names != k || surfaces != k {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} joint latent law is K={k} but the \
-                     model names {names} score columns and {surfaces} slope surfaces"
-                ),
-            });
+            return mismatch(format!(
+                "joint latent law is K={k} but the model names {names} score columns and \
+                 {surfaces} slope surfaces"
+            ));
         }
         if score_covariance.len() != k
             || score_covariance
                 .iter()
                 .any(|row| row.len() != k || row.iter().any(|value| !value.is_finite()))
         {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} latent-score covariance must be a finite {k}x{k} matrix for its K={k} joint latent law"
-                ),
-            });
+            return mismatch(format!(
+                "latent-score covariance must be a finite {k}x{k} matrix for its K={k} joint \
+                 latent law"
+            ));
         }
         // gam#4331: the law holds each score's unit map; the scalar map the
         // single-score readers see is score 0's, so the two must be one map.
-        let first = payload.latent_z_normalization.as_ref().ok_or_else(|| {
-            FittedModelError::MissingField {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} is missing its latent-z normalization"
-                ),
-            }
-        })?;
+        let first = payload
+            .latent_z_normalization
+            .as_ref()
+            .ok_or_else(|| missing("latent-z normalization"))?;
         if first.mean != law.score_location[0] || first.sd != law.score_scale[0] {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} latent-z normalization \
-                     (mean {}, sd {}) is not its joint latent law's score-0 unit map \
-                     (location {}, scale {})",
-                    first.mean, first.sd, law.score_location[0], law.score_scale[0]
-                ),
-            });
+            return mismatch(format!(
+                "latent-z normalization (mean {}, sd {}) is not its joint latent law's score-0 \
+                 unit map (location {}, scale {})",
+                first.mean, first.sd, law.score_location[0], law.score_scale[0]
+            ));
         }
     } else if score_covariance.len() != 1
         || score_covariance[0].len() != 1
         || !score_covariance[0][0].is_finite()
         || score_covariance[0][0] < 0.0
     {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "survival marginal-slope saved {fit_label} scalar latent-score covariance must be a finite non-negative 1x1 matrix"
-            ),
-        });
+        return mismatch(
+            "scalar latent-score covariance must be a finite non-negative 1x1 matrix".to_string(),
+        );
     }
-    // gam#2765 / gam#2767: with a follow-up margin the slope block's design
-    // is `X_cov ⊗ᵣ B(log t)`, so its coefficient count is `p_cov · p_time` and
-    // must be divisible by the saved margin's width. A model whose block width
-    // is not a multiple of its own margin cannot be replayed under ANY covariate
-    // design, so this is a corrupt-payload check, not a compatibility one — and
-    // catching it here is what stops the predictor from silently reshaping a
-    // coefficient vector against the wrong factorization.
     if let Some(basis) = payload.slope_time_basis.as_ref() {
-        let width = validate_survival_covariate_time_basis(
-            basis,
-            &format!("survival marginal-slope {fit_label} slope time basis"),
-        )?;
-        let p_slope = fit.blocks[2].beta.len();
-        if width == 0 || p_slope % width != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} slope width {p_slope} is not divisible by its saved time-margin width {width}"
-                ),
-            });
-        }
+        validate_time_margin(basis, fit.blocks[2].beta.len(), "survival marginal-slope slope")?;
     }
-    let timewiggle_metadata = (
+    match (
         payload.baseline_timewiggle_knots.as_ref(),
         payload.baseline_timewiggle_degree,
         payload.beta_baseline_timewiggle.as_ref(),
-    );
-    match timewiggle_metadata {
-        (None, None, None) => {}
+    ) {
+        (None, None, None) => Ok(()),
         (Some(knots), Some(degree), Some(beta)) => {
             if beta.is_empty()
                 || knots.len() < degree.saturating_add(2)
                 || knots.iter().chain(beta).any(|value| !value.is_finite())
             {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "survival marginal-slope saved {fit_label} has invalid exact baseline-timewiggle authority"
-                    ),
-                });
+                return mismatch("has an invalid baseline-timewiggle".to_string());
             }
-            let time_beta = &fit.blocks[0].beta;
-            if time_beta.len() < beta.len()
-                || time_beta
-                    .slice(ndarray::s![time_beta.len() - beta.len()..])
-                    .to_vec()
-                    != *beta
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "survival marginal-slope saved {fit_label} baseline-timewiggle beta does not equal the protected tail of the fitted time block"
-                    ),
-                });
+            if !ends_in(&fit.blocks[0].beta, beta) {
+                return mismatch(
+                    "baseline-timewiggle beta does not equal the protected tail of the fitted \
+                     time block"
+                        .to_string(),
+                );
             }
+            Ok(())
         }
-        _ => {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} baseline-timewiggle knots, degree, and beta must be present together"
-                ),
-            });
-        }
+        _ => mismatch(
+            "baseline-timewiggle knots, degree, and beta must be present together".to_string(),
+        ),
     }
-    Ok(())
 }
 
 impl SavedLinkWiggleRuntime {
@@ -2924,12 +2733,13 @@ impl FittedModel {
                     gaussian_location_scale_saved_response_scale(self.payload())?;
                 }
             }
-            PredictModelClass::BernoulliMarginalSlope => validate_marginal_slope_saved_fit(
+            PredictModelClass::BernoulliMarginalSlope => validate_marginal_slope_blocks(
                 fit()?,
+                "bernoulli",
+                &["marginal", "slope"],
                 runtime.residual_repair.as_ref(),
                 runtime.score_warp.as_ref(),
                 runtime.link_deviation.as_ref(),
-                "fit_result",
             )?,
             PredictModelClass::Survival if self.has_survival_likelihood("location-scale") => {
                 validate_survival_location_scale_saved_fit(
@@ -2938,7 +2748,7 @@ impl FittedModel {
                 )?
             }
             PredictModelClass::Survival if self.has_survival_likelihood("marginal-slope") => {
-                validate_survival_marginal_slope_saved_fit(self.payload(), fit()?, "fit_result")?
+                validate_survival_marginal_slope_saved_fit(self.payload(), fit()?)?
             }
             _ => {}
         }
@@ -3359,16 +3169,17 @@ impl FittedModel {
         }
         self.validate_required_posterior_mean_state()?;
         if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
-            validate_marginal_slope_saved_fit(
+            validate_marginal_slope_blocks(
                 fit,
+                "bernoulli",
+                &["marginal", "slope"],
                 self.residual_repair.as_ref(),
                 self.score_warp_runtime.as_ref(),
                 self.link_deviation_runtime.as_ref(),
-                "fit_result",
             )?;
         }
         if survival_marginal_slope {
-            validate_survival_marginal_slope_saved_fit(self, fit, "fit_result")?;
+            validate_survival_marginal_slope_saved_fit(self, fit)?;
         }
         Ok(())
     }
