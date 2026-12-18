@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The criterion no longer steps beside a very strong smoothing penalty.** In a model with several predictors, one
+  strongly smoothed term could hide a coefficient that the data determine only weakly. The criterion then left
+  that coefficient out at one strength and counted it at the next. In a yes/no marginal slope on 600 rows it
+  stepped by 3.35 between two nearly equal strengths, and the search went back and forth across the step.
+  Which directions count now depends on the data and on what the penalties reach, never on how strong they
+  are. A saddle that such a penalty hid is refused, as it is beside a weak one.
 - **Standard errors beside a bound no longer depend on the unit of the covariate.** The corrected error of a
   coefficient with a lower or upper limit adds what the uncertainty of the smoothing contributes. Where the
   data leave the coefficient near its limit, that part was computed with the curvature of another coefficient.
