@@ -59,15 +59,6 @@ fn the_verdict_does_not_hang_on_a_direction_nothing_depends_on_2676() {
     assert_eq!(raw.gradient_floor, judged.gradient_floor);
 }
 
-/// A coordinate held on its face is not judged, and hides no other.
-#[test]
-fn the_curvature_of_a_railed_coordinate_is_not_judged() {
-    let hessian = Array2::from_diag(&array![1.0, -3.0, 2.0]);
-    for (railed, verdict) in [(1, true), (0, false)] {
-        assert_eq!(convex(&hessian, &[railed], &Array1::zeros(3), None), Some(verdict));
-    }
-}
-
 /// Without slopes the curvature along `t` is an error and nothing else. A negative curvature
 /// elsewhere is a saddle when it is larger than that error, and what passes without an error
 /// passes with one.

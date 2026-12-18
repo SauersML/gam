@@ -1,11 +1,31 @@
-//! Criteria in closed form, and the bridges and stall reports that the tests of the outer search
-//! put them through.
+//! Problems and criteria in closed form, and the bridges and stall reports that the tests of the
+//! outer search put them through.
 
 use super::*;
 use crate::estimate::outer_eval_capture::{
     InnerResidualCharge, InnerResidualSource, RhoGradientParts, record_certificate_inner_residual,
     record_certificate_parts,
 };
+
+/// A problem with an exact gradient and, if `curvature` is, an exact Hessian.
+pub(crate) fn analytic(n_params: usize, curvature: Derivative) -> OuterProblem {
+    OuterProblem::new(n_params).with_gradient(Derivative::Analytic).with_hessian(curvature)
+}
+
+/// The box `[−edge, edge]` for every coordinate.
+pub(crate) fn cube(n_params: usize, edge: f64) -> OuterConfig {
+    let face = Array1::from_elem(n_params, edge);
+    OuterConfig { model_domain_bounds: Some((-&face, face)), ..OuterConfig::default() }
+}
+
+/// What a criterion says of the data it is formed from.
+pub(crate) fn sized(n_obs: usize, p_coefficients: usize) -> OuterProblemSize {
+    OuterProblemSize {
+        n_obs: Some(n_obs),
+        p_coefficients: Some(p_coefficients),
+        information_count: None,
+    }
+}
 
 /// What a criterion says at one point: its value, its gradient and, where it has one, its Hessian.
 pub(crate) fn evaluation(
