@@ -389,7 +389,7 @@ impl DenseDesignOperator for BlockDesignOperator {
     fn sparse_factor(&self) -> Option<SparseFactor> {
         let parts = self.blocks.iter().map(|block| match block {
             DesignBlock::Dense(design) => design.sparse_factor(),
-            DesignBlock::Sparse(design) => SparseFactor::sparse(design),
+            DesignBlock::Sparse(design) => Some(SparseFactor::sparse(design)),
             DesignBlock::RandomEffect(levels) => Some(SparseFactor::levels(Arc::clone(levels))),
             DesignBlock::Intercept(n) => Some(SparseFactor::ones(*n)),
         });

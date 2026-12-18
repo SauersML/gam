@@ -168,7 +168,7 @@ impl DenseDesignMatrix {
         assert_eq!(sparse.ncols(), transform.nrows());
         Self::Materialized(MaterializedDense {
             values: Arc::new(product),
-            factor: SparseFactor::sparse(sparse).map(|factor| Arc::new(factor.then(transform))),
+            factor: Some(Arc::new(SparseFactor::sparse(sparse).then(transform))),
         })
     }
 
