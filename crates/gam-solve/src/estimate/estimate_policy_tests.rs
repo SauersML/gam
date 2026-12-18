@@ -648,10 +648,8 @@ fn state<'a>(
     let mut ridge = Array2::<f64>::eye(p);
     ridge[[0, 0]] = 0.0;
     let ridge = penalties(p, vec![(ridge, 0..p)]);
-    RemlState::newwith_offset(
-        y.view(), x.clone(), w.view(), offset.view(), ridge, p, cfg, Some(vec![1]), None,
-    )
-    .expect("a state")
+    RemlState::new(y.view(), x.clone(), w.view(), offset.view(), ridge, cfg.clone(), None)
+        .expect("a state")
 }
 
 /// The fits around the optimum evaluate the criterion of the search, so they hold its precision and

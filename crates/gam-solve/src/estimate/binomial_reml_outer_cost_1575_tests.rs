@@ -97,7 +97,7 @@ impl Coins {
         let fit = options().fit;
         let mut specs: Vec<PenaltySpec> =
             self.penalties.iter().map(PenaltySpec::from_blockwise_ref).collect();
-        let (penalties, free) = gam_terms::construction::canonicalize_penalty_specs(
+        let (penalties, _) = gam_terms::construction::canonicalize_penalty_specs(
             &specs,
             &fit.nullspace_dims,
             COLUMNS,
@@ -106,15 +106,13 @@ impl Coins {
         .expect("the penalties of three P-splines");
         let design: DesignMatrix = self.x.clone().into();
         let conditioning = ParametricColumnConditioning::for_fit(&design, &mut specs);
-        let mut state = RemlState::newwith_offset(
+        let mut state = RemlState::new(
             self.y.view(),
             conditioning.apply_to_design(&design),
             self.ones.view(),
             self.zeros.view(),
             penalties,
-            COLUMNS,
-            config,
-            Some(free),
+            config.clone(),
             None,
         )
         .expect("the criterion of a logistic fit");

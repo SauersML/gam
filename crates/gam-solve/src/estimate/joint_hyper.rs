@@ -210,7 +210,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             }
         }
         let conditioning = ParametricColumnConditioning::for_fit(x, &mut specs);
-        let (canonical, active_nullspace_dims) =
+        let (canonical, _) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
                 &opts.fit.nullspace_dims,
@@ -228,26 +228,18 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         crate::estimate::prefit::arm_jeffreys_on_prefit_binomial_separation(
             &mut config, opts, y, w, &x_fit, &canonical,
         )?;
-        let config = Arc::new(config);
-
-        let mut reml_state = RemlState::newwith_offset_shared(
+        let mut reml_state = RemlState::new(
             y,
             x_fit,
             w,
             offset,
-            Arc::new(canonical),
-            p,
-            Arc::clone(&config),
-            Some(active_nullspace_dims.clone()),
+            canonical,
+            config,
             conditioning.transform_linear_constraints_to_internal(
                 opts.fit.linear_constraints.clone(),
             ),
         )?;
         reml_state.set_rho_prior(opts.fit.rho_prior.clone());
-        reml_state.set_link_states(
-            config.link_kind.mixture_state().cloned(),
-            config.link_kind.beta_logistic_state().copied(),
-        );
 
         Ok(Self {
             conditioning,
@@ -344,7 +336,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
         self.conditioning.scale_penalties(&mut specs);
-        let (canonical, active_nullspace_dims) =
+        let (canonical, _) =
             gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
                 &specs,
                 nullspace_dims,
@@ -360,14 +352,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let x_fit = self.conditioning.apply_to_design(x);
         let constraints = self.search_constraints(linear_constraints)?;
 
-        crate::estimate::reml::RemlState::reset_surface(
-            &mut self.reml_state,
-            x_fit,
-            Arc::new(canonical),
-            p,
-            active_nullspace_dims,
-            constraints,
-        )?;
+        self.reml_state.reset_surface(x_fit, canonical, constraints)?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);
         self.last_canonical_revision = design_revision;
         Ok(())

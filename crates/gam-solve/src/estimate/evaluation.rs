@@ -82,17 +82,17 @@ where
     let p = x.ncols();
     validate_penalty_specs(&specs, p, CONTEXT)?;
     let conditioning = ParametricColumnConditioning::for_fit(&x, &mut specs);
-    let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
+    let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
         &opts.fit.nullspace_dims,
         p,
         CONTEXT,
     )?;
-    if first.len() != active_nullspace_dims.len() {
+    if first.len() != canonical.len() {
         crate::bail_invalid_estim!(
             "rho dimension mismatch: rho_dim={}, active_penalties={}",
             first.len(),
-            active_nullspace_dims.len()
+            canonical.len()
         );
     }
 
@@ -107,22 +107,16 @@ where
     crate::estimate::prefit::arm_jeffreys_on_prefit_binomial_separation(
         &mut cfg, opts, y, w, &x_fit, &canonical,
     )?;
-    let mut reml_state = RemlState::newwith_offset(
+    let mut reml_state = RemlState::new(
         y,
         x_fit,
         w,
         offset,
         canonical,
-        p,
-        &cfg,
-        Some(active_nullspace_dims),
+        cfg,
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone()),
     )?;
     reml_state.set_rho_prior(opts.fit.rho_prior.clone());
-    reml_state.set_link_states(
-        cfg.link_kind.mixture_state().cloned(),
-        cfg.link_kind.beta_logistic_state().copied(),
-    );
 
     evaluate(&ExternalCriterion { state: &reml_state, conditioning: &conditioning })
 }

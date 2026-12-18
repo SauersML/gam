@@ -212,13 +212,6 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    pub(super) fn should_compute_hot_diagnostics(&self, eval_idx: u64) -> bool {
-        // Logged at the first evaluation and then once in this many.
-        const HOT_DIAGNOSTIC_EVAL_INTERVAL: u64 = 200;
-        log::log_enabled!(log::Level::Debug)
-            && (eval_idx == 1 || eval_idx.is_multiple_of(HOT_DIAGNOSTIC_EVAL_INTERVAL))
-    }
-
     pub(crate) fn invalidate_link_dependent_state(&self) {
         self.cache_manager.clear_eval_and_factor_caches();
         self.cache_manager
@@ -640,69 +633,23 @@ impl<'a> RemlState<'a> {
         Ok(h)
     }
 
-    pub(crate) fn newwith_offset<X>(
+    pub(crate) fn new(
         y: ArrayView1<'a, f64>,
-        x: X,
+        x: impl Into<DesignMatrix>,
         weights: ArrayView1<'a, f64>,
         offset: ArrayView1<'_, f64>,
-        canonical_penalties: Vec<gam_terms::construction::CanonicalPenalty>,
-        p: usize,
-        config: &'a RemlConfig,
-        nullspace_dims: Option<Vec<usize>>,
+        canonical_penalties: impl Into<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
+        config: impl Into<Arc<RemlConfig>>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    ) -> Result<Self, EstimationError>
-    where
-        X: Into<DesignMatrix>,
-    {
-        Self::newwith_offset_shared(
-            y,
-            x,
-            weights,
-            offset,
-            Arc::new(canonical_penalties),
-            p,
-            Arc::new(config.clone()),
-            nullspace_dims,
-            linear_constraints,
-        )
-    }
-
-    pub(crate) fn newwith_offset_shared<X>(
-        y: ArrayView1<'a, f64>,
-        x: X,
-        weights: ArrayView1<'a, f64>,
-        offset: ArrayView1<'_, f64>,
-        canonical_penalties: Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
-        p: usize,
-        config: Arc<RemlConfig>,
-        nullspace_dims: Option<Vec<usize>>,
-        linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    ) -> Result<Self, EstimationError>
-    where
-        X: Into<DesignMatrix>,
-    {
-        let x = x.into();
-
-        let expected_len = canonical_penalties.len();
-        let nullspace_dims = match nullspace_dims {
-            Some(dims) => {
-                if dims.len() != expected_len {
-                    crate::bail_invalid_estim!(
-                        "nullspace_dims length {} does not match penalties {}",
-                        dims.len(),
-                        expected_len
-                    );
-                }
-                dims
-            }
-            None => vec![0; expected_len],
-        };
-
+    ) -> Result<Self, EstimationError> {
+        let (x, config) = (x.into(), config.into());
+        let canonical_penalties = canonical_penalties.into();
+        let p = x.ncols();
         let reparam_invariant =
             precompute_reparam_invariant_from_canonical(&canonical_penalties, p)?;
 
         let sparse_penalty_block_count =
-            sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
+            sparse_penalty_block_count_from_canonical(&canonical_penalties, p)?;
 
         let runtime_mixture_link_state = config.link_kind.mixture_state().cloned();
         let runtime_beta_logistic_state = config.link_kind.beta_logistic_state().copied();
@@ -720,7 +667,6 @@ impl<'a> RemlState<'a> {
             config,
             runtime_mixture_link_state,
             runtime_beta_logistic_state,
-            nullspace_dims,
             linear_constraints,
             rho_prior: RhoPrior::Flat,
             cache_manager: EvalCacheManager::new(pirls_cache_budget),
@@ -782,37 +728,23 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    pub(in crate::estimate) fn reset_surface<X>(
+    pub(in crate::estimate) fn reset_surface(
         &mut self,
-        x: X,
-        canonical_penalties: Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
-        p: usize,
-        nullspace_dims: Vec<usize>,
+        x: DesignMatrix,
+        canonical_penalties: Vec<gam_terms::construction::CanonicalPenalty>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    ) -> Result<(), EstimationError>
-    where
-        X: Into<DesignMatrix>,
-    {
-        let expected_len = canonical_penalties.len();
-        if nullspace_dims.len() != expected_len {
-            crate::bail_invalid_estim!(
-                "nullspace_dims length {} does not match penalties {}",
-                nullspace_dims.len(),
-                expected_len
-            );
-        }
-
+    ) -> Result<(), EstimationError> {
+        let p = x.ncols();
         let reparam_invariant =
             precompute_reparam_invariant_from_canonical(&canonical_penalties, p)?;
         let sparse_penalty_block_count =
-            sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
+            sparse_penalty_block_count_from_canonical(&canonical_penalties, p)?;
 
-        self.x = x.into();
-        self.canonical_penalties = canonical_penalties;
+        self.x = x;
+        self.canonical_penalties = Arc::new(canonical_penalties);
         self.reparam_invariant = reparam_invariant;
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.p = p;
-        self.nullspace_dims = nullspace_dims;
         self.block_corrections = Default::default();
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the

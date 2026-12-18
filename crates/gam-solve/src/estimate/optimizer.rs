@@ -86,7 +86,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let p = x.ncols();
     validate_penalty_specs(&s_list, p, ROUTE)?;
     let conditioning = ParametricColumnConditioning::for_fit(&x, &mut s_list);
-    let (canonical, nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
+    let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
         &opts.fit.nullspace_dims,
         p,
@@ -120,15 +120,13 @@ pub(crate) fn optimize_external_design_with_specs(
     let (y, offset) = conditioned
         .as_ref()
         .map_or((y, offset), |(y, offset)| (y.view(), offset.view()));
-    let mut state = RemlState::newwith_offset_shared(
+    let mut state = RemlState::new(
         y,
         x_fit,
         w,
         offset,
         Arc::clone(&canonical),
-        p,
         Arc::clone(&cfg),
-        Some(nullspace_dims),
         constraints.clone(),
     )?;
     install_shape(&mut state, &cfg);

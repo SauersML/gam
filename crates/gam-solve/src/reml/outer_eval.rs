@@ -21,7 +21,6 @@
 pub(crate) use super::*;
 
 pub(crate) use super::sparse_penalty_block_count_from_canonical;
-pub(crate) use gam_linalg::utils::symmetric_spectrum_condition_number;
 pub(crate) use gam_problem::{
     BetaLogisticState, GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior,
     StandardLink,

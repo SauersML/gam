@@ -97,16 +97,6 @@ impl RemlState<'_> {
             .x
             .try_to_dense_by_chunks("rail face limit")
             .map_err(EstimationError::RemlOptimizationFailed)?;
-        if design.ncols() != self.p {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: format!(
-                    "the densified design has {} columns against a coefficient layout of {}",
-                    design.ncols(),
-                    self.p
-                ),
-            });
-        }
-
         if reml_is_gaussian_identity(&self.config.likelihood) {
             // The builder wants the response already net of any offset.
             let mut response = self.y.to_owned();
@@ -208,15 +198,6 @@ impl RemlState<'_> {
             .x
             .try_to_dense_by_chunks("zero-smoothing face")
             .map_err(EstimationError::RemlOptimizationFailed)?;
-        if design.ncols() != self.p {
-            return Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
-                reason: format!(
-                    "the densified design has {} columns against a coefficient layout of {}",
-                    design.ncols(),
-                    self.p
-                ),
-            });
-        }
         let mut response = self.y.to_owned();
         if self.offset.len() == response.len() {
             response -= &self.offset;
@@ -474,15 +455,13 @@ mod rail_face_limit_tests {
                 gam_terms::construction::canonicalize_penalty_specs(&specs, &free, 4, "a cubic")
                     .expect("penalties of a cubic");
             let offset = Array1::<f64>::zeros(self.y.len());
-            RemlState::newwith_offset(
+            RemlState::new(
                 self.y.view(),
                 self.x.clone(),
                 self.ones.view(),
                 offset.view(),
                 penalties,
-                4,
-                &self.config,
-                Some(free),
+                self.config.clone(),
                 None,
             )
             .expect("a state")

@@ -131,63 +131,14 @@ impl<'a> RemlState<'a> {
             bundle.geometry.geometry,
             bundle.geometry.basis()
         );
-        if bundle.geometry.geometry != RemlGeometry::SparseExactSpd {
-            // Validation and diagnostics (before delegating to unified evaluator).
-            let pirls_result = bundle.pirls_result.as_ref();
-
-            if !p.is_empty() {
-                let k_lambda = p.len();
-                let k_r = pirls_result.reparam_result.canonical_transformed.len();
-                let k_d = pirls_result.reparam_result.det1.len();
-                if !(k_lambda == k_r && k_r == k_d) {
-                    return Err(EstimationError::LayoutError(format!(
-                        "Penalty dimension mismatch: lambdas={}, R={}, det1={}",
-                        k_lambda, k_r, k_d
-                    )));
-                }
-                if self.nullspace_dims.len() != k_lambda {
-                    return Err(EstimationError::LayoutError(format!(
-                        "Nullspace dimension mismatch: expected {} entries, got {}",
-                        k_lambda,
-                        self.nullspace_dims.len()
-                    )));
-                }
-            }
-
-            // At converged modes only: an unfinished one often has an indefinite Hessian, which
-            // says nothing.
-            let want_hot_diag = !pirls_result.status.is_failed_max_iterations()
-                && self.should_compute_hot_diagnostics(cost_call_idx);
-            if want_hot_diag {
-                // Eigenvalue diagnostics require dense; only pay the cost when
-                // hot diagnostics are requested.
-                let pht_dense = pirls_result.penalized_hessian_transformed.to_dense();
-                if let Ok((eigs, _)) = pht_dense.eigh(Side::Lower)
-                    && let Some(min_eig) = eigs.iter().cloned().reduce(f64::min)
-                {
-                    if gam_problem::diagnostics::should_emit_h_min_eig_diag(min_eig) {
-                        log::trace!(
-                            "[Diag] H min_eig={:.3e}",
-                            min_eig
-                        );
-                    }
-                    if min_eig <= 0.0 {
-                        log::debug!(
-                            "Penalized Hessian not PD (min eig <= 0)."
-                        );
-                    }
-                    // An eigenvalue inside the eigensolver's own rounding band
-                    // `p·ε·‖H‖₂` cannot be told apart from zero.
-                    let spectral_scale = eigs.iter().fold(0.0_f64, |acc, e| acc.max(e.abs()));
-                    let resolvable_floor = eigs.len() as f64 * f64::EPSILON * spectral_scale;
-                    if !min_eig.is_finite() || min_eig <= resolvable_floor {
-                        let condition_number = symmetric_spectrum_condition_number(&pht_dense);
-                        log::debug!(
-                            "Penalized Hessian extremely ill-conditioned (cond={:.3e}); continuing.",
-                            condition_number
-                        );
-                    }
-                }
+        if bundle.geometry.geometry != RemlGeometry::SparseExactSpd && !p.is_empty() {
+            let reparam = &bundle.pirls_result.reparam_result;
+            let (roots, slopes) = (reparam.canonical_transformed.len(), reparam.det1.len());
+            if (roots, slopes) != (p.len(), p.len()) {
+                return Err(EstimationError::LayoutError(format!(
+                    "Penalty dimension mismatch: lambdas={}, R={roots}, det1={slopes}",
+                    p.len()
+                )));
             }
         }
         // Delegate to the unified evaluator for the actual formula computation.
@@ -1378,15 +1329,13 @@ mod tests {
             1e-12,
             false,
         );
-        let mut state = RemlState::newwith_offset(
+        let mut state = RemlState::new(
             y.view(),
             x,
             weights.view(),
             offset.view(),
             canonical,
-            2,
-            &config,
-            Some(vec![1]),
+            config,
             None,
         )
         .expect("build RemlState");
