@@ -131,7 +131,7 @@ struct Case<'a, F> {
     third_direction: bool,
 }
 
-impl<F: CustomFamily> Case<'_, F> {
+impl<F: CustomFamily + Sync> Case<'_, F> {
     fn designs(&self, psi: &[f64]) -> Vec<Array2<f64>> {
         self.by_block(psi)
             .map(|(block, psi)| block.at(psi))
