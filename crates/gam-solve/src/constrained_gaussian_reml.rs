@@ -11,7 +11,9 @@ use crate::active_set::{
 use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
     AffineFaceReml, FittedData, GaussianRemlBackwardResult, GaussianRemlEigenCache,
-    OutputCotangents, gaussian_reml_multi_closed_form_with_cache, rho_is_box_active,
+    OutputCotangents, gaussian_reml_multi_closed_form_backward,
+    gaussian_reml_multi_closed_form_with_cache, gaussian_reml_weights, rho_is_box_active,
+    validate_gaussian_reml_backward_upstreams,
 };
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, rrqr_nullspace_basis, rrqr_with_permutation};
@@ -19,67 +21,34 @@ use gam_linalg::matrix::symmetrize;
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
-/// Inputs to the single-penalty constrained Gaussian REML fit.
+/// One response, one penalty and the constraints `Aβ ≥ b`.
 ///
-/// The public operation defines one criterion in both regimes: ordinary
-/// closed-form Gaussian REML when the unconstrained optimum is interior, and
-/// the exact affine-face restriction of that same criterion when constraints
-/// bind.  There is deliberately no generic-GAM rho prior, shrinkage floor, or
-/// ALO correction hidden in this low-level primitive.
-pub struct ConstrainedGaussianRemlForwardProblem<'a> {
+/// There is one criterion: that of the closed form where no constraint binds, and its restriction
+/// to the affine face where some do. It has no prior on `ρ`, no floor under `λ` and no ALO
+/// correction.
+pub struct ConstrainedGaussianRemlProblem<'a> {
     pub x: ArrayView2<'a, f64>,
     pub y: ArrayView2<'a, f64>,
     pub penalty: ArrayView2<'a, f64>,
     pub weights: Option<ArrayView1<'a, f64>>,
-    pub constraints: Option<&'a LinearInequalityConstraints>,
-    pub init_lambda: Option<f64>,
+    pub constraints: &'a LinearInequalityConstraints,
 }
 
-/// Accepted state of the constrained Gaussian REML fit.
-pub struct ConstrainedGaussianRemlForwardResult {
+pub struct ConstrainedGaussianRemlFit {
     pub lambda: f64,
     pub coefficients: Array2<f64>,
     pub fitted: Array2<f64>,
     pub reml_score: f64,
     pub edf: f64,
+    /// The rows of the constraints that bind.
     pub active_indices: Array1<u64>,
 }
 
-/// Inputs to the constrained Gaussian REML active-face VJP.
-///
-/// Constraint geometry is deliberately non-differentiable.  `coefficients`
-/// and `lambda` are the accepted forward state; unlike the old reduced helper,
-/// this routine never launches a second smoothing optimization in backward.
-pub struct ConstrainedGaussianRemlBackwardProblem<'a> {
-    pub x: ArrayView2<'a, f64>,
-    pub y: ArrayView2<'a, f64>,
-    pub penalty: ArrayView2<'a, f64>,
-    pub weights: Option<ArrayView1<'a, f64>>,
-    pub a_inequality: ArrayView2<'a, f64>,
-    pub b_inequality: ArrayView1<'a, f64>,
-    pub active_indices: ArrayView1<'a, u64>,
-    pub lambda: f64,
-    pub coefficients: ArrayView2<'a, f64>,
-    pub grad_coefficients: Option<ArrayView2<'a, f64>>,
-    pub grad_fitted: Option<ArrayView2<'a, f64>>,
-    pub grad_lambda: f64,
-    pub grad_log_lambda: f64,
-    pub grad_reml_score: f64,
-    pub grad_edf: f64,
-}
-
+/// The coefficients with `Aβ = b` on the binding rows. `z` spans the directions within.
 struct ActiveFace {
     a: Array2<f64>,
     b: Array1<f64>,
     z: Array2<f64>,
-}
-
-struct FaceState {
-    penalty: Array2<f64>,
-    weights: Array1<f64>,
-    beta: Array2<f64>,
-    residual: Array2<f64>,
-    reml: AffineFaceReml,
 }
 
 /// Fit the pure single-penalty Gaussian REML criterion on the accepted affine
@@ -88,33 +57,25 @@ struct FaceState {
 /// REML step.  Because there are finitely many faces, a repeated non-fixed face
 /// is a typed optimization failure rather than a best-effort fit.
 pub fn constrained_gaussian_reml_forward(
-    problem: ConstrainedGaussianRemlForwardProblem<'_>,
-) -> Result<ConstrainedGaussianRemlForwardResult, EstimationError> {
-    validate_forward_problem(&problem)?;
-    let canonical_constraints = problem
-        .constraints
-        .map(LinearInequalityConstraints::canonicalized)
-        .transpose()
-        .map_err(|message| EstimationError::InvalidInput(message))?;
-
-    let unconstrained = gaussian_reml_multi_closed_form_with_cache(
-        problem.x,
-        problem.y,
-        problem.penalty,
-        problem.weights,
-        problem.init_lambda,
-        None,
-    )?;
-    let Some(constraints) = canonical_constraints.as_ref() else {
-        return Ok(unconstrained_result(unconstrained));
-    };
-    if constraints.a.nrows() == 0 {
-        return Ok(unconstrained_result(unconstrained));
+    problem: &ConstrainedGaussianRemlProblem<'_>,
+) -> Result<ConstrainedGaussianRemlFit, EstimationError> {
+    let ConstrainedGaussianRemlProblem { x, y, penalty, weights, constraints } = *problem;
+    let p = x.ncols();
+    if y.ncols() != 1 || constraints.a.ncols() != p {
+        crate::bail_invalid_estim!(
+            "constrained Gaussian REML takes one response and constraints on {p} coefficients; got \
+             {} responses and constraints on {}",
+            y.ncols(),
+            constraints.a.ncols()
+        );
     }
+    let constraints = constraints.canonicalized().map_err(EstimationError::InvalidInput)?;
+    let unconstrained =
+        gaussian_reml_multi_closed_form_with_cache(x, y, penalty, weights, None, None)?;
     // The active set is decided in units of the largest coefficient or bound. Its
     // tolerances are absolute, so in the response's own units a response of size
     // `1e-9` would hold every row active and one of size `1e9` none.
-    let unit = match coefficient_scale(constraints, unconstrained.coefficients.column(0)) {
+    let unit = match coefficient_scale(&constraints, unconstrained.coefficients.column(0)) {
         0.0 => 1.0,
         scale => scale,
     };
@@ -126,19 +87,22 @@ pub fn constrained_gaussian_reml_forward(
         (&unconstrained.coefficients.column(0) / unit).view(),
     );
     if unconstrained_active.is_empty() {
-        return Ok(unconstrained_result(unconstrained));
+        return Ok(ConstrainedGaussianRemlFit {
+            lambda: unconstrained.lambda,
+            coefficients: unconstrained.coefficients,
+            fitted: unconstrained.fitted,
+            reml_score: unconstrained.reml_score,
+            edf: unconstrained.edf,
+            active_indices: unconstrained_active,
+        });
     }
 
-    let n = problem.x.nrows();
-    let p = problem.x.ncols();
-    let penalty = symmetrize(&problem.penalty);
-    let weights = problem
-        .weights
-        .map_or_else(|| Array1::ones(n), |values| values.to_owned());
-    let weighted_x = &problem.x.to_owned() * &weights.view().insert_axis(Axis(1));
-    let gram = problem.x.t().dot(&weighted_x);
-    let weighted_y = &problem.y.to_owned() * &weights.view().insert_axis(Axis(1));
-    let rhs = &problem.x.t().dot(&weighted_y).column(0) / unit;
+    let penalty = symmetrize(&penalty);
+    let weights = gaussian_reml_weights(x.nrows(), weights)?;
+    let weighted_x = &x.to_owned() * &weights.view().insert_axis(Axis(1));
+    let gram = x.t().dot(&weighted_x);
+    let weighted_y = &y.to_owned() * &weights.view().insert_axis(Axis(1));
+    let rhs = &x.t().dot(&weighted_y).column(0) / unit;
     let mut beta_start =
         feasible_point_for_linear_constraints(&unit_constraints, p).ok_or_else(|| {
             EstimationError::ParameterConstraintViolation(
@@ -182,11 +146,8 @@ pub fn constrained_gaussian_reml_forward(
         }
         visited_faces.push(active_key);
 
-        let face =
-            active_face_from_parts(constraints.a.view(), constraints.b.view(), active.view(), p)?;
-        let accepted =
-            affine_face_reml(problem.x, problem.y, penalty.view(), weights.view(), &face)?
-                .optimize(rho)?;
+        let face = ActiveFace::new(&constraints, active.view())?;
+        let accepted = face.criterion(x, y, penalty.view(), weights.view())?.optimize(rho)?;
 
         let accepted_beta = &accepted.coefficients.column(0) / unit;
         let (qp_check, next_hint) = solve_spectral_constrained_quadratic(
@@ -218,9 +179,9 @@ pub fn constrained_gaussian_reml_forward(
                     mode: "affine-face optimum does not agree with its constrained KKT solve",
                 });
             }
-            return Ok(ConstrainedGaussianRemlForwardResult {
+            return Ok(ConstrainedGaussianRemlFit {
                 lambda: accepted.lambda,
-                fitted: problem.x.dot(&accepted.coefficients),
+                fitted: x.dot(&accepted.coefficients),
                 coefficients: accepted.coefficients,
                 reml_score: accepted.score,
                 edf: accepted.edf,
@@ -294,65 +255,6 @@ fn solve_spectral_constrained_quadratic(
     Ok((coefficient_map.dot(&transformed_beta), active))
 }
 
-fn validate_forward_problem(
-    problem: &ConstrainedGaussianRemlForwardProblem<'_>,
-) -> Result<(), EstimationError> {
-    let n = problem.x.nrows();
-    let p = problem.x.ncols();
-    if problem.y.dim() != (n, 1) || problem.penalty.dim() != (p, p) {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML forward input shapes are inconsistent"
-        );
-    }
-    if let Some(weights) = problem.weights
-        && weights.len() != n
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML weights length {} does not match row count {n}",
-            weights.len()
-        );
-    }
-    if let Some(constraints) = problem.constraints
-        && (constraints.a.ncols() != p || constraints.b.len() != constraints.a.nrows())
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML constraint dimensions are inconsistent"
-        );
-    }
-    if problem
-        .x
-        .iter()
-        .chain(problem.y.iter())
-        .chain(problem.penalty.iter())
-        .any(|value| !value.is_finite())
-    {
-        crate::bail_invalid_estim!("constrained Gaussian REML inputs must be finite");
-    }
-    if let Some(weights) = problem.weights
-        && weights
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML weights must be finite and non-negative"
-        );
-    }
-    Ok(())
-}
-
-fn unconstrained_result(
-    result: crate::gaussian_reml::GaussianRemlMultiResult,
-) -> ConstrainedGaussianRemlForwardResult {
-    ConstrainedGaussianRemlForwardResult {
-        lambda: result.lambda,
-        coefficients: result.coefficients,
-        fitted: result.fitted,
-        reml_score: result.reml_score,
-        edf: result.edf,
-        active_indices: Array1::zeros(0),
-    }
-}
-
 /// The largest coefficient or bound: the scale a slack of unit rows is read at.
 fn coefficient_scale(constraints: &LinearInequalityConstraints, beta: ArrayView1<'_, f64>) -> f64 {
     beta.iter()
@@ -380,75 +282,122 @@ fn binding_rows(
     Array1::from_vec(active)
 }
 
-/// The REML problem of `face`, for the forward fit and its adjoint alike, so both
-/// read one penalty rank and one ρ domain.
-fn affine_face_reml(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    face: &ActiveFace,
-) -> Result<AffineFaceReml, EstimationError> {
-    // The minimum-norm point of `A_aβ = b_a`.
-    let normal_coordinates = face
-        .a
-        .dot(&face.a.t())
-        .cholesky(Side::Lower)
-        .map_err(EstimationError::LinearSystemSolveFailed)?
-        .solvevec(&face.b);
-    let particular = face.a.t().dot(&normal_coordinates).insert_axis(Axis(1));
-    AffineFaceReml::new(x, y, penalty, weights, face.z.clone(), particular)
+impl ActiveFace {
+    /// A pivoted QR of `A_aᵀ` names independent rows among the binding ones.
+    fn new(
+        constraints: &LinearInequalityConstraints,
+        active: ArrayView1<'_, u64>,
+    ) -> Result<Self, EstimationError> {
+        let binding: Vec<usize> = active.iter().map(|&row| row as usize).collect();
+        let rrqr = rrqr_with_permutation(&constraints.a.select(Axis(0), &binding).t().to_owned())
+            .map_err(EstimationError::LinearSystemSolveFailed)?;
+        let independent: Vec<usize> =
+            rrqr.column_permutation.iter().take(rrqr.rank).map(|&column| binding[column]).collect();
+        let a = constraints.a.select(Axis(0), &independent);
+        let b = constraints.b.select(Axis(0), &independent);
+        let (z, rank) = rrqr_nullspace_basis(&a.t().to_owned())
+            .map_err(EstimationError::LinearSystemSolveFailed)?;
+        if rank != rrqr.rank {
+            return Err(EstimationError::GradientUnavailable {
+                context: "constrained Gaussian REML",
+                mode: "active-face rank certificate is inconsistent",
+            });
+        }
+        Ok(Self { a, b, z })
+    }
+
+    /// The criterion on this face, for the fit and its reverse mode alike, so both read one penalty
+    /// rank and one `ρ` domain.
+    fn criterion(
+        &self,
+        x: ArrayView2<'_, f64>,
+        y: ArrayView2<'_, f64>,
+        penalty: ArrayView2<'_, f64>,
+        weights: ArrayView1<'_, f64>,
+    ) -> Result<AffineFaceReml, EstimationError> {
+        // The minimum-norm point of `A_aβ = b_a`.
+        let normal_coordinates = self
+            .a
+            .dot(&self.a.t())
+            .cholesky(Side::Lower)
+            .map_err(EstimationError::LinearSystemSolveFailed)?
+            .solvevec(&self.b);
+        let particular = self.a.t().dot(&normal_coordinates).insert_axis(Axis(1));
+        AffineFaceReml::new(x, y, penalty, weights, self.z.clone(), particular)
+    }
 }
 
-/// Exact VJP on a certified, locally constant affine active face.
+/// The derivative of a loss by the inputs of `problem`, from its derivatives by the outputs of
+/// `fit`, which is the fit of that problem. The constraints are held fixed.
 pub fn constrained_gaussian_reml_backward(
-    problem: ConstrainedGaussianRemlBackwardProblem<'_>,
+    problem: &ConstrainedGaussianRemlProblem<'_>,
+    fit: &ConstrainedGaussianRemlFit,
+    grad_lambda: f64,
+    grad_coefficients: Option<ArrayView2<'_, f64>>,
+    grad_fitted: Option<ArrayView2<'_, f64>>,
+    grad_reml_score: f64,
+    grad_edf: f64,
 ) -> Result<GaussianRemlBackwardResult, EstimationError> {
-    validate_problem(&problem)?;
-    let constraints = LinearInequalityConstraints::new(
-        problem.a_inequality.to_owned(),
-        problem.b_inequality.to_owned(),
-    )
-    .and_then(|constraints| constraints.canonicalized())
-    .map_err(EstimationError::InvalidInput)?;
-    let face = active_face_from_parts(
-        constraints.a.view(),
-        constraints.b.view(),
-        problem.active_indices,
-        problem.x.ncols(),
+    let ConstrainedGaussianRemlProblem { x, y, penalty, weights, constraints } = *problem;
+    if fit.active_indices.is_empty() {
+        // The unconstrained optimum satisfies the constraints strictly, and so does that of every
+        // nearby problem.
+        return gaussian_reml_multi_closed_form_backward(
+            x,
+            y,
+            penalty,
+            weights,
+            Some(fit.lambda),
+            grad_lambda,
+            grad_coefficients,
+            grad_fitted,
+            grad_reml_score,
+            grad_edf,
+        );
+    }
+    validate_gaussian_reml_backward_upstreams(
+        x,
+        y,
+        penalty,
+        grad_lambda,
+        grad_coefficients,
+        grad_fitted,
+        grad_reml_score,
+        grad_edf,
     )?;
-    let state = face_state(&problem, &face)?;
-    certify_strict_complementarity(&problem, &state, &face, &constraints)?;
+    let constraints = constraints.canonicalized().map_err(EstimationError::InvalidInput)?;
+    let face = ActiveFace::new(&constraints, fit.active_indices.view())?;
+    let penalty = symmetrize(&penalty);
+    let weights = gaussian_reml_weights(x.nrows(), weights)?;
+    let reml = face.criterion(x, y, penalty.view(), weights.view())?;
+    let residual = &y - &fit.fitted;
+    let data = FittedData {
+        design: x,
+        weights: weights.view(),
+        coefficients: fit.coefficients.view(),
+        residual: residual.view(),
+        strengths: ArrayView1::from(std::slice::from_ref(&fit.lambda)),
+    };
+    certify_strict_complementarity(&data, y, &penalty, fit, &face, &constraints)?;
 
-    let fit = state.reml.modal_fit(problem.lambda);
-    let mut inputs = fit.reverse(
-        &FittedData {
-            design: problem.x,
-            weights: state.weights.view(),
-            coefficients: state.beta.view(),
-            residual: state.residual.view(),
-            strengths: ArrayView1::from(&[problem.lambda]),
-        },
+    let modal = reml.modal_fit(fit.lambda);
+    let mut inputs = modal.reverse(
+        &data,
         &OutputCotangents {
-            coefficients: problem.grad_coefficients,
-            fitted: problem.grad_fitted,
-            log_strengths: Array1::from_elem(
-                1,
-                problem.grad_lambda * problem.lambda + problem.grad_log_lambda,
-            ),
-            reml_score: problem.grad_reml_score,
-            edf: Array1::from_elem(1, problem.grad_edf),
+            coefficients: grad_coefficients,
+            fitted: grad_fitted,
+            log_strengths: Array1::from_elem(1, grad_lambda * fit.lambda),
+            reml_score: grad_reml_score,
+            edf: Array1::from_elem(1, grad_edf),
         },
         |alpha| {
             // At an optimizer box face rho is locally constant.
-            if alpha[0] == 0.0
-                || rho_is_box_active(problem.lambda.ln(), state.reml.rho_domain())
-            {
+            if alpha[0] == 0.0 || rho_is_box_active(fit.lambda.ln(), reml.rho_domain()) {
                 return Ok(Array1::zeros(1));
             }
-            let (curvature, magnitude) = fit.hessian();
+            let (curvature, magnitude) = modal.hessian();
             let (curvature, magnitude) = (curvature[[0, 0]], magnitude[[0, 0]]);
-            let count = problem.x.nrows() + problem.x.ncols() + 1;
+            let count = x.nrows() + x.ncols() + 1;
             let resolution =
                 f64::EPSILON.sqrt() * (count as f64).sqrt() * (2.0 * magnitude).max(1.0);
             if !curvature.is_finite() || curvature <= resolution {
@@ -459,7 +408,7 @@ pub fn constrained_gaussian_reml_backward(
             }
             Ok(alpha * -curvature.recip())
         },
-        |_| state.reml.penalty_pseudoinverse(),
+        |_| reml.penalty_pseudoinverse(),
     )?;
     Ok(GaussianRemlBackwardResult {
         grad_x: inputs.design,
@@ -469,163 +418,22 @@ pub fn constrained_gaussian_reml_backward(
     })
 }
 
-fn validate_problem(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-) -> Result<(), EstimationError> {
-    let n = problem.x.nrows();
-    let p = problem.x.ncols();
-    let d = problem.y.ncols();
-    if d != 1 {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML backward requires one response column; got {d}"
-        );
-    }
-    if problem.y.nrows() != n
-        || problem.penalty.dim() != (p, p)
-        || problem.coefficients.dim() != (p, d)
-        || problem.a_inequality.ncols() != p
-        || problem.b_inequality.len() != problem.a_inequality.nrows()
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML backward input shapes are inconsistent"
-        );
-    }
-    if problem.active_indices.is_empty() {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML active-face backward requires a non-empty active set"
-        );
-    }
-    if let Some(weights) = problem.weights
-        && weights.len() != n
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML weights length {} does not match row count {n}",
-            weights.len()
-        );
-    }
-    if let Some(seed) = problem.grad_coefficients
-        && seed.dim() != (p, d)
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML coefficient cotangent shape mismatch"
-        );
-    }
-    if let Some(seed) = problem.grad_fitted
-        && seed.dim() != (n, d)
-    {
-        crate::bail_invalid_estim!("constrained Gaussian REML fitted cotangent shape mismatch");
-    }
-    if !problem.lambda.is_finite() || problem.lambda <= 0.0 {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML backward requires a positive finite lambda"
-        );
-    }
-    let all_finite = problem
-        .x
-        .iter()
-        .chain(problem.y.iter())
-        .chain(problem.penalty.iter())
-        .chain(problem.coefficients.iter())
-        .chain(problem.a_inequality.iter())
-        .chain(problem.b_inequality.iter())
-        .all(|value| value.is_finite());
-    if !all_finite {
-        crate::bail_invalid_estim!("constrained Gaussian REML backward inputs must be finite");
-    }
-    if let Some(weights) = problem.weights
-        && weights
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-    {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML weights must be finite and non-negative"
-        );
-    }
-    Ok(())
-}
-
-fn active_face_from_parts(
-    a_inequality: ArrayView2<'_, f64>,
-    b_inequality: ArrayView1<'_, f64>,
-    active_indices: ArrayView1<'_, u64>,
-    p: usize,
-) -> Result<ActiveFace, EstimationError> {
-    let mut seen = vec![false; a_inequality.nrows()];
-    let mut active = Array2::<f64>::zeros((active_indices.len(), p));
-    let mut active_bounds = Array1::<f64>::zeros(active_indices.len());
-    for (row, &raw_index) in active_indices.iter().enumerate() {
-        let index = raw_index as usize;
-        if index >= a_inequality.nrows() {
-            crate::bail_invalid_estim!(
-                "constrained Gaussian REML active index {index} is out of range"
-            );
-        }
-        if seen[index] {
-            crate::bail_invalid_estim!(
-                "constrained Gaussian REML active index {index} occurs more than once"
-            );
-        }
-        seen[index] = true;
-        active.row_mut(row).assign(&a_inequality.row(index));
-        active_bounds[row] = b_inequality[index];
-    }
-
-    // Canonicalize a redundant representation to independent face equations.
-    // RRQR is run on A_a' so its pivoted columns name active constraint rows.
-    let active_t = active.t().to_owned();
-    let rrqr =
-        rrqr_with_permutation(&active_t).map_err(EstimationError::LinearSystemSolveFailed)?;
-    if rrqr.rank == 0 {
-        return Err(EstimationError::GradientUnavailable {
-            context: "constrained Gaussian REML backward",
-            mode: "active constraint rows have zero numerical rank",
-        });
-    }
-    let mut a = Array2::<f64>::zeros((rrqr.rank, p));
-    let mut b = Array1::<f64>::zeros(rrqr.rank);
-    for (row, &source) in rrqr.column_permutation.iter().take(rrqr.rank).enumerate() {
-        a.row_mut(row).assign(&active.row(source));
-        b[row] = active_bounds[source];
-    }
-    let (z, rank) = rrqr_nullspace_basis(&a.t().to_owned())
-        .map_err(EstimationError::LinearSystemSolveFailed)?;
-    if rank != rrqr.rank {
-        return Err(EstimationError::GradientUnavailable {
-            context: "constrained Gaussian REML backward",
-            mode: "active-face rank certificate is inconsistent",
-        });
-    }
-    Ok(ActiveFace { a, b, z })
-}
-
-fn face_state(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    face: &ActiveFace,
-) -> Result<FaceState, EstimationError> {
-    let n = problem.x.nrows();
-    let penalty = symmetrize(&problem.penalty);
-    let weights = problem
-        .weights
-        .map_or_else(|| Array1::ones(n), |values| values.to_owned());
-    let beta = problem.coefficients.to_owned();
-    let fitted = problem.x.dot(&beta);
-    let residual = problem.y.to_owned() - &fitted;
-    let reml = affine_face_reml(problem.x, problem.y, penalty.view(), weights.view(), face)?;
-    Ok(FaceState { penalty, weights, beta, residual, reml })
-}
-
+/// Refuses a derivative where a small change of the inputs can move the face: a free row that
+/// touches it, or a binding row whose multiplier isn't resolved from zero.
 fn certify_strict_complementarity(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
+    data: &FittedData<'_>,
+    y: ArrayView2<'_, f64>,
+    penalty: &Array2<f64>,
+    fit: &ConstrainedGaussianRemlFit,
     face: &ActiveFace,
     constraints: &LinearInequalityConstraints,
 ) -> Result<(), EstimationError> {
-    let p = problem.x.ncols();
-    let beta = state.beta.column(0);
+    let p = data.design.ncols();
+    let beta = data.coefficients.column(0);
     let tolerance = crate::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
         * coefficient_scale(constraints, beta);
     let mut active_mask = vec![false; constraints.a.nrows()];
-    for &index in problem.active_indices {
+    for &index in &fit.active_indices {
         active_mask[index as usize] = true;
     }
     for row in 0..constraints.a.nrows() {
@@ -650,9 +458,9 @@ fn certify_strict_complementarity(
     }
 
     // Stationarity for A beta >= b is grad f - A' mu = 0, mu >= 0.
-    let weighted_residual = &state.residual.column(0) * &state.weights;
-    let penalty_gradient = problem.lambda * state.penalty.dot(&beta);
-    let gradient = &penalty_gradient - &problem.x.t().dot(&weighted_residual);
+    let weighted_residual = &data.residual.column(0) * &data.weights;
+    let penalty_gradient = fit.lambda * penalty.dot(&beta);
+    let gradient = &penalty_gradient - &data.design.t().dot(&weighted_residual);
     let normal_gram = face.a.dot(&face.a.t());
     let normal_inverse = normal_gram
         .cholesky(Side::Lower)
@@ -666,7 +474,7 @@ fn certify_strict_complementarity(
         .fold(0.0_f64, |scale, &value| scale.max(value.abs()));
     // The operands whose cancellation leaves the gradient, which is itself rounding
     // on a weakly active face.
-    let response_gradient = problem.x.t().dot(&(&problem.y.column(0) * &state.weights));
+    let response_gradient = data.design.t().dot(&(&y.column(0) * &data.weights));
     let gradient_scale = penalty_gradient
         .iter()
         .chain(response_gradient.iter())
@@ -739,16 +547,21 @@ mod tests {
         }
     }
 
-    fn fit_fixture(fixture: &Fixture) -> ConstrainedGaussianRemlForwardResult {
-        constrained_gaussian_reml_forward(ConstrainedGaussianRemlForwardProblem {
-            x: fixture.x.view(),
-            y: fixture.y.view(),
-            penalty: fixture.penalty.view(),
-            weights: Some(fixture.weights.view()),
-            constraints: Some(&fixture.constraints),
-            init_lambda: None,
-        })
-        .unwrap_or_else(|error| panic!("affine constrained REML fit failed: {error}"))
+    impl Fixture {
+        fn problem(&self) -> ConstrainedGaussianRemlProblem<'_> {
+            ConstrainedGaussianRemlProblem {
+                x: self.x.view(),
+                y: self.y.view(),
+                penalty: self.penalty.view(),
+                weights: Some(self.weights.view()),
+                constraints: &self.constraints,
+            }
+        }
+    }
+
+    fn fit_fixture(fixture: &Fixture) -> ConstrainedGaussianRemlFit {
+        constrained_gaussian_reml_forward(&fixture.problem())
+            .unwrap_or_else(|error| panic!("affine constrained REML fit failed: {error}"))
     }
 
     /// `(W, S) → (cW, cS)` only rescales `σ²`, which the profile integrates out, so
@@ -789,25 +602,17 @@ mod tests {
             )
             .unwrap();
             let fit = fit_fixture(&fixture);
-            let backward =
-                constrained_gaussian_reml_backward(ConstrainedGaussianRemlBackwardProblem {
-                    x: fixture.x.view(),
-                    y: fixture.y.view(),
-                    penalty: fixture.penalty.view(),
-                    weights: Some(fixture.weights.view()),
-                    a_inequality: fixture.constraints.a.view(),
-                    b_inequality: fixture.constraints.b.view(),
-                    active_indices: fit.active_indices.view(),
-                    lambda: fit.lambda,
-                    coefficients: fit.coefficients.view(),
-                    grad_coefficients: Some(array![[0.7], [-0.3], [1.1]].view()),
-                    grad_fitted: None,
-                    grad_lambda: 0.0,
-                    grad_log_lambda: 0.0,
-                    grad_reml_score: 0.0,
-                    grad_edf: 0.0,
-                })
-                .unwrap_or_else(|error| panic!("unit {unit} backward: {error}"));
+            let seed = array![[0.7], [-0.3], [1.1]];
+            let backward = constrained_gaussian_reml_backward(
+                &fixture.problem(),
+                &fit,
+                0.0,
+                Some(seed.view()),
+                None,
+                0.0,
+                0.0,
+            )
+            .unwrap_or_else(|error| panic!("unit {unit} backward: {error}"));
             (fit, backward.grad_y)
         };
         let (base, base_gradient) = fixture(1.0);
@@ -833,7 +638,7 @@ mod tests {
         }
     }
 
-    fn scalar_loss(result: &ConstrainedGaussianRemlForwardResult) -> f64 {
+    fn scalar_loss(result: &ConstrainedGaussianRemlFit) -> f64 {
         let coefficient_seed = array![[0.7], [-0.3], [1.1]];
         let fitted_seed = Array2::from_shape_fn(result.fitted.dim(), |(row, _)| {
             0.2 + row as f64 / result.fitted.nrows() as f64
@@ -910,23 +715,15 @@ mod tests {
         let fitted_seed = Array2::from_shape_fn(fit.fitted.dim(), |(row, _)| {
             0.2 + row as f64 / fit.fitted.nrows() as f64
         });
-        let backward = constrained_gaussian_reml_backward(ConstrainedGaussianRemlBackwardProblem {
-            x: fixture.x.view(),
-            y: fixture.y.view(),
-            penalty: fixture.penalty.view(),
-            weights: Some(fixture.weights.view()),
-            a_inequality: fixture.constraints.a.view(),
-            b_inequality: fixture.constraints.b.view(),
-            active_indices: fit.active_indices.view(),
-            lambda: fit.lambda,
-            coefficients: fit.coefficients.view(),
-            grad_coefficients: Some(coefficient_seed.view()),
-            grad_fitted: Some(fitted_seed.view()),
-            grad_lambda: 0.23,
-            grad_log_lambda: 0.41,
-            grad_reml_score: 0.67,
-            grad_edf: -0.29,
-        })
+        let backward = constrained_gaussian_reml_backward(
+            &fixture.problem(),
+            &fit,
+            0.23 + 0.41 / fit.lambda,
+            Some(coefficient_seed.view()),
+            Some(fitted_seed.view()),
+            0.67,
+            -0.29,
+        )
         .unwrap_or_else(|error| panic!("affine constrained REML backward failed: {error}"));
 
         for row in 0..fixture.x.nrows() {
@@ -995,28 +792,31 @@ mod tests {
         y.slice_mut(s![.., 0]).scaled_add(0.1, &orthogonal);
         let beta = array![[0.3], [0.0], [0.0]];
         let penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let weights = Array1::<f64>::ones(n);
-        let a = array![[0.0, 0.0, 1.0]];
-        let b = array![0.0];
-        let active = array![0_u64];
-        let seed = Array2::<f64>::ones((3, 1));
-        let result = constrained_gaussian_reml_backward(ConstrainedGaussianRemlBackwardProblem {
-            x: x.view(),
-            y: y.view(),
-            penalty: penalty.view(),
-            weights: Some(weights.view()),
-            a_inequality: a.view(),
-            b_inequality: b.view(),
-            active_indices: active.view(),
+        let constraints =
+            LinearInequalityConstraints::new(array![[0.0, 0.0, 1.0]], array![0.0]).unwrap();
+        let fit = ConstrainedGaussianRemlFit {
             lambda: 1.0,
-            coefficients: beta.view(),
-            grad_coefficients: Some(seed.view()),
-            grad_fitted: None,
-            grad_lambda: 0.0,
-            grad_log_lambda: 0.0,
-            grad_reml_score: 0.0,
-            grad_edf: 0.0,
-        });
+            fitted: x.dot(&beta),
+            coefficients: beta,
+            reml_score: 0.0,
+            edf: 0.0,
+            active_indices: array![0],
+        };
+        let result = constrained_gaussian_reml_backward(
+            &ConstrainedGaussianRemlProblem {
+                x: x.view(),
+                y: y.view(),
+                penalty: penalty.view(),
+                weights: None,
+                constraints: &constraints,
+            },
+            &fit,
+            0.0,
+            Some(Array2::ones((3, 1)).view()),
+            None,
+            0.0,
+            0.0,
+        );
         match result {
             Err(EstimationError::GradientUnavailable { mode, .. }) => {
                 assert!(mode.contains("weakly active"), "unexpected mode: {mode}");

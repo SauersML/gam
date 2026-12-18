@@ -1293,7 +1293,7 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
     })
 }
 
-fn validate_gaussian_reml_backward_upstreams(
+pub(crate) fn validate_gaussian_reml_backward_upstreams(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
     penalty: ArrayView2<'_, f64>,
@@ -1861,7 +1861,7 @@ fn residual_degrees_of_freedom(rows: usize, nullity: usize) -> Result<f64, Estim
     Ok((rows - nullity) as f64)
 }
 
-fn gaussian_reml_weights(
+pub(crate) fn gaussian_reml_weights(
     n: usize,
     weights: Option<ArrayView1<'_, f64>>,
 ) -> Result<Array1<f64>, EstimationError> {
