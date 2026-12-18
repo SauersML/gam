@@ -18,8 +18,6 @@ use gam_math::special::{
 
 use gam_runtime::resource::MatrixMaterializationError;
 
-use gam_problem::RhoPrior;
-
 use faer::Side;
 
 use faer::sparse::SparseColMat;

@@ -268,10 +268,12 @@ fn build_duchon_basis_uncached(
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
-    if hybrid_length_scale.is_some() && spec.operator_penalties.any_active() {
+    let penalizes_values_and_slopes =
+        spec.operator_penalties == DuchonOperatorPenaltySpec::ValuesAndSlopes;
+    if hybrid_length_scale.is_some() && penalizes_values_and_slopes {
         crate::bail_invalid_basis!(
-            "a Duchon spline with a length scale has the penalty of its kernel and no penalties on \
-             mass, tension or stiffness; leave out the length scale or take \
+            "a Duchon spline with a length scale has the penalty of its kernel and none on its \
+             values and slopes; leave out the length scale or take \
              DuchonOperatorPenaltySpec::all_disabled()"
         );
     }
@@ -484,7 +486,7 @@ fn build_duchon_basis_uncached(
         identifiability_transform.as_ref(),
         spectral_bending_penalty.as_ref(),
     )?;
-    if spec.operator_penalties.any_active() {
+    if penalizes_values_and_slopes {
         let count = (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows());
         candidates.extend(duchon_operator_penalty_candidates(
             &kernel,

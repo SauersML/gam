@@ -819,56 +819,20 @@ pub(crate) fn duchon_hybrid_s_order(power: f64) -> Result<usize, BasisError> {
     Ok(power as usize)
 }
 
-/// The penalties on a Duchon spline's values, first and second derivatives, beside the one of its
-/// kernel. They belong to a spline without a length scale.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DuchonOperatorPenaltySpec {
-    pub mass: OperatorPenaltySpec,
-    pub tension: OperatorPenaltySpec,
-    pub stiffness: OperatorPenaltySpec,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum OperatorPenaltySpec {
-    Active {
-        initial_log_lambda: f64,
-        prior: Option<RhoPrior>,
-    },
+/// Whether a Duchon spline without a length scale has penalties on its values and slopes beside the
+/// one of its kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DuchonOperatorPenaltySpec {
+    /// The kernel's own penalty is the exact curvature. The energies of the values and of the slopes
+    /// complete the scale below it, and REML drops those the data don't support.
+    #[default]
+    ValuesAndSlopes,
     Disabled,
-}
-
-impl Default for DuchonOperatorPenaltySpec {
-    fn default() -> Self {
-        // The kernel's own penalty is the exact curvature. The energies of the values and of the
-        // first derivatives complete the scale below it, and REML drops those the data don't
-        // support. A second measure of curvature would add nothing.
-        Self {
-            mass: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-            tension: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-            stiffness: OperatorPenaltySpec::Disabled,
-        }
-    }
 }
 
 impl DuchonOperatorPenaltySpec {
     pub fn all_disabled() -> Self {
-        Self {
-            mass: OperatorPenaltySpec::Disabled,
-            tension: OperatorPenaltySpec::Disabled,
-            stiffness: OperatorPenaltySpec::Disabled,
-        }
-    }
-
-    pub(crate) fn any_active(&self) -> bool {
-        [&self.mass, &self.tension, &self.stiffness]
-            .iter()
-            .any(|penalty| matches!(penalty, OperatorPenaltySpec::Active { .. }))
+        Self::Disabled
     }
 }
 
