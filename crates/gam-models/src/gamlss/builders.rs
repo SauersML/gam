@@ -863,7 +863,6 @@ pub(crate) struct BlockwiseTermWiggleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Array1<f64>,
     pub wiggle_degree: usize,
-    pub wiggle_penalty_metadata: WigglePenaltyMetadata,
 }
 
 pub(crate) struct BinomialMeanWiggleTermFitResult {
@@ -1012,7 +1011,6 @@ pub struct BinomialLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Option<Array1<f64>>,
     pub wiggle_degree: Option<usize>,
-    pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta_link_wiggle: Option<Vec<f64>>,
 }
 
@@ -1020,7 +1018,6 @@ pub struct GaussianLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Option<Array1<f64>>,
     pub wiggle_degree: Option<usize>,
-    pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta_link_wiggle: Option<Vec<f64>>,
     /// Response standardization factor applied internally during fitting.
     ///
@@ -1997,7 +1994,7 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
         knots: wiggle_knots,
         degree: wiggle_degree,
         block: wiggle_block,
-        penalty_metadata: wiggle_penalty_metadata,
+        ..
     } = selected_wiggle_basis;
     let solved = fit_gaussian_location_scalewiggle_terms(
         data,
@@ -2021,7 +2018,6 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
         fit: solved,
         wiggle_knots,
         wiggle_degree,
-        wiggle_penalty_metadata,
     })
 }
 
@@ -2151,7 +2147,7 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
         knots: wiggle_knots,
         degree: wiggle_degree,
         block: wiggle_block,
-        penalty_metadata: wiggle_penalty_metadata,
+        ..
     } = selected_wiggle_basis;
     let solved = fit_binomial_location_scalewiggle_terms(
         data,
@@ -2175,7 +2171,6 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
         fit: solved,
         wiggle_knots,
         wiggle_degree,
-        wiggle_penalty_metadata,
     })
 }
 

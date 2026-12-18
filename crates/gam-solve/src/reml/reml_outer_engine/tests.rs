@@ -95,7 +95,7 @@ pub(crate) fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
     assert_relative_eq!(analytic, exact, epsilon = 1e-12, max_relative = 1e-12);
 
     // Positive control: `−tr(H⁺Ḣ_s H⁺Ḣ_t)` alone is a different number.
-    let kept_only = mean - op.trace_hinv_product_cross(&h_s, &h_t);
+    let kept_only = mean - trace(&op.solve_multi(&h_s).dot(&op.solve_multi(&h_t)));
     assert!(
         (kept_only - exact).abs() > 1e-2,
         "the fixture must separate the two: kept-only {kept_only}, exact {exact}"
@@ -2701,10 +2701,8 @@ pub(crate) fn sparse_block_root_logdet_cross_matches_dense_reference() {
     for (hessian, (root_a, start_a), (root_b, start_b), schur_applies) in cases {
         let p = hessian.nrows();
         let dense = DenseSpectralOperator::from_symmetric(hessian).unwrap();
-        let reference = dense.trace_hinv_product_cross(
-            &embedded(p, root_a, start_a),
-            &embedded(p, root_b, start_b),
-        );
+        let solved = |root, start| dense.solve_multi(&embedded(p, root, start));
+        let reference = solved(root_a, start_a).dot(&solved(root_b, start_b)).diag().sum();
         let a = drift(root_a, start_a, 1.0);
         let b = drift(root_b, start_b, 1.0);
         let sparse = sparse_operator(hessian, true);
@@ -3723,29 +3721,10 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
         epsilon = 1e-10
     );
 
-    let b = array![
-        [1.5, 0.0, 0.25, 0.0],
-        [0.0, 0.75, 0.0, 0.1],
-        [0.25, 0.0, 1.25, 0.2],
-        [0.0, 0.1, 0.2, 0.5],
-    ];
-    assert_relative_eq!(
-        cholesky.trace_hinv_product_cross(&a, &b),
-        spectral.trace_hinv_product_cross(&a, &b),
-        epsilon = 1e-10,
-        max_relative = 1e-10
-    );
     let a_operator = DenseMatrixHyperOperator { matrix: a.clone() };
-    let b_operator = DenseMatrixHyperOperator { matrix: b.clone() };
     assert_relative_eq!(
         cholesky.trace_hinv_operator(&a_operator),
         spectral.trace_hinv_operator(&a_operator),
-        epsilon = 1e-10,
-        max_relative = 1e-10
-    );
-    assert_relative_eq!(
-        cholesky.trace_hinv_operator_cross(&a_operator, &b_operator),
-        spectral.trace_hinv_operator_cross(&a_operator, &b_operator),
         epsilon = 1e-10,
         max_relative = 1e-10
     );
@@ -3759,16 +3738,6 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
     );
     assert!(block.logdet_traces_match_hinv_kernel());
     assert_relative_eq!(block.logdet(), cholesky.logdet(), epsilon = 1e-12);
-    assert_relative_eq!(
-        block.trace_hinv_product_cross(&a, &b),
-        cholesky.trace_hinv_product_cross(&a, &b),
-        epsilon = 1e-12
-    );
-    assert_relative_eq!(
-        block.trace_hinv_operator_cross(&a_operator, &b_operator),
-        cholesky.trace_hinv_operator_cross(&a_operator, &b_operator),
-        epsilon = 1e-12
-    );
 }
 
 #[test]
