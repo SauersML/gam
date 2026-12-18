@@ -68,7 +68,7 @@ pub(crate) struct GaussianLsRow {
 
 impl GaussianLsRow {
     #[inline(always)]
-    pub(crate) fn order2(&self) -> gam_math::jet_scalar::StaticOrder2Atom<2, 3, 3, 7> {
+    pub(crate) fn order2(&self) -> gam_math::jet_scalar::StaticOrder2Atom<2, 3> {
         gaussian_normalized_row_order2_at_zero(
             self.obs_weight,
             self.standardized_residual,
