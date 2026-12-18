@@ -201,7 +201,8 @@ fn ep_ends_where_its_sweeps_undo_its_newton_steps() {
 /// Rows with `M⁻¹`-orthogonal normals: `L = ½ln|M| + Σ_i (−½w_iμ_i² − ln Φ((d_i − w_iμ_i)/√w_i))`
 /// exactly, `w_i = a_iᵀM⁻¹a_i`. The second row goes from active through its switch to
 /// inactive, where `½ln|ZᵀMZ|` on the face jumps and `L` does not. The last row is far beyond
-/// the horizon and does not enter, and a row given twice enters once.
+/// the horizon and does not enter, and a row enters once, however often it is given with its bound or
+/// a lower one.
 #[test]
 fn rows_with_independent_normals_have_the_exact_term_2765() {
     let root: Array2<f64> = array![
@@ -231,14 +232,11 @@ fn rows_with_independent_normals_have_the_exact_term_2765() {
         }
         let bar = 8.0 * (term.value_band() + accumulation_growth(64) * magnitude);
         assert_eq!(term.retained_rows(), 3, "the row 1e3 beyond its bound does not enter");
-        let twice = [0, 1, 1, 2, 3];
-        let repeated = ConeLaplace::evaluate(
-            &rows.select(Axis(0), &twice),
-            &bounds.select(Axis(0), &twice),
-            &beta,
-            &gradient,
-            &m,
-        )
+        let again = [1, 0, 1, 1, 2, 3];
+        let (mut rows, mut bounds) = (rows.select(Axis(0), &again), bounds.select(Axis(0), &again));
+        rows.row_mut(0).mapv_inplace(|value| 2.0 * value);
+        bounds[0] = 2.0 * bounds[0] - 1e-9;
+        let repeated = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
         .unwrap_or_else(|refusal| panic!("the term with a repeated row converges: {refusal}"));
         assert_eq!(repeated.retained_rows(), 3, "a repeated row is one half-space");
         assert!((repeated.value() - exact).abs() <= bar, "{} against {exact}", repeated.value());

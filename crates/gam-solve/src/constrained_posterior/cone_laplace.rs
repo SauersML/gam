@@ -72,8 +72,9 @@
 //! - first on the posterior of the starting sites;
 //! - then again on the converged posterior, until no excluded row is inside the horizon.
 //!
-//! Rows repeated exactly enter once: they are one half-space, and EP would count each copy's
-//! truncation. A family that declares its cone over the data rows repeats a row for every tie.
+//! Of rows with one normal only the one with the largest bound enters: its half-space lies inside those
+//! of the others, and EP would count the truncation of each. A family that declares its cone over the
+//! data rows repeats a row for every tie.
 //!
 //! # Derivatives
 //!
@@ -789,29 +790,27 @@ pub struct ConeLaplace {
     site_motion_system: std::sync::OnceLock<Result<SiteMotionSystem, ConeLaplaceRefusal>>,
 }
 
-/// The distinct unit rows of `rows · β ≥ bounds`, one per half-space, and those that read the same
+/// The unit rows of `rows · β ≥ bounds`, the tightest of each normal, and those that read the same
 /// coefficients next to each other.
+#[derive(Default)]
 struct DistinctRows {
     units: Vec<Array1<f64>>,
     /// The slack of each at `β`, with its rounding band.
     slacks: Vec<f64>,
     slack_bands: Vec<f64>,
-    /// The caller's row each was first read from, and that row's norm.
+    /// The caller's row each was read from, and that row's norm.
     sources: Vec<usize>,
     norms: Vec<f64>,
 }
 
 fn distinct_unit_rows(rows: &Array2<f64>, bounds: &Array1<f64>, beta: &Array1<f64>) -> DistinctRows {
-    let mut units = Vec::new();
-    let mut slacks = Vec::new();
-    let mut slack_bands = Vec::new();
-    let mut sources = Vec::new();
-    let mut norms = Vec::new();
-    let mut half_spaces = std::collections::HashSet::<Vec<u64>>::new();
     let p = beta.len();
     let support = |row: usize| (0..p).filter(|&a| rows[[row, a]] != 0.0).collect::<Vec<_>>();
     let mut order: Vec<usize> = (0..rows.nrows()).collect();
     order.sort_by_cached_key(|&row| support(row));
+    // The unit normal, the bound, the caller's row and its norm.
+    let mut kept = Vec::<(Array1<f64>, f64, usize, f64)>::new();
+    let mut normals = std::collections::HashMap::<Vec<u64>, usize>::new();
     for row in order {
         let norm = rows.row(row).dot(&rows.row(row)).sqrt();
         if !(norm > 0.0) {
@@ -819,20 +818,25 @@ fn distinct_unit_rows(rows: &Array2<f64>, bounds: &Array1<f64>, beta: &Array1<f6
         }
         let unit = rows.row(row).mapv(|value| value / norm);
         let bound = bounds[row] / norm;
-        // A row repeated exactly bounds the same half-space, and an intersection holds it once.
-        let half_space: Vec<u64> =
-            unit.iter().chain(std::iter::once(&bound)).map(|value| (value + 0.0).to_bits()).collect();
-        if !half_spaces.insert(half_space) {
-            continue;
+        let normal: Vec<u64> = unit.iter().map(|value| (value + 0.0).to_bits()).collect();
+        let at = *normals.entry(normal).or_insert(kept.len());
+        match kept.get_mut(at) {
+            None => kept.push((unit, bound, row, norm)),
+            Some(first) if bound > first.1 => *first = (unit, bound, row, norm),
+            Some(_) => {}
         }
-        let evaluated: f64 = unit.iter().zip(beta.iter()).map(|(a, b)| (a * b).abs()).sum();
-        slacks.push(unit.dot(beta) - bound);
-        slack_bands.push(accumulation_growth(p + 1) * (evaluated + bound.abs()));
-        units.push(unit);
-        sources.push(row);
-        norms.push(norm);
     }
-    DistinctRows { units, slacks, slack_bands, sources, norms }
+    let growth = accumulation_growth(p + 1);
+    let mut distinct = DistinctRows::default();
+    for (unit, bound, source, norm) in kept {
+        let evaluated: f64 = unit.iter().zip(beta.iter()).map(|(a, b)| (a * b).abs()).sum();
+        distinct.slacks.push(unit.dot(beta) - bound);
+        distinct.slack_bands.push(growth * (evaluated + bound.abs()));
+        distinct.units.push(unit);
+        distinct.sources.push(source);
+        distinct.norms.push(norm);
+    }
+    distinct
 }
 
 impl DistinctRows {
