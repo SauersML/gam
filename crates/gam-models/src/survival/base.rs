@@ -2599,10 +2599,6 @@ pub fn assemble_competing_risks_cif_from_endpoints(
 }
 
 impl PirlsWorkingModel for WorkingModelSurvival {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_state(beta)
-    }
-
     /// Under left truncation the exact Hessian differs from any positive
     /// definite stepping curvature — the per-row term is
     /// `exp(η_exit)·a₁a₁ᵀ − exp(η_entry)·a₀a₀ᵀ + δ·ddᵀ/s²`, a DIFFERENCE of
@@ -2627,21 +2623,12 @@ impl PirlsWorkingModel for WorkingModelSurvival {
     /// Newton step crawled at `10⁻⁵`. At the certified mode the loop's export
     /// certifies the inertia of this matrix, and an indefinite answer there is
     /// exported as `InvalidObservedCurvature`, never relabelled.
-    ///
-    /// `Fisher` is the SAME exact Hessian carrying the `Fisher` label; this
-    /// model has no separate expected-information surface.
-    fn update_with_curvature(
+    fn update(
         &mut self,
         beta: &Coefficients,
-        curvature: gam_solve::pirls::HessianCurvatureKind,
+        _: gam_solve::pirls::HessianCurvatureKind,
     ) -> Result<WorkingState, EstimationError> {
-        let mut state = self.update_state(beta)?;
-        if curvature == gam_solve::pirls::HessianCurvatureKind::Fisher
-            && state.hessian.as_dense().is_some()
-        {
-            state.hessian_curvature = gam_solve::pirls::HessianCurvatureKind::Fisher;
-        }
-        Ok(state)
+        self.update_state(beta)
     }
 }
 
@@ -3283,7 +3270,6 @@ mod tests {
             max_iterations: 400,
             convergence_tolerance: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
             max_step_halving: 40,
-            firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
         };

@@ -112,9 +112,8 @@ pub(super) fn descent_curvature(
 }
 
 /// Adds the curvature a working model leaves out to the damped Hessian that the direction is solved
-/// from (#2273). Here alone the sign of [`WorkingModel::objective_hessian_matrix_correction`] is
-/// applied, so the solve agrees with `objective_hessian_quadratic_correction`. Borrows where there
-/// is nothing to add.
+/// from (#2273), with the sign of [`WorkingModel::objective_hessian_matrix_correction`]. Borrows
+/// where there is nothing to add.
 pub(super) fn objective_curvature_for_direction<'h>(
     regularized_hessian: &'h Array2<f64>,
     correction: Option<&Array2<f64>>,

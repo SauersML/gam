@@ -179,7 +179,7 @@ impl<'a> GamWorkingModel<'a> {
         if self.working_arrays_match_state(beta, state) {
             return Ok(());
         }
-        let refreshed = self.update_with_curvature(beta, state.hessian_curvature)?;
+        let refreshed = self.update(beta, state.hessian_curvature)?;
         if refreshed.eta.as_ref() != state.eta.as_ref() {
             crate::bail_invalid_estim!(
                 "PIRLS {operation} refresh changed the authoritative linear predictor"
@@ -700,10 +700,6 @@ impl<'a> GamWorkingModel<'a> {
 }
 
 impl<'a> WorkingModel for GamWorkingModel<'a> {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-    }
-
     fn penalized_deviance_scale(&self) -> Result<f64, EstimationError> {
         // Matches the constant dispersion factor `write_*_working_state` bakes
         // into `self.lastweights` (Gamma `·shape`, Tweedie/fixed-φ Gaussian
@@ -714,7 +710,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         super::curvature::penalized_objective_deviance_scale(&self.likelihood)
     }
 
-    fn update_with_curvature(
+    fn update(
         &mut self,
         beta: &Coefficients,
         requested_curvature: HessianCurvatureKind,
@@ -966,9 +962,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
     ) -> Result<CandidateEvaluation, EstimationError> {
         // The Jeffreys term of the Firth objective needs the full state.
         if self.firth_bias_reduction {
-            return self
-                .update_candidate(beta, curvature)
-                .map(CandidateEvaluation::Full);
+            return self.update(beta, curvature).map(CandidateEvaluation::Full);
         }
         self.evaluate_rows(beta).map(CandidateEvaluation::Rows)
     }
@@ -1017,35 +1011,8 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         Ok(true)
     }
 
-    /// The Jeffreys coefficient Hessian `HΦ`, which `WorkingState.hessian`
-    /// deliberately omits (the outer Laplace layer consumes `H₀` and `HΦ`
-    /// separately). This is the matrix behind
-    /// `objective_hessian_quadratic_correction`'s `-dᵀHΦd`, so the two are one
-    /// fact reported two ways rather than two independent choices.
     fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
         self.last_firth_hessian.as_ref()
-    }
-
-    fn objective_hessian_quadratic_correction(
-        &self,
-        direction: &Array1<f64>,
-    ) -> Result<f64, EstimationError> {
-        let Some(firth_hessian) = self.objective_hessian_matrix_correction() else {
-            return Ok(0.0);
-        };
-        if firth_hessian.dim() != (direction.len(), direction.len()) {
-            crate::bail_invalid_estim!(
-                "Firth objective-curvature correction shape {}x{} does not match direction length {}",
-                firth_hessian.nrows(),
-                firth_hessian.ncols(),
-                direction.len()
-            );
-        }
-        let correction = -direction.dot(&firth_hessian.dot(direction));
-        if !correction.is_finite() {
-            crate::bail_invalid_estim!("Firth objective-curvature correction is non-finite");
-        }
-        Ok(correction)
     }
 
     fn exact_unconstrained_decrement_sq(

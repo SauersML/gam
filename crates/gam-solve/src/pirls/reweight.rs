@@ -2,7 +2,7 @@
 //! takes damped Newton steps until a certificate holds or the budget ends.
 
 use super::{
-    CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
+    CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind,
     PirlsStatus, WorkingModel,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
     add_scaled_diagonal,
@@ -88,17 +88,6 @@ pub(super) fn exact_newton_decrement_sq(
     (decrement_sq.is_finite() && decrement_sq >= 0.0).then_some(decrement_sq)
 }
 
-/// The objective PIRLS minimizes at `state`: `½(k·D + βᵀSβ) − Φ`, the Jeffreys
-/// term `Φ` entering only under Firth bias reduction (it is added to the
-/// log-likelihood, so the deviance drops by `2Φ`).
-fn penalized_objective_value(state: &WorkingState, dev_scale: f64, firth: bool) -> f64 {
-    let value = 0.5 * (dev_scale * state.deviance + state.penalty_term);
-    match state.jeffreys_logdet() {
-        Some(jeffreys_logdet) if firth => value - jeffreys_logdet,
-        _ => value,
-    }
-}
-
 /// Leaves a stationary point that is no minimum (#3318).
 ///
 /// A gradient of zero and a decrement of zero hold at a saddle too, and the objective with
@@ -122,7 +111,6 @@ fn resolvable_negative_curvature_step<M>(
     beta: &Coefficients,
     state: &WorkingState,
     dev_scale: f64,
-    firth: bool,
 ) -> Result<Option<(Coefficients, WorkingState)>, EstimationError>
 where
     M: WorkingModel + ?Sized,
@@ -177,7 +165,7 @@ where
         direction.mapv_inplace(|v| -v);
     }
 
-    let base_objective = penalized_objective_value(state, dev_scale, firth);
+    let base_objective = state.penalized_objective_at_scale(dev_scale);
     let base_band = penalized_objective_rounding_band(state, dev_scale);
     let mut step = (8.0 * base_band / min_eigenvalue.abs()).sqrt();
     if !(base_objective.is_finite() && step.is_finite() && step > 0.0) {
@@ -191,10 +179,10 @@ where
             break;
         }
         model_at_best = false;
-        let Ok(trial_state) = model.update_with_curvature(&trial, state.hessian_curvature) else {
+        let Ok(trial_state) = model.update(&trial, state.hessian_curvature) else {
             break;
         };
-        let trial_objective = penalized_objective_value(&trial_state, dev_scale, firth);
+        let trial_objective = trial_state.penalized_objective_at_scale(dev_scale);
         let (reference_objective, reference_band) = match best.as_ref() {
             Some((_, best_state, best_objective)) => (
                 *best_objective,
@@ -223,13 +211,13 @@ where
             let best_state = if model_at_best {
                 best_state
             } else {
-                model.update_with_curvature(&best_beta, state.hessian_curvature)?
+                model.update(&best_beta, state.hessian_curvature)?
             };
             Ok(Some((best_beta, best_state)))
         }
         None => {
             if !model_at_best {
-                model.update_with_curvature(beta, state.hessian_curvature)?;
+                model.update(beta, state.hessian_curvature)?;
             }
             log::debug!(
                 "[PIRLS] stationary point has negative objective curvature \
@@ -571,7 +559,6 @@ where
     let has_explicit_constraints = polish_inequalities.is_some();
     let mut min_penalized_deviance = f64::INFINITY;
     let mut final_state: Option<WorkingState> = None;
-    let mut final_state_cache_key: Option<PirlsAcceptedStateCacheKey> = None;
     // The gradient at the start, for the rate in the `[PIRLS solve-end]` line.
     let mut initial_gradient_norm: Option<f64> = None;
     let inner_solve_start = std::time::Instant::now();
@@ -591,13 +578,6 @@ where
     let kkt_tolerance = options.convergence_tolerance;
     // Reused by every iteration.
     let mut regularized_buf: Option<SymmetricMatrix> = None;
-
-    // The objective whose reductions are compared, `½(k·deviance + penalty)`. The gradient and the
-    // Hessian come from weights scaled by the dispersion's factor `k`, so the value has to be as
-    // well, or a heavily penalized gamma smooth stands still (#2128).
-    let penalizedobjective = |state: &WorkingState, dev_scale: f64| {
-        penalized_objective_value(state, dev_scale, options.firth_bias_reduction)
-    };
 
     // Every solve tries the undamped Newton step first and damps only when a step is rejected.
     // The damping an earlier solve ended on says nothing about this one: at an optimum a trial
@@ -638,36 +618,23 @@ where
         // nothing about where the last iterate is.
         let mut feasibility_witness_this_iter: Option<FeasibilityWitness> = None;
         let curvature_start = std::time::Instant::now();
-        // An accepted candidate is the next iterate, already evaluated, and the model's buffers are
-        // at it. It is used again where the coefficients agree bit by bit and the kind of curvature
-        // and Jeffreys' term are the same.
-        let requested_cache_key =
-            PirlsAcceptedStateCacheKey::requested(&beta, preferred_curvature, options);
-        let cached_state_matches = iter > 1
-            && final_state.is_some()
-            && final_state_cache_key.as_ref() == Some(&requested_cache_key);
-        let state = if cached_state_matches {
-            final_state
-                .take()
-                .expect("cached_state_matches implies final_state.is_some()")
-        } else {
-            model.update_with_curvature(&beta, preferred_curvature)?
+        // An accepted trial is the next iterate, already evaluated, and the model's buffers are at
+        // it.
+        let reused = final_state.is_some();
+        let state = match final_state.take() {
+            Some(state) => state,
+            None => model.update(&beta, preferred_curvature)?,
         };
         log::debug!(
-            "[STAGE] PIRLS update_with_curvature iter={} curvature={:?} elapsed={:.3}s source={}",
+            "[STAGE] PIRLS state iter={} curvature={:?} elapsed={:.3}s reused={reused}",
             iter,
             state.hessian_curvature,
             curvature_start.elapsed().as_secs_f64(),
-            if cached_state_matches {
-                "reused_prev_accept"
-            } else {
-                "rebuilt"
-            },
         );
         // The dispersion's factor `k` in the working weight. Read after the update above, which
         // fixes a gamma shape for the whole solve.
         let penalized_dev_scale = model.penalized_deviance_scale()?;
-        let current_penalized = penalizedobjective(&state, penalized_dev_scale);
+        let current_penalized = state.penalized_objective_at_scale(penalized_dev_scale);
         if current_penalized.is_finite() && current_penalized < min_penalized_deviance {
             min_penalized_deviance = current_penalized;
         }
@@ -840,8 +807,9 @@ where
                     .zip(lm_d2.iter())
                     .map(|(di, d2i)| d2i * di * di)
                     .sum();
-                let model_curvature_correction =
-                    model.objective_hessian_quadratic_correction(direction)?;
+                let model_curvature_correction = model
+                    .objective_hessian_matrix_correction()
+                    .map_or(0.0, |kept_back| -direction.dot(&kept_back.dot(direction)));
                 let bare_quadratic = direction.dot(&q_term) - loop_lambda * d2_weighted_sq
                     + model_curvature_correction;
                 (
@@ -871,8 +839,8 @@ where
             let noise_floor = penalized_objective_rounding_band(&state, penalized_dev_scale);
             let candidate = model.evaluate_candidate(&candidate_beta, state.hessian_curvature);
             let evaluated = candidate.and_then(|candidate| {
-                let candidate_penalized = candidate
-                    .penalized_objective(options.firth_bias_reduction, penalized_dev_scale);
+                let candidate_penalized =
+                    candidate.penalized_objective_at_scale(penalized_dev_scale);
                 let actual_reduction = current_penalized - candidate_penalized;
                 let rho = if predicted_reduction > noise_floor {
                     actual_reduction / predicted_reduction
@@ -944,10 +912,6 @@ where
                             .map(f64::abs)
                             .fold(0.0, f64::max);
 
-                        final_state_cache_key = Some(PirlsAcceptedStateCacheKey::accepted(
-                            &beta,
-                            &accepted_state,
-                        ));
                         final_state = Some(accepted_state);
                         let final_state_ref = final_state
                             .as_ref()
@@ -1003,7 +967,7 @@ where
                                 candidategrad_norm,
                                 final_state_ref.relative_gradient_norm(candidategrad_norm),
                                 final_state_ref.gradient_natural_scale,
-                                final_state_ref.penalized_objective(),
+                                final_state_ref.penalized_objective_at_scale(penalized_dev_scale),
                                 actual_reduction,
                                 predicted_reduction,
                                 lin,
@@ -1052,15 +1016,8 @@ where
                                         &beta,
                                         final_state_ref,
                                         penalized_dev_scale,
-                                        options.firth_bias_reduction,
                                     )?
                             {
-                                final_state_cache_key = Some(
-                                    PirlsAcceptedStateCacheKey::accepted(
-                                        &escaped_beta,
-                                        &escaped_state,
-                                    ),
-                                );
                                 final_state = Some(escaped_state);
                                 beta = escaped_beta;
                                 exact_decrement_checked_at_plateau = false;
@@ -1206,7 +1163,7 @@ where
         // that is not `beta`, and the step would be Newton's for no point at all (#2273). So the
         // model is evaluated at `beta` first.
         if model.objective_hessian_matrix_correction().is_some() {
-            state = model.update_with_curvature(&beta, state.hessian_curvature)?;
+            state = model.update(&beta, state.hessian_curvature)?;
         }
         // Newton's steps converge quadratically here. A polish that has not certified after 8 is
         // not converging, and the caller's certificate decides, never this count.
@@ -1296,7 +1253,7 @@ where
             }
             let polished_beta = Coefficients::new(polished);
             let polished_state =
-                match model.update_with_curvature(&polished_beta, state.hessian_curvature) {
+                match model.update(&polished_beta, state.hessian_curvature) {
                     Ok(polished_state) => polished_state,
                     Err(error) => {
                         log::trace!(
@@ -1323,8 +1280,8 @@ where
             // what a steep penalty allows to be seen, since the residual `XᵀW(η − z) + λSβ` is
             // formed by cancellation there and stays at a floor (#2668).
             let polish_dev_scale = model.penalized_deviance_scale()?;
-            let obj_before = penalizedobjective(&state, polish_dev_scale);
-            let obj_after = penalizedobjective(&polished_state, polish_dev_scale);
+            let obj_before = state.penalized_objective_at_scale(polish_dev_scale);
+            let obj_after = polished_state.penalized_objective_at_scale(polish_dev_scale);
             // Two bounds on the rise. The difference of the values is one, up to their rounding,
             // and that exceeds their bands where a predictor is a small difference of large
             // products. The slope left at the end of the step is the other and takes no such
@@ -1377,13 +1334,9 @@ where
     let mut second_order_admits_certification = true;
     if !status.is_converged() && status != PirlsStatus::Unstable && !has_explicit_constraints {
         let final_dev_scale = model.penalized_deviance_scale()?;
-        if let Some((escaped_beta, escaped_state)) = resolvable_negative_curvature_step(
-            model,
-            &beta,
-            &state,
-            final_dev_scale,
-            options.firth_bias_reduction,
-        )? {
+        if let Some((escaped_beta, escaped_state)) =
+            resolvable_negative_curvature_step(model, &beta, &state, final_dev_scale)?
+        {
             beta = escaped_beta;
             state = escaped_state;
             second_order_admits_certification = false;
@@ -1491,7 +1444,7 @@ where
             Ok(())
         } else {
             model
-                .update_with_curvature(&beta, HessianCurvatureKind::Observed)
+                .update(&beta, HessianCurvatureKind::Observed)
                 .map(|observed| state = observed)
         };
         let verdict = match reading {

@@ -1278,7 +1278,6 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
             max_iterations,
             convergence_tolerance: 1e-10,
             max_step_halving,
-            firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: bound
                 .map(|bound| LinearInequalityConstraints { a: array![[1.0]], b: array![bound] }),
@@ -1289,11 +1288,7 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
 }
 
 impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, self.kind)
-    }
-
-    fn update_with_curvature(
+    fn update(
         &mut self,
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
@@ -1302,13 +1297,14 @@ impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
         Ok((self.at)(beta.as_ref()).state(curvature, 0.0))
     }
 
-    fn update_candidate(
+    fn evaluate_candidate(
         &mut self,
         beta: &Coefficients,
         curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
+    ) -> Result<CandidateEvaluation, EstimationError> {
         self.kinds_asked.push(curvature);
-        Ok((self.at)(beta.as_ref()).state(curvature, self.rise))
+        let state = (self.at)(beta.as_ref()).state(curvature, self.rise);
+        Ok(CandidateEvaluation::Full(state))
     }
 
     fn supports_observed_information_curvature(&self) -> bool {

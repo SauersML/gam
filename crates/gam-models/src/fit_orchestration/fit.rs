@@ -63,7 +63,6 @@ fn survival_pirls_options(
         max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
         convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
         max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-        firth_bias_reduction: false,
         coefficient_lower_bounds: lower_bounds.cloned(),
         linear_constraints: None,
     }
