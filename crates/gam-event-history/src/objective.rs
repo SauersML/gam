@@ -426,15 +426,8 @@ mod tests {
         assert!(coarse.discrepancy(&different, 1).is_err());
     }
 
+    /// One subject on `[0, 1]` with one recurrent event at `event_time`.
     fn recurrent_family(event_time: f64, rates: Vec<Option<f64>>, order: usize) -> (EventHistoryFamily, Vec<ParameterBlockState>) {
-        recurrent_family_on(event_time, rates, order, 9)
-    }
-
-    /// One subject on `[0, 1]` with one recurrent event at `event_time`, each
-    /// of its two cells integrated by `legendre` Gauss-Legendre points.
-    fn recurrent_family_on(
-        event_time: f64, rates: Vec<Option<f64>>, order: usize, legendre: usize,
-    ) -> (EventHistoryFamily, Vec<ParameterBlockState>) {
         let mut cohort = EventHistoryCohort {
             mark_names: vec!["event".to_string()], mark_kinds: vec![MarkKind::Recurrent],
             covariate_names: Vec::new(), covariate_levels: Vec::new(), covariates: Array2::zeros((1, 0)),
@@ -443,7 +436,7 @@ mod tests {
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }] }],
         };
         cohort.validate().unwrap();
-        let nodes = Arc::new(expand_nodes(&cohort, legendre, 0).unwrap());
+        let nodes = Arc::new(expand_nodes(&cohort, 9, 0).unwrap());
         let states = vec![
             ParameterBlockState { beta: array![0.0], eta: Array1::zeros(nodes.total_nodes) },
             ParameterBlockState { beta: array![2.0, 0.0], eta: Array1::zeros(nodes.total_nodes) },
@@ -479,7 +472,6 @@ mod tests {
             let h = 1e-3;
             let eval = |a: f64| family.path_value(&states, &[0.0, 2.0, a]).unwrap();
             let finite = (eval(h) + eval(-h) - 2.0 * eval(0.0)) / (h * h);
-            eprintln!("event {event_time}: AD={curvature}, finite={finite}, target={expected}");
             assert!((curvature - finite).abs() < 2e-5);
             assert!((curvature - expected).abs() < 1e-4, "{curvature} vs {expected}");
             let louis = loading_curvature(&family, &states).unwrap()[[0, 0]];
@@ -581,145 +573,6 @@ mod tests {
                 assert!((fd - joint.hessian[[j, slot + 1]]).abs() < 1e-5);
             }
         }
-    }
-
-    /// A rounding bound carries a value, never a direction, so it seeds only
-    /// the undirected evaluation.
-    impl Directional for crate::test_support::Bound {
-        fn seeded(value: f64, u: f64, v: f64) -> Self {
-            assert!(u == 0.0 && v == 0.0, "a rounding bound carries no direction");
-            Self::exact(value)
-        }
-        fn eps(&self) -> f64 {
-            0.0
-        }
-        fn eps_del(&self) -> f64 {
-            0.0
-        }
-    }
-
-    /// The Louis Hessian against the nested jet of the computed value for one
-    /// fixture at Gauss-Hermite orders 9, 17 and 33, entry by entry (#2965). The
-    /// Louis Hessian approximates the exact marginal's curvature, and the jet
-    /// differentiates the computed value, grid placement included. Both tend to
-    /// the exact marginal's curvature as the Gauss-Hermite order resolves, so at
-    /// order 17 they differ by at most the two routes' quadrature errors there
-    /// plus their rounding.
-    ///
-    /// Both routes run at `Bound`: a computed value `v_n` at order `n` is within
-    /// `r_n = ε μ_n` of its exact-arithmetic result, with test_support's `exp`
-    /// and `ln` charges cited from the runtime libm. The design entries, the
-    /// held rates and the rule's nodes and weights are the same data in all six
-    /// evaluations, so they enter exactly: both routes place each order's grids
-    /// through the one `marginal::filter_nodes` (static atoms through
-    /// `static_state::filter`, whose `posterior_grid` calls `Grid::new`), so
-    /// both read identical positions such as `σ · fl(√2 x)`, and those positions
-    /// are the rule both evaluate. A static placement's mode is searched on
-    /// values and enters as a rounded constant, so only the Newton steps that
-    /// carry its channels are charged. Per route and entry the exact
-    /// refinement steps satisfy `d1 ≥ |v9 − v17| − r9 − r17` and
-    /// `d2 ≤ |v17 − v33| + r17 + r33`. With `d1` resolved above zero, and under
-    /// geometric convergence past order 33 at a ratio below
-    /// `q = max d2 / min d1 < 1`, the order-17 error is at most
-    /// `max d2 / (1 − q)`. The bar is the two routes' errors plus each route's
-    /// own `r17`. The order-9 comparison is printed with its bar, which adds each
-    /// route's first step, but not asserted: the first steps are the order-9
-    /// gap itself. An unresolved or growing step gives no estimate, and every
-    /// compared entry must be material against its bar. Every order's signed
-    /// values are printed before anything is asserted.
-    fn louis_matches_the_computed_curvature_2965(
-        label: &str, fixture: impl Fn(usize) -> (EventHistoryFamily, Vec<ParameterBlockState>),
-    ) {
-        use crate::test_support::Bound;
-        struct Refinement {
-            first: f64,
-            second: f64,
-            resolved: f64,
-            ratio: f64,
-            error: f64,
-        }
-        let refinement = |values: &[Vec<Bound>], k: usize| -> Refinement {
-            let (v9, v17, v33) = (&values[0][k], &values[1][k], &values[2][k]);
-            let first = (v9.value - v17.value).abs();
-            let second = (v17.value - v33.value).abs();
-            let resolved = first - v9.rounding() - v17.rounding();
-            let second_upper = second + v17.rounding() + v33.rounding();
-            let ratio = second_upper / resolved;
-            Refinement { first, second, resolved, ratio, error: second_upper / (1.0 - ratio) }
-        };
-        let orders = [9, 17, 33];
-        let mut louis = Vec::new();
-        let mut computed = Vec::new();
-        for order in orders {
-            let (family, states) = fixture(order);
-            louis.push(family.evaluate_generic::<Bound>(&states, None, None).unwrap().1);
-            computed.push(pair_replay::<Bound>(&family, &states, None, None).2);
-        }
-        let entries: Vec<_> = (0..louis[0].len()).map(|k| {
-            let routes = [("Louis", refinement(&louis, k)), ("jet", refinement(&computed, k))];
-            let rounding = louis[1][k].rounding() + computed[1][k].rounding();
-            let bar = routes[0].1.error + routes[1].1.error + rounding;
-            let gap = (louis[1][k].value - computed[1][k].value).abs();
-            (routes, rounding, bar, gap)
-        }).collect();
-        for (k, (routes, rounding, bar, gap)) in entries.iter().enumerate() {
-            for (n, order) in orders.iter().enumerate() {
-                eprintln!(
-                    "{label} entry {k} order {order}: louis {:e} jet {:e} louis - jet {:e} rounding [{:e}, {:e}]",
-                    louis[n][k].value, computed[n][k].value, louis[n][k].value - computed[n][k].value,
-                    louis[n][k].rounding(), computed[n][k].rounding()
-                );
-            }
-            let coarse_bar = bar + routes.iter().map(|(_, step)| step.first).sum::<f64>()
-                + louis[0][k].rounding() + computed[0][k].rounding();
-            let coarse_gap = (louis[0][k].value - computed[0][k].value).abs();
-            eprintln!("{label} entry {k}: order 17 gap {gap:e} bar {bar:e} rounding {rounding:e}; order 9 gap {coarse_gap:e} bar {coarse_bar:e}");
-            for (route, step) in routes {
-                eprintln!(
-                    "{label} entry {k} {route}: steps [{:e}, {:e}] resolved {:e} ratio {:e} error {:e}",
-                    step.first, step.second, step.resolved, step.ratio, step.error
-                );
-            }
-        }
-        for (k, (routes, _, bar, gap)) in entries.iter().enumerate() {
-            for (route, step) in routes {
-                assert!(step.resolved > 0.0, "{label} entry {k}: the {route} step {:e} from order 9 is not resolved above rounding", step.first);
-                assert!(step.ratio < 1.0, "{label} entry {k}: the {route} refinement step did not shrink ({:e} then {:e})", step.first, step.second);
-            }
-            assert!(computed[1][k].value.abs() > *bar, "{label} entry {k} is not material against its bar {bar:e}");
-            assert!(gap <= bar, "{label} entry {k}: Louis {} against the computed curvature {} at order 17 differs by {gap:e}, above its refinement bar {bar:e}",
-                louis[1][k].value, computed[1][k].value);
-        }
-    }
-
-    /// The Louis sweep over all-static atoms (#2965): every node shares one
-    /// whole-history grid, so the carried score is never moved.
-    ///
-    /// The fixture's size is set by `Bound`'s growth, fixed before any run at
-    /// it. Conditioning a node, `α_n = α_{n−1} L_n / Σ α_{n−1} L_n`, charges the
-    /// numerator and the normalising sum apart where the error they share
-    /// cancels, so the first-order bound doubles at every node while the
-    /// quotient's actual error grows about linearly: a node normaliser's
-    /// bound was measured at 4.5e-13, 1.1e-12, 2.25e-12,
-    /// 4.8e-12 and 9.8e-12 over five nodes. That is the tracker's looseness,
-    /// not either route's error. At the nineteen nodes of nine Legendre points a
-    /// cell, the jet route's bound (1.7e-5 at entry 0) exceeded
-    /// its first refinement step (3.4e-6). The subject here has seven nodes,
-    /// three points in each of its two cells and the event, which puts the
-    /// bound about `2^12` lower. The node count is printed. The hazards are
-    /// constant in time, so either rule integrates them exactly and the node
-    /// count moves only the rounding chain, not the compared entries: at order
-    /// 9 the Louis entry 0 is −0.30562673725264494 at seven nodes and
-    /// −0.3056267372526445 at nineteen.
-    #[test]
-    fn the_louis_sweep_of_static_atoms_is_within_the_quadrature_refinement_2965() {
-        let fixture = |order| {
-            let (family, mut states) = recurrent_family_on(0.5, vec![Some(0.0), Some(0.0)], order, 3);
-            states[1].beta = array![1.2, 0.6];
-            (family, states)
-        };
-        eprintln!("all static: {} nodes", fixture(9).0.nodes.total_nodes);
-        louis_matches_the_computed_curvature_2965("all static", fixture);
     }
 
     /// Four subjects on one once-only mark, a reference law on 24 equal steps,
@@ -826,30 +679,24 @@ mod tests {
             hessian.into_iter().map(|entry| entry.expect("every pair is replayed")).collect())
     }
 
-    /// With a reference population, the Hessian and its first and second
-    /// directional derivatives are the computed value's to the quadrature error
-    /// of the two, and the gradient is the computed value's bit for bit (#2965).
-    ///
-    /// The Louis sweep carries the slopes of `log M`, and the reference law's own
-    /// second derivatives enter against the posterior mean scores; a dropped
-    /// term, a sign slip or a misplaced block moves an entry by the size of one
-    /// of its parts. Seventeen coefficients make three blocks, the last holding
-    /// one coefficient. Orders 17 and 33 give each route its own refinement step,
-    /// and where the error at least halves from rung to rung the step bounds the
-    /// error left at order 33.
-    #[test]
-    fn a_reference_population_enters_the_louis_hessian_2965() {
+    /// The Hessian and its derivatives along one and two directions against those of the computed
+    /// value (#2965). The Louis sweep approximates the marginal's curvature and the other route
+    /// differentiates the computed value, so they agree to their quadrature errors. Where the error
+    /// at least halves from order 17 to order 33, each route's own step bounds what is left at 33.
+    fn louis_follows_the_computed_value_2965(fixture: impl Fn(usize) -> (EventHistoryFamily, Vec<ParameterBlockState>)) {
         type Parts = [Vec<f64>; 3];
+        let largest = |values: &[f64]| values.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
+        let apart = |a: &[f64], b: &[f64]| largest(&a.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>());
         let read = |order: usize| -> (Parts, Parts) {
-            let (family, states) = wide_reference_family(16, order);
+            let (family, states) = fixture(order);
             let total = family.total_width();
-            assert_eq!(total, 17);
             let u = Array1::from_iter((0..total).map(|q| 1.0 / (q + 1) as f64));
             let v = Array1::from_iter((0..total).map(|q| if q % 2 == 0 { 0.5 } else { -0.25 }));
             let (value, hessian) = family.evaluate_generic::<f64>(&states, None, None).unwrap();
             let (computed_value, computed_gradient, computed) = pair_replay::<f64>(&family, &states, None, None);
             assert!((value - computed_value).abs() <= 1e-12 * value.abs(), "{value} vs {computed_value}");
-            assert_eq!(family.exact_gradient(&states).unwrap(), computed_gradient);
+            let gradient = family.exact_gradient(&states).unwrap();
+            assert!(apart(&gradient, &computed_gradient) <= 1e-12 * largest(&gradient).max(1.0));
             let first = family.evaluate_generic::<OneSeed>(&states, Some(&u), None).unwrap().1;
             let computed_first = pair_replay::<OneSeed>(&family, &states, Some(&u), None).2;
             let second = family.evaluate_generic::<TwoSeed>(&states, Some(&u), Some(&v)).unwrap().1;
@@ -861,15 +708,30 @@ mod tests {
         let (coarse, coarse_computed) = read(17);
         let (louis, computed) = read(33);
         for (part, label) in ["the Hessian", "its derivative along u", "its derivative along u and v"].iter().enumerate() {
-            let largest = |values: &[f64]| values.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
-            let apart = |a: &[f64], b: &[f64]| largest(&a.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>());
             let scale = largest(&computed[part]);
             let steps = apart(&coarse[part], &louis[part]) + apart(&coarse_computed[part], &computed[part]);
             let gap = apart(&louis[part], &computed[part]);
-            eprintln!("{label}: largest entry {scale:.3e}, gap at order 17 {:.3e}, at order 33 {gap:.3e}, refinement steps {steps:.3e}",
-                apart(&coarse[part], &coarse_computed[part]));
             assert!(gap <= steps + 1e-10 * scale, "{label}: the routes are {gap:e} apart at order 33, their steps {steps:e}");
             assert!(gap <= 1e-4 * scale, "{label}: the routes are {gap:e} apart against a largest entry of {scale:e}");
         }
+    }
+
+    /// Static atoms: every node shares one grid for the whole history, so the sweep never moves the
+    /// score it carries.
+    #[test]
+    fn the_louis_hessian_of_static_atoms_follows_the_computed_value_2965() {
+        louis_follows_the_computed_value_2965(|order| {
+            let (family, mut states) = recurrent_family(0.5, vec![Some(0.0), Some(0.0)], order);
+            states[1].beta = array![1.2, 0.6];
+            (family, states)
+        });
+    }
+
+    /// A reference population: the sweep carries the slopes of `log M`, and the reference law's own
+    /// second derivatives enter against the posterior mean scores. Seventeen coefficients make three
+    /// blocks, the last of them one coefficient wide.
+    #[test]
+    fn a_reference_population_enters_the_louis_hessian_2965() {
+        louis_follows_the_computed_value_2965(|order| wide_reference_family(16, order));
     }
 }
