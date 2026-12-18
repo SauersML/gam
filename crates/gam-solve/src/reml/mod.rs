@@ -1033,8 +1033,9 @@ pub(crate) struct PirlsLruCache {
 /// on it, read and that can change while one `RemlState` lives (#4595).
 ///
 /// The design, response, prior weights, offset, bounds and constraints are fixed
-/// for a state's life. The penalty list is held by identity, so an entry can never
-/// outlive the surface it was solved on.
+/// for a state's life, and a penalty surface is replaced only through
+/// `reset_surface`, which clears every cache itself; the penalty list is still
+/// held by identity so an entry can never outlive the surface it was solved on.
 /// What remains mutable is listed here and compared exactly (`PartialEq`, bits
 /// for the scalars), never hashed, so two equal identities are the same problem.
 #[derive(Clone, Debug, PartialEq)]
@@ -1718,7 +1719,7 @@ pub(crate) struct RemlState<'a> {
     /// inverse Gaussian or non-identity Gaussian. The criterion is a function of it, and one that
     /// moved with each start is none of ρ alone (#1074, #1082, #1477, #2369); see
     /// `GlmLikelihoodSpec::with_scale_held`. It is the estimate at the first converged predictor.
-    /// The search over `(ρ, ln θ)` sets `θ` at each trial point instead.
+    /// The search over `(ρ, ln θ)` sets `θ` at each trial point instead. `reset_surface` keeps it.
     pub(crate) frozen_scale: Arc<AtomicU64>,
 
     /// `(XᵀWX, XᵀW(y − offset))` of a Gaussian fit with the identity link, formed once before the
