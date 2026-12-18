@@ -22,6 +22,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::custom_family::CustomFamilyWarmStart;
 use gam_test_support::numeric_derivative::{
     FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative, ridders_from_stencil,
 };
@@ -206,6 +207,17 @@ impl CtnKappaFixture {
         .expect("transformation exact geometry")
     }
 
+    fn point<'a>(
+        &self,
+        geometry: &'a TransformationExactGeometryCache,
+        options: &BlockwiseFitOptions,
+        rho: &'a Array1<f64>,
+    ) -> JointPoint<'a, TransformationNormalFamily> {
+        let layout = Arc::clone(&geometry.hyper_layout);
+        JointPoint::new(&geometry.family, &geometry.blocks, options, rho, layout)
+            .expect("the blocks of one geometry")
+    }
+
     /// One criterion evaluation at `theta` on its `geometry`, from `anchor` — the coefficient
     /// mode the probe restarts from. `fit_transformation_normal` freezes the
     /// mode selected at the first derivative-bearing evaluation as the branch
@@ -224,16 +236,9 @@ impl CtnKappaFixture {
         eval_mode: gam_problem::EvalMode,
     ) -> CustomFamilyJointHyperModeSelection {
         let rho = theta.slice(s![..self.rho_dim]).to_owned();
-        evaluate_custom_family_joint_hyper_best_mode_shared(
-            &geometry.family,
-            &geometry.blocks,
-            options,
-            &rho,
-            Arc::clone(&geometry.hyper_layout),
-            &[anchor.cloned()],
-            eval_mode,
-        )
-        .expect("transformation exact joint evaluation")
+        self.point(geometry, options, &rho)
+            .lowest_mode(&[anchor.cloned()], eval_mode)
+            .expect("transformation exact joint evaluation")
     }
 
     /// The options `fit_transformation_normal` solves a probe with, so a probe
@@ -426,22 +431,15 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
         let eval_mode = gam_problem::EvalMode::ValueAndGradient;
         theta[fixture.rho_dim] = psi;
         let geometry = fixture.geometry_at(&theta);
-        let (_, mut starts) = branch.candidates(eval_mode, &theta, &rho);
-        starts.push(Some(fixed_start.clone()));
-        let mode = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &geometry.family,
-            &geometry.blocks,
-            &options,
-            &rho,
-            Arc::clone(&geometry.hyper_layout),
-            &starts,
-            eval_mode,
-        )
-        .expect("the convex criterion has a mode")
-        .result
-        .warm_start;
+        let starts = [branch.start(&theta, &rho), Some(fixed_start.clone())];
+        let mode = fixture
+            .point(&geometry, &options, &rho)
+            .lowest_mode(&starts, eval_mode)
+            .expect("the convex criterion has a mode")
+            .result
+            .warm_start;
         let followed = mode.was_followed();
-        branch.record_value(eval_mode, &theta, mode, true);
+        branch.record(eval_mode, &theta, mode);
         followed
     };
     let accept_step = || signals.accepted_steps.fetch_add(1, Ordering::Relaxed);

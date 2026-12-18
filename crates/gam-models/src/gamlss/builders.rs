@@ -818,28 +818,18 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
                 Vec::new(),
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
-            let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
+            let start = exact_mode_branch.borrow_mut().start(theta, &rho);
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &family,
                 &blocks,
                 options,
                 &rho,
                 &hyper_layout,
-                start[0].as_ref(),
+                start.as_ref(),
                 eval_mode,
             )?;
-            exact_mode_branch.borrow_mut().record_value(
-                eval_mode,
-                theta,
-                owned.result.warm_start.clone(),
-                owned.result.inner_converged,
-            );
-            // An unconverged inner state is neither a fit nor a seed (#2902).
-            if !owned.result.inner_converged {
-                return Err(
-                    "exact two-block spatial inner solve did not converge".to_string().into(),
-                );
-            }
+            let mode = owned.result.warm_start.clone();
+            exact_mode_branch.borrow_mut().record(eval_mode, theta, mode);
             if matches!(eval_mode, EvalMode::ValueGradientHessian)
                 && owned.result.outer_hessian.is_none()
             {
