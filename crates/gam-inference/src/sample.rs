@@ -12,13 +12,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use faer::Side;
-use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
+use ndarray::parallel::prelude::{IntoParallelIterator, ParallelIterator};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, concatenate, s};
 use rand::SeedableRng;
 
 use crate::draws::chain_stream_seed;
 use crate::glm_posterior::{
     GlmFlatInputs, GlmPosterior, explicit_fit_hessian_for_whitening,
 };
+use crate::linear_exposure::LinearExposure;
 use crate::truncated_gaussian::{
     GaussianReference, LogDensity, sample_reflective_hmc, standard_normal,
 };
@@ -866,6 +868,20 @@ fn sample_saved_posterior<'a>(
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
 ) -> Result<PosteriorSamples, String> {
+    sample_bent_posterior(fit, cfg, log_density, |_| ())
+}
+
+/// [`sample_saved_posterior`] for a density of `v`, where `to_coefficients` turns draws of `v`,
+/// one to a row, into draws of `β`.
+///
+/// The map keeps volumes and constraints, and to first order it is the identity at the published
+/// coefficients, so the curvature the fit saved is that of the density of `v` too.
+fn sample_bent_posterior<'a>(
+    fit: &UnifiedFitResult,
+    cfg: &SamplingConfig,
+    log_density: Option<&dyn Fn() -> LogDensity<'a>>,
+    to_coefficients: impl Fn(ArrayViewMut2<'_, f64>),
+) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "posterior draws";
     refuse_withheld_covariance(fit, CONTEXT)?;
     let geometry = fit
@@ -942,10 +958,11 @@ fn sample_saved_posterior<'a>(
     // Diagnosed where the chains move. A coefficient without a coordinate is constant among the
     // saved ones, and has no R-hat.
     let mut result = draws.into_result(sampler);
-    let samples = match &lift {
+    let mut samples = match &lift {
         Some(lift) => result.samples.dot(&lift.t()) + origin,
         None => &result.samples + origin,
     };
+    to_coefficients(samples.view_mut());
     validate_all_finite("posterior draws", samples.iter().copied())?;
     result.set_samples(samples);
     // The correction is a linear map, which would carry draws across a constraint (#3184).
@@ -971,6 +988,9 @@ fn sample_saved_posterior<'a>(
 /// A Royston-Parmar fit holds every time coefficient at `≥ 0`, which keeps the
 /// cumulative hazard increasing between and beyond the observed times, and saves
 /// that cone for the chains to reflect off.
+///
+/// The chains move where the log exposure of each hazard is linear. A model without an
+/// intercept has no level to do that with, and moves in its coefficients.
 fn sample_survival(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -1118,6 +1138,12 @@ fn sample_survival(
         .map(|block| (block.matrix.clone(), block.range, block.nullspace_dim)),
     );
     let strengths = penalties.len();
+    let level = covariates
+        .intercept_range
+        .clone()
+        .next()
+        .map(|column| p_time + column)
+        .filter(|level| penalties.iter().all(|(_, range, _)| !range.contains(level)));
     if fit.lambdas.len() != causes * strengths || fit.beta.len() != causes * p {
         return Err(format!(
             "the saved survival model has {} smoothing parameters and {} coefficients, but its \
@@ -1191,24 +1217,37 @@ fn sample_survival(
             Ok(hazard)
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let hazards = hazards
+        .iter()
+        .zip(fit.beta.exact_chunks(p))
+        .map(|(hazard, center)| LinearExposure::at(hazard, level, &center.to_owned()))
+        .collect::<Result<Vec<_>, String>>()?;
     let log_density = || -> LogDensity<'_> {
         let mut own_gradient = Array1::<f64>::zeros(p);
         let mut parts: Vec<_> =
-            hazards.iter().map(|hazard| (hazard, hazard.posterior_workspace())).collect();
-        Box::new(move |beta, gradient| {
+            hazards.iter().map(|hazard| (hazard, hazard.workspace())).collect();
+        Box::new(move |v, gradient| {
             let mut value = 0.0;
             for (cause, (hazard, workspace)) in parts.iter_mut().enumerate() {
                 let first = cause * p;
-                let own = beta.slice(s![first..first + p]).to_owned();
-                value += hazard
-                    .log_posterior_and_gradient(&own, workspace, &mut own_gradient)
-                    .ok()?;
+                let own = v.slice(s![first..first + p]).to_owned();
+                value += hazard.log_density(&own, workspace, &mut own_gradient)?;
                 gradient.slice_mut(s![first..first + p]).assign(&own_gradient);
             }
             Some(value)
         })
     };
-    sample_saved_posterior(&fit, cfg, Some(&log_density))
+    sample_bent_posterior(&fit, cfg, Some(&log_density), |mut draws| {
+        draws.axis_chunks_iter_mut(Axis(0), cfg.n_samples).into_par_iter().for_each(|mut chain| {
+            for (cause, hazard) in hazards.iter().enumerate() {
+                let mut workspace = hazard.workspace();
+                let first = cause * p;
+                for own in chain.slice_mut(s![.., first..first + p]).rows_mut() {
+                    hazard.to_coefficients(own, &mut workspace);
+                }
+            }
+        });
+    })
 }
 
 /// The time wiggle's penalties on the saved knots, each with its nullspace
