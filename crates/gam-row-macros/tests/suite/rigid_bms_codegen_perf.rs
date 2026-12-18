@@ -1,3 +1,4 @@
+use gam_math::paired_timing::{PairedTiming, SpeedGate, paired_interleaved};
 use gam_math::probability::normal_logcdf_derivatives;
 use gam_row_macros::row_program;
 
@@ -106,7 +107,7 @@ fn generated(row: Row) -> Channels {
 }
 
 #[inline(always)]
-fn hand(row: Row) -> Channels {
+fn strongest_hand(row: Row) -> Channels {
     let observed_slope = row.probit_scale * row.slope;
     let scale = (1.0 + observed_slope * observed_slope).sqrt();
     let inverse_scale = scale.recip();
@@ -253,10 +254,11 @@ fn contract2(derivative: &[f64; 3], left: [f64; 2], right: [f64; 2]) -> f64 {
 }
 
 #[inline(always)]
-fn hand_third(row: Row) -> [[f64; 2]; 2] {
+fn strongest_hand_third(row: Row) -> [[f64; 2]; 2] {
     let (outer, d1, d2, d3, _) = margin_chain(row);
     let margin_u = dot2(d1, row.direction_u);
-    // The three independent entries; a repeated diagonal partition counts twice.
+    // A strongest hand schedule also computes only the three independent
+    // entries and folds the repeated diagonal partition into multiplicity 2.
     let components: [f64; 3] = std::array::from_fn(|slot| {
         let axis_a = usize::from(slot == 2);
         let axis_b = usize::from(slot >= 1);
@@ -280,7 +282,7 @@ fn hand_third(row: Row) -> [[f64; 2]; 2] {
 }
 
 #[inline(always)]
-fn hand_fourth(row: Row) -> [[f64; 2]; 2] {
+fn strongest_hand_fourth(row: Row) -> [[f64; 2]; 2] {
     let (outer, d1, d2, d3, d4) = margin_chain(row);
     let margin_u = dot2(d1, row.direction_u);
     let margin_v = dot2(d1, row.direction_v);
@@ -333,9 +335,10 @@ fn hand_fourth(row: Row) -> [[f64; 2]; 2] {
 }
 
 #[inline(always)]
-fn hand_third_full(row: Row) -> [[[f64; 2]; 2]; 2] {
+fn strongest_hand_third_full(row: Row) -> [[[f64; 2]; 2]; 2] {
     let (outer, d1, d2, d3, _) = margin_chain(row);
-    // The four independent components of the symmetric tensor.
+    // Give the analytic opponent the same symmetry opportunity: a hand
+    // implementation need only evaluate four independent components.
     let t000 =
         outer[3] * d1[0] * d1[0] * d1[0] + outer[2] * (3.0 * d2[0] * d1[0]) + outer[1] * d3[0];
     let t001 = outer[3] * d1[0] * d1[0] * d1[1]
@@ -350,7 +353,7 @@ fn hand_third_full(row: Row) -> [[[f64; 2]; 2]; 2] {
 }
 
 #[inline(always)]
-fn hand_fourth_full(row: Row) -> [[[[f64; 2]; 2]; 2]; 2] {
+fn strongest_hand_fourth_full(row: Row) -> [[[[f64; 2]; 2]; 2]; 2] {
     let (outer, d1, d2, d3, d4) = margin_chain(row);
     std::array::from_fn(|a| {
         std::array::from_fn(|b| {
@@ -446,7 +449,7 @@ fn generated_full_third_has_one_value_per_symmetric_component_932() {
             "row {row_index}: contracted third has separately evaluated transposes"
         );
         let third = generated_third_full(row);
-        assert_third_full(third, hand_third_full(row));
+        assert_third_full(third, strongest_hand_third_full(row));
         for a in 0..2 {
             for b in 0..2 {
                 for c in 0..2 {
@@ -478,14 +481,175 @@ fn assert_fourth_full(got: [[[[f64; 2]; 2]; 2]; 2], want: [[[[f64; 2]; 2]; 2]; 2
     }
 }
 
+/// One pass over every row, folded to a scalar the paired harness accumulates:
+/// each row perturbs the observed slope by the nudge, so no row can be hoisted
+/// or merged across iterations, and the rows stay independent of one another
+/// as production's rows are.
+fn channels_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> Channels) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.slope += nudge;
+        let (value, gradient, hessian) = evaluate(perturbed);
+        fold += value
+            + gradient.iter().sum::<f64>()
+            + hessian.iter().flat_map(|line| line.iter()).sum::<f64>();
+    }
+    fold
+}
+
+fn matrix_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> [[f64; 2]; 2]) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.slope += nudge;
+        fold += evaluate(perturbed)
+            .iter()
+            .flat_map(|line| line.iter())
+            .sum::<f64>();
+    }
+    fold
+}
+
+fn third_full_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> [[[f64; 2]; 2]; 2]) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.slope += nudge;
+        fold += evaluate(perturbed)
+            .iter()
+            .flat_map(|plane| plane.iter())
+            .flat_map(|line| line.iter())
+            .sum::<f64>();
+    }
+    fold
+}
+
+fn fourth_full_pass(
+    rows: &[Row],
+    nudge: f64,
+    evaluate: impl Fn(Row) -> [[[[f64; 2]; 2]; 2]; 2],
+) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.slope += nudge;
+        fold += evaluate(perturbed)
+            .iter()
+            .flat_map(|cube| cube.iter())
+            .flat_map(|plane| plane.iter())
+            .flat_map(|line| line.iter())
+            .sum::<f64>();
+    }
+    fold
+}
+
 #[test]
-fn generated_rigid_bms_matches_hand_932() {
+fn generated_rigid_bms_matches_strongest_hand_932() {
     let rows = rows();
     for row in &rows {
-        assert_channels(generated(*row), hand(*row));
-        assert_matrix(generated_third(*row), hand_third(*row));
-        assert_matrix(generated_fourth(*row), hand_fourth(*row));
-        assert_third_full(generated_third_full(*row), hand_third_full(*row));
-        assert_fourth_full(generated_fourth_full(*row), hand_fourth_full(*row));
+        assert_channels(generated(*row), strongest_hand(*row));
+        assert_matrix(generated_third(*row), strongest_hand_third(*row));
+        assert_matrix(generated_fourth(*row), strongest_hand_fourth(*row));
+        assert_third_full(generated_third_full(*row), strongest_hand_third_full(*row));
+        assert_fourth_full(
+            generated_fourth_full(*row),
+            strongest_hand_fourth_full(*row),
+        );
     }
+
+    // Parity above runs in every build; the speed contract opens only in the
+    // release profile (`SpeedGate::open` documents why) and takes one paired,
+    // interleaved, order-randomised measurement per channel. `order2`,
+    // `fourth` and `fourth_full` are `faster`: the generated lowering must
+    // beat the strongest direct analytic schedule of the same row. `third`
+    // and `third_full` are `not_slower`, a contract decision taken on 09-12:
+    // the two programs are within 3% of each other in instructions (cluster
+    // run), the generated arm wins on EPYC 7763 and physical EPYC 9534 and
+    // loses on EPYC 9V74, and the one code-shape margin left, absorbing the
+    // outcome sign, was measured and lost on three hosts (`row_program.rs`,
+    // dense compose arm). No speed claim is made there, and the cell fails
+    // only when the generated arm is slower beyond the paired ratios' own
+    // resolution. (This gate once carried its own seven-round harness and
+    // asserted in the dev lane as well, where the codegen it measured is not
+    // the shipped one; it is now one of the derived population and measured
+    // by the one instrument.)
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let mut gate = SpeedGate::open("RIGID-BMS-HAND-932");
+    let reps = 15usize;
+    let passes = 128usize;
+    type Contract = fn(&mut SpeedGate, &str, &PairedTiming, &str, &str);
+    let faster: Contract = SpeedGate::faster;
+    let not_slower: Contract = SpeedGate::not_slower;
+    for (channel, contract, timing) in [
+        (
+            "order2",
+            faster,
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B002,
+                |nudge| channels_pass(&rows, nudge, generated),
+                |nudge| channels_pass(&rows, nudge, strongest_hand),
+            ),
+        ),
+        (
+            "third",
+            not_slower,
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B003,
+                |nudge| matrix_pass(&rows, nudge, generated_third),
+                |nudge| matrix_pass(&rows, nudge, strongest_hand_third),
+            ),
+        ),
+        (
+            "fourth",
+            faster,
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B004,
+                |nudge| matrix_pass(&rows, nudge, generated_fourth),
+                |nudge| matrix_pass(&rows, nudge, strongest_hand_fourth),
+            ),
+        ),
+        (
+            "third_full",
+            not_slower,
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B013,
+                |nudge| third_full_pass(&rows, nudge, generated_third_full),
+                |nudge| third_full_pass(&rows, nudge, strongest_hand_third_full),
+            ),
+        ),
+        (
+            "fourth_full",
+            faster,
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B014,
+                |nudge| fourth_full_pass(&rows, nudge, generated_fourth_full),
+                |nudge| fourth_full_pass(&rows, nudge, strongest_hand_fourth_full),
+            ),
+        ),
+    ] {
+        // `ns/iter` is nanoseconds per PASS over `rows.len()` rows; the ratio
+        // the verdict rests on is unit-free. `median_ratio` is hand /
+        // generated, so above 1 means the generated kernel is faster.
+        contract(
+            &mut gate,
+            &format!("channel={channel} rows={}", rows.len()),
+            &timing,
+            "generated",
+            "strongest_hand",
+        );
+    }
+    gate.finish();
 }

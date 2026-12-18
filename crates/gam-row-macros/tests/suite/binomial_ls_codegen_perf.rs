@@ -1,3 +1,4 @@
+use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 use gam_row_macros::row_atom;
 
 // The binomial location-scale row, declared exactly as production's
@@ -108,7 +109,7 @@ fn generated_fourth(row: Row) -> [[f64; 2]; 2] {
 /// The retired inner-Newton closed form (`m2 r²`, `r (m1 + q m2)`,
 /// `q (m1 + q m2)` with `r = 1/σ`), carrying the program's activity rule.
 #[inline(always)]
-fn hand_order2(row: Row) -> Channels {
+fn strongest_hand_order2(row: Row) -> Channels {
     let [a, b, _, _] = row.stack;
     if a == 0.0 && b == 0.0 {
         return ([0.0; 2], [[0.0; 2]; 2]);
@@ -126,7 +127,7 @@ fn hand_order2(row: Row) -> Channels {
 /// The retired first-order psi coefficient drift `d_z h` along a predictor
 /// direction `z`, carrying the program's activity rule.
 #[inline(always)]
-fn hand_third(row: Row) -> [[f64; 2]; 2] {
+fn strongest_hand_third(row: Row) -> [[f64; 2]; 2] {
     let [a, b, c, _] = row.stack;
     if a == 0.0 && b == 0.0 && c == 0.0 {
         return [[0.0; 2]; 2];
@@ -145,7 +146,7 @@ fn hand_third(row: Row) -> [[f64; 2]; 2] {
 /// The retired second-order psi coefficient drift `d_ij h` along two predictor
 /// directions with no second drift, carrying the program's activity rule.
 #[inline(always)]
-fn hand_fourth(row: Row) -> [[f64; 2]; 2] {
+fn strongest_hand_fourth(row: Row) -> [[f64; 2]; 2] {
     let [a, b, c, d] = row.stack;
     if a == 0.0 && b == 0.0 && c == 0.0 && d == 0.0 {
         return [[0.0; 2]; 2];
@@ -227,19 +228,103 @@ fn assert_matrix(got: [[f64; 2]; 2], want: [[f64; 2]; 2]) {
     }
 }
 
+/// One pass over every row, folded to a scalar the paired harness accumulates:
+/// each row perturbs the threshold map by the nudge, so no row can be hoisted
+/// or merged across iterations, and the rows stay independent of one another
+/// as production's rows are.
+fn channels_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> Channels) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.q0 += nudge;
+        let (gradient, hessian) = evaluate(perturbed);
+        fold += gradient.iter().sum::<f64>()
+            + hessian.iter().flat_map(|line| line.iter()).sum::<f64>();
+    }
+    fold
+}
+
+fn matrix_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> [[f64; 2]; 2]) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.q0 += nudge;
+        fold += evaluate(perturbed)
+            .iter()
+            .flat_map(|line| line.iter())
+            .sum::<f64>();
+    }
+    fold
+}
+
 #[test]
-fn generated_binomial_ls_matches_hand_932() {
+fn generated_binomial_ls_matches_strongest_hand_932() {
     let rows = rows();
     let mut largest = 0.0_f64;
     for row in &rows {
-        let hand = hand_order2(*row);
+        let hand = strongest_hand_order2(*row);
         assert_channels(generated_order2(*row), hand);
-        assert_matrix(generated_third(*row), hand_third(*row));
-        assert_matrix(generated_fourth(*row), hand_fourth(*row));
+        assert_matrix(generated_third(*row), strongest_hand_third(*row));
+        assert_matrix(generated_fourth(*row), strongest_hand_fourth(*row));
         largest = largest.max(hand.1[1][1].abs());
     }
     assert!(
         largest > 1.0e-2,
         "fixture never reached a resolvable log-scale curvature (largest {largest:e})"
     );
+
+    // Parity above runs in every build; the speed contract opens only in the
+    // release profile (`SpeedGate::open` documents why) and takes one paired,
+    // interleaved, order-randomised measurement per channel. Every channel is
+    // `faster`: the generated lowering must beat the retired production hand
+    // schedule of the same contract.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let mut gate = SpeedGate::open("BINOMIAL-LS-HAND-932");
+    let reps = 15usize;
+    let passes = 256usize;
+    for (channel, timing) in [
+        (
+            "order2",
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B1A2,
+                |nudge| channels_pass(&rows, nudge, generated_order2),
+                |nudge| channels_pass(&rows, nudge, strongest_hand_order2),
+            ),
+        ),
+        (
+            "third",
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B1A3,
+                |nudge| matrix_pass(&rows, nudge, generated_third),
+                |nudge| matrix_pass(&rows, nudge, strongest_hand_third),
+            ),
+        ),
+        (
+            "fourth",
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_B1A4,
+                |nudge| matrix_pass(&rows, nudge, generated_fourth),
+                |nudge| matrix_pass(&rows, nudge, strongest_hand_fourth),
+            ),
+        ),
+    ] {
+        // `ns/iter` is nanoseconds per PASS over `rows.len()` rows; the ratio
+        // the verdict rests on is unit-free. `median_ratio` is hand /
+        // generated, so above 1 means the generated kernel is faster.
+        gate.faster(
+            &format!("channel={channel} rows={}", rows.len()),
+            &timing,
+            "generated",
+            "strongest_hand",
+        );
+    }
+    gate.finish();
 }
