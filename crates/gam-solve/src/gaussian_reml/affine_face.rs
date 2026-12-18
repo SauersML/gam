@@ -8,9 +8,9 @@
 //! ```
 //!
 //! so the face's profile is the ordinary closed form of the tangent problem
-//! `(XZ, y − Xβ₀, ZᵀSZ)` with `λκ` added to its residual deviance. It shares that
-//! problem's penalty range, ρ domain and certified search, and a trial `ρ` costs
-//! one sweep over the tangent spectrum with no pass over the rows.
+//! `(XZ, y − Xβ₀, ZᵀSZ)` with `λκ` added to its residual deviance. It is evaluated and
+//! searched as that problem is, and a trial `ρ` costs one sweep over the tangent
+//! spectrum with no pass over the rows.
 
 use super::*;
 
@@ -20,9 +20,7 @@ pub(crate) struct AffineFaceReml {
     tangent_basis: Array2<f64>,
     /// `β₀`, `p × 1`.
     anchor: Array2<f64>,
-    /// `κ = β₀ᵀSβ₀`.
-    fixed_penalty_energy: f64,
-    /// The tangent problem for the response `y − Xβ₀`.
+    /// The tangent problem for the response `y − Xβ₀`, with `κ = β₀ᵀSβ₀` as its fixed energy.
     tangent: GaussianRemlPrepared,
 }
 
@@ -49,9 +47,9 @@ impl AffineFaceReml {
         let penalty = canonicalize_penalty(penalty);
         let response = &y - &dense_ab(x, particular.view());
         if tangent_basis.ncols() == 0 {
+            let energy = range_penalty_energy(&penalty, &particular)?;
             return Ok(Self {
-                fixed_penalty_energy: range_penalty_energy(&penalty, &particular)?,
-                tangent: vertex_problem(response.view(), weights),
+                tangent: vertex_problem(response.view(), weights, energy),
                 tangent_basis,
                 anchor: particular,
             });
@@ -81,7 +79,7 @@ impl AffineFaceReml {
         for (mut row, delta) in modal_shift
             .rows_mut()
             .into_iter()
-            .zip(PenaltyRangeSpectrum::of(pencil).iter())
+            .zip(pencil.range_spectrum())
         {
             row.mapv_inplace(|value| if delta > 0.0 { value / delta } else { 0.0 });
         }
@@ -98,9 +96,9 @@ impl AffineFaceReml {
         // responses the modal coordinates were formed from.
         let shifted = tangent.unpenalized_residual[0] + tangent.projected_rhs_squared.sum();
         tangent.ywy[0] = tangent.ywy[0].max(shifted);
+        tangent.fixed_penalty_energy = range_penalty_energy(&penalty, &anchor)?;
 
         Ok(Self {
-            fixed_penalty_energy: range_penalty_energy(&penalty, &anchor)?,
             tangent_basis,
             anchor,
             tangent,
@@ -111,15 +109,10 @@ impl AffineFaceReml {
         self.tangent.pencil.resolvability_rho_domain()
     }
 
-    /// Residual degrees of freedom `ν`.
-    fn residual_df(&self) -> f64 {
-        self.tangent.nu()
-    }
-
     /// The face at `lambda`, in the pencil's modes of its tangent space. The anchor adds its penalty.
     pub(crate) fn modal_fit(&self, lambda: f64) -> ModalFit {
-        let nu = self.residual_df();
-        let fixed = lambda * self.fixed_penalty_energy;
+        let nu = self.tangent.nu();
+        let fixed = lambda * self.tangent.fixed_penalty_energy;
         let deviances = self.tangent.sigma2(lambda.ln()) * nu + fixed;
         let mut fit = ModalFit::of_pencil(
             &self.tangent.pencil,
@@ -144,46 +137,11 @@ impl AffineFaceReml {
         Ok(self.tangent_basis.dot(&inverse).dot(&self.tangent_basis.t()))
     }
 
-    fn evaluate(&self, rho: f64) -> ObjectiveEval {
-        let pencil = &self.tangent.pencil;
-        let (logdet_term, edf) = gaussian_reml_logdet_term(pencil, rho, 1.0);
-        let mut parts = dispersion_residual_parts(
-            pencil,
-            self.tangent.unpenalized_residual.view(),
-            self.tangent.projected_rhs_squared.view(),
-            0,
-            rho,
-        );
-        // `d/dρ` leaves `e^ρκ` unchanged, so it enters all three sums alike.
-        let fixed = rho.exp() * self.fixed_penalty_energy;
-        parts.penalized_residual += fixed;
-        parts.dp_grad += fixed;
-        parts.dp_hess += fixed;
-        parts.dp_hess_magnitude += fixed;
-        let mut value = ObjectiveEval {
-            cost: 0.0,
-            grad: 0.0,
-            hess: 0.0,
-            edf,
-            cost_roundoff: 0.0,
-            hess_roundoff: 0.0,
-        };
-        value += logdet_term;
-        value += dispersion_term_from_parts(
-            parts,
-            self.tangent.ywy[0],
-            pencil.penalty_eigenvalues.len() + 1,
-            self.residual_df(),
-        );
-        value += self.tangent.observation_measure;
-        value
-    }
-
     /// The face at one smoothing strength.
     fn at(&self, rho: f64) -> Result<AffineFaceFit, EstimationError> {
         let lambda = gam_problem::checked_exp_log_strength(rho)
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        let value = self.evaluate(rho);
+        let value = self.tangent.evaluate(rho);
         let mut coefficients = self.anchor.clone();
         if self.tangent_basis.ncols() > 0 {
             coefficients += &dense_ab(
@@ -204,39 +162,9 @@ impl AffineFaceReml {
     /// enumeration of stationary points the unconstrained fit uses. `init_rho` is a
     /// hint for the root refinement and never a candidate.
     pub(crate) fn optimize(&self, init_rho: f64) -> Result<AffineFaceFit, EstimationError> {
-        let pencil = &self.tangent.pencil;
-        let (lower, upper) = self.rho_domain();
-        validate_reml_profile_residuals(
-            pencil,
-            self.tangent.ywy.view(),
-            self.tangent.unpenalized_residual.view(),
-            self.tangent.projected_rhs_squared.view(),
-            self.tangent.n_effective,
-            lower,
-        )?;
-        // With no penalized tangent direction and no fixed energy the score does not
-        // depend on ρ.
-        if pencil.penalty_rank == 0 && self.fixed_penalty_energy == 0.0 {
-            return self.at(init_rho.clamp(lower, upper));
-        }
-        let selected = enumerate_and_select_rho(
-            |rho| self.evaluate(rho),
-            |a, b| {
-                reml_deriv_enclosure_with_fixed_energy(
-                    pencil,
-                    self.tangent.unpenalized_residual.view(),
-                    self.tangent.projected_rhs_squared.view(),
-                    1,
-                    self.residual_df(),
-                    self.fixed_penalty_energy,
-                    a,
-                    b,
-                )
-            },
-            Some(init_rho),
-            (lower, upper),
-        )?;
-        self.at(selected)
+        let domain = self.rho_domain();
+        self.tangent.require_resolved_residuals(domain.0)?;
+        self.at(self.tangent.search(Some(init_rho), domain)?)
     }
 }
 
@@ -245,6 +173,7 @@ impl AffineFaceReml {
 fn vertex_problem(
     response: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
+    fixed_penalty_energy: f64,
 ) -> GaussianRemlPrepared {
     let residual: f64 = response
         .column(0)
@@ -270,6 +199,7 @@ fn vertex_problem(
         unpenalized_residual: Array1::from_elem(1, residual),
         n_effective: weighted_row_count(weights),
         n_outputs: 1,
+        fixed_penalty_energy,
         observation_measure: gaussian_reml_observation_measure(weights, 1),
     }
 }
@@ -381,8 +311,8 @@ mod tests {
             let (_, _, _, face) = face(&penalty, 1.0);
             let step = 1e-4;
             for rho in [-1.0, 3.0] {
-                let (below, center, above) =
-                    (face.evaluate(rho - step), face.evaluate(rho), face.evaluate(rho + step));
+                let [below, center, above] =
+                    [rho - step, rho, rho + step].map(|rho| face.tangent.evaluate(rho));
                 assert!((center.grad - (above.cost - below.cost) / (2.0 * step)).abs() < 1e-7);
                 assert!((center.hess - (above.grad - below.grad) / (2.0 * step)).abs() < 1e-7);
             }
@@ -405,10 +335,10 @@ mod tests {
         let (_, _, _, face) = face(&full_rank_penalty(), 1.0);
         let (lower, upper) = face.rho_domain();
         let (mut below, mut above) = (lower, upper);
-        assert!(face.evaluate(below).grad < 0.0 && face.evaluate(above).grad > 0.0);
+        assert!(face.tangent.evaluate(below).grad < 0.0 && face.tangent.evaluate(above).grad > 0.0);
         while above - below > 4.0 * f64::EPSILON * (1.0 + above.abs()) {
             let middle = 0.5 * (below + above);
-            if face.evaluate(middle).grad < 0.0 { below = middle } else { above = middle }
+            if face.tangent.evaluate(middle).grad < 0.0 { below = middle } else { above = middle }
         }
         for hint in [lower, -8.0, 0.0, 1.0, 8.0, upper] {
             let fit = face.optimize(hint).unwrap_or_else(|error| panic!("hint {hint}: {error}"));

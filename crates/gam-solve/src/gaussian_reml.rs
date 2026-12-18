@@ -688,11 +688,19 @@ pub struct GaussianRemlPencil {
 }
 
 impl GaussianRemlPencil {
-    /// Return the eigenvalue under the same range classification used by REML.
+    /// `δ_i` where direction `i` is in the range of `S`, and exactly zero where it is not. The
+    /// score and its adjoint both read the range here (#2740). Its dimension comes from the
+    /// supplied penalty, before the data whiten it (#2833): the first `nullity` of the ascending
+    /// spectrum represent the null space, whatever rounding the eigensolver left there.
     pub(crate) fn classified_penalty_eigenvalue(&self, index: usize) -> f64 {
-        PenaltyRangeSpectrum::of(self).get(index)
+        if index >= self.nullity { self.penalty_eigenvalues[index] } else { 0.0 }
     }
 
+    /// Every [`Self::classified_penalty_eigenvalue`], in ascending order.
+    fn range_spectrum(&self) -> impl Iterator<Item = f64> + '_ {
+        let all = 0..self.penalty_eigenvalues.len();
+        all.map(move |index| self.classified_penalty_eigenvalue(index))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -750,6 +758,9 @@ struct GaussianRemlPrepared {
     /// with weight `0` are excluded (see [`weighted_row_count`]).
     n_effective: usize,
     n_outputs: usize,
+    /// `κ`: the deviance also carries `e^ρκ`, the energy that the penalty has at the anchor of an
+    /// affine face ([`AffineFaceReml`]). Zero where the coefficients are free.
+    fixed_penalty_energy: f64,
     /// The weights' share in the density of the observations.
     observation_measure: TermDerivs,
 }
@@ -930,8 +941,8 @@ fn gaussian_reml_logdet_term(
     let mut logdet_magnitude = pencil.logdet_xtwx.abs();
     // ONE predicate: `δ > 0.0` below is applied to the CLASSIFIED value, so the
     // directions summed here are exactly the `penalty_rank` directions the
-    // offset below counts (see [`PenaltyRangeSpectrum`], #2740).
-    for delta in PenaltyRangeSpectrum::of(pencil).iter() {
+    // offset below counts (see [`GaussianRemlPencil::range_spectrum`], #2740).
+    for delta in pencil.range_spectrum() {
         let mode = modal_kernels(rho, delta);
         logdet_h += mode.log_one_plus_t;
         logdet_magnitude += mode.log_one_plus_t.abs();
@@ -997,9 +1008,7 @@ fn gaussian_reml_logdet_term(
 /// enclosure, which must all bound the same expression.
 #[inline]
 fn dispersion_residual_parts(
-    pencil: &GaussianRemlPencil,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
+    problem: &GaussianRemlPrepared,
     output: usize,
     rho: f64,
 ) -> DispersionResidualParts {
@@ -1012,19 +1021,17 @@ fn dispersion_residual_parts(
     // not by the total. `dp_grad`'s summands `c²·w` are all non-negative, so
     // `dp_grad` is its own magnitude sum and needs no second accumulator.
     let mut dp_hess_magnitude = 0.0;
-    let spectrum = PenaltyRangeSpectrum::of(pencil);
-    for eig in 0..spectrum.len() {
-        let c2 = projected_rhs_squared[[eig, output]];
-        let mode = modal_kernels(rho, spectrum.get(eig));
+    let squares = problem.projected_rhs_squared.column(output);
+    for (delta, &c2) in problem.pencil.range_spectrum().zip(squares) {
+        let mode = modal_kernels(rho, delta);
         total_c2 += c2;
         penalized_residual += c2 * mode.u;
         dp_grad += c2 * mode.w;
         dp_hess += c2 * mode.k;
         dp_hess_magnitude += (c2 * mode.k).abs();
     }
-    let unpenalized_residual = unpenalized_residual[output];
     DispersionResidualParts {
-        unpenalized_residual,
+        unpenalized_residual: problem.unpenalized_residual[output],
         penalized_residual,
         dp_grad,
         dp_hess,
@@ -1053,33 +1060,12 @@ struct DispersionResidualParts {
 }
 
 /// Per-output dispersion-prior term `½ν·(1 + log(2π·dp/ν))` with its analytic
-/// ρ-gradient/Hessian.
+/// ρ-gradient/Hessian, for a response of weighted energy `ywy`.
 ///
-/// `dp`, `dp_grad`, `dp_hess` are computed from the SAME eigenvalue sum, then
+/// `dp`, `dp_grad`, `dp_hess` are computed from the SAME sum over `summands` terms, then
 /// the value `log(dp)` and its derivatives `dp_grad/dp`,
 /// `dp_hess/dp − (dp_grad/dp)²` are returned together so they cannot desync.
-fn gaussian_reml_dispersion_term(
-    pencil: &GaussianRemlPencil,
-    ywy: ArrayView1<'_, f64>,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
-    output: usize,
-    nu: f64,
-    rho: f64,
-) -> TermDerivs {
-    let parts =
-        dispersion_residual_parts(pencil, unpenalized_residual, projected_rhs_squared, output, rho);
-    dispersion_term_from_parts(
-        parts,
-        ywy[output],
-        pencil.penalty_eigenvalues.len(),
-        nu,
-    )
-}
-
-/// The dispersion term of a residual decomposition whose ρ-dependent sums ran over
-/// `summands` terms, for a response of weighted energy `ywy`.
-fn dispersion_term_from_parts(
+fn dispersion_term(
     parts: DispersionResidualParts,
     ywy: f64,
     summands: usize,
@@ -1139,7 +1125,8 @@ pub fn gaussian_reml_multi_closed_form(
     init_rho: Option<f64>,
 ) -> Result<GaussianRemlMultiResult, EstimationError> {
     let prepared = prepare_gaussian_reml(x, y, penalty, weights)?;
-    let (rho, rho_domain) = optimize_rho(&prepared, init_rho)?;
+    let rho_domain = prepared.rho_domain()?;
+    let rho = prepared.search(init_rho, rho_domain)?;
     let eval = prepared.evaluate(rho);
     let lambda = gam_problem::checked_exp_log_strength(rho)
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
@@ -1245,10 +1232,6 @@ fn penalty_range_tolerance(eigenvalues: ArrayView1<'_, f64>) -> f64 {
     max_abs * EIGEN_REL_TOL
 }
 
-/// All score and adjoint consumers use the same penalty range (#2740).
-/// Its dimension comes from the supplied penalty, before data whitening
-/// (#2833). The ascending generalized spectrum's first `nullity` entries
-/// represent its nullspace, including any positive eigensolver roundoff.
 impl GaussianRemlPencil {
     /// The λ-selection domain of this penalty against this design (#2812).
     /// The score's penalty-range modes enter as `log(1 + e^ρ δ_j)` over the
@@ -1258,10 +1241,9 @@ impl GaussianRemlPencil {
     /// it (the derivation is in `estimate::rho_domain`). A spectrum with no
     /// positive mode keeps the precision box.
     pub fn resolvability_rho_domain(&self) -> (f64, f64) {
-        let spectrum = PenaltyRangeSpectrum::of(self);
         let mut delta_min = f64::INFINITY;
         let mut delta_max = 0.0_f64;
-        for delta in spectrum.iter() {
+        for delta in self.range_spectrum() {
             if delta > 0.0 {
                 delta_min = delta_min.min(delta);
                 delta_max = delta_max.max(delta);
@@ -1277,37 +1259,6 @@ impl GaussianRemlPencil {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PenaltyRangeSpectrum<'a> {
-    eigenvalues: &'a Array1<f64>,
-    nullity: usize,
-}
-
-impl<'a> PenaltyRangeSpectrum<'a> {
-    fn of(pencil: &'a GaussianRemlPencil) -> Self {
-        Self {
-            eigenvalues: &pencil.penalty_eigenvalues,
-            nullity: pencil.nullity,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.eigenvalues.len()
-    }
-
-    /// `δ_i` when direction `i` is in the range of `S`, exactly `0.0` when it is
-    /// not.
-    #[inline]
-    fn get(&self, index: usize) -> f64 {
-        let delta = self.eigenvalues[index];
-        if index >= self.nullity { delta } else { 0.0 }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = f64> + '_ {
-        (0..self.len()).map(move |index| self.get(index))
-    }
-}
-
 /// The Moore–Penrose inverse `S⁺`, the matrix with `d log|S|₊ = tr(S⁺·dS)`.
 ///
 /// The pencil's modes give `G = M·diag(δ⁺)·Mᵀ`, which satisfies `SGS = S` but is
@@ -1320,8 +1271,8 @@ fn penalty_pseudoinverse(
     let (p, data_rank) = pencil.coefficient_basis.dim();
     // Divide only on the natural penalty range. A positive roundoff mode in
     // its nullspace must never enter this inverse (#2739/#2740).
-    let spectrum = PenaltyRangeSpectrum::of(pencil);
-    let selected: Vec<usize> = (0..data_rank).filter(|eig| spectrum.get(*eig) > 0.0).collect();
+    let spectrum: Vec<f64> = pencil.range_spectrum().collect();
+    let selected: Vec<usize> = (0..data_rank).filter(|&eig| spectrum[eig] > 0.0).collect();
     if selected.len() != pencil.penalty_rank {
         crate::bail_invalid_estim!(
             "Gaussian REML penalty pseudoinverse: the pencil reports penalty_rank={} but {} of its \
@@ -1334,7 +1285,7 @@ fn penalty_pseudoinverse(
     }
     let mut scaled_basis = Array2::<f64>::zeros((p, data_rank));
     for eig in selected {
-        let delta = spectrum.get(eig);
+        let delta = spectrum[eig];
         for row in 0..p {
             scaled_basis[[row, eig]] = pencil.coefficient_basis[[row, eig]] / delta;
         }
@@ -1346,7 +1297,7 @@ fn penalty_pseudoinverse(
         let data_null = dense_ab(pencil.data_null_basis.view(), pencil.data_null_basis.t());
         inverse += &data_null;
     }
-    let null_modes: Vec<usize> = (0..data_rank).filter(|eig| spectrum.get(*eig) == 0.0).collect();
+    let null_modes: Vec<usize> = (0..data_rank).filter(|&eig| spectrum[eig] == 0.0).collect();
     if null_modes.is_empty() {
         return Ok(inverse);
     }
@@ -1800,6 +1751,7 @@ fn prepare_gaussian_reml(
         unpenalized_residual,
         n_effective,
         n_outputs: d,
+        fixed_penalty_energy: 0.0,
         observation_measure: gaussian_reml_observation_measure(weight.view(), d),
     })
 }
@@ -1809,28 +1761,43 @@ impl GaussianRemlPrepared {
         self.n_effective as f64 - self.pencil.nullity as f64
     }
 
+    /// The REML objective, with one profiled dispersion per output.
     fn evaluate(&self, rho: f64) -> ObjectiveEval {
-        let mut value = evaluate_reml_parts(
-            &self.pencil,
-            self.ywy.view(),
-            self.unpenalized_residual.view(),
-            self.projected_rhs_squared.view(),
-            self.n_effective,
-            self.n_outputs,
-            rho,
-        );
-        value += self.observation_measure;
-        value
+        // Each term's value and its ρ-derivatives come back from ONE function so
+        // they cannot be edited independently; `+=` folds the triple in lock-step.
+        let (logdet_term, edf) =
+            gaussian_reml_logdet_term(&self.pencil, rho, self.n_outputs as f64);
+        let mut eval = ObjectiveEval {
+            cost: 0.0,
+            grad: 0.0,
+            hess: 0.0,
+            edf,
+            cost_roundoff: 0.0,
+            hess_roundoff: 0.0,
+        };
+        eval += logdet_term;
+        let fixed_terms = usize::from(self.fixed_penalty_energy > 0.0);
+        let summands = self.pencil.penalty_eigenvalues.len() + fixed_terms;
+        for output in 0..self.n_outputs {
+            let mut parts = dispersion_residual_parts(self, output, rho);
+            if self.fixed_penalty_energy > 0.0 {
+                // `d/dρ` leaves `e^ρκ` unchanged, so it enters all three sums alike.
+                let fixed = rho.exp() * self.fixed_penalty_energy;
+                parts.penalized_residual += fixed;
+                parts.dp_grad += fixed;
+                parts.dp_hess += fixed;
+                parts.dp_hess_magnitude += fixed;
+            }
+            eval += dispersion_term(parts, self.ywy[output], summands, self.nu());
+        }
+        eval += self.observation_measure;
+        eval
     }
 
     fn coefficients(&self, lambda: f64) -> Array2<f64> {
         let mut scaled = self.projected_rhs.clone();
-        let spectrum = PenaltyRangeSpectrum::of(&self.pencil);
-        for i in 0..spectrum.len() {
-            let scale = 1.0 / (1.0 + lambda * spectrum.get(i));
-            for value in scaled.row_mut(i) {
-                *value *= scale;
-            }
+        for (mut row, delta) in scaled.rows_mut().into_iter().zip(self.pencil.range_spectrum()) {
+            row *= 1.0 / (1.0 + lambda * delta);
         }
         dense_ab(self.pencil.coefficient_basis.view(), scaled.view())
     }
@@ -1842,20 +1809,170 @@ impl GaussianRemlPrepared {
     /// would propagate a zero scale into every downstream covariance.
     fn sigma2(&self, rho: f64) -> Array1<f64> {
         let nu = self.nu();
-        Array1::from_iter((0..self.n_outputs).map(|j| {
-            let DispersionResidualParts {
-                unpenalized_residual,
-                penalized_residual,
-                ..
-            } = dispersion_residual_parts(
-                &self.pencil,
-                self.unpenalized_residual.view(),
-                self.projected_rhs_squared.view(),
-                j,
-                rho,
-            );
-            (unpenalized_residual + penalized_residual) / nu
+        Array1::from_iter((0..self.n_outputs).map(|output| {
+            let parts = dispersion_residual_parts(self, output, rho);
+            (parts.unpenalized_residual + parts.penalized_residual) / nu
         }))
+    }
+
+    /// Certify that every profiled residual is RESOLVABLY positive at `rho`. Residual deviance is
+    /// monotone increasing in rho, so validating the lower search boundary certifies the
+    /// log-dispersion domain on the entire window.
+    ///
+    /// A perfect fit has no finite profiled Gaussian scale: `σ̂² → 0`,
+    /// `V = ½ν·log(2π·dp/ν) → −∞`, and every smoothing candidate ties at `−∞`. It must be refused,
+    /// and `dp > 0.0` does not do that: on a perfect fit that predicate reads the sign of the last
+    /// rounding, and accepting it would carry a `σ̂²` of pure roundoff into the dominant term of
+    /// the score (#2723). The bar is therefore [`profile_residual_resolution`], the arithmetic
+    /// resolution of `dp` itself. It answers whether `dp` is resolved, not how reliable the score
+    /// built on it is, which is a wider band (`≈ ½ν·eps/τ`).
+    fn require_resolved_residuals(&self, rho: f64) -> Result<(), EstimationError> {
+        for (output, &ywy) in self.ywy.iter().enumerate() {
+            // Same `r0 + Σ c²·u` decomposition the evaluator and the enclosure use.
+            // Checking the domain through a different form while the search evaluates
+            // this one lets a fit be refused for a residual that is strictly positive,
+            // or admitted for one that is not.
+            let parts = dispersion_residual_parts(self, output, rho);
+            let residual = parts.unpenalized_residual + parts.penalized_residual;
+            let resolution = profile_residual_resolution(&self.pencil, ywy);
+            if !(residual.is_finite() && residual > resolution) {
+                return Err(EstimationError::ProfiledResidualUnresolved {
+                    output,
+                    rho,
+                    residual,
+                    resolution,
+                    ywy,
+                    design_columns: self.pencil.penalty_eigenvalues.len(),
+                    observations: self.n_effective,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Where `ρ` is searched: the
+    /// [resolvability domain](GaussianRemlPencil::resolvability_rho_domain), and further down for a
+    /// response whose penalized coefficients are far from zero beside its noise
+    /// ([`lower_past_energy`](crate::estimate::rho_domain::lower_past_energy)). Its variance would
+    /// hold the energy of the penalty otherwise. Residuals that are not resolved at the domain's
+    /// lower edge refuse the fit, and further down they leave the edge where it is.
+    fn rho_domain(&self) -> Result<(f64, f64), EstimationError> {
+        let (lower, upper) = self.pencil.resolvability_rho_domain();
+        self.require_resolved_residuals(lower)?;
+        let nu = self.nu();
+        let mut edge = lower;
+        let outputs = self.projected_rhs_squared.columns().into_iter();
+        for (squares, &left) in outputs.zip(&self.unpenalized_residual) {
+            let energy = self
+                .pencil
+                .range_spectrum()
+                .zip(squares)
+                .map(|(delta, square)| delta * square)
+                .sum::<f64>();
+            let past = crate::estimate::rho_domain::lower_past_energy(lower, left / nu, energy);
+            edge = edge.min(past);
+        }
+        let resolved = self.require_resolved_residuals(edge).is_ok();
+        Ok((if resolved { edge } else { lower }, upper))
+    }
+
+    /// The global minimum on `domain`, by enumeration of the stationary points and without a grid.
+    /// `init_rho` is a hint for the refinement of a root and never a candidate.
+    fn search(
+        &self,
+        init_rho: Option<f64>,
+        domain: (f64, f64),
+    ) -> Result<f64, EstimationError> {
+        // Without a penalized direction and a fixed energy the score does not depend on ρ.
+        if self.pencil.penalty_rank == 0 && self.fixed_penalty_energy == 0.0 {
+            return Ok(init_rho.unwrap_or(0.0).clamp(domain.0, domain.1));
+        }
+        enumerate_and_select_rho(
+            |rho| self.evaluate(rho),
+            |a, b| self.derivative_enclosure(a, b),
+            init_rho,
+            domain,
+        )
+    }
+
+    /// Enclosures of `V′` and `V″` over the cell `[a, b]` (derived below at [`Interval`]).
+    ///
+    /// Kernel extrema are included explicitly and the accumulated arithmetic is padded by an
+    /// operation-count roundoff bound. A residual that is not finite and positive returns the
+    /// entire line, which prevents pruning and therefore ends in a typed unresolved-search refusal
+    /// if tighter children cannot certify the cell.
+    fn derivative_enclosure(&self, a: f64, b: f64) -> (Interval, Interval) {
+        let half_d = 0.5 * self.n_outputs as f64;
+        let half_nu = 0.5 * self.nu();
+        let modes: Vec<(f64, KernelRange)> = self
+            .pencil
+            .range_spectrum()
+            .map(|delta| (delta, kernel_ranges(a + delta.ln(), b + delta.ln())))
+            .collect();
+        // The enclosure must bound the expression the evaluator computes, so these sums run over
+        // the positive classified eigenvalues, as those of `gaussian_reml_logdet_term` do, and
+        // their population is again exactly `rank` (#2740).
+        let (mut sum_u, mut sum_w) = (Interval::ZERO, Interval::ZERO);
+        for (_, range) in modes.iter().filter(|(delta, _)| *delta > 0.0) {
+            sum_u += range.u;
+            sum_w += range.w;
+        }
+        let rank = Interval::point(self.pencil.penalty_rank as f64);
+        let logdet_slope = (sum_u - rank).scaled(half_d);
+
+        // `Σ_j dp′/dp` and `Σ_j (dp″/dp − (dp′/dp)²)`.
+        let (mut slopes, mut curvatures) = (Interval::ZERO, Interval::ZERO);
+        for (output, &unpenalized) in self.unpenalized_residual.iter().enumerate() {
+            // `Σ c²·u`, the part of `dp` that depends on ρ, `dp′ = Σ c²·w` and `dp″ = Σ c²·k`.
+            let (mut moving, mut first, mut second) =
+                (Interval::ZERO, Interval::ZERO, Interval::ZERO);
+            for ((_, range), &c2) in modes.iter().zip(self.projected_rhs_squared.column(output)) {
+                moving += range.u.scaled(c2).nonnegative();
+                first += range.w.scaled(c2).nonnegative();
+                second += range.k.scaled(c2);
+            }
+            if self.fixed_penalty_energy > 0.0 {
+                // `e^ρκ` is its own first and second ρ-derivative, and increasing.
+                let fixed = Interval::outward(a.exp(), b.exp())
+                    .nonnegative()
+                    .scaled(self.fixed_penalty_energy)
+                    .nonnegative();
+                moving += fixed;
+                first += fixed;
+                second += fixed;
+            }
+            // dp is monotone increasing, and it is enclosed through the SAME `r0 + Σ c²·u`
+            // decomposition the evaluator uses (see `dispersion_residual_parts`). A bound on the
+            // cancelling form `ywy − Σ c²·v` goes non-positive near the small-λ end of a saturated
+            // design, and the enclosure would collapse to the entire line.
+            //
+            // `r0` is a CONSTANT here, the value the evaluator reads, and enters as a point
+            // (#2694, #2703). The search certifies the stationary structure of the objective AS
+            // EVALUATED: every cell is audited against the computed endpoint jets, and the
+            // returned ρ̂ builds the computed fit. A bracket over the digits lost in `ywy − Σc²`
+            // would have the same width in every cell, so no bisection could remove it: `dp′/dp`
+            // would read up to `1.0` whatever the data, and `V′`'s enclosure would be `half_nu`
+            // wide even at zero cell width.
+            //
+            // Roundoff is priced by `Interval::padded` at the end of this function.
+            let deviance = Interval::point(unpenalized) + moving;
+            if !(deviance.is_finite() && deviance.lo > 0.0) {
+                return (Interval::ENTIRE, Interval::ENTIRE);
+            }
+            let ratio = first.over(deviance).nonnegative();
+            slopes += ratio;
+            curvatures += second.over(deviance) - ratio.squared();
+        }
+
+        let operations = 64usize.saturating_add(
+            32usize.saturating_mul(modes.len().saturating_mul(self.n_outputs.max(1))),
+        );
+        (
+            (logdet_slope + slopes.scaled(half_nu))
+                .padded(logdet_slope.reach() + half_nu * slopes.reach(), operations),
+            (sum_w.scaled(half_d) + curvatures.scaled(half_nu))
+                .padded(half_d * sum_w.reach() + half_nu * curvatures.reach(), operations),
+        )
     }
 }
 
@@ -1867,9 +1984,9 @@ impl GaussianRemlPrepared {
 /// sum of its terms is at most `ywy_j + Σ_i c²_ij ≤ 2·ywy_j`, so under the standard
 /// `γ_m = m·eps/(1 − m·eps)` model the accumulated error is bounded by `γ_m · 2·ywy_j`.
 ///
-/// The operation count is that of `reml_deriv_enclosure` (`64 + 32·(n_eig · n_out)`, here at
-/// `n_out = 1` because the check is per output). The result is proportional to `ywy_j`, so the
-/// bar is invariant to the scale of `y`.
+/// The operation count is that of [`GaussianRemlPrepared::derivative_enclosure`]
+/// (`64 + 32·(n_eig · n_out)`, here at `n_out = 1` because the check is per output). The result is
+/// proportional to `ywy_j`, so the bar is invariant to the scale of `y`.
 fn profile_residual_resolution(pencil: &GaussianRemlPencil, ywy_output: f64) -> f64 {
     let operations =
         64usize.saturating_add(32usize.saturating_mul(pencil.penalty_eigenvalues.len()));
@@ -1878,55 +1995,6 @@ fn profile_residual_resolution(pencil: &GaussianRemlPencil, ywy_output: f64) -> 
         return f64::INFINITY;
     }
     (n_eps / (1.0 - n_eps)) * 2.0 * ywy_output
-}
-
-/// Certify that every profiled residual is RESOLVABLY positive at `rho`. Residual deviance is
-/// monotone increasing in rho, so validating the lower search boundary certifies the
-/// log-dispersion domain on the entire window.
-///
-/// A perfect fit has no finite profiled Gaussian scale: `σ̂² → 0`, `V = ½ν·log(2π·dp/ν) → −∞`,
-/// and every smoothing candidate ties at `−∞`. It must be refused, and `dp > 0.0` does not do
-/// that: on a perfect fit that predicate reads the sign of the last rounding, and accepting it
-/// would carry a `σ̂²` of pure roundoff into the dominant term of the score (#2723). The bar is
-/// therefore [`profile_residual_resolution`], the arithmetic resolution of `dp` itself. It
-/// answers whether `dp` is resolved, not how reliable the score built on it is, which is a
-/// wider band (`≈ ½ν·eps/τ`).
-fn validate_reml_profile_residuals(
-    pencil: &GaussianRemlPencil,
-    ywy: ArrayView1<'_, f64>,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
-    observations: usize,
-    rho: f64,
-) -> Result<(), EstimationError> {
-    for output in 0..ywy.len() {
-        // Same `r0 + Σ c²·u` decomposition the evaluator and the enclosure use.
-        // Checking the domain through a different form while the search evaluates
-        // this one lets a fit be refused for a residual that is strictly positive,
-        // or admitted for one that is not.
-        let parts =
-            dispersion_residual_parts(
-                pencil,
-                unpenalized_residual,
-                projected_rhs_squared,
-                output,
-                rho,
-            );
-        let residual = parts.unpenalized_residual + parts.penalized_residual;
-        let resolution = profile_residual_resolution(pencil, ywy[output]);
-        if !(residual.is_finite() && residual > resolution) {
-            return Err(EstimationError::ProfiledResidualUnresolved {
-                output,
-                rho,
-                residual,
-                resolution,
-                ywy: ywy[output],
-                design_columns: pencil.penalty_eigenvalues.len(),
-                observations,
-            });
-        }
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -1991,7 +2059,7 @@ fn validate_reml_profile_residuals(
 // in the ratio. The accumulated bounds are widened by a gamma_n roundoff budget
 // and checked against both endpoint jets before a cell may be pruned.
 //
-// ---- Branch-and-bound (DFS, fixed stack, no heap in the shared core) --------
+// ---- Branch-and-bound (DFS, fixed stack) --------
 //
 // For [a,b]: (1) enclose V′; if 0 ∉ enclosure, prune. (2) else enclose V″; if
 // 0 ∉ enclosure then V′ is monotone on [a,b] (≤ 1 root) — isolate by the shared
@@ -2021,7 +2089,8 @@ fn dfs_max_depth(range: f64) -> usize {
     depth
 }
 
-/// A closed real interval `[lo, hi]` used to enclose `V′`/`V″` over a ρ-cell.
+/// A closed real interval that encloses a quantity over a ρ-cell. Every operation steps both ends
+/// outward to the next representable number, so the result encloses the exact one.
 #[derive(Clone, Copy)]
 struct Interval {
     lo: f64,
@@ -2029,101 +2098,107 @@ struct Interval {
 }
 
 impl Interval {
-    fn entire() -> Self {
-        Self {
-            lo: f64::NEG_INFINITY,
-            hi: f64::INFINITY,
+    const ENTIRE: Self = Self { lo: f64::NEG_INFINITY, hi: f64::INFINITY };
+    const ZERO: Self = Self::point(0.0);
+
+    const fn point(value: f64) -> Self {
+        Self { lo: value, hi: value }
+    }
+
+    fn outward(lo: f64, hi: f64) -> Self {
+        Self { lo: lo.next_down(), hi: hi.next_up() }
+    }
+
+    /// Of a quantity that is never negative.
+    fn nonnegative(self) -> Self {
+        Self { lo: self.lo.max(0.0), ..self }
+    }
+
+    /// Times a `factor` that is not negative.
+    fn scaled(self, factor: f64) -> Self {
+        Self::outward(factor * self.lo, factor * self.hi)
+    }
+
+    /// The square of a quantity that is never negative.
+    fn squared(self) -> Self {
+        Self::outward(self.lo * self.lo, self.hi * self.hi).nonnegative()
+    }
+
+    /// Over a positive `divisor`. The range is exact: it is that of the four corners.
+    fn over(self, divisor: Self) -> Self {
+        let corners = [
+            self.lo / divisor.lo,
+            self.lo / divisor.hi,
+            self.hi / divisor.lo,
+            self.hi / divisor.hi,
+        ];
+        Self::outward(
+            corners.into_iter().fold(f64::INFINITY, f64::min),
+            corners.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+
+    /// Enclose accumulated nearest-rounded arithmetic under the standard
+    /// `gamma_n = n*eps/(1-n*eps)` model, then step both endpoints outward once.
+    /// `magnitude` is an absolute sum of the contributing terms, so cancellation
+    /// in the final bound cannot erase its roundoff allowance. Non-finite
+    /// arithmetic refuses pruning by returning the entire real line.
+    fn padded(self, magnitude: f64, operations: usize) -> Self {
+        let n_eps = (operations as f64) * f64::EPSILON;
+        if !(self.is_finite() && magnitude.is_finite() && self.lo <= self.hi) || n_eps >= 1.0 {
+            return Self::ENTIRE;
         }
+        let pad = (n_eps / (1.0 - n_eps)) * magnitude.max(self.lo.abs()).max(self.hi.abs());
+        Self::outward(self.lo - pad, self.hi + pad)
+    }
+
+    /// Intersection of two sound enclosures of the same quantity.
+    ///
+    /// Both contain the true range, so the intersection does too. Ends that rounding left in the
+    /// wrong order bound nothing, and `self` stays.
+    fn intersection(self, other: Self) -> Self {
+        let both = Self { lo: self.lo.max(other.lo), hi: self.hi.min(other.hi) };
+        if both.lo > both.hi { self } else { both }
+    }
+
+    /// The smallest interval that also holds `value`.
+    fn including(self, value: f64) -> Self {
+        Self { lo: self.lo.min(value), hi: self.hi.max(value) }
+    }
+
+    fn contains(self, value: f64) -> bool {
+        value.is_finite() && self.lo <= value && value <= self.hi
+    }
+
+    fn is_finite(self) -> bool {
+        self.lo.is_finite() && self.hi.is_finite()
+    }
+
+    /// `|lo| + |hi|`.
+    fn reach(self) -> f64 {
+        self.lo.abs() + self.hi.abs()
     }
 }
 
-/// Next representable f64 strictly below `x` (toward −∞): outward rounding for
-/// an enclosure lower bound, so the rounded value is provably ≤ the exact one.
-fn round_down(x: f64) -> f64 {
-    if x.is_nan() || x == f64::NEG_INFINITY {
-        return x;
+impl std::ops::Add for Interval {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::outward(self.lo + other.lo, self.hi + other.hi)
     }
-    if x == 0.0 {
-        return -f64::from_bits(1);
-    }
-    let bits = x.to_bits();
-    let next = if x > 0.0 { bits - 1 } else { bits + 1 };
-    f64::from_bits(next)
 }
 
-/// Next representable f64 strictly above `x` (toward +∞): outward rounding for
-/// an enclosure upper bound, so the rounded value is provably ≥ the exact one.
-fn round_up(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        return x;
+impl std::ops::AddAssign for Interval {
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
     }
-    if x == 0.0 {
-        return f64::from_bits(1);
-    }
-    let bits = x.to_bits();
-    let next = if x > 0.0 { bits + 1 } else { bits - 1 };
-    f64::from_bits(next)
 }
 
-fn add_down(lhs: f64, rhs: f64) -> f64 {
-    round_down(lhs + rhs)
-}
+impl std::ops::Sub for Interval {
+    type Output = Self;
 
-fn add_up(lhs: f64, rhs: f64) -> f64 {
-    round_up(lhs + rhs)
-}
-
-/// Outward product of a non-negative scalar and a non-negative interval.
-/// Invalid signs/order are not a recoverable numerical perturbation: callers
-/// must refuse certification rather than silently clamp the interval.
-fn nonnegative_product_interval(lhs: f64, rhs: Interval) -> Option<Interval> {
-    if !(lhs.is_finite()
-        && lhs >= 0.0
-        && rhs.lo.is_finite()
-        && rhs.hi.is_finite()
-        && rhs.lo >= 0.0
-        && rhs.hi >= rhs.lo)
-    {
-        return None;
-    }
-    Some(Interval {
-        lo: round_down(lhs * rhs.lo).max(0.0),
-        hi: round_up(lhs * rhs.hi),
-    })
-}
-
-/// Outward square of a non-negative interval.
-fn nonnegative_square_interval(bounds: Interval) -> Option<Interval> {
-    if !(bounds.lo.is_finite()
-        && bounds.hi.is_finite()
-        && bounds.lo >= 0.0
-        && bounds.hi >= bounds.lo)
-    {
-        return None;
-    }
-    Some(Interval {
-        lo: round_down(bounds.lo * bounds.lo).max(0.0),
-        hi: round_up(bounds.hi * bounds.hi),
-    })
-}
-
-/// Enclose accumulated nearest-rounded arithmetic under the standard
-/// `gamma_n = n*eps/(1-n*eps)` model, then step both endpoints outward once.
-/// `magnitude` is an absolute sum of the contributing terms, so cancellation
-/// in the final bound cannot erase its roundoff allowance. Non-finite
-/// arithmetic refuses pruning by returning the entire real line.
-fn conservative_interval(lo: f64, hi: f64, magnitude: f64, operations: usize) -> Interval {
-    if !(lo.is_finite() && hi.is_finite() && magnitude.is_finite() && lo <= hi) {
-        return Interval::entire();
-    }
-    let n_eps = (operations as f64) * f64::EPSILON;
-    if n_eps >= 1.0 {
-        return Interval::entire();
-    }
-    let pad = (n_eps / (1.0 - n_eps)) * magnitude.max(lo.abs()).max(hi.abs());
-    Interval {
-        lo: round_down(lo - pad),
-        hi: round_up(hi + pad),
+    fn sub(self, other: Self) -> Self {
+        Self::outward(self.lo - other.hi, self.hi - other.lo)
     }
 }
 
@@ -2135,268 +2210,30 @@ fn conservative_interval(lo: f64, hi: f64, magnitude: f64, operations: usize) ->
 /// never through the cancelling `dp = ywy − Σ c²·v`.
 #[derive(Clone, Copy)]
 struct KernelRange {
-    u_lo: f64,
-    u_hi: f64,
-    w_lo: f64,
-    w_hi: f64,
-    k_lo: f64,
-    k_hi: f64,
+    u: Interval,
+    w: Interval,
+    k: Interval,
 }
 
 fn kernel_ranges(log_t_lo: f64, log_t_hi: f64) -> KernelRange {
+    // Evaluating in log-t space retains the finite limiting values when `t` is not representable.
     let kernels = |log_t: f64| modal_kernels(log_t, 1.0);
-    let left = kernels(log_t_lo);
-    let right = kernels(log_t_hi);
-
-    // t/(1+t) increasing; 1/(1+t) decreasing. Evaluating in log-t space
-    // retains the finite limiting values when exp(log_t) is not representable.
-    let u_lo = left.u;
-    let u_hi = right.u;
-
-    // t/(1+t)² unimodal, single interior peak ¼ at t=1.
-    let w_a = left.w;
-    let w_b = right.w;
-    let w_lo = w_a.min(w_b);
-    let w_hi = if log_t_lo <= 0.0 && 0.0 <= log_t_hi {
-        0.25
-    } else {
-        w_a.max(w_b)
-    };
-
-    // k(t)=t(1−t)/(1+t)³: interior extrema are the roots t = 2 ± √3 of the fixed
-    // quadratic t²−4t+1 (derived in the module comment).
+    let (left, right) = (kernels(log_t_lo), kernels(log_t_hi));
+    let peak_inside = log_t_lo <= 0.0 && 0.0 <= log_t_hi;
+    let w_hi = if peak_inside { 0.25 } else { left.w.max(right.w) };
+    let mut k = Interval::point(left.k).including(right.k);
+    // The roots of the fixed quadratic t²−4t+1 (derived in the module comment).
     let sqrt3 = 3.0_f64.sqrt();
-    let cp_lo = (2.0 - sqrt3).ln();
-    let cp_hi = (2.0 + sqrt3).ln();
-    let mut k_lo = left.k.min(right.k);
-    let mut k_hi = left.k.max(right.k);
-    if log_t_lo < cp_lo && cp_lo < log_t_hi {
-        let kc = kernels(cp_lo).k;
-        k_lo = k_lo.min(kc);
-        k_hi = k_hi.max(kc);
+    for turn in [(2.0 - sqrt3).ln(), (2.0 + sqrt3).ln()] {
+        if log_t_lo < turn && turn < log_t_hi {
+            k = k.including(kernels(turn).k);
+        }
     }
-    if log_t_lo < cp_hi && cp_hi < log_t_hi {
-        let kc = kernels(cp_hi).k;
-        k_lo = k_lo.min(kc);
-        k_hi = k_hi.max(kc);
-    }
-
     KernelRange {
-        u_lo: round_down(u_lo).max(0.0),
-        u_hi: round_up(u_hi),
-        w_lo: round_down(w_lo).max(0.0),
-        w_hi: round_up(w_hi),
-        k_lo: round_down(k_lo),
-        k_hi: round_up(k_hi),
+        u: Interval::outward(left.u, right.u).nonnegative(),
+        w: Interval::outward(left.w.min(right.w), w_hi).nonnegative(),
+        k: Interval::outward(k.lo, k.hi),
     }
-}
-
-/// Outward-rounded interval enclosure of `(V′([a,b]), V″([a,b]))` for the DFS.
-/// Both intervals are conservative bounds for the analytic profiled derivative
-/// range over the ρ-cell. Kernel extrema are included explicitly and the final
-/// accumulated arithmetic is padded by an operation-count roundoff bound. A
-/// non-finite or non-positive residual bound returns the entire line, which
-/// prevents pruning and therefore ends in a typed unresolved-search refusal if
-/// tighter children cannot certify the cell.
-fn reml_deriv_enclosure(
-    pencil: &GaussianRemlPencil,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
-    n_effective: usize,
-    n_outputs: usize,
-    a: f64,
-    b: f64,
-) -> (Interval, Interval) {
-    reml_deriv_enclosure_with_fixed_energy(
-        pencil,
-        unpenalized_residual,
-        projected_rhs_squared,
-        n_outputs,
-        n_effective as f64 - pencil.nullity as f64,
-        0.0,
-        a,
-        b,
-    )
-}
-
-/// [`reml_deriv_enclosure`] for a deviance that also carries the penalty
-/// energy `e^ρ·fixed_penalty_energy` of an affine coefficient face
-/// ([`AffineFaceReml`]).
-fn reml_deriv_enclosure_with_fixed_energy(
-    pencil: &GaussianRemlPencil,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
-    logdet_output_count: usize,
-    dispersion_dof: f64,
-    fixed_penalty_energy: f64,
-    a: f64,
-    b: f64,
-) -> (Interval, Interval) {
-    let d = logdet_output_count as f64;
-    let spectrum = PenaltyRangeSpectrum::of(pencil);
-    let rank = pencil.penalty_rank as f64;
-    let half_d = 0.5 * d;
-    let half_nu = 0.5 * dispersion_dof;
-    // g1 = ½d(Σ t/(1+t) − rank) and the logdet part of V″ = ½d·Σ t/(1+t)²,
-    // both summing only over the strictly positive penalty eigenvalues.
-    let mut sum_u_lo = 0.0;
-    let mut sum_u_hi = 0.0;
-    let mut sum_w_lo = 0.0;
-    let mut sum_w_hi = 0.0;
-    // The enclosure must bound the expression the evaluator computes, so it
-    // classifies through the same predicate `gaussian_reml_logdet_term` uses and
-    // the population of this sum is again exactly `rank` (#2740).
-    for delta in spectrum.iter() {
-        if delta > 0.0 {
-            let log_delta = delta.ln();
-            let kr = kernel_ranges(a + log_delta, b + log_delta);
-            sum_u_lo = add_down(sum_u_lo, kr.u_lo);
-            sum_u_hi = add_up(sum_u_hi, kr.u_hi);
-            sum_w_lo = add_down(sum_w_lo, kr.w_lo);
-            sum_w_hi = add_up(sum_w_hi, kr.w_hi);
-        }
-    }
-    let g1_lo = round_down(half_d * round_down(sum_u_lo - rank));
-    let g1_hi = round_up(half_d * round_up(sum_u_hi - rank));
-
-    // Dispersion contributions to V′ (g2) and V″, folded per output so no
-    // per-output heap buffer is needed (the shared core is Vec-free).
-    let mut g2_lo = 0.0;
-    let mut g2_hi = 0.0;
-    let mut vpp_disp_lo = 0.0;
-    let mut vpp_disp_hi = 0.0;
-    for j in 0..unpenalized_residual.len() {
-        let mut num_lo = 0.0; // Σ c² · w   (= dp′, ≥ 0)
-        let mut num_hi = 0.0;
-        let mut su_lo = 0.0; // Σ c² · u   (the ρ-dependent part of dp, ≥ 0)
-        let mut su_hi = 0.0;
-        let mut dph_lo = 0.0; // Σ c² · k   (= dp″, sign-indefinite)
-        let mut dph_hi = 0.0;
-        for eig in 0..spectrum.len() {
-            let delta = spectrum.get(eig);
-            let c2 = projected_rhs_squared[[eig, j]];
-            let log_delta = if delta == 0.0 {
-                f64::NEG_INFINITY
-            } else {
-                delta.ln()
-            };
-            let kr = kernel_ranges(a + log_delta, b + log_delta);
-            let Some(w_product) = nonnegative_product_interval(
-                c2,
-                Interval {
-                    lo: kr.w_lo,
-                    hi: kr.w_hi,
-                },
-            ) else {
-                return (Interval::entire(), Interval::entire());
-            };
-            let Some(u_product) = nonnegative_product_interval(
-                c2,
-                Interval {
-                    lo: kr.u_lo,
-                    hi: kr.u_hi,
-                },
-            ) else {
-                return (Interval::entire(), Interval::entire());
-            };
-            num_lo = add_down(num_lo, w_product.lo);
-            num_hi = add_up(num_hi, w_product.hi);
-            su_lo = add_down(su_lo, u_product.lo);
-            su_hi = add_up(su_hi, u_product.hi);
-            dph_lo = add_down(dph_lo, round_down(c2 * kr.k_lo));
-            dph_hi = add_up(dph_hi, round_up(c2 * kr.k_hi));
-        }
-        if fixed_penalty_energy > 0.0 {
-            // `e^ρκ` is its own first and second ρ-derivative, and increasing.
-            let Some(fixed) = nonnegative_product_interval(
-                fixed_penalty_energy,
-                Interval {
-                    lo: round_down(a.exp()).max(0.0),
-                    hi: round_up(b.exp()),
-                },
-            ) else {
-                return (Interval::entire(), Interval::entire());
-            };
-            num_lo = add_down(num_lo, fixed.lo);
-            num_hi = add_up(num_hi, fixed.hi);
-            su_lo = add_down(su_lo, fixed.lo);
-            su_hi = add_up(su_hi, fixed.hi);
-            dph_lo = add_down(dph_lo, fixed.lo);
-            dph_hi = add_up(dph_hi, fixed.hi);
-        }
-        // dp is monotone increasing, and it is enclosed through the SAME `r0 + Σ c²·u`
-        // decomposition the evaluator uses (see `dispersion_residual_parts`). A bound on the
-        // cancelling form `ywy − Σ c²·v` goes non-positive near the small-λ end of a saturated
-        // design, and the enclosure would collapse to the entire line.
-        //
-        // `r0` is a CONSTANT here, the value the evaluator reads, and enters as a point (#2694,
-        // #2703). The search certifies the stationary structure of the objective AS EVALUATED:
-        // every cell is audited against the computed endpoint jets, and the returned ρ̂ builds
-        // the computed fit. A bracket over the digits lost in `ywy − Σc²` would have the same
-        // width in every cell, so no bisection could remove it: `num_hi/dp_lo` would read `1.0`
-        // whatever the data, and `V′`'s enclosure would be `half_nu` wide even at zero cell
-        // width.
-        //
-        // Roundoff is priced by `conservative_interval` at the end of this function.
-        let r0 = unpenalized_residual[j];
-        let dp_lo = add_down(r0, su_lo);
-        let dp_hi = add_up(r0, su_hi);
-        if !(dp_lo.is_finite() && dp_hi.is_finite() && dp_lo > 0.0 && dp_hi >= dp_lo) {
-            return (Interval::entire(), Interval::entire());
-        }
-
-        // g2_j = num_j / dp_j  (num ≥ 0, dp > 0).
-        let ratio_lo = round_down(num_lo / dp_hi).max(0.0);
-        let ratio_hi = round_up(num_hi / dp_lo);
-        g2_lo = add_down(g2_lo, ratio_lo);
-        g2_hi = add_up(g2_hi, ratio_hi);
-
-        // dp″/dp with dp″ sign-indefinite: exact four-corner range over the
-        // strictly positive denominator interval.
-        let quotients = [
-            dph_lo / dp_lo,
-            dph_lo / dp_hi,
-            dph_hi / dp_lo,
-            dph_hi / dp_hi,
-        ];
-        let adp_lo = round_down(quotients.iter().copied().fold(f64::INFINITY, f64::min));
-        let adp_hi = round_up(quotients.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-
-        // (dp′/dp)² with dp′ ≥ 0, dp > 0.
-        let bl = round_down(num_lo / dp_hi).max(0.0);
-        let bh = round_up(num_hi / dp_lo);
-        let Some(squared_ratio) = nonnegative_square_interval(Interval { lo: bl, hi: bh }) else {
-            return (Interval::entire(), Interval::entire());
-        };
-
-        // term_j = dp″/dp − (dp′/dp)².
-        vpp_disp_lo = add_down(vpp_disp_lo, round_down(adp_lo - squared_ratio.hi));
-        vpp_disp_hi = add_up(vpp_disp_hi, round_up(adp_hi - squared_ratio.lo));
-    }
-
-    let vp_lo = add_down(g1_lo, round_down(half_nu * g2_lo));
-    let vp_hi = add_up(g1_hi, round_up(half_nu * g2_hi));
-    let vpp_lo = add_down(
-        round_down(half_d * sum_w_lo),
-        round_down(half_nu * vpp_disp_lo),
-    );
-    let vpp_hi = add_up(round_up(half_d * sum_w_hi), round_up(half_nu * vpp_disp_hi));
-
-    let operations = 64usize.saturating_add(
-        32usize.saturating_mul(
-            pencil
-                .penalty_eigenvalues
-                .len()
-                .saturating_mul(unpenalized_residual.len().max(1)),
-        ),
-    );
-    let vp_magnitude = g1_lo.abs() + g1_hi.abs() + half_nu.abs() * (g2_lo.abs() + g2_hi.abs());
-    let vpp_magnitude = half_d.abs() * (sum_w_lo.abs() + sum_w_hi.abs())
-        + half_nu.abs() * (vpp_disp_lo.abs() + vpp_disp_hi.abs());
-    (
-        conservative_interval(vp_lo, vp_hi, vp_magnitude, operations),
-        conservative_interval(vpp_lo, vpp_hi, vpp_magnitude, operations),
-    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2539,24 +2376,6 @@ fn refine_stationary_rho_core(
     }
 }
 
-/// Intersection of two sound enclosures of the same quantity.
-///
-/// Both arguments contain the true range, so the intersection does too. A
-/// non-finite endpoint on one side simply lets the other side govern.
-fn intersect_intervals(left: Interval, right: Interval) -> Interval {
-    let lo = if right.lo.is_nan() {
-        left.lo
-    } else {
-        left.lo.max(right.lo)
-    };
-    let hi = if right.hi.is_nan() {
-        left.hi
-    } else {
-        left.hi.min(right.hi)
-    };
-    if lo > hi { left } else { Interval { lo, hi } }
-}
-
 /// Mean-value enclosure of `V′` over a cell of width `h`, from the EXACT
 /// endpoint derivatives and a sound enclosure of `V″`.
 ///
@@ -2574,51 +2393,11 @@ fn mean_value_derivative_enclosure(
     curvature: Interval,
     h: f64,
 ) -> Interval {
-    if !(h.is_finite()
-        && h >= 0.0
-        && curvature.lo.is_finite()
-        && curvature.hi.is_finite()
-        && at_a.lo.is_finite()
-        && at_a.hi.is_finite()
-        && at_b.lo.is_finite()
-        && at_b.hi.is_finite())
-    {
-        return Interval::entire();
+    if !(at_a.is_finite() && at_b.is_finite() && curvature.is_finite()) {
+        return Interval::ENTIRE;
     }
-    let down = round_down(curvature.lo * h).min(0.0);
-    let up = round_up(curvature.hi * h).max(0.0);
-    let from_a = Interval {
-        lo: round_down(at_a.lo + down),
-        hi: round_up(at_a.hi + up),
-    };
-    let from_b = Interval {
-        lo: round_down(at_b.lo - up),
-        hi: round_up(at_b.hi - down),
-    };
-    intersect_intervals(from_a, from_b)
-}
-
-/// Widen an enclosure until it also covers the evaluator's own endpoint values.
-///
-/// A superset of a sound enclosure is still sound, and the DFS audits every cell
-/// by requiring the computed endpoint jets to lie inside the derivative
-/// enclosure. Tightening can only make that audit harder to satisfy, so the
-/// tightened interval is extended to cover them: the pruning decision then needs
-/// the true range AND both computed endpoints to share a sign, which is strictly
-/// more conservative than either alone.
-fn widen_to_include(interval: Interval, first: f64, second: f64) -> Interval {
-    let mut out = interval;
-    for value in [first, second] {
-        if value.is_finite() {
-            out.lo = out.lo.min(value);
-            out.hi = out.hi.max(value);
-        }
-    }
-    out
-}
-
-fn interval_contains(interval: Interval, value: f64) -> bool {
-    value.is_finite() && interval.lo <= value && value <= interval.hi
+    let step = curvature.scaled(h).including(0.0);
+    (at_a + step).intersection(at_b - step)
 }
 
 /// Certify the stationary structure of the actual profiled objective on the
@@ -2691,22 +2470,20 @@ fn enumerate_and_select_rho(
         // `V″` lies inside `dvv` on the cell and both exact endpoint jets are in hand, so the
         // mean value theorem gives a second sound enclosure of width `(dvv.hi − dvv.lo)·h`,
         // which vanishes faster than the cell. The intersection of two sound enclosures is
-        // sound and contains both endpoint jets, so the containment audit below is unaffected.
-        let dv = widen_to_include(
-            intersect_intervals(
-                direct_dv,
-                mean_value_derivative_enclosure(pa, pb, dvv, b - a),
-            ),
-            ea.grad,
-            eb.grad,
-        );
-        if !(dv.lo.is_finite() && dv.hi.is_finite()) {
+        // sound. Tightening can only make the audit of the computed endpoint slopes below harder
+        // to pass, so it is widened to hold them: pruning then needs the true range AND both
+        // slopes to share a sign.
+        let dv = direct_dv
+            .intersection(mean_value_derivative_enclosure(pa, pb, dvv, b - a))
+            .including(ea.grad)
+            .including(eb.grad);
+        if !dv.is_finite() {
             unbounded_enclosures += 1;
         }
-        if !(interval_contains(dv, ea.grad)
-            && interval_contains(dv, eb.grad)
-            && interval_contains(dvv, ea.hess)
-            && interval_contains(dvv, eb.hess))
+        if !(dv.contains(ea.grad)
+            && dv.contains(eb.grad)
+            && dvv.contains(ea.hess)
+            && dvv.contains(eb.hess))
         {
             return Err(profile_search_refusal(
                 &eval,
@@ -2793,73 +2570,6 @@ fn enumerate_and_select_rho(
     Ok(best_rho)
 }
 
-/// Where a profile of dispersions with `nu` degrees of freedom each is searched: the
-/// [resolvability domain](GaussianRemlPencil::resolvability_rho_domain), and further down for a
-/// response whose penalized coefficients are far from zero beside its noise
-/// ([`lower_past_energy`](crate::estimate::rho_domain::lower_past_energy)). Its variance would hold
-/// the energy of the penalty otherwise. Residuals that are not resolved at the domain's lower edge
-/// refuse the fit, and further down they leave the edge where it is.
-fn profile_rho_domain(
-    pencil: &GaussianRemlPencil,
-    ywy: ArrayView1<'_, f64>,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
-    observations: usize,
-    nu: f64,
-) -> Result<(f64, f64), EstimationError> {
-    let (lower, upper) = pencil.resolvability_rho_domain();
-    let resolved = |rho: f64| {
-        validate_reml_profile_residuals(
-            pencil,
-            ywy,
-            unpenalized_residual,
-            projected_rhs_squared,
-            observations,
-            rho,
-        )
-    };
-    resolved(lower)?;
-    let spectrum = PenaltyRangeSpectrum::of(pencil);
-    let mut edge = lower;
-    for (squares, &left) in projected_rhs_squared.columns().into_iter().zip(&unpenalized_residual) {
-        let energy = spectrum.iter().zip(squares).map(|(delta, square)| delta * square).sum::<f64>();
-        edge = edge.min(crate::estimate::rho_domain::lower_past_energy(lower, left / nu, energy));
-    }
-    Ok((if resolved(edge).is_ok() { edge } else { lower }, upper))
-}
-
-/// Select ρ̂ = ln λ̂ by grid-free stationary-point enumeration (allocating path), and the domain it
-/// is selected on.
-fn optimize_rho(
-    prepared: &GaussianRemlPrepared,
-    init_rho: Option<f64>,
-) -> Result<(f64, (f64, f64)), EstimationError> {
-    let domain = profile_rho_domain(
-        &prepared.pencil,
-        prepared.ywy.view(),
-        prepared.unpenalized_residual.view(),
-        prepared.projected_rhs_squared.view(),
-        prepared.n_effective,
-        prepared.nu(),
-    )?;
-    if prepared.pencil.penalty_rank == 0 {
-        return Ok((init_rho.unwrap_or(0.0).clamp(domain.0, domain.1), domain));
-    }
-    let eval = |rho: f64| prepared.evaluate(rho);
-    let enclose = |a: f64, b: f64| {
-        reml_deriv_enclosure(
-            &prepared.pencil,
-            prepared.unpenalized_residual.view(),
-            prepared.projected_rhs_squared.view(),
-            prepared.n_effective,
-            prepared.n_outputs,
-            a,
-            b,
-        )
-    };
-    Ok((enumerate_and_select_rho(eval, enclose, init_rho, domain)?, domain))
-}
-
 /// `ln λ` at the global minimum of the REML criterion of a one-response problem given as its
 /// spectrum: each mode `(δ, c²)` has `δ > 0` and adds `ln(1 + λδ) − ln λ` to the log-determinant
 /// and `c²·λδ/(1 + λδ)` to the residual. `response_energy` is the size of the response, against
@@ -2871,68 +2581,27 @@ pub(crate) fn reml_log_lambda_of_spectrum(
     residual_degrees_of_freedom: usize,
 ) -> Result<f64, EstimationError> {
     let no_basis = Array2::zeros((0, 0));
-    optimize_rho(
-        &GaussianRemlPrepared {
-            pencil: GaussianRemlPencil {
-                penalty_eigenvalues: modes.iter().map(|mode| mode.0).collect(),
-                eigenvectors: no_basis.clone(),
-                coefficient_basis: no_basis.clone(),
-                data_null_basis: no_basis.clone(),
-                logdet_xtwx: 0.0,
-                logdet_penalty_positive: 0.0,
-                penalty_rank: modes.len(),
-                nullity: 0,
-            },
-            ywy: Array1::from_elem(1, response_energy),
-            projected_rhs_squared: Array2::from_shape_fn((modes.len(), 1), |(mode, _)| modes[mode].1),
-            projected_rhs: no_basis,
-            unpenalized_residual: Array1::from_elem(1, unpenalized_residual),
-            n_effective: residual_degrees_of_freedom,
-            n_outputs: 1,
-            observation_measure: gaussian_reml_observation_measure(Array1::zeros(0).view(), 1),
+    let problem = GaussianRemlPrepared {
+        pencil: GaussianRemlPencil {
+            penalty_eigenvalues: modes.iter().map(|mode| mode.0).collect(),
+            eigenvectors: no_basis.clone(),
+            coefficient_basis: no_basis.clone(),
+            data_null_basis: no_basis.clone(),
+            logdet_xtwx: 0.0,
+            logdet_penalty_positive: 0.0,
+            penalty_rank: modes.len(),
+            nullity: 0,
         },
-        None,
-    )
-    .map(|(rho, _)| rho)
-}
-
-/// The REML objective with one profiled dispersion per response column.
-fn evaluate_reml_parts(
-    pencil: &GaussianRemlPencil,
-    ywy: ArrayView1<'_, f64>,
-    unpenalized_residual: ArrayView1<'_, f64>,
-    projected_rhs_squared: ArrayView2<'_, f64>,
-    n_effective: usize,
-    n_outputs: usize,
-    rho: f64,
-) -> ObjectiveEval {
-    let d = n_outputs as f64;
-    let dispersion_dof = n_effective as f64 - pencil.nullity as f64;
-
-    // Each term's value and its ρ-derivatives come back from ONE function so
-    // they cannot be edited independently; `+=` folds the triple in lock-step.
-    let (logdet_term, edf) = gaussian_reml_logdet_term(pencil, rho, d);
-    let mut eval = ObjectiveEval {
-        cost: 0.0,
-        grad: 0.0,
-        hess: 0.0,
-        edf,
-        cost_roundoff: 0.0,
-        hess_roundoff: 0.0,
+        ywy: Array1::from_elem(1, response_energy),
+        projected_rhs_squared: Array2::from_shape_fn((modes.len(), 1), |(mode, _)| modes[mode].1),
+        projected_rhs: no_basis,
+        unpenalized_residual: Array1::from_elem(1, unpenalized_residual),
+        n_effective: residual_degrees_of_freedom,
+        n_outputs: 1,
+        fixed_penalty_energy: 0.0,
+        observation_measure: gaussian_reml_observation_measure(Array1::zeros(0).view(), 1),
     };
-    eval += logdet_term;
-    for output in 0..ywy.len() {
-        eval += gaussian_reml_dispersion_term(
-            pencil,
-            ywy,
-            unpenalized_residual,
-            projected_rhs_squared,
-            output,
-            dispersion_dof,
-            rho,
-        );
-    }
-    eval
+    problem.search(None, problem.rho_domain()?)
 }
 
 /// Vector–Jacobian products of [`gaussian_reml_fit_blocks_exact`], back to the
@@ -3294,30 +2963,13 @@ mod tests {
             unpenalized_residual: array![residual],
             n_effective: n,
             n_outputs: 1,
+            fixed_penalty_energy: 0.0,
             observation_measure: gaussian_reml_observation_measure(Array1::ones(n).view(), 1),
         }
     }
 
-    /// Enclosures of `V′` and `V″` over `[a, b]`.
-    fn derivatives(fit: &GaussianRemlPrepared, a: f64, b: f64) -> (Interval, Interval) {
-        reml_deriv_enclosure(
-            &fit.pencil,
-            fit.unpenalized_residual.view(),
-            fit.projected_rhs_squared.view(),
-            fit.n_effective,
-            fit.n_outputs,
-            a,
-            b,
-        )
-    }
-
     fn search(fit: &GaussianRemlPrepared, hint: Option<f64>) -> Result<f64, EstimationError> {
-        enumerate_and_select_rho(
-            |rho: f64| fit.evaluate(rho),
-            |a: f64, b: f64| derivatives(fit, a, b),
-            hint,
-            fit.pencil.resolvability_rho_domain(),
-        )
+        fit.search(hint, fit.pencil.resolvability_rho_domain())
     }
 
     /// A constant response on a periodic basis. The design meets it exactly, the penalty leaves it
@@ -3352,9 +3004,9 @@ mod tests {
             let mut signed = 0;
             for &rho in strengths.iter().chain([&fit.pencil.resolvability_rho_domain().0]) {
                 let slope = fit.evaluate(rho).grad;
-                let enclosure = derivatives(&fit, rho, rho).0;
+                let enclosure = fit.derivative_enclosure(rho, rho).0;
                 let (low, high) = (enclosure.lo, enclosure.hi);
-                assert!(interval_contains(enclosure, slope), "{slope:e} in [{low:e}, {high:e}]");
+                assert!(enclosure.contains(slope), "{slope:e} in [{low:e}, {high:e}]");
                 // Next to a stationary point the enclosure should hold zero.
                 if slope.abs() >= 0.25 {
                     assert!(high - low <= slope.abs(), "{slope:e} in [{low:e}, {high:e}]");
@@ -3466,15 +3118,15 @@ mod tests {
         let fit = prepared(&Array2::eye(8), &y, &Array2::from_diag(&slopes));
         let edge = fit.pencil.resolvability_rho_domain().0;
         let inside = edge + 1.0e-3;
-        let (slope, curvature) = derivatives(&fit, edge, inside);
+        let (slope, curvature) = fit.derivative_enclosure(edge, inside);
         for enclosure in [slope, curvature] {
-            assert!(enclosure.lo.is_finite() && enclosure.hi.is_finite());
+            assert!(enclosure.is_finite());
         }
         for rho in [edge, inside] {
             let value = fit.evaluate(rho);
             assert!(value.cost.is_finite());
-            assert!(interval_contains(slope, value.grad), "V′ = {:e} at {rho}", value.grad);
-            assert!(interval_contains(curvature, value.hess), "V″ = {:e} at {rho}", value.hess);
+            assert!(slope.contains(value.grad), "V′ = {:e} at {rho}", value.grad);
+            assert!(curvature.contains(value.hess), "V″ = {:e} at {rho}", value.hess);
         }
         assert!(fit.sigma2(edge).iter().all(|&variance| variance.is_finite() && variance > 0.0));
     }
@@ -3635,14 +3287,8 @@ mod tests {
         ] {
             for scale in [1.0e-8, 1.0, 1.0e8] {
                 let fit = prepared(&x, &(&y * scale), &penalty);
-                let verdict = validate_reml_profile_residuals(
-                    &fit.pencil,
-                    fit.ywy.view(),
-                    fit.unpenalized_residual.view(),
-                    fit.projected_rhs_squared.view(),
-                    fit.n_effective,
-                    fit.pencil.resolvability_rho_domain().0,
-                );
+                let verdict =
+                    fit.require_resolved_residuals(fit.pencil.resolvability_rho_domain().0);
                 assert_eq!(verdict.is_ok(), fitted, "{y} times {scale:e}: {verdict:?}");
             }
         }
