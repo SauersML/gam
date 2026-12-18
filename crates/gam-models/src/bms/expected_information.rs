@@ -583,7 +583,6 @@ impl BernoulliMarginalSlopeFamily {
         )?;
         Ok(sums[0].to_dense(slices))
     }
-
 }
 
 /// The expected information's motion along the hyperparameters of a layout.

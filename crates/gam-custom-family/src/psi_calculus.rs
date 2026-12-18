@@ -26,8 +26,6 @@ struct PsiRow {
 
 pub struct PsiCalculus<F> {
     family: F,
-    states: Vec<ParameterBlockState>,
-    specs: Vec<ParameterBlockSpec>,
     layout: SharedCustomFamilyHyperLayout,
     beta: Array1<f64>,
     ranges: Vec<(usize, usize)>,
@@ -193,8 +191,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             .collect::<Result<Vec<_>, CustomFamilyError>>()?;
         let calculus = Self {
             family: family.clone(),
-            states: states.to_vec(),
-            specs: specs.to_vec(),
             layout: Arc::clone(layout),
             beta: flatten_state_betas(states, specs),
             ranges,
