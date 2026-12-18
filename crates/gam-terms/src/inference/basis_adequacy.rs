@@ -81,10 +81,10 @@
 
 use faer::Side;
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, fast_ab, fast_ata, fast_atv, fast_av, fast_xt_diag_x, fast_xt_diag_y,
+    FaerCholesky, fast_ab, fast_ata, fast_atb, fast_atv, fast_av, fast_xt_diag_x, fast_xt_diag_y,
     strict_symmetric_eigh,
 };
-use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::matrix::{DesignMatrix, LinearOperator, SparseDesignMatrix};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::triangular::forward_substitution_lower_matrix;
 use gam_math::probability::{chi_square_sf, fisher_snedecor_sf};
@@ -176,10 +176,93 @@ enum Reference {
     Conditional { third: Array1<f64>, fourth: Array1<f64> },
 }
 
+/// The design on the rows of the test.
+pub enum DesignRows {
+    Dense(Array2<f64>),
+    /// With so many zeros that the products over the others cost less.
+    Sparse(SparseDesignMatrix),
+}
+
+impl DesignRows {
+    /// The rows `rows`, in increasing order, of a design in any storage. `None` if one of them is
+    /// missing or not finite.
+    pub fn of(design: &DesignMatrix, rows: &[usize]) -> Option<Self> {
+        // A term takes one projection from a whitened design and about three from a sparse one, and
+        // a product over single entries has about a fifth of the speed of a dense one.
+        const ENTRIES_PER_NONZERO: usize = 16;
+        match design.as_sparse() {
+            Some(sparse) if sparse.val().len() * ENTRIES_PER_NONZERO < sparse.nrows() * sparse.ncols() => {
+                let sparse = sparse.select_rows(rows).ok()?;
+                sparse.val().iter().all(|value| value.is_finite()).then_some(Self::Sparse(sparse))
+            }
+            _ => gather_design_rows(design, rows).map(Self::Dense),
+        }
+    }
+}
+
+/// What the design represents on the rows of the test, in the metric of `W_H`. Every product with
+/// `G⁻ = R·Rᵀ` goes through it.
+enum Span {
+    /// `X̄ = X·R` with `X̄ᵀW_H X̄ = I`.
+    Whitened(Array2<f64>),
+    /// `X` and `R` apart: of `X̄` no entry is zero.
+    Sparse { design: SparseDesignMatrix, root: Array2<f64> },
+}
+
+impl Span {
+    fn rank(&self) -> usize {
+        match self {
+            Self::Whitened(design) => design.ncols(),
+            Self::Sparse { root, .. } => root.ncols(),
+        }
+    }
+
+    /// `Z ← Z − X G⁻ XᵀW_H Z`, for `W_H = weights`.
+    fn remove_from(&self, columns: &mut Array2<f64>, weights: &Array1<f64>) -> Option<()> {
+        match self {
+            Self::Whitened(design) => {
+                let represented = fast_xt_diag_y(design, weights, columns);
+                add_product(columns, -1.0, design, &represented);
+                Some(())
+            }
+            Self::Sparse { design, root } => remove_sparse_span(design, root, columns, weights),
+        }
+    }
+}
+
+/// `Z ← Z − X R RᵀXᵀW Z` for a `root` `R` with `R·Rᵀ` the pseudo-inverse of `XᵀWX`.
+///
+/// Where `XᵀWX` is nearly singular the rounding of `R` leaves some of what `X` represents behind.
+/// It is removed again until it is rounding itself, or no longer falls by half.
+fn remove_sparse_span(
+    design: &SparseDesignMatrix,
+    root: &Array2<f64>,
+    columns: &mut Array2<f64>,
+    weights: &Array1<f64>,
+) -> Option<()> {
+    let rounding = accumulation_growth(columns.nrows());
+    let mut whole: Option<Array1<f64>> = None;
+    let mut left = f64::INFINITY;
+    loop {
+        let represented = fast_atb(root, &design.xt_diag_y(weights, columns).ok()?);
+        design.subtract_product(&fast_ab(root, &represented), columns).ok()?;
+        let lengths = represented.map_axis(Axis(0), |column| column.dot(&column).sqrt());
+        let whole = whole.get_or_insert_with(|| lengths.clone());
+        let share = lengths
+            .iter()
+            .zip(whole.iter())
+            .map(|(part, &whole)| if whole > 0.0 { part / whole } else { 0.0 })
+            .fold(0.0, f64::max);
+        if share <= rounding || share > 0.5 * left {
+            return Some(());
+        }
+        left = share;
+    }
+}
+
 /// The fitted model on the rows of the test: what every smooth of it is tested against.
 pub struct NullModel {
-    /// `X̄ = X·R` with `X̄ᵀW_H X̄ = I`. Every product with `G⁻ = R·Rᵀ` goes through it.
-    design: Array2<f64>,
+    span: Span,
     /// `W_H`.
     curvature: Array1<f64>,
     /// `W_F`.
@@ -193,19 +276,25 @@ impl NullModel {
     /// dispersion is estimated if it is `None`. Returns `None` if the design is zero in its
     /// weights, or if it leaves no residual to estimate the dispersion from.
     pub fn at_fit(
-        design: Array2<f64>,
+        design: DesignRows,
         curvature: Array1<f64>,
         variance: Array1<f64>,
         score: Array1<f64>,
         dispersion: Option<f64>,
     ) -> Option<Self> {
-        // The second pass removes the rounding of a nearly singular Gram matrix.
-        let design = whiten(whiten(design, &curvature)?, &curvature)?;
+        let span = match design {
+            // The second pass removes the rounding of a nearly singular Gram matrix.
+            DesignRows::Dense(design) => Span::Whitened(whiten(whiten(design, &curvature)?, &curvature)?),
+            DesignRows::Sparse(design) => {
+                let root = sparse_whitening(&design, &curvature)?;
+                Span::Sparse { design, root }
+            }
+        };
         let reference = match dispersion {
             Some(dispersion) => Reference::Known { dispersion },
-            None => unpenalized_residual(&design, &curvature, &variance, &score)?,
+            None => unpenalized_residual(&span, &curvature, &variance, &score)?,
         };
-        Some(Self { design, curvature, variance, score, reference })
+        Some(Self { span, curvature, variance, score, reference })
     }
 
     /// The unpenalized maximum likelihood fit of a canonical model, by Newton's method in
@@ -254,7 +343,7 @@ impl NullModel {
             let decrement = gradient.dot(&gradient);
             if decrement <= 2.0 * rounding * size {
                 return Some(Self {
-                    design: whiten(whiten(design, &variance)?, &variance)?,
+                    span: Span::Whitened(whiten(whiten(design, &variance)?, &variance)?),
                     curvature: variance.clone(),
                     variance,
                     score,
@@ -286,11 +375,9 @@ impl NullModel {
     /// design cannot represent.
     pub fn test(&self, mut enrichment: Array2<f64>) -> Result<BasisAdequacyResult, Refusal> {
         let whole = fast_xt_diag_x(&enrichment, &self.variance);
-        let represented = fast_xt_diag_y(&self.design, &self.curvature, &enrichment);
-        add_product(&mut enrichment, -1.0, &self.design, &represented);
+        self.span.remove_from(&mut enrichment, &self.curvature).ok_or(Refusal::NoTest)?;
         let rest = fast_xt_diag_x(&enrichment, &self.variance);
-        let directions =
-            new_directions(&whole, &rest, self.design.ncols()).ok_or(Refusal::NoTest)?;
+        let directions = new_directions(&whole, &rest, self.span.rank()).ok_or(Refusal::NoTest)?;
         // The score has to meet `Z̃`, not `Z`: `(Z − Z̃)ᵀs` is what the penalty shrinks.
         let score = fast_atv(&directions, &fast_atv(&enrichment, &self.score));
         let rank = score.len() as f64;
@@ -309,9 +396,11 @@ impl NullModel {
                 (statistic, fisher_snedecor_sf(statistic / rank, rank, df))
             }
             Reference::Conditional { third, fourth } => {
+                // [`NullModel::canonical`] whitens the design: this law reads all of `X̄`.
+                let Span::Whitened(design) = &self.span else { return Err(Refusal::NoTest) };
                 let mut rows = Array2::zeros((enrichment.nrows(), directions.ncols()));
                 add_product(&mut rows, 1.0, &enrichment, &directions);
-                self.conditional_law(&rows, &score, third, fourth)
+                conditional_law(design, &rows, &score, third, fourth)
                     .ok_or(Refusal::OutsideExpansion)?
             }
         };
@@ -320,43 +409,43 @@ impl NullModel {
         }
         Ok(BasisAdequacyResult { statistic, rank: score.len(), p_value })
     }
+}
 
-    /// `T` and its tail probability in the conditional law of the module's header, for
-    /// `L = rows` and `u = score`.
-    fn conditional_law(
-        &self,
-        rows: &Array2<f64>,
-        score: &Array1<f64>,
-        third: &Array1<f64>,
-        fourth: &Array1<f64>,
-    ) -> Option<(f64, f64)> {
-        let squared_lengths = |matrix: &Array2<f64>| -> Array1<f64> {
-            matrix.rows().into_iter().map(|row| row.dot(&row)).collect()
-        };
-        let leverage = squared_lengths(&self.design);
-        let skewed = third * &leverage;
-        let smoothed = fast_av(&self.design, &fast_atv(&self.design, &skewed));
-        let (n, p, r) = (rows.nrows(), self.design.ncols(), rows.ncols());
-        let (coupling, squares) = if n * (p + 2 * r) < p * r * (p / 2 + r) {
-            couple_rows(&self.design, rows, third)
-        } else {
-            couple_columns(&self.design, rows, third)
-        };
-        let excess =
-            fast_xt_diag_x(rows, &(fourth * &leverage - third * &smoothed)) - coupling;
-        let lengths = squared_lengths(rows);
-        let shared = fast_atv(&self.design, &(third * &lengths));
-        let kurtosis =
-            (fourth * &lengths).dot(&lengths) - shared.dot(&shared) - 2.0 * squares;
+/// `T` and its tail probability in the conditional law of the module's header, for
+/// `L = rows` and `u = score`.
+fn conditional_law(
+    design: &Array2<f64>,
+    rows: &Array2<f64>,
+    score: &Array1<f64>,
+    third: &Array1<f64>,
+    fourth: &Array1<f64>,
+) -> Option<(f64, f64)> {
+    let squared_lengths = |matrix: &Array2<f64>| -> Array1<f64> {
+        matrix.rows().into_iter().map(|row| row.dot(&row)).collect()
+    };
+    let leverage = squared_lengths(design);
+    let skewed = third * &leverage;
+    let smoothed = fast_av(design, &fast_atv(design, &skewed));
+    let (n, p, r) = (rows.nrows(), design.ncols(), rows.ncols());
+    let (coupling, squares) = if n * (p + 2 * r) < p * r * (p / 2 + r) {
+        couple_rows(design, rows, third)
+    } else {
+        couple_columns(design, rows, third)
+    };
+    let excess =
+        fast_xt_diag_x(rows, &(fourth * &leverage - third * &smoothed)) - coupling;
+    let lengths = squared_lengths(rows);
+    let shared = fast_atv(design, &(third * &lengths));
+    let kurtosis =
+        (fourth * &lengths).dot(&lengths) - shared.dot(&shared) - 2.0 * squares;
 
-        let rank = score.len() as f64;
-        let covariance = Array2::<f64>::eye(score.len()) - 0.5 * excess;
-        let factor = symmetric_part(&covariance).cholesky(Side::Lower).ok()?;
-        let centered = score + &(0.5 * fast_atv(rows, &skewed));
-        let statistic = centered.dot(&factor.solvevec(&centered));
-        let scale = 1.0 + kurtosis / (2.0 * rank);
-        (scale > 0.0).then(|| (statistic, chi_square_sf(statistic / scale, rank / scale)))
-    }
+    let rank = score.len() as f64;
+    let covariance = Array2::<f64>::eye(score.len()) - 0.5 * excess;
+    let factor = symmetric_part(&covariance).cholesky(Side::Lower).ok()?;
+    let centered = score + &(0.5 * fast_atv(rows, &skewed));
+    let statistic = centered.dot(&factor.solvevec(&centered));
+    let scale = 1.0 + kurtosis / (2.0 * rank);
+    (scale > 0.0).then(|| (statistic, chi_square_sf(statistic / scale, rank / scale)))
 }
 
 /// `target += factor·left·right`, a block of rows on each thread. The smooths of a model are
@@ -435,7 +524,7 @@ fn couple_rows(
 /// `D′` and `ν`: the residual of `e = W_F^(−½)s` on `W_F^(−½)W_H X`. A row without score
 /// variance has no such residual, and if it carries a score or a curvature there is none.
 fn unpenalized_residual(
-    design: &Array2<f64>,
+    span: &Span,
     curvature: &Array1<f64>,
     variance: &Array1<f64>,
     score: &Array1<f64>,
@@ -451,10 +540,37 @@ fn unpenalized_residual(
             return None;
         }
     }
-    let root = whitening(design, &(curvature * &ratio))?;
-    let explained = fast_atv(&root, &fast_atv(design, &(&ratio * score)));
-    let sum = total - explained.dot(&explained);
-    let df = rows as f64 - root.ncols() as f64;
+    let weights = curvature * &ratio;
+    let (sum, rank) = match span {
+        Span::Whitened(design) => {
+            let root = whitening(design, &weights)?;
+            let explained = fast_atv(&root, &fast_atv(design, &(&ratio * score)));
+            (total - explained.dot(&explained), root.ncols())
+        }
+        Span::Sparse { design, root } => {
+            // As the residual of `s/W_H` in the weights `W_H²/W_F`. The design does not reach a row
+            // without curvature.
+            let other = (weights != *curvature).then(|| sparse_whitening(design, &weights));
+            let root = match &other {
+                Some(other) => other.as_ref()?,
+                None => root,
+            };
+            let mut residual = Array2::<f64>::zeros((score.len(), 1));
+            let mut unreached = 0.0_f64;
+            for row in 0..score.len() {
+                if weights[row] > 0.0 {
+                    residual[[row, 0]] = score[row] / curvature[row];
+                } else if variance[row] > 0.0 {
+                    unreached += score[row].powi(2) / variance[row];
+                }
+            }
+            remove_sparse_span(design, root, &mut residual, &weights)?;
+            let reached: f64 =
+                residual.iter().zip(&weights).map(|(residual, weight)| weight * residual * residual).sum();
+            (unreached + reached, root.ncols())
+        }
+    };
+    let df = rows as f64 - rank as f64;
     (sum > 0.0 && df > 0.0).then_some(Reference::Estimated { sum, df })
 }
 
@@ -473,7 +589,14 @@ fn whiten(mut design: Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>>
 
 /// `R` with `RᵀGR = I` for `G = XᵀWX`: as many columns as `G` has rank.
 fn whitening(design: &Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>> {
-    let gram = fast_xt_diag_x(design, weights);
+    whitening_of(fast_xt_diag_x(design, weights))
+}
+
+fn sparse_whitening(design: &SparseDesignMatrix, weights: &Array1<f64>) -> Option<Array2<f64>> {
+    whitening_of(DesignMatrix::Sparse(design.clone()).diag_xtw_x(weights).ok()?)
+}
+
+fn whitening_of(gram: Array2<f64>) -> Option<Array2<f64>> {
     let scale = unit_scale(&gram);
     let gram = rescaled(&gram, &scale);
     let rounding = gram.nrows() as f64 * f64::EPSILON;
@@ -575,6 +698,7 @@ pub fn gather_design_rows(design: &DesignMatrix, rows: &[usize]) -> Option<Array
 mod tests {
     use super::*;
     use crate::inference::test_support::{assert_uniform, standard_normal};
+    use faer::sparse::{SparseColMat, Triplet};
     use ndarray::{array, concatenate};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
@@ -630,7 +754,7 @@ mod tests {
     ) -> Option<NullModel> {
         let ones = Array1::<f64>::ones(y.len());
         let score = y - &design.dot(&ridge_fit(design, y, ridge));
-        NullModel::at_fit(design.clone(), ones.clone(), ones, score, dispersion)
+        NullModel::at_fit(DesignRows::Dense(design.clone()), ones.clone(), ones, score, dispersion)
     }
 
     /// With a design that holds the truth the p-values are uniform however hard the ridge
@@ -751,7 +875,7 @@ mod tests {
         let score = &e * &root;
         let residual = |variance: &Array1<f64>| {
             let whitened = whiten(design.clone(), &curvature).expect("a design of full rank");
-            unpenalized_residual(&whitened, &curvature, variance, &score)
+            unpenalized_residual(&Span::Whitened(whitened), &curvature, variance, &score)
         };
         let Some(Reference::Estimated { sum, df }) = residual(&variance) else {
             panic!("the residual exists");
@@ -767,6 +891,53 @@ mod tests {
         assert!(gaussian(&columns(3, &[|_| 1.0, |x| x, |x| x * x]), &y, 1.0, None).is_none());
         let model = gaussian(&columns(3, &[|_| 1.0, |x| x]), &y, 1.0, None).expect("one row left");
         assert_eq!(model.test(columns(3, &[|x| x * x])), Err(Refusal::NoTest));
+    }
+
+    /// A slope and thirty curves of their own that represent it too, so that the Gram matrix is
+    /// singular: a design with few nonzeros gives the same test as the same design stored densely,
+    /// with equal weights, with different ones, and for a known scale.
+    #[test]
+    fn a_sparse_design_gives_the_test_of_the_dense_one() {
+        let (n, curves) = (1200, 30);
+        let mut rng = StdRng::seed_from_u64(0x4655);
+        let x = |row: usize| grid(row, n);
+        let design = Array2::from_shape_fn((n, 1 + 3 * curves), |(row, column)| {
+            match column.checked_sub(1) {
+                None => x(row),
+                Some(own) if own / 3 == row % curves => x(row).powi((own % 3) as i32),
+                Some(_) => 0.0,
+            }
+        });
+        let stored = DesignMatrix::from(design.clone());
+        let rows: Vec<usize> = (0..n).collect();
+        assert!(matches!(DesignRows::of(&stored, &rows), Some(DesignRows::Dense(_))));
+        let entries: Vec<_> = design
+            .indexed_iter()
+            .filter(|&(_, &value)| value != 0.0)
+            .map(|((row, col), &val)| Triplet::new(row, col, val))
+            .collect();
+        let sparse = SparseColMat::try_new_from_triplets(n, design.ncols(), &entries)
+            .expect("entries inside the matrix");
+        let sparse = DesignMatrix::from(sparse);
+        let finer = columns(n, &[|x| (4.0 * x).sin(), |x| (9.0 * x).cos(), |x| x]);
+        let y = noisy(n, |x| 1.0 + x + 0.2 * (4.0 * x).sin(), 0.5, &mut rng);
+        let score = &y - &design.dot(&ridge_fit(&design, &y, 3.0));
+        let ones = Array1::<f64>::ones(n);
+        let uneven = Array1::from_shape_fn(n, |row| if row == 7 { 0.0 } else { 0.8 + x(row).powi(2) });
+        for (curvature, dispersion) in [(&ones, None), (&uneven, None), (&uneven, Some(0.25))] {
+            let test = |design: &DesignMatrix| {
+                let design = DesignRows::of(design, &rows).expect("finite rows");
+                let sparse = matches!(design, DesignRows::Sparse(_));
+                let model = NullModel::at_fit(design, curvature.clone(), ones.clone(), score.clone(), dispersion);
+                (sparse, model.expect("a residual").test(finer.clone()).expect("new directions"))
+            };
+            let ((false, dense), (true, sparse)) = (test(&stored), test(&sparse)) else {
+                panic!("each design keeps its storage");
+            };
+            assert_eq!((dense.rank, sparse.rank), (2, 2));
+            let gap = sparse.statistic / dense.statistic - 1.0;
+            assert!(gap.abs() < 1e-8, "{sparse:?} against {dense:?}");
+        }
     }
 
     /// Units do not decide the rank of a design: a raw covariate of size 1e9 beside an
