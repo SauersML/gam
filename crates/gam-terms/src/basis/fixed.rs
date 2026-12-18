@@ -126,21 +126,6 @@ impl FixedBasis {
         }
     }
 
-    /// Whether the design has a derivative at every point. A straight piece ends in a kink, and a
-    /// kernel can have a cone point or a pole at its center.
-    pub fn is_differentiable(&self) -> bool {
-        match self {
-            Self::BSpline { degree, .. } | Self::ClosedBSpline { degree, .. } => *degree > 1,
-            Self::CubicRegression(_) => true,
-            Self::Tensor(margins) => margins.iter().all(Self::is_differentiable),
-            Self::Duchon(basis) => basis.is_differentiable(),
-            Self::Matern { nu, .. } => !matches!(nu, MaternNu::Half),
-            Self::Sphere { spec, .. } => {
-                spec.method == SphereMethod::Harmonic || spec.penalty_order > 1
-            }
-        }
-    }
-
     /// The matrix `S` for which `βᵀSβ` is the roughness of the function with the coefficients `β`.
     pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
         match self {
