@@ -1,66 +1,50 @@
-// #2458 — the constant-curvature ψ profile's exact derivative jet.
-// #2747 — ψ is TWO coordinates, not one.
+// The exact derivative jet of the constant-curvature smooth's profiled criterion (#2458, #2747).
 
-/// Value, exact gradient AND exact Hessian of the λ-profiled Gaussian REML
-/// negative log evidence in the constant-curvature smooth's TWO outer
-/// coordinates `ψ = (κ, η)`, `η = ln ℓ`.
+/// Value, exact gradient and exact Hessian of the λ-profiled Gaussian REML negative log evidence in
+/// the two outer coordinates of the constant-curvature smooth, `ψ = (κ, η)` with `η = ln ℓ`.
 ///
 /// # Why two coordinates (#2747)
 ///
-/// `exp(−d_κ/ℓ)` has a curvature and a range in one exponent, and they are
-/// strongly confounded: to first order `d_κ = d_0·(1 + κ·a(x,y))`, so the MEAN
-/// of `a` acts exactly like a rescaling of `ℓ`. Optimizing κ at a PINNED `ℓ`
-/// therefore does not estimate curvature — κ absorbs the range error, which is
-/// monotone in one direction, and `V_p(κ)` rails. Measured: with `ℓ` pinned the
-/// criterion recovers a planted κ⋆ only when the truth's own radial length
-/// scale is the heuristic's; at half or twice it rails, inverts the sign, or
-/// invents an interior `κ̂ = ∓0.94` from flat data.
+/// Curvature and range share the exponent of `exp(−d_κ/ℓ)` and are strongly confounded: to first
+/// order `d_κ = d_0·(1 + κ·a(x,y))`, so the mean of `a` acts like a rescaling of `ℓ`. With `ℓ`
+/// pinned, κ absorbs the range error, which is monotone in one direction, and `V_p(κ)` rails. A
+/// planted κ⋆ is then recovered only if the truth's radial length scale is the pinned one. At half or
+/// twice that scale the criterion rails, inverts the sign or finds an interior `κ̂` in flat data.
 ///
-/// # Why exact second derivatives (#2458)
+/// # Why second derivatives (#2458)
 ///
-/// The outer stationarity certificate accepts a point when no computation could
-/// distinguish it from a stationary one — `|Pg| ≤ √(2·h·τ)`, with `h` the
-/// curvature along the projected gradient and `τ` the criterion's own forward
-/// resolution. Every route that cannot supply `h` was instead held to a raw
-/// gradient band with no derivation, which is how one subsystem ended up with
-/// stationarity bounds spanning five orders **tiered by which derivative
-/// machinery each route happens to implement**. This function supplies `h`, so
-/// that route stops being judged by its implementation.
+/// The outer stationarity certificate accepts a point that no computation could tell from a
+/// stationary one: `|Pg| ≤ √(2·h·τ)`, with `h` the curvature along the projected gradient and `τ` the
+/// criterion's own forward resolution. The Hessian supplies `h`.
 ///
 /// # The expression
 ///
-/// Write `F(ψ, ρ)` for the REML score at FIXED `ρ = log λ`, with the design
-/// `X(ψ)` and penalty `S(ψ)`; the profile is `V(ψ) = F(ψ, ρ̂(ψ))`. The envelope
-/// theorem gives `∇V = F_ψ`, but it does NOT carry to second order —
-/// differentiating again picks up the ρ̂ response:
+/// Let `F(ψ, ρ)` be the REML score at fixed `ρ = log λ`, with design `X(ψ)` and penalty `S(ψ)`. The
+/// profile is `V(ψ) = F(ψ, ρ̂(ψ))`. By the envelope theorem `∇V = F_ψ`; the second derivative also
+/// contains the response of ρ̂, the Schur complement of the λ block:
 ///
 /// ```text
 ///   ∇²V = F_ψψ − F_ψρ F_ψρᵀ / F_ρρ
 /// ```
 ///
-/// the Schur complement of the λ block. `F_ρρ` is already computed by the
-/// forward fit (`reml_hess_rho`); `F_ψψ` and `F_ψρ` are computed here.
+/// The forward fit supplies `F_ρρ` (`reml_hess_rho`); `F_ψψ` and `F_ψρ` are computed here.
 ///
 /// # The chart
 ///
-/// The score is fully explicit, so no second-order adjoint of the REML solver is
-/// needed — only exact matrix calculus in the reduced `p×p` chart, where `p` is
-/// the coefficient count (a handful of centers), not `n`:
+/// The score is explicit, so exact matrix calculus in the reduced `p×p` chart is enough, where `p` is
+/// the number of coefficients (a handful of centers):
 ///
 /// ```text
 ///   A = XᵀX      b = Xᵀy      H = A + λS      β = H⁻¹b
-///   dp = yᵀy − bᵀβ            (the PENALIZED deviance: RSS + λβᵀSβ)
+///   dp = yᵀy − bᵀβ            (the penalized deviance: RSS + λβᵀSβ)
 ///   F  = ½[log|H| − log|S|₊ − rank·ρ] + ½ν[1 + log(2π·dp/ν)]
 /// ```
 ///
-/// Every ψ-derivative below is the exact derivative of that expression, driven
-/// by the design/penalty jets in both coordinates. **No finite differences and
-/// no autodiff participate** (SPEC 1/2); the FD gates that validate this live
-/// in tests.
+/// Every ψ-derivative below is the exact derivative of that expression, driven by the jets of design
+/// and penalty in both coordinates.
 ///
-/// The recomputed value is checked against the forward fit's own `reml_score`
-/// before any derivative is returned: a chart that does not reproduce the
-/// shipped objective cannot be differentiating it.
+/// The recomputed value is checked against the forward fit's `reml_score` before any derivative is
+/// returned: a chart that does not reproduce the shipped objective cannot be differentiating it.
 #[derive(Clone, Debug)]
 struct ProfiledRemlPsiJet {
     /// `V(ψ)` — the λ-profiled REML negative log evidence.
@@ -77,20 +61,14 @@ impl ProfiledRemlPsiJet {
         (self.value, self.gradient[0], self.hessian[0][0])
     }
 
-    /// The η-PROFILED κ jet: `V_p(κ) = min_η V(κ, η)`, read off the jet at an
-    /// interior η̂.
+    /// The η-profiled κ jet: `V_p(κ) = min_η V(κ, η)`, read off the jet at an interior η̂.
     ///
-    /// The envelope theorem `V_p′ = V_κ` holds only where `V_η = 0` exactly, and
-    /// the inner solve does not stop there: its certificate bounds the Newton
-    /// decrement `V_η²/V_ηη` by the criterion's statistical resolution `1/(2n)`,
-    /// which leaves the minimizer `δ = −V_η/V_ηη` away. `V_κ` at η̂ then misses
-    /// `V_p′` by `V_κη·δ` — FIRST order in the residual, and not small where κ
-    /// and η are coupled: measured `V_η = −9.0e-3`, `V_ηη = 8.96`,
-    /// `V_κη = 14.9` gives a slope error of `1.5e-2` on `V_p′ = −131`, with a
-    /// decrement of `9e-6` the certificate rightly accepts (gam#3426).
+    /// The envelope theorem `V_p′ = V_κ` needs `V_η = 0` exactly. The inner solve stops earlier: its
+    /// certificate bounds the Newton decrement `V_η²/V_ηη` by the criterion's statistical resolution
+    /// `1/(2n)`, which leaves the minimizer `δ = −V_η/V_ηη` away. `V_κ` at η̂ then misses `V_p′` by
+    /// `V_κη·δ`, first order in the residual and not small where κ and η are coupled (gam#3426).
     ///
-    /// So the profile is taken at the Newton minimizer of the jet's own
-    /// quadratic in η, `η̂ + δ`, rather than at η̂:
+    /// So the profile is taken at `η̂ + δ`, the Newton minimizer of the jet's own quadratic in η:
     ///
     /// ```text
     /// V_p  = V − ½·V_η²/V_ηη          (error O(δ³))
@@ -98,17 +76,14 @@ impl ProfiledRemlPsiJet {
     /// V_p″ = V_κκ − V_κη²/V_ηη         (error O(δ), the Schur complement)
     /// ```
     ///
-    /// Each line is the exact κ-derivative of the one above up to the order it
-    /// carries, so the triple is the jet of one function wherever the inner
-    /// solve stopped inside its band — and at `V_η = 0` it is the plain envelope
-    /// and Schur reduction, the same one this file applies to the ρ̂ response.
+    /// Each line is the exact κ-derivative of the one above up to the order it carries, so the triple
+    /// is the jet of one function wherever the inner solve stopped inside its band.
     ///
-    /// `resolution` is the smallest `V_ηη` that the criterion resolves. A smaller
-    /// one, of either sign, is not told apart from it, so it is read as that one.
-    /// Where the criterion has no range, as with a smooth that the penalty has
-    /// switched off, `V_η` and `V_κη` are rounding and both corrections vanish.
-    /// Where κ and η are strongly coupled there, `V_κη² > V_κκ·resolution`, `V_p″`
-    /// comes out negative and the search over κ goes on.
+    /// `resolution` is the smallest `V_ηη` that the criterion resolves. A smaller one, of either sign,
+    /// is not told apart from it, so it is read as that one. Where the criterion has no range, as with
+    /// a smooth that the penalty has switched off, `V_η` and `V_κη` are rounding and both corrections
+    /// vanish. Where κ and η are strongly coupled there, `V_κη² > V_κκ·resolution`, `V_p″` comes out
+    /// negative and the search over κ goes on.
     fn eta_profiled_kappa_jet(&self, resolution: f64) -> (f64, f64, f64) {
         let v_ee = self.hessian[1][1].max(resolution);
         let v_e = self.gradient[1];
