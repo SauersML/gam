@@ -1258,7 +1258,18 @@ pub struct SurvivalPosteriorWorkspace {
     eta_exit: Array1<f64>,
     derivative: Array1<f64>,
     bands: PredictorBands,
-    exit_score: Array1<f64>,
+    /// The score of the events in the level of their predictors, the same at every `β`.
+    event_score: Array1<f64>,
+    exposure: f64,
+    exposure_gradient: Array1<f64>,
+}
+
+impl SurvivalPosteriorWorkspace {
+    /// The [exposure](WorkingModelSurvival::exposure) and its gradient where the posterior was
+    /// evaluated last.
+    pub fn exposure(&self) -> (f64, &Array1<f64>) {
+        (self.exposure, &self.exposure_gradient)
+    }
 }
 
 /// The accumulated rounding of each row's exit, entry and derivative predictor.
@@ -1890,7 +1901,7 @@ impl WorkingModelSurvival {
     }
 
     /// The weighted number of events.
-    pub(crate) fn weighted_events(&self) -> f64 {
+    pub fn weighted_events(&self) -> f64 {
         self.sampleweight
             .iter()
             .zip(self.event_target.iter())
@@ -2029,12 +2040,11 @@ impl WorkingModelSurvival {
                 continue;
             }
             events += w * f64::from(self.event_target[i]);
-            exposure += w * if self.entry_at_origin[i] {
-                (eta_exit[i] - reference).exp()
-            } else {
-                // `exp(exit) − exp(entry)`, without cancellation on a short row.
-                (eta_entry[i] - reference).exp() * (eta_exit[i] - eta_entry[i]).exp_m1()
-            };
+            // `exp(exit) − exp(entry)`, without cancellation on a short row. Neither factor exceeds
+            // one, however steep the predictor is.
+            let since_entry =
+                if self.entry_at_origin[i] { 1.0 } else { -(eta_entry[i] - eta_exit[i]).exp_m1() };
+            exposure += w * (eta_exit[i] - reference).exp() * since_entry;
         }
         let level = events.ln() - exposure.ln() - reference;
         level.is_finite().then_some(level)
@@ -2202,6 +2212,14 @@ impl WorkingModelSurvival {
     /// Buffers for [`Self::log_posterior_and_gradient`].
     pub fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
         let n = self.nrows();
+        let events = Array1::from_shape_fn(n, |i| {
+            self.sampleweight[i].max(0.0) * f64::from(self.event_target[i])
+        });
+        let mut event_score = Array1::zeros(self.coefficient_dim());
+        let (mut time, mut covariates) =
+            event_score.view_mut().split_at(Axis(0), self.design.time_exit.ncols());
+        time.assign(&self.design.time_exit.t().dot(&events));
+        covariates.assign(&self.design.covariates.t().dot(&events));
         SurvivalPosteriorWorkspace {
             rows: SurvivalWorkspace::new(n),
             covariate_predictor: Array1::zeros(n),
@@ -2209,8 +2227,45 @@ impl WorkingModelSurvival {
             eta_exit: Array1::zeros(n),
             derivative: Array1::zeros(n),
             bands: PredictorBands::new(n),
-            exit_score: Array1::zeros(n),
+            exposure: 0.0,
+            exposure_gradient: Array1::zeros(event_score.len()),
+            event_score,
         }
+    }
+
+    /// The predictors at entry and at exit and the time derivative of `beta`, row by row.
+    fn predict_into(&self, beta: ArrayView1<'_, f64>, workspace: &mut SurvivalPosteriorWorkspace) {
+        let SurvivalDesign { time_entry, time_exit, time_derivative, covariates } = &self.design;
+        let (time_beta, covariate_beta) = beta.split_at(Axis(0), time_exit.ncols());
+        fast_av_into(time_entry, &time_beta, &mut workspace.eta_entry);
+        fast_av_into(time_exit, &time_beta, &mut workspace.eta_exit);
+        fast_av_into(time_derivative, &time_beta, &mut workspace.derivative);
+        if covariates.ncols() > 0 {
+            fast_av_into(covariates, &covariate_beta, &mut workspace.covariate_predictor);
+            workspace.eta_entry += &workspace.covariate_predictor;
+            workspace.eta_exit += &workspace.covariate_predictor;
+        }
+        workspace.eta_entry += &self.offset_eta_entry;
+        workspace.eta_exit += &self.offset_eta_exit;
+        workspace.derivative += &self.offset_derivative_exit;
+    }
+
+    /// `G(β) = Σ w·(e^{η_exit} − e^{η_entry})`, the cumulative hazard the rows collect, which the
+    /// log likelihood subtracts.
+    pub fn exposure(
+        &self,
+        beta: ArrayView1<'_, f64>,
+        workspace: &mut SurvivalPosteriorWorkspace,
+    ) -> f64 {
+        self.predict_into(beta, workspace);
+        (0..self.nrows())
+            .filter(|&i| self.sampleweight[i] > 0.0)
+            .map(|i| {
+                let before =
+                    if self.entry_at_origin[i] { 0.0 } else { workspace.eta_entry[i].exp() };
+                self.sampleweight[i] * (workspace.eta_exit[i].exp() - before)
+            })
+            .sum()
     }
 
     /// `log π(β | λ, y)` up to its normalizing constant, the log likelihood less
@@ -2230,21 +2285,7 @@ impl WorkingModelSurvival {
         if beta.len() != p || gradient.len() != p {
             crate::bail_invalid_estim!("survival beta dimension mismatch");
         }
-        let SurvivalDesign { time_entry, time_exit, time_derivative, covariates } = &self.design;
-        let covariates = Some(&**covariates).filter(|design| design.ncols() > 0);
-        let p_time = time_exit.ncols();
-        let (time_beta, covariate_beta) = beta.view().split_at(Axis(0), p_time);
-        fast_av_into(time_entry, &time_beta, &mut workspace.eta_entry);
-        fast_av_into(time_exit, &time_beta, &mut workspace.eta_exit);
-        fast_av_into(time_derivative, &time_beta, &mut workspace.derivative);
-        if let Some(design) = covariates {
-            fast_av_into(design, &covariate_beta, &mut workspace.covariate_predictor);
-            workspace.eta_entry += &workspace.covariate_predictor;
-            workspace.eta_exit += &workspace.covariate_predictor;
-        }
-        workspace.eta_entry += &self.offset_eta_entry;
-        workspace.eta_exit += &self.offset_eta_exit;
-        workspace.derivative += &self.offset_derivative_exit;
+        self.predict_into(beta.view(), workspace);
         self.predictor_bands_into(beta, &mut workspace.bands);
         let (nll, _) = self.accumulate_rows(
             &workspace.eta_entry,
@@ -2254,23 +2295,31 @@ impl WorkingModelSurvival {
             &mut workspace.rows,
         )?;
 
-        // ∂ log L/∂η_exit = δw − w·e^{η_exit}, ∂ log L/∂η_entry = w·e^{η_entry},
-        // ∂ log L/∂s = δw/s.
-        let rows = &workspace.rows;
-        workspace.exit_score.assign(&rows.w_event);
-        workspace.exit_score -= &rows.w_hess_exit;
-        let mut time_score = fast_atv(time_exit, &workspace.exit_score);
-        time_score += &fast_atv(time_entry, &rows.w_hess_entry);
-        time_score += &fast_atv(time_derivative, &rows.w_event_inv_deriv);
-        gradient
-            .slice_mut(ndarray::s![..p_time])
-            .assign(&time_score);
-        if let Some(design) = covariates {
-            workspace.exit_score += &rows.w_hess_entry;
-            gradient
-                .slice_mut(ndarray::s![p_time..])
-                .assign(&fast_atv(design, &workspace.exit_score));
+        // `log L = Σ δw·(η_exit + ln s) − G`, with `∂G/∂η_exit = w·e^{η_exit}` and
+        // `∂G/∂η_entry = −w·e^{η_entry}`.
+        let SurvivalDesign { time_entry, time_exit, time_derivative, covariates } = &self.design;
+        let SurvivalPosteriorWorkspace {
+            rows,
+            covariate_predictor: collected,
+            event_score,
+            exposure,
+            exposure_gradient,
+            ..
+        } = workspace;
+        collected.assign(&rows.w_hess_exit);
+        *collected -= &rows.w_hess_entry;
+        *exposure = collected.sum();
+        let (mut time, mut levels) =
+            exposure_gradient.view_mut().split_at(Axis(0), time_exit.ncols());
+        time.assign(&fast_atv(time_exit, &rows.w_hess_exit));
+        time -= &fast_atv(time_entry, &rows.w_hess_entry);
+        if covariates.ncols() > 0 {
+            levels.assign(&fast_atv(covariates, collected));
         }
+        gradient.assign(event_score);
+        *gradient -= &*exposure_gradient;
+        let mut time = gradient.slice_mut(ndarray::s![..time_exit.ncols()]);
+        time += &fast_atv(time_derivative, &rows.w_event_inv_deriv);
         let (penalty_energy, penalty_gradient) = self.penalty_energy_and_gradient(beta);
         *gradient -= &penalty_gradient;
         Ok(-nll - penalty_energy)
@@ -4093,6 +4142,21 @@ mod tests {
                 state.gradient[2]
             );
         }
+    }
+
+    /// `exp` of the rise over each delayed-entry row overflows here.
+    #[test]
+    fn a_steep_baseline_has_a_stationary_level_4593() {
+        let model = log_time_block_model(
+            array![0.5, 0.0, 0.3, 0.9, 0.2],
+            array![1u8, 1u8, 0u8, 1u8, 1u8],
+            true,
+            0.0,
+        );
+        let mut steep = array![4000.0, 4000.0, 0.0, 0.0];
+        steep[2] = model.stationary_level(&steep).expect("level");
+        let state = model.update_state(&steep).expect("state");
+        assert!(state.gradient[2].abs() < 1e-9, "intercept gradient {:.3e}", state.gradient[2]);
     }
 
     #[test]

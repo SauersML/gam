@@ -1,97 +1,50 @@
-//! The invariant sorted-profile tie-break shared by both farthest-point center
-//! selectors (#2420).
+//! The last key by which both farthest-point selectors of centers choose among rows (#2420).
 //!
-//! Both [`select_thin_plate_knots`](super::duchon_thinplate::select_thin_plate_knots)
-//! and [`select_spherical_farthest_point_centers`](super::sphere_centers::select_spherical_farthest_point_centers)
-//! are greedy maximin recursions whose per-step key is a lexicographic composite:
-//! two `O(1)` scalars (a fill-distance extremum and a centrality key) refined, on
-//! an exact tie, by the *sorted pairwise profile* of a row — the multiset
-//! `{κ(i, l) : l = 1..n}` of that row's pairwise kernel against the whole
-//! support, in ascending total order.
+//! [`select_thin_plate_knots`](super::duchon_thinplate::select_thin_plate_knots) and
+//! [`select_spherical_farthest_point_centers`](super::sphere_centers::select_spherical_farthest_point_centers)
+//! take at each step the rows that are best by two numbers. Rows that tie on both are told apart by
+//! their *profile*: their pairwise values `κ(i, l)` against all rows `l`, sorted.
 //!
-//! The profile is the only key that is simultaneously
+//! It depends on the pairwise geometry alone, so a rigid motion of the data does not change it, as a
+//! kernel `k(r)` needs a set of knots that moves with the data. And being sorted, it does not see
+//! the order of the rows.
 //!
-//! * **isometry invariant** — it is a function of the unordered pairwise
-//!   geometry alone, so a rigid motion of the cloud leaves it fixed (a
-//!   rotation-invariant kernel `k(r)` demands a knot SET that rotates rigidly
-//!   with the data), and
-//! * **row-permutation invariant** — it is a sorted multiset, so it cannot see
-//!   the order the rows arrived in.
+//! It costs `O(n log n)`, so [`resolve_sorted_profile_tie`] builds it only where it can decide
+//! something: not for a lone row, and once for all rows at one place, which is what a rounded
+//! covariate gives at every step.
 //!
-//! It is also the only key that costs `O(n log n)`, so
-//! [`resolve_sorted_profile_tie`] builds it only where it can decide something.
-//! A lone row has already won every refinement of the keys it attains. Rows at
-//! the same place have the same profile, so a tie costs one profile per distinct
-//! place, and none at all when the tied rows all lie at one, which is what a
-//! rounded covariate produces at every step.
-//!
-//! Every row the resolver returns has a profile bit-identical to every other, so
-//! which one a caller treats as the representative cannot change any subsequent
-//! key comparison. A tie that survives this key is a genuine symmetry orbit:
-//! no row-permutation-equivariant rule can choose one member of it, so callers
-//! take the class atomically.
+//! Rows that tie here as well have profiles of the same bits, so each can stand for the others in
+//! every later comparison. They are images of each other under a symmetry of the data. No rule that
+//! ignores the order of the rows can choose one of them, so the callers take them all.
 
 use rayon::prelude::*;
 use std::cmp::Ordering;
 
-/// One row's sorted pairwise profile, with the thread pool spent on the row axis.
-///
-/// `total_cmp` is a total order and the elements are plain values, so an
-/// unstable parallel sort produces the identical sequence a sequential `sort_by`
-/// would; only the order of equal-comparing bit patterns could differ, and equal
-/// bit patterns are indistinguishable to every consumer.
-fn sorted_profile_row_parallel<K>(n: usize, anchor: usize, pair_key: &K) -> Vec<f64>
+/// The pairwise values of row `anchor`, sorted. What an unstable sort by `total_cmp` exchanges has
+/// the same bits, so the order of the work does not show.
+fn sorted_profile<K>(n: usize, anchor: usize, pair_key: &K) -> Vec<f64>
 where
     K: Fn(usize, usize) -> f64 + Sync,
 {
-    let mut profile: Vec<f64> = (0..n)
-        .into_par_iter()
-        .map(|row| pair_key(anchor, row))
-        .collect();
+    let mut profile: Vec<f64> =
+        (0..n).into_par_iter().map(|row| pair_key(anchor, row)).collect();
     profile.par_sort_unstable_by(f64::total_cmp);
     profile
 }
 
-/// [`sorted_profile_row_parallel`] with the pool spent on the CANDIDATES
-/// instead of on one profile's rows. Bit-identical to the parallel form: the
-/// mapped sequence is index-ordered either way, and sorting `f64` by `total_cmp`
-/// can only permute identical bit patterns.
-fn sorted_profile_serial<K>(n: usize, anchor: usize, pair_key: &K) -> Vec<f64>
-where
-    K: Fn(usize, usize) -> f64 + Sync,
-{
-    let mut profile: Vec<f64> = (0..n).map(|row| pair_key(anchor, row)).collect();
-    profile.sort_unstable_by(f64::total_cmp);
-    profile
+/// The lexicographic order of two profiles. `Equal` if the unordered geometry cannot tell the rows
+/// apart.
+fn sorted_profile_cmp(a: &[f64], b: &[f64]) -> Ordering {
+    let mut orders = a.iter().zip(b).map(|(x, y)| x.total_cmp(y));
+    orders.find(|order| order.is_ne()).unwrap_or(Ordering::Equal)
 }
 
-/// Lexicographic order on two sorted profiles. `Equal` means the unordered
-/// geometry cannot distinguish the two rows: choosing one by row index would
-/// violate permutation invariance, so the selector must treat their whole class
-/// atomically.
-pub(crate) fn sorted_profile_cmp(a: &[f64], b: &[f64]) -> Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let ordering = x.total_cmp(y);
-        if !ordering.is_eq() {
-            return ordering;
-        }
-    }
-    Ordering::Equal
-}
-
-/// Reduce a candidate list that is already tied on every `O(1)` invariant key to
-/// the sub-list attaining the lexicographically LEAST sorted pairwise profile,
-/// in ascending row order.
+/// The rows of `tied` with the least profile, in ascending order.
 ///
-/// `n` is the support size (the profile's length) and `pair_key(anchor, row)` the
-/// isometry-invariant pairwise scalar whose multiset over `row` forms the profile
-/// — a dot product on the sphere, a squared distance in the plane. `place_cmp`
-/// orders rows by their coordinates: rows it calls equal must have the same
-/// `pair_key` against every row.
-///
-/// `on_profile_builds` observes the number of `O(n log n)` profiles this
-/// actually constructs, so that tests can state the cost in operation counts
-/// rather than in wall-clock noise.
+/// `n` is the number of all rows and `pair_key(anchor, row)` the pairwise value: a dot product on
+/// the sphere, a squared distance in the plane. `place_cmp` orders rows by their coordinates; rows
+/// it calls equal must have the same `pair_key` against every row. `on_profile_builds` is told how
+/// many profiles were built, so that tests can count the work and not the time.
 pub(crate) fn resolve_sorted_profile_tie<P, K, F>(
     n: usize,
     tied: &[usize],
@@ -111,19 +64,11 @@ where
         return tied.to_vec();
     }
     on_profile_builds(places.len());
-    // Spend the pool on whichever axis actually has work: across places while
-    // there are enough of them to fill the pool, otherwise across each profile's
-    // rows. Both forms produce bit-identical profiles, so this is a scheduling
-    // choice only.
-    let threads = rayon::current_num_threads();
     let mut least: Vec<f64> = Vec::new();
     let mut winners: Vec<&[usize]> = Vec::new();
-    for batch in places.chunks(threads) {
-        let profiles: Vec<Vec<f64>> = if batch.len() == threads {
-            batch.par_iter().map(|place| sorted_profile_serial(n, place[0], &pair_key)).collect()
-        } else {
-            batch.iter().map(|place| sorted_profile_row_parallel(n, place[0], &pair_key)).collect()
-        };
+    for batch in places.chunks(rayon::current_num_threads()) {
+        let profiles: Vec<Vec<f64>> =
+            batch.par_iter().map(|place| sorted_profile(n, place[0], &pair_key)).collect();
         for (&place, profile) in batch.iter().zip(profiles) {
             let ordering = if winners.is_empty() {
                 Ordering::Less
@@ -170,7 +115,7 @@ mod tests {
             let dy = points[i][1] - points[j][1];
             dx * dx + dy * dy
         };
-        let profile = |i: usize| sorted_profile_serial(n, i, &pair_key);
+        let profile = |i: usize| sorted_profile(n, i, &pair_key);
         // Row 7 lies where row 4 does.
         let place = |i: usize| if i == 7 { 4 } else { i };
 

@@ -1,6 +1,6 @@
 use super::*;
 
-use gam_linalg::faer_ndarray::FaerSvd;
+use gam_linalg::faer_ndarray::{FaerQr, FaerSvd};
 
 /// Clamped B-spline knots over [`seed_knot_range`].
 pub fn initializewiggle_knots_from_seed(
@@ -459,10 +459,6 @@ fn bspline_identifiability_transform(
     })
 }
 
-pub(crate) fn symmetrize_penalty(penalty: &Array2<f64>) -> Array2<f64> {
-    gam_linalg::matrix::symmetrize(penalty)
-}
-
 /// How far below 0 an eigenvalue of a penalty may lie, relative to the largest one, and still be
 /// rounding ([`spectral_noise_tolerance`]).
 pub(crate) const SPECTRAL_NOISE_RELATIVE_TOLERANCE: f64 = 1e-10;
@@ -543,7 +539,7 @@ pub fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
 pub(crate) fn spectral_summary(
     penalty: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>), BasisError> {
-    let sym = symmetrize_penalty(penalty);
+    let sym = symmetrize(penalty);
     let n = sym.nrows();
     let sets = coupled_coefficients(&sym);
     if sets.len() == 1 && n > 1 {
@@ -574,6 +570,21 @@ pub(crate) fn spectral_summary(
     Ok((sym, evals, evecs))
 }
 
+/// The eigenvalues of [`spectral_summary`] alone, for a matrix that is symmetric already.
+fn penalty_eigenvalues(sym: &Array2<f64>) -> Result<Array1<f64>, BasisError> {
+    let mut evals = Vec::with_capacity(sym.nrows());
+    for members in coupled_coefficients(sym) {
+        if let [only] = members[..] {
+            evals.push(sym[[only, only]]);
+        } else {
+            let block = sym.select(Axis(0), &members).select(Axis(1), &members);
+            evals.extend(block.eigenvalues(Side::Lower).map_err(BasisError::LinalgError)?);
+        }
+    }
+    evals.sort_by(f64::total_cmp);
+    Ok(evals.into())
+}
+
 /// Refuse a penalty with an eigenvalue below zero by more than rounding
 /// ([`spectral_noise_tolerance`]). As a free direction or a penalized one it would be another
 /// penalty (#1425).
@@ -588,7 +599,7 @@ pub(crate) fn validate_psd_penalty(
     if penalty.is_empty() {
         return Ok(());
     }
-    let (_, evals, _) = spectral_summary(penalty)?;
+    let evals = penalty_eigenvalues(&symmetrize(penalty))?;
     let min_eigenvalue = evals.iter().copied().fold(f64::INFINITY, f64::min);
     let tolerance = spectral_noise_tolerance(&evals);
     if min_eigenvalue < -tolerance {
@@ -602,30 +613,35 @@ pub(crate) fn validate_psd_penalty(
     Ok(())
 }
 
-/// The spectrum of a penalty, with the numbers of its directions that it charges, leaves free and
-/// gives a negative curvature.
+/// How many directions a penalty with these eigenvalues charges, leaves free and gives a negative
+/// curvature.
 ///
 /// An eigenvalue above [`spectral_tolerance`] is charged, and one below minus
 /// [`spectral_noise_tolerance`] is negative; between them the direction is free. A direction of
 /// negative curvature is none of the other two: it has no real root, and it is not free (#1425).
+fn split_spectrum(eigenvalues: &Array1<f64>) -> (usize, usize, usize) {
+    let rank_tol = spectral_tolerance(eigenvalues);
+    let noise_tol = spectral_noise_tolerance(eigenvalues);
+    let rank = eigenvalues.iter().filter(|&&value| value > rank_tol).count();
+    let negative_dim = eigenvalues.iter().filter(|&&value| value < -noise_tol).count();
+    (rank, eigenvalues.len() - rank - negative_dim, negative_dim)
+}
+
+/// The spectrum of a penalty, with the counts of [`split_spectrum`].
 pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBlock, BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("penalty matrix must be square when analyzing penalty");
     }
     let (sym_penalty, eigenvalues, eigenvectors) = spectral_summary(penalty)?;
-    let rank_tol = spectral_tolerance(&eigenvalues);
-    let noise_tol = spectral_noise_tolerance(&eigenvalues);
-    let rank = eigenvalues.iter().filter(|&&value| value > rank_tol).count();
-    let negative_dim = eigenvalues.iter().filter(|&&value| value < -noise_tol).count();
-    let nullity = eigenvalues.len() - rank - negative_dim;
+    let (rank, nullity, negative_dim) = split_spectrum(&eigenvalues);
     Ok(CanonicalPenaltyBlock {
+        rank_tol: spectral_tolerance(&eigenvalues),
         sym_penalty,
         eigenvalues,
         eigenvectors,
         rank,
         nullity,
         negative_dim,
-        rank_tol,
     })
 }
 
@@ -647,17 +663,17 @@ pub fn filter_penalty_candidates(
         } = candidate;
         let structural_null_frame = matrix.structural_null_frame().cloned();
         let energy_factor = matrix.factor().clone();
-        let analysis = analyze_penalty_block(&matrix)?;
+        let sym_penalty = symmetrize(&matrix);
+        let (charged, free, negative) = split_spectrum(&penalty_eigenvalues(&sym_penalty)?);
         // A declared null space as wide as the chart means that the penalty is zero on every
         // function there. The roughness of a cyclic smooth on three coefficients is one:
         // `{1, sin, cos}` are all of them. Its spectrum has nothing but alias energy, for which the
         // null space is declared (#2445). It is dropped like a zero.
         let declared_whole_chart = structural_null_frame.as_ref().is_some_and(|frame| {
-            frame.nrows() == analysis.sym_penalty.nrows()
-                && frame.ncols() >= analysis.sym_penalty.nrows()
+            frame.nrows() == sym_penalty.nrows() && frame.ncols() >= sym_penalty.nrows()
         });
-        let dropped_reason = if analysis.rank == 0 {
-            Some(if analysis.negative_dim == 0 {
+        let dropped_reason = if charged == 0 {
+            Some(if negative == 0 {
                 PenaltyDropReason::ZeroMatrix
             } else {
                 PenaltyDropReason::NumericalRankZero
@@ -683,18 +699,18 @@ pub fn filter_penalty_candidates(
         } else {
             // A declared null space overrides the spectrum of a matrix that the same builder has
             // conditioned (gam#1561). The Duchon penalty has a ridge of `√ε` on its slopes, far
-            // above the band of `analysis.nullity`. Counted as charged they would enter `log|S|₊`.
+            // above the band of `free`. Counted as charged they would enter `log|S|₊`.
             //
             // A declaration only takes directions away. Where the spectrum has more free ones than
             // declared, it stands: a penalty can lose rank to the data as well.
             let declared_null_dim = structural_null_frame
                 .as_ref()
-                .filter(|frame| frame.nrows() == analysis.sym_penalty.nrows())
-                .map_or(analysis.nullity, |frame| frame.ncols());
-            // The whole chart is not declared free here, so `removed < analysis.rank`.
-            let removed = declared_null_dim.saturating_sub(analysis.nullity);
-            let rank = analysis.rank - removed;
-            let nullity = analysis.nullity + removed;
+                .filter(|frame| frame.nrows() == sym_penalty.nrows())
+                .map_or(free, |frame| frame.ncols());
+            // The whole chart is not declared free here, so `removed < charged`.
+            let removed = declared_null_dim.saturating_sub(free);
+            let rank = charged - removed;
+            let nullity = free + removed;
             log::trace!(
                 "Retained penalty block source={:?} original_index={} rank={} \
                  nullity={} declared={}",
@@ -705,7 +721,7 @@ pub fn filter_penalty_candidates(
                 declared_null_dim,
             );
             active.push(ActivePenalty {
-                matrix: analysis.sym_penalty,
+                matrix: sym_penalty,
                 nullity,
                 info: ActivePenaltyInfo {
                     source,
@@ -956,7 +972,7 @@ fn generalized_nullspace_basis(
         return Ok(None);
     }
 
-    let metric_sym = symmetrize_penalty(metric);
+    let metric_sym = symmetrize(metric);
     let factor = gam_linalg::faer_ndarray::FaerCholesky::cholesky(&metric_sym, Side::Lower)
         .map_err(|error| {
             BasisError::InvalidInput(format!(
@@ -964,12 +980,12 @@ fn generalized_nullspace_basis(
             ))
         })?;
     let lower = factor.lower_triangular();
-    let penalty_sym = symmetrize_penalty(penalty);
+    let penalty_sym = symmetrize(penalty);
     let left =
         gam_linalg::triangular::forward_substitution_lower_matrix(lower.view(), penalty_sym.view());
     let whitened =
         gam_linalg::triangular::forward_substitution_lower_matrix(lower.view(), left.t());
-    let whitened = symmetrize_penalty(&whitened);
+    let whitened = symmetrize(&whitened);
     let (evals, evecs) = FaerEigh::eigh(&whitened, Side::Lower).map_err(BasisError::LinalgError)?;
     let tol = generalized_spectral_tolerance(&evals, &whitened);
     let mut zero_idx = Vec::new();
@@ -1053,7 +1069,7 @@ pub(crate) fn null_function_mass_components(
     let Some(frame) = generalized_nullspace_basis(penalty, gram, context)? else {
         return Ok(Vec::new());
     };
-    let gram_sym = symmetrize_penalty(gram);
+    let gram_sym = symmetrize(gram);
     if frame.ncols() == 1 {
         return Ok(vec![gram_sym.dot(&frame).reversed_axes()]);
     }
@@ -1067,7 +1083,7 @@ pub(crate) fn null_function_mass_components(
             gram.ncols()
         );
     }
-    let restricted = symmetrize_penalty(&frame.t().dot(&symmetrize_penalty(&slope).dot(&frame)));
+    let restricted = symmetrize(&frame.t().dot(&symmetrize(&slope).dot(&frame)));
     let (evals, evecs) =
         FaerEigh::eigh(&restricted, Side::Lower).map_err(BasisError::LinalgError)?;
     let tol = generalized_spectral_tolerance(&evals, &restricted);
@@ -1173,8 +1189,8 @@ pub(crate) fn constructive_nullspace_basis(
     if quadratic.factor().nrows() == 0 {
         return Ok(Some(Array2::eye(coefficient_dim)));
     }
-    let sym = symmetrize_penalty(quadratic.dense());
-    let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
+    let sym = symmetrize(quadratic.dense());
+    let evals = sym.eigenvalues(Side::Lower).map_err(BasisError::LinalgError)?;
     let singular_cutoff = spectral_tolerance(&evals).sqrt();
     let factor_transpose = quadratic.factor().t().to_owned();
     let (null, rank) = rrqr_nullspace_basis_with_cutoff(&factor_transpose, singular_cutoff)
@@ -1233,6 +1249,20 @@ pub fn function_space_nullspace_shrinkage(
     };
     let gz = gram.dot(&z);
     Ok(Some(fast_abt(&gz, &gz)))
+}
+
+/// The ridge of [`function_space_nullspace_shrinkage`] on free functions that are known, from the
+/// values `D` of the basis at some places, which stand for the integral.
+///
+/// It is `‖QᵀDβ‖²` for an orthonormal basis `Q` of the values of the free functions, the part of a
+/// function that they hold. `free` has them as columns of coefficients.
+pub(crate) fn ridge_on_values(
+    values: &Array2<f64>,
+    free: &Array2<f64>,
+    context: &str,
+) -> Result<ConstructiveQuadratic, BasisError> {
+    let (held, _) = fast_ab(values, free).qr().map_err(BasisError::LinalgError)?;
+    ConstructiveQuadratic::from_energy_factor(fast_atb(&held, values), context)
 }
 
 /// The free directions of `primary` as orthonormal columns, `None` where there are none.

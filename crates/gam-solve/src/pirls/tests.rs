@@ -981,7 +981,7 @@ fn a_cold_start_is_the_constant_mean() {
     let (y, phi) = (array![0.6_f64, 1.4, 0.9, 2.2], 0.7);
     let config = config(
         canonical(ResponseFamily::InverseGaussian, &standard(StandardLink::InverseSquared))
-            .with_dispersion_phi_frozen_for_search(phi),
+            .with_scale_held(phi),
         100,
     );
     let offset = Array1::zeros(4);

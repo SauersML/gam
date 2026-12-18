@@ -1120,43 +1120,39 @@ fn spectral_pseudo_inverse(values: &Array1<f64>, vectors: &Array2<f64>, cut: f64
     out
 }
 
-/// Why a rail-face limit is or is not available.
+/// What a closed form says about a face of the box of smoothing parameters.
 ///
-/// This is deliberately not an `Option`. There is more than one closed form for
-/// the criterion (the profiled-Gaussian one here; a LAML one for families whose
-/// working weights move with `β̂`), and a bare `None` would collapse two
-/// statements that call for opposite responses: *"this criterion is outside the
-/// closed form you asked"* — where a DIFFERENT form may still apply — and
-/// *"the closed form applies but this face is unusable"*, which is a statement
-/// about the face itself and which no other form will rescue.
+/// Not an `Option`, because its two declines call for opposite responses. There is more than one
+/// closed form (profiled Gaussian; LAML, where the working weights move with `β̂`), so outside one of
+/// them another may still apply, while a face that is unusable is so in every form.
 #[derive(Clone, Debug)]
-pub enum RailFaceLimitOutcome {
-    /// The limit was formed.
-    Available(Box<RailFaceLimit>),
-    /// The criterion is outside the closed form that was asked for. Says
-    /// nothing about the face; another closed form may still apply.
+pub enum FaceOutcome<T> {
+    /// The criterion's behaviour at the face was formed.
+    Available(Box<T>),
+    /// The criterion is outside the closed form that was asked for. Says nothing about the face.
     OutsideClosedForm {
         /// Which clause of the form's scope failed.
         reason: String,
     },
-    /// The closed form applies, but the face cannot be used: it releases no
-    /// direction, the limit model is not identified, or a rank bookkeeping
-    /// check did not hold. No other closed form changes this.
+    /// The closed form applies, but the face cannot be used: it releases no direction, is not
+    /// covered, its model is not identified or fits exactly, or a check of the ranks did not hold.
     FaceUnavailable {
         /// The measured evidence behind the refusal.
         reason: String,
     },
 }
 
-impl RailFaceLimitOutcome {
-    /// The limit, when one was formed.
-    pub fn available(self) -> Option<RailFaceLimit> {
+/// The limit at `λ → ∞` along a face.
+pub type RailFaceLimitOutcome = FaceOutcome<RailFaceLimit>;
+
+impl<T> FaceOutcome<T> {
+    /// What was formed, if anything was.
+    pub fn available(self) -> Option<T> {
         match self {
-            Self::Available(limit) => Some(*limit),
+            Self::Available(formed) => Some(*formed),
             _ => None,
         }
     }
-
 }
 
 /// The per-face penalty geometry shared by every closed form: the face's

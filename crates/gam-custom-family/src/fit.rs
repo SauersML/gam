@@ -1,7 +1,5 @@
-//! The public fit entry points (`fit_custom_family`,
-//! `fit_custom_family_with_rho_prior`, fixed-lambda variants), result assembly +
-//! output-channel wiring, the raw-coordinate lift, and the effective-df-floor
-//! rho-bound machinery.
+//! The way into a fit: with strengths the search selects, with given ones, or from a mode that is
+//! solved already.
 
 use super::*;
 use std::borrow::Cow;
@@ -361,8 +359,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 .unwrap_or_else(|| rho0.to_vec());
             return Err(CustomFamilyError::OuterSmoothingFailed {
                 reason: format!(
-                    "outer smoothing optimization failed certified-fit validation after exhausting strategy fallbacks: \
-                     {e}; last_evaluated_rho={last_evaluated_rho:?}; no fit was assembled.\
+                    "outer smoothing optimization failed certified-fit validation: {e}; \
+                     last_evaluated_rho={last_evaluated_rho:?}; no fit was assembled.\
                      {last_error_detail}"
                 ),
                 last_refusal: outer_state

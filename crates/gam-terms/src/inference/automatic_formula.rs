@@ -1,33 +1,23 @@
-//! The automatic formula: expansion of the `.` term against a data schema.
+//! The automatic formula: what the `.` in `y ~ .` stands for.
 //!
-//! `y ~ .` means "every column the fit does not otherwise read". This module is
-//! the one place that decides which term each such column becomes; the CLI, the
-//! Python wrapper (including `GAMRegressor().fit(X, y)` with no formula) and the
-//! Rust fit entry points all call [`expand_automatic_formula`], so one table
-//! always yields one formula.
+//! It is every column that the fit does not read otherwise. The command line, the Python package
+//! (also `GAMRegressor().fit(X, y)`, which has no formula) and the entry points in Rust all call
+//! [`expand_automatic_formula`], so one table always gives one formula.
 //!
-//! Every term the expansion emits is penalized with a penalty whose null space
-//! is itself penalized, so REML can shrink any of them to exactly zero: a column
-//! carrying no signal ends with effective degrees of freedom near 0 instead of
-//! the fit spending one unpenalized degree of freedom on it.
+//! Every term it makes has a penalty whose null space is penalized too. So REML can shrink a column
+//! without a signal to zero, and does not spend a degree of freedom on it.
 //!
-//! The per-column rule reads only the column's schema kind and its number of
-//! distinct values, and every cut is an identifiability boundary:
+//! What a column becomes depends on its kind and its number of distinct values, by what these can
+//! identify:
 //!
-//! * one distinct value — the column equals a multiple of the intercept, so no
-//!   term on it is identifiable. It is dropped with a note (see
-//!   [`AutomaticColumnTerm::Constant`] for why this is a note, not an error);
-//! * categorical (string, pandas category) — `factor(col)`, a ridge-penalized
-//!   level effect estimated by REML. When every level occurs exactly once the
-//!   level effects are aliased one-for-one with the observations, so the column
-//!   is an identifier, not a factor, and is dropped with a note;
-//! * numeric with two distinct values (0/1 indicators, booleans) — a bare linear
-//!   term `col`. Two support points identify an intercept and a slope and
-//!   nothing more, so a smooth has no curvature direction to estimate;
-//! * numeric with three or more distinct values — `s(col)`. The second-order
-//!   difference penalty leaves a two-dimensional null space (constant, linear);
-//!   the constant is absorbed by the intercept, so a curvature direction is
-//!   identifiable exactly when a third support point exists.
+//! * one value: the column is a multiple of the intercept, and is dropped with a note (see
+//!   [`AutomaticColumnTerm::Constant`] for why it is no error);
+//! * a category: `factor(col)`, penalized effects of the levels. If every level occurs once, each
+//!   effect belongs to one observation. Then the column is an identifier, and is dropped with a note;
+//! * a number with two values: the linear term `col`. Two points give an intercept and a slope, and
+//!   no curvature;
+//! * a number with three or more: `s(col)`. Its penalty of second order leaves the constants, which
+//!   the intercept has, and the lines, so a third point is what identifies a curvature.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -37,9 +27,8 @@ use super::formula_dsl::{
     AUTOMATIC_REST_TERM, FormulaDslError, FormulaDslParse, column_reference, parse_formula_dsl,
 };
 
-/// Distinct values at which a numeric column identifies a curvature direction
-/// beyond the intercept and slope: the dimension of the second-order
-/// difference penalty's null space (constant + linear) plus one.
+/// From this many distinct values on, a number identifies a curvature beside the intercept and the
+/// slope, which the penalty of second order leaves free.
 const SMOOTH_MIN_DISTINCT_VALUES: usize = 3;
 
 /// A formula whose `.` term has been replaced by the terms the data schema
@@ -59,11 +48,9 @@ pub enum AutomaticColumnTerm {
     Linear,
     /// `factor(col)`: a categorical column.
     Factor,
-    /// Dropped: a single distinct value. The column is exactly aliased with
-    /// the intercept, so dropping it leaves the model unchanged; refusing
-    /// would instead fail `fit(X, y)` on any table that holds a column which
-    /// happens to be constant in this sample (a filtered subset, a one-site
-    /// study), which is the wrong default for an automatic formula.
+    /// Dropped: one distinct value, so the intercept already represents the column and the model is
+    /// the same without it. An error would fail `fit(X, y)` for every table with a column that is
+    /// constant in this sample, as in a filtered subset or a study of one site.
     Constant,
     /// Dropped: a categorical column whose every level occurs exactly once.
     Identifier,

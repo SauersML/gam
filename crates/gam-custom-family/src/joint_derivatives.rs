@@ -1,7 +1,5 @@
-//! Joint second-derivative correction, the `HessianDerivativeProvider`
-//! implementations (borrowed / owned / Jeffreys-aware), scaled hyper-
-//! operators, and the ext-coord bundle, split out of `outer_objective.rs`
-//! by concern (#1145). Re-exported via `custom_family`.
+//! The derivatives of the joint Hessian that the outer criterion reads: along the coefficients'
+//! response to a strength, and along the hyperparameters.
 
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::second_formed_and_applied;

@@ -1,44 +1,23 @@
-//! Isotropic input-scale estimation for Euclidean spatial smooths.
+//! The scale by which a smooth of Euclidean coordinates divides them.
 
 use crate::{IsotropicScale, basis::BasisError};
 use gam_math::roundoff::CompensatedSum;
 use ndarray::ArrayView2;
 
-/// Compute an **isotropic** input scale for spatial inputs — a single spread
-/// value applied to every covariate axis.
+/// One spread for all axes, `σ = √(Σ_a Var(x_a) / d) = √(tr Σ / d)`.
 ///
-/// Standardizing to unit spread makes the Matérn/Duchon/thin-plate kernel — and
-/// the `ψ = log κ = −log ℓ` REML length-scale optimizer that refines it —
-/// operate in scale-free coordinates, so the fit is invariant to a covariate
-/// rescale `x → a·x + b`. This matters in **one dimension too** (issue #1215): a
-/// 1-D `s(x, bs="tps")` whose kernel ran in raw covariate units seeded and bounded
-/// its `ψ`-optimizer off the raw magnitude, landing in a scale-dependent basin (a
-/// clean bimodal step across `|a| ⋛ 1`). Standardizing removes that magnitude
-/// from the optimizer's view, so the selected `ψ̂` (hence the fitted curve) is
-/// scale-invariant. The frozen scale is replayed at predict, so original-unit
-/// queries map onto the same standardized geometry.
+/// Divided by it, the kernel and the search for its length scale `ψ = −log ℓ` do not see the units
+/// of the covariates. In raw units the search had its start and its bounds from their size, in one
+/// dimension too, and the curve of `s(x, bs="tps")` jumped where the factor in `x → a·x` passed 1
+/// (#1215). A saved model keeps the scale, so that a prediction has the same geometry.
 ///
-/// The scale is the ROOT-MEAN-SQUARE of the per-axis standard deviations,
-/// `σ_iso = √( (1/d)·Σ_a Var(x_a) ) = √(tr(Σ)/d)`, applied identically to every
-/// axis. Because `tr(Σ)` is
-/// invariant under an orthogonal (rotation/reflection) map of the covariates and
-/// dividing every axis by the SAME scalar is a uniform scaling that commutes with
-/// that map, the standardized geometry is a rigid rotation of the un-rotated one.
-/// That is what an ISOTROPIC kernel — whose `r^{2m−d}`(log r) form depends only on
-/// the Euclidean distance and whose polynomial null space `{1, x, …}` maps onto
-/// itself under any orthogonal map — requires to stay exactly rotation-invariant
-/// (gam#1818). Per-AXIS standardization (dividing `x_a` by its own `σ_a`) is the
-/// diagonal of `Σ`, which is NOT orthogonally invariant, so it anisotropically
-/// shears the cloud and breaks the isotropic kernel's rotation invariance; it also
-/// contradicts the isotropic kernel's own contract of equal treatment of every
-/// direction. Genuine per-axis relevance is instead the job of the anisotropic
-/// length-scale / ARD machinery (`scale_dims`), not this preconditioner. For
-/// `d = 1` the RMS reduces to the single axis's `σ`, preserving the #1215 behavior
-/// exactly.
+/// `tr Σ` is the same after a rotation of the covariates, and dividing every axis by one number
+/// commutes with that. So the smooth stays as rotation-invariant as its kernel, a function of the
+/// distance, and its polynomials (#1818). To divide each axis by its own `σ_a` would shear the
+/// cloud. That axes differ in relevance is the business of `scale_dims`.
 ///
-/// A scale cannot be inferred from an empty, singleton, non-finite, or
-/// zero-spread cloud. Those are invalid geometries, not an identity-scale
-/// fallback.
+/// Fewer than two rows, a value that is not finite, and rows without any spread are errors, and not
+/// a scale of 1.
 pub fn estimate_isotropic_scale(x: ArrayView2<'_, f64>) -> Result<IsotropicScale, BasisError> {
     let d = x.ncols();
     if d == 0 {
@@ -52,12 +31,9 @@ pub fn estimate_isotropic_scale(x: ArrayView2<'_, f64>) -> Result<IsotropicScale
         ));
     }
 
-    // Center before scaling. Scaling absolute coordinates first loses the
-    // low-order bits that contain the spread when a tight cloud is translated
-    // far from the origin. Referencing the first row is translation-invariant
-    // and avoids the cancellation in a conventional `E[x^2] - E[x]^2`
-    // variance. A single scale shared by every axis also preserves the exact
-    // isotropic coordinate contract while keeping every Welford update bounded.
+    // The first row is subtracted before anything is scaled: the spread of a tight cloud far from
+    // the origin is in the low bits, which scaling first would lose, as `E[x²] − E[x]²` would. Then
+    // one number for all axes keeps every step of Welford's recurrence bounded.
     let reference = x.row(0).to_vec();
     let mut max_abs_difference = 0.0_f64;
     let mut max_abs_coordinate = 0.0_f64;
@@ -73,9 +49,7 @@ pub fn estimate_isotropic_scale(x: ArrayView2<'_, f64>) -> Result<IsotropicScale
         if difference.is_finite() {
             max_abs_difference = max_abs_difference.max(difference.abs());
         } else {
-            // Finite operands can produce a non-finite subtraction only when
-            // their mathematical separation exceeds f64::MAX. In that case,
-            // divide the operands before subtracting below.
+            // The two are further apart than f64::MAX, and are divided before the subtraction below.
             difference_overflowed = true;
         }
     }

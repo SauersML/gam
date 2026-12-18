@@ -202,7 +202,7 @@ mod end_to_end_1604_tests {
                 "d=1 hybrid Duchon power={power} produced no penalty"
             );
             for (k, penalty) in result.active_penalties.iter().enumerate() {
-                let sym = symmetrize_penalty(&penalty.matrix);
+                let sym = symmetrize(&penalty.matrix);
                 let (evals, _) =
                     FaerEigh::eigh(&sym, faer::Side::Lower).expect("symmetric eigendecomposition");
                 let lam_min = evals.iter().copied().fold(f64::INFINITY, f64::min);

@@ -294,7 +294,7 @@ impl<'a> RemlState<'a> {
                 theta,
                 theta_fixed: false,
             } => self
-                .frozen_negbin_theta
+                .frozen_scale
                 .store(theta.to_bits(), Ordering::Relaxed),
             _ => return,
         }
@@ -599,97 +599,24 @@ impl<'a> RemlState<'a> {
         })
     }
 
-    /// Pin every λ-search-frozen likelihood nuisance (NB θ, Tweedie φ, Gamma
-    /// shape, Beta precision, GLM dispersion) that the outer loop has already
-    /// captured into `likelihood`, so each inner solve of the λ search, and
-    /// every quantity read off the search's likelihood, sees the same
-    /// stationary criterion `F(ρ) = REML(ρ, ψ_frozen)`.
-    pub(crate) fn apply_lambda_search_freezes(
+    /// Put the scale the search holds, if it has one yet, into `likelihood`, so that each inner
+    /// solve of the λ search, and every quantity read off its likelihood, sees the one criterion
+    /// `F(ρ) = REML(ρ, scale)`. See `GlmLikelihoodSpec::with_scale_held`.
+    pub(crate) fn hold_search_scale(
         &self,
         likelihood: &mut GlmLikelihoodSpec,
     ) -> Result<(), EstimationError> {
-        let resolved_likelihood_scale = likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // The criterion is a function of (ρ, θ), so an inner solve holds θ where the
-        // search put it (#1082).
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_negbin_theta.load(Ordering::Relaxed),
-            "frozen negative-binomial theta",
-            |likelihood, value| likelihood.with_negbin_theta_frozen_for_search(value),
-        )?;
-        // Tweedie φ (#1477). Its LAML `−ℓ(β̂)` omits the normalizer that depends on φ, so with φ
-        // measured again at each ρ the criterion would reward a larger dispersion and send a
-        // null-space λ to its bound. The final reported fit measures φ again.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::Tweedie {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_tweedie_phi.load(Ordering::Relaxed),
-            "frozen Tweedie dispersion",
-            |likelihood, value| likelihood.with_tweedie_phi_frozen_for_search(value),
-        )?;
-        // Gamma shape `k` (#1074). It scales the curvature `H = k·XᵀX + λS` and the data fit
-        // `−ℓ = k·½D` (the saturated normalizer is dropped, #359). Taken from each trial's
-        // warm-start η it would jump with ρ, and the gradient holds it fixed. The final reported
-        // fit measures `k` again.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::Gamma {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_gamma_shape.load(Ordering::Relaxed),
-            "frozen Gamma shape",
-            |likelihood, value| likelihood.with_gamma_shape_frozen_for_search(value),
-        )?;
-        // Beta precision φ (#2369). It doesn't factor out of the mean score
-        // `∂ℓ/∂β = φ·Σ xᵢ(y*ᵢ − μ*ᵢ)`, so a φ that follows η moves β̂(ρ), the data fit and the
-        // determinant, while the gradient holds it fixed. The final reported fit measures φ again.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_beta_phi.load(Ordering::Relaxed),
-            "frozen Beta precision",
-            |likelihood, value| likelihood.with_beta_phi_frozen_for_search(value),
-        )?;
-        // Gaussian (non-identity link) / inverse Gaussian dispersion φ: the
-        // same λ-search freeze as the Tweedie φ.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::Dispersion {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_dispersion_phi.load(Ordering::Relaxed),
-            "frozen dispersion",
-            |likelihood, value| likelihood.with_dispersion_phi_frozen_for_search(value),
-        )?;
+        let invalid = |error: gam_problem::InvalidLikelihoodScale| {
+            EstimationError::InvalidInput(error.to_string())
+        };
+        let estimated = likelihood.estimated_scale().map_err(invalid)?.is_some();
+        let bits = self.frozen_scale.load(Ordering::Relaxed);
+        if !estimated || bits == 0 {
+            return Ok(());
+        }
+        // Checked again with its new value, which must be finite and positive.
+        *likelihood = likelihood.clone().with_scale_held(f64::from_bits(bits));
+        likelihood.resolved_scale().map_err(invalid)?;
         Ok(())
     }
 
@@ -825,11 +752,7 @@ impl<'a> RemlState<'a> {
             warm_start_enabled: AtomicBool::new(true),
             last_inner_iters: Arc::new(AtomicUsize::new(0)),
             last_inner_converged: Arc::new(AtomicBool::new(false)),
-            frozen_negbin_theta: Arc::new(AtomicU64::new(0)),
-            frozen_tweedie_phi: Arc::new(AtomicU64::new(0)),
-            frozen_gamma_shape: Arc::new(AtomicU64::new(0)),
-            frozen_beta_phi: Arc::new(AtomicU64::new(0)),
-            frozen_dispersion_phi: Arc::new(AtomicU64::new(0)),
+            frozen_scale: Arc::new(AtomicU64::new(0)),
             gaussian_fixed_cache: RwLock::new(None),
             gaussian_cost_only_frozen_rows: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
@@ -1531,7 +1454,6 @@ impl<'a> RemlState<'a> {
     /// The inner problem an evaluation at ρ solves and prices, besides ρ itself
     /// (#4595); see [`InnerProblemIdentity`].
     pub(crate) fn inner_problem_identity(&self) -> InnerProblemIdentity {
-        let bits = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
         // Each lock is taken and released on its own, never two at once.
         let decision = *self
             .block_correction_decision
@@ -1548,13 +1470,7 @@ impl<'a> RemlState<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .map(f64::to_bits);
         InnerProblemIdentity {
-            frozen_scales: [
-                bits(&self.frozen_negbin_theta),
-                bits(&self.frozen_tweedie_phi),
-                bits(&self.frozen_gamma_shape),
-                bits(&self.frozen_beta_phi),
-                bits(&self.frozen_dispersion_phi),
-            ],
+            frozen_scale: self.frozen_scale.load(Ordering::Relaxed),
             mixture_link: self.runtime_mixture_link_state.clone(),
             beta_logistic: self.runtime_beta_logistic_state,
             student_t: match self.config.likelihood.student_t_parameters() {
@@ -2104,7 +2020,7 @@ impl<'a> RemlState<'a> {
                 .convergence_tolerance
                 .min(self.config.reml_convergence_tolerance / INNER_KKT_REML_DIVISOR);
             pirls_config.link_kind = self.runtime_inverse_link();
-            self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
+            self.hold_search_scale(&mut pirls_config.likelihood)?;
             // Gaussian + Identity outer REML reuses a precomputed XᵀWX and
             // XᵀW(y − offset) across every inner solve; for other families /
             // links this returns None and the inner solver falls back to the
@@ -2188,181 +2104,39 @@ impl<'a> RemlState<'a> {
 
         let (pirls_result, _) = pirls_result?; // Propagate error if it occurred
         let pirls_result = Arc::new(pirls_result);
-        let resolved_likelihood_scale = pirls_result
+        // The search holds the scale of its first converged solve. In an ordinary fit that solve is
+        // the anchor at ρ = 0, before any warm start
+        // (`freeze_lambda_search_nuisance_at_canonical_anchor`), so the scale depends on data and
+        // model alone (#2363).
+        let estimated = pirls_result
             .likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // A search over ρ alone takes θ from its first converged solve (#1082).
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_negbin_theta.load(Ordering::Relaxed) == 0
+            .estimated_scale()
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+            .is_some();
+        if estimated
+            && self.frozen_scale.load(Ordering::Relaxed) == 0
             && matches!(
                 pirls_result.status,
                 pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
             )
         {
-            // At the converged predictor (#2361, #2363). Taken from the start's it would make the
-            // criterion depend on whether that start was warm. Profiled once and held for the whole
-            // search.
-            let theta = pirls::estimate_negbin_theta_from_eta(
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-            )?;
-            if !(theta.is_finite() && theta > 0.0) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "converged-η negative-binomial freeze produced an invalid θ: {theta:?}"
-                )));
-            }
-            self.frozen_negbin_theta
-                .store(theta.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] negative-binomial λ-search θ frozen at {theta:.6e} (#1082/#2363, \
-                 measured at the converged η); outer REML criterion now stationary in ρ"
-            );
-        }
-        // φ of the first converged solve, held for the rest of the search (#1477). In an ordinary
-        // fit that solve is the anchor at ρ = 0, before any warm start
-        // (`freeze_lambda_search_nuisance_at_canonical_anchor`), so φ depends on data and model
-        // alone (#2363).
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_tweedie_phi.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            // At the converged predictor, as above (#2361, #2363).
-            let p = match reml_spec(&self.config.likelihood).response {
-                ResponseFamily::Tweedie { p } => p,
-                other => {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "tweedie λ-search freeze reached with non-Tweedie response {other:?}"
-                    )));
-                }
-            };
-            // The frozen λ-search scale is the plug-in (edf-free) estimate:
-            // charging the edf of the first solve's λ would tie the frozen
-            // scale to one trial ρ. The reported fit re-estimates it on the
-            // residual degrees of freedom n₊ − edf at the converged λ (#4075).
-            let phi = pirls::estimate_tweedie_phi_from_eta(
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-                p,
-                0.0,
-            )?;
-            self.frozen_tweedie_phi
-                .store(phi.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] tweedie λ-search φ frozen at {phi:.6e} (#1477/#2363, \
-                 measured at the converged η); outer LAML criterion now stationary in ρ"
-            );
-        }
-        // The shape `k = 1/φ` of the first converged solve, held for the rest of the search
-        // (#1074). It scales both the curvature `H = k·XᵀX + λS` and the data fit `k·½D`; moving
-        // with every trial it drove λ to the oversmoothed corner. The first solve is the anchor, as
-        // above.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_gamma_shape.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            // At the converged predictor. The value left on `likelihood` is from the start's: on a
-            // cold start its spread is not yet fitted, which made the shape too small by more than
-            // a factor of 2 (#2361). As for φ it is a plug-in, without the effective degrees of
-            // freedom.
-            let shape = pirls::estimate_gamma_shape_from_eta(
-                &pirls_result.likelihood.spec.link,
+            // At the converged predictor. The value left on `likelihood` is from the start's,
+            // before the mean is fitted: the residuals still hold the spread of `y`, and a Gamma
+            // shape came out too small by more than a factor of 2 (#2361). No degrees of freedom are
+            // charged: those of the first solve's λ would tie the scale to one trial ρ. The
+            // reported fit estimates it again on `n₊ − edf` at the converged λ (#4075).
+            let scale = pirls::estimate_scale_from_eta(
+                &pirls_result.likelihood,
                 self.y,
                 &pirls_result.final_eta.to_owned(),
                 self.weights,
                 0.0,
             )?;
-            self.frozen_gamma_shape
-                .store(shape.to_bits(), Ordering::Relaxed);
+            self.frozen_scale.store(scale.to_bits(), Ordering::Relaxed);
             log::debug!(
-                "[OUTER] gamma λ-search shape frozen at {shape:.6e} (#1074/#2361, \
-                 measured at the converged η); outer REML criterion now stationary in ρ"
-            );
-        }
-        // The precision φ, once and at the converged predictor, for the same reasons (#2363,
-        // #2369): before convergence the residuals hold the spread of `y` itself, and φ comes out
-        // far too small.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_beta_phi.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            let phi = pirls::estimate_beta_phi_from_eta(
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-            )?;
-            if !(phi.is_finite() && phi > 0.0) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "converged-η Beta precision freeze produced an invalid φ: {phi:?}"
-                )));
-            }
-            self.frozen_beta_phi.store(phi.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] beta λ-search precision frozen at {phi:.6e} (#2369, \
-                 measured at the converged η); outer REML criterion now stationary in ρ"
-            );
-        }
-        // Capture the Gaussian (non-identity link) / inverse Gaussian dispersion
-        // MLE at the first converged solve's η and hold it for the rest of the
-        // search, exactly as the Tweedie φ above.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_dispersion_phi.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            let spec = reml_spec(&self.config.likelihood);
-            // Plug-in (edf-free) frozen value, as for the Tweedie φ above.
-            let phi = pirls::estimate_dispersion_phi_from_eta(
-                &spec.response,
-                &spec.link,
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-                0.0,
-            )?;
-            self.frozen_dispersion_phi
-                .store(phi.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] dispersion λ-search φ frozen at {phi:.6e} (measured at the \
-                 converged η); outer REML criterion now stationary in ρ"
+                "[OUTER] the {} scale is held at {scale:.6e}, measured at the converged η, for the \
+                 whole λ search",
+                pirls_result.likelihood.spec.response.name(),
             );
         }
         // Check the status returned by the P-IRLS routine.
@@ -2446,7 +2220,7 @@ mod stateless_pirls_tests {
         ) -> Result<Arc<PirlsResult>, EstimationError> {
             let mut pirls_config = self.config.as_pirls_config();
             pirls_config.link_kind = self.runtime_inverse_link();
-            self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
+            self.hold_search_scale(&mut pirls_config.likelihood)?;
 
             // The products belong to the surface and not to the search, so reading them here
             // changes nothing.
@@ -2532,29 +2306,6 @@ mod stateless_pirls_tests {
 /// Set an estimated nuisance (θ, φ, shape, precision) to the value frozen for the search, and
 /// resolve the scale again, so that an invalid one fails here. Both entrances of the inner solve
 /// use this.
-fn apply_frozen_search_scale(
-    likelihood: &mut GlmLikelihoodSpec,
-    estimated: bool,
-    frozen_bits: u64,
-    label: &str,
-    freeze: impl FnOnce(GlmLikelihoodSpec, f64) -> GlmLikelihoodSpec,
-) -> Result<(), EstimationError> {
-    if !estimated || frozen_bits == 0 {
-        return Ok(());
-    }
-    let value = f64::from_bits(frozen_bits);
-    if !(value.is_finite() && value > 0.0) {
-        return Err(EstimationError::InvalidInput(format!(
-            "{label} is invalid: {value:?}"
-        )));
-    }
-    *likelihood = freeze(likelihood.clone(), value);
-    likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests_single_fidelity_inner_solve_3536 {
     use super::super::super::RemlConfig;

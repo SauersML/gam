@@ -181,6 +181,9 @@ pub enum BSplineKnotPlacement {
     /// bulk coarse. An interval that holds one value is never split, because a knot there separates
     /// nothing. `K` can reach `u − degree − 1` for `u` distinct values: `K + 1` intervals always
     /// leave one that holds two.
+    ///
+    /// A thin tail gets its knots last. A smooth that bends there changes to [`Self::Uniform`] when
+    /// it grows, if fewer even knots do.
     Fullest,
 }
 
@@ -1256,6 +1259,9 @@ impl ConstructiveQuadratic {
         gauge: &gam_problem::Gauge,
         context: &str,
     ) -> Result<Self, BasisError> {
+        if gauge.is_identity() {
+            return Ok(self.clone());
+        }
         let mut out =
             Self::from_energy_factor(gauge.restrict_quadratic_factor(&self.factor), context)?;
         if let Some(frame) = self.structural_null_frame.as_ref() {
@@ -1267,6 +1273,32 @@ impl ConstructiveQuadratic {
             // functions are measured, which is always safe.
         }
         Ok(out)
+    }
+
+    /// The penalty as an exactly diagonal one, if it is diagonal up to rounding.
+    ///
+    /// Where a chart follows a penalty's axes, the product `A·T` still rounds each column at the
+    /// length of the longest one, and `AᵀA` has entries of that size beside its diagonal. Without
+    /// them it is the penalty of a factor that differs from `A·T` by no more than its rounding.
+    pub(crate) fn on_axes(self) -> Self {
+        let p = self.matrix.nrows();
+        let lengths = self.matrix.diag().mapv(f64::sqrt);
+        let rounding = gam_linalg::roundoff::accumulation_growth(3 * p)
+            * lengths.iter().copied().fold(0.0_f64, f64::max);
+        let beside = |((row, column), &value): ((usize, usize), &f64)| {
+            row != column && value.abs() > rounding * (lengths[row] + lengths[column])
+        };
+        if self.matrix.indexed_iter().any(beside) {
+            return self;
+        }
+        let kept: Vec<usize> = (0..p).filter(|&column| lengths[column] > rounding).collect();
+        let mut factor = Array2::<f64>::zeros((kept.len(), p));
+        let mut matrix = Array2::<f64>::zeros((p, p));
+        for (row, &column) in kept.iter().enumerate() {
+            factor[[row, column]] = lengths[column];
+            matrix[[column, column]] = self.matrix[[column, column]];
+        }
+        Self { factor, matrix, structural_null_frame: self.structural_null_frame }
     }
 
     pub fn scaled(&self, scale: f64, context: &str) -> Result<Self, BasisError> {
