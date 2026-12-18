@@ -1,11 +1,8 @@
-"""gam#3016: ``Model.latent_conditional_residual`` returns the declared conditional law's
-standardized residual ``zeta = (z - m(a)) / sqrt(v(a))`` for new rows.
+"""``Model.latent_conditional_residual``: a score without what the covariates say about it (#3016).
 
-The fixture is a location-scale score on a raw scale, ``x, zeta ~ N(0, 1)`` independent and
-``z = 3 + 2 * (0.6 * x + 0.8 * zeta)``, so the raw score moves with the context and the
-residual does not. The held-out checks are calibrated: under the fitted law the standardized
-correlation and mean of the residual are asymptotically N(0, 1), and a bound of 6 has a
-two-sided false-alarm probability below 2e-9.
+``z = 3 + 2 (0.6 x + 0.8 zeta)`` moves with ``x``, and ``zeta`` does not. On new rows the mean of
+the residual and its correlation with ``x``, each over its standard error, are asymptotically
+standard normal, so a bound of 6 is passed by chance less than twice in 1e9.
 """
 
 from __future__ import annotations

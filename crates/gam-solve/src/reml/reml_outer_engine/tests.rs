@@ -193,7 +193,7 @@ fn pseudo_logdet_cross_differentiates_the_kept_spectrum_logdet_2952() {
     let g = array![[-0.1, 0.6, 0.2], [0.6, 0.3, -0.5], [0.2, -0.5, 0.4]];
     let kept_slope = |s: f64| {
         let operator = DenseSpectralOperator::from_symmetric(&(&m0 + &(&e * s))).unwrap();
-        let spectrum = operator.raw_spectrum();
+        let spectrum = &operator.raw_eigenvalues;
         let kept: Vec<usize> = (0..3).filter(|&j| spectrum[j] > 0.0).collect();
         assert_eq!(kept.len(), 2);
         let along = |j: usize| {

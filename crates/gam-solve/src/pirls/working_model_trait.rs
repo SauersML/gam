@@ -237,11 +237,3 @@ impl PirlsAcceptedStateCacheKey {
         }
     }
 }
-
-pub(crate) struct WorkingDerivativeBuffersMut<'a> {
-    pub(crate) c: &'a mut Array1<f64>,
-    pub(crate) d: &'a mut Array1<f64>,
-    pub(crate) dmu_deta: &'a mut Array1<f64>,
-    pub(crate) d2mu_deta2: &'a mut Array1<f64>,
-    pub(crate) d3mu_deta3: &'a mut Array1<f64>,
-}

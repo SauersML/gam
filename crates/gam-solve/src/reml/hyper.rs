@@ -3,14 +3,11 @@ use super::reml_outer_engine::DesignDriftOperator;
 use gam_linalg::matrix::{DesignMatrix, SignedWeightsArc};
 use ndarray::Zip;
 
-#[inline]
 pub(crate) fn directional_curvature_weights(
     c_array: &Array1<f64>,
     eta_direction: &Array1<f64>,
 ) -> Array1<f64> {
-    let crate::pirls::DirectionalWorkingCurvature::Diagonal(weights) =
-        crate::pirls::directionalworking_curvature_from_c_array(c_array, eta_direction);
-    weights
+    c_array * eta_direction
 }
 
 // ─── Binomial auxiliary terms for link-parameter ext_coord construction ───
@@ -330,7 +327,7 @@ impl<'a> RemlState<'a> {
                 }
             };
             let mut result =
-                self.evaluate_unified_with_psi_ext(&rho, Some(theta), eval_mode, hyper_dirs)?;
+                self.evaluate_unified_with_psi_ext(&rho, theta, eval_mode, hyper_dirs)?;
             let cost = result.cost;
             let grad = result
                 .gradient_for_mode(eval_mode, theta.len())
@@ -615,7 +612,8 @@ impl<'a> RemlState<'a> {
                 let jets = links::beta_logistic_inverse_link_jetwith_param_partials(
                     eta[i], log_delta, epsilon,
                 );
-                let complement = links::beta_logistic_link_complement(eta[i], log_delta, epsilon);
+                let [_, complement] =
+                    links::beta_logistic_probabilities(eta[i], log_delta, epsilon);
                 BinomialLinkRow::at(
                     i,
                     y[i],

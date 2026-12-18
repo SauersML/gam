@@ -318,7 +318,7 @@ pub(crate) fn negbin_start_theta(
 mod tests {
     use super::*;
     use crate::mixture_link::{
-        beta_logistic_inverse_link_jetwith_param_partials, beta_logistic_link_complement,
+        beta_logistic_inverse_link_jetwith_param_partials, beta_logistic_probabilities,
     };
 
     /// The row of a beta-logistic link at `(ε, ln δ, η)`, and its log-likelihood.
@@ -327,7 +327,7 @@ mod tests {
         [epsilon, log_delta, eta]: [f64; 3],
     ) -> Result<(Option<BinomialLinkRow>, f64), EstimationError> {
         let jets = beta_logistic_inverse_link_jetwith_param_partials(eta, log_delta, epsilon);
-        let complement = beta_logistic_link_complement(eta, log_delta, epsilon);
+        let [_, complement] = beta_logistic_probabilities(eta, log_delta, epsilon);
         let part = |share: f64, p: f64| if share > 0.0 { share * p.ln() } else { 0.0 };
         let row = BinomialLinkRow::at(
             0,

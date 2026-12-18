@@ -12,9 +12,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-pytest.importorskip("gamfit._rust")
-
 import gamfit
+from gamfit.sklearn import GAMRegressor
 
 
 def _categorical_frame(n: int = 90) -> pd.DataFrame:
@@ -55,10 +54,21 @@ def test_categories_are_disjoint():
                 assert not issubclass(left, right), (left, right)
 
 
-@pytest.mark.parametrize("formula", ["y ~ s(grp)", "y ~ s(x) + s(grp)", "y ~ te(x, grp)", "y ~ linear(grp)"])
-def test_a_numeric_term_on_a_string_column_is_a_formula_error_naming_the_column(formula):
+@pytest.mark.parametrize(
+    "terms",
+    [
+        "s(grp)",
+        "s(x) + s(grp)",
+        "te(x, grp)",
+        "linear(grp)",
+        's(grp, bs="cyclic")',
+        "tps(x, grp)",
+        "matern(grp)",
+    ],
+)
+def test_a_numeric_term_on_a_string_column_is_a_formula_error_naming_the_column(terms):
     with pytest.raises(gamfit.errors.FormulaError) as caught:
-        gamfit.fit(_categorical_frame(), formula)
+        gamfit.fit(_categorical_frame(), f"y ~ {terms}")
     message = str(caught.value)
     assert "'grp'" in message
     assert "'north' at row 1" in message
@@ -86,10 +96,21 @@ def test_a_stray_string_in_a_numeric_object_column_is_reported_with_its_row():
     assert "meant to be numeric" in message
 
 
-@pytest.mark.parametrize("formula", ["y ~ s(x, by=grp)", "y ~ fs(x, grp)", 'y ~ s(grp, bs="re")', "y ~ factor(grp) + s(x)"])
-def test_the_terms_the_refusal_suggests_accept_the_same_column(formula):
-    model = gamfit.fit(_categorical_frame(), formula)
+@pytest.mark.parametrize(
+    "terms", ["s(x, by=grp)", "fs(x, grp)", 's(grp, bs="re")', "factor(grp) + s(x)"]
+)
+def test_the_terms_the_refusal_suggests_accept_the_same_column(terms):
+    model = gamfit.fit(_categorical_frame(), f"y ~ {terms}")
     assert np.all(np.isfinite(np.asarray(model.predict(_categorical_frame()), dtype=float)))
+
+
+# A mistyped option was once ignored.
+@pytest.mark.parametrize(
+    "term", ["factor(grp, foo=1)", "factor(grp, double_penalty=false)", "group(grp, k=4)"]
+)
+def test_the_terms_of_a_factor_take_no_options(term):
+    with pytest.raises(gamfit.errors.FormulaError, match="does not accept option"):
+        gamfit.fit(_categorical_frame(), f"y ~ {term}")
 
 
 def test_a_malformed_formula_is_a_formula_error():
@@ -164,9 +185,6 @@ def test_every_call_on_new_rows_reports_a_missing_column_as_a_schema_mismatch():
 
 
 def test_an_unfitted_estimator_raises_not_fitted_error():
-    pytest.importorskip("sklearn")
-    from gamfit.sklearn import GAMRegressor
-
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:
         estimator.predict(_categorical_frame()[["x"]])
@@ -201,6 +219,7 @@ def test_an_array_in_place_of_a_column_name_is_named(option):
         ("offset(x)", "option of the fit"),
         ("log(x)", "compute the column in the data"),
         ("-x", "`-x` is not a column name"),
+        ("C(grp)", r"`C\(\)` is not a term function.*factor\(grp\)"),
         ("s(x, bs=xx)", "'xx'; bs= takes ps, cr"),
     ],
 )

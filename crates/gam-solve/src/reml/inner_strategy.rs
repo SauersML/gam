@@ -21,8 +21,7 @@ impl<'a> RemlState<'a> {
         let lambdas =
             Array1::from_vec(gam_problem::checked_exp_log_strengths(rho.iter().copied())?);
         let p = self.p;
-        let has_dense_constraints =
-            self.linear_constraints.is_some() || self.coefficient_lower_bounds.is_some();
+        let has_dense_constraints = self.linear_constraints.is_some();
         let x_sparse = self.x.as_sparse();
         let nnz_x = x_sparse.map(|s| s.val().len());
         let dense_backend =
@@ -120,7 +119,6 @@ mod tests {
             &config,
             Some(vec![0]),
             None,
-            None,
         )
         .expect("REML state should build");
 
@@ -196,7 +194,6 @@ mod tests {
             p,
             &config,
             Some(vec![1, 1, 0]),
-            None,
             None,
         )
         .expect("REML state should build");

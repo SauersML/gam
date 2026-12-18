@@ -37,7 +37,6 @@ fn with_sparse_fixture(check: impl FnOnce(&mut RemlState<'_>, &Array1<f64>)) {
         &config,
         Some(vec![0]),
         None,
-        None,
     )
     .expect("state");
     check(&mut state, &y);
@@ -124,40 +123,26 @@ fn constraints_route_dense_and_sparse_builder_refuses() {
             sparse_decision.geometry,
             RemlGeometry::SparseExactSpd
         ));
-        for linear in [false, true] {
-            state.coefficient_lower_bounds = if linear {
-                None
-            } else {
-                Some(Array1::zeros(32))
-            };
-            state.linear_constraints = if linear {
-                Some(
-                    crate::pirls::LinearInequalityConstraints::new(
-                        Array2::eye(32),
-                        Array1::zeros(32),
-                    )
-                    .expect("constraints"),
-                )
-            } else {
-                None
-            };
-            let decision = state
-                .select_reml_geometry(&rho)
-                .expect("constrained routing");
-            assert!(matches!(decision.geometry, RemlGeometry::DenseSpectral));
-            assert_eq!(decision.reason, "constraints_present");
-            match state.prepare_sparse_eval_bundlewithkey(
-                &rho,
-                None,
-                BundleRows::Observed,
-                sparse_decision.clone(),
-            ) {
-                Err(EstimationError::InvalidInput(message)) => {
-                    assert!(message.contains("does not support coefficient constraints"))
-                }
-                Err(other) => panic!("unexpected constraint refusal: {other}"),
-                Ok(_) => panic!("sparse builder accepted unsupported constraint curvature"),
+        state.linear_constraints = Some(
+            crate::pirls::LinearInequalityConstraints::new(Array2::eye(32), Array1::zeros(32))
+                .expect("constraints"),
+        );
+        let decision = state
+            .select_reml_geometry(&rho)
+            .expect("constrained routing");
+        assert!(matches!(decision.geometry, RemlGeometry::DenseSpectral));
+        assert_eq!(decision.reason, "constraints_present");
+        match state.prepare_sparse_eval_bundlewithkey(
+            &rho,
+            None,
+            BundleRows::Observed,
+            sparse_decision.clone(),
+        ) {
+            Err(EstimationError::InvalidInput(message)) => {
+                assert!(message.contains("does not support coefficient constraints"))
             }
+            Err(other) => panic!("unexpected constraint refusal: {other}"),
+            Ok(_) => panic!("sparse builder accepted unsupported constraint curvature"),
         }
     });
 }

@@ -1,9 +1,8 @@
 use super::*;
 use crate::estimate::outer_eval_capture::{
-    InnerFactorCondition, InnerResidualCharge, InnerResidualSource, PenaltyEnergyAudit,
+    InnerFactorCondition, InnerResidualCharge, InnerResidualSource,
     certificate_parts_capture_enabled, record_certificate_inner_factor,
-    record_certificate_inner_residual, record_rho_penalty_energy, rho_outer_audit_enabled,
-    take_certificate_band_residual,
+    record_certificate_inner_residual, take_certificate_band_residual,
 };
 use std::borrow::Cow;
 
@@ -78,7 +77,6 @@ pub(crate) fn reml_laml_evaluate(
                 + firth.map_or(0.0, ExactJeffreysTerm::cost)
         }
     };
-    record_penalty_energy(solution, &lambdas);
     if let Some((prior, _, _)) = &prior_cost_gradient {
         cost += prior;
     }
@@ -254,21 +252,6 @@ fn priced_logdet_h(solution: &InnerSolution<'_>) -> f64 {
         + solution.hessian_logdet_correction
         + kernel.map_or(0.0, |kernel| kernel.logdet_correction)
         - solution.free_curvature.as_ref().map_or(0.0, |free| free.logdet())
-}
-
-/// Give an armed audit both spellings of `β̂ᵀSβ̂`: the inner solve's, which the value reads, and the
-/// sum over the penalties, which the gradient reads (#2454).
-fn record_penalty_energy(solution: &InnerSolution<'_>, lambdas: &[f64]) {
-    if !rho_outer_audit_enabled() {
-        return;
-    }
-    let penalties = lambdas.iter().zip(&solution.penalty_coords);
-    record_rho_penalty_energy(PenaltyEnergyAudit {
-        stable: solution.penalty_quadratic,
-        block_sum: penalties
-            .map(|(&lambda, coord)| lambda * coord.quadratic(&solution.beta, 1.0))
-            .sum(),
-    });
 }
 
 /// Refuse a mode that is at a fold, before anything is built on it (gam#2765, gam#979).
