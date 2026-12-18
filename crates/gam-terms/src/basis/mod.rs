@@ -88,7 +88,7 @@ pub use bspline_eval::*;
 pub(crate) use bspline_rows::{
     BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK, matrix_by_rows,
 };
-pub use center_selection::*;
+pub(crate) use center_selection::*;
 pub use cubic_regression::CubicRegressionBasis;
 pub(crate) use cubic_regression::{natural_cubic_chart, select_cr_knots};
 pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
