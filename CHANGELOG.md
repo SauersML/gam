@@ -223,6 +223,10 @@
   data get almost the same knots as before. A curve that bends in the thin tail as well would need very
   many of them, so a smooth that grows takes even knots where fewer of those do as well.
   `knot_placement=uniform` now keeps even knots at every size.
+- **So do those of `s(x, k=25)`.** A size you give had even knots, and on a skewed variable most of them
+  lay in its thin tail. They now start at quantiles, and the fit changes to as many even knots where the
+  data show that those are better, as for waves of one length that reach into the tail. The number is
+  always the one you gave. `knot_placement=uniform` or `quantile` settles it beforehand.
 
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.
