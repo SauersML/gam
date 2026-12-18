@@ -3,7 +3,7 @@ use crate::gamlss::likelihood_rows::{
     PointDerivatives, jeffreys_information_forms, jeffreys_information_hooks,
 };
 use gam_linalg::pairwise_reduce::pairwise_sum;
-use gam_problem::ConstraintSet;
+use gam_problem::{CoefficientCoordinate, ConstraintSet};
 use opt::{BacktrackConfig, backtracking_line_search, constants};
 use std::convert::Infallible;
 
@@ -708,6 +708,52 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             .time_linear_constraints
             .clone()
             .map(ConstraintSet::Dense))
+    }
+
+    fn joint_linear_constraints(
+        &self,
+        _: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        self.event_rate_bounds(specs)
+    }
+
+    fn joint_linear_constraints_psi_derivative(
+        &self,
+        _: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index: usize,
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        self.event_rate_bounds_along(specs, hyper_layout, psi_index)
+    }
+
+    fn joint_linear_constraints_psi_second_derivative(
+        &self,
+        _: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &CustomFamilyHyperLayout,
+        psi_index_i: usize,
+        psi_index_j: usize,
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        self.event_rate_bounds_along_both(specs, hyper_layout, [psi_index_i, psi_index_j])
+    }
+
+    /// The rows of the event rate read the time and the location coefficients as they are.
+    fn block_coefficient_coordinate(
+        &self,
+        block_states: &[ParameterBlockState],
+        block_index: usize,
+        block_spec: &ParameterBlockSpec,
+    ) -> CoefficientCoordinate {
+        let in_the_rate = [Self::BLOCK_TIME, Self::BLOCK_THRESHOLD].contains(&block_index);
+        if in_the_rate && self.event_rate_is_linear() {
+            return CoefficientCoordinate::Structural;
+        }
+        match self.block_linear_constraints(block_states, block_index, block_spec) {
+            Ok(None) => CoefficientCoordinate::Spanning,
+            Ok(Some(_)) | Err(_) => CoefficientCoordinate::Structural,
+        }
     }
 
     fn post_update_block_beta(

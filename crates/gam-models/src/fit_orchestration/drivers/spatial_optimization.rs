@@ -233,7 +233,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // construction rather than checked after the fact. The regression is still
     // a solver defect and must stay visible, so it is logged with both values
     // and the rejected checkpoint rather than silently absorbed.
-    let (theta_star, joint_final_value) = if joint_final_value > joint_seed_value {
+    let theta_star = if joint_final_value > joint_seed_value {
         log::debug!(
             "[spatial-kappa] the exact joint search terminated ABOVE its own seed \
              (seed={joint_seed_value:.12e}, final={joint_final_value:.12e}, \
@@ -245,9 +245,9 @@ fn try_exact_joint_spatial_length_scale_optimization(
             joint_final_value - joint_seed_value,
             theta_star.to_vec(),
         );
-        (theta0.clone(), joint_seed_value)
+        theta0.clone()
     } else {
-        (theta_star, joint_final_value)
+        theta_star
     };
 
     // The refit reads its warm start in log λ (#1340); a physical λ there starts

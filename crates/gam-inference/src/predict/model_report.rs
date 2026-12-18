@@ -118,14 +118,18 @@ fn add_residuals(
     observed: &SavedAloObservations,
     response: &ResponseFamily,
 ) -> Result<Option<ObservedRows>, WorkflowError> {
-    if let Some(reason) = posterior_mean_missing(saved_fit_result(model)?) {
-        report.notes.push(format!(
-            "Residual diagnostics omitted, and the smooths are those of the fitted coefficients: \
-             the model has no posterior mean. {reason}"
-        ));
-        return Ok(None);
-    }
-    let prediction = predict_table(model, table, &PredictOptions::default())?;
+    let prediction = match predict_table(model, table, &PredictOptions::default()) {
+        Ok(prediction) => prediction,
+        // `predict` answers with the posterior mean and refuses a fit without one.
+        Err(error) if model.fit_result.as_ref().and_then(posterior_mean_missing).is_some() => {
+            report.notes.push(format!(
+                "Residual diagnostics omitted, and the smooths are those of the fitted \
+                 coefficients: the model has no posterior mean. {error}"
+            ));
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let Some(mean) = prediction.column(model.prediction_point_column()) else {
         let note = "Residual diagnostics omitted: the model publishes no single mean.";
         report.notes.push(note.to_string());

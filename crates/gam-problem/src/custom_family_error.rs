@@ -271,33 +271,8 @@ pub fn relative_stationarity(stationarity_residual: f64, stationarity_scale: f64
 }
 
 /// The quantities on which an inner loop's last convergence verdict was taken.
-///
-/// The blockwise loop certifies when
-/// `max_accepted_step <= step_tol && objective_change <= objective_tol` and also
-/// `joint_stationarity_ok || max_proposed_step <= step_tol`. `joint_stationarity_ok` is `true`
-/// only for a joint residual that was measured and passed; a family without exact joint curvature
-/// measures none. `max_proposed_step` is the step before the trust region truncates it, which
-/// vanishes exactly at a fixed point of the block map. A truncated step proves nothing: a
-/// collapsed trust radius makes it zero anywhere.
-///
-/// The conjunct that failed tells the cause. Large steps: more cycles are needed. Tiny accepted
-/// steps with a large proposed one: the line search or trust region stalled short of a stationary
-/// point. `objective_change` above its tolerance: the iterate still moves.
-///
-/// None of this is a KKT residual. `BlockwiseInnerResult::kkt_residual` is `None` off a converged
-/// iterate, because no caller may trust an implicit-function correction there.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InnerConvergenceTerminalState {
-    /// The last cycle of the blockwise Gauss-Seidel route.
-    Blockwise {
-        cycle: usize,
-        max_accepted_step: f64,
-        max_proposed_step: f64,
-        step_tol: f64,
-        objective_change: f64,
-        objective_tol: f64,
-        joint_stationarity_ok: bool,
-    },
     /// The last cycle of the exact joint-Newton route, which has a true stationarity residual.
     /// `resolvable_negative_curvature` marks a strict saddle: the score and the Newton proposal
     /// vanish, but the exact penalized Hessian has negative curvature beyond its resolution.
@@ -324,21 +299,6 @@ pub enum InnerConvergenceTerminalState {
 impl std::fmt::Display for InnerConvergenceTerminalState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Blockwise {
-                cycle,
-                max_accepted_step,
-                max_proposed_step,
-                step_tol,
-                objective_change,
-                objective_tol,
-                joint_stationarity_ok,
-            } => write!(
-                f,
-                "blockwise terminal cycle {cycle}: max_accepted_step={max_accepted_step:.6e} \
-                 (tol={step_tol:.6e}), max_proposed_step={max_proposed_step:.6e}, \
-                 objective_change={objective_change:.6e} (tol={objective_tol:.6e}), \
-                 joint_stationarity_ok={joint_stationarity_ok}"
-            ),
             Self::JointNewton {
                 cycle,
                 stationarity_residual,
@@ -411,11 +371,10 @@ impl JointNewtonTerminalReason {
 }
 
 impl InnerConvergenceTerminalState {
-    /// The label of the verdict: the joint-Newton reason, or the blockwise route's own exit.
+    /// The label of the reason.
     #[must_use]
     pub fn reason_label(&self) -> &'static str {
         match self {
-            Self::Blockwise { .. } => "blockwise_not_converged",
             Self::JointNewton {
                 termination_reason, ..
             } => termination_reason.label(),

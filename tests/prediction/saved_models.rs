@@ -21,6 +21,7 @@ use gam::inference::model_payload_builders::{
 };
 use gam::predict::FittedModelPredictExt;
 use gam::predict::input::build_predict_input_for_model;
+use gam::predict::model_report::saved_model_report;
 use gam::solver::residual_cascade::fit_residual_cascade;
 use gam::test_support::synthetic::SplitMixNormalRng;
 use gam::{FitConfig, encode_recordswith_inferred_schema};
@@ -333,6 +334,15 @@ fn residual_cascade() {
     assert_eq!(summary.n_obs, 800);
     let text = render_summary_text(&summary);
     assert!(text.contains("Estimator: multiresolution residual cascade"), "{text}");
+    // The cascade stores its own posterior and no coefficients. Its report has every row's mean.
+    let report = saved_model_report(&model, "cascade".to_string(), Some(&data)).expect("report");
+    let rows = report.diagnostics.expect("observed and predicted rows");
+    assert_eq!(rows.y_observed, y);
+    for (i, &predicted) in rows.y_predicted.iter().enumerate() {
+        let mean = fit.predict(&[x[i], z[i]]).expect("prediction").0;
+        assert!((predicted - mean).abs() <= 1e-10, "row {i}: {predicted} and {mean}");
+    }
+    assert!(report.r_squared.is_some_and(|share| share > 0.9), "{:?}", report.r_squared);
     model_round_trips(model, PredictModelClass::Standard, &data);
 }
 

@@ -380,7 +380,8 @@ struct Bands {
     domain: EtaDomain,
 }
 
-/// Prepares the posterior of `fit` for its `predictor` and hands it to `read`.
+/// Prepares the posterior of `fit` for its `predictor` and hands it to `read`. A fit whose
+/// coefficients are a mode for want of a posterior mean is refused.
 pub fn with_posterior<T>(
     predictor: &dyn Predictor,
     fit: &UnifiedFitResult,
@@ -390,6 +391,7 @@ pub fn with_posterior<T>(
     let law = predictor.law();
     let (spec, width) = (&law.spec, predictor.coefficients());
     let label = format!("{} prediction", spec.name());
+    fit.require_posterior_mean(&label)?;
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
     let conditional = InferenceCovarianceMode::Conditional;
@@ -713,7 +715,8 @@ fn design_input(design: impl Into<DesignMatrix>, offset: ArrayView1<'_, f64>) ->
 mod tests {
     use super::*;
     use crate::predict::test_support::{
-        corrected_half_normal_fit, half_normal_fit, half_normal_fit_beside, mean_fit, profiled_fit,
+        corrected_half_normal_fit, declined_half_normal_fit, half_normal_fit,
+        half_normal_fit_beside, mean_fit, profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_math::probability::standard_normal_quantile;
@@ -748,6 +751,19 @@ mod tests {
 
     fn refusal(result: Result<PosteriorPrediction, EstimationError>) -> String {
         result.expect_err("the prediction was served").to_string()
+    }
+
+    /// The coefficients of such a fit are its mode, which `mean` never holds.
+    #[test]
+    fn a_fit_without_a_posterior_mean_is_refused_with_and_without_bands() {
+        let fit = declined_half_normal_fit();
+        for family in [LikelihoodSpec::gaussian_identity(), LikelihoodSpec::poisson_log()] {
+            for bands in [None, Some(&BAND)] {
+                let served = predict(array![[1.0]], &family, &fit, bands, RowTerms::default());
+                let reason = refusal(served);
+                assert!(reason.contains("requires posterior-mean coefficients"), "{reason}");
+            }
+        }
     }
 
     #[test]

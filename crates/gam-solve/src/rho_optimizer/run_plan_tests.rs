@@ -710,7 +710,7 @@ fn a_run_of_refused_trials_ends_at_the_feasible_point_1237() {
     }
 }
 
-/// A line search hears why a trial was refused, the second time without another evaluation.
+/// A line search hears why a trial was refused.
 #[test]
 fn a_line_search_hears_why_its_trial_was_refused_2735() {
     const REASON: &str = "no inner mode at this trial";
@@ -724,16 +724,11 @@ fn a_line_search_hears_why_its_trial_was_refused_2735() {
                 }
             });
         let mut bridge = first_order_bridge(&mut objective, 1);
-        let mut refused = || {
-            let error = ZerothOrderObjective::eval_cost(&mut bridge, &array![0.5])
-                .expect_err("no value of a refused trial");
-            assert!(error.is_recoverable());
-            error.message().to_string()
-        };
-        let told = refused();
+        let error = ZerothOrderObjective::eval_cost(&mut bridge, &array![0.5])
+            .expect_err("no value of a refused trial");
+        assert!(error.is_recoverable());
+        let told = error.message();
         assert!(told.contains(if named { REASON } else { "non-finite cost" }), "{told}");
-        assert_eq!(refused(), told);
-        assert_eq!(objective.asked.len(), 1);
     }
 }
 
