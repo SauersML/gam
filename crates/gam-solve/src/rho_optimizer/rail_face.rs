@@ -168,6 +168,7 @@
 
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::matrix::symmetrize;
 use gam_linalg::roundoff::accumulation_growth;
 use crate::model_types::FacePositivityRoute;
 use gam_terms::construction::CanonicalPenalty;
@@ -283,25 +284,11 @@ pub(crate) enum RailFaceVerdict {
     Refused { reason: String },
 }
 
-/// Symmetrize exactly (`(M + Mᵀ)/2` is bitwise symmetric because `f64`
-/// addition is commutative), which the strict self-adjoint eigensolver
-/// requires.
-fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
-    let n = matrix.nrows();
-    let mut out = Array2::<f64>::zeros((n, n));
-    for i in 0..n {
-        for j in 0..n {
-            out[[i, j]] = 0.5 * (matrix[[i, j]] + matrix[[j, i]]);
-        }
-    }
-    out
-}
-
 /// Eigenvectors of a PSD matrix whose eigenvalues are indistinguishable from
 /// zero — an orthonormal basis of its null space. Returns `q×m`.
 fn null_space_basis(matrix: &Array2<f64>) -> Result<Array2<f64>, String> {
     let q = matrix.nrows();
-    let sym = symmetrized(matrix);
+    let sym = symmetrize(matrix);
     let (values, vectors) = sym
         .eigh(Side::Lower)
         .map_err(|err| format!("null-space eigendecomposition failed: {err}"))?;
@@ -321,7 +308,7 @@ fn null_space_basis(matrix: &Array2<f64>) -> Result<Array2<f64>, String> {
 /// `m×r` basis of its range together with the matching eigenvalues.
 fn range_eigenpairs(matrix: &Array2<f64>) -> Result<(Array2<f64>, Array1<f64>), String> {
     let m = matrix.nrows();
-    let sym = symmetrized(matrix);
+    let sym = symmetrize(matrix);
     let (values, vectors) = sym
         .eigh(Side::Lower)
         .map_err(|err| format!("range eigendecomposition failed: {err}"))?;
@@ -427,7 +414,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
         ));
     }
 
-    let form = symmetrized(&limit.first_order_form);
+    let form = symmetrize(&limit.first_order_form);
     let (values, form_vectors) = match form.eigh(Side::Lower) {
         Ok(pair) => pair,
         Err(err) => return refuse(format!("first-order form eigendecomposition failed: {err}")),
@@ -781,7 +768,7 @@ impl OverlapFace<'_> {
         } else {
             (Array2::<f64>::eye(q), 0.0)
         };
-        let reduced = symmetrized(&basis.t().dot(&weighted).dot(&basis));
+        let reduced = symmetrize(&basis.t().dot(&weighted).dot(&basis));
         let (values, vectors) = reduced
             .eigh(Side::Lower)
             .map_err(|err| format!("face weighting eigendecomposition failed: {err}"))?;
@@ -1093,7 +1080,7 @@ fn certify_overlapping_face(
 
 /// Self-adjoint eigendecomposition of an exactly-symmetrized copy.
 pub(super) fn symmetric_eigh(matrix: &Array2<f64>) -> Option<(Array1<f64>, Array2<f64>)> {
-    symmetrized(matrix).eigh(Side::Lower).ok()
+    symmetrize(matrix).eigh(Side::Lower).ok()
 }
 
 /// [`subspace_split_threshold`] applied to an already-computed spectrum.
@@ -1786,7 +1773,7 @@ pub(crate) fn laml_rail_face_limit(
         let w = parts.working_weights[i];
         row.mapv_inplace(|v| v * w);
     }
-    let information = symmetrized(&design.t().dot(&x_by_w));
+    let information = symmetrize(&design.t().dot(&x_by_w));
     // `H = XᵀWX + S_rest`: the operator the limit fit's criterion factors. No
     // PIRLS path adds a stabilization ridge (#2901 V22), so there is no δI to
     // carry into the pinned block.

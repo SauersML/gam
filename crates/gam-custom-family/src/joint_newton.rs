@@ -35,7 +35,7 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
             reason: format!("{context}: got {:?}, expected {total}x{total}", h.dim()),
         });
     }
-    symmetrize_dense_in_place(&mut h);
+    symmetrize_in_place(&mut h);
     Ok(h)
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn symmetrized_square_matrix(
             reason: format!("{context}: matrix contains non-finite values"),
         });
     }
-    symmetrize_dense_in_place(&mut matrix);
+    symmetrize_in_place(&mut matrix);
     Ok(matrix)
 }
 
