@@ -17,7 +17,7 @@ use super::inference::{AcceptedFit, CoefficientCovariance, ModeFactors};
 use super::*;
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::model_types::{CovarianceRoots, PosteriorCenter};
-use crate::strength_average::root_of_the_sum;
+use crate::strength_average::{narrowed_root, root_of_the_sum};
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, fast_ab, fast_abt, fast_atb};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, xt_diag_x_signed};
 use gam_linalg::roundoff::accumulation_growth;
@@ -259,7 +259,10 @@ fn move_from_mode(
         let corrected = match (&published.roots.corrected, &published.factorized_correction) {
             (Some(corrected), _) => Some(moved(corrected)?),
             (None, Some(correction)) => {
-                Some(root_of_the_sum(root.clone(), &moved(&correction.factor)?))
+                let factors = &correction.factors;
+                let seen = fast_ab(&fast_atb(&factors.narrowing, qs), &at_mode);
+                let narrowed = narrowed_root(&root, &(seen / covariance_scale.sqrt()));
+                Some(root_of_the_sum(narrowed * factors.noise.sqrt(), &moved(&factors.spread)?))
             }
             // Nothing was smoothed.
             (None, None) if fit.rho.is_empty() => Some(root.clone()),

@@ -1371,12 +1371,17 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
                 *value *= factor;
             }
         }
-        // The factorized branch's correction `C = B·Bᵀ` takes `D·C·D`, so its
-        // factor's rows scale like the coefficients, as do its corrected
-        // standard errors (#3283).
+        // Of the factorized branch's correction, the spread's rows scale like the
+        // coefficients, as do its corrected standard errors, and the narrowing's
+        // like those of the Hessian it is added to (#3283).
         if let Some(factorized) = inference.smoothing_correction_factorized.as_mut() {
-            for (mut row, &factor) in factorized.factor.rows_mut().into_iter().zip(row_factors.iter()) {
+            let factors = &mut factorized.factors;
+            for (mut row, &factor) in factors.spread.rows_mut().into_iter().zip(row_factors.iter()) {
                 row *= factor;
+            }
+            if precision_on_saved_frame {
+                let rows = factors.narrowing.rows_mut().into_iter();
+                rows.zip(row_factors.iter()).for_each(|(mut row, &factor)| row /= factor);
             }
             for (value, &factor) in factorized.standard_errors.iter_mut().zip(row_factors.iter()) {
                 *value *= factor;

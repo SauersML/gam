@@ -486,11 +486,13 @@ impl ParametricColumnConditioning {
             // survive the congruence, because `diag(M·Σ·Mᵀ)` reads the intercept
             // cross-covariances, so the factorized branch solves those standard
             // errors in the original coordinates directly (#2960). The corrected
-            // standard errors beside them are solved the same way; the smoothing
-            // correction's factor `B` maps like a coefficient displacement,
-            // `C_orig = M·B·Bᵀ·Mᵀ = (M·B)(M·B)ᵀ` (#3283).
+            // standard errors beside them are solved the same way. Of the smoothing
+            // correction's factors, the spread maps like a coefficient displacement and
+            // the narrowing like the Hessian it is added to (#3283).
             if let Some(factorized) = inf.smoothing_correction_factorized.as_mut() {
-                factorized.factor = self.left_multiply_by_m(&factorized.factor);
+                let factors = &mut factorized.factors;
+                factors.spread = self.left_multiply_by_m(&factors.spread);
+                factors.narrowing = self.left_multiply_by_m_inv_transpose(&factors.narrowing);
             }
             inf.beta_covariance_frequentist = inf
                 .beta_covariance_frequentist
