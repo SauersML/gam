@@ -212,6 +212,12 @@ impl StandardFitResult {
             .then(|| get_spatial_length_scale(&self.resolvedspec, term))
             .flatten()
     }
+
+    /// [`Self::learned_length`] of every smooth, for [`FitConfig::start_lengths`].
+    pub(super) fn learned_lengths(&self) -> Vec<Option<f64>> {
+        let terms = 0..self.resolvedspec.smooth_terms.len();
+        terms.map(|term| self.learned_length(term)).collect()
+    }
 }
 
 /// The basis of every smooth term of `spec` that carries an adaptive

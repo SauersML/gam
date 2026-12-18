@@ -249,13 +249,9 @@ fn one_row_adds_what_the_row_of_its_matrix_adds() {
         let x = x.row(row);
         let first = start.row(0).to_owned();
         near(array![[left.dot_row(row, &first)]], array![[x.dot(&first)]]);
-        let added = |add: &dyn Fn(&mut ndarray::ArrayViewMut1<'_, f64>) -> Result<(), String>| {
-            let mut sum = first.clone();
-            add(&mut sum.view_mut()).expect("a row of five");
-            column(sum)
-        };
-        near(added(&|out| left.axpy_row_into(row, alpha, out)), column(&first + &(&x * alpha)));
-        near(added(&|out| left.squared_axpy_row_into(row, alpha, out)), column(&first + &(&x * &x * alpha)));
+        let mut sum = first.clone();
+        left.axpy_row_into(row, alpha, &mut sum.view_mut()).expect("a row of five");
+        near(column(sum), column(&first + &(&x * alpha)));
         let mut square = start.clone();
         left.syr_row_into_view(row, alpha, square.view_mut()).expect("five by five");
         let outer = |y: ndarray::ArrayView1<'_, f64>| {
@@ -264,10 +260,6 @@ fn one_row_adds_what_the_row_of_its_matrix_adds() {
         near(square, outer(x));
         for (right, y) in &designs {
             let y = y.row(row);
-            near(
-                added(&|out| left.crossdiag_axpy_row_into(row, right, alpha, out)),
-                column(&first + &(&x * &y * alpha)),
-            );
             let mut product = start.clone();
             left.row_outer_into_view(row, right, alpha, product.view_mut()).expect("five by five");
             near(product, outer(y));

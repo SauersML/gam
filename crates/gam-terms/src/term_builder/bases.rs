@@ -269,7 +269,16 @@ impl Smooth<'_> {
         };
         let (continuous, factor) =
             factor_smooth_operands([first, second], self.ds).ok_or_else(|| {
-                format!("bs={name} needs a factor, and neither of ({}) is one", self.names())
+                let (place, group) = match flavour {
+                    FactorSmoothFlavour::Fs => ("second", &self.vars[1]),
+                    FactorSmoothFlavour::Sz => ("first", &self.vars[0]),
+                };
+                format!(
+                    "bs={name} needs a factor, and `{}` and `{}` are both columns of numbers. \
+                     Write the group {place}, and add group({group}) to the formula or write \
+                     its levels as text",
+                    self.vars[0], self.vars[1]
+                )
             })?;
         let (col, group_col) = (self.cols[continuous], self.cols[factor]);
         let x = self.column(col);

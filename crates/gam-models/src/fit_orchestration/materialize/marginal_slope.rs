@@ -303,7 +303,7 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         frailty: config.frailty.clone(),
         score_warp: routing.score_warp,
         link_dev: routing.link_dev,
-        latent_z_policy: config.marginal_slope_latent_policy(),
+        latent_measure: config.marginal_slope_latent_measure(),
         residual,
         declared_latent_law: config.declared_latent_law_grid()?,
         outer_start_levels: config.outer_start_levels.clone(),

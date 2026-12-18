@@ -105,9 +105,11 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
 
 def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any, str]:
     """The training table of one request, holding only the columns the fit reads."""
+    document = json.dumps(payload)
     return normalize_table(
         data,
-        columns=partial(rust_module().fit_table_columns, formula, json.dumps(payload)),
+        columns=partial(rust_module().fit_table_columns, formula, document),
+        factors=rust_module().fit_factor_columns(formula, document),
     )
 
 

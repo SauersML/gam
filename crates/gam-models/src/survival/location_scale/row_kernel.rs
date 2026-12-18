@@ -1,12 +1,11 @@
 use super::*;
 
-use gam_math::jet_scalar::{
-    DynamicJetArena, DynamicOrder2, JetScalar, Order2AtomChannels, RuntimeJetScalar,
-};
+use super::channel_rows::Tied;
+use super::family_solver::hessian_along;
+use super::wiggle_row::{Bend, EXIT_ORDERS, LINK_WIGGLE, LOCATION, TIME_WIGGLE};
+use crate::gamlss::channel_rows::ChannelRow;
+use gam_math::jet_scalar::{JetScalar, Order2AtomChannels};
 use gam_row_macros::{row_atom, row_program};
-use gam_problem::row_reduction::{
-    ARROW_ROW_CHUNK, arrow_row_chunk_count, par_reduce_rows, par_try_reduce_rows,
-};
 use gam_solve::inference::alo::AloRowGeometry;
 
 /// Render a shared barrier-step refusal into the location-scale error
@@ -180,337 +179,6 @@ impl SurvivalLsRowKernel<'_> {
                 Some((self.offsets[block], self.channel_row(ch, row)?))
             })
             .collect()
-    }
-
-    /// `⟨H²dot[u, e_a], K_b⟩` for every direction `u`, axis `a` and symmetric kernel `K_b`,
-    /// without forming any axis matrix: `consume(index, contractions)` receives the `p × p`
-    /// matrix `contractions[[a, b]]` for `directions[index]`.
-    ///
-    /// Per row, `H²dot[u, e_a] = Σ_{x,y} T4[J·u, J·e_a]_{xy} r_x r_yᵀ` over the channel design
-    /// rows `r_x`, so its kernel contraction is `Σ_{x,y} T4[J·u, J·e_a]_{xy} w^b_{xy}` with
-    /// `w^b_{xy} = r_xᵀ K_b r_y`. The fourth contraction is linear in `J·e_a = Σ_c r_c[a]·e_c`,
-    /// so each row forms the nine `T4[J·u, e_c]` once per direction and scatters
-    /// `⟨T4[J·u, e_c], w^b⟩` through the channel rows `r_c`. The kernel products `w^b` do not
-    /// depend on the direction and are formed once per row for the whole batch. Rows reduce in
-    /// `ARROW_ROW_CHUNK` tiles combined in tile order; a row without an exact kernel
-    /// (non-positive weight) contributes nothing, as in the per-axis fold.
-    pub(crate) fn second_directional_axis_contractions_each(
-        &self,
-        directions: &[Array1<f64>],
-        kernels: &[Array2<f64>],
-        consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let p = crate::row_kernel::RowKernel::<SLS_ROW_K>::n_coefficients(self);
-        if kernels.len() != p || kernels.iter().any(|kernel| kernel.dim() != (p, p)) {
-            return Err(format!(
-                "survival location-scale axis contractions: expected {p} kernels of shape \
-                 ({p}, {p}), got {}",
-                kernels.len(),
-            ));
-        }
-        let direction_slices = directions
-            .iter()
-            .map(|direction| {
-                direction.as_slice().filter(|slice| slice.len() == p).ok_or_else(|| {
-                    format!(
-                        "survival location-scale axis contractions: a direction is not a \
-                         contiguous vector of length {p}"
-                    )
-                })
-            })
-            .collect::<Result<Vec<&[f64]>, String>>()?;
-        let n = gam_math::jet_tower::RowProgram::n_rows(self);
-        let count = directions.len();
-        let tiles = (0..arrow_row_chunk_count(n))
-            .into_par_iter()
-            .map(|chunk_idx| -> Result<Vec<Array2<f64>>, String> {
-                let start = chunk_idx * ARROW_ROW_CHUNK;
-                let end = (start + ARROW_ROW_CHUNK).min(n);
-                let mut totals = vec![Array2::<f64>::zeros((p, p)); count];
-                let mut kernel_times_row = vec![0.0_f64; p];
-                for row in start..end {
-                    let Some((primary, exact)) = self.row_nll_inputs_opt(row)? else {
-                        continue;
-                    };
-                    let chans = self.cached_channel_rows(row);
-                    let weights: Vec<[[f64; SLS_ROW_K]; SLS_ROW_K]> = kernels
-                        .iter()
-                        .map(|kernel| {
-                            let mut w = [[0.0_f64; SLS_ROW_K]; SLS_ROW_K];
-                            for (y, slot_y) in chans.iter().enumerate() {
-                                let Some((off_y, row_y)) = slot_y.as_ref() else {
-                                    continue;
-                                };
-                                for (i, value) in kernel_times_row.iter_mut().enumerate() {
-                                    *value = row_y
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ib, &entry)| kernel[[i, off_y + ib]] * entry)
-                                        .sum();
-                                }
-                                for (x, slot_x) in chans.iter().enumerate() {
-                                    let Some((off_x, row_x)) = slot_x.as_ref() else {
-                                        continue;
-                                    };
-                                    w[x][y] = row_x
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ia, &entry)| entry * kernel_times_row[off_x + ia])
-                                        .sum();
-                                }
-                            }
-                            w
-                        })
-                        .collect();
-                    for (index, direction) in direction_slices.iter().enumerate() {
-                        let direction_u = crate::row_kernel::RowKernel::<SLS_ROW_K>::jacobian_action(
-                            self, row, direction,
-                        );
-                        let total = &mut totals[index];
-                        for (c, slot_c) in chans.iter().enumerate() {
-                            let Some((off_c, row_c)) = slot_c.as_ref() else {
-                                continue;
-                            };
-                            let mut unit = [0.0_f64; SLS_ROW_K];
-                            unit[c] = 1.0;
-                            let fourth =
-                                sls_row_fourth_generated(&primary, &exact, &direction_u, &unit);
-                            for (b, w) in weights.iter().enumerate() {
-                                let mut value = 0.0_f64;
-                                for x in 0..SLS_ROW_K {
-                                    for y in 0..SLS_ROW_K {
-                                        value += fourth[x][y] * w[x][y];
-                                    }
-                                }
-                                if value == 0.0 {
-                                    continue;
-                                }
-                                for (ia, &entry) in row_c.iter().enumerate() {
-                                    total[[off_c + ia, b]] += entry * value;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(totals)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut totals = vec![Array2::<f64>::zeros((p, p)); count];
-        for tile in tiles {
-            for (total, part) in totals.iter_mut().zip(tile) {
-                *total += &part;
-            }
-        }
-        for (index, total) in totals.into_iter().enumerate() {
-            consume(index, total)?;
-        }
-        Ok(())
-    }
-
-    /// `vec(sym(Uᵀ I'[e_a] U))` for every coefficient axis `a` and a Jeffreys basis `U`
-    /// (`p × r`), row-major, without forming any axis matrix.
-    ///
-    /// Per row, `I'[e_a] = Σ_{x,y} T3[J·e_a]_{xy} r_x r_yᵀ` over the channel design rows `r_x`,
-    /// and `J·e_a = Σ_c r_c[a]·e_c`, so with `g_x = Uᵀ r_x`
-    ///
-    /// ```text
-    ///   Uᵀ I'[e_a] U = Σ_row Σ_c r_c[a] · M_c,   M_c = Σ_{x,y} T3[e_c]_{xy} g_x g_yᵀ .
-    /// ```
-    ///
-    /// Each row forms its nine `T3[e_c]` and projects its channel rows onto
-    /// `U` once. Each channel then scatters its `M_c` rows through one design product per
-    /// `ARROW_ROW_CHUNK` tile, and tiles combine in tile order. That is `K·p_b·r + K²·r + K·r²`
-    /// row work per channel plus one `n × r²` product, against the dense route's `p` axis
-    /// pullbacks of `K²·p_b²` per row (#2668). A row without an exact kernel (non-positive
-    /// weight) contributes nothing, as in the per-axis fold.
-    pub(crate) fn directional_derivative_rotated_all_axes(
-        &self,
-        basis: ndarray::ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        let p = crate::row_kernel::RowKernel::<SLS_ROW_K>::n_coefficients(self);
-        let (basis_rows, r) = basis.dim();
-        if basis_rows != p {
-            return Err(format!(
-                "survival location-scale rotated axis rows: the basis has {basis_rows} rows for \
-                 {p} coefficients"
-            ));
-        }
-        let squared = r * r;
-        let n = gam_math::jet_tower::RowProgram::n_rows(self);
-        let tiles = (0..arrow_row_chunk_count(n))
-            .into_par_iter()
-            .map(|chunk_idx| -> Result<Array2<f64>, String> {
-                let start = chunk_idx * ARROW_ROW_CHUNK;
-                let end = (start + ARROW_ROW_CHUNK).min(n);
-                let len = end - start;
-                let stride = SLS_ROW_K * r;
-                let mut chans = Vec::with_capacity(len);
-                let mut thirds = vec![[[[0.0_f64; SLS_ROW_K]; SLS_ROW_K]; SLS_ROW_K]; len];
-                let mut projected = vec![0.0_f64; len * stride];
-                for row in start..end {
-                    let local = row - start;
-                    let row_chans = self.cached_channel_rows(row);
-                    if let Some((primary, exact)) = self.row_nll_inputs_opt(row)? {
-                        let g = &mut projected[local * stride..(local + 1) * stride];
-                        for (c, slot) in row_chans.iter().enumerate() {
-                            let Some((off_c, row_c)) = slot.as_ref() else {
-                                continue;
-                            };
-                            let mut unit = [0.0_f64; SLS_ROW_K];
-                            unit[c] = 1.0;
-                            thirds[local][c] = sls_row_third_generated(&primary, &exact, &unit);
-                            let g_c = &mut g[c * r..(c + 1) * r];
-                            for (ib, &entry) in row_c.iter().enumerate() {
-                                if entry == 0.0 {
-                                    continue;
-                                }
-                                for (value, &u) in g_c.iter_mut().zip(basis.row(off_c + ib).iter())
-                                {
-                                    *value += entry * u;
-                                }
-                            }
-                        }
-                    }
-                    chans.push(row_chans);
-                }
-                let mut total = Array2::<f64>::zeros((p, squared));
-                let mut half_product = vec![0.0_f64; r];
-                for c in 0..SLS_ROW_K {
-                    let Some(block) = self.channel_block(c) else {
-                        continue;
-                    };
-                    if chans.iter().all(|row_chans| row_chans[c].is_none()) {
-                        continue;
-                    }
-                    let offset = self.offsets[block];
-                    let width = self.offsets[block + 1] - offset;
-                    let mut design = Array2::<f64>::zeros((len, width));
-                    let mut weighted = Array2::<f64>::zeros((len, squared));
-                    let weighted_values = weighted
-                        .as_slice_mut()
-                        .expect("row-weighted basis products are contiguous");
-                    for (local, row_chans) in chans.iter().enumerate() {
-                        let Some(row_c) = row_chans[c].as_ref().map(|slot| &slot.1) else {
-                            continue;
-                        };
-                        if row_c.len() != width {
-                            return Err(format!(
-                                "survival location-scale rotated axis rows: channel {c} has a \
-                                 design row of width {} in a block of width {width}",
-                                row_c.len()
-                            ));
-                        }
-                        design.row_mut(local).assign(row_c);
-                        let third = &thirds[local][c];
-                        let g = &projected[local * stride..(local + 1) * stride];
-                        let output = &mut weighted_values[local * squared..(local + 1) * squared];
-                        for x in 0..SLS_ROW_K {
-                            half_product.fill(0.0);
-                            for y in 0..SLS_ROW_K {
-                                let entry = third[x][y];
-                                if entry == 0.0 {
-                                    continue;
-                                }
-                                for (value, &g_y) in half_product.iter_mut().zip(&g[y * r..(y + 1) * r])
-                                {
-                                    *value += entry * g_y;
-                                }
-                            }
-                            for s in 0..r {
-                                let g_xs = g[x * r + s];
-                                if g_xs == 0.0 {
-                                    continue;
-                                }
-                                for (value, &h_t) in
-                                    output[s * r..(s + 1) * r].iter_mut().zip(&half_product)
-                                {
-                                    *value += g_xs * h_t;
-                                }
-                            }
-                        }
-                    }
-                    let moments = fast_atb_with_parallelism(&design, &weighted, faer::Par::Seq);
-                    let mut target = total.slice_mut(s![offset..offset + width, ..]);
-                    target += &moments;
-                }
-                Ok(total)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut rows = Array2::<f64>::zeros((p, squared));
-        for tile in tiles {
-            rows += &tile;
-        }
-        if squared > 0 {
-            let values = rows
-                .as_slice_mut()
-                .expect("rotated axis rows are contiguous");
-            for axis in values.chunks_exact_mut(squared) {
-                for s in 0..r {
-                    for t in (s + 1)..r {
-                        let average = 0.5 * (axis[s * r + t] + axis[t * r + s]);
-                        axis[s * r + t] = average;
-                        axis[t * r + s] = average;
-                    }
-                }
-            }
-        }
-        Ok(rows)
-    }
-
-    /// `Σ_i J_iᵀ C_i(J_i e_a) J_i` for every coefficient axis `a`, with
-    /// `C_i = contract(primary, kernel, fixed(i), ·)`.
-    ///
-    /// Only the direction depends on the axis. The row's exact kernel (exp, log and log-Φ
-    /// ladders) and its channel rows are built once and serve every axis.
-    ///
-    /// Matrix `a` equals the sweep of [`crate::row_kernel`] along `e_a` bit for bit: the same
-    /// contraction, pullback order and reduction. A row without an exact kernel
-    /// (non-positive weight) adds nothing.
-    fn pullback_every_axis<T: Send + Sync>(
-        &self,
-        fixed: impl Fn(usize) -> T + Sync,
-        contract: impl Fn(
-            &[f64; SLS_ROW_K],
-            &SurvivalExactRowKernel,
-            &T,
-            &[f64; SLS_ROW_K],
-        ) -> [[f64; SLS_ROW_K]; SLS_ROW_K]
-        + Sync,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let p = crate::row_kernel::RowKernel::<SLS_ROW_K>::n_coefficients(self);
-        let n = gam_math::jet_tower::RowProgram::n_rows(self);
-        let inputs = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let inputs = self.row_nll_inputs_opt(row)?;
-                Ok(inputs.map(|(primary, kernel)| (primary, kernel, fixed(row))))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let channels = (0..n)
-            .into_par_iter()
-            .map(|row| self.cached_channel_rows(row))
-            .collect::<Vec<_>>();
-        Ok((0..p)
-            .into_par_iter()
-            .map(|a| {
-                gam_problem::with_nested_parallel(|| {
-                    par_reduce_rows(
-                        n,
-                        || Array2::<f64>::zeros((p, p)),
-                        |mut acc, row| {
-                            let Some((primary, kernel, fixed)) = inputs[row].as_ref() else {
-                                return acc;
-                            };
-                            let axis = axis_direction_from_channel_cache(&channels[row], a);
-                            let h = contract(primary, kernel, fixed, &axis);
-                            add_channel_pullback(&channels[row], |x, y| h[x][y], &mut acc);
-                            acc
-                        },
-                        |left, right| left + right,
-                    )
-                })
-            })
-            .collect())
     }
 
     pub(crate) fn row_primary_values(&self, row: usize) -> [f64; SLS_ROW_K] {
@@ -903,155 +571,45 @@ pub(crate) fn axpy_dense_row_into(jac: &Array2<f64>, row: usize, alpha: f64, out
     }
 }
 
-/// The composed warp basis and every derivative order the row program's jet
-/// composes it at, at one row's entry and exit index. Each inner slice has one
-/// entry per wiggle column (`pw` long); bundling the slices keeps
-/// [`sls_row_nll_wiggle`] within the argument budget.
+/// One saved monotone wiggle of a survival location-scale ALO row: its coefficients, and its
+/// basis with three derivatives at the unwarped entry and exit index of that row.
 ///
-/// The jet is order 4, so a `compose_unary` stack has five slots, and the row
-/// program reads the basis at two places whose stacks are offset by one:
-///
-/// ```text
-///   u0w, u1w = index + Σ βw_j·I_j(index)    stack [I,  I′, I″, I‴, I⁗ ]
-///   m₁       = 1 + Σ βw_j·I′_j(q1)          stack [I′, I″, I‴, I⁗, I⁗′]   <- SHIFTED BY ONE
-/// ```
-///
-/// So the entry stack `b_u0` carries five orders (`I … I⁗`) and the exit stack
-/// `b_u1` carries SIX (`I … I⁗′`): the exit index feeds both the warp `u1w` and
-/// the event-Jacobian slope `m₁`. Every slot is the evaluated derivative of the
-/// basis actually built — none is a literal. Slot 4 of the value stack was once
-/// the literal `0.0` (exact only for degree ≤ 3), and slot 4 of `m₁`'s stack
-/// was once the literal `0.0` (exact only for degree ≤ 4); the composed-warp
-/// floor is `4` and is a floor, not a cap, so both literals differentiated a
-/// different function than the value at a degree the path admits — the first
-/// at the floor itself, the second at any requested degree above it (gam#2695).
-/// The ramp evaluator returns exact zeros for orders above the degree, so the
-/// evaluated table is bit-identical to the literal wherever the literal was
-/// right. A slot that is short changes nothing in the order-2 Hessian and
-/// leaves an O(1) error in `row_third_contracted` / `row_fourth_contracted`,
-/// which the FD oracle `survival_ls_wiggle_third_and_fourth_directional_match_fd_932`
-/// catches (#932).
-pub(crate) struct SlsWiggleRowBasis<'b> {
-    pub(crate) b_u0: [&'b [f64]; 5],
-    pub(crate) b_u1: [&'b [f64]; 6],
-}
-
-/// #932 link-wiggle: the survival-LS row NLL extended with the link warp
-/// `q = q0 + Σ_j βw_j·B_j(q0)` and the time-derivative coupling
-/// `du1/dt = e^{−η_ls}·g`, `g = (hdot − h·η_ls') + m1·qdot0`,
-/// `qdot0 = η_t·η_ls' − η_t'`, `m1 = 1 + Σ_j βw_j·B'_j(q0_exit)`, with the time
-/// channel scaled like the location (`u = h·e^{−η_ls} + q`, #2695) and the
-/// scale's `−η_ls` entering the event log-density linearly, written ONCE over
-/// a generic jet scalar (`KW = SLS_ROW_K + pw`). `vars[0..9]` are the base
-/// channels (exactly [`sls_row_nll`]); `vars[9..9+pw]` are the wiggle
-/// amplitudes βw. The per-row basis stacks are evaluated at the BASE indices
-/// (the warp composes the basis onto the index jet) — see
-/// [`SlsWiggleRowBasis`] for which orders each stack carries. Bit-identical
-/// (modulo association) to the nested witness in
-/// `survival_ls_wiggle_joint_hessian_matches_assembler_932`.
-pub(crate) fn sls_row_nll_wiggle<'arena, S: RuntimeJetScalar<'arena>>(
-    vars: &[S],
-    kernel: &SurvivalExactRowKernel,
-    pw: usize,
-    basis: &SlsWiggleRowBasis<'_>,
-) -> S {
-    assert_eq!(
-        vars.len(),
-        SLS_ROW_K + pw,
-        "link-wiggle row primary layout mismatch"
-    );
-    let [b0e, b1e, b2e, b3e, b4e] = basis.b_u0;
-    let [b0x, b1x, b2x, b3x, b4x, b5x] = basis.b_u1;
-    let inv_sigma_entry = vars[7].neg().exp();
-    let q0 = vars[4].mul(&inv_sigma_entry).neg();
-    let inv_sigma_exit = vars[6].neg().exp();
-    let q1 = vars[3].mul(&inv_sigma_exit).neg();
-    let qdot0 = vars[3].mul(&vars[8]).sub(&vars[5]);
-    let hs0 = vars[0].mul(&inv_sigma_entry);
-    let hs1 = vars[1].mul(&inv_sigma_exit);
-    let time_rate = vars[2].sub(&vars[1].mul(&vars[8]));
-    let mut q0w = q0.clone();
-    let mut q1w = q1.clone();
-    let mut m1 = vars[0].constant_like(1.0);
-    for j in 0..pw {
-        let bw = &vars[SLS_ROW_K + j];
-        // The composition stacks are the basis's OWN derivative tower at the
-        // current index; `m₁` reads it shifted by one because it is built from
-        // `I′` rather than `I`, so its top slot is the FIFTH derivative. That
-        // slot is evaluated, not stated: the composed-warp floor of 4 is a
-        // floor and not a cap, and at a requested degree ≥ 5 the fifth
-        // derivative is not zero (gam#2695).
-        q0w = q0w.add(&bw.mul(&q0.compose_unary([b0e[j], b1e[j], b2e[j], b3e[j], b4e[j]])));
-        q1w = q1w.add(&bw.mul(&q1.compose_unary([b0x[j], b1x[j], b2x[j], b3x[j], b4x[j]])));
-        m1 = m1.add(&bw.mul(&q1.compose_unary([b1x[j], b2x[j], b3x[j], b4x[j], b5x[j]])));
-    }
-    let u0w = hs0.add(&q0w);
-    let u1w = hs1.add(&q1w);
-    let g = time_rate.add(&m1.mul(&qdot0));
-    // An absent part is skipped; `vars[0]` is a plain seed jet with finite channels, so
-    // scaling it by zero is a safe zero of the right type.
-    let through_fourth = |[value, d1, d2, d3, d4, _]: [f64; 6]| [value, d1, d2, d3, d4];
-    let mut nll = vars[0].scale(0.0);
-    for (index, part) in [(&u0w, kernel.u0), (&u1w, kernel.u1), (&g, kernel.g)] {
-        if !stack_is_exactly_zero(&part) {
-            nll = nll.add(&index.compose_unary(through_fourth(part)));
-        }
-    }
-    if kernel.log_scale != 0.0 {
-        nll = nll.add(&vars[6].scale(kernel.log_scale));
-    }
-    nll
-}
-
-/// One saved monotone warp of a survival location-scale ALO row: its
-/// coefficients, and its basis and derivatives at the unwarped entry and exit
-/// indices of that row.
-///
-/// The time warp composes `h = h_base + B(h_base) beta` and
-/// `h_dot = (1 + B'(h_base) beta) h_dot_base`; the link warp does the same to the
-/// standardized residual. The row program composes them inside its order-two
-/// jet, because a post-warp Jacobian alone omits score-times-map-Hessian
-/// curvature. The exit third derivative is needed at order two because the
-/// event-rate multiplier contains `B'`.
+/// The time wiggle bends the time transform, `h = h_base + B(h_base)·β` and
+/// `ḣ = (1 + B′(h_base)·β)·ḣ_base`, the link wiggle the standardized residual. Both bend inside
+/// the row program: the Jacobian after the bend alone omits the curvature that the bend has
+/// itself. The factor `1 + B′·β` makes a Hessian read the third derivative at exit.
 pub struct SurvivalLocationScaleAloWiggleInput<'a> {
     pub beta: &'a [f64],
-    pub entry_basis: &'a [f64],
-    pub entry_basis_d1: &'a [f64],
-    pub entry_basis_d2: &'a [f64],
-    pub entry_basis_d3: &'a [f64],
-    pub exit_basis: &'a [f64],
-    pub exit_basis_d1: &'a [f64],
-    pub exit_basis_d2: &'a [f64],
-    pub exit_basis_d3: &'a [f64],
+    pub entry: [&'a [f64]; 4],
+    pub exit: [&'a [f64]; 4],
 }
 
 impl SurvivalLocationScaleAloWiggleInput<'_> {
-    /// The warp's coefficient count, once every basis row has that many entries.
-    fn dimension(&self, warp: &str) -> Result<usize, String> {
+    /// Refuses a wiggle without coefficients, or with a basis row of another length.
+    fn validate(&self, wiggle: &str) -> Result<(), String> {
         let dimension = self.beta.len();
         if dimension == 0 {
-            return Err(format!(
-                "survival location-scale ALO {warp} metadata has zero coefficients"
-            ));
+            return Err(format!("a survival location-scale ALO {wiggle} has no coefficients"));
         }
-        for (label, values) in [
-            ("entry basis", self.entry_basis),
-            ("entry basis d1", self.entry_basis_d1),
-            ("entry basis d2", self.entry_basis_d2),
-            ("entry basis d3", self.entry_basis_d3),
-            ("exit basis", self.exit_basis),
-            ("exit basis d1", self.exit_basis_d1),
-            ("exit basis d2", self.exit_basis_d2),
-            ("exit basis d3", self.exit_basis_d3),
-        ] {
-            if values.len() != dimension {
-                return Err(format!(
-                    "survival location-scale ALO {warp} {label} has {} entries; beta has {dimension}",
-                    values.len()
-                ));
+        for (end, basis) in [("entry", &self.entry), ("exit", &self.exit)] {
+            for (order, basis) in basis.iter().enumerate() {
+                if basis.len() != dimension {
+                    return Err(format!(
+                        "survival location-scale ALO {wiggle}: derivative {order} of the {end} \
+                         basis has {} entries, the wiggle {dimension} coefficients",
+                        basis.len()
+                    ));
+                }
             }
         }
-        Ok(dimension)
+        Ok(())
+    }
+
+    /// `B·β` and its first three derivatives, at entry and at exit.
+    fn moves(&self) -> [[f64; 4]; 2] {
+        [&self.entry, &self.exit].map(|basis| {
+            basis.map(|basis| self.beta.iter().zip(basis).map(|(beta, value)| beta * value).sum())
+        })
     }
 }
 
@@ -1104,16 +662,11 @@ pub fn survival_location_scale_alo_row_geometry(
             input.prior_weight
         ));
     }
-    let time_wiggle_dimension = match input.time_wiggle.as_ref() {
-        Some(wiggle) => wiggle.dimension("time-wiggle")?,
-        None => 0,
-    };
-    let link_wiggle_dimension = match input.link_wiggle.as_ref() {
-        Some(wiggle) => wiggle.dimension("link-wiggle")?,
-        None => 0,
-    };
-    let dimension = SLS_ROW_K + time_wiggle_dimension + link_wiggle_dimension;
-    let mut coordinate_values = vec![
+    let wiggles = [
+        ("time wiggle", TIME_WIGGLE, input.time_wiggle.as_ref()),
+        ("link wiggle", LINK_WIGGLE, input.link_wiggle.as_ref()),
+    ];
+    let plain = [
         input.h_entry,
         input.h_exit,
         input.hdot_exit,
@@ -1124,13 +677,15 @@ pub fn survival_location_scale_alo_row_geometry(
         input.eta_log_sigma_entry,
         input.eta_log_sigma_derivative_exit,
     ];
-    if let Some(wiggle) = input.time_wiggle.as_ref() {
-        coordinate_values.extend_from_slice(wiggle.beta);
-    }
-    if let Some(wiggle) = input.link_wiggle.as_ref() {
-        coordinate_values.extend_from_slice(wiggle.beta);
+    let mut coordinate_values = plain.to_vec();
+    for (name, _, wiggle) in &wiggles {
+        if let Some(wiggle) = wiggle {
+            wiggle.validate(name)?;
+            coordinate_values.extend_from_slice(wiggle.beta);
+        }
     }
     let coordinate_values = Array1::from_vec(coordinate_values);
+    let dimension = coordinate_values.len();
     if input.prior_weight == 0.0 {
         return Ok(AloRowGeometry {
             nll_score: Array1::zeros(dimension),
@@ -1145,51 +700,26 @@ pub fn survival_location_scale_alo_row_geometry(
         ));
     }
 
-    let (h_entry, h_exit, hdot_exit) = match input.time_wiggle.as_ref() {
-        Some(wiggle) => {
-            let mut h_entry = input.h_entry;
-            let mut h_exit = input.h_exit;
-            let mut derivative_multiplier = 1.0;
-            for coefficient in 0..time_wiggle_dimension {
-                let beta = wiggle.beta[coefficient];
-                h_entry += beta * wiggle.entry_basis[coefficient];
-                h_exit += beta * wiggle.exit_basis[coefficient];
-                derivative_multiplier += beta * wiggle.exit_basis_d1[coefficient];
-            }
-            (h_entry, h_exit, derivative_multiplier * input.hdot_exit)
-        }
-        None => (input.h_entry, input.h_exit, input.hdot_exit),
-    };
+    let [time, link] = wiggles
+        .map(|(_, _, wiggle)| wiggle.map_or([[0.0; 4]; 2], |wiggle| wiggle.moves()));
+    let mut primary = plain;
+    primary[0] += time[0][0];
+    primary[1] += time[1][0];
+    let [h_entry, h_exit, ..] = primary;
+    let hdot_exit = (1.0 + time[1][1]) * input.hdot_exit;
     let inv_sigma_entry = exp_sigma_inverse_from_eta_scalar(input.eta_log_sigma_entry);
     let inv_sigma_exit = exp_sigma_inverse_from_eta_scalar(input.eta_log_sigma_exit);
-    let q_base_entry = -input.eta_threshold_entry * inv_sigma_entry;
-    let q_base_exit = -input.eta_threshold_exit * inv_sigma_exit;
     let qdot_base_exit = input.eta_threshold_exit * input.eta_log_sigma_derivative_exit
         - input.eta_threshold_derivative_exit;
-    let (q_entry, q_exit, qdot_exit) = match input.link_wiggle.as_ref() {
-        Some(wiggle) => {
-            let mut q_entry = q_base_entry;
-            let mut q_exit = q_base_exit;
-            let mut derivative_multiplier = 1.0;
-            for coefficient in 0..link_wiggle_dimension {
-                let beta = wiggle.beta[coefficient];
-                q_entry += beta * wiggle.entry_basis[coefficient];
-                q_exit += beta * wiggle.exit_basis[coefficient];
-                derivative_multiplier += beta * wiggle.exit_basis_d1[coefficient];
-            }
-            (q_entry, q_exit, derivative_multiplier * qdot_base_exit)
-        }
-        None => (q_base_entry, q_base_exit, qdot_base_exit),
-    };
     // The scale divides the time transform too (#2695): `u = h·e^{−η_ls} + q`
     // and `du1/dt = e^{−η_ls}·g` with `g = (hdot − h·η_ls') + qdot`.
     let state = survival_predictor_state(
         h_entry * inv_sigma_entry,
         h_exit * inv_sigma_exit,
         hdot_exit - h_exit * input.eta_log_sigma_derivative_exit,
-        q_entry,
-        q_exit,
-        qdot_exit,
+        -input.eta_threshold_entry * inv_sigma_entry + link[0][0],
+        -input.eta_threshold_exit * inv_sigma_exit + link[1][0],
+        (1.0 + link[1][1]) * qdot_base_exit,
         -input.eta_log_sigma_exit,
         input.entry_active,
     );
@@ -1203,118 +733,40 @@ pub fn survival_location_scale_alo_row_geometry(
     )?
     .expect("positive-weight ALO row produces an exact kernel");
 
-    let (score, hessian) = match (input.time_wiggle.as_ref(), input.link_wiggle.as_ref()) {
-        (None, None) => {
-            let primary: [f64; SLS_ROW_K] = coordinate_values
-                .as_slice()
-                .expect("owned ALO coordinates are contiguous")
-                .try_into()
-                .expect("non-wiggle coordinate count is nine");
-            let (_, score, hessian) = sls_row_vgh_generated(&primary, &kernel);
-            (
-                Array1::from_vec(score.to_vec()),
-                Array2::from_shape_vec(
-                    (SLS_ROW_K, SLS_ROW_K),
-                    hessian.into_iter().flatten().collect(),
-                )
-                .expect("fixed survival location-scale Hessian shape"),
-            )
-        }
-        (time_wiggle, link_wiggle) => {
-            let arena = DynamicJetArena::new();
-            let variables = arena.alloc_slice_fill_with(dimension, |axis| {
-                DynamicOrder2::variable(coordinate_values[axis], axis, dimension, &arena)
-            });
-            let (time_entry, time_exit, time_derivative) = match time_wiggle {
-                None => (
-                    variables[0].clone(),
-                    variables[1].clone(),
-                    variables[2].clone(),
-                ),
-                Some(wiggle) => {
-                    let mut entry = variables[0].clone();
-                    let mut exit = variables[1].clone();
-                    let mut derivative_multiplier = variables[0].constant_like(1.0);
-                    for coefficient in 0..time_wiggle_dimension {
-                        let beta = &variables[SLS_ROW_K + coefficient];
-                        entry = entry.add(&beta.mul(&variables[0].compose_unary([
-                            wiggle.entry_basis[coefficient],
-                            wiggle.entry_basis_d1[coefficient],
-                            wiggle.entry_basis_d2[coefficient],
-                            wiggle.entry_basis_d3[coefficient],
-                            0.0,
-                        ])));
-                        exit = exit.add(&beta.mul(&variables[1].compose_unary([
-                            wiggle.exit_basis[coefficient],
-                            wiggle.exit_basis_d1[coefficient],
-                            wiggle.exit_basis_d2[coefficient],
-                            wiggle.exit_basis_d3[coefficient],
-                            0.0,
-                        ])));
-                        derivative_multiplier =
-                            derivative_multiplier.add(&beta.mul(&variables[1].compose_unary([
-                                wiggle.exit_basis_d1[coefficient],
-                                wiggle.exit_basis_d2[coefficient],
-                                wiggle.exit_basis_d3[coefficient],
-                                0.0,
-                                0.0,
-                            ])));
-                    }
-                    (entry, exit, derivative_multiplier.mul(&variables[2]))
-                }
-            };
-            let mut likelihood_variables = Vec::with_capacity(SLS_ROW_K + link_wiggle_dimension);
-            likelihood_variables.push(time_entry);
-            likelihood_variables.push(time_exit);
-            likelihood_variables.push(time_derivative);
-            likelihood_variables.extend(variables[3..SLS_ROW_K].iter().cloned());
-            likelihood_variables.extend(
-                variables[SLS_ROW_K + time_wiggle_dimension..]
-                    .iter()
-                    .cloned(),
-            );
-            let empty: &[f64] = &[];
-            let basis = match link_wiggle {
-                None => SlsWiggleRowBasis {
-                    b_u0: [empty, empty, empty, empty, empty],
-                    b_u1: [empty, empty, empty, empty, empty, empty],
-                },
-                // The ALO lowering is an ORDER-2 jet, so `compose_unary` reads
-                // slots 0..=2 only and the top slots are inert. They are filled
-                // with the third derivative the ALO input carries rather than
-                // with a fresh literal, so this site states no fourth or fifth
-                // derivative it does not have (gam#2695).
-                Some(wiggle) => SlsWiggleRowBasis {
-                    b_u0: [
-                        wiggle.entry_basis,
-                        wiggle.entry_basis_d1,
-                        wiggle.entry_basis_d2,
-                        wiggle.entry_basis_d3,
-                        wiggle.entry_basis_d3,
-                    ],
-                    b_u1: [
-                        wiggle.exit_basis,
-                        wiggle.exit_basis_d1,
-                        wiggle.exit_basis_d2,
-                        wiggle.exit_basis_d3,
-                        wiggle.exit_basis_d3,
-                        wiggle.exit_basis_d3,
-                    ],
-                },
-            };
-            let result = sls_row_nll_wiggle(
-                &likelihood_variables,
-                &kernel,
-                link_wiggle_dimension,
-                &basis,
-            );
-            (
-                Array1::from_vec(result.g().to_vec()),
-                Array2::from_shape_vec((dimension, dimension), result.h().to_vec())
-                    .expect("dynamic survival location-scale Hessian shape"),
-            )
-        }
+    // A Hessian reads a bend up to its third derivative.
+    let bend = |[entry, exit]: [[f64; 4]; 2]| Bend {
+        exit: [1.0 + exit[1], exit[2], exit[3], 0.0, 0.0],
+        entry: [1.0 + entry[1], entry[2], entry[3], 0.0],
     };
+    let row = SurvivalLsWiggleRow {
+        likelihood: Some((primary, kernel)),
+        time: bend(time),
+        link: bend(link),
+        tied: Tied::NONE,
+    };
+    let (gradient, hessian) = ChannelRow::<SLS_WIGGLE_K>::gradient_hessian(&row);
+
+    // The channels in the coordinates: a primary is one, and a wiggle's coefficient moves the
+    // Taylor coefficients by the derivatives of its basis.
+    let mut jacobian = Array2::<f64>::zeros((SLS_WIGGLE_K, dimension));
+    for primary in 0..SLS_ROW_K {
+        let wiggles_before = if primary < TIME_WIGGLE { 0 } else { LOCATION - TIME_WIGGLE };
+        jacobian[[primary + wiggles_before, primary]] = 1.0;
+    }
+    let mut column = SLS_ROW_K;
+    for (_, first, wiggle) in wiggles {
+        let Some(wiggle) = wiggle else { continue };
+        let columns = column..column + wiggle.beta.len();
+        for (start, basis) in [(first, wiggle.exit), (first + EXIT_ORDERS, wiggle.entry)] {
+            for (order, basis) in basis.into_iter().enumerate() {
+                let mut channel = jacobian.slice_mut(s![start + order, columns.clone()]);
+                channel.assign(&ArrayView1::from(basis));
+            }
+        }
+        column = columns.end;
+    }
+    let score = jacobian.t().dot(&ndarray::arr1(&gradient));
+    let hessian = symmetrize(&jacobian.t().dot(&ndarray::arr2(&hessian).dot(&jacobian)));
     if score.iter().any(|value| !value.is_finite())
         || hessian.iter().any(|value| !value.is_finite())
         || coordinate_values.iter().any(|value| !value.is_finite())
@@ -1328,25 +780,6 @@ pub fn survival_location_scale_alo_row_geometry(
         observed_hessian: hessian,
         coordinate_values,
     })
-}
-
-/// `J·e_a` for the unit vector at coefficient `a`, read from the row's channel rows: the same bits as
-/// [`SurvivalLsRowKernel::jacobian_action`] on `e_a`, without its dot products.
-#[inline]
-fn axis_direction_from_channel_cache(
-    chans: &[Option<(usize, Array1<f64>)>],
-    a: usize,
-) -> [f64; SLS_ROW_K] {
-    let mut dir = [0.0_f64; SLS_ROW_K];
-    for (c, slot) in chans.iter().enumerate() {
-        if let Some((off, ra)) = slot.as_ref()
-            && a >= *off
-            && a - *off < ra.len()
-        {
-            dir[c] = ra[a - *off];
-        }
-    }
-    dir
 }
 
 /// Adds `Jᵀ h J` of one row to `target`: `Σ_{a,b} h(a, b)·(row_a ⊗ row_b)` over the row's channels.
@@ -1536,69 +969,6 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
     ) {
         add_channel_pullback(&self.cached_channel_rows(row), |a, b| h[a][b], target);
     }
-
-    /// `{∂H/∂β[e_a]}` for every axis `a`, the generated third contraction per axis.
-    fn directional_derivative_all_axes_dense_override(
-        &self,
-        p: usize,
-    ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        if p != self.n_coefficients() {
-            return Some(Err(format!(
-                "directional_derivative_all_axes_dense_override: axis count {p} disagrees \
-                 with n_coefficients() {}",
-                self.n_coefficients(),
-            )));
-        }
-        Some(self.pullback_every_axis(
-            |_| (),
-            |primary, kernel, (), axis| sls_row_third_generated(primary, kernel, axis),
-        ))
-    }
-
-    /// `{H²dot[u, e_a]}` for every axis `a`, the generated fourth contraction per axis.
-    fn second_directional_derivative_all_axes_dense_override(
-        &self,
-        d_beta_u: &[f64],
-    ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        let p = self.n_coefficients();
-        if d_beta_u.len() != p {
-            return Some(Err(format!(
-                "second_directional_derivative_all_axes_dense_override: fixed direction has \
-                 {} entries, expected {p}",
-                d_beta_u.len(),
-            )));
-        }
-        Some(self.pullback_every_axis(
-            |row| self.jacobian_action(row, d_beta_u),
-            |primary, kernel, direction_u, axis| {
-                sls_row_fourth_generated(primary, kernel, direction_u, axis)
-            },
-        ))
-    }
-}
-
-impl crate::row_kernel::RowKernelFifth<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
-    fn row_fifth_contracted_all_axes(
-        &self,
-        row: usize,
-        direction_u: &[f64; SLS_ROW_K],
-        direction_v: &[f64; SLS_ROW_K],
-    ) -> Result<[[[f64; SLS_ROW_K]; SLS_ROW_K]; SLS_ROW_K], String> {
-        match self.row_nll_inputs_opt(row)? {
-            Some((primary, kernel)) => Ok(std::array::from_fn(|axis| {
-                let mut direction_w = [0.0; SLS_ROW_K];
-                direction_w[axis] = 1.0;
-                sls_row_fifth_generated(
-                    &primary,
-                    &kernel,
-                    direction_u,
-                    direction_v,
-                    &direction_w,
-                )
-            })),
-            None => Ok([[[0.0; SLS_ROW_K]; SLS_ROW_K]; SLS_ROW_K]),
-        }
-    }
 }
 
 /// The three coefficient-space views lowered from the same packed survival-LS
@@ -1729,11 +1099,10 @@ impl SurvivalLocationScaleFamily {
     pub(crate) const BLOCK_LINK_WIGGLE: usize = 3;
     pub(crate) const EVALUATE_PARALLEL_ROW_THRESHOLD: usize = 1024;
 
-    /// Whether [`SurvivalLsRowKernel`] carries this family's directional derivatives.
-    #[inline]
-    pub(crate) fn row_kernel_directional_supported(&self) -> bool {
-        // The rows with a link wiggle are [`SurvivalLsWiggleRow`]s.
-        self.x_link_wiggle.is_none()
+    /// Whether a wiggle bends the time transform or the location's index. The rows are then
+    /// [`SurvivalLsWiggleRow`]s, else those of [`SurvivalLsRowKernel`].
+    pub(crate) fn has_wiggle(&self) -> bool {
+        self.x_link_wiggle.is_some() || self.time_wiggle_ncols > 0
     }
 
     pub(crate) fn survival_ls_row_kernel_rescaled<'a>(
@@ -1805,7 +1174,7 @@ impl SurvivalLocationScaleFamily {
     ) -> Result<SlsCoefficientHessian, String> {
         use crate::row_kernel::RowKernel;
 
-        if self.x_link_wiggle.is_some() {
+        if self.has_wiggle() {
             return Err(SurvivalLocationScaleError::InternalInvariant {
                 reason: "the packed 24-pair survival-LS plan requires fixed non-wiggle geometry"
                     .to_string(),
@@ -2204,8 +1573,7 @@ impl SurvivalLocationScaleFamily {
         let (Some(knots), Some(degree)) = (self.wiggle_knots.as_ref(), self.wiggle_degree) else {
             return Ok(None);
         };
-        let [basis, basis_d1, basis_d2, basis_d3] =
-            survival_wiggle_derivatives(q0, knots, degree)?;
+        let [basis, basis_d1, basis_d2] = survival_wiggle_derivatives(q0, knots, degree)?;
         if basis.ncols() != beta_w.len() {
             return Err(SurvivalLocationScaleError::DimensionMismatch {
                 reason: format!(
@@ -2218,15 +1586,7 @@ impl SurvivalLocationScaleFamily {
         }
         let dq_dq0 = fast_av(&basis_d1, &beta_w) + 1.0;
         let d2q_dq02 = fast_av(&basis_d2, &beta_w);
-        let d3q_dq03 = fast_av(&basis_d3, &beta_w);
-        Ok(Some(SurvivalWiggleGeometry {
-            basis,
-            basis_d1,
-            basis_d2,
-            dq_dq0,
-            d2q_dq02,
-            d3q_dq03,
-        }))
+        Ok(Some(SurvivalWiggleGeometry { basis, basis_d1, dq_dq0, d2q_dq02 }))
     }
 
     pub(crate) fn time_wiggle_geometry(
@@ -2248,14 +1608,11 @@ impl SurvivalLocationScaleFamily {
         )?;
         let dq = fast_av(&stack.d1, &beta_w) + 1.0;
         let d2 = fast_av(&stack.d2, &beta_w);
-        let d3 = fast_av(&stack.d3, &beta_w);
         Ok(Some(SurvivalWiggleGeometry {
             basis: stack.value,
             basis_d1: stack.d1,
-            basis_d2: stack.d2,
             dq_dq0: dq,
             d2q_dq02: d2,
-            d3q_dq03: d3,
         }))
     }
 
@@ -2433,39 +1790,47 @@ impl SurvivalLocationScaleFamily {
         Ok(Some(axes))
     }
 
+    /// Every row's partial along inverse-link shape axis `axis` of `axes`.
+    fn link_shape_partials(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        axis: usize,
+        axes: usize,
+    ) -> Result<Vec<SurvivalExactRowKernel>, String> {
+        let rows = (0..self.n).into_par_iter();
+        rows.map(|row| Ok(self.link_shape_partial_rows(dynamic, row, axes)?[axis])).collect()
+    }
+
     /// First-order terms of inverse-link shape axis `axis` as a family-owned
     /// hyper axis (#2904): `objective_psi = ∂(−ℓ)/∂θ`, `score_psi = ∂θ ∇_β(−ℓ)`
-    /// and `hessian_psi = ∂θ ∇²_β(−ℓ)`, at fixed β: the row program on the row's partial
-    /// ([`Self::link_shape_partial_rows`]), pulled back through the row Jacobian. `None` when
-    /// the link has no free parameters.
+    /// and `hessian_psi = ∂θ ∇²_β(−ℓ)`, at fixed β: the score and the Hessian of the row's
+    /// partial ([`Self::link_shape_partial_rows`]). `None` when the link has no free
+    /// parameters.
     pub(crate) fn link_param_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
         axis: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        use crate::row_kernel::RowKernel;
-
         let Some(axes) = self.link_shape_axes(axis)? else {
             return Ok(None);
         };
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        let p_total = kernel.n_coefficients();
-        let mut objective_psi = 0.0;
-        let mut score_psi = vec![0.0; p_total];
-        let mut hessian_psi = Array2::<f64>::zeros((p_total, p_total));
-        for row in 0..self.n {
-            let partial = self.link_shape_partial_rows(&dynamic, row, axes)?[axis];
-            let primary = kernel.row_primary_values(row);
-            let (value, gradient, hessian) = sls_row_vgh_generated(&primary, &partial);
-            objective_psi += value;
-            kernel.jacobian_transpose_action(row, &gradient, &mut score_psi);
-            kernel.add_pullback_hessian(row, &hessian, &mut hessian_psi);
-        }
+        let partials = self.link_shape_partials(&dynamic, axis, axes)?;
+        let parts = |row: usize| Ok(Some(partials[row]));
+        let (score_psi, hessian_psi) = if self.has_wiggle() {
+            let (channels, rows) = self.wiggle_channels_of(&dynamic, parts)?;
+            (
+                channels.gradient::<SLS_WIGGLE_K, _>(&rows)?,
+                channels.hessian::<SLS_WIGGLE_K, _>(&rows)?,
+            )
+        } else {
+            let (channels, rows) = self.plain_channels_of(&dynamic, parts)?;
+            (channels.gradient::<SLS_ROW_K, _>(&rows)?, channels.hessian::<SLS_ROW_K, _>(&rows)?)
+        };
         Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi: Array1::from(score_psi),
-            hessian_psi,
+            objective_psi: partials.iter().map(|partial| partial.u0[0] + partial.u1[0]).sum(),
+            score_psi,
+            hessian_psi: hessian_psi.to_dense(),
             hessian_psi_operator: None,
         }))
     }
@@ -2479,39 +1844,20 @@ impl SurvivalLocationScaleFamily {
         &self,
         block_states: &[ParameterBlockState],
         axis: usize,
-        d_beta_flat: &[f64],
+        d: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        use crate::row_kernel::RowKernel;
-
         let Some(axes) = self.link_shape_axes(axis)? else {
             return Ok(None);
         };
         let dynamic = self.build_dynamic_geometry(block_states)?;
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        let p_total = kernel.n_coefficients();
-        if d_beta_flat.len() != p_total {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "inverse-link shape drift direction has length {}, expected {p_total}",
-                    d_beta_flat.len()
-                ),
-            }
-            .into());
-        }
-        let drift = par_try_reduce_rows(
-            self.n,
-            || Array2::<f64>::zeros((p_total, p_total)),
-            |mut acc, row| -> Result<Array2<f64>, String> {
-                let partial = self.link_shape_partial_rows(&dynamic, row, axes)?[axis];
-                let primary = kernel.row_primary_values(row);
-                let direction = kernel.jacobian_action(row, d_beta_flat);
-                let third = sls_row_third_generated(&primary, &partial, &direction);
-                kernel.add_pullback_hessian(row, &third, &mut acc);
-                Ok(acc)
-            },
-            |left, right| Ok(left + right),
-        )?;
-        Ok(Some(drift))
+        let partials = self.link_shape_partials(&dynamic, axis, axes)?;
+        let parts = |row: usize| Ok(Some(partials[row]));
+        let drift = if self.has_wiggle() {
+            hessian_along::<SLS_WIGGLE_K, _>(&self.wiggle_channels_of(&dynamic, parts)?, d)
+        } else {
+            hessian_along::<SLS_ROW_K, _>(&self.plain_channels_of(&dynamic, parts)?, d)
+        };
+        drift.map(Some)
     }
 
     /// The predictor state of `row` in `dynamic`: the one construction every
@@ -2643,8 +1989,8 @@ mod fifth_order_lowering_tests {
 #[cfg(test)]
 mod row_lowering_tests {
     use super::*;
-    use gam_math::jet_scalar::{DynamicOneSeed, DynamicTwoSeed, Order2};
-    use gam_math::nested_dual::JetField;
+    use gam_math::jet_scalar::Order2;
+    use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     type Channels = (f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]);
 
@@ -2704,6 +2050,128 @@ mod row_lowering_tests {
         }
     }
 
+    /// The value, gradient and Hessian of `sls_row_program` as one would write them by hand.
+    /// The time transform and the location enter every index with opposite signs, so one
+    /// product serves both. A part that the row doesn't have is skipped, as in the program.
+    #[inline(always)]
+    fn by_hand(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+        let mut value = 0.0;
+        let mut gradient = [0.0; SLS_ROW_K];
+        let mut hessian = [[0.0; SLS_ROW_K]; SLS_ROW_K];
+        let mut set = |i: usize, j: usize, entry: f64| {
+            hessian[i][j] = entry;
+            hessian[j][i] = entry;
+        };
+        let [part, first, second, ..] = kernel.u0;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let inv_sigma = (-p[7]).exp();
+            let index = (p[0] - p[4]) * inv_sigma;
+            let (slope, bend) = (first * inv_sigma, second * index + first);
+            let (square, mixed) = (second * inv_sigma * inv_sigma, bend * inv_sigma);
+            value += part;
+            gradient[0] = slope;
+            gradient[4] = -slope;
+            gradient[7] = -first * index;
+            set(0, 0, square);
+            set(0, 4, -square);
+            set(4, 4, square);
+            set(0, 7, -mixed);
+            set(4, 7, mixed);
+            set(7, 7, bend * index);
+        }
+        let residual = p[1] - p[3];
+        let (mut slope, mut square) = (0.0, 0.0);
+        let [part, first, second, ..] = kernel.u1;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let inv_sigma = (-p[6]).exp();
+            let index = residual * inv_sigma;
+            let bend = second * index + first;
+            let mixed = bend * inv_sigma;
+            value += part;
+            slope = first * inv_sigma;
+            square = second * inv_sigma * inv_sigma;
+            gradient[6] = -first * index;
+            set(1, 6, -mixed);
+            set(3, 6, mixed);
+            set(6, 6, bend * index);
+        }
+        let [part, first, second, ..] = kernel.g;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let rate = p[8];
+            let (by_rate, by_residual) = (second * rate, second * residual);
+            let mixed = by_rate * residual - first;
+            value += part;
+            slope -= first * rate;
+            square += by_rate * rate;
+            gradient[2] = first;
+            gradient[5] = -first;
+            gradient[8] = -first * residual;
+            set(1, 2, -by_rate);
+            set(2, 3, by_rate);
+            set(1, 5, by_rate);
+            set(3, 5, -by_rate);
+            set(1, 8, mixed);
+            set(3, 8, -mixed);
+            set(2, 2, second);
+            set(2, 5, -second);
+            set(5, 5, second);
+            set(2, 8, -by_residual);
+            set(5, 8, by_residual);
+            set(8, 8, by_residual * residual);
+        }
+        gradient[1] = slope;
+        gradient[3] = -slope;
+        set(1, 1, square);
+        set(1, 3, -square);
+        set(3, 3, square);
+        if kernel.log_scale != 0.0 {
+            value += kernel.log_scale * p[6];
+            gradient[6] += kernel.log_scale;
+        }
+        (value, gradient, hessian)
+    }
+
+    /// SPEC.md allows generated derivatives in the product where they are at least as fast
+    /// as hand-written ones: this row against [`by_hand`], timed in a release build.
+    #[test]
+    fn the_generated_row_is_as_fast_as_the_hand_written_one_932() {
+        for d in [0.0, 0.37, 1.0] {
+            let (p, kernel) = fixture(d);
+            assert_lowerings(&p, &kernel, &by_hand(&p, &kernel), &format!("by hand, d={d}"));
+        }
+        if cfg!(debug_assertions) {
+            return;
+        }
+        // Outlined, so that both sides are called in the same way.
+        #[inline(never)]
+        fn generated(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+            sls_row_vgh_generated(p, kernel)
+        }
+        #[inline(never)]
+        fn written(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+            by_hand(p, kernel)
+        }
+        type Row = fn(&[f64; SLS_ROW_K], &SurvivalExactRowKernel) -> Channels;
+        const ROWS_PER_CALL: usize = 64;
+        let mut gate = SpeedGate::open("SLS-ROW-VGH-932");
+        for (seed, d) in [(0x9320_5150, 0.0), (0x9320_5151, 1.0)] {
+            let (p, kernel) = fixture(d);
+            // Every row has an entry scale of its own, and the sum reads what depends on it.
+            let rows = |row: Row| {
+                batched(ROWS_PER_CALL, move |nudge: f64| {
+                    let mut p = p;
+                    p[7] += nudge;
+                    let (value, gradient, hessian) = row(&p, &kernel);
+                    value + gradient[4] + hessian[4][4] + hessian[4][7]
+                })
+            };
+            let timing = paired_interleaved(15, 5_000, seed, rows(generated), rows(written));
+            let what = format!("rows_per_call={ROWS_PER_CALL} event={d}");
+            gate.not_slower(&what, &timing, "generated", "written by hand");
+        }
+        gate.finish();
+    }
+
     /// A part that the row doesn't have must not meet its index, whose value and
     /// derivatives overflow in the far tail (#2342).
     #[test]
@@ -2730,201 +2198,5 @@ mod row_lowering_tests {
                 assert_close(actual, expected, &format!("{what}: tower gradient"));
             }
         }
-    }
-
-    /// Assert that a warm reused arena does no allocator work. After one warm row
-    /// and a `reset`, the arena's reserved size must not change at any later
-    /// `reset` or over any of 64 later rows. The arena grows only by adding a
-    /// chunk, its only allocator call, and the compaction in
-    /// `DynamicJetArena::reset` fires once, on the first reset.
-    fn assert_warm_arena_does_no_allocator_work(
-        order: usize,
-        row: impl Fn(&DynamicJetArena, f64) -> f64,
-    ) {
-        let mut arena = DynamicJetArena::new();
-        let mut checksum = row(&arena, 0.0);
-        arena.reset();
-        checksum += row(&arena, 1e-18);
-        let warm = arena.allocated_bytes();
-        assert!(warm > 0, "order {order}: the warm arena reserved nothing");
-        for index in 0..64usize {
-            arena.reset();
-            assert_eq!(
-                arena.allocated_bytes(),
-                warm,
-                "order {order}: allocator work at reset, the warm arena's reserved size changed \
-                 before row {index}"
-            );
-            checksum += row(&arena, (index + 2) as f64 * 1e-18);
-            assert_eq!(
-                arena.allocated_bytes(),
-                warm,
-                "order {order}: allocator work in row {index} of a warm arena"
-            );
-        }
-        assert!(checksum.is_finite(), "order {order}: non-finite checksum");
-    }
-
-    /// Positive control for `assert_warm_arena_does_no_allocator_work`: a row
-    /// whose allocation doubles on every call must be refused, so a passing count
-    /// means the warm arena really did no allocator work.
-    #[test]
-    #[should_panic(expected = "allocator work")]
-    fn warm_arena_count_refuses_a_row_that_grows_the_arena_932() {
-        let calls = std::cell::Cell::new(0u32);
-        assert_warm_arena_does_no_allocator_work(0, |arena, nudge| {
-            let len = 4096usize << calls.get();
-            calls.set(calls.get() + 1);
-            let slots = arena.alloc_slice_fill_with(len, |index| index as f64 + nudge);
-            slots[len - 1]
-        });
-    }
-
-    /// The wiggle row's program over the packed jets of runtime width, against the same
-    /// program over towers whose width `KW = SLS_ROW_K + pw` is fixed at compile time: the
-    /// Hessian, the third derivative along one direction and the fourth along two. The
-    /// packed jets reuse one arena from row to row.
-    #[test]
-    fn the_runtime_wiggle_jets_are_the_padded_static_towers_932() {
-        use gam_math::jet_scalar::{FixedRuntimeJet, OneSeed, TwoSeed};
-
-        // Small runtime wiggle width so the padded static parity tower is a
-        // clean fixed `KW`; production runs this same expression at runtime `pw`.
-        const PW: usize = 3;
-        const KW: usize = SLS_ROW_K + PW;
-
-        let (p9, kernel) = fixture(1.0);
-        let betaw = [0.13_f64, -0.21, 0.07];
-        let mut p: [f64; KW] = [0.0; KW];
-        p[..SLS_ROW_K].copy_from_slice(&p9);
-        p[SLS_ROW_K..].copy_from_slice(&betaw);
-
-        // Per-row warp basis stacks `[B, B', B'', B''', B'''']` at the base entry
-        // (`b_u0`) and `[B, …, B''''']` at the exit (`b_u1`) index, one entry per
-        // wiggle column. Synthetic but finite; the parity oracle certifies the
-        // lowering, not these numbers.
-        let b_u0_0 = [0.20_f64, -0.15, 0.09];
-        let b_u0_1 = [-0.11_f64, 0.22, -0.07];
-        let b_u0_2 = [0.05_f64, -0.03, 0.14];
-        let b_u0_3 = [-0.08_f64, 0.06, -0.02];
-        let b_u0_4 = [0.03_f64, -0.05, 0.11];
-        let b_u1_0 = [0.17_f64, 0.12, -0.19];
-        let b_u1_1 = [-0.09_f64, 0.04, 0.13];
-        let b_u1_2 = [0.06_f64, -0.11, 0.03];
-        let b_u1_3 = [-0.04_f64, 0.08, -0.05];
-        // The fourth- and fifth-derivative slots carry real, DISTINCT values
-        // rather than a repeat or a zero: this oracle certifies that the dynamic
-        // and the padded static lowering agree on the WHOLE tower, so a slot
-        // holding the same number as its neighbour could hide a lowering reading
-        // the wrong one (gam#2695, which put the true fourth derivative where a
-        // literal was, and then the true fifth where `m₁`'s top slot was `0.0`).
-        let b_u1_4 = [0.07_f64, -0.02, 0.10];
-        let b_u1_5 = [-0.06_f64, 0.09, -0.03];
-        let basis = SlsWiggleRowBasis {
-            b_u0: [&b_u0_0, &b_u0_1, &b_u0_2, &b_u0_3, &b_u0_4],
-            b_u1: [&b_u1_0, &b_u1_1, &b_u1_2, &b_u1_3, &b_u1_4, &b_u1_5],
-        };
-
-        let dir_u: [f64; KW] = [
-            0.7, -1.3, 0.4, 0.6, -0.5, 0.9, -0.2, 0.3, -0.8, 0.5, -0.6, 0.2,
-        ];
-        let dir_v: [f64; KW] = [
-            -0.4, 0.6, 1.1, -0.2, 0.8, -0.7, 0.5, -0.9, 0.1, -0.3, 0.4, -0.5,
-        ];
-
-        let band = |a: f64, b: f64| 1e-11 * a.abs().max(b.abs()).max(1.0);
-
-        // --- Parity oracle, order 2: runtime packed Hessian == padded static. ---
-        let arena2 = DynamicJetArena::new();
-        let dyn2_vars =
-            arena2.alloc_slice_fill_with(KW, |a| DynamicOrder2::variable(p[a], a, KW, &arena2));
-        let dyn2 = sls_row_nll_wiggle(dyn2_vars, &kernel, PW, &basis);
-        let fix2_vars: Vec<FixedRuntimeJet<Order2<KW>, KW>> = (0..KW)
-            .map(|a| FixedRuntimeJet::from_inner(Order2::variable(p[a], a)))
-            .collect();
-        let fix2 = sls_row_nll_wiggle(&fix2_vars, &kernel, PW, &basis).into_inner();
-        assert!(
-            (dyn2.value() - fix2.value()).abs() <= band(dyn2.value(), fix2.value()),
-            "wiggle order-2 value: dynamic {:+.15e} vs padded-static {:+.15e}",
-            dyn2.value(),
-            fix2.value(),
-        );
-        for a in 0..KW {
-            for b in 0..KW {
-                let d = dyn2.h()[a * KW + b];
-                let s = fix2.h()[a][b];
-                assert!(
-                    (d - s).abs() <= band(d, s),
-                    "wiggle order-2 H[{a}][{b}]: dynamic {d:+.15e} vs padded-static {s:+.15e}"
-                );
-            }
-        }
-
-        // --- Parity oracle, order 3: directional third contraction. ---
-        let arena3 = DynamicJetArena::new();
-        let dyn3_vars = arena3.alloc_slice_fill_with(KW, |a| {
-            DynamicOneSeed::seed_direction(p[a], a, dir_u[a], KW, &arena3)
-        });
-        let dyn3 = sls_row_nll_wiggle(dyn3_vars, &kernel, PW, &basis);
-        let dyn3_third = dyn3.contracted_third();
-        let fix3_vars: Vec<FixedRuntimeJet<OneSeed<KW>, KW>> = (0..KW)
-            .map(|a| FixedRuntimeJet::from_inner(OneSeed::seed_direction(p[a], a, dir_u[a])))
-            .collect();
-        let fix3_third = sls_row_nll_wiggle(&fix3_vars, &kernel, PW, &basis)
-            .into_inner()
-            .contracted_third();
-        for a in 0..KW {
-            for b in 0..KW {
-                let d = dyn3_third[a * KW + b];
-                let s = fix3_third[a][b];
-                assert!(
-                    (d - s).abs() <= band(d, s),
-                    "wiggle order-3 T[{a}][{b}]: dynamic {d:+.15e} vs padded-static {s:+.15e}"
-                );
-            }
-        }
-
-        // --- Parity oracle, order 4: second-directional fourth contraction. ---
-        let arena4 = DynamicJetArena::new();
-        let dyn4_vars = arena4.alloc_slice_fill_with(KW, |a| {
-            DynamicTwoSeed::seed(p[a], a, dir_u[a], dir_v[a], KW, &arena4)
-        });
-        let dyn4 = sls_row_nll_wiggle(dyn4_vars, &kernel, PW, &basis);
-        let dyn4_fourth = dyn4.contracted_fourth();
-        let fix4_vars: Vec<FixedRuntimeJet<TwoSeed<KW>, KW>> = (0..KW)
-            .map(|a| FixedRuntimeJet::from_inner(TwoSeed::seed(p[a], a, dir_u[a], dir_v[a])))
-            .collect();
-        let fix4_fourth = sls_row_nll_wiggle(&fix4_vars, &kernel, PW, &basis)
-            .into_inner()
-            .contracted_fourth();
-        for a in 0..KW {
-            for b in 0..KW {
-                let d = dyn4_fourth[a * KW + b];
-                let s = fix4_fourth[a][b];
-                assert!(
-                    (d - s).abs() <= band(d, s),
-                    "wiggle order-4 F[{a}][{b}]: dynamic {d:+.15e} vs padded-static {s:+.15e}"
-                );
-            }
-        }
-
-        assert_warm_arena_does_no_allocator_work(3, |arena, nudge| {
-            let mut pp = p;
-            pp[0] += nudge;
-            let vars = arena.alloc_slice_fill_with(KW, |a| {
-                DynamicOneSeed::seed_direction(pp[a], a, dir_u[a], KW, arena)
-            });
-            let out = sls_row_nll_wiggle(vars, &kernel, PW, &basis);
-            out.value() + out.contracted_third()[0]
-        });
-        assert_warm_arena_does_no_allocator_work(4, |arena, nudge| {
-            let mut pp = p;
-            pp[0] += nudge;
-            let vars = arena.alloc_slice_fill_with(KW, |a| {
-                DynamicTwoSeed::seed(pp[a], a, dir_u[a], dir_v[a], KW, arena)
-            });
-            let out = sls_row_nll_wiggle(vars, &kernel, PW, &basis);
-            out.value() + out.contracted_fourth()[0]
-        });
     }
 }

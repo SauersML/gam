@@ -1838,6 +1838,14 @@ pub(crate) fn penalized_multinomial_formula_parts(
             "multinomial response '{response_name}' must have at least 2 categorical levels (got {k})"
         );
     }
+    // A formula's front door reads a response of numbers as classes. A measurement then has a
+    // class for every row, and nothing to learn about any of them.
+    if k == data.values.nrows() {
+        crate::bail_invalid_estim!(
+            "multinomial fit: every row has a value of '{response_name}' of its own, so it is a \
+             measurement and not a class; use family='gaussian' or another family for numbers"
+        );
+    }
     let training_class_index = response_classes(data, y_col, &response_name, k)?;
     let raw_training_design = design
         .design

@@ -648,6 +648,7 @@ impl BernoulliMarginalSlopeFamily {
 #[cfg(test)]
 mod expected_information_2922_tests {
     use super::InformationSlot::{Coefficients, Design, LogFrailtyScale};
+    use super::super::test_support::{FlexFixture, difference_misses};
     use super::*;
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use std::sync::Arc;
@@ -718,8 +719,8 @@ mod expected_information_2922_tests {
         );
     }
 
-    /// The six standard-normal rows of `flex_verify_932_tests`' coefficient-surface
-    /// gate, with both flexible blocks, or on the rigid kernel.
+    /// The shared six rows under the standard normal, with both flexible blocks or on the rigid
+    /// kernel.
     fn six_row_fixture(
         flexible: bool,
     ) -> (
@@ -727,103 +728,13 @@ mod expected_information_2922_tests {
         Array1<f64>,
         Box<dyn Fn(&Array1<f64>) -> Vec<ParameterBlockState>>,
     ) {
-        let (mut family, one_row_states) =
-            crate::bms::flex_verify_932_tests::standard_normal_flex_fixture();
-        let n = 6usize;
-        let covariate = Array1::linspace(-0.9, 1.1, n);
-        let marginal_x =
-            Array2::from_shape_fn((n, 2), |(i, j)| if j == 0 { 1.0 } else { covariate[i] });
-        let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 { 1.0 } else { 0.5 * covariate[n - 1 - i] }
-        });
-        family.y = Arc::new(Array1::from_vec(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
-        family.weights = Arc::new(Array1::from_vec(vec![0.9, 1.1, 0.8, 1.0, 1.2, 0.7]));
-        family.z = Arc::new(Array1::linspace(-1.2, 1.4, n));
-        family.marginal_design = DesignMatrix::Dense(DenseDesignMatrix::from(marginal_x.clone()));
-        family.slope_design = DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone()));
-        let (score_beta, link_beta) = if flexible {
-            (one_row_states[2].beta.clone(), one_row_states[3].beta.clone())
-        } else {
-            family.score_warp = None;
-            family.link_dev = None;
-            (Array1::zeros(0), Array1::zeros(0))
-        };
-        let score_dim = score_beta.len();
-        let mut beta = Array1::<f64>::zeros(4 + score_dim + link_beta.len());
-        beta[0] = 0.18;
-        beta[1] = -0.12;
-        beta[2] = 0.32;
-        beta[3] = 0.08;
-        beta.slice_mut(s![4..4 + score_dim]).assign(&score_beta);
-        beta.slice_mut(s![4 + score_dim..]).assign(&link_beta);
-        let states_at = move |beta: &Array1<f64>| -> Vec<ParameterBlockState> {
-            let marginal_beta = beta.slice(s![0..2]).to_owned();
-            let slope_beta = beta.slice(s![2..4]).to_owned();
-            let mut states = vec![
-                ParameterBlockState {
-                    eta: marginal_x.dot(&marginal_beta),
-                    beta: marginal_beta,
-                },
-                ParameterBlockState {
-                    eta: slope_x.dot(&slope_beta),
-                    beta: slope_beta,
-                },
-            ];
-            if flexible {
-                states.push(ParameterBlockState {
-                    eta: Array1::zeros(n),
-                    beta: beta.slice(s![4..4 + score_dim]).to_owned(),
-                });
-                states.push(ParameterBlockState {
-                    eta: Array1::zeros(n),
-                    beta: beta.slice(s![4 + score_dim..]).to_owned(),
-                });
-            }
-            states
-        };
-        (family, beta, Box::new(states_at))
+        let fixture = FlexFixture::new(LatentMeasureKind::StandardNormal, 3).keep([flexible; 2]);
+        let (family, beta) = (fixture.family.clone(), fixture.beta.clone());
+        (family, beta, Box::new(move |beta: &Array1<f64>| fixture.states(beta)))
     }
 
     fn fixture_direction(p: usize, stride: usize, offset: usize, modulus: usize, shift: f64) -> Array1<f64> {
         Array1::from_shape_fn(p, |i| ((i * stride + offset) % modulus) as f64 / modulus as f64 - shift)
-    }
-
-    /// A Richardson central difference of `at` compared with `analytic`, on the bar of
-    /// `flex_verify_932_tests`' coefficient-surface gate: a resolved difference, agreement
-    /// to `1e-5` of the surface scale plus four difference uncertainties, and a surface
-    /// with curvature to compare.
-    fn difference_misses(
-        what: &str,
-        analytic: &Array2<f64>,
-        at: &dyn Fn(f64) -> Array2<f64>,
-    ) -> Vec<String> {
-        let step = 1e-3;
-        let coarse = (at(step) - at(-step)) / (2.0 * step);
-        let fine = (at(0.5 * step) - at(-0.5 * step)) / step;
-        let scale = analytic.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        let mut misses = Vec::new();
-        if !(scale > 1e-6) {
-            misses.push(format!("{what} carries no curvature on this fixture ({scale:.3e})"));
-        }
-        for (((row, column), &want), (&c, &f)) in analytic
-            .indexed_iter()
-            .zip(coarse.iter().zip(fine.iter()))
-        {
-            let value = (4.0 * f - c) / 3.0;
-            let uncertainty = (f - c).abs() / 3.0;
-            let denominator = scale.max(want.abs()).max(value.abs());
-            if !(uncertainty <= 0.05 * denominator) {
-                misses.push(format!(
-                    "{what}[{row}, {column}]: unresolved difference {value:.6e} ± {uncertainty:.3e}"
-                ));
-            }
-            if !((want - value).abs() <= 1e-5 * denominator + 4.0 * uncertainty) {
-                misses.push(format!(
-                    "{what}[{row}, {column}]: analytic={want:.9e} difference={value:.9e} uncertainty={uncertainty:.3e}"
-                ));
-            }
-        }
-        misses
     }
 
     /// gam#2922 condition (d): the first, second and third coefficient derivatives are
