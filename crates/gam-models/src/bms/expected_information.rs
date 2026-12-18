@@ -303,7 +303,7 @@ impl BernoulliMarginalSlopeFamily {
         second_design: Option<&PsiDesignMap>,
         all_axes: bool,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let order = slots.len() + usize::from(all_axes);
         let mut maps = slots
@@ -547,7 +547,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let (p, r) = (slices.total, primary.total);
         if weight.dim() != (p, p) {
@@ -650,6 +650,7 @@ mod expected_information_2922_tests {
     use super::InformationSlot::{Coefficients, Design, LogFrailtyScale};
     use super::super::test_support::{FlexFixture, difference_misses};
     use super::*;
+    use crate::test_support::design_derivative;
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use std::sync::Arc;
 
@@ -976,11 +977,13 @@ mod expected_information_2922_tests {
         // Axes 0 and 1 move the marginal design, axis 0 along the second design map `x_ab`
         // as axis 1 moves; axis 2 moves the slope design. `t_ab` displaces axis 0's own map.
         let blocks_at = |t_ab: f64| {
-            let mut derivative_a = design_psi_derivative(&x_a + &(&x_ab * t_ab));
-            derivative_a.x_psi_psi = Some(vec![Array2::zeros((n, 2)), x_ab.clone()]);
+            let second = vec![Array2::zeros((n, 2)), x_ab.clone()];
             vec![
-                vec![derivative_a, design_psi_derivative(x_b.clone())],
-                vec![design_psi_derivative(x_c.clone())],
+                vec![
+                    design_derivative(0, &x_a + &(&x_ab * t_ab), second),
+                    design_derivative(1, x_b.clone(), Vec::new()),
+                ],
+                vec![design_derivative(0, x_c.clone(), Vec::new())],
             ]
         };
         let mut misses = Vec::new();
@@ -991,14 +994,15 @@ mod expected_information_2922_tests {
             let label = if flexible { "flexible" } else { "rigid" };
             let base_blocks = blocks_at(0.0);
             for (psi_i, psi_j, block_j, x_j) in [(0usize, 1usize, 0usize, &x_b), (0, 2, 1, &x_c), (2, 2, 1, &x_c)] {
-                let pair = family
-                    .psi_pair(&base_blocks, psi_i, psi_j)
-                    .expect("psi pair")
-                    .expect("the fixture axes move designs");
-                let along_pair = [Design(&pair.first), Design(&pair.second)];
+                let [first, second] =
+                    [psi_i, psi_j].map(|psi| axis_at(&family, &base_blocks, psi));
+                let second_design = family
+                    .psi_second_design(&base_blocks, &first, &second)
+                    .expect("second design");
+                let along_pair = [Design(&first), Design(&second)];
                 let what = format!("{label} d_psi{psi_j} d_psi{psi_i} I");
                 let value = family
-                    .expected_information(&states, &along_pair, pair.second_design.as_ref())
+                    .expected_information(&states, &along_pair, second_design.as_ref())
                     .expect("d2_psi I");
                 misses.extend(difference_misses(&what, &value, &|t| {
                     let (displaced, moved) = displaced_design(&family, &states, block_j, x_j, t);
@@ -1008,7 +1012,7 @@ mod expected_information_2922_tests {
                         .expect("displaced d_psi I")
                 }));
                 let drifts = family
-                    .expected_information_all_axes(&states, &along_pair, pair.second_design.as_ref())
+                    .expected_information_all_axes(&states, &along_pair, second_design.as_ref())
                     .expect("d2_psi D I");
                 assert_eq!(drifts.len(), p);
                 for (coefficient_axis, analytic) in drifts.iter().enumerate() {
@@ -1019,7 +1023,7 @@ mod expected_information_2922_tests {
                         analytic,
                         &|t| {
                             family
-                                .expected_information(&states_at(&(&beta + &(&unit * t))), &along_pair, pair.second_design.as_ref())
+                                .expected_information(&states_at(&(&beta + &(&unit * t))), &along_pair, second_design.as_ref())
                                 .expect("shifted d2_psi I")
                         },
                     ));
@@ -1094,7 +1098,7 @@ mod expected_information_2922_tests {
             moved
         };
         let x_psi = Array2::from_shape_fn((6, 2), |(i, j)| 0.3 * ((i + 2 * j) as f64 * 0.41).sin());
-        let derivative_blocks = vec![vec![design_psi_derivative(x_psi)], Vec::new()];
+        let derivative_blocks = vec![vec![design_derivative(0, x_psi, Vec::new())], Vec::new()];
         let axis = axis_at(&family, &derivative_blocks, 0);
         let published = |slots: &[InformationSlot<'_>], at: &BernoulliMarginalSlopeFamily, states: &[ParameterBlockState]| {
             at.expected_information(states, slots, None).expect("frailty-scale derivative")
@@ -1251,7 +1255,8 @@ mod expected_information_2922_tests {
         states: &[ParameterBlockState],
     ) -> Vec<(String, Array2<f64>)> {
         let n = family.y.len();
-        let derivative_blocks = vec![vec![design_psi_derivative(Array2::from_elem((n, 1), 0.3))], Vec::new()];
+        let moved = Array2::from_elem((n, 1), 0.3);
+        let derivative_blocks = vec![vec![design_derivative(0, moved, Vec::new())], Vec::new()];
         let axis = axis_at(family, &derivative_blocks, 0);
         let direction = Array1::from_vec(vec![0.6, -0.8]);
         let mut out = Vec::new();
@@ -1398,25 +1403,6 @@ mod expected_information_2922_tests {
             .expect("the fixture axis moves a design")
     }
 
-    /// A design hyperparameter derivative that moves only the design (no penalty motion).
-    fn design_psi_derivative(x_psi: Array2<f64>) -> crate::custom_family::CustomFamilyBlockPsiDerivative {
-        let width = x_psi.ncols();
-        crate::custom_family::CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi,
-            s_psi: Array2::zeros((width, width)),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: None,
-            s_psi_psi: None,
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }
-    }
-
     /// The six-row fixture with design block `block_idx` (marginal or slope) moved to
     /// `X + t·∂_ψX` at fixed `β`.
     fn displaced_design(
@@ -1460,7 +1446,7 @@ mod expected_information_2922_tests {
             let states = states_at(&beta);
             let p = beta.len();
             let x_psi = Array2::from_shape_fn((6, 2), |(i, j)| 0.3 * ((i + 2 * j) as f64 * 0.41).sin());
-            let derivative_blocks = vec![vec![design_psi_derivative(x_psi.clone())], Vec::new()];
+            let derivative_blocks = vec![vec![design_derivative(0, x_psi.clone(), Vec::new())], Vec::new()];
             let axis = axis_at(&family, &derivative_blocks, 0);
             let label = if flexible { "flexible" } else { "rigid" };
             let value = family

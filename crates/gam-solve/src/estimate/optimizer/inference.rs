@@ -24,7 +24,7 @@ use gam_linalg::curvature_resolution::MeasuredHessianError;
 use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_ata, fast_atb, inverse_of_upper};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
-use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ProblemHints, ResourcePolicy};
+use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ResourcePolicy};
 
 fn failed(reason: String) -> EstimationError {
     EstimationError::RemlOptimizationFailed(reason)
@@ -57,7 +57,7 @@ pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservat
     // Two PIRLS Hessians, the reparameterization and its copy, the factor, the
     // exported precision and the transformed penalty.
     const FACTORIZED_STATE: usize = 7;
-    let policy = ResourcePolicy::for_problem(ProblemHints::default());
+    let policy = ResourcePolicy::default_library();
     if !policy.material_policy().allow_operator_materialization {
         return (false, None);
     }
@@ -317,14 +317,13 @@ pub(super) fn inverse_root(
         &fit.state.canonical_penalties,
     )?;
     let lambdas = fit.lambdas.to_vec();
-    let inputs = crate::estimate::reml::laml_logdet::HessianRootInputs {
-        design: fit.state.x(),
-        weights: weights.view(),
-        penalties: &penalties,
-        lambdas: &lambdas,
-        data_root: Some(&fit.state.data_root_cache),
-    };
-    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(&inputs).map_err(failed)?;
+    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(
+        fit.state.x(),
+        weights.view(),
+        &penalties,
+        &lambdas,
+    )
+    .map_err(failed)?;
     if triangle.nrows() < triangle.ncols() || triangle.diag().iter().any(|&pivot| pivot == 0.0) {
         return Ok(factor.inverse_root());
     }
@@ -1036,7 +1035,7 @@ fn published_inverse_diagonal(
     let qs = &fit.pirls.reparam_result.qs;
     // A chunk holds its right-hand side and its solution at once.
     let chunk = gam_runtime::resource::rows_for_target_bytes(
-        ResourcePolicy::for_problem(ProblemHints::default())
+        ResourcePolicy::default_library()
             .row_chunk_target_bytes
             .min(MemoryGovernor::global().remaining_bytes()),
         qs.ncols().saturating_mul(2),

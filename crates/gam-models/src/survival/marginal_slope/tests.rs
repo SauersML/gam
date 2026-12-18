@@ -2483,8 +2483,9 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let log_target = crate::probability::normal_logcdf(q1v);
     let log_slope = rate_cold.abs();
     let [.., summed] = cold
-        .flex_index(gv, Some(&beta_h), Some(&beta_w))
-        .expect("row index")
+        .flex_deviations(Some(&beta_h), Some(&beta_w))
+        .expect("deviations")
+        .at_slope(gv)
         .log_tail(CalibrationLaw::declared(law), a_cold, 1.0)
         .expect("row calibration at its root");
     let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, 0) + summed;

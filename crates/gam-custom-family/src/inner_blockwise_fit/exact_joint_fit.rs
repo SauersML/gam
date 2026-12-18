@@ -667,18 +667,16 @@ impl Window {
     }
 }
 
-/// The trust radius, whether it cut the last accepted step, and how finely `F` can be read, as
-/// the trials so far have shown.
+/// The trust radius, and whether it cut the last accepted step.
 struct Search {
     radius: f64,
     cut: bool,
-    resolution: ObjectiveResolutionWitness,
 }
 
 impl Search {
     /// Whether a step of metric length `length` lowers `F` as `predicted`, to what the two
-    /// values resolve. A step that does sets the next radius.
-    fn accepts(
+    /// values resolve.
+    fn accepts_values(
         &mut self,
         from: &PenalizedObjective,
         to: &PenalizedObjective,
@@ -686,20 +684,24 @@ impl Search {
         length: f64,
     ) -> bool {
         let actual = from.value - to.value;
-        let accumulation = from.accumulation_with(to);
-        self.resolution.observe(length, actual, predicted, accumulation);
-        let measured = self.resolution.measured();
-        let band = joint_objective_evaluation_band(measured, accumulation.roundoff_ceiling());
+        // The sum of the terms at both ends bounds the rounding of the difference, so half of it
+        // is one value's share. Where the bound is not finite it bounds nothing.
+        let rounding = from.accumulation_with(to).roundoff_ceiling();
+        let rounding = if rounding.is_finite() { rounding } else { 0.0 };
+        let slack = joint_objective_roundoff_slack(from.value, to.value).max(rounding);
+        to.value <= from.value + slack && self.accepts(actual, predicted, length, 0.5 * rounding)
+    }
+
+    /// Whether a step of metric length `length` that lowers `F` by `actual`, known to `band`,
+    /// lowers it as `predicted`. A step that does sets the next radius.
+    fn accepts(&mut self, actual: f64, predicted: f64, length: f64, band: f64) -> bool {
         let update =
             update_joint_trust_region_radius(self.radius, length, actual, predicted, band);
-        let slack =
-            joint_objective_roundoff_slack(from.value, to.value, measured).max(2.0 * band);
-        let accepted = update.accepted && to.value <= from.value + slack;
-        if accepted {
+        if update.accepted {
             self.cut = reaches_trust_boundary(length, self.radius);
             self.radius = update.new_radius;
         }
-        accepted
+        update.accepted
     }
 }
 
@@ -716,6 +718,8 @@ struct Iterate {
     penalty: PenaltyValue,
     /// The Jeffreys information, where the data leave some direction to the prior.
     information: Option<JeffreysInformation>,
+    /// Its term, where judging the iterate already took it.
+    jeffreys: Option<JeffreysTerm>,
     objective: PenalizedObjective,
 }
 
@@ -802,6 +806,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             hessian,
             penalty,
             information,
+            jeffreys: None,
             objective,
         })
     }
@@ -885,9 +890,29 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         information.term(self.family, &at.states, self.specs, at.workspace.as_ref())
     }
 
+    /// `−∇F` at a trial, which keeps the Jeffreys term for the next cycle.
+    fn downhill(&self, trial: &mut Iterate) -> Result<Array1<f64>, CustomFamilyError> {
+        let beta = flatten_state_betas(&trial.states, self.specs);
+        let joint = self.options.joint_penalties.as_deref();
+        let penalty =
+            joint_penalty_gradient(&self.ranges, self.roots.s_lambdas(), &beta, joint);
+        let mut downhill = &trial.gradient - &penalty;
+        trial.jeffreys = self.jeffreys_term(trial)?;
+        if let Some(jeffreys) = trial.jeffreys.as_ref() {
+            downhill += &jeffreys.term.gradient;
+        }
+        Ok(downhill)
+    }
+
     /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
     /// trial of a cycle is usually accepted, so its likelihood is read off a workspace that its
     /// gradient then reads too.
+    ///
+    /// The fall of `F` is the difference of its two values, unless the model predicts less than
+    /// half of their digits show. Terms that cancel within a row round by more than any bound on
+    /// the sum of the rows says, and near the mode that rounding would refuse every step. A fall
+    /// that small is read off the slopes at both ends (Hager and Zhang 2005), and the values only
+    /// have to agree in those digits.
     fn try_step(
         &self,
         at: &Iterate,
@@ -918,10 +943,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         // gains, and less than `F` resolves.
         let predicted = model.reduction(delta);
         let start = at.objective.value;
-        let readable = joint_objective_roundoff_slack(start, start, search.resolution.measured());
+        let readable = joint_objective_roundoff_slack(start, start);
         if !(predicted.is_finite() && predicted > -readable) {
             return Ok(Err(Refusal::Model));
         }
+        let half_digits = f64::EPSILON.sqrt() * (1.0 + start.abs());
+        let by_slopes = predicted <= half_digits;
         let mut states = at.states.clone();
         for (b, &(start, end)) in self.ranges.iter().enumerate() {
             let raw = &at.states[b].beta + &delta.slice(s![start..end]);
@@ -952,12 +979,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         let without_likelihood = self.objective(0.0, &penalty, information.as_ref());
         let level = PenalizedObjective { value: at.objective.value, ..without_likelihood };
         let highest = level.value
-            + joint_objective_roundoff_slack(
-                level.value,
-                level.value,
-                search.resolution.measured(),
-            )
-            .max(at.objective.accumulation_with(&level).roundoff_ceiling());
+            + readable
+                .max(at.objective.accumulation_with(&level).roundoff_ceiling())
+                .max(if by_slopes { half_digits } else { 0.0 });
         let evaluated =
             self.trial_log_likelihood(&states, highest - without_likelihood.value, first);
         let refuse = |error: CustomFamilyError| {
@@ -968,19 +992,34 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             Ok(evaluated) => evaluated,
             Err(error) => return refuse(error),
         };
-        if self.jeffreys_basis.is_none() || at.information.is_some() {
+        let knows_term = self.jeffreys_basis.is_none() || at.information.is_some();
+        if knows_term && !by_slopes {
             let objective = self.objective(log_likelihood, &penalty, information.as_ref());
-            return if search.accepts(&at.objective, &objective, predicted, length) {
+            return if search.accepts_values(&at.objective, &objective, predicted, length) {
                 self.iterate(states, workspace, information).map(Ok)
             } else {
                 Ok(Err(Refusal::Objective))
             };
         }
-
-        // Where the term is zero at the iterate, it can still act at the trial. The Hessian there decides, and an accepted step needs it next anyway.
-        if -log_likelihood + penalty.value > highest {
+        if without_likelihood.value - log_likelihood > highest {
             return Ok(Err(Refusal::Objective));
         }
+        type Verdict = Result<Result<Iterate, Refusal>, CustomFamilyError>;
+        let mut judge = |mut trial: Iterate| -> Verdict {
+            let accepted = if by_slopes {
+                let actual = model.fall_by_slopes(delta, &self.downhill(&mut trial)?);
+                search.accepts(actual, predicted, length, readable)
+            } else {
+                search.accepts_values(&at.objective, &trial.objective, predicted, length)
+            };
+            Ok(if accepted { Ok(trial) } else { Err(Refusal::Objective) })
+        };
+        if knows_term {
+            return judge(self.iterate(states, workspace, information)?);
+        }
+
+        // Where the term is zero at the iterate, it can still act at the trial. The Hessian there
+        // decides, and an accepted step needs it next anyway.
         let loaded = self.iterate(states, workspace, None).and_then(|trial| {
             let hessian = self.hessian(&trial)?;
             Ok((trial, hessian))
@@ -997,15 +1036,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             }
             Err(error) => return Err(error),
         };
-        let trial = match self.with_curvature(trial, hessian) {
-            Ok(trial) => trial,
-            Err(error) => return refuse(error),
-        };
-        Ok(if search.accepts(&at.objective, &trial.objective, predicted, length) {
-            Ok(trial)
-        } else {
-            Err(Refusal::Objective)
-        })
+        match self.with_curvature(trial, hessian) {
+            Ok(trial) => judge(trial),
+            Err(error) => refuse(error),
+        }
     }
 
     /// What the solve returns at its last iterate, where `∇F` is `gradient`. A certified mode
@@ -1189,7 +1223,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut search = Search {
         radius: START_RADIUS,
         cut: false,
-        resolution: ObjectiveResolutionWitness::default(),
     };
     // The objective where an escape was last sought from the start radius.
     let mut sought_escape_at: Option<f64> = None;
@@ -1223,7 +1256,10 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             reason = Reason::NonFiniteCurvature { cycle };
             break;
         }
-        let jeffreys = problem.jeffreys_term(&at)?;
+        let jeffreys = match at.jeffreys.take() {
+            Some(term) => Some(term),
+            None => problem.jeffreys_term(&at)?,
+        };
         if let Some(jeffreys) = jeffreys.as_ref() {
             rhs += &jeffreys.term.gradient;
         }
@@ -1295,8 +1331,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let spectrum = &model.spectrum;
         // No trust region can referee a decrement below what one evaluation of the
         // objective resolves (#2695).
-        let resolution = search.resolution.measured();
-        let floor = joint_objective_roundoff_slack(objective, objective, resolution);
+        let floor = joint_objective_roundoff_slack(objective, objective);
         let mut bands = spectrum.decrement_rounding_bands();
         bands.identified = bands.identified.max(floor);
         bands.weakly_identified = bands.weakly_identified.max(floor);
@@ -1325,7 +1360,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let distance = certificate_distance(&reading, &targets);
         let objective_tol = inner_tol * (1.0 + objective.abs());
         let escapes_within = |radius: f64| {
-            spectrum.negative_curvature_escape_is_resolvable(radius, objective_tol.max(resolution))
+            spectrum.negative_curvature_escape_is_resolvable(radius, objective_tol)
         };
         saddle = escapes_within(search.radius);
         // Refusals at earlier iterates can leave a radius that hides an escape. It is sought
@@ -1333,7 +1368,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         if distance <= 1.0
             && !saddle
             && escapes_within(START_RADIUS)
-            && sought_escape_at.is_none_or(|value| value - objective > resolution)
+            && sought_escape_at.is_none_or(|value| value - objective > floor)
         {
             sought_escape_at = Some(objective);
             search.radius = START_RADIUS;
@@ -1364,7 +1399,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             cut: search.cut,
         };
         if let Some((rate, distance)) =
-            window.stalls(now, &targets, inner_max_cycles - cycle, resolution)
+            window.stalls(now, &targets, inner_max_cycles - cycle, floor)
         {
             let ray = last_step.as_ref().map_or(DescendingRayReading::NoRay, |step| {
                 descending_ray_reading(
@@ -1392,8 +1427,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 search.radius = search.radius.max(whole);
             }
         }
-        let radius_before = search.radius;
-        search.resolution.start_ladder();
         let mut refusals = [0usize; 4];
         let accepted = loop {
             let mut delta = step_within(search.radius)?;
@@ -1408,16 +1441,10 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             }
             search.radius = shrunk_trust_radius(search.radius, model.length(&delta));
         };
-        // The ladder measured how finely F can be read, so shrinks that rested on a
-        // finer reading did not happen.
-        let resolution_rose = search.resolution.measured() > resolution;
-        if resolution_rose {
-            search.radius = radius_before;
-        }
         let Some((next, length)) = accepted else {
             // No radius down to the floor gave the escape sought here, so the next cycle judges
             // this iterate without it.
-            if resolution_rose || sought_escape_at == Some(objective) {
+            if sought_escape_at == Some(objective) {
                 at.hessian = Some(likelihood);
                 continue;
             }
@@ -1447,9 +1474,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     }
     log::debug!(
         "[joint-newton] terminal converged={} cycles={cycles}/{inner_max_cycles} \
-         best_residual={best_residual:.3e} refused_resolution={:?} state={terminal:?}",
+         best_residual={best_residual:.3e} state={terminal:?}",
         certified.is_some(),
-        search.resolution.refused(),
     );
     problem.result(at, -rhs, certified, terminal, cycles)
 }

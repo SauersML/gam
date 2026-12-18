@@ -11,7 +11,7 @@ or be rejected *up front* with a clear link/configuration error. Instead:
 
 * the parse-time gate ``linkname_supports_joint_wiggle``
   (``crates/gam-terms/src/inference/formula_dsl.rs:1499``) admits every link
-  except ``sas``/``beta-logistic``, so ``flexible(loglog)`` / ``flexible(cauchit)``
+  except ``beta-logistic``, so ``flexible(loglog)`` / ``flexible(cauchit)``
   pass validation, but
 * the actual wiggle solver only implements ``{logit, probit, cloglog}``
   (``binomial_inverse_link_supports_joint_wiggle``, same file ~line 1558,

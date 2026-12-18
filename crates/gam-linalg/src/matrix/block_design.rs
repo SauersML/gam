@@ -1,10 +1,12 @@
 //! Horizontal concatenation of design blocks.
 
-use crate::faer_ndarray::fast_ab;
+use crate::faer_ndarray::{fast_ab, fast_xt_diag_y};
 use super::dense_design::DenseDesignMatrix;
 use super::design::DesignMatrix;
-use super::gram::{certify_signed_weights, weighted_crossprod_dense};
-use super::materialize::merge_operator_materialization_policies;
+use super::gram::certify_signed_weights;
+use super::materialize::{
+    dense_materialization_chunk_rows, merge_operator_materialization_policies,
+};
 use super::operator::{
     DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
 };
@@ -12,7 +14,7 @@ use super::random_effect::RandomEffectOperator;
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
-use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, CowArray, Ix2, s};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 use std::ops::Range;
@@ -112,6 +114,59 @@ impl DesignBlock {
         }
     }
 
+    /// The rows `rows` as a dense block, borrowed where the block is a dense array.
+    fn rows(&self, rows: Range<usize>) -> Result<CowArray<'_, f64, Ix2>, String> {
+        match self.as_dense_ref() {
+            Some(dense) => Ok(dense.slice(s![rows, ..]).into()),
+            None => Ok(self.try_row_chunk(rows).map_err(|error| error.to_string())?.into()),
+        }
+    }
+
+    /// `selfᵀ·diag(weights)·right` for two blocks of the same rows, neither of which is formed as
+    /// a whole. The weights are finite and may be negative: the observed curvature of a
+    /// non-canonical link is.
+    pub(super) fn weighted_cross(
+        &self,
+        weights: &Array1<f64>,
+        right: &Self,
+    ) -> Result<Array2<f64>, String> {
+        match (self, right) {
+            (Self::Intercept(_), _) => {
+                return Ok(right.apply_transpose(weights).insert_axis(Axis(0)));
+            }
+            (_, Self::Intercept(_)) => {
+                return Ok(self.apply_transpose(weights).insert_axis(Axis(1)));
+            }
+            (Self::RandomEffect(a), Self::RandomEffect(b)) => {
+                return Ok(a.weighted_cross_with_levels(b, weights));
+            }
+            (Self::RandomEffect(_), _) => {
+                return Ok(right.weighted_cross(weights, self)?.reversed_axes());
+            }
+            _ => {}
+        }
+        if let (Some(x), Some(y)) = (self.as_dense_ref(), right.as_dense_ref()) {
+            return Ok(fast_xt_diag_y(x, weights, y));
+        }
+        let n = weights.len();
+        let written_out = match right {
+            Self::RandomEffect(_) => self.ncols(),
+            _ => self.ncols() + right.ncols(),
+        };
+        let chunk_rows = dense_materialization_chunk_rows(n, written_out);
+        let mut cross = Array2::<f64>::zeros((self.ncols(), right.ncols()));
+        for start in (0..n).step_by(chunk_rows) {
+            let rows = start..(start + chunk_rows).min(n);
+            let x = self.rows(rows.clone())?;
+            let w = weights.slice(s![rows.clone()]);
+            match right {
+                Self::RandomEffect(levels) => levels.add_weighted_cross(rows, x.view(), w, &mut cross),
+                _ => cross += &fast_xt_diag_y(&x, &w, &right.rows(rows)?),
+            }
+        }
+        Ok(cross)
+    }
+
     pub(super) fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
         certify_signed_weights("DesignBlock::diag_xtw_x", weights, self.nrows())?;
         match self {
@@ -152,8 +207,8 @@ impl DesignBlock {
 ///
 /// Each block can be dense or operator-based.  The coefficient vector β is
 /// partitioned by block, and the forward product is the sum of per-block
-/// contributions.  Cross-block terms in X'WX are computed via specialized
-/// methods on `RandomEffectOperator` for efficiency.
+/// contributions.  Cross-block terms in X'WX come from
+/// `DesignBlock::weighted_cross`.
 #[derive(Clone)]
 pub struct BlockDesignOperator {
     pub blocks: Vec<DesignBlock>,
@@ -197,68 +252,6 @@ impl BlockDesignOperator {
     /// The columns of block `index`.
     fn columns(&self, index: usize) -> Range<usize> {
         self.col_offsets[index]..self.col_offsets[index + 1]
-    }
-
-    fn weighted_cross_chunked(
-        &self,
-        left: &DesignBlock,
-        right: &DesignBlock,
-        weights: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let pi = left.ncols();
-        let pj = right.ncols();
-        let mut cross = Array2::<f64>::zeros((pi, pj));
-        for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-            let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-            let left_chunk = left.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-            let right_chunk = right.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-            for local in 0..(end - start) {
-                let wi = weights[start + local];
-                if wi == 0.0 {
-                    continue;
-                }
-                for a in 0..pi {
-                    let scaled = wi * left_chunk[[local, a]];
-                    if scaled == 0.0 {
-                        continue;
-                    }
-                    for b in 0..pj {
-                        cross[[a, b]] += scaled * right_chunk[[local, b]];
-                    }
-                }
-            }
-        }
-        Ok(cross)
-    }
-
-    /// `X_iᵀ·diag(w)·X_j` for two different blocks. A weight may be negative: the
-    /// observed curvature of a non-canonical link is.
-    fn cross_block(
-        &self,
-        i: usize,
-        j: usize,
-        weights: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let (left, right) = (&self.blocks[i], &self.blocks[j]);
-        match (left, left.as_dense_ref(), right, right.as_dense_ref()) {
-            (DesignBlock::Intercept(_), _, _, _) => {
-                Ok(right.apply_transpose(weights).insert_axis(Axis(0)))
-            }
-            (_, _, DesignBlock::Intercept(_), _) => {
-                Ok(left.apply_transpose(weights).insert_axis(Axis(1)))
-            }
-            (DesignBlock::RandomEffect(a), _, DesignBlock::RandomEffect(b), _) => {
-                a.weighted_cross_with_re(b, weights)
-            }
-            (DesignBlock::RandomEffect(levels), _, _, Some(y)) => {
-                Ok(levels.weighted_cross_with_dense(y, weights)?.reversed_axes())
-            }
-            (_, Some(x), DesignBlock::RandomEffect(levels), _) => {
-                levels.weighted_cross_with_dense(x, weights)
-            }
-            (_, Some(x), _, Some(y)) => weighted_crossprod_dense(x, weights, y),
-            _ => self.weighted_cross_chunked(left, right, weights),
-        }
     }
 
     /// One value per row: `fill` writes those of the rows it is given.
@@ -356,7 +349,7 @@ impl LinearOperator for BlockDesignOperator {
                 .slice_mut(s![rows.clone(), rows.clone()])
                 .assign(&block.diag_xtw_x(weights)?);
             for j in i + 1..self.blocks.len() {
-                let cross = self.cross_block(i, j, weights)?;
+                let cross = block.weighted_cross(weights, &self.blocks[j])?;
                 let columns = self.columns(j);
                 result.slice_mut(s![columns.clone(), rows.clone()]).assign(&cross.t());
                 result.slice_mut(s![rows.clone(), columns]).assign(&cross);

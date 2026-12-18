@@ -2,12 +2,12 @@
 //! the law that share no code with it, and every order of its derivatives against differences of
 //! the order below, with the intercept solved again at every displaced point.
 
-use super::flex_index::ScoreLaw;
+use super::flex_index::CalibrationLaw;
 use super::flex_row::{FOURTH_DEGREE, FlexRow, GRADIENT_DEGREE, HESSIAN_DEGREE, THIRD_DEGREE};
 use super::hessian_paths::BernoulliMarginalSlopeRowExactContext;
 use super::test_support::{FlexFixture, difference_misses_at, five_point_law};
 use super::*;
-use crate::latent_anchor::{anchor_residual_rounding, smaller_tail_log_target, solve_log_tail_root};
+use crate::latent_anchor::{anchor_residual_rounding, smaller_tail_log_target};
 
 /// One row at its primaries `p = (q, b, β_h, β_w)`, without the deviations the fit leaves out.
 struct Case {
@@ -176,7 +176,8 @@ fn a_flexible_row_is_its_likelihood_at_the_root_of_its_calibration() {
         let (family, name) = (&case.fixture.family, &case.name);
         let (q, b, [beta_h, beta_w]) = (case.p[0], case.p[1], case.coefficients(&case.p));
         let a = case.root(&case.p).intercept;
-        let index = family.flex_index(beta_h.as_ref(), beta_w.as_ref()).expect("index");
+        let deviations =
+            family.flex_deviations(beta_h.as_ref(), beta_w.as_ref()).expect("deviations");
         let grid = family.training_row_grid(case.row).expect("the row's law");
         let (scores, log_weights) = case.law();
         if let (Some(grid), Some(link)) = (&grid, &family.link_dev) {
@@ -185,15 +186,14 @@ fn a_flexible_row_is_its_likelihood_at_the_root_of_its_calibration() {
             past_both_ends |= ends[0].min(ends[1]) < left && ends[0].max(ends[1]) > right;
         }
         let eta = case.index(a, &scores);
-        for (survival_side, sign) in [(false, 1.0), (true, -1.0)] {
+        for sign in [1.0, -1.0] {
             let terms: Vec<f64> =
                 eta.iter().zip(&log_weights).map(|(eta, w)| w + normal_logcdf(sign * eta)).collect();
             let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let log_tail = top + terms.iter().map(|term| (term - top).exp()).sum::<f64>().ln();
-            let own = index
-                .tail(a, b, ScoreLaw::declared(grid.as_deref()), survival_side)
-                .expect("tail")
-                .log_tail;
+            let [own, ..] = family
+                .with_row_law(case.row, |law| deviations.at_slope(b).log_tail(law, a, sign))
+                .expect("tail");
             assert!((own - log_tail).abs() <= 1e-9, "{name}: log tail {own} against {log_tail}");
             let marginal = normal_logcdf(sign * q);
             assert!(
@@ -217,76 +217,73 @@ fn the_root_of_a_flexible_row_does_not_depend_on_its_seed_3333() {
         let family = &case.fixture.family;
         let (q, b, [beta_h, beta_w]) = (case.p[0], case.p[1], case.coefficients(&case.p));
         let root = case.root(&case.p).intercept;
-        let index = family.flex_index(beta_h.as_ref(), beta_w.as_ref()).expect("index");
-        let grid = family.training_row_grid(case.row).expect("the row's law");
-        let (survival_side, log_target) = (q >= 0.0, smaller_tail_log_target(q));
-        let residual = |a: f64| {
-            index
-                .tail(a, b, ScoreLaw::declared(grid.as_deref()), survival_side)?
-                .log_residual(survival_side, log_target)
-        };
-        let at_root = residual(root).expect("residual");
-        let resolution = 4.0 * at_root.rounding / at_root.first.abs();
-        for shift in [-0.75, 0.75, 3.0] {
-            let (other, _) =
-                solve_log_tail_root(root + shift, survival_side, residual, "test", || case.name.clone())
-                    .expect("root");
-            assert!(
-                (other - root).abs() <= resolution,
-                "{}: {other} from a seed {shift} away, {root} before (resolution {resolution:e})",
-                case.name
-            );
-        }
+        let deviations =
+            family.flex_deviations(beta_h.as_ref(), beta_w.as_ref()).expect("deviations");
+        let index = deviations.at_slope(b);
+        let sign = if q >= 0.0 { -1.0 } else { 1.0 };
+        family
+            .with_row_law(case.row, |law| {
+                let [_, by_a, _, _, summed] = index.log_tail(law, root, sign)?;
+                let rounding = summed + anchor_residual_rounding(smaller_tail_log_target(q), 0);
+                let resolution = 4.0 * rounding / by_a.abs();
+                for shift in [-0.75, 0.75, 3.0] {
+                    let (other, _) = index.solve(law, q, root + shift)?;
+                    assert!(
+                        (other - root).abs() <= resolution,
+                        "{}: {other} from a seed {shift} away, {root} before (resolution \
+                         {resolution:e})",
+                        case.name
+                    );
+                }
+                Ok(())
+            })
+            .expect("a root from every seed");
     }
 }
 
 /// gam#4504: with its deviations at zero a row's index is `a + b·z` on every cell between its
-/// edges, so its tail is `Φ(h)` with `h = ∓a/s`, `s = √(1 + b²)`, and its first two derivatives over
-/// the tail are `λ(h)/s` and `∓h·λ(h)/s²`, `λ = φ/Φ`. The sum over nodes returns all three to its own
-/// bound on both sides of `|h| ≈ 37.5`, where the tail leaves the numbers. With deviations, what the
+/// edges, so its tail is `T = Φ(h)` with `h = ±a/s`, `s = √(1 + b²)`. With `λ = φ/Φ` at `h`, `T_a/T`
+/// is `±λ/s`, `T_aa/T` is `−h·λ/s²` and `T_b/T` is `−h·b·λ/s²`. The sum over nodes returns all four
+/// on both sides of `|h| ≈ 37.5`, where the tail leaves the numbers. With deviations, what the
 /// cells' windows leave out stays small beside the tail there.
 #[test]
 fn the_normal_tail_is_exact_on_both_sides_of_the_underflow_4504() {
     let mut fixture = FlexFixture::new(LatentMeasureKind::StandardNormal, 3);
     fixture.family.gaussian_frailty_sd = None;
     let family = &fixture.family;
-    let zeros = |deviation: &Option<DeviationRuntime>| {
-        deviation.as_ref().map(|deviation| Array1::zeros(deviation.basis_dim()))
-    };
-    let (warp, link) = (zeros(&family.score_warp), zeros(&family.link_dev));
-    let index = family.flex_index(warp.as_ref(), link.as_ref()).expect("index");
     let states = fixture.states(&fixture.beta);
     let [warp, link] = [2, 3].map(|block| &states[block].beta * 10.0);
-    let bent = family.flex_index(Some(&warp), Some(&link)).expect("index");
+    let [no_warp, no_link] = [&warp, &link].map(|beta| Array1::zeros(beta.len()));
+    let straight = family.flex_deviations(Some(&no_warp), Some(&no_link)).expect("deviations");
+    let bent = family.flex_deviations(Some(&warp), Some(&link)).expect("deviations");
+    let law = CalibrationLaw::declared(None);
     for b in [0.35_f64, 3.0, -2.0] {
         let s = b.hypot(1.0);
-        for (survival_side, sign) in [(false, 1.0), (true, -1.0)] {
+        for sign in [1.0, -1.0] {
             for h in [-1.0_f64, -8.0, -20.0, -40.0, -60.0] {
-                let tail = index
-                    .tail(sign * h * s, b, ScoreLaw::declared(None), survival_side)
-                    .expect("tail");
-                let (log_tail, mills) = signed_probit_logcdf_and_mills_ratio(h);
-                let band =
-                    tail.tail_rounding_ratio + anchor_residual_rounding(log_tail, tail.summands);
+                let a = sign * h * s;
+                let [log_tail, by_a, by_aa, by_b, summed] =
+                    straight.at_slope(b).log_tail(law, a, sign).expect("tail");
+                let (exact, mills) = signed_probit_logcdf_and_mills_ratio(h);
+                let band = summed + anchor_residual_rounding(exact, 300);
+                let bend = h * mills / (s * s);
                 for (what, got, want, size) in [
-                    ("log T", tail.log_tail, log_tail, 1.0),
-                    ("P'/T", tail.density_ratio, mills / s, mills / s),
-                    ("P''/T", tail.density_slope_ratio, -sign * h * mills / (s * s), h * mills / (s * s)),
+                    ("ln T", log_tail, exact, 1.0),
+                    ("T_a/T", by_a, sign * mills / s, mills / s),
+                    ("T_aa/T", by_aa, -bend, bend.abs()),
+                    ("T_b/T", by_b, -bend * b, mills / s + (bend * b).abs()),
                 ] {
                     assert!(
-                        (got - want).abs() <= band * size.abs(),
-                        "b={b} survival={survival_side} h={h}: {what} {got:+.17e} against {want:+.17e}"
+                        (got - want).abs() <= band * size,
+                        "b={b} sign={sign} h={h}: {what} {got:+.17e} against {want:+.17e}"
                     );
                 }
                 // With bent cells there is no closed form, but a sum as good, however deep the tail.
-                let tail = bent
-                    .tail(sign * h * s, b, ScoreLaw::declared(None), survival_side)
-                    .expect("tail");
-                let residual = tail.log_residual(survival_side, log_tail).expect("residual");
+                let [log_tail, .., summed] =
+                    bent.at_slope(b).log_tail(law, a, sign).expect("tail");
                 assert!(
-                    residual.value.is_finite() && tail.tail_rounding_ratio <= 1e-14,
-                    "b={b} survival={survival_side} h={h}: {residual:?}, {:e} left out",
-                    tail.tail_rounding_ratio
+                    log_tail.is_finite() && summed <= 1e-13,
+                    "b={b} sign={sign} h={h}: ln T {log_tail}, held to {summed:e}"
                 );
             }
         }

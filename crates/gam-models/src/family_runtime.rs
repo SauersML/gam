@@ -38,7 +38,6 @@ pub fn strategy_from_fit(
         FittedLinkState::Standard(Some(link)) => Some(InverseLink::Standard(link)),
         FittedLinkState::Standard(None) => None,
         FittedLinkState::LatentCLogLog { state } => Some(InverseLink::LatentCLogLog(state)),
-        FittedLinkState::Sas { state, .. } => Some(InverseLink::Sas(state)),
         FittedLinkState::BetaLogistic { state, .. } => Some(InverseLink::BetaLogistic(state)),
         FittedLinkState::Mixture { state, .. } => Some(InverseLink::Mixture(state)),
     };
@@ -106,7 +105,7 @@ impl ResolvedFamilyStrategy {
                 latent_cloglog_inverse_link_jet(quadctx, eta, se_eta.hypot(state.latent_sd))
                     .map(|v| v.mean)
             }
-            (_, InverseLink::Sas(state) | InverseLink::BetaLogistic(state)) => {
+            (_, InverseLink::BetaLogistic(state)) => {
                 integrated_inverse_link_jetwith_state(
                     quadctx,
                     link_function,
@@ -168,7 +167,7 @@ impl ResolvedFamilyStrategy {
             }
             (
                 _,
-                InverseLink::Standard(_) | InverseLink::Sas(_) | InverseLink::BetaLogistic(_),
+                InverseLink::Standard(_) | InverseLink::BetaLogistic(_),
             ) => self.quadrature_meanvariance(eta, se_eta),
             (_, InverseLink::LatentCLogLog(_) | InverseLink::Mixture(_)) => {
                 let mean = self.posterior_mean(quadctx, eta, se_eta)?;
@@ -466,13 +465,13 @@ mod log_link_public_jet_tests {
     /// has no digit of it. At a wide `se` the two agree.
     #[test]
     fn quadrature_variances_survive_a_small_standard_error() {
-        use gam_problem::{LatentCLogLogState, LinkComponent, MixtureLinkState, SasLinkState};
-        let shape = SasLinkState { epsilon: 0.2, log_delta: -0.1, delta: (-0.1_f64).exp() };
+        use gam_problem::{
+            BetaLogisticState, LatentCLogLogState, LinkComponent, MixtureLinkState,
+        };
         let links = [
             InverseLink::Standard(StandardLink::LogLog),
             InverseLink::Standard(StandardLink::Cauchit),
-            InverseLink::Sas(shape),
-            InverseLink::BetaLogistic(shape),
+            InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.2, log_delta: -0.1 }),
             InverseLink::LatentCLogLog(LatentCLogLogState::new(0.4).unwrap()),
             InverseLink::Mixture(MixtureLinkState {
                 components: vec![LinkComponent::Probit, LinkComponent::CLogLog],

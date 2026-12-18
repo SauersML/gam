@@ -48,6 +48,7 @@ use super::*;
 use crate::custom_family::{
     CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout,
 };
+use crate::test_support::design_derivative;
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, build_survival_marginal_slope_baseline_geometry,
     survival_baseline_config_from_theta,
@@ -404,15 +405,7 @@ fn derivative_blocks(axis: PsiAxis) -> Vec<Vec<CustomFamilyBlockPsiDerivative>> 
         PsiAxis::SlopeDesign => slope_design_derivative(),
         PsiAxis::Baseline(_) => panic!("a baseline ψ axis owns no design derivative"),
     };
-    let entry = vec![CustomFamilyBlockPsiDerivative::new(
-        None,
-        x_psi,
-        Array2::zeros((2, 2)),
-        None,
-        None,
-        None,
-        None,
-    )];
+    let entry = vec![design_derivative(0, x_psi, Vec::new())];
     match axis {
         PsiAxis::MarginalDesign => vec![Vec::new(), entry, Vec::new()],
         PsiAxis::SlopeDesign => vec![Vec::new(), Vec::new(), entry],
@@ -773,15 +766,7 @@ fn slope_design_psi_on_a_follow_up_margin_matches_finite_difference_2767() {
     let blocks = vec![
         Vec::new(),
         Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative::new(
-            None,
-            slope_design_derivative(),
-            Array2::zeros((2, 2)),
-            None,
-            None,
-            None,
-            None,
-        )],
+        vec![design_derivative(0, slope_design_derivative(), Vec::new())],
     ];
     let (family, states) = tensored_slope_family_at(0.0);
     assert!(
@@ -1469,15 +1454,7 @@ fn anchored_design_psi_hessian_drift_matches_finite_difference_3123() {
 /// Two design ψ axes: a marginal length scale, then a slope length scale.
 fn two_design_axis_blocks() -> Vec<Vec<CustomFamilyBlockPsiDerivative>> {
     let axis = |x_psi: Array2<f64>| {
-        CustomFamilyBlockPsiDerivative::new(
-            None,
-            x_psi,
-            Array2::zeros((2, 2)),
-            None,
-            None,
-            None,
-            None,
-        )
+        design_derivative(0, x_psi, Vec::new())
     };
     vec![
         Vec::new(),

@@ -234,7 +234,7 @@ fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
         let ab = a.dot(&b.t());
         &ab + &ab.t()
     };
-    let op = DenseSpectralOperator::from_symmetric_on_identified_subspace(&l.dot(&l.t()), 0)
+    let op = DenseSpectralOperator::from_symmetric_with_structural_rank(&l.dot(&l.t()), 2)
         .expect("positive semidefinite fixture");
     assert_eq!(op.active_rank(), 2);
     let (h_s, h_t, h_st) = (sym(&e, &l), sym(&g, &l), sym(&e, &g));
@@ -262,37 +262,94 @@ fn rank_deficient_logdet_cross_prices_the_rotating_null_space() {
     );
 }
 
-/// On an over-smoothed rail `tr(G·λS)` tends to `rank(S)` and its cross trace to `−rank(S)`; the
-/// outer slope and curvature are the `1/λ` that is left (#2298, #2348). Over a curvature `B` the
-/// penalty of one row `r` has both in closed form, with `m = λ·rᵀB⁻¹r`: `log|B + λrrᵀ| − ρ` has the
-/// slope `−1/(1 + m)` and the curvature `m/(1 + m)²`. The row may fill its block, leave a null
-/// space in it (#2331), or act beside a direction that the pseudo-determinant drops (#2354).
-#[test]
-fn a_railed_penalty_keeps_its_slope_and_its_curvature() {
-    let (p, lambda) = (5, 1.0e6_f64);
-    let slanted = array![0.5_f64, 0.5, 0.1, 0.7, 0.0];
-    let constant = array![1.0_f64, 1.0, 1.0, 0.0, 0.0] / 3.0_f64.sqrt();
-    let second_difference = array![[1.0, -2.0, 1.0]];
-    let outer = |v: &Array1<f64>| Array2::from_shape_fn((p, p), |(i, j)| v[i] * v[j]);
-    // `B = I + bend·vvᵀ`.
-    for (root, start, v, bend, mode, dropped) in [
-        (array![[3.0_f64.sqrt()]], 0, &slanted, 0.5, PseudoLogdetMode::Smooth, 0),
-        (second_difference.clone(), 1, &slanted, 0.5, PseudoLogdetMode::Smooth, 0),
-        (second_difference, 0, &constant, 1.0e-12 - 1.0, PseudoLogdetMode::HardPseudo, 1),
-    ] {
-        let end = start + root.ncols();
-        let mut row = Array1::<f64>::zeros(p);
-        row.slice_mut(ndarray::s![start..end]).assign(&root.row(0));
-        let h = Array2::<f64>::eye(p) + outer(v) * bend + outer(&row) * lambda;
-        let op = DenseSpectralOperator::from_symmetric_with_mode(&h, mode).unwrap();
-        assert_eq!(op.active_rank(), p - dropped);
-        let m = lambda * (row.dot(&row) - bend / (1.0 + bend) * row.dot(v).powi(2));
-        let drift = BlockRootDrift { root: root.view(), start, end, scale: lambda };
-        let slope = op.fused_logdet_gradient_minus_rank(0, &drift);
-        let curvature = op.fused_logdet_hessian_diagonal_block(0, &drift);
-        assert_relative_eq!(slope, -1.0 / (1.0 + m), epsilon = 1e-12);
-        assert_relative_eq!(curvature, m / (1.0 + m).powi(2), epsilon = 1e-12);
+fn second_difference_root(p: usize) -> Array2<f64> {
+    let mut d2 = Array2::<f64>::zeros((p.saturating_sub(2), p));
+    for i in 0..p.saturating_sub(2) {
+        d2[[i, i]] = 1.0;
+        d2[[i, i + 1]] = -2.0;
+        d2[[i, i + 2]] = 1.0;
     }
+    d2
+}
+
+/// A penalty of strength 1e6 leaves `tr(H⁻¹·λS)` a millionth away from its rank. That millionth is
+/// the slope in `ln λ`, all the data still say about the direction, and the curvature is as small.
+/// Both are those of exact rational arithmetic on `H`: for a penalty of full rank on its block, for
+/// one with a null space, and for the slope of one that shares its block with a second penalty,
+/// where `λ·tr(S_λ⁺S)` is no integer (#2298, #2331, #2348).
+#[test]
+fn a_strong_penalty_leaves_the_exact_slope_and_curvature_of_the_log_determinant() {
+    let strength = 1.0e6_f64;
+    let data = array![
+        [0.90_f64, 0.10, -0.05, 0.02, 0.01],
+        [0.10, 1.30, 0.08, -0.04, 0.03],
+        [-0.05, 0.08, 1.10, 0.06, -0.02],
+        [0.02, -0.04, 0.06, 0.80, 0.05],
+        [0.01, 0.03, -0.02, 0.05, 1.20],
+    ];
+    let spectral =
+        |h: &Array2<f64>| DenseSpectralOperator::from_symmetric(h).expect("a positive definite H");
+    let close = |found: f64, exact: f64| {
+        assert!((found - exact).abs() <= 1.0e-12, "{found:e}, exactly {exact:e}")
+    };
+    for (root, slope, curvature) in [
+        (array![[3.0_f64.sqrt()]], -2.96179931434e-7, 2.96179843712e-7),
+        (array![[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]], -1.38416950286e-6, 1.38416829291e-6),
+    ] {
+        let width = root.ncols();
+        let mut h = data.clone();
+        h.slice_mut(ndarray::s![..width, ..width]).scaled_add(strength, &root.t().dot(&root));
+        let drift = BlockRootDrift { root: root.view(), start: 0, end: width, scale: strength };
+        let op = spectral(&h);
+        close(op.fused_logdet_gradient_minus_rank(0, &drift), slope);
+        close(op.fused_logdet_hessian_diagonal_block(0, &drift), curvature);
+    }
+
+    let curved = second_difference_root(5);
+    let sloped = Array2::from_shape_fn((4, 5), |(i, j)| match j.wrapping_sub(i) {
+        0 => 1.0,
+        1 => -1.0,
+        _ => 0.0,
+    });
+    let penalties = [curved.t().dot(&curved), sloped.t().dot(&sloped)];
+    let lambdas = [strength, 3.0];
+    let mut h = data;
+    for (penalty, lambda) in penalties.iter().zip(lambdas) {
+        h.scaled_add(lambda, penalty);
+    }
+    let joint =
+        super::super::penalty_logdet::PenaltyPseudologdet::from_components(&penalties, &lambdas)
+            .expect("two penalties on one block");
+    let drift = BlockRootDrift { root: curved.view(), start: 0, end: 5, scale: strength };
+    let (slope, share) =
+        spectral(&h).fused_logdet_gradient_weighted_block(0, &drift, &joint.w_factor, 0);
+    close(slope, -1.63681105836e-6);
+    assert!(
+        (share - 2.9999925000292).abs() <= 1.0e-9,
+        "the first penalty's share of log|S| is {share}"
+    );
+}
+
+/// A direction the pseudo-determinant drops can lie in the block of a strong penalty: here
+/// `Hv = 1e-12·v` in the block of one row `r`, and `H` is `I + λrrᵀ` on the rest. With `m = λ·rᵀr`,
+/// `log|H|₊ − ln λ` has the slope `−1/(1 + m)` and the curvature `m/(1 + m)²` (#2354).
+#[test]
+fn a_dropped_direction_leaves_the_exact_slope_and_curvature_of_the_rest_2354() {
+    let (p, strength) = (5, 1.0e6_f64);
+    let root = second_difference_root(3);
+    let mut h = Array2::<f64>::eye(p);
+    let mut block = h.slice_mut(ndarray::s![..3, ..3]);
+    block -= (1.0 - 1.0e-12) / 3.0;
+    block.scaled_add(strength, &root.t().dot(&root));
+    let op = DenseSpectralOperator::from_symmetric_with_mode(&h, PseudoLogdetMode::HardPseudo)
+        .expect("a finite matrix");
+    assert_eq!(op.active_rank(), p - 1);
+    let drift = BlockRootDrift { root: root.view(), start: 0, end: 3, scale: strength };
+    let m = strength * 6.0;
+    let slope = op.fused_logdet_gradient_minus_rank(0, &drift);
+    assert_relative_eq!(slope, -1.0 / (1.0 + m), epsilon = 1e-12);
+    let curvature = op.fused_logdet_hessian_diagonal_block(0, &drift);
+    assert_relative_eq!(curvature, m / (1.0 + m).powi(2), epsilon = 1e-12);
 }
 
 /// The fused diagonal is `tr(G·A)` plus the cross trace of `A` with itself for a spectrum with a
@@ -316,43 +373,6 @@ fn fused_logdet_hessian_diagonal_keeps_the_dropped_mode_coupling() {
         let fused = op.fused_logdet_hessian_diagonal_block(0, &drift);
         assert_relative_eq!(fused, explicit + cross, max_relative = 1e-12);
     }
-}
-
-/// Where penalties share a span, `∂_ρ log|S_λ|₊ = λ_k·tr(S_λ⁺S_k)` is no integer, and the slope on
-/// the rail is what the trace leaves of it (#2331). Here second differences at `λ = 1e6` lie on
-/// first differences at 3. With `μ` the eigenvalues `2 − √2, 2, 2 + √2` of the differences of
-/// differences, the derivative is `Σ 1e6·μ/(1e6·μ + 3)`; the slope is from rational arithmetic.
-#[test]
-fn a_railed_penalty_keeps_its_slope_where_another_shares_its_span() {
-    let p = 5;
-    let difference = |rows: usize, stencil: &[f64]| {
-        Array2::from_shape_fn((rows, p), |(i, j)| {
-            j.checked_sub(i).and_then(|offset| stencil.get(offset)).copied().unwrap_or(0.0)
-        })
-    };
-    let coords = [difference(3, &[1.0, -2.0, 1.0]), difference(4, &[1.0, -1.0])]
-        .map(PenaltyCoordinate::from_dense_root);
-    let lambdas = [1.0e6, 3.0];
-    let mut h = Array2::from_shape_fn((p, p), |(i, j)| match i.abs_diff(j) {
-        0 => 0.7 + 0.1 * i as f64,
-        apart => 0.03 / (1.0 + apart as f64),
-    });
-    for (coord, lambda) in coords.iter().zip(lambdas) {
-        h += &coord.scaled_dense_matrix(lambda);
-    }
-    let op = DenseSpectralOperator::from_symmetric(&h).unwrap();
-    let (whitening, start) = overlapping_penalty_whitening(&coords, &lambdas, &[0, 1])
-        .expect("both penalties have roots");
-    let (root, ..) = coords[0].block_local_root().expect("a dense root");
-    let drift = BlockRootDrift { root: root.view(), start: 0, end: p, scale: lambdas[0] };
-    let (slope, derivative) =
-        op.fused_logdet_gradient_weighted_block(0, &drift, &whitening, start);
-    let short: f64 = [-1.0_f64, 0.0, 1.0]
-        .map(|side| 3.0 / (1.0e6 * (2.0 + side * std::f64::consts::SQRT_2) + 3.0))
-        .iter()
-        .sum();
-    assert_relative_eq!(derivative, 3.0 - short, epsilon = 1e-9);
-    assert_relative_eq!(slope, -1.349_799_628_387_8e-6, epsilon = 1e-12);
 }
 
 /// #2644: `tr(G(H)·λS)` is read through the penalty's root. Its square carries a rounding of
@@ -1395,8 +1415,9 @@ fn assert_design_drift_projections_agree(
 /// share a cache, so products kept for one must not reach another.
 #[test]
 fn a_design_drift_is_the_matrix_written_out_2735() {
-    use crate::estimate::reml::{HyperDesignDerivative, ImplicitDerivLevel};
+    use crate::estimate::reml::HyperDesignDerivative;
     use gam_linalg::matrix::SignedWeightsArc;
+    use gam_problem::PsiDerivative;
 
     let (n, n_knots, n_axes, p, rank) = (7usize, 3usize, 2usize, 5usize, 3usize);
     let pairs = n * n_knots;
@@ -1413,8 +1434,8 @@ fn a_design_drift_is_the_matrix_written_out_2735() {
         0,
         n_axes,
     ));
-    let derivative = |level: ImplicitDerivLevel| {
-        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), level, 1..4, p))
+    let derivative = |which: PsiDerivative| {
+        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), which, 1..4, p))
     };
     let dense = Arc::new(HyperDesignDerivative::from(Array2::from_shape_fn((n, p), |(i, j)| {
         ((i + 2 * j) as f64 * 0.23).cos() - 0.05 * i as f64
@@ -1433,16 +1454,16 @@ fn a_design_drift_is_the_matrix_written_out_2735() {
         &half + &half.t()
     };
 
-    let (first, second) = (ImplicitDerivLevel::First(0), ImplicitDerivLevel::First(1));
+    let (first, second) = (PsiDerivative::First(0), PsiDerivative::First(1));
     let moving = || Some(weights(0.8, 0.1, 0.5));
     let mixed = vec![
-        (derivative(ImplicitDerivLevel::First(0)), Some(weights(-0.1, 0.3, 0.7))),
-        (derivative(ImplicitDerivLevel::First(1)), Some(weights(0.2, 0.4, 0.3))),
-        (derivative(ImplicitDerivLevel::SecondCross(0, 1)), moving()),
+        (derivative(PsiDerivative::First(0)), Some(weights(-0.1, 0.3, 0.7))),
+        (derivative(PsiDerivative::First(1)), Some(weights(0.2, 0.4, 0.3))),
+        (derivative(PsiDerivative::Second(0, 1)), moving()),
     ];
     let square = vec![
-        (derivative(ImplicitDerivLevel::First(1)), None),
-        (derivative(ImplicitDerivLevel::SecondDiag(1)), moving()),
+        (derivative(PsiDerivative::First(1)), None),
+        (derivative(PsiDerivative::Second(1, 1)), moving()),
     ];
     let cache = ProjectedFactorCache::default();
     for (name, moved, cross) in [
@@ -1852,7 +1873,7 @@ impl ConeFaceSwitch {
             let input = Arc::new(self.cone(gradient, profiled_scale));
             let first = self.rows.slice(ndarray::s![0..1, ..]);
             let precision = self.fit.precision(rho) - &(first.t().dot(&first) * self.dent);
-            let (term, lambda) = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
+            let term = ConeNormalizerTerm::price(&input, &solution.beta, &precision)
                 .unwrap_or_else(|refusal| {
                     panic!("the fixture's constrained mode prices its term at {rho:?}: {refusal}")
                 });
@@ -1862,6 +1883,7 @@ impl ConeFaceSwitch {
                 "the term lifts a curvature exactly where the objective curves down, at {rho:?}"
             );
             solution.mode_response_op = Some(smooth(&precision));
+            let lambda = &precision + &term.added_rows().curvature();
             solution.hessian_op = factor_joint_hessian(&lambda, PseudoLogdetMode::PositiveDefinite)
                 .expect("Λ = M + AᵀT̃A is positive definite at a strict cone minimum");
             solution.cone_normalizer = Some(Arc::new(term));
@@ -2050,7 +2072,8 @@ fn a_constrained_log_determinant_is_exact_under_a_strong_penalty_3209() {
         fixture.cone(gradient, None),
     );
     let term = solution.cone_normalizer.as_ref().expect("the term is priced");
-    let rest = DenseCholeskyOperator::from_positive_definite(&(precision + term.added_precision()))
+    let rest = precision + term.added_rows().curvature();
+    let rest = DenseCholeskyOperator::from_positive_definite(&rest)
         .expect("the rest is positive definite");
     let exact = rest.logdet() + (strength * across.dot(&rest.solve(&across))).ln_1p();
     let installed = solution.hessian_op.as_ref();

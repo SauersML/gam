@@ -2,7 +2,32 @@
 //! the anchor is the closed form to quadrature tolerance, and a skewed
 //! two-component law nothing Gaussian describes.
 
+use crate::custom_family::{CustomFamilyBlockPsiDerivative, build_embedded_dense_psi_operator};
 use crate::latent_anchor::AnchorGridOwned;
+use ndarray::Array2;
+
+/// A block whose design moves by the matrix `first` along its hyperparameter `axis`, and `first` by
+/// `second[b]` along its hyperparameter `b`. A matrix left out is zero, and no penalty moves.
+pub(crate) fn design_derivative(
+    axis: usize,
+    first: Array2<f64>,
+    second: Vec<Array2<f64>>,
+) -> CustomFamilyBlockPsiDerivative {
+    let width = first.ncols();
+    let own = second.get(axis).cloned().unwrap_or_else(|| Array2::zeros(first.dim()));
+    let penalties = (!second.is_empty()).then(|| vec![Array2::zeros((width, width)); second.len()]);
+    let others = second.into_iter().enumerate().filter(|&(other, _)| other != axis).collect();
+    let operator =
+        build_embedded_dense_psi_operator(&first, &own, Some(&others), 0..width, width, axis)
+            .expect("matrices of one shape");
+    let still = Array2::zeros((width, width));
+    CustomFamilyBlockPsiDerivative {
+        implicit_operator: Some(operator),
+        implicit_axis: axis,
+        implicit_group_id: Some(0),
+        ..CustomFamilyBlockPsiDerivative::new(None, still, None, penalties, None)
+    }
+}
 
 /// Gauss–Hermite nodes and weights for the standard normal law, `m` points:
 /// the finite law on which the anchor IS the Gaussian closed form to

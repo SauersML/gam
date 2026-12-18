@@ -609,27 +609,13 @@ impl<'a> RemlState<'a> {
         let (y, eta) = (&self.y, &bundle.pirls_result.final_eta);
         let likelihood = &self.config.likelihood;
         let mixture = self.runtime_mixture_link_state.as_ref().filter(|mix| !mix.rho.is_empty());
-        let columns = if let Some(shape) = &self.runtime_sas_link_state {
+        let columns = if let Some(shape) = &self.runtime_beta_logistic_state {
             let (epsilon, log_delta) = (shape.epsilon, shape.log_delta);
-            let beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
             ParameterColumns::of(2, self.weights, |i| {
-                let (jets, complement) = if beta_logistic {
-                    (
-                        links::beta_logistic_inverse_link_jetwith_param_partials(
-                            eta[i], log_delta, epsilon,
-                        ),
-                        links::beta_logistic_link_complement(eta[i], log_delta, epsilon),
-                    )
-                } else {
-                    let jets =
-                        links::sas_inverse_link_jetwith_param_partials(eta[i], epsilon, log_delta)?;
-                    let complement =
-                        links::sas_link_complement(eta[i], epsilon, log_delta, jets.jet.mu);
-                    (jets, complement)
-                };
+                let jets = links::beta_logistic_inverse_link_jetwith_param_partials(
+                    eta[i], log_delta, epsilon,
+                );
+                let complement = links::beta_logistic_link_complement(eta[i], log_delta, epsilon);
                 BinomialLinkRow::at(
                     i,
                     y[i],

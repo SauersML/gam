@@ -1,7 +1,6 @@
 // [#780 line-count gate] The latent survival row kernel's jet machinery: the primary-coordinate
-// layout, the exact kernel expansion and its certified cumulants, the A-basis term kernels, the
-// LatentRowJet backends and the primary direction maps, with their inline tests. Included from
-// `mod.rs`, so it keeps that module's scope and private access.
+// layout, the exact kernel expansion and its certified cumulants and the A-basis term kernels, with
+// their inline tests. Included from `mod.rs`, so it keeps that module's scope and private access.
 
 const LATENT_SURVIVAL_PRIMARY_Q_ENTRY: usize = 0;
 const LATENT_SURVIVAL_PRIMARY_Q_EXIT: usize = 1;
@@ -32,16 +31,14 @@ const LATENT_SURVIVAL_PRIMARY_DIM: usize = 6;
 ///
 /// This never forms `1/s^k`. If a true derivative magnitude cannot be
 /// represented by `f64`, the routine returns a typed numerical refusal instead
-/// of publishing an infinite jet. Only the derivative order consumed by the
-/// selected jet backend is certified, and the stack is as long as that jet's
-/// composition reads: five entries through the fourth order, six through the
-/// fifth. There is no clamp or magnitude cutoff.
-fn latent_unary_derivatives_log1mexp_negative<const N: usize>(
+/// of publishing an infinite jet. Only the derivatives through
+/// `derivative_order` are certified, and the ones above it are left at zero.
+/// There is no clamp or magnitude cutoff.
+fn latent_unary_derivatives_log1mexp_negative(
     x: f64,
     derivative_order: usize,
     context: &str,
-) -> Result<[f64; N], LatentSurvivalError> {
-    assert!(derivative_order < N && N <= 6);
+) -> Result<[f64; 6], LatentSurvivalError> {
     if !(x.is_finite() && x < 0.0) {
         return Err(LatentSurvivalError::NumericalFailure {
             reason: format!("{context} requires a finite negative log-boundary gap, got {x:?}"),
@@ -56,7 +53,7 @@ fn latent_unary_derivatives_log1mexp_negative<const N: usize>(
         x + (exp_x * (4.0 + exp_x)).ln_1p() - 4.0 * value,
         x + (exp_x * (11.0 + exp_x * (11.0 + exp_x))).ln_1p() - 5.0 * value,
     ];
-    let mut derivatives = [0.0; N];
+    let mut derivatives = [0.0; 6];
     derivatives[0] = value;
     for (offset, log_magnitude) in log_derivative_magnitudes
         .into_iter()
@@ -76,54 +73,6 @@ fn latent_unary_derivatives_log1mexp_negative<const N: usize>(
         derivatives[order] = -magnitude;
     }
     Ok(derivatives)
-}
-
-/// Stable jet for `log(exp(log_left + c_left) - exp(log_right + c_right))`.
-///
-/// Positivity implies the log-domain gap
-/// `delta = (log_right + c_right) - (log_left + c_left)` is negative, so
-///
-/// ```text
-/// log(A - B) = log(A) + log(1 - exp(delta)).
-/// ```
-///
-/// Absolute mass never leaves log space. The caller supplies a complete
-/// finiteness predicate for its concrete jet representation so an `Ok` result
-/// certifies every carried channel, including contracted third/fourth/fifth parts.
-fn latent_survival_positive_log_difference_jet<const K: usize, J: LatentRowJet<K>>(
-    log_left: &J,
-    log_coefficient_left: f64,
-    log_right: &J,
-    log_coefficient_right: f64,
-    derivative_order: usize,
-    context: &str,
-    all_channels_finite: impl Fn(&J) -> bool,
-) -> Result<J, LatentSurvivalError> {
-    let weighted_left = log_left.row_add(&J::row_constant(log_coefficient_left));
-    let weighted_right = log_right.row_add(&J::row_constant(log_coefficient_right));
-    let delta = weighted_right.row_sub(&weighted_left);
-    let delta_value = delta.row_value();
-    if !(delta_value.is_finite() && delta_value < 0.0) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "{context} must be a positive survival-mass difference: \
-                 log(c_L*K0(M_L))={:?}, log(c_R*K0(M_R))={:?}; \
-                 require M_L < M_R (i.e. L < R)",
-                weighted_left.row_value(),
-                weighted_right.row_value(),
-            ),
-        });
-    }
-    let out = weighted_left
-        .row_add(&delta.row_compose_log1mexp_negative(derivative_order, context)?);
-    if !all_channels_finite(&out) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "{context} derivative jet is not representable at log-boundary gap {delta_value:?}"
-            ),
-        });
-    }
-    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -677,21 +626,21 @@ impl LatentExactExpansion {
     }
 }
 
+/// One part's derivatives of a kernel sum over the sum itself: along the part's
+/// seeds alone, with one primary `a` more, and with two, `a ≤ b`.
 #[derive(Clone, Copy)]
-struct LatentSignedLogOrder2<const K: usize> {
+struct LatentSignedLogOrder2 {
     v: LatentSignedLog,
-    g: [LatentSignedLog; K],
-    h: [[LatentSignedLog; K]; K],
+    g: [LatentSignedLog; LATENT_SURVIVAL_PRIMARY_DIM],
+    h: [[LatentSignedLog; LATENT_SURVIVAL_PRIMARY_DIM]; LATENT_SURVIVAL_PRIMARY_DIM],
 }
 
-impl<const K: usize> LatentSignedLogOrder2<K> {
-    const fn zero() -> Self {
-        Self {
-            v: LatentSignedLog::ZERO,
-            g: [LatentSignedLog::ZERO; K],
-            h: [[LatentSignedLog::ZERO; K]; K],
-        }
-    }
+impl LatentSignedLogOrder2 {
+    const ZERO: Self = Self {
+        v: LatentSignedLog::ZERO,
+        g: [LatentSignedLog::ZERO; LATENT_SURVIVAL_PRIMARY_DIM],
+        h: [[LatentSignedLog::ZERO; LATENT_SURVIVAL_PRIMARY_DIM]; LATENT_SURVIVAL_PRIMARY_DIM],
+    };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -707,16 +656,17 @@ impl LatentKernelPrimaryDirection {
     fn is_zero(&self) -> bool {
         self.dq == 0.0 && self.dqd == 0.0 && self.dmu == 0.0 && self.dtau == 0.0
     }
-}
 
-#[derive(Clone, Copy, Debug)]
-struct LatentSurvivalPrimaryDirection {
-    dq_entry: f64,
-    dq_exit: f64,
-    dqdot_exit: f64,
-    dq_right: f64,
-    dmu: f64,
-    dlog_sigma: f64,
+    /// How many rungs one derivative along this direction climbs.
+    fn rungs(&self) -> usize {
+        if self.dtau != 0.0 {
+            2
+        } else if self.dq != 0.0 || self.dmu != 0.0 {
+            1
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1283,10 +1233,10 @@ mod tests_multidir_kernel {
 
         /// `f ∘ self` as the plain sum over the set partitions of each mask,
         /// with `derivs[r] = f^{(r)}` at `self.coeff(0)`.
-        pub(super) fn compose_unary(&self, derivs: [f64; 5]) -> Self {
+        pub(super) fn compose_unary(&self, derivs: &[f64]) -> Self {
             fn add_partitions(
                 jet: &[f64],
-                derivs: &[f64; 5],
+                derivs: &[f64],
                 rest: usize,
                 blocks: usize,
                 product: f64,
@@ -1313,11 +1263,34 @@ mod tests_multidir_kernel {
             let coeffs = (0..self.coeffs.len())
                 .map(|mask| {
                     let mut total = 0.0;
-                    add_partitions(&self.coeffs, &derivs, mask, 0, 1.0, &mut total);
+                    add_partitions(&self.coeffs, derivs, mask, 0, 1.0, &mut total);
                     total
                 })
                 .collect();
             Self { coeffs }
+        }
+    }
+
+    fn latent_signed_log_materialize(
+        value: LatentSignedLog,
+        context: &str,
+    ) -> Result<f64, LatentSurvivalError> {
+        let value =
+            latent_signed_log_checked(value.log_abs, value.sign, context, "log-sum derivative")?;
+        if value.sign == 0.0 {
+            return Ok(0.0);
+        }
+        let materialized = value.sign * value.log_abs.exp();
+        if materialized.is_finite() {
+            Ok(materialized)
+        } else {
+            Err(LatentSurvivalError::NumericalFailure {
+                reason: format!(
+                    "{context} log-sum derivative is outside the finite f64 range: \
+                     log_abs={}, sign={}",
+                    value.log_abs, value.sign
+                ),
+            })
         }
     }
 
@@ -1391,7 +1364,7 @@ mod tests_multidir_kernel {
             normalized.coeffs[mask] = latent_signed_log_materialize(moment, context)?;
         }
 
-        let mut out = normalized.compose_unary(latent_unary_derivatives_log_at_one());
+        let mut out = normalized.compose_unary(&latent_unary_derivatives_log_at_one());
         out.coeffs[0] += base_log_sum;
         if term_lists.len() == 1 {
             return Ok(out);
@@ -1471,29 +1444,6 @@ fn latent_signed_log_normalized(
     }
 }
 
-fn latent_signed_log_materialize(
-    value: LatentSignedLog,
-    context: &str,
-) -> Result<f64, LatentSurvivalError> {
-    let value =
-        latent_signed_log_checked(value.log_abs, value.sign, context, "log-sum derivative")?;
-    if value.sign == 0.0 {
-        return Ok(0.0);
-    }
-    let materialized = value.sign * value.log_abs.exp();
-    if materialized.is_finite() {
-        Ok(materialized)
-    } else {
-        Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "{context} log-sum derivative is outside the finite f64 range: \
-                 log_abs={}, sign={}",
-                value.log_abs, value.sign
-            ),
-        })
-    }
-}
-
 /// Convert normalized signed-log moments into certified derivatives of `log(S)`.
 ///
 /// For a non-empty slot set `A`, normalized moments and log derivatives obey
@@ -1513,8 +1463,7 @@ fn latent_signed_log_materialize(
 /// rounding produces [`LatentSurvivalError::DerivativeAccuracyUnresolved`]
 /// instead of an approximate derivative.
 ///
-/// The table covers the four-slot `(a,b,u,v)` layouts used by Order2, OneSeed,
-/// and TwoSeed, and the five-slot `(a,b,u,v,w)` layout of the three-seed lift.
+/// The table's slots are two primaries `(a, b)` and up to three seeds.
 fn latent_certified_cumulants<const M: usize>(
     moments: [LatentSignedLog; M],
     target_mask: usize,
@@ -1640,796 +1589,4 @@ fn latent_certified_cumulants<const M: usize>(
         };
     }
     Ok(certificates)
-}
-
-/// The kernel rung ceiling one lift needs.
-///
-/// Every emitted part carries a full order-two base, so the largest requested
-/// recurrence is the base list's own highest rung plus two primary
-/// differentiations plus the largest nilpotent suffix. This exact support bound
-/// is what lets the one shared bundle be built before any individual derivative
-/// term list is constructed.
-///
-/// Extracted so the value-only lift and the order-two lift cannot drift: the
-/// bundle's `max_k` decides which rungs and which `∂_a` derivatives exist, so
-/// two lifts that computed it differently would evaluate the same base term list
-/// on different data (#2714).
-fn latent_kernel_sum_max_k<const K: usize>(
-    base_terms: &[LatentKernelPrimaryTerm],
-    primary_directions: &[LatentKernelPrimaryDirection; K],
-    suffixes: &[&[LatentKernelPrimaryDirection]],
-) -> usize {
-    let base_max_k = base_terms.iter().map(|term| term.k).max().unwrap_or(0);
-    let k_increment = |direction: &LatentKernelPrimaryDirection| {
-        if direction.dtau != 0.0 {
-            2
-        } else if direction.dq != 0.0 || direction.dmu != 0.0 {
-            1
-        } else {
-            0
-        }
-    };
-    let max_primary_increment = primary_directions
-        .iter()
-        .map(&k_increment)
-        .max()
-        .unwrap_or(0);
-    let max_suffix_increment = suffixes
-        .iter()
-        .map(|suffix| suffix.iter().map(&k_increment).sum::<usize>())
-        .max()
-        .unwrap_or(0);
-    base_max_k + 2 * max_primary_increment + max_suffix_increment
-}
-
-/// The shared prologue of every lift: the ONE kernel bundle, and the base term
-/// list's signed-log sum on it.
-///
-/// This is the row's log-likelihood contribution before any normalisation —
-/// `latent_kernel_sum_order2_parts` publishes it verbatim as the value channel
-/// (`out[0].0.v = base_log_sum`). Sharing it with the value-only lift is what
-/// makes `log_likelihood_only` and the joint gradient evaluate ONE function of
-/// `β` rather than two implementations of one formula (#2714).
-fn latent_kernel_sum_base<'a, const K: usize>(
-    kernels: RowKernels<'a>,
-    base_terms: &[LatentKernelPrimaryTerm],
-    state: LatentKernelPrimaryState,
-    primary_directions: &[LatentKernelPrimaryDirection; K],
-    suffixes: &[&[LatentKernelPrimaryDirection]],
-    context: &str,
-) -> Result<(LogLognormalKernelBundle<'a>, f64), LatentSurvivalError> {
-    let max_k = latent_kernel_sum_max_k(base_terms, primary_directions, suffixes);
-    let bundle =
-        kernels.log_kernel_bundle(state.q.exp(), state.mu, state.sigma, max_k).map_err(|e| {
-            LatentSurvivalError::NumericalFailure {
-                reason: format!("{context} kernel evaluation failed: {e}"),
-            }
-        })?;
-    let (base_log_sum, base_sign) =
-        latent_kernel_evaluate_terms(&bundle, state, base_terms, context)?;
-    if !(base_log_sum.is_finite() && base_sign > 0.0) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!("{context} produced a non-positive signed kernel sum"),
-        });
-    }
-    Ok((bundle, base_log_sum))
-}
-
-/// A one-pass analytic lift of a latent kernel sum into an order-specific jet.
-///
-/// `suffixes` describes the nilpotent parts carried by the requested scalar:
-/// `[]` for the ordinary order-two base, `[u]` for the `OneSeed` epsilon part,
-/// and `[u]`, `[v]`, `[u,v]` for the three non-base `TwoSeed` parts. Each part
-/// differentiates the same kernel-term list, highest slot first. The kernels
-/// are integrated once, at the largest `k` any part needs.
-fn latent_kernel_sum_order2_parts<const K: usize>(
-    kernels: RowKernels<'_>,
-    base_terms: &[LatentKernelPrimaryTerm],
-    state: LatentKernelPrimaryState,
-    primary_directions: &[LatentKernelPrimaryDirection; K],
-    suffixes: &[&[LatentKernelPrimaryDirection]],
-    context: &str,
-) -> Result<[Order2<K>; 8], LatentSurvivalError> {
-    assert!(
-        !suffixes.is_empty() && suffixes.len() <= 8,
-        "latent kernel lift supports one to eight order-two parts"
-    );
-    let (bundle, base_log_sum) = latent_kernel_sum_base(
-        kernels,
-        base_terms,
-        state,
-        primary_directions,
-        suffixes,
-        context,
-    )?;
-
-    let evaluate_terms = |terms: &[LatentKernelPrimaryTerm]| {
-        latent_kernel_evaluate_terms(&bundle, state, terms, context)
-    };
-
-    let normalized = |axes: &[LatentKernelPrimaryDirection],
-                      suffix: &[LatentKernelPrimaryDirection]|
-     -> Result<LatentSignedLog, LatentSurvivalError> {
-        if axes.iter().chain(suffix.iter()).any(|direction| direction.is_zero()) {
-            return Ok(LatentSignedLog::ZERO);
-        }
-        let terms = latent_kernel_term_sequence_inline(base_terms, axes, suffix);
-        // Term lists over at most four slots (the order-two, one-seed and two-seed
-        // lifts) stay inside the inline buffer. The three-seed lift's five-slot
-        // lists can outgrow it and are served from the heap (#2677).
-        assert!(
-            axes.len() + suffix.len() > 4 || !terms.spilled(),
-            "latent derivative support exceeded the inline allocation-free capacity: {} > {}",
-            terms.len(),
-            LATENT_TERM_INLINE_CAPACITY
-        );
-        let (log_abs, sign) = evaluate_terms(&terms)?;
-        latent_signed_log_normalized(log_abs, sign, base_log_sum, context)
-    };
-
-    let mut parts = [LatentSignedLogOrder2::<K>::zero(); 8];
-    for (part, suffix) in suffixes.iter().enumerate() {
-        let value = if part == 0 {
-            // The base is the kernel divided by itself.
-            LatentSignedLog::ONE
-        } else {
-            normalized(&[], suffix)?
-        };
-        let mut tower = LatentSignedLogOrder2::<K>::zero();
-        tower.v = value;
-        for a in 0..K {
-            tower.g[a] = normalized(&[primary_directions[a]], suffix)?;
-        }
-        for a in 0..K {
-            for b in a..K {
-                let derivative =
-                    normalized(&[primary_directions[a], primary_directions[b]], suffix)?;
-                tower.h[a][b] = derivative;
-                tower.h[b][a] = derivative;
-            }
-        }
-        parts[part] = tower;
-    }
-    latent_kernel_signed_log_parts(
-        base_log_sum,
-        parts,
-        suffixes.len(),
-        primary_directions.map(|direction| !direction.is_zero()),
-        context,
-    )
-}
-
-/// Convert normalized signed-log kernel moments into derivatives of the log sum.
-///
-/// `normalized_parts` is the single analytic recurrence's compact moment
-/// layout, indexed by seed subset (`bit 0 = u`, `bit 1 = v`, `bit 2 = w`): the
-/// base carries `(1, S_a/S, S_ab/S)`, a part along seed set `P` carries
-/// `(S_P/S, S_aP/S, S_abP/S)`. For each requested output channel those moments
-/// become one table over the slots `(a, b, seeds…)` for
-/// [`latent_certified_cumulants`], with part `p`'s moments at `(p << 2) | j`.
-/// Each derivative is published only after its exact expansion has certified
-/// the unique rounded result. A primary this kernel does not depend on has only
-/// zero moments, so every cumulant with it is exactly zero; `live` marks the others.
-fn latent_kernel_signed_log_parts<const K: usize>(
-    base_log_sum: f64,
-    normalized_parts: [LatentSignedLogOrder2<K>; 8],
-    part_count: usize,
-    live: [bool; K],
-    context: &str,
-) -> Result<[Order2<K>; 8], LatentSurvivalError> {
-    assert!(matches!(part_count, 1 | 2 | 4 | 8));
-    let compose_log = |moments: [LatentSignedLog; 32], target_mask: usize| {
-        latent_certified_cumulants(moments, target_mask, context)
-    };
-    let moments_for = |a: usize, b: usize| {
-        let mut moments = [LatentSignedLog::ZERO; 32];
-        for (part, tower) in normalized_parts.iter().enumerate() {
-            let offset = part << 2;
-            moments[offset] = if part == 0 {
-                LatentSignedLog::ONE
-            } else {
-                tower.v
-            };
-            moments[offset | 0b01] = tower.g[a];
-            moments[offset | 0b10] = tower.g[b];
-            moments[offset | 0b11] = tower.h[a][b];
-        }
-        moments
-    };
-
-    // A single-seed part's value is its normalized moment; a part along several
-    // seeds reads its cumulant off one composition over every seed slot.
-    let seed_mask = part_count - 1;
-    let mut out = [Order2::<K>::constant(0.0); 8];
-    out[0].0.v = base_log_sum;
-    for part in 1..part_count {
-        if part.is_power_of_two() {
-            out[part].0.v = latent_signed_log_materialize(normalized_parts[part].v, context)?;
-        }
-    }
-    if part_count >= 4 {
-        let composed = compose_log(moments_for(0, 0), seed_mask << 2)?;
-        for part in 1..part_count {
-            if !part.is_power_of_two() {
-                out[part].0.v = composed[part << 2].value;
-            }
-        }
-    }
-
-    let hessian_mask = (seed_mask << 2) | 0b11;
-    for a in (0..K).filter(|&a| live[a]) {
-        for b in (a..K).filter(|&b| live[b]) {
-            let composed = compose_log(moments_for(a, b), hessian_mask)?;
-            for part in 0..part_count {
-                if a == b {
-                    out[part].0.g[a] = composed[(part << 2) | 0b01].value;
-                }
-                out[part].0.h[a][b] = composed[(part << 2) | 0b11].value;
-                out[part].0.h[b][a] = out[part].0.h[a][b];
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[inline]
-fn latent_kernel_direction_linear_combination<const K: usize>(
-    primary_directions: &[LatentKernelPrimaryDirection; K],
-    coefficients: &[f64; K],
-) -> LatentKernelPrimaryDirection {
-    let mut out = LatentKernelPrimaryDirection {
-        dq: 0.0,
-        dqd: 0.0,
-        dmu: 0.0,
-        dtau: 0.0,
-    };
-    for a in 0..K {
-        out.dq += coefficients[a] * primary_directions[a].dq;
-        out.dqd += coefficients[a] * primary_directions[a].dqd;
-        out.dmu += coefficients[a] * primary_directions[a].dmu;
-        out.dtau += coefficients[a] * primary_directions[a].dtau;
-    }
-    out
-}
-
-fn latent_order2_all_finite<const K: usize>(jet: &Order2<K>) -> bool {
-    jet.value().is_finite()
-        && jet.g().iter().all(|value| value.is_finite())
-        && jet
-            .h()
-            .iter()
-            .flatten()
-            .all(|value| value.is_finite())
-}
-
-/// The jet operations the single latent row expression performs: kernel
-/// log-sums combine linearly, and the interval branch composes `log(1 − eᵟ)`
-/// over a log-boundary gap. The composition is the one place a jet's order
-/// shows, so each jet reads the certified derivative stack through its own
-/// order there.
-trait LatentRowJet<const K: usize>: Copy {
-    fn row_constant(value: f64) -> Self;
-    fn row_value(&self) -> f64;
-    fn row_add(&self, other: &Self) -> Self;
-    fn row_sub(&self, other: &Self) -> Self;
-    /// `log(1 − eᵟ)` composed over this jet at its negative value `δ`, with the
-    /// unary stack certified through `derivative_order`.
-    fn row_compose_log1mexp_negative(
-        &self,
-        derivative_order: usize,
-        context: &str,
-    ) -> Result<Self, LatentSurvivalError>;
-}
-
-/// The order-two, one-seed and two-seed jets compose through the five-entry stack
-/// their `JetScalar` composition reads.
-macro_rules! latent_row_jet_through_fourth_order {
-    ($($jet:ident),+) => {$(
-        impl<const K: usize> LatentRowJet<K> for $jet<K> {
-            fn row_constant(value: f64) -> Self {
-                <Self as JetScalar<K>>::constant(value)
-            }
-
-            fn row_value(&self) -> f64 {
-                JetField::value(self)
-            }
-
-            fn row_add(&self, other: &Self) -> Self {
-                JetField::add(self, other)
-            }
-
-            fn row_sub(&self, other: &Self) -> Self {
-                JetField::sub(self, other)
-            }
-
-            fn row_compose_log1mexp_negative(
-                &self,
-                derivative_order: usize,
-                context: &str,
-            ) -> Result<Self, LatentSurvivalError> {
-                let stack = latent_unary_derivatives_log1mexp_negative::<5>(
-                    JetField::value(self),
-                    derivative_order,
-                    context,
-                )?;
-                Ok(JetField::compose_unary(self, stack))
-            }
-        }
-    )+};
-}
-
-latent_row_jet_through_fourth_order!(Order2, OneSeed, TwoSeed);
-
-/// A row jet carrying the contracted fifth derivative (#2677): eight order-two
-/// parts indexed by seed subset (`bit 0 = u`, `bit 1 = v`, `bit 2 = w`), with
-/// `ε_u² = ε_v² = ε_w² = 0`. After a lift along `(u, v, w)`,
-/// `parts[7].h[a][b] = Σ_{cde} ℓ_{abcde} u_c v_d w_e`.
-#[derive(Clone, Copy)]
-struct LatentThreeSeedRow<const K: usize> {
-    parts: [Order2<K>; 8],
-}
-
-impl<const K: usize> LatentThreeSeedRow<K> {
-    fn all_channels_finite(&self) -> bool {
-        self.parts.iter().all(latent_order2_all_finite)
-    }
-}
-
-impl<const K: usize> LatentRowJet<K> for LatentThreeSeedRow<K> {
-    fn row_constant(value: f64) -> Self {
-        let mut parts = [Order2::<K>::constant(0.0); 8];
-        parts[0] = Order2::<K>::constant(value);
-        Self { parts }
-    }
-
-    fn row_value(&self) -> f64 {
-        self.parts[0].value()
-    }
-
-    fn row_add(&self, other: &Self) -> Self {
-        Self {
-            parts: std::array::from_fn(|part| self.parts[part].add(&other.parts[part])),
-        }
-    }
-
-    fn row_sub(&self, other: &Self) -> Self {
-        Self {
-            parts: std::array::from_fn(|part| self.parts[part].sub(&other.parts[part])),
-        }
-    }
-
-    /// Faà di Bruno over the nilpotent seeds: a part's coefficient sums, over the
-    /// set partitions of its seed subset into blocks `B_1 … B_k`,
-    /// `f⁽ᵏ⁾(x₀)·Π_j x_{B_j}`, where `f⁽ᵏ⁾(x₀)` is the order-two composition of the
-    /// base part with the stack shifted `k` entries. The triple part reaches
-    /// `f‴(x₀)` as an order-two jet, which reads the stack through `f⁽⁵⁾`.
-    fn row_compose_log1mexp_negative(
-        &self,
-        derivative_order: usize,
-        context: &str,
-    ) -> Result<Self, LatentSurvivalError> {
-        let stack = latent_unary_derivatives_log1mexp_negative::<6>(
-            self.parts[0].value(),
-            derivative_order,
-            context,
-        )?;
-        let x = &self.parts;
-        let shifted = |order: usize| {
-            x[0].compose_unary([stack[order], stack[order + 1], stack[order + 2], 0.0, 0.0])
-        };
-        let (f0, f1, f2, f3) = (shifted(0), shifted(1), shifted(2), shifted(3));
-        let (u, v, w) = (&x[1], &x[2], &x[4]);
-        let pair = |left: &Order2<K>, right: &Order2<K>, joint: &Order2<K>| {
-            f2.mul(left).mul(right).add(&f1.mul(joint))
-        };
-        let mut parts = [Order2::<K>::constant(0.0); 8];
-        parts[0] = f0;
-        parts[1] = f1.mul(u);
-        parts[2] = f1.mul(v);
-        parts[4] = f1.mul(w);
-        parts[3] = pair(u, v, &x[3]);
-        parts[5] = pair(u, w, &x[5]);
-        parts[6] = pair(v, w, &x[6]);
-        parts[7] = f3
-            .mul(u)
-            .mul(v)
-            .mul(w)
-            .add(&f2.mul(u).mul(&x[6]))
-            .add(&f2.mul(v).mul(&x[5]))
-            .add(&f2.mul(w).mul(&x[3]))
-            .add(&f1.mul(&x[7]));
-        Ok(Self { parts })
-    }
-}
-
-/// Backend seam for the single latent-survival row expression.  Only the
-/// analytic multivariate kernel primitive differs by requested channel; all
-/// numerator/denominator/event algebra below is instantiated unchanged.
-trait LatentPrimaryJetBackend<const K: usize> {
-    type Jet: LatentRowJet<K>;
-
-    fn derivative_order(&self) -> usize;
-    fn all_channels_finite(&self, jet: &Self::Jet) -> bool;
-
-    fn kernel_sum_log(
-        &self,
-        kernels: RowKernels<'_>,
-        base_terms: &[LatentKernelPrimaryTerm],
-        state: LatentKernelPrimaryState,
-        primary_directions: &[LatentKernelPrimaryDirection; K],
-        context: &str,
-    ) -> Result<Self::Jet, LatentSurvivalError>;
-}
-
-#[derive(Clone, Copy)]
-struct LatentOrder2Backend;
-
-impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOrder2Backend {
-    type Jet = Order2<K>;
-
-    fn derivative_order(&self) -> usize {
-        2
-    }
-
-    fn all_channels_finite(&self, jet: &Self::Jet) -> bool {
-        latent_order2_all_finite(jet)
-    }
-
-    fn kernel_sum_log(
-        &self,
-        kernels: RowKernels<'_>,
-        base_terms: &[LatentKernelPrimaryTerm],
-        state: LatentKernelPrimaryState,
-        primary_directions: &[LatentKernelPrimaryDirection; K],
-        context: &str,
-    ) -> Result<Self::Jet, LatentSurvivalError> {
-        let suffixes: [&[LatentKernelPrimaryDirection]; 1] = [&[]];
-        let parts = latent_kernel_sum_order2_parts(
-            kernels,
-            base_terms,
-            state,
-            primary_directions,
-            &suffixes,
-            context,
-        )?;
-        Ok(parts[0])
-    }
-}
-
-/// Value-only backend: the SAME row expression, evaluated for its value channel
-/// and nothing else (#2714).
-///
-/// This is what `log_likelihood_only` — the scalar the joint-Newton trust region
-/// evaluates at the TRIAL β — goes through, so that the accept test measures the
-/// value of the function whose gradient the step was built from, rather than a
-/// second implementation of the same formula. The trust ratio's numerator
-/// differences `old_objective` (built from the gradient hook's log-likelihood)
-/// against `trial_objective` (built from this one); a gap between them is a
-/// constant of the backtracking ladder that shrinking the radius cannot remove.
-///
-/// **`K` is deliberately the same `K` the derivative backends use** even though
-/// no derivative is produced. [`latent_kernel_sum_max_k`] sizes the kernel
-/// bundle from the primary directions, and the bundle's `max_k` decides both
-/// which rungs exist and how long the `∂_a` tower is — so a backend that dropped
-/// the directions would build a SHORTER bundle and could be routed to a
-/// different basis for the same term list. Same `K` ⇒ same bundle ⇒ same basis ⇒
-/// the value is bit-identical, which is the entire point.
-///
-/// `derivative_order = 0` because no derivative channel is filled: it reaches
-/// only `latent_survival_positive_log_difference_jet`, where it means the
-/// interval branch validates the unary composition to order 0. A value-only
-/// evaluation must not refuse because some derivative of the log-gap is
-/// unrepresentable.
-#[derive(Clone, Copy)]
-struct LatentValueBackend;
-
-impl<const K: usize> LatentPrimaryJetBackend<K> for LatentValueBackend {
-    type Jet = Order2<K>;
-
-    fn derivative_order(&self) -> usize {
-        0
-    }
-
-    fn all_channels_finite(&self, jet: &Self::Jet) -> bool {
-        latent_order2_all_finite(jet)
-    }
-
-    fn kernel_sum_log(
-        &self,
-        kernels: RowKernels<'_>,
-        base_terms: &[LatentKernelPrimaryTerm],
-        state: LatentKernelPrimaryState,
-        primary_directions: &[LatentKernelPrimaryDirection; K],
-        context: &str,
-    ) -> Result<Self::Jet, LatentSurvivalError> {
-        // The same `suffixes` the order-two backend passes, so
-        // `latent_kernel_sum_max_k` returns the same ceiling.
-        let suffixes: [&[LatentKernelPrimaryDirection]; 1] = [&[]];
-        let (_, base_log_sum) = latent_kernel_sum_base(
-            kernels,
-            base_terms,
-            state,
-            primary_directions,
-            &suffixes,
-            context,
-        )?;
-        Ok(Order2::<K>::constant(base_log_sum))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LatentOneSeedBackend<const K: usize> {
-    direction: [f64; K],
-}
-
-impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOneSeedBackend<K> {
-    type Jet = OneSeed<K>;
-
-    fn derivative_order(&self) -> usize {
-        3
-    }
-
-    fn all_channels_finite(&self, jet: &Self::Jet) -> bool {
-        latent_order2_all_finite(&jet.base) && latent_order2_all_finite(&jet.eps)
-    }
-
-    fn kernel_sum_log(
-        &self,
-        kernels: RowKernels<'_>,
-        base_terms: &[LatentKernelPrimaryTerm],
-        state: LatentKernelPrimaryState,
-        primary_directions: &[LatentKernelPrimaryDirection; K],
-        context: &str,
-    ) -> Result<Self::Jet, LatentSurvivalError> {
-        let seed = latent_kernel_direction_linear_combination(primary_directions, &self.direction);
-        let seed_suffix = [seed];
-        let suffixes: [&[LatentKernelPrimaryDirection]; 2] = [&[], &seed_suffix];
-        let parts = latent_kernel_sum_order2_parts(
-            kernels,
-            base_terms,
-            state,
-            primary_directions,
-            &suffixes,
-            context,
-        )?;
-        Ok(OneSeed {
-            base: parts[0],
-            eps: parts[1],
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LatentTwoSeedBackend<const K: usize> {
-    direction_u: [f64; K],
-    direction_v: [f64; K],
-}
-
-impl<const K: usize> LatentPrimaryJetBackend<K> for LatentTwoSeedBackend<K> {
-    type Jet = TwoSeed<K>;
-
-    fn derivative_order(&self) -> usize {
-        4
-    }
-
-    fn all_channels_finite(&self, jet: &Self::Jet) -> bool {
-        latent_order2_all_finite(&jet.base)
-            && latent_order2_all_finite(&jet.eps)
-            && latent_order2_all_finite(&jet.del)
-            && latent_order2_all_finite(&jet.eps_del)
-    }
-
-    fn kernel_sum_log(
-        &self,
-        kernels: RowKernels<'_>,
-        base_terms: &[LatentKernelPrimaryTerm],
-        state: LatentKernelPrimaryState,
-        primary_directions: &[LatentKernelPrimaryDirection; K],
-        context: &str,
-    ) -> Result<Self::Jet, LatentSurvivalError> {
-        let seed_u =
-            latent_kernel_direction_linear_combination(primary_directions, &self.direction_u);
-        let seed_v =
-            latent_kernel_direction_linear_combination(primary_directions, &self.direction_v);
-        let suffix_u = [seed_u];
-        let suffix_v = [seed_v];
-        let suffix_uv = [seed_u, seed_v];
-        let suffixes: [&[LatentKernelPrimaryDirection]; 4] =
-            [&[], &suffix_u, &suffix_v, &suffix_uv];
-        let parts = latent_kernel_sum_order2_parts(
-            kernels,
-            base_terms,
-            state,
-            primary_directions,
-            &suffixes,
-            context,
-        )?;
-        Ok(TwoSeed {
-            base: parts[0],
-            eps: parts[1],
-            del: parts[2],
-            eps_del: parts[3],
-        })
-    }
-}
-
-/// The lift of the contracted fifth derivative along `(u, v, w)` (#2677).
-#[derive(Clone, Copy)]
-struct LatentThreeSeedBackend<const K: usize> {
-    direction_u: [f64; K],
-    direction_v: [f64; K],
-    direction_w: [f64; K],
-}
-
-impl<const K: usize> LatentPrimaryJetBackend<K> for LatentThreeSeedBackend<K> {
-    type Jet = LatentThreeSeedRow<K>;
-
-    fn derivative_order(&self) -> usize {
-        5
-    }
-
-    fn all_channels_finite(&self, jet: &Self::Jet) -> bool {
-        jet.all_channels_finite()
-    }
-
-    fn kernel_sum_log(
-        &self,
-        kernels: RowKernels<'_>,
-        base_terms: &[LatentKernelPrimaryTerm],
-        state: LatentKernelPrimaryState,
-        primary_directions: &[LatentKernelPrimaryDirection; K],
-        context: &str,
-    ) -> Result<Self::Jet, LatentSurvivalError> {
-        let seed_u =
-            latent_kernel_direction_linear_combination(primary_directions, &self.direction_u);
-        let seed_v =
-            latent_kernel_direction_linear_combination(primary_directions, &self.direction_v);
-        let seed_w =
-            latent_kernel_direction_linear_combination(primary_directions, &self.direction_w);
-        let suffix_u = [seed_u];
-        let suffix_v = [seed_v];
-        let suffix_uv = [seed_u, seed_v];
-        let suffix_w = [seed_w];
-        let suffix_uw = [seed_u, seed_w];
-        let suffix_vw = [seed_v, seed_w];
-        let suffix_uvw = [seed_u, seed_v, seed_w];
-        let suffixes: [&[LatentKernelPrimaryDirection]; 8] = [
-            &[],
-            &suffix_u,
-            &suffix_v,
-            &suffix_uv,
-            &suffix_w,
-            &suffix_uw,
-            &suffix_vw,
-            &suffix_uvw,
-        ];
-        let parts = latent_kernel_sum_order2_parts(
-            kernels,
-            base_terms,
-            state,
-            primary_directions,
-            &suffixes,
-            context,
-        )?;
-        Ok(LatentThreeSeedRow { parts })
-    }
-}
-
-fn latent_survival_basis_direction(primary_idx: usize) -> LatentSurvivalPrimaryDirection {
-    match primary_idx {
-        LATENT_SURVIVAL_PRIMARY_Q_ENTRY => LatentSurvivalPrimaryDirection {
-            dq_entry: 1.0,
-            dq_exit: 0.0,
-            dqdot_exit: 0.0,
-            dq_right: 0.0,
-            dmu: 0.0,
-            dlog_sigma: 0.0,
-        },
-        LATENT_SURVIVAL_PRIMARY_Q_EXIT => LatentSurvivalPrimaryDirection {
-            dq_entry: 0.0,
-            dq_exit: 1.0,
-            dqdot_exit: 0.0,
-            dq_right: 0.0,
-            dmu: 0.0,
-            dlog_sigma: 0.0,
-        },
-        LATENT_SURVIVAL_PRIMARY_QDOT_EXIT => LatentSurvivalPrimaryDirection {
-            dq_entry: 0.0,
-            dq_exit: 0.0,
-            dqdot_exit: 1.0,
-            dq_right: 0.0,
-            dmu: 0.0,
-            dlog_sigma: 0.0,
-        },
-        LATENT_SURVIVAL_PRIMARY_Q_RIGHT => LatentSurvivalPrimaryDirection {
-            dq_entry: 0.0,
-            dq_exit: 0.0,
-            dqdot_exit: 0.0,
-            dq_right: 1.0,
-            dmu: 0.0,
-            dlog_sigma: 0.0,
-        },
-        LATENT_SURVIVAL_PRIMARY_MU => LatentSurvivalPrimaryDirection {
-            dq_entry: 0.0,
-            dq_exit: 0.0,
-            dqdot_exit: 0.0,
-            dq_right: 0.0,
-            dmu: 1.0,
-            dlog_sigma: 0.0,
-        },
-        LATENT_SURVIVAL_PRIMARY_LOG_SIGMA => LatentSurvivalPrimaryDirection {
-            dq_entry: 0.0,
-            dq_exit: 0.0,
-            dqdot_exit: 0.0,
-            dq_right: 0.0,
-            dmu: 0.0,
-            dlog_sigma: 1.0,
-        },
-        // SAFETY: latent survival has exactly `LATENT_SURVIVAL_PRIMARY_DIM`
-        // (= 5) primary directions, indexed 0..=4 via the module-private
-        // `LATENT_SURVIVAL_PRIMARY_*` constants. All five are matched
-        // above, so this wildcard fires only on an out-of-range index,
-        // which the internal iteration bounds (`0..LATENT_SURVIVAL_PRIMARY_DIM`)
-        // make unreachable.
-        // SAFETY: primary_idx is bounded by LATENT_SURVIVAL_PRIMARY_DIM at every internal call site.
-        _ => std::panic::panic_any(format!(
-            "latent survival primary index out of bounds: primary_idx={primary_idx}, primary_dim={LATENT_SURVIVAL_PRIMARY_DIM}"
-        )),
-    }
-}
-
-fn latent_survival_map_entry_direction(
-    direction: LatentSurvivalPrimaryDirection,
-) -> LatentKernelPrimaryDirection {
-    LatentKernelPrimaryDirection {
-        dq: direction.dq_entry,
-        dqd: 0.0,
-        dmu: direction.dmu,
-        dtau: direction.dlog_sigma,
-    }
-}
-
-fn latent_survival_map_exit_direction(
-    direction: LatentSurvivalPrimaryDirection,
-    event_type: LatentSurvivalEventType,
-) -> LatentKernelPrimaryDirection {
-    LatentKernelPrimaryDirection {
-        dq: direction.dq_exit,
-        dqd: if matches!(event_type, LatentSurvivalEventType::ExactEvent) {
-            direction.dqdot_exit
-        } else {
-            0.0
-        },
-        dmu: direction.dmu,
-        dtau: direction.dlog_sigma,
-    }
-}
-
-/// Direction map for the interval-censored LEFT boundary state (mass `M_L =
-/// exp(q_exit)`). The left boundary tracks the same `q_exit` time functional as
-/// right-censoring (no hazard-derivative channel), plus the shared `mu`/`sigma`.
-fn latent_survival_map_left_direction(
-    direction: LatentSurvivalPrimaryDirection,
-) -> LatentKernelPrimaryDirection {
-    LatentKernelPrimaryDirection {
-        dq: direction.dq_exit,
-        dqd: 0.0,
-        dmu: direction.dmu,
-        dtau: direction.dlog_sigma,
-    }
-}
-
-/// Direction map for the interval-censored RIGHT boundary state (mass `M_R =
-/// exp(q_right)`). The right boundary tracks the dedicated `q_right` functional
-/// (which shares the time-block coefficients with `q_exit` but is evaluated at
-/// the interval upper bound `R`), plus the shared `mu`/`sigma`.
-fn latent_survival_map_right_direction(
-    direction: LatentSurvivalPrimaryDirection,
-) -> LatentKernelPrimaryDirection {
-    LatentKernelPrimaryDirection {
-        dq: direction.dq_right,
-        dqd: 0.0,
-        dmu: direction.dmu,
-        dtau: direction.dlog_sigma,
-    }
 }

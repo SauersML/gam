@@ -22,13 +22,14 @@ pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
 
+pub(crate) use crate::inference::model::SavedLatentZNormalization;
 pub(crate) use crate::model_types::UnifiedFitResult;
 
 pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_xt_diag_x};
 
-pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
-    LatentMeasureSpec, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
-    ScoreCovarianceField, marginal_slope_covariance_from_scores,
+pub(crate) use crate::bms::{
+    DeviationBlockConfig, DeviationRuntime, LatentMeasureSpec, MarginalSlopeCovariance,
+    MarginalSlopeCovarianceRef, ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
 };
 
@@ -40,8 +41,6 @@ pub(crate) use crate::bms::{
     unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
-
-pub(crate) use crate::index_quadrature as exact_kernel;
 
 pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 
@@ -76,8 +75,6 @@ pub(crate) use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, SymmetricMatrix};
 
 pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
-
-pub(crate) use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
 pub(crate) use crate::fit_orchestration::drivers::{
     ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
@@ -175,7 +172,7 @@ pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
-pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
+pub(crate) use crate::bms::flex_index::{CalibrationLaw, Deviations};
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
 

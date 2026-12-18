@@ -13,6 +13,7 @@ use crate::fit_orchestration::drivers::{
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     spatial_length_scale_term_indices,
 };
+use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
     LogFrailtyDerivative, probit_frailty_scale, psi_derivative_location,
@@ -20,7 +21,8 @@ use crate::marginal_slope_shared::{
 use crate::model_types::UnifiedFitResult;
 use crate::parameter_block::ParameterBlockInput;
 use crate::probability::{
-    chi_square_sf, normal_cdf, normal_logcdf, normal_pdf, normal_two_sided_probability,
+    chi_square_sf, fisher_snedecor_sf, normal_cdf, normal_logcdf, normal_pdf,
+    normal_two_sided_probability,
     signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
 };
 use crate::row_kernel::{
@@ -150,7 +152,7 @@ pub struct BernoulliMarginalSlopeFitResult {
     pub slope_design: TermCollectionDesign,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
-    pub z_normalization: LatentZNormalization,
+    pub z_normalization: SavedLatentZNormalization,
     pub latent_measure: LatentMeasureKind,
     pub score_warp_runtime: Option<DeviationRuntime>,
     pub link_dev_runtime: Option<DeviationRuntime>,
@@ -343,8 +345,8 @@ impl ConditionalLawEvidence {
 /// `Σ_ij = Σ_m w_m (p_im − p̄_i)(p_jm − p̄_j)/n_eff`, so the `λ_k` are those of the
 /// `M × M` Gram `Σ_i c_i a_i a_iᵀ`, `a_im = √(w_m/n_eff)·(p_im − p̄_i)`
 /// (`AnchorNoiseGram`). Their sum is the noise energy. One mode carries most of
-/// it, so the sign of `D̂ = T − 2 Σ_k λ_k` fired on about `P(χ²_1 > 2) ≈ 16%` of exact
-/// Gaussian fits. The closed form is now kept unless `T` exceeds the null law's
+/// it, so the sign of `D̂ = T − 2 Σ_k λ_k` would fire on about `P(χ²_1 > 2) ≈ 16%` of exact
+/// Gaussian fits. The closed form is kept unless `T` exceeds the null law's
 /// upper [`CLOSED_FORM_CERTIFICATE_ALPHA`] quantile, read from the null tail and its
 /// derived error bound ([`crate::probability::signed_weighted_chi_square_sf`]), that
 /// is unless its anchoring error is resolved above the estimated law's own sampling
@@ -924,8 +926,8 @@ pub enum LatentLawConsumed {
     /// kernel cannot anchor on a finite law, the anchoring residual cannot yet be
     /// evaluated on the configuration, or the estimated law is the more accurate
     /// anchor and nothing can re-solve on it. The closed-form lowering on the score as
-    /// given, as the default fitted before gam#2926, recorded with what is missing and
-    /// warned about, never as a certified closed form.
+    /// given, recorded with what is missing and warned about, never as a certified
+    /// closed form.
     GaussianUncertified {
         evidence: ConditionalLawEvidence,
         adequacy: Option<LatentNormalAdequacy>,
@@ -1631,12 +1633,6 @@ pub(crate) fn combine_empirical_grids(
     Ok(EmpiricalZGrid { nodes, weights })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LatentZNormalization {
-    pub mean: f64,
-    pub sd: f64,
-}
-
 /// The map a fit applies to the latent score before the kernel runs. Only the
 /// declared conditional location-scale law has one (gam#2926); every other law
 /// is anchored on the score as given.
@@ -1646,36 +1642,24 @@ pub enum LatentMeasureCalibration {
     ConditionalLocationScale(LatentZConditionalCalibration),
 }
 
-/// Conditional location-scale calibration of the latent score (#905).
+/// Conditional location-scale calibration of the latent score (#905):
+/// `ζ = (z − m(C))/√v(C)` on the marginal-index span `a(C)`.
 ///
-/// The marginal-slope Auto trigger's pooled-z gate (KS / skewness / kurtosis)
-/// only inspects the **marginal** law of `z`. A conditional shift `E[z | C] = m(C) ≠ 0` — the allele-frequency-driven
-/// grouping mean shift — passes the marginal gate while leaving `z | C`
-/// off-center, so the slope contribution `b(C)·m(C)` leaks into the influence
-/// channel `q`. No map of `z` alone fixes this: no transform `T` depending
-/// only on the marginal `F_Z` can enforce `E[T(Z) | C] ≡ const` for all joint
-/// laws.
+/// A conditional shift `E[z | C] = m(C) ≠ 0`, such as a mean that differs between
+/// groups, passes every test of the pooled law of `z` and still puts `b(C)·m(C)`
+/// into the influence channel `q`. No map of `z` alone fixes this: no transform
+/// `T` depending only on the marginal `F_Z` can enforce `E[T(Z) | C] ≡ const` for
+/// all joint laws.
 ///
-/// The unique Fisher-orthogonal location-scale correction (for the Gaussian
-/// working metric the closed-form probit kernel assumes) is
-/// `ζ = (z − m(C)) / √v(C)`, where `m(C) = E[z|C]` is estimated by weighted
-/// ridge regression of `z` on the marginal-index span `a(C) = [1 | X_marginal]`
-/// and `v(C) = Var(z|C) = exp(γ·a(C))` by the Gaussian maximum-likelihood
-/// log-linear variance fit of the mean residual on the same span (gam#4019).
-/// The log link makes `v` positive at every `C` by construction: a linear
-/// `v = γ·a(C)` goes non-positive on the low end of any span along which the
-/// variance grows convexly, and needed a floor to stay a variance at all. The
-/// corrected `ζ` is
-/// conditionally centered (and homoskedastic when the variance block is
-/// active) by construction, so the `b(C)·m(C)` leakage vanishes. Matching the
-/// first two conditional moments does **not** by itself make `ζ` standard
-/// normal (a two-point residual law survives location-scale correction
-/// unchanged in shape), so the declared location-scale law always anchors `ζ`
-/// on its empirical law and never on the closed form (gam#2926); only an
-/// explicit Gaussian declaration reaches that kernel. Persisted so prediction
-/// rebuilds `a(C)` from the
-/// (reproducible) marginal design and applies the identical map to incoming
-/// z.
+/// `m` is the weighted ridge regression of `z` on `[1 | a(C)]`, and `log v` the
+/// Gaussian maximum-likelihood log-linear fit of its residual on the same span
+/// (gam#4019). The log link keeps `v` positive at every `C`; a linear `v` goes
+/// non-positive at the low end of a span along which the variance grows convexly.
+///
+/// Two matched conditional moments do **not** make `ζ` standard normal (a two-point
+/// residual law survives the correction unchanged in shape), so `ζ` is anchored on
+/// its empirical law and never on the closed form (gam#2926). Persisted, so that
+/// prediction rebuilds `a(C)` from the marginal design and applies the same map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatentZConditionalCalibration {
     /// Coefficients for the conditional mean `m(C) = β_m·[1 | a(C)]` over the
@@ -1686,42 +1670,23 @@ pub struct LatentZConditionalCalibration {
     /// `log v(C) = γ·[1 | a(C)]`. Length `1 + basis_ncols`, or empty when the
     /// conditional-variance block of the Rao gate was not significant
     /// (mean-only correction); then `v(C) ≡ homoskedastic_var`.
-    ///
-    /// The log parameterisation replaced a linear `v(C) = max(β_v·[1 | a(C)],
-    /// var_floor)` stored as `var_coeffs` (gam#4019). No default: a payload that
-    /// carries the old linear coefficients fails to deserialize on this field's
-    /// absence rather than having them read as log-variance coefficients.
     pub log_var_coeffs: Vec<f64>,
     /// Number of marginal-design columns in the basis (excludes the leading
     /// intercept). The predict-time marginal design must present exactly this
     /// many columns.
     pub basis_ncols: usize,
-    /// The homoskedastic conditional variance `v(C) ≡ Var(z | C)`, used when the
-    /// Breusch-Pagan stage did not fire and `v` is therefore constant in `C`.
+    /// The constant conditional variance `v(C) ≡ Var(z | C)`, used when the
+    /// conditional-variance block of the Rao gate was not significant.
     ///
     /// This is the *residual* variance of the conditional-mean regression,
-    /// `Σ w (z − m̂(C))² / Σ w`, and NOT the global (marginal) variance of z —
-    /// which is what it used to hold, and what its old on-disk name still says
-    /// (gam#2768).
-    ///
-    /// The distinction is the whole correction. `ζ = (z − m(C))/√v` is supposed
-    /// to be conditionally standard normal, because the marginal-slope identity
-    /// that makes `q` the MARGINAL index,
+    /// `Σ w (z − m̂(C))² / Σ w`, not the marginal variance of z (gam#2768). The
+    /// identity that makes `q` the MARGINAL index,
     /// `E_ζ[Φ(q√(1+b²) + bζ)] = Φ(q)`, holds only at `Var(ζ|C) = 1`; at
     /// `Var(ζ|C) = v` it becomes `Φ(q√(1+b²)/√(1+b²v))`, a multiplicative
-    /// distortion of every marginal coefficient. Dividing by the marginal
-    /// variance guaranteed `v ≠ 1`: with z standardised,
-    /// `1 = Var(m(C)) + E[Var(z|C)]`, so the residual variance is `1 − R²` and
-    /// is strictly below the marginal variance *whenever the gate fires at all*.
-    /// The bug was therefore not a corner case — it was on every fired gate, and
-    /// it grew with exactly the conditional structure the correction exists to
-    /// remove. At `R² = 0.25` it left `sd(ζ) = 0.87` against the `post_sd ≈ 1`
-    /// this struct documents, distorted the marginal coefficients by ~4%, and
-    /// (worse) made the calibrated residual fail the standard-normal adequacy
-    /// re-check on the SD clause alone at any appreciable n — sending BMS to the
-    /// empirical measure and, per gam#2718, withholding the covariance.
+    /// distortion of every marginal coefficient. The marginal variance exceeds the
+    /// residual one by `Var(m(C))`, exactly the structure the gate has just found.
     ///
-    /// Its on-disk name is still `global_var`, the name it had before gam#2768.
+    /// Its on-disk name is `global_var`.
     #[serde(rename = "global_var")]
     pub homoskedastic_var: f64,
     /// Weighted mean of the calibrated training sample (sanity-check, ≈ 0).
@@ -1729,27 +1694,17 @@ pub struct LatentZConditionalCalibration {
     /// Weighted SD of the calibrated training sample (sanity-check, ≈ 1).
     pub post_sd: f64,
     /// Joint first-stage (generated-regressor) sandwich covariance of
-    /// `θ₁ = (mean_coeffs, variance stage)`, shape `dim θ₁ × dim θ₁` with
-    /// `dim θ₁ =` [`Self::theta1_dim`]. The variance stage is `log_var_coeffs`
-    /// when the Breusch-Pagan stage fired and the estimated constant
-    /// `log homoskedastic_var` when it did not (gam#3030, gam#4019): both in log
-    /// units, so the two stages are one parameterisation.
+    /// `θ₁ = (mean_coeffs, variance stage)`, `dim θ₁ =` [`Self::theta1_dim`]. The
+    /// variance stage is `log_var_coeffs`, or the estimated constant
+    /// `log homoskedastic_var` when those are empty (gam#3030, gam#4019): both in
+    /// log units, so the two are one parameterisation.
     ///
-    /// Replaced a stored PAIR of per-stage sandwiches that
-    /// [`Self::theta1_covariance`] assembled block-diagonally -- i.e. that
-    /// asserted `Cov(mean_coeffs, variance stage) = 0`. The stages are not
-    /// independent: stage B fits the variance of the MEAN residual on the same
-    /// basis, so the stacked bread is block lower-triangular and the meat has a
-    /// cross-block proportional to the residual's third moment. Both vanish
-    /// under a Gaussian residual, and neither vanishes on the branch this
-    /// covariance serves (gam#2484). Built as `ΨᵀΨ` from
-    /// `stacked_first_stage_row_influence`; the two retired fields were its
-    /// diagonal blocks.
+    /// The stages are not independent: the second fits the variance of the first's
+    /// residual on the same basis, so the stacked bread is block lower-triangular
+    /// and the meat has a cross-block proportional to the residual's third moment
+    /// (gam#2484). Built as `ΨᵀΨ` from `stacked_first_stage_row_influence`.
     ///
-    /// Fit-time only: predict applies the map from `mean_coeffs`/`log_var_coeffs`
-    /// and never reads their uncertainty. Verified rather than assumed -- the
-    /// only production consumer of this matrix is the Murphy-Topel assembly in
-    /// `block_specs.rs`, which runs at fit.
+    /// Fit-time only: prediction applies the map and never reads its uncertainty.
     pub theta1_cov: Array2<f64>,
 }
 
@@ -1913,36 +1868,20 @@ impl LatentZConditionalCalibration {
         hbeta_inv_g.dot(&v1).dot(&hbeta_inv_g.t())
     }
 
-    /// Assemble the full Murphy–Topel generated-regressor correction
-    /// `(Vb·G)·V₁·(Vb·G)ᵀ` for the second-stage slope covariance, given the ONE
-    /// engine-side quantity it cannot reconstruct post-fit: the per-row
-    /// reduced-frame slope-score sensitivity to the calibrated score,
-    /// `s_i = ∂score_β,i/∂ζ_i` (a `p_β`-vector in the joint flat-β reduced frame
-    /// `solved_fit.beta_covariance()` lives in). With `score_β,i = ∂ℓ_i/∂β`,
-    /// `s_i = ∂²ℓ_i/∂β∂ζ_i = J_iᵀ·(∂²ℓ_i/∂η_i∂ζ_i)` is the mixed `(β, ζ)`
-    /// second derivative of the warped row kernel contracted through the slope
-    /// design Jacobian `J_i` — exactly the #932 `RowProgram` z-jet
-    /// channel (`z` is already a row-program input; one extra mixed `(β, z)` jet
-    /// channel reads off `∂²ℓ/∂β∂z`). It must be evaluated at the converged `β̂`
-    /// in the SAME reduced frame as `vb`.
+    /// The full Murphy–Topel generated-regressor correction `(Vb·G)·V₁·(Vb·G)ᵀ`
+    /// for the second-stage slope covariance.
     ///
-    /// Everything else is built here from the stored first-stage quantities and
-    /// the second-stage fit, dissolving the post-fit-reconstruction blocker:
-    ///   - `G = Σ_i s_i · (∂ζ_i/∂θ₁)ᵀ` (`p_β × dim θ₁`), the chain-rule outer
-    ///     product accumulated row-by-row with `∂ζ_i/∂θ₁ =
-    ///     `[`Self::zeta_theta1_jacobian_row`]`(z_i, a_row_i)`;
-    ///   - `Vb·G = vb·G` since the naive second-stage covariance `vb` IS
-    ///     `H_β⁻¹` (the coordinator's `H_β⁻¹ G = Vb.dot(G)`);
-    ///   - the term `(Vb·G)·V₁·(Vb·G)ᵀ` via [`Self::generated_regressor_term`].
+    /// `score_zeta_sensitivity` (`n × p_β`) has row `i` = `s_i = ∂score_β,i/∂ζ_i`,
+    /// the mixed `(β, ζ)` second derivative of the warped row kernel contracted
+    /// through the slope design, at the converged `β̂` and in the same reduced frame
+    /// as `vb`. `G = Σ_i s_i·(∂ζ_i/∂θ₁)ᵀ` with `∂ζ_i/∂θ₁ =`
+    /// [`Self::zeta_theta1_jacobian_row`]`(z_i, a_row_i)`, and the naive covariance
+    /// `vb` (`p_β × p_β`) IS `H_β⁻¹`, so `H_β⁻¹G = Vb·G`. `z` is the normalized
+    /// latent score and `a_block` the marginal design (`n × basis_ncols`).
     ///
-    /// `score_zeta_sensitivity` is `n × p_β` (row `i` = `s_i`); `z` is the
-    /// per-row normalized latent score (`n`); `a_block` is the marginal design
-    /// `n × basis_ncols` whose rows feed `zeta_theta1_jacobian_row`; `vb` is the
-    /// naive reduced-frame slope covariance `n_β × n_β`. The returned term is
-    /// PSD (a congruence of the PSD `V₁`), so adding it to `vb` makes the
-    /// corrected slope SE strictly ≥ the naive SE whenever the gate fires
-    /// (`G ≠ 0`) and exactly equal when no row's slope score responds to `ζ`
-    /// (`G = 0`).
+    /// The term is PSD (a congruence of the PSD `V₁`): the corrected slope SE is
+    /// never below the naive one, and equals it when no row's slope score responds
+    /// to `ζ` (`G = 0`).
     pub fn generated_regressor_correction(
         &self,
         score_zeta_sensitivity: ArrayView2<'_, f64>,
@@ -1951,16 +1890,9 @@ impl LatentZConditionalCalibration {
         vb: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         self.check_generated_regressor_inputs(score_zeta_sensitivity, z, a_block, vb)?;
-        // G = Σ_i s_i ⊗ (∂ζ_i/∂θ₁)  (p_β × dim θ₁). Each row contributes the
-        // rank-1 outer product `s_i ⊗ J_zeta_i`, so summed over the n rows this
-        // is exactly the cross product `G = Sᵀ·J` of the score-sensitivity
-        // matrix `S` (`n × p_β`, supplied) and the per-row ζ-Jacobian matrix
-        // `J` (`n × dim θ₁`). Forming `J` row-by-row is O(n·dim θ₁); the cross
-        // product is then a single BLAS-3 GEMM rather than the O(n·p_β·dim θ₁)
-        // scalar triple loop (≈1.5e9 FMA at biobank scale, n≈194k, the dominant
-        // ~13s/disease cost of the SE correction). Floored rows yield an exact
-        // all-zero `J` row, so they contribute zero to the GEMM — bit-identical
-        // to skipping them, no approximation.
+        // `G = Σ_i s_i ⊗ (∂ζ_i/∂θ₁) = Sᵀ·J`: `J` is formed row by row in
+        // O(n·dim θ₁), and one matrix product replaces the O(n·p_β·dim θ₁) loop,
+        // which dominated the correction at n ≈ 2e5.
         let j_mat = self.build_zeta_theta1_jacobian(z, a_block);
         let vb_g = self.beta_theta1_sensitivity(score_zeta_sensitivity, j_mat.view(), vb)?;
         Ok(self.generated_regressor_term(vb_g.view()))
@@ -2512,21 +2444,36 @@ pub(crate) fn weighted_mean(
         / total_weight
 }
 
+/// What the statistic `D` of a robust score test is read against. `D` cannot exceed the
+/// number of rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScoreReference {
+    /// [`sign_symmetric_share_law`], which has the same bound: for contributions linear in a
+    /// centred response, where no sign is preferred under the null.
+    FreeSigns,
+    /// The large-sample limit `χ²_{rank Ω̂}`, for all others. A square leans to one side, and
+    /// read against the law of free signs its test fires too often. The limit has no bound:
+    /// at `D = n` its tail is still above `10⁻³` from 17 directions on 40 rows, so there
+    /// the test cannot fire on any data.
+    LargeSample,
+}
+
 /// Robust (heteroskedasticity-consistent) Rao/LM score-test p-value for the
 /// null that the centered basis columns `ã(C)` carry no information about the
 /// centered response `u`. This is the LAN locally-optimal statistic the issue
 /// names: `s = Σ_i w_i u_i ã(C_i)`, `Ω̂ = Σ_i w_i² u_i² ã(C_i)ã(C_i)ᵀ`,
-/// `D = sᵀ Ω̂⁺ s ⟶ χ²_{rank Ω̂}`. Both the conditional-mean test
+/// `D = sᵀ Ω̂⁺ s`, read against `reference`. Both the conditional-mean test
 /// (`u_i = z_i − z̄`) and the conditional-variance / Breusch-Pagan test
 /// (`u_i = û_i² − σ̂²_û` on the conditional-mean residual `û = z − m̂(C)`)
 /// are this statistic with the same centered basis.
 ///
 /// Returns `None` when the test is degenerate (no usable basis directions),
-/// otherwise the asymptotic p-value.
+/// otherwise the p-value.
 pub(crate) fn robust_conditional_score_pvalue(
     a_centered: ArrayView2<'_, f64>,
     u: &[f64],
     weights: ArrayView1<'_, f64>,
+    reference: ScoreReference,
 ) -> Result<Option<f64>, String> {
     let n = a_centered.nrows();
     let r = a_centered.ncols();
@@ -2557,23 +2504,25 @@ pub(crate) fn robust_conditional_score_pvalue(
         }
         b.row_mut(i).iter_mut().for_each(|value| *value *= scale);
     }
-    robust_score_contributions_pvalue(&b, 3)
+    robust_score_contributions_pvalue(&b, 3, reference)
 }
 
 /// The robust score test from its per-row contributions `ψ_i` (the rows of
-/// `contributions`): `s = Σ_i ψ_i`, `Ω̂ = Σ_i ψ_i ψ_iᵀ`, `D = sᵀ Ω̂⁺ s ⟶
-/// χ²_{rank Ω̂}`. A contribution that carries an estimated nuisance's
+/// `contributions`): `s = Σ_i ψ_i`, `Ω̂ = Σ_i ψ_i ψ_iᵀ`, `D = sᵀ Ω̂⁺ s`, read
+/// against `reference`. A contribution that carries an estimated nuisance's
 /// first-order effect makes `Ω̂` the variance of the score as it is actually
 /// computed, not as if the nuisance were known. `row_roundings` bounds the
 /// roundings that formed each `ψ_ij`, for the rank cutoff.
 ///
-/// `None` means the test is degenerate — no contributions, or an `Ω̂` with no
-/// usable direction — so there is no evidence either way. A score, meat,
+/// `None` means the test is degenerate — no contributions, an `Ω̂` with no
+/// usable direction, or, for free signs, as many directions as rows, where
+/// `D = n` on any data — so there is no evidence either way. A score, meat,
 /// statistic or tail probability that is not finite is a numerical failure,
 /// not an absence of evidence, and is an error.
 pub(crate) fn robust_score_contributions_pvalue(
     contributions: &Array2<f64>,
     row_roundings: usize,
+    reference: ScoreReference,
 ) -> Result<Option<f64>, String> {
     let n = contributions.nrows();
     let r = contributions.ncols();
@@ -2612,30 +2561,83 @@ pub(crate) fn robust_score_contributions_pvalue(
     if rank == 0 {
         return Ok(None);
     }
-    // `D = sᵀΩ̂⁺s` is formed as `‖Ψ Ω̂⁺ s‖²`, `Ψ` the contribution rows: the
-    // rank-truncated pseudo-inverse satisfies `Ω̂⁺ Ω̂ Ω̂⁺ = Ω̂⁺` with `Ω̂ = ΨᵀΨ`, so
+    // `D = sᵀΩ̂⁺s` is formed as `‖P1‖²`, `P1 = Ψ Ω̂⁺ s` and `Ψ` the contribution rows:
+    // the rank-truncated pseudo-inverse satisfies `Ω̂⁺ Ω̂ Ω̂⁺ = Ω̂⁺` with `Ω̂ = ΨᵀΨ`, so
     // the two agree, and a sum of squares cannot round below zero the way the
     // quadratic form can when `s` lies in `Ω̂`'s discarded null space.
-    let direction = omega_pinv.dot(&s);
-    let d_stat = contributions
-        .dot(&direction)
-        .iter()
-        .map(|value| value * value)
-        .sum::<f64>();
+    let projected_ones = contributions.dot(&omega_pinv.dot(&s));
+    let d_stat = projected_ones.iter().map(|value| value * value).sum::<f64>();
     if !d_stat.is_finite() {
         return Err(format!(
             "robust score test over {n} rows at rank {rank}: the statistic sᵀΩ⁺s is not finite"
         ));
     }
-    // The shared survival primitive owns both the direct upper-gamma identity
-    // and its exact `Q(a, 0) = 1` boundary.
-    let p_value = chi_square_sf(d_stat, rank as f64);
+    let p_value = match reference {
+        // The shared survival primitive owns both the direct upper-gamma identity
+        // and its exact `Q(a, 0) = 1` boundary.
+        ScoreReference::LargeSample => chi_square_sf(d_stat, rank as f64),
+        ScoreReference::FreeSigns => {
+            // `n − D = ‖1 − P1‖²`, and the leverages `h_i = ψ_iᵀ Ω̂⁺ ψ_i = P_ii`. A row that
+            // contributes nothing has no sign.
+            let coordinates = gam_linalg::faer_ndarray::fast_ab(contributions, &omega_pinv);
+            let (mut rows, mut unexplained, mut spread) = (0_usize, 0.0, 0.0);
+            for ((psi, coordinate), &one) in contributions
+                .rows()
+                .into_iter()
+                .zip(coordinates.rows())
+                .zip(&projected_ones)
+            {
+                if psi.iter().all(|&value| value == 0.0) {
+                    continue;
+                }
+                let leverage = psi.dot(&coordinate).clamp(0.0, 1.0);
+                rows += 1;
+                unexplained += (1.0 - one) * (1.0 - one);
+                spread += leverage * (1.0 - leverage);
+            }
+            let Some([explained_df, unexplained_df]) = sign_symmetric_share_law(rank, rows, spread)
+            else {
+                return Ok(None);
+            };
+            let ratio = (d_stat / explained_df) / (unexplained / unexplained_df);
+            // A pattern of signs and its mirror image give the same `D`, and there are
+            // `2ⁿ` patterns: no outcome is rarer than `2^{1−n}`.
+            let rarest = (1.0 - rows as f64).exp2();
+            fisher_snedecor_sf(ratio, explained_df, unexplained_df).max(rarest)
+        }
+    };
     if !p_value.is_finite() {
         return Err(format!(
-            "robust score test: the chi-square({rank}) tail at D = {d_stat:e} is not finite"
+            "robust score test at rank {rank}: the {reference:?} tail at D = {d_stat:e} is not finite"
         ));
     }
     Ok(Some(p_value))
+}
+
+/// The law of the share `D/n = 1ᵀP1/n` of a robust score test when the
+/// contributions `ψ_i` have no preferred sign, as degrees of freedom `[d₁, d₂]`:
+/// `D/n ~ Beta(d₁/2, d₂/2)`, which is `(D/d₁)/((n − D)/d₂) ~ F(d₁, d₂)`.
+///
+/// Flipping the signs of rows, `Ψ → EΨ`, turns `D` into `εᵀPε` with the same `P`,
+/// so over independent signs, whatever the sizes of the contributions are,
+///
+/// ```text
+/// E D = tr P = r,     Var D = 2 Σ_{i≠j} P_ij² = 2 Σ_i h_i(1 − h_i),   h_i = P_ii.
+/// ```
+///
+/// The Beta law has these two moments and the support `[0, n]`. With equal
+/// leverages it is Hotelling's `F(r, n − r)` up to `O(1/n)` in the degrees of
+/// freedom, and `χ²_r` once `n ≫ r`. A direction that one row carries alone has
+/// `h_i = 1`: it adds exactly one to `D` whatever the data say, and nothing here.
+///
+/// `rank` is `r`, `rows` counts the rows that contribute, `spread` is
+/// `Σ_i h_i(1 − h_i)`. `None` where `D` has no spread, or only two values.
+fn sign_symmetric_share_law(rank: usize, rows: usize, spread: f64) -> Option<[f64; 2]> {
+    let (rank, rows) = (rank as f64, rows as f64);
+    // `a + b` of the Beta law, from `Var = m(1 − m)/(a + b + 1)` at the mean `m = r/n`.
+    let shapes = rank * (rows - rank) / (2.0 * spread) - 1.0;
+    (shapes.is_finite() && shapes > 0.0)
+        .then(|| [2.0 * shapes * rank / rows, 2.0 * shapes * (rows - rank) / rows])
 }
 
 /// Fit the conditional location-scale calibration (#905) if the conditional
@@ -2748,7 +2750,6 @@ pub(crate) fn fit_conditional_latent_calibration(
     a_block: ArrayView2<'_, f64>,
     fit_variance: bool,
 ) -> Result<LatentZConditionalCalibration, String> {
-    let var_fires = fit_variance;
     let n = z.len();
     let p = a_block.ncols();
     if n != weights.len() || a_block.nrows() != n {
@@ -2788,9 +2789,8 @@ pub(crate) fn fit_conditional_latent_calibration(
         ));
     }
 
-    // Escalation fires. The conditional-mean correction is applied whenever
-    // the gate fires (a pure-variance trigger leaves the C-slopes of m(C) ≈ 0,
-    // so it reduces to harmless global centering).
+    // The mean is fitted whichever moment moved: where only the variance does,
+    // the slopes of m(C) are ≈ 0 and this is a harmless global centering.
     let ConditionalMeanStage {
         basis,
         normal: _,
@@ -2814,12 +2814,10 @@ pub(crate) fn fit_conditional_latent_calibration(
              {raw_homoskedastic_var}, so no conditional variance is identified"
         ));
     }
-    // gam#4019: the fired variance stage is the Gaussian maximum-likelihood fit
-    // of `log v(C) = γ·[1 | a(C)]` to the mean residuals, the same log-linear
-    // Fisher-scoring fit the score-covariance innovation uses. The log link keeps
-    // `v > 0` by construction; the linear regression of `û²` it replaced could go
-    // negative and needed a hand-picked floor.
-    let log_var_coeffs: Vec<f64> = if var_fires {
+    // gam#4019: the variance stage is the Gaussian maximum-likelihood fit of
+    // `log v(C) = γ·[1 | a(C)]` to the mean residuals, the same log-linear
+    // Fisher-scoring fit the score-covariance innovation uses.
+    let log_var_coeffs: Vec<f64> = if fit_variance {
         crate::bms::conditional_score_covariance::fisher_score_log_linear_variance(
             &mean_residuals,
             basis.view(),
@@ -2830,13 +2828,6 @@ pub(crate) fn fit_conditional_latent_calibration(
         Vec::new()
     };
 
-    // gam#2768: the homoskedastic branch's `v(C)` is the RESIDUAL variance of
-    // the conditional-mean regression, not the marginal variance of z. See the
-    // field doc for why the difference is the correction rather than a detail:
-    // with z standardised, `1 = Var(m(C)) + E[Var(z|C)]`, so the marginal
-    // variance overstates `Var(z|C)` by exactly the structure the gate just
-    // detected, and dividing by it leaves `ζ` at `sd = √(1−R²)`.
-    // Its estimation uncertainty is the variance stage of `theta1_cov` below.
     let mut calibration = LatentZConditionalCalibration {
         mean_coeffs,
         log_var_coeffs,
@@ -2939,6 +2930,21 @@ pub(crate) struct LatentMeasureDecision {
     pub(crate) moving_law: Option<Box<moving_law_rule::MovingLawCandidates>>,
 }
 
+impl LatentMeasureDecision {
+    /// `kind` as the law of the score as given: no calibration, and nothing left
+    /// for a certificate to decide.
+    pub(crate) fn uncalibrated(kind: LatentMeasureKind, consumed: LatentLawConsumed) -> Self {
+        Self {
+            kind,
+            calibration: LatentMeasureCalibration::None,
+            empirical_build: None,
+            certificate_law: None,
+            consumed,
+            moving_law: None,
+        }
+    }
+}
+
 /// The latent-measure gate, shared by both marginal-slope families (gam#2768,
 /// gam#2926).
 ///
@@ -3011,16 +3017,15 @@ pub(crate) fn build_latent_measure_decision(
                         adequacy.ledger(),
                     );
                     return Ok(LatentMeasureDecision {
-                        kind: LatentMeasureKind::StandardNormal,
-                        calibration: LatentMeasureCalibration::None,
-                        empirical_build: None,
                         certificate_law: Some(certificate_law),
-                        moving_law: None,
-                        consumed: LatentLawConsumed::EstimatedGaussianAdequate {
-                            evidence,
-                            adequacy,
-                            residual: None,
-                        },
+                        ..LatentMeasureDecision::uncalibrated(
+                            LatentMeasureKind::StandardNormal,
+                            LatentLawConsumed::EstimatedGaussianAdequate {
+                                evidence,
+                                adequacy,
+                                residual: None,
+                            },
+                        )
                     });
                 }
                 if support == EmpiricalLatentMeasureSupport::StandardNormalOnly {
@@ -3034,19 +3039,15 @@ pub(crate) fn build_latent_measure_decision(
                         "[{context} latent-z] fitting the closed form uncertified: {missing} \
                          (gam#2926)"
                     );
-                    return Ok(LatentMeasureDecision {
-                        kind: LatentMeasureKind::StandardNormal,
-                        calibration: LatentMeasureCalibration::None,
-                        empirical_build: None,
-                        certificate_law: None,
-                        moving_law: None,
-                        consumed: LatentLawConsumed::GaussianUncertified {
+                    return Ok(LatentMeasureDecision::uncalibrated(
+                        LatentMeasureKind::StandardNormal,
+                        LatentLawConsumed::GaussianUncertified {
                             evidence,
                             adequacy: Some(adequacy),
                             certificate: None,
                             missing,
                         },
-                    });
+                    ));
                 }
                 let grid = estimated_latent_law::build_empirical_law_on_own_axis(
                     z.view(),
@@ -3063,14 +3064,10 @@ pub(crate) fn build_latent_measure_decision(
                     adequacy.ledger(),
                     grid.nodes.len(),
                 );
-                return Ok(LatentMeasureDecision {
-                    kind: LatentMeasureKind::GlobalEmpirical { grid },
-                    calibration: LatentMeasureCalibration::None,
-                    empirical_build: None,
-                    certificate_law: None,
-                    moving_law: None,
-                    consumed: LatentLawConsumed::EstimatedGlobal { evidence },
-                });
+                return Ok(LatentMeasureDecision::uncalibrated(
+                    LatentMeasureKind::GlobalEmpirical { grid },
+                    LatentLawConsumed::EstimatedGlobal { evidence },
+                ));
             }
             if support == EmpiricalLatentMeasureSupport::StandardNormalOnly {
                 let missing = format!(
@@ -3081,19 +3078,15 @@ pub(crate) fn build_latent_measure_decision(
                 log::debug!(
                     "[{context} latent-z] fitting the closed form uncertified: {missing} (gam#2926)"
                 );
-                return Ok(LatentMeasureDecision {
-                    kind: LatentMeasureKind::StandardNormal,
-                    calibration: LatentMeasureCalibration::None,
-                    empirical_build: None,
-                    certificate_law: None,
-                    moving_law: None,
-                    consumed: LatentLawConsumed::GaussianUncertified {
+                return Ok(LatentMeasureDecision::uncalibrated(
+                    LatentMeasureKind::StandardNormal,
+                    LatentLawConsumed::GaussianUncertified {
                         evidence,
                         adequacy: None,
                         certificate: None,
                         missing,
                     },
-                });
+                ));
             }
             let local = local_context.ok_or_else(|| {
                 LatentLawRefusal::LocalLawContextUnavailable {
@@ -3156,19 +3149,15 @@ pub(crate) fn build_latent_measure_decision(
             }
             let adequacy = latent_z_normal_adequacy(z, weights)?;
             if adequacy.passes() {
-                return Ok(LatentMeasureDecision {
-                    kind: LatentMeasureKind::StandardNormal,
-                    calibration: LatentMeasureCalibration::None,
-                    empirical_build: None,
-                    certificate_law: None,
-                    moving_law: None,
-                    consumed: LatentLawConsumed::DeclaredGaussian {
+                return Ok(LatentMeasureDecision::uncalibrated(
+                    LatentMeasureKind::StandardNormal,
+                    LatentLawConsumed::DeclaredGaussian {
                         evidence,
                         adequacy: None,
                         residual: None,
                         uncertified: None,
                     },
-                });
+                ));
             }
             // The shape screen's bounds are fixed tolerances, not tests of the
             // declaration's consequence: at small n they reject exact Gaussian
@@ -3190,17 +3179,16 @@ pub(crate) fn build_latent_measure_decision(
                 adequacy.ledger(),
             );
             Ok(LatentMeasureDecision {
-                kind: LatentMeasureKind::StandardNormal,
-                calibration: LatentMeasureCalibration::None,
-                empirical_build: None,
                 certificate_law: Some(certificate_law),
-                moving_law: None,
-                consumed: LatentLawConsumed::DeclaredGaussian {
-                    evidence,
-                    adequacy: Some(adequacy),
-                    residual: None,
-                    uncertified: None,
-                },
+                ..LatentMeasureDecision::uncalibrated(
+                    LatentMeasureKind::StandardNormal,
+                    LatentLawConsumed::DeclaredGaussian {
+                        evidence,
+                        adequacy: Some(adequacy),
+                        residual: None,
+                        uncertified: None,
+                    },
+                )
             })
         }
         LatentMeasureSpec::GlobalEmpirical { grid_size } => {
@@ -3211,14 +3199,10 @@ pub(crate) fn build_latent_measure_decision(
                 grid_size,
                 "global-empirical latent law",
             )?;
-            Ok(LatentMeasureDecision {
-                kind: LatentMeasureKind::GlobalEmpirical { grid },
-                calibration: LatentMeasureCalibration::None,
-                empirical_build: None,
-                certificate_law: None,
-                moving_law: None,
-                consumed: LatentLawConsumed::RequestedGlobalEmpirical,
-            })
+            Ok(LatentMeasureDecision::uncalibrated(
+                LatentMeasureKind::GlobalEmpirical { grid },
+                LatentLawConsumed::RequestedGlobalEmpirical,
+            ))
         }
         LatentMeasureSpec::ConditionalLocationScale { grid_size } => {
             refuse_closed_form_only("latent_measure=\"conditional-location-scale\"")?;
@@ -3268,17 +3252,13 @@ pub(crate) fn build_latent_measure_decision(
                         grid_size,
                         "conditional location-scale latent law",
                     )?;
-                    Ok(LatentMeasureDecision {
-                        kind: LatentMeasureKind::GlobalEmpirical { grid },
-                        calibration: LatentMeasureCalibration::None,
-                        empirical_build: None,
-                        certificate_law: None,
-                        moving_law: None,
-                        consumed: LatentLawConsumed::ConditionalLocationScale {
+                    Ok(LatentMeasureDecision::uncalibrated(
+                        LatentMeasureKind::GlobalEmpirical { grid },
+                        LatentLawConsumed::ConditionalLocationScale {
                             calibrated: false,
                             evidence,
                         },
-                    })
+                    ))
                 }
             }
         }
@@ -3701,7 +3681,6 @@ pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN: u64 = 2;
 pub(crate) mod block_specs;
 pub mod conditional_score_covariance;
 pub(crate) mod estimated_latent_law;
-mod axis_rows;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
@@ -3744,30 +3723,113 @@ mod tests {
 
     #[test]
     fn robust_score_test_statistic_is_the_score_quadratic_form() {
-        // s = 1.5, Ω̂ = 1 + 1 + 0.25 = 2.25, so D = s²/Ω̂ = 1 on one direction.
+        // s = 1.5, Ω̂ = 1 + 1 + 0.25 = 2.25, so D = s²/Ω̂ = 1 of 3 on one direction.
+        // The leverages are 4/9, 4/9 and 1/9, so Σh(1 − h) = 16/27, a + b = 11/16
+        // and the degrees of freedom are 11/24 and 11/12.
         let contributions = ndarray::array![[1.0], [1.0], [-0.5]];
-        let p = super::robust_score_contributions_pvalue(&contributions, 1)
+        for (reference, expected) in [
+            (super::ScoreReference::LargeSample, super::chi_square_sf(1.0, 1.0)),
+            (
+                super::ScoreReference::FreeSigns,
+                super::fisher_snedecor_sf(1.0, 11.0 / 24.0, 11.0 / 12.0),
+            ),
+        ] {
+            let p = super::robust_score_contributions_pvalue(&contributions, 1, reference)
+                .expect("finite contributions")
+                .expect("one usable direction");
+            assert!((p - expected).abs() <= 1e-12 * expected, "{reference:?}: {p} vs {expected}");
+        }
+    }
+
+    /// Contributions with no structure, different in every entry.
+    fn waves(rows: usize, columns: usize) -> ndarray::Array2<f64> {
+        ndarray::Array2::from_shape_fn((rows, columns), |(i, j)| {
+            (1.7 * ((i + 1) * (j + 1)) as f64 + 0.3 * (i * i) as f64).sin()
+        })
+    }
+
+    /// The reference law has the mean and the variance of `D` over all patterns
+    /// of signs, enumerated.
+    #[test]
+    fn robust_score_test_reference_has_the_moments_of_all_sign_patterns() {
+        let (rows, columns) = (9, 3);
+        let contributions = waves(rows, columns);
+        let omega = contributions.t().dot(&contributions);
+        let (values, vectors) =
+            gam_linalg::faer_ndarray::FaerEigh::eigh(&omega, faer::Side::Lower).expect("eigh");
+        let basis = contributions.dot(&vectors) / values.mapv(f64::sqrt);
+        let statistics: Vec<f64> = (0..1_u32 << rows)
+            .map(|pattern| {
+                let signs = ndarray::Array1::from_shape_fn(rows, |i| {
+                    if (pattern >> i) & 1 == 1 { 1.0 } else { -1.0 }
+                });
+                basis.t().dot(&signs).iter().map(|v| v * v).sum::<f64>()
+            })
+            .collect();
+        let count = statistics.len() as f64;
+        let mean = statistics.iter().sum::<f64>() / count;
+        let variance = statistics.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / count;
+        let spread = basis
+            .rows()
+            .into_iter()
+            .map(|row| row.dot(&row) * (1.0 - row.dot(&row)))
+            .sum::<f64>();
+        let [explained, unexplained] = super::sign_symmetric_share_law(columns, rows, spread)
+            .expect("nine rows on three directions");
+        let (total, n) = (explained + unexplained, rows as f64);
+        let law_mean = n * explained / total;
+        let law_variance =
+            n * n * explained * unexplained / (total * total * (0.5 * total + 1.0));
+        assert!((law_mean - mean).abs() <= 1e-10 * mean, "{law_mean} vs {mean}");
+        assert!(
+            (law_variance - variance).abs() <= 1e-10 * variance,
+            "{law_variance} vs {variance}"
+        );
+    }
+
+    /// Twenty directions on forty rows, nearly all rows on one side: `D` is close
+    /// to its largest value 40, where a chi-square with twenty degrees of freedom
+    /// still has a tail of 0.005.
+    #[test]
+    fn robust_score_test_fires_with_two_rows_per_direction() {
+        let mut contributions = waves(40, 20);
+        contributions
+            .column_mut(0)
+            .mapv_inplace(|wave| 1.0 + 0.3 * wave);
+        let p = super::robust_score_contributions_pvalue(&contributions, 1, super::ScoreReference::FreeSigns)
             .expect("finite contributions")
-            .expect("one usable direction");
-        let expected = super::chi_square_sf(1.0, 1.0);
-        assert!((p - expected).abs() <= 1e-12 * expected, "{p} vs {expected}");
+            .expect("twenty usable directions");
+        assert!(p < super::AUTO_Z_CONDITIONAL_RAO_ALPHA, "p = {p}");
+        assert!(crate::probability::chi_square_sf(40.0, 20.0) > super::AUTO_Z_CONDITIONAL_RAO_ALPHA);
+    }
+
+    /// With as many directions as rows `D = n` on any data: no test, not a finding.
+    #[test]
+    fn robust_score_test_with_as_many_directions_as_rows_is_no_test() {
+        for columns in [6, 8] {
+            let p = super::robust_score_contributions_pvalue(&waves(6, columns), 1, super::ScoreReference::FreeSigns)
+                .expect("finite contributions");
+            assert_eq!(p, None, "{columns} columns on 6 rows");
+        }
     }
 
     #[test]
     fn robust_score_test_with_a_null_space_score_reports_p_one() {
-        // The score is zero and Ω̂ = diag(2, 0) has rank 1: D = 0 is evidence of
+        // The score is zero and Ω̂ = diag(4, 0) has rank 1: D = 0 is evidence of
         // no departure, p = 1, not a degenerate test.
-        let contributions = ndarray::array![[1.0, 0.0], [-1.0, 0.0]];
-        let p = super::robust_score_contributions_pvalue(&contributions, 1)
-            .expect("finite contributions")
-            .expect("one usable direction");
-        assert_eq!(p, 1.0);
+        let contributions = ndarray::array![[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]];
+        for reference in [super::ScoreReference::LargeSample, super::ScoreReference::FreeSigns] {
+            let p = super::robust_score_contributions_pvalue(&contributions, 1, reference)
+                .expect("finite contributions")
+                .expect("one usable direction");
+            assert_eq!(p, 1.0, "{reference:?}");
+        }
     }
 
     #[test]
     fn robust_score_test_refuses_a_non_finite_score() {
         let contributions = ndarray::array![[1.0e300, 1.0], [1.0e300, -1.0]];
-        let err = super::robust_score_contributions_pvalue(&contributions, 1)
+        let err = super::robust_score_contributions_pvalue(&contributions, 1, super::ScoreReference::FreeSigns)
             .expect_err("an overflowed meat is a numerical failure, not a degenerate test");
         assert!(err.contains("not finite"), "{err}");
     }
@@ -4060,7 +4122,7 @@ mod stacked_first_stage_sandwich_2484_tests {
 pub(crate) mod cell_moment_assembly;
 pub(crate) mod custom_family_impl;
 pub(crate) mod empirical_measure_sensitivity;
-mod flex_index;
+pub(crate) mod flex_index;
 mod flex_row;
 mod joint_rows;
 pub(crate) mod psi_rows;
@@ -4097,8 +4159,6 @@ mod local_law_replay_2929_tests;
 mod multistart_member_2359_tests;
 #[cfg(test)]
 mod normal_screen_2926_tests;
-#[cfg(test)]
-mod psi_axis_contractions_979_tests;
 #[cfg(test)]
 mod residual_score_zeta_2985_tests;
 #[cfg(test)]

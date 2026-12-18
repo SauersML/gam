@@ -628,7 +628,9 @@ fn sphere_weighted_log_step(
         let dot_value = dot_value.clamp(-1.0, 1.0);
         // Chord form, as in `SphereManifold::log_map`.
         let theta = 2.0 * (0.5 * chord_sq.sqrt()).min(1.0).asin();
-        if theta == 0.0 {
+        // A row of weight zero pulls nowhere, not even from the antipode, where it has no
+        // direction.
+        if theta == 0.0 || weights[row] == 0.0 {
             continue;
         }
         for col in 0..d {
@@ -790,6 +792,17 @@ mod tests {
         let error = response_sphere_log_map(ndarray::array![[-0.6, -0.8]].view(), base.view())
             .expect_err("every direction leads to the opposite point");
         assert!(error.contains("antipodal"), "{error}");
+    }
+
+    /// The mean of one point is that point, whatever stands opposite with weight zero.
+    #[test]
+    fn a_point_of_weight_zero_does_not_move_the_mean() {
+        let values = array![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
+        let weights = array![2.0_f64, 0.0];
+        let mean = sphere_frechet_mean(values.view(), Some(weights.view())).expect("one point");
+        for (axis, expected) in [1.0, 0.0, 0.0].into_iter().enumerate() {
+            assert!((mean[axis] - expected).abs() < 1e-14, "expected e1, got {mean:?}");
+        }
     }
 
     #[test]

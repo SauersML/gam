@@ -17,6 +17,15 @@ pub use factor_cells::{FrozenCells, RandomEffectBlock, RandomEffectTermSpec, bui
 mod euclidean_frame;
 use euclidean_frame::standardize_euclidean_frame;
 
+mod tensor_basis;
+use tensor_basis::build_tensor_bspline_basis;
+
+pub(crate) mod spatial_centers;
+pub use spatial_centers::{
+    auto_initial_length_scale_for_centers, matern_low_rank_center_resolution_length_scale,
+    plan_joint_spatial_centers_for_term_blocks,
+};
+
 pub mod structure_analysis;
 pub(crate) use self::structure_analysis::SmoothStructureAnalysis;
 pub use self::structure_analysis::smooth_term_feature_cols;

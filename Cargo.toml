@@ -76,8 +76,8 @@ unwrap_used = "deny"
 # solves the ARC subproblem to its rounding on every spectrum (opt#19). This is
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
-opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "6383c81868698d6a9db7892618b21de43626b6b9" }
-cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
+opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "fc5a3964e8c668761d06cb9b22570762511efa8a" }
+cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]
 workspace = true
@@ -122,11 +122,6 @@ libm = "0.2.16"
 [[bench]]
 name = "spatial_basis_construction"
 path = "bench/cargo_benches/spatial_basis_construction.rs"
-harness = false
-
-[[bench]]
-name = "bvn_large_scale_shape"
-path = "bench/cargo_benches/bvn_large_scale_shape.rs"
 harness = false
 
 [[bench]]

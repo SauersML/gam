@@ -1,7 +1,6 @@
 use super::exact_eval_cache::*;
 
 use super::family::*;
-use super::flex_index::{FlexIndex, ScoreLaw};
 
 use super::gradient_paths::*;
 
@@ -14,29 +13,9 @@ use crate::latent_anchor::{
     AnchorGridOwned, AnchorTaylor, anchor_taylor_in_slot, solve_anchor, solve_anchor_in_slot,
 };
 
-/// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
-///
-/// The exact-cache (`BernoulliMarginalSlopeExactEvalCache`) — per-row solved
-/// intercept contexts plus the batched per-row cell-moment partition/moments
-/// — is a *pure* function of the family/data identity and the current coefficient
-/// state (`block_states` betas + etas).
-/// The outer BFGS issues a `Value` eval immediately followed by a
-/// `ValueAndGradient` eval at the SAME ρ (hence the same converged β̂), and the
-/// line search re-probes ρ values that map back to an already-evaluated β̂; each
-/// such revisit reconstructs a fresh Hessian workspace which rebuilds this
-/// exact-cache from scratch (`build_exact_eval_cache` →
-/// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
-/// the bulk of biobank-fit wall-clock.
-///
-/// It is a module-level `OnceLock<Mutex<..>>` with FIFO capacity 2, here keyed by a
-/// content fingerprint over EXACTLY the build inputs. Reuse is gated on exact
-/// byte-equality of that fingerprint, so a hit returns an `Arc` to a cache that
-/// is bit-identical to a fresh rebuild — identical row contexts, cell moments,
-/// gradient, Hessian, and LAML cost. A miss builds, stores (evicting the older
-/// of the two retained entries), and returns. Memory is bounded to the last two
-/// distinct β̂ exact-caches (each O(n·cells); at biobank scale ≈ a few hundred
-/// MB, well within the box's headroom, and the FIFO-2 cap is the same bound the
-/// assembled-operator cache uses one layer up).
+/// The exact caches of the last points that were evaluated, by a fingerprint of what they are
+/// built from. The solver, its Jeffreys prior and the ψ terms read one point many times, and the
+/// outer search comes back to the last mode.
 pub(super) struct SharedExactCacheStore {
     /// `(fingerprint, exact-cache)` for at most the last two distinct β̂ builds.
     entries: Vec<(u64, Arc<BernoulliMarginalSlopeExactEvalCache>)>,
@@ -185,8 +164,7 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// The intercept `a(q, s·g)` of an ordinary row on a finite law as a jet at the primaries `p`,
-    /// marginal index and slope, and the anchor's Taylor table it is lifted from, for a caller
-    /// that needs the fifth order.
+    /// marginal index and slope, lifted from the anchor's Taylor table.
     ///
     /// The anchoring equation `Σ_k π_k Φ(a + s·g·x_k) = Φ(q)` is solved and differentiated on its
     /// smaller tail in log space, in units of the law's density. No probability is formed, so the
@@ -198,9 +176,9 @@ impl BernoulliMarginalSlopeFamily {
         marginal: BernoulliMarginalLinkMap,
         p: &[S; 2],
         grid: &EmpiricalZGrid,
-    ) -> Result<(S, AnchorTaylor), String> {
+    ) -> Result<S, String> {
         let observed_slope = p[1].scale(self.probit_frailty_scale());
-        let observed_slope_value = gam_math::nested_dual::JetField::value(&observed_slope);
+        let observed_slope_value = gam_math::jet_scalar::JetField::value(&observed_slope);
         let taylor = match self
             .intercept_warm_starts
             .as_ref()
@@ -220,7 +198,7 @@ impl BernoulliMarginalSlopeFamily {
         };
         let q_jet = p[0]
             .compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
-        Ok((taylor.lift(&q_jet, &observed_slope.with_value(0.0)), taylor))
+        Ok(taylor.lift(&q_jet, &observed_slope.with_value(0.0)))
     }
 
     /// The negative log-likelihood of an ordinary row on a finite law as a jet at the primaries
@@ -232,11 +210,11 @@ impl BernoulliMarginalSlopeFamily {
         p: &[S; 2],
         grid: &EmpiricalZGrid,
     ) -> Result<S, String> {
-        let (a_jet, _) = self.empirical_rigid_intercept_jet(row, marginal, p, grid)?;
+        let a_jet = self.empirical_rigid_intercept_jet(row, marginal, p, grid)?;
         let observed_slope = p[1].scale(self.probit_frailty_scale());
         let eta = a_jet.add(&observed_slope.scale(self.z[row]));
         let signed = eta.scale(2.0 * self.y[row] - 1.0);
-        let m_signed = gam_math::nested_dual::JetField::value(&signed);
+        let m_signed = gam_math::jet_scalar::JetField::value(&signed);
         if !(m_signed.is_finite() || m_signed == f64::INFINITY) {
             return Err(format!(
                 "empirical rigid jet: non-finite signed margin {m_signed} at row {row}"
@@ -273,87 +251,6 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// The fifth derivative of an ordinary row on a finite law, read from the anchor's
-    /// Taylor table. The probit marginal index is `q = m` exactly
-    /// ([`bernoulli_marginal_link_map`]), so the anchored intercept
-    /// `a(m, g) = α(m, s·g)` has fifth partials
-    /// `∂_m^{5−k} ∂_g^k a = s^k·∂_q^{5−k} ∂_b^k α`, which the table holds in
-    /// density-normalized units. A row whose every node density underflows
-    /// (|q| ≳ 37.5) therefore keeps an exact fifth order. The row NLL's fifth
-    /// derivative is its composition through the intercept's order-four jet
-    /// plus the single term that reads the intercept's fifth order,
-    /// `ℓ′·∂⁵a`; no linear-probability Jacobian `Σ w φ(η)` is formed
-    /// (gam#3639).
-    fn empirical_rigid_row_fifth_full(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        grid: &EmpiricalZGrid,
-    ) -> Result<[[[[[f64; 2]; 2]; 2]; 2]; 2], String> {
-        if self.weights[row] == 0.0 {
-            return Ok([[[[[0.0; 2]; 2]; 2]; 2]; 2]);
-        }
-        // The probit marginal map is the identity `q = η` by construction
-        // (`bernoulli_marginal_link_map`, the one producer of this type, which
-        // writes `q = η`, `q1 = 1` and `q2..q4 = 0` literally), so the table's
-        // `q` axis is the marginal primary itself. Every fifth partial below is
-        // read off the anchor's table in that axis, so a map that is not the
-        // identity would return a wrong derivative rather than a wrong-looking
-        // one. The invariant is therefore refused in every build: a
-        // release-inert check would let exactly the state it names through the
-        // one build that ships.
-        if !(marginal.q == marginal.eta
-            && marginal.q1 == 1.0
-            && marginal.q2 == 0.0
-            && marginal.q3 == 0.0
-            && marginal.q4 == 0.0)
-        {
-            return Err(format!(
-                "empirical fifth derivative at row {row}: the probit marginal map must be the \
-                 identity `q = η` with unit first jet and zero higher jets \
-                 (`bernoulli_marginal_link_map`), got q={}, η={}, q1={}, q2={}, q3={}, q4={}",
-                marginal.q, marginal.eta, marginal.q1, marginal.q2, marginal.q3, marginal.q4
-            ));
-        }
-        let p: [gam_math::jet_tower::Tower4<2>; 2] = rigid_variables(marginal, slope);
-        let (a, taylor) = self.empirical_rigid_intercept_jet(row, marginal, &p, grid)?;
-        let s = self.probit_frailty_scale();
-        // ∂⁵a with k slope axes among the five: s^k·∂_q^{5−k} ∂_b^k α.
-        let intercept_fifth: [f64; 6] =
-            std::array::from_fn(|k| s.powi(k as i32) * taylor.partial(5 - k, k));
-        let sign = 2.0 * self.y[row] - 1.0;
-        let margin = sign * (a.v + s * slope * self.z[row]);
-        let mut stack = signed_probit_neglog_unary_stack_fifth(margin, self.weights[row]);
-        if !stack.iter().all(|x| x.is_finite()) {
-            return Err(format!(
-                "empirical fifth derivative has non-finite likelihood stack at row {row}"
-            ));
-        }
-        for order in [1, 3, 5] {
-            stack[order] *= sign;
-        }
-        let mut fifth = implicit_intercept_fifth_composition(&a, s * self.z[row], stack);
-        for i in 0..2 {
-            for j in 0..2 {
-                for k in 0..2 {
-                    for l in 0..2 {
-                        for m in 0..2 {
-                            let slope_axes = i + j + k + l + m;
-                            fifth[i][j][k][l][m] += stack[1] * intercept_fifth[slope_axes];
-                        }
-                    }
-                }
-            }
-        }
-        if !fifth.iter().flatten().flatten().flatten().flatten().all(|x| x.is_finite()) {
-            return Err(format!(
-                "empirical fifth derivative is non-finite at row {row}"
-            ));
-        }
-        Ok(fifth)
-    }
-
     /// The value, gradient and Hessian of an ordinary row in its marginal index and its slope.
     pub(super) fn rigid_row_kernel_eval(
         &self,
@@ -377,25 +274,6 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// Content fingerprint of every input that determines the per-row
-    /// cell-moment exact-cache, for same-β reuse via [`shared_exact_cache_store`].
-    ///
-    /// The exact-cache is `cache(family/data, β-state, want_primary_hessians)`.
-    /// Reuse is gated on exact equality of this
-    /// fingerprint, so a hit means a bit-identical cache. The canonicalization
-    /// reuses the shared [`Fnv1a`] hasher (`mix_f64` maps `-0.0 → +0.0` so
-    /// numerically equal coefficients hash equal; `mix_opt_beta` is unused here
-    /// because we hash every block's β and η directly).
-    ///
-    /// Family/data identity is the content [`Self::mix_data_and_law`] folds: the
-    /// `y`/`z`/`weights` values, the probit-frailty SD, the base link and the
-    /// latent law's own nodes and weights. The β-state is pinned by hashing, for every block, the full β
-    /// coefficient vector AND the linear-predictor η (the moments consume η, and
-    /// the flex deviation bases consume the score-warp / link-deviation β slices;
-    /// hashing all blocks' β and η covers both without per-block special-casing).
-    /// `want_primary_hessians` is in the key because the build optionally
-    /// materializes `row_primary_hessians`, which a consumer expecting it must
-    /// observe.
     /// Mixes the content of everything a row kernel reads besides the β-state:
     /// the `y`/`z`/`weights` values, the probit-frailty SD, the base link, and
     /// the latent law itself — an empirical law's nodes and weights, and a local
@@ -469,81 +347,49 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    fn shared_exact_cache_fingerprint(
-        &self,
-        block_states: &[ParameterBlockState],
-        want_primary_hessians: bool,
-    ) -> u64 {
+    /// A fingerprint of all that the exact cache at `block_states` is built from: the data and the
+    /// latent law, the deviations' bases, and every block's coefficients and predictor.
+    fn exact_cache_fingerprint(&self, block_states: &[ParameterBlockState]) -> u64 {
         let mut hash = Fnv1a::new();
-        // Domain separator for the exact-cache fingerprint stream.
         hash.mix_byte(0xe0);
         self.mix_data_and_law(&mut hash);
-        // Deviation-runtime presence flags; their coefficients are in the
-        // β-state below.
-        hash.mix_byte(0xe2);
-        hash.mix_byte(u8::from(self.score_warp.is_some()));
-        hash.mix_byte(u8::from(self.link_dev.is_some()));
-        // β-state: every block's β coefficients and linear predictor η.
-        hash.mix_byte(0xe3);
-        for b in (block_states.len() as u64).to_le_bytes() {
-            hash.mix_byte(b);
+        for deviation in [&self.score_warp, &self.link_dev] {
+            hash.mix_byte(0xe2);
+            if let Some(runtime) = deviation {
+                hash.mix_f64s(runtime.breakpoints().iter());
+                for powers in runtime.power_tables() {
+                    hash.mix_f64s(powers.iter());
+                }
+            }
         }
         for state in block_states {
-            for b in (state.beta.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for &v in state.beta.iter() {
-                hash.mix_f64(v);
-            }
-            for b in (state.eta.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for &v in state.eta.iter() {
-                hash.mix_f64(v);
-            }
+            hash.mix_byte(0xe3);
+            hash.mix_f64s(state.beta.iter());
+            hash.mix_f64s(state.eta.iter());
         }
-        // Whether the build materializes `row_primary_hessians`.
-        hash.mix_byte(0xe5);
-        hash.mix_byte(u8::from(want_primary_hessians));
         hash.finish_nonzero()
     }
 
-    /// Build the per-row cell-moment exact-cache for the current β-state, or
-    /// reuse a bit-identical one already built at the same β (same ρ → same
-    /// converged β̂ across the BFGS `Value`/`ValueAndGradient` pair, or a
-    /// line-search ρ that maps back to a seen β̂).
-    ///
-    /// On a fingerprint hit the stored `Arc<...>` is returned directly; on a
-    /// miss the full cache is built (optionally materializing
-    /// `row_primary_hessians`), stored in the FIFO-2 [`shared_exact_cache_store`],
-    /// and returned. Because reuse is gated on exact byte-equality of every
-    /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
-    /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
-    /// LAML cost are unchanged. The lazily built `surface_*` tables fill each row once, so
-    /// sharing one `Arc` across the paired evals is safe and yields the same values.
-    pub(super) fn build_or_reuse_shared_exact_cache(
+    /// The exact cache at `block_states`, with the rows' primary Hessians where the memory budget
+    /// holds them. It is built once for each of the last points: every later reader gets the same
+    /// one, with the row tensors that earlier readers filled in.
+    pub(super) fn exact_eval_cache(
         &self,
         block_states: &[ParameterBlockState],
-        want_primary_hessians: bool,
     ) -> Result<Arc<BernoulliMarginalSlopeExactEvalCache>, String> {
-        let fingerprint = self.shared_exact_cache_fingerprint(block_states, want_primary_hessians);
-        if let Some(cache) = exact_cache_store(self)
-            .lock()
-            .map_err(|e| format!("BMS exact-cache store mutex poisoned on read: {e}"))?
-            .get(fingerprint)
-        {
+        let store = || {
+            exact_cache_store(self)
+                .lock()
+                .map_err(|error| format!("BMS exact cache store: {error}"))
+        };
+        let fingerprint = self.exact_cache_fingerprint(block_states);
+        if let Some(cache) = store()?.get(fingerprint) {
             return Ok(cache);
         }
         let mut cache = self.build_exact_eval_cache(block_states)?;
-        if want_primary_hessians {
-            cache.row_primary_hessians =
-                self.build_row_primary_hessian_cache(block_states, &cache)?;
-        }
+        cache.row_primary_hessians = self.build_row_primary_hessian_cache(block_states, &cache)?;
         let cache = Arc::new(cache);
-        exact_cache_store(self)
-            .lock()
-            .map_err(|e| format!("BMS exact-cache store mutex poisoned on write: {e}"))?
-            .insert(fingerprint, Arc::clone(&cache));
+        store()?.insert(fingerprint, Arc::clone(&cache));
         Ok(cache)
     }
 
@@ -593,26 +439,6 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// The fifth derivatives of an ordinary row.
-    pub(super) fn rigid_row_fifth_full(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-    ) -> Result<[[[[[f64; 2]; 2]; 2]; 2]; 2], String> {
-        match self.training_row_grid(row)? {
-            None => rigid_standard_normal_fifth_full(
-                marginal,
-                slope,
-                self.z[row],
-                self.y[row],
-                self.weights[row],
-                self.probit_frailty_scale(),
-            ),
-            Some(grid) => self.empirical_rigid_row_fifth_full(row, marginal, slope, &grid),
-        }
-    }
-
     /// The log-likelihood. With `early_exit_threshold` it is an error as soon as the negated
     /// sum of the first rows exceeds that threshold, see [`sum_row_log_likelihoods`]. No
     /// branch computes a derivative.
@@ -637,7 +463,7 @@ impl BernoulliMarginalSlopeFamily {
             });
         }
         let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
         sum_row_log_likelihoods(n, early_exit_threshold, |row| {
             let intercept = self
                 .solve_row_intercept_base(
@@ -648,7 +474,7 @@ impl BernoulliMarginalSlopeFamily {
                     beta_w,
                 )?
                 .0;
-            let [eta, ..] = index.at(intercept, slope[row], self.z[row]);
+            let [eta, ..] = deviations.at_slope(slope[row]).at(intercept, self.z[row]);
             let (log_cdf, _) =
                 signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
             Ok(self.weights[row] * log_cdf)
@@ -886,14 +712,10 @@ impl BernoulliMarginalSlopeFamily {
         beta_w: Option<&Array1<f64>>,
         law: &super::moving_law_rule::MovingLawRowLaw,
     ) -> Result<(f64, f64), super::moving_law_rule::MovingLawError> {
-        use super::moving_law_rule::{MovingLawError, MovingLawRowLaw};
-        let law = match *law {
-            MovingLawRowLaw::Finite(ref grid) => ScoreLaw::Finite(grid),
-            MovingLawRowLaw::Gaussian { mean, sd } => ScoreLaw::Gaussian { mean, sd },
-        };
-        self.flex_index(beta_h, beta_w)
-            .and_then(|index| index.log_probabilities(a, slope, law))
-            .map_err(|reason| MovingLawError::AnchorProgram { reason })
+        self.flex_deviations(beta_h, beta_w)
+            .map_err(|reason| super::moving_law_rule::MovingLawError::AnchorProgram { reason })?
+            .at_slope(slope)
+            .log_probabilities(law, a, 1.0)
     }
 
     /// The anchoring residual `Σ_k w_k Φ(η_k) − μ` at intercept `a` under the
@@ -910,11 +732,12 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<(f64, f64, f64, Vec<f64>), String> {
         let marginal = self.marginal_link_map(marginal_eta)?;
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(slope);
         let mut probabilities = Vec::with_capacity(grid.nodes.len());
         let mut mean = 0.0;
         for (node, weight) in grid.pairs() {
-            let probability = normal_cdf(index.at(a, slope, node)[0]);
+            let probability = normal_cdf(index.at(a, node)[0]);
             mean += weight * probability;
             probabilities.push(probability);
         }
@@ -971,38 +794,12 @@ impl BernoulliMarginalSlopeFamily {
         }
         Ok(())
     }
-
-    /// Where a cold row's intercept solve starts: the rigid root, corrected along the
-    /// link's tangent there.
-    pub(super) fn row_intercept_closed_form_seed(
-        &self,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        index: &FlexIndex<'_>,
-    ) -> f64 {
-        let probit_scale = self.probit_frailty_scale();
-        let rigid = rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
-        let [value, first, _] = index.link(rigid);
-        // The affine inversion divides by `1 + w′`, which the deviation's structural
-        // monotonicity constraints keep positive. Where it is not positive, or the
-        // quotient is not representable, the rigid seed stands.
-        let link_slope = 1.0 + first;
-        if link_slope > 0.0 {
-            let offset = value - first * rigid;
-            let observed_slope = probit_scale * link_slope * slope;
-            let seed = (marginal.q * observed_slope.hypot(1.0) / probit_scale - offset) / link_slope;
-            if seed.is_finite() {
-                return seed;
-            }
-        }
-        rigid
-    }
 }
 
 #[cfg(test)]
 mod empirical_rigid_jet_oracle_tests {
     //! The ordinary row on a finite law against references that share no code with it: a
-    //! polynomial solution of the anchoring equation for every order through the fifth, high
+    //! polynomial solution of the anchoring equation for every order through the fourth, high
     //! precision values deep in the tail, and the differences of the row itself.
 
     use super::*;
@@ -1055,7 +852,6 @@ mod empirical_rigid_jet_oracle_tests {
         grid: EmpiricalZGrid,
     ) -> BernoulliMarginalSlopeFamily {
         let n = y.len();
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let dummy = || {
             DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
                 (n, 1),
@@ -1075,7 +871,6 @@ mod empirical_rigid_jet_oracle_tests {
             slope_design: dummy(),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         }
@@ -1246,58 +1041,10 @@ mod empirical_rigid_jet_oracle_tests {
         }
     }
 
-    #[test]
-    fn empirical_fifth_tensor_matches_derivative_of_fourth_979() {
-        let grid = test_grid();
-        for frailty_sd in [None, Some(0.3)] {
-            let family =
-                empirical_family(vec![1.0], vec![0.5], vec![0.8], frailty_sd, grid.clone());
-            let map = |eta| {
-                bernoulli_marginal_link_map(
-                    &InverseLink::Standard(gam_problem::StandardLink::Probit),
-                    eta,
-                )
-                .unwrap()
-            };
-            let point = [0.4, -0.35];
-            let fifth = family
-                .rigid_row_fifth_full(0, map(point[0]), point[1])
-                .unwrap();
-            for axis in 0..2 {
-                let h = 2.0e-5;
-                let mut plus = point;
-                let mut minus = point;
-                plus[axis] += h;
-                minus[axis] -= h;
-                let eval = |x: [f64; 2]| {
-                    family.rigid_row_fourth_full(0, map(x[0]), x[1]).unwrap()
-                };
-                let fp = eval(plus);
-                let fm = eval(minus);
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            for d in 0..2 {
-                                let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                let exact = fifth[a][b][c][d][axis];
-                                assert!(
-                                    (fd - exact).abs() < 2.0e-7 * (1.0 + fd.abs()),
-                                    "frailty={frailty_sd:?} axes={a}{b}{c}{d}{axis} fifth={exact} fd={fd}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// gam#3639: the anchor table's `q`-partials at a tail index, against the
     /// anchored intercept `α(q, b)` of `Σ_k π_k Φ(α + b·x_k) = Φ(q)` solved and
     /// differentiated in 90-digit arithmetic (mpmath, survival form) on this
-    /// grid at `q = 39`, `b = 0.3`. The row NLL's fifth derivative there is
-    /// `1.22e-7`; composing it from these partials by Faà di Bruno reproduces
-    /// that, its largest term being `5ℓ″a′a⁽⁴⁾ ≈ −2.2e-6`.
+    /// grid at `q = 39`, `b = 0.3`.
     #[test]
     fn anchor_table_q_partials_at_a_tail_index_3639() {
         const EXACT: [f64; 6] = [
@@ -1309,22 +1056,18 @@ mod empirical_rigid_jet_oracle_tests {
             6.621_891_940_926_901_5e-8,
         ];
         let grid = test_grid();
-        let family = empirical_family(vec![0.0], vec![0.5], vec![0.8], None, grid.clone());
-        let map = bernoulli_marginal_link_map(
-            &InverseLink::Standard(gam_problem::StandardLink::Probit),
-            39.0,
-        )
-        .unwrap();
-        let p: [gam_math::jet_tower::Tower4<2>; 2] = rigid_variables(map, 0.3);
-        let (_, taylor) = family.empirical_rigid_intercept_jet(0, map, &p, &grid).unwrap();
+        let law = AnchorGridOwned::new(grid.nodes.clone(), grid.weights.clone());
+        let taylor = AnchorTaylor::solve(39.0, 0.3, law.view()).unwrap();
         // Deep in the tail `(log F)″ = −(λ² − qλ)` with `λ ≈ q + 1/q`: two terms
         // of size `q²` cancel to `O(1)`, so every order at or above two carries a
         // relative rounding of `ε·q²` from that one subtraction (four rounded
         // operations: `λ²`, `qλ`, their difference and the solve's quotient by
         // `Ψ_α`).
         let q = 39.0_f64;
+        let mut factorial = 1.0;
         for (k, &exact) in EXACT.iter().enumerate() {
-            let table = taylor.partial(k, 0);
+            factorial *= k.max(1) as f64;
+            let table = factorial * taylor.coefficients()[k][0];
             let bar = 4.0 * f64::EPSILON * (1.0 + q * q) * exact.abs();
             assert!(
                 (table - exact).abs() <= bar,
@@ -1336,12 +1079,12 @@ mod empirical_rigid_jet_oracle_tests {
     }
 
     /// gam#3639: past |q| ≈ 37.5 every node density `φ(a + s·g·x_k)` of the
-    /// rigid calibration underflows to zero, so a fifth order assembled from
-    /// linear densities divides a zero remainder by a zero Jacobian and
-    /// refuses. The anchor's Taylor table is density-normalized, and the fifth
-    /// tensor read from it is still the derivative of the fourth there.
+    /// rigid calibration underflows to zero, so an order assembled from linear
+    /// densities divides a zero remainder by a zero Jacobian. The anchor's
+    /// Taylor table is density-normalized, and the fourth tensor read from it is
+    /// still the derivative of the third there.
     #[test]
-    fn empirical_fifth_tensor_stays_exact_where_node_densities_underflow_3639() {
+    fn empirical_fourth_tensor_stays_exact_where_node_densities_underflow_3639() {
         let grid = test_grid();
         let map = |eta| {
             bernoulli_marginal_link_map(
@@ -1357,7 +1100,7 @@ mod empirical_rigid_jet_oracle_tests {
                 for point in [[-39.0, -0.35], [39.0, 0.3]] {
                     let p: [gam_math::jet_tower::Tower4<2>; 2] =
                         rigid_variables(map(point[0]), point[1]);
-                    let (intercept, _) = family
+                    let intercept = family
                         .empirical_rigid_intercept_jet(0, map(point[0]), &p, &grid)
                         .unwrap();
                     let s = family.probit_frailty_scale();
@@ -1373,8 +1116,8 @@ mod empirical_rigid_jet_oracle_tests {
                         linear_jacobian, 0.0,
                         "fixture must sit where the linear calibration Jacobian underflows"
                     );
-                    let fifth = family
-                        .rigid_row_fifth_full(0, map(point[0]), point[1])
+                    let fourth = family
+                        .rigid_row_fourth_full(0, map(point[0]), point[1])
                         .unwrap();
                     for axis in 0..2 {
                         let h = 2.0e-5;
@@ -1383,22 +1126,20 @@ mod empirical_rigid_jet_oracle_tests {
                         plus[axis] += h;
                         minus[axis] -= h;
                         let eval = |x: [f64; 2]| {
-                            family.rigid_row_fourth_full(0, map(x[0]), x[1]).unwrap()
+                            family.rigid_row_third_full(0, map(x[0]), x[1]).unwrap()
                         };
                         let fp = eval(plus);
                         let fm = eval(minus);
                         for a in 0..2 {
                             for b in 0..2 {
                                 for c in 0..2 {
-                                    for d in 0..2 {
-                                        let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                        let exact = fifth[a][b][c][d][axis];
-                                        assert!(
-                                            exact.is_finite()
-                                                && (fd - exact).abs() < 2.0e-7 * (1.0 + fd.abs()),
-                                            "frailty={frailty_sd:?} y={y} point={point:?} axes={a}{b}{c}{d}{axis} fifth={exact} fd={fd}"
-                                        );
-                                    }
+                                    let fd = (fp[a][b][c] - fm[a][b][c]) / (2.0 * h);
+                                    let exact = fourth[a][b][c][axis];
+                                    assert!(
+                                        exact.is_finite()
+                                            && (fd - exact).abs() < 2.0e-7 * (1.0 + fd.abs()),
+                                        "frailty={frailty_sd:?} y={y} point={point:?} axes={a}{b}{c}{axis} fourth={exact} fd={fd}"
+                                    );
                                 }
                             }
                         }
@@ -1410,14 +1151,13 @@ mod empirical_rigid_jet_oracle_tests {
 
     // Independent normalized Taylor-polynomial oracle. Production stores dense
     // derivative tensors and lifts its root with a filtered jet iteration.
-    // This witness stores the 21 monomial coefficients of total degree <= 5,
+    // This witness stores the 15 monomial coefficients of total degree <= 4,
     // multiplies by ordinary polynomial convolution, and solves the calibration
     // identity one homogeneous degree at a time. It shares neither production
-    // tensor algebra, implicit lifting, nor the signed-log-CDF derivative stack,
-    // and its fifth degree pins the analytic fifth-order implicit differentiation
-    // (`rigid_row_fifth_full`) exactly (#932).
+    // tensor algebra, implicit lifting, nor the signed-log-CDF derivative stack
+    // (#932).
     #[derive(Clone, Copy)]
-    struct OraclePolynomial([f64; 21]);
+    struct OraclePolynomial([f64; 15]);
 
     impl OraclePolynomial {
         fn slot(m: usize, g: usize) -> usize {
@@ -1426,7 +1166,7 @@ mod empirical_rigid_jet_oracle_tests {
         }
 
         fn constant(value: f64) -> Self {
-            let mut out = Self([0.0; 21]);
+            let mut out = Self([0.0; 15]);
             out.0[0] = value;
             out
         }
@@ -1446,7 +1186,7 @@ mod empirical_rigid_jet_oracle_tests {
 
         fn product(self, other: Self) -> Self {
             let mut out = Self::constant(0.0);
-            for degree in 0..=5 {
+            for degree in 0..=4 {
                 for g in 0..=degree {
                     let m = degree - g;
                     let mut coefficient = 0.0;
@@ -1462,14 +1202,14 @@ mod empirical_rigid_jet_oracle_tests {
             out
         }
 
-        fn compose(self, coefficients: [f64; 6]) -> Self {
+        fn compose(self, coefficients: [f64; 5]) -> Self {
             let mut delta = self;
             delta.0[0] = 0.0;
             let mut power = Self::constant(1.0);
             let mut out = Self::constant(0.0);
             for (degree, coefficient) in coefficients.into_iter().enumerate() {
                 out = out.add_scaled(power, coefficient);
-                if degree < 5 {
+                if degree < 4 {
                     power = power.product(delta);
                 }
             }
@@ -1485,7 +1225,6 @@ mod empirical_rigid_jet_oracle_tests {
                 -x * pdf / 2.0,
                 (x * x - 1.0) * pdf / 6.0,
                 (3.0 * x - x * x * x) * pdf / 24.0,
-                (x.powi(4) - 6.0 * x * x + 3.0) * pdf / 120.0,
             ])
         }
 
@@ -1499,14 +1238,13 @@ mod empirical_rigid_jet_oracle_tests {
                 -inverse.powi(2) / 2.0,
                 inverse.powi(3) / 3.0,
                 -inverse.powi(4) / 4.0,
-                inverse.powi(5) / 5.0,
             ])
         }
 
         fn derivative(self, axes: &[usize]) -> f64 {
             let g = axes.iter().filter(|&&axis| axis == 1).count();
             let m = axes.len() - g;
-            let factorial = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0];
+            let factorial = [1.0, 1.0, 2.0, 6.0, 24.0];
             self.0[Self::slot(m, g)] * factorial[m] * factorial[g]
         }
     }
@@ -1539,7 +1277,7 @@ mod empirical_rigid_jet_oracle_tests {
         };
         let mut intercept = OraclePolynomial::constant(root);
         assert!(residual(intercept).0[0].abs() <= 2e-14, "independent scalar root");
-        for degree in 1..=5 {
+        for degree in 1..=4 {
             let known = residual(intercept);
             for g in 0..=degree {
                 let slot = OraclePolynomial::slot(degree - g, g);
@@ -1573,8 +1311,8 @@ mod empirical_rigid_jet_oracle_tests {
             (2.1, 0.45, 1.6, 0.0, 0.7),
             (-2.4, -0.55, -1.4, 1.0, 1.4),
         ];
-        let mut worst = [0.0_f64; 6];
-        let mut checked = [0usize; 6];
+        let mut worst = [0.0_f64; 5];
+        let mut checked = [0usize; 5];
         for frailty_sd in [None, Some(0.6)] {
             for (row, &(m, g, z, y, w)) in rows.iter().enumerate() {
                 let family = empirical_family(vec![y], vec![z], vec![w], frailty_sd, grid.clone());
@@ -1585,7 +1323,6 @@ mod empirical_rigid_jet_oracle_tests {
                     family.rigid_row_kernel_eval(0, marginal, g).expect("value, gradient, Hessian");
                 let third = family.rigid_row_third_full(0, marginal, g).expect("third order");
                 let fourth = family.rigid_row_fourth_full(0, marginal, g).expect("fourth order");
-                let fifth = family.rigid_row_fifth_full(0, marginal, g).expect("fifth order");
                 let oracle = independent_rigid_polynomial(
                     m, g, z, y, w, family.probit_frailty_scale(), &grid,
                 );
@@ -1606,16 +1343,13 @@ mod empirical_rigid_jet_oracle_tests {
                             check(third[a][b][c], &[a, b, c]);
                             for d in 0..2 {
                                 check(fourth[a][b][c][d], &[a, b, c, d]);
-                                for e in 0..2 {
-                                    check(fifth[a][b][c][d][e], &[a, b, c, d, e]);
-                                }
                             }
                         }
                     }
                 }
             }
         }
-        assert_eq!(checked, [14, 28, 56, 112, 224, 448]);
+        assert_eq!(checked, [14, 28, 56, 112, 224]);
         eprintln!("EMPIRICAL-RIGID-POLYNOMIAL-932 checked={checked:?} worst_scaled_error={worst:?}");
     }
 }

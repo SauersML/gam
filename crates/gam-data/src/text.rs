@@ -3,7 +3,7 @@
 use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::{DataError, not_binary};
 use crate::table::{
-    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, check_names,
+    ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn, UnseenCategoryPolicy, check_names,
     is_binary_value,
 };
 use csv::StringRecord;
@@ -64,7 +64,7 @@ fn read_cell(
             unseen,
         } => {
             if column.kind == ColumnKindTag::Categorical {
-                return codes.get(cell).copied().or(*unseen).ok_or_else(|| {
+                return SchemaColumn::level_code(codes, cell).or(*unseen).ok_or_else(|| {
                     DataError::unseen_level_cell(name, row, cell, &column.levels)
                 });
             }

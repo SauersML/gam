@@ -2,8 +2,7 @@ use self::inner_strategy::GeometryBackendKind;
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::OuterEval;
-use gam_problem::SasLinkState;
+use gam_problem::{BetaLogisticState, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -1685,13 +1684,9 @@ mod tests {
     /// the observed one, and both follow the design.
     #[test]
     fn learned_link_moving_design_curvature_matches_central_differences() {
-        let shape = crate::mixture_link::state_from_sasspec(gam_problem::SasLinkSpec {
-            initial_epsilon: 0.4,
-            initial_log_delta: -0.3,
-        })
-        .expect("a SAS state");
-        MovingDesign::new(InverseLink::Sas(shape), false, None)
-            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "SAS link");
+        let shape = BetaLogisticState { epsilon: 0.4, log_delta: -0.3 };
+        MovingDesign::new(InverseLink::BetaLogistic(shape), false, None)
+            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "beta-logistic link");
     }
 
     /// A declared constraint, slack or active, keeps the mode, Hessian,
@@ -2474,29 +2469,17 @@ macro_rules! storage_dispatch {
     };
 }
 
-/// Which derivative level the implicit operator should compute.
-#[derive(Clone, Copy, Debug)]
-pub enum ImplicitDerivLevel {
-    /// ∂X/∂ψ_d
-    First(usize),
-    /// ∂²X/∂ψ_d²
-    SecondDiag(usize),
-    /// ∂²X/∂ψ_d∂ψ_e
-    SecondCross(usize, usize),
-}
-
 /// Lazy implicit operator storage: delegates matvecs to the
 /// `ImplicitDesignPsiDerivative` and materializes dense form only on demand.
 #[derive(Clone)]
 pub(crate) struct ImplicitDerivativeOp {
     pub(crate) operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-    pub(crate) level: ImplicitDerivLevel,
+    pub(crate) derivative: PsiDerivative,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
     /// Cached dense materialization (lazy, populated on first call to ops that need the full matrix).
     ///
-    /// Rayon-safe: `materialize_local` calls `materialize_first` / `_second_diag`
-    /// / `_second_cross` on the implicit basis-derivative operator, which for
+    /// Rayon-safe: `materialize_local` asks the implicit basis-derivative operator, which for
     /// streaming bases dispatches `(0..nc).into_par_iter().for_each(...)`. A plain
     /// `std::sync::OnceLock` here would deadlock if `materialize_dense` were first
     /// called concurrently from inside another rayon par_iter — racing workers
@@ -2507,21 +2490,9 @@ pub(crate) struct ImplicitDerivativeOp {
 
 impl ImplicitDerivativeOp {
     pub(crate) fn materialize_local(&self) -> Array2<f64> {
-        match self.level {
-            ImplicitDerivLevel::First(axis) => self.operator.materialize_first(axis).expect(
-                "radial scalar evaluation failed during implicit derivative materialization",
-            ),
-            ImplicitDerivLevel::SecondDiag(axis) => {
-                self.operator.materialize_second_diag(axis).expect(
-                    "radial scalar evaluation failed during implicit derivative materialization",
-                )
-            }
-            ImplicitDerivLevel::SecondCross(d, e) => {
-                self.operator.materialize_second_cross(d, e).expect(
-                    "radial scalar evaluation failed during implicit derivative materialization",
-                )
-            }
-        }
+        self.operator
+            .matrix(self.derivative)
+            .expect("radial scalar evaluation failed during implicit derivative materialization")
     }
 
     pub(crate) fn materialize_dense(&self) -> &Array2<f64> {
@@ -2543,41 +2514,19 @@ impl ImplicitDerivativeOp {
     }
 
     pub(crate) fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
-        let local = match self.level {
-            ImplicitDerivLevel::First(axis) => self
-                .operator
-                .transpose_mul(axis, &v.view())
-                .expect("radial scalar evaluation failed during implicit derivative transpose_mul"),
-            ImplicitDerivLevel::SecondDiag(axis) => self
-                .operator
-                .transpose_mul_second_diag(axis, &v.view())
-                .expect("radial scalar evaluation failed during implicit derivative transpose_mul"),
-            ImplicitDerivLevel::SecondCross(d, e) => self
-                .operator
-                .transpose_mul_second_cross(d, e, &v.view())
-                .expect("radial scalar evaluation failed during implicit derivative transpose_mul"),
-        };
+        let local = self
+            .operator
+            .transpose(self.derivative, &v.view())
+            .expect("radial scalar evaluation failed during implicit derivative transpose_mul");
         let mut out = Array1::<f64>::zeros(self.total_dim);
         out.slice_mut(s![self.global_range.clone()]).assign(&local);
         out
     }
 
     pub(crate) fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
-        let u_local = u.slice(s![self.global_range.clone()]).to_owned();
-        match self.level {
-            ImplicitDerivLevel::First(axis) => self
-                .operator
-                .forward_mul(axis, &u_local.view())
-                .expect("radial scalar evaluation failed during implicit derivative forward_mul"),
-            ImplicitDerivLevel::SecondDiag(axis) => self
-                .operator
-                .forward_mul_second_diag(axis, &u_local.view())
-                .expect("radial scalar evaluation failed during implicit derivative forward_mul"),
-            ImplicitDerivLevel::SecondCross(d, e) => self
-                .operator
-                .forward_mul_second_cross(d, e, &u_local.view())
-                .expect("radial scalar evaluation failed during implicit derivative forward_mul"),
-        }
+        self.operator
+            .forward(self.derivative, &u.slice(s![self.global_range.clone()]))
+            .expect("radial scalar evaluation failed during implicit derivative forward_mul")
     }
 }
 
@@ -2761,13 +2710,13 @@ impl HyperDesignDerivative {
 
     pub fn from_implicit(
         operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        level: ImplicitDerivLevel,
+        derivative: PsiDerivative,
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
         Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
             operator,
-            level,
+            derivative,
             global_range,
             total_dim: total_cols,
             cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
@@ -2808,16 +2757,10 @@ impl HyperDesignDerivative {
                 &factor.slice(s![backend.global_range.clone(), ..]),
             ),
             DerivativeMatrixStorage::Implicit(backend) => {
-                let local = match backend.level {
-                    ImplicitDerivLevel::First(axis) => backend.operator.row_chunk_first(axis, rows),
-                    ImplicitDerivLevel::SecondDiag(axis) => {
-                        backend.operator.row_chunk_second_diag(axis, rows)
-                    }
-                    ImplicitDerivLevel::SecondCross(d, e) => {
-                        backend.operator.row_chunk_second_cross(d, e, rows)
-                    }
-                }
-                .expect("radial scalar evaluation failed during implicit derivative row chunk");
+                let local = backend
+                    .operator
+                    .row_chunk(backend.derivative, rows)
+                    .expect("radial scalar evaluation failed during implicit derivative row chunk");
                 gam_linalg::faer_ndarray::fast_ab(
                     &local,
                     &factor.slice(s![backend.global_range.clone(), ..]),
@@ -3193,32 +3136,15 @@ pub(crate) struct SparseExactEvalData {
     pub(crate) det1_values: Arc<Array1<f64>>,
 }
 
-/// The predicate a dense criterion builder decided `½log|H|₊`'s rank with
-/// (#2959 D1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CriterionRankPredicate {
-    /// `H`'s identified subspace: the eigenvalues above `p·ε·‖H‖₂`, never fewer
-    /// than `rank(S_λ)` ([`reml_outer_engine::DenseSpectralOperator::identified_rank`]).
-    IdentifiedSubspace,
-    /// The root `B = [√W·X; √λ_k R_k]` itself (#2644, gam#2735): every direction it resolves.
-    RootScale,
-}
-
-/// The rank decision the dense criterion priced `½log|H|₊` with at one
-/// evaluation point, published by the builder that priced it (#2959 D1).
+/// The eigenpairs of the `H` that the dense criterion prices at one point, read off the
+/// factorization it is priced on, for the readers of single directions (#2959 D1).
 ///
-/// The identified-rank certificate (#2901 V22) certifies this decision. It used
-/// to re-rank PIRLS's stabilized Hessian with its own call to the predicate, so
-/// wherever a builder priced a different rank (the root upgrade pricing a mode the
-/// assembled band masks) the certificate vouched for a rank the criterion never
-/// used.
+/// The certificate of the identified rank (#2901 V22) certifies this rank and no other.
 pub(crate) struct CriterionRankDecision {
-    pub(crate) predicate: CriterionRankPredicate,
-    /// `rank(S_λ)`, the floor the predicate was taken at.
+    /// `rank(S_λ)`.
     pub(crate) penalty_rank: usize,
-    /// The matrix the decision was taken on, in the original basis.
+    /// `H` in the original basis.
     pub(crate) hessian: Arc<Array2<f64>>,
-    /// The operator the criterion priced: its raw eigenpairs and active set.
     pub(crate) operator: Arc<reml_outer_engine::DenseSpectralOperator>,
 }
 
@@ -3295,8 +3221,10 @@ pub(crate) struct EvalShared {
     /// factorizes the canonical-TRANSFORMED, possibly constraint-projected
     /// penalties, a genuinely different matrix, not a duplicate of this one.)
     pub(crate) penalty_pseudologdet: std::sync::OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
-    /// The spectral operator the dense criterion prices at this point and the
-    /// rank decision behind it ([`RemlState::dense_rank_decision`]).
+    /// The factorization the dense criterion is priced on where the inner solve has none
+    /// ([`RemlState::penalized_root`]).
+    pub(crate) penalized_root: std::sync::OnceLock<Arc<penalized_root::PenalizedRoot>>,
+    /// Its eigenpairs ([`RemlState::dense_rank_decision`]).
     pub(crate) criterion_rank_decision: std::sync::OnceLock<Arc<CriterionRankDecision>>,
     /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, in the
     /// ORIGINAL coefficient frame (#2454).
@@ -3388,13 +3316,6 @@ pub(crate) fn projected_canonical_penalties(
 }
 
 impl EvalShared {
-    /// The factor of the inner solve, where the criterion is priced on it. With the Jeffreys term or
-    /// a learned link it is priced on eigenpairs.
-    pub(crate) fn penalized_root(&self) -> Option<&Arc<penalized_root::PenalizedRoot>> {
-        let own_curvature = self.firth_dense_operator.is_none() && self.expected_curvature.is_none();
-        self.pirls_result.penalized_root.as_ref().filter(|_| own_curvature)
-    }
-
     pub(crate) fn matches(&self, key: &Option<Vec<u64>>) -> bool {
         match (&self.key, key) {
             (None, None) => true,
@@ -3572,7 +3493,7 @@ pub(crate) struct InnerProblemIdentity {
     /// Gamma shape, Beta precision, dispersion), as bits; zero is "not frozen".
     pub(crate) frozen_scales: [u64; 5],
     pub(crate) mixture_link: Option<gam_problem::MixtureLinkState>,
-    pub(crate) sas_link: Option<SasLinkState>,
+    pub(crate) beta_logistic: Option<BetaLogisticState>,
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
     pub(crate) student_t: Option<(u64, u64)>,
     pub(crate) rho_prior: gam_problem::RhoPrior,
@@ -3863,7 +3784,7 @@ pub(crate) const OUTER_EVAL_LRU_CAPACITY: usize = 8;
 /// CORRECTNESS: the key starts with `Vec<u64>` of `f64::to_bits` (with ±0
 /// canonicalized) and appends the outer P-IRLS cap. Every
 /// other input to `OuterEval` — design matrix, prior weights, offset, penalty
-/// structure, link/SAS/mixture state, Firth/Jeffreys configuration, and the
+/// structure, link state, Firth/Jeffreys configuration, and the
 /// rho-prior — is immutable for the lifetime of the state that owns the cache.
 /// Inner fidelity is not immutable: the search-time cap deliberately changes it.
 /// Including that cap prevents a full-fidelity terminal request from
@@ -4273,7 +4194,7 @@ pub(crate) struct RemlState<'a> {
     pub(crate) p: usize,
     pub(crate) config: Arc<RemlConfig>,
     pub(crate) runtime_mixture_link_state: Option<gam_problem::MixtureLinkState>,
-    pub(crate) runtime_sas_link_state: Option<SasLinkState>,
+    pub(crate) runtime_beta_logistic_state: Option<BetaLogisticState>,
     pub(crate) nullspace_dims: Vec<usize>,
     pub(crate) coefficient_lower_bounds: Option<Array1<f64>>,
     pub(crate) linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
@@ -4472,10 +4393,6 @@ pub(crate) struct RemlState<'a> {
     pub(crate) scale_log_normalizer_cache: std::sync::Mutex<Option<(u64, f64)>>,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
-    /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian
-    /// operator, kept for the weights it was formed at. Keyed to `x`, so
-    /// `reset_surface` clears it.
-    pub(crate) data_root_cache: laml_logdet::DataRootCache,
     /// Each penalty block's structural rank, which every evaluation's `log|Sλ|₊`
     /// reads, for the list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
     pub(crate) penalty_unit_spectra: RwLock<Option<Arc<penalty_logdet::PenaltyUnitSpectra>>>,

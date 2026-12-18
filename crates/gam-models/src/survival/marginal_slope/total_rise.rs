@@ -3,8 +3,11 @@
 //! When every row enters late, no row says how high the index already is at its entry. On each of
 //! the paths of `frozen_time_limit` an intercept then runs to infinity while the time block's
 //! coefficients `γ ≥ 0` shrink to zero in proportion, and the likelihood stays finite. It often
-//! grows all the way, so there is no best fit, although the posterior is as proper as any other:
-//! the volume `γ` can take shrinks as a power of the total rise `T = Σγ`.
+//! grows all the way, so there is no best fit, although the posterior is proper: per unit of `ln T`,
+//! with `T = Σγ` the total rise, the volume of the `p` coefficients `γ` shrinks as `T^p`. Each of the
+//! `q` coefficients of the marginal and the slope that no penalty holds grows as `1/T` on the way,
+//! and its posterior widens in proportion. So the density falls as `T^{p−q}`, and the posterior is
+//! proper exactly for `p > q`.
 //!
 //! `T` goes to zero on all of these paths, so a fit whose `T` is held has a best fit. For a place
 //! `c > 0` let `h_c(γ) = ½κ(T/c − 1)²`. Over `u = ln c`,
@@ -19,7 +22,7 @@
 
 use super::*;
 use crate::custom_family::{
-    CustomFamilyError, EvalMode, HeldMode, SharedCustomFamilyHyperLayout,
+    CustomFamilyError, EvalMode, HeldMode, SharedCustomFamilyHyperLayout, unpenalized_directions,
 };
 use crate::exact_mode_branch::{ExactCoefficientModeBranch, OuterWalkSignals};
 use gam_problem::{HeldDirection, JointPenaltyBundle};
@@ -74,20 +77,42 @@ pub(super) struct TotalRise {
 }
 
 impl TotalRise {
-    /// The average of a fit with `events` weighted events on `rows` rows. `start` is the total rise
-    /// of the coefficients the search starts from.
+    /// The average of a fit with `events` weighted events. `blocks` are its time, marginal and slope
+    /// block, `columns` the time block's own columns, and `start` the total rise of the coefficients
+    /// the search starts from. Refused where the posterior is improper.
     pub(super) fn new(
         events: f64,
-        rows: usize,
         columns: usize,
+        blocks: &[ParameterBlockSpec],
         start: Option<f64>,
         signals: OuterWalkSignals,
-    ) -> Option<Self> {
+    ) -> Result<Self, SurvivalMarginalSlopeError> {
+        let shrinking = blocks[0].design.ncols();
+        let growing = unpenalized_directions(&blocks[1..])
+            .map_err(|reason| SurvivalMarginalSlopeError::NumericalFailure { reason })?
+            .ncols();
+        if shrinking <= growing {
+            return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration {
+                reason: format!(
+                    "every row enters late, so the data do not say how far the baseline rises, and \
+                     here the posterior has no mean: as the rise goes to zero, {growing} \
+                     coefficients of the marginal and slope formulas that no penalty holds grow \
+                     without bound, against {shrinking} time columns. Penalize the terms of the two \
+                     formulas or give the baseline more time columns: it needs at least {}",
+                    growing + 1,
+                ),
+            });
+        }
+        let rows = blocks[0].design.nrows();
+        let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(rows)
+            .ok_or_else(|| SurvivalMarginalSlopeError::InvalidInput {
+                reason: "a marginal-slope fit needs at least one row".to_string(),
+            })?;
         let centre = start.filter(|rise| *rise > 0.0).map_or(0.0, f64::ln);
-        Some(Self {
+        Ok(Self {
             columns,
             stiffness: HOLD_OVER_DATA * events,
-            resolution: gam_solve::rho_optimizer::criterion_statistical_resolution(rows)?,
+            resolution,
             line: Cell::new((Line::Whole { centre, scale: 1.0, reach: [centre; 2] }, false)),
             signals,
             branches: RefCell::new(BTreeMap::new()),
@@ -226,4 +251,126 @@ fn averaged_derivatives(
         }
     }
     (gradient, Some(hessian))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::frozen_time_limit::tests::family;
+    use super::*;
+    use crate::custom_family::CustomFamilyHyperLayout;
+    use ndarray::array;
+
+    /// The late-entry rows of `frozen_time_limit` with one time column. A ridge holds the marginal
+    /// coefficients and one the slope, so no held fit touches a bound and the criterion is smooth.
+    struct Rows {
+        family: SurvivalMarginalSlopeFamily,
+        blocks: Vec<ParameterBlockSpec>,
+    }
+
+    impl Rows {
+        fn new() -> Self {
+            let mut family = family(None);
+            let shape = array![[0.9], [0.05], [0.3]];
+            let column = |design: &DesignMatrix| DesignMatrix::from(design.to_dense().dot(&shape));
+            family.design_entry = column(&family.design_entry);
+            family.design_exit = column(&family.design_exit);
+            family.design_derivative_exit = column(&family.design_derivative_exit);
+            let block = |name: &str, design: DesignMatrix, start: Array1<f64>| {
+                let width = start.len();
+                ParameterBlockSpec {
+                    name: name.to_string(),
+                    offset: Array1::zeros(design.nrows()),
+                    design,
+                    penalties: vec![PenaltyMatrix::Dense(Array2::eye(width))],
+                    nullspace_dims: vec![0],
+                    initial_log_lambdas: array![0.0],
+                    initial_beta: Some(start),
+                    ..ParameterBlockSpec::defaults()
+                }
+            };
+            let blocks = vec![
+                ParameterBlockSpec {
+                    penalties: Vec::new(),
+                    nullspace_dims: Vec::new(),
+                    initial_log_lambdas: Array1::zeros(0),
+                    ..block("time", family.design_exit.clone(), array![1.0])
+                },
+                block("marginal", family.marginal_design.clone(), array![0.0, 0.0]),
+                block("slope", DesignMatrix::from(Array2::ones((family.n, 1))), array![0.0]),
+            ];
+            Self { family, blocks }
+        }
+
+        /// The average with the hold `stiffer` times as stiff as a fit uses, resolved to `1e-6`.
+        fn average(&self, stiffer: f64) -> TotalRise {
+            let events = self.family.weights.dot(&*self.family.event);
+            let signals = OuterWalkSignals::default();
+            let rise = TotalRise::new(events, 1, &self.blocks, None, signals).expect("it is proper");
+            TotalRise { stiffness: stiffer * rise.stiffness, resolution: 1e-6, ..rise }
+        }
+
+        fn at(&self, rise: &TotalRise, rho: &Array1<f64>, mode: EvalMode) -> AveragedCriterion {
+            let mut blocks = self.blocks.clone();
+            for (block, &value) in blocks[1..].iter_mut().zip(rho) {
+                block.initial_log_lambdas = array![value];
+            }
+            let options = BlockwiseFitOptions { inner_tol: 1e-8, ..BlockwiseFitOptions::default() };
+            let layout = CustomFamilyHyperLayout::new(vec![Vec::new(); 3], Vec::new(), Array1::zeros(0))
+                .expect("no coordinates beside the strengths");
+            rise.evaluate(&self.family, &blocks, &options, [rho, rho], &Arc::new(layout), Vec::new(), mode)
+                .expect("every held fit has a mode")
+        }
+    }
+
+    /// The hold cancels out of the average up to the order of `1/κ`. A factor missing from a
+    /// place's cost would show as `½ ln 4`.
+    #[test]
+    fn the_average_does_not_depend_on_the_stiffness_of_the_hold() {
+        let rows = Rows::new();
+        let rho = array![0.3, -0.5];
+        let [soft, stiff] = [1.0, 4.0].map(|stiffer| rows.average(stiffer));
+        let [at_soft, at_stiff] =
+            [&soft, &stiff].map(|rise| rows.at(rise, &rho, EvalMode::ValueOnly).objective);
+        let allowed = 10.0 / soft.stiffness;
+        assert!((at_soft - at_stiff).abs() < allowed, "{at_soft} and {at_stiff}, allowed {allowed}");
+    }
+
+    #[test]
+    fn the_averaged_derivatives_are_those_of_the_averaged_criterion() {
+        let rows = Rows::new();
+        let rise = rows.average(1.0);
+        let rho = array![0.3, -0.5];
+        let exact = rows.at(&rise, &rho, EvalMode::ValueGradientHessian);
+        let hessian = exact.hessian.expect("every place has a Hessian");
+        let step = 1e-3;
+        for axis in 0..rho.len() {
+            let [up, down] = [step, -step].map(|by| {
+                let mut moved = rho.clone();
+                moved[axis] += by;
+                rows.at(&rise, &moved, EvalMode::ValueAndGradient)
+            });
+            let slope = (up.objective - down.objective) / (2.0 * step);
+            let found = exact.gradient[axis];
+            assert!((found - slope).abs() < 1e-4 * (1.0 + slope.abs()), "axis {axis}: {found}, {slope}");
+            let bend = (&up.gradient - &down.gradient) / (2.0 * step);
+            for (found, bend) in hessian.row(axis).iter().zip(&bend) {
+                assert!((found - bend).abs() < 1e-3 * (1.0 + bend.abs()), "axis {axis}: {found}, {bend}");
+            }
+        }
+    }
+
+    /// One time column against a free marginal level: `p = q`, and the density has a flat tail.
+    #[test]
+    fn as_many_free_coefficients_as_time_columns_are_refused() {
+        let mut rows = Rows::new();
+        rows.blocks[1].penalties = vec![PenaltyMatrix::Dense(array![[0.0, 0.0], [0.0, 1.0]])];
+        rows.blocks[1].nullspace_dims = vec![1];
+        match TotalRise::new(1.0, 1, &rows.blocks, None, OuterWalkSignals::default()) {
+            Err(SurvivalMarginalSlopeError::UnsupportedConfiguration { reason }) => {
+                assert!(reason.contains("at least 2"), "{reason}");
+            }
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("an improper posterior was averaged"),
+        }
+    }
 }

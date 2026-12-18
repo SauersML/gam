@@ -207,7 +207,7 @@ where
                 scaled_drift: directional[row] / norm,
             });
         }
-        if !(norm.is_finite() && norm > 0.0) {
+        if norm <= 0.0 {
             // A vacuous row constrains nothing, unless its bound is positive: then the feasible set
             // is empty and no step fraction exists.
             if bound > 0.0 {

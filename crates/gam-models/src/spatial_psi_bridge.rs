@@ -12,15 +12,14 @@
 
 use crate::custom_family::{
     CustomFamilyBlockPsiDerivative, CustomFamilyPsiDerivativeOperator,
-    EmbeddedImplicitPsiDerivativeOperator, build_embedded_dense_psi_operator,
+    EmbeddedPsiDerivatives, build_embedded_dense_psi_operator,
 };
 use crate::fit_orchestration::drivers::{
     spatial_length_scale_term_indices, try_build_spatial_log_kappa_derivativeinfo_list,
 };
-use gam_problem::PenaltyPsiDerivative;
+use gam_problem::{BasisError, PenaltyPsiDerivative, PsiDerivative};
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
-use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -31,7 +30,7 @@ pub(crate) fn wrap_spatial_implicit_psi_operator(
     total_p: usize,
 ) -> Arc<dyn CustomFamilyPsiDerivativeOperator> {
     Arc::new(
-        EmbeddedImplicitPsiDerivativeOperator::new(op, global_range, total_p)
+        EmbeddedPsiDerivatives::new(op, global_range, total_p)
             .expect("spatial implicit psi operator should embed into full coefficient space"),
     )
 }
@@ -137,58 +136,7 @@ struct CoefficientTransformedPsiDerivativeOperator {
     raw_from_current: Arc<Array2<f64>>,
 }
 
-impl CoefficientTransformedPsiDerivativeOperator {
-    fn current_to_raw(
-        &self,
-        current: &ArrayView1<'_, f64>,
-        context: &str,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        if current.len() != self.raw_from_current.ncols() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "{context}: current coefficient length {} does not match transform width {}",
-                current.len(),
-                self.raw_from_current.ncols(),
-            )));
-        }
-        Ok(self.raw_from_current.dot(current))
-    }
-
-    fn raw_transpose_to_current(
-        &self,
-        raw: &Array1<f64>,
-        context: &str,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        if raw.len() != self.raw_from_current.nrows() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "{context}: raw coefficient length {} does not match transform height {}",
-                raw.len(),
-                self.raw_from_current.nrows(),
-            )));
-        }
-        Ok(self.raw_from_current.t().dot(raw))
-    }
-
-    fn transform_rows(
-        &self,
-        raw: Array2<f64>,
-        context: &str,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        if raw.ncols() != self.raw_from_current.nrows() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "{context}: raw row width {} does not match transform height {}",
-                raw.ncols(),
-                self.raw_from_current.nrows(),
-            )));
-        }
-        Ok(raw.dot(self.raw_from_current.as_ref()))
-    }
-}
-
 impl CustomFamilyPsiDerivativeOperator for CoefficientTransformedPsiDerivativeOperator {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn n_data(&self) -> usize {
         self.base.n_data()
     }
@@ -197,131 +145,40 @@ impl CustomFamilyPsiDerivativeOperator for CoefficientTransformedPsiDerivativeOp
         self.raw_from_current.ncols()
     }
 
-    fn transpose_mul(
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let raw = self.base.transpose_mul(axis, v)?;
-        self.raw_transpose_to_current(&raw, "coefficient-transformed psi transpose_mul")
-    }
-
-    fn forward_mul(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let raw = self.current_to_raw(u, "coefficient-transformed psi forward_mul")?;
-        self.base.forward_mul(axis, &raw.view())
+    ) -> Result<Array1<f64>, BasisError> {
+        self.base.forward(derivative, &self.raw_from_current.dot(u).view())
     }
 
-    fn transpose_mul_second_diag(
+    fn transpose(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let raw = self.base.transpose_mul_second_diag(axis, v)?;
-        self.raw_transpose_to_current(
-            &raw,
-            "coefficient-transformed psi transpose_mul_second_diag",
-        )
+    ) -> Result<Array1<f64>, BasisError> {
+        Ok(self.raw_from_current.t().dot(&self.base.transpose(derivative, v)?))
     }
 
-    fn transpose_mul_second_cross(
+    fn row_chunk(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let raw = self
-            .base
-            .transpose_mul_second_cross(axis_d, axis_e, v)?;
-        self.raw_transpose_to_current(
-            &raw,
-            "coefficient-transformed psi transpose_mul_second_cross",
-        )
-    }
-
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let raw = self.current_to_raw(
-            u,
-            "coefficient-transformed psi forward_mul_second_diag",
-        )?;
-        self.base.forward_mul_second_diag(axis, &raw.view())
-    }
-
-    fn forward_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let raw = self.current_to_raw(
-            u,
-            "coefficient-transformed psi forward_mul_second_cross",
-        )?;
-        self.base
-            .forward_mul_second_cross(axis_d, axis_e, &raw.view())
-    }
-
-    fn row_chunk_first(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let raw = self.base.row_chunk_first(axis, rows)?;
-        self.transform_rows(raw, "coefficient-transformed psi row_chunk_first")
+    ) -> Result<Array2<f64>, BasisError> {
+        Ok(self.base.row_chunk(derivative, rows)?.dot(self.raw_from_current.as_ref()))
     }
 
-    fn row_vector_first_into(
+    fn row_into(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         row: usize,
         mut out: ArrayViewMut1<'_, f64>,
-    ) -> Result<(), gam_terms::basis::BasisError> {
-        if out.len() != self.p_out() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "coefficient-transformed psi row output length {} does not match {}",
-                out.len(),
-                self.p_out(),
-            )));
-        }
+    ) -> Result<(), BasisError> {
         let mut raw = Array1::<f64>::zeros(self.raw_from_current.nrows());
-        self.base
-            .row_vector_first_into(axis, row, raw.view_mut())?;
+        self.base.row_into(derivative, row, raw.view_mut())?;
         out.assign(&self.raw_from_current.t().dot(&raw));
         Ok(())
-    }
-
-    fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let raw = self.base.row_chunk_second_diag(axis, rows)?;
-        self.transform_rows(
-            raw,
-            "coefficient-transformed psi row_chunk_second_diag",
-        )
-    }
-
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let raw = self
-            .base
-            .row_chunk_second_cross(axis_d, axis_e, rows)?;
-        self.transform_rows(
-            raw,
-            "coefficient-transformed psi row_chunk_second_cross",
-        )
     }
 }
 
@@ -503,11 +360,9 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
             }
             Ok(CustomFamilyBlockPsiDerivative {
                 penalty_index: Some(info.penalty_index),
-                x_psi: Array2::<f64>::zeros((0, 0)),
                 s_psi: Array2::<f64>::zeros((0, 0)),
                 s_psi_components: Some(s_components),
                 s_psi_penalty_components: None,
-                x_psi_psi: None,
                 s_psi_psi: None,
                 s_psi_psi_components: Some(s_psi_psi_comp_rows),
                 s_psi_psi_penalty_components: None,
@@ -601,14 +456,14 @@ mod tests {
                 .as_ref()
                 .expect("coefficient-transformed operator");
             assert_eq!(current_op.p_out(), current_p);
-            let axis = raw.implicit_axis;
+            let first = PsiDerivative::First(raw.implicit_axis);
             let u = Array1::from_iter((0..current_p).map(|idx| 0.25 + idx as f64));
             let raw_u = raw_from_current.dot(&u);
             let expected_forward = raw_op
-                .forward_mul(axis, &raw_u.view())
+                .forward(first, &raw_u.view())
                 .expect("raw forward action");
             let actual_forward = current_op
-                .forward_mul(axis, &u.view())
+                .forward(first, &u.view())
                 .expect("transformed forward action");
             assert!(
                 actual_forward
@@ -620,11 +475,11 @@ mod tests {
 
             let rows = 3..9;
             let expected_rows = raw_op
-                .row_chunk_first(axis, rows.clone())
+                .row_chunk(first, rows.clone())
                 .expect("raw first rows")
                 .dot(&raw_from_current);
             let actual_rows = current_op
-                .row_chunk_first(axis, rows)
+                .row_chunk(first, rows)
                 .expect("transformed first rows");
             assert!(
                 actual_rows

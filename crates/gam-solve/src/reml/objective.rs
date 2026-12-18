@@ -1011,8 +1011,7 @@ impl<'a> RemlState<'a> {
 
         let e_for_logdet = &pirls_result.reparam_result.e_transformed;
         // The Hessian-side kernel is intrinsic to H_pen (#901) and does not
-        // consume `range(S_+)`. The penalty rank bounds H's identified rank,
-        // so it is computed before the operator.
+        // consume `range(S_+)`.
         let (penalty_rank, penalty_logdet) = self.dense_penalty_logdet_derivs(
             rho,
             e_for_logdet,
@@ -1020,27 +1019,20 @@ impl<'a> RemlState<'a> {
             mode,
         )?;
 
-        // A fit solved through the root of its rows is priced on that solve's own factor. Every other
-        // one is priced on eigenpairs.
-        let (hessian_op, spectral): (Arc<dyn super::reml_outer_engine::HessianFactorization>, _) =
-            match bundle.penalized_root() {
-                Some(root) => {
-                    if let Some(penalty) = root.lost_penalty() {
-                        crate::bail_invalid_estim!(
-                            "penalty {penalty} acts on a direction that nothing else sees, and at \
-                             its strength that direction is below the rounding of the other rows: \
-                             log|H| cannot count it"
-                        );
-                    }
-                    (root.clone(), None)
-                }
-                None => {
-                    let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
-                    (decision.operator.clone(), Some(Arc::clone(&decision.operator)))
-                }
-            };
-
+        let root = self.penalized_root(rho, bundle)?;
+        // The Jeffreys remainder reads single directions, so with it the criterion takes the
+        // eigenpairs of that factorization.
+        let spectral = match bundle.firth_dense_operator {
+            Some(_) => {
+                Some(Arc::clone(&self.dense_rank_decision(rho, bundle, penalty_rank)?.operator))
+            }
+            None => None,
+        };
         let nullspace_dim = pirls_result.seen_dim().saturating_sub(penalty_rank) as f64;
+        let hessian_op: Arc<dyn super::reml_outer_engine::HessianFactorization> = match &spectral {
+            Some(spectral) => spectral.clone(),
+            None => root,
+        };
 
         // #1271 diagnostic: the REML log-determinant internals of each dense
         // evaluation, read by a test-installed logger.
@@ -1165,10 +1157,48 @@ impl<'a> RemlState<'a> {
         Ok(assembly)
     }
 
-    /// The spectral operator the dense criterion prices at `bundle`'s point, with
-    /// the rank decision behind it. `H` is decomposed once per point, whatever
-    /// orders are evaluated there. For a fit priced on the factor of its own solve these are that
-    /// factor's eigenpairs, for the readers of single directions.
+    /// The factorization of the `XᵀWX + S_λ` that the dense criterion is priced on at `bundle`'s
+    /// point. Every order of evaluation reads this one, or the search would rank one surface and
+    /// differentiate another (#2834).
+    ///
+    /// A least-squares fit has it from its solve. Any other one is iterated, so its rows are
+    /// factored once at the mode, with the weights of the observed curvature there. A learned link
+    /// has the expected ones (`super::expected_curvature`).
+    pub(crate) fn penalized_root(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+    ) -> Result<Arc<super::penalized_root::PenalizedRoot>, EstimationError> {
+        if let Some(root) = bundle.penalized_root.get() {
+            return Ok(Arc::clone(root));
+        }
+        let pirls_result = bundle.pirls_result.as_ref();
+        let root = match (&bundle.expected_curvature, &pirls_result.penalized_root) {
+            (Some(expected), _) => self.factored_rows(rho, bundle, expected.weight.view())?,
+            (None, Some(solved)) => Arc::clone(solved),
+            (None, None) => self.factored_rows(rho, bundle, pirls_result.finalweights.view())?,
+        };
+        Ok(Arc::clone(bundle.penalized_root.get_or_init(|| root)))
+    }
+
+    /// The factorization of `Xᵀdiag(weights)X + S_λ`, with the penalties that the solve applied.
+    pub(crate) fn factored_rows(
+        &self,
+        rho: &Array1<f64>,
+        bundle: &EvalShared,
+        weights: ArrayView1<'_, f64>,
+    ) -> Result<Arc<super::penalized_root::PenalizedRoot>, EstimationError> {
+        use super::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
+        let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
+        let applied = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
+        PenalizedRoot::of_curvature(
+            &RowTriangle::of_curvature(self.x(), weights)?,
+            &PenaltyComponents { canonical: &applied, projected: None, lambdas: &lambdas },
+        )
+        .map(Arc::new)
+    }
+
+    /// The eigenpairs of [`Self::penalized_root`], taken once per point.
     fn dense_rank_decision(
         &self,
         rho: &Array1<f64>,
@@ -1179,124 +1209,29 @@ impl<'a> RemlState<'a> {
             return Ok(Arc::clone(decision));
         }
         let pirls_result = bundle.pirls_result.as_ref();
-        if let Some(root) = bundle.penalized_root() {
-            let hessian =
-                self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref());
-            let operator = root.spectral(&hessian).map_err(EstimationError::InvalidInput)?;
-            let decision = Arc::new(super::CriterionRankDecision {
-                predicate: super::CriterionRankPredicate::RootScale,
-                penalty_rank,
-                hessian: Arc::new(hessian),
-                operator: Arc::new(operator),
-            });
-            return Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)));
-        }
-
-        // The curvature the criterion prices, `XᵀWX + S_λ`. A Firth fit's inner curvature
-        // subtracts the Jeffreys part from it (`super::firth_laplace`), and a learned link has the
-        // expected weight in the place of `W` (`super::expected_curvature`).
-        let (hessian, weights) = match &bundle.expected_curvature {
+        let hessian = match &bundle.expected_curvature {
             Some(expected) => {
                 let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
                 let penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
-                (
-                    self.expected_hessian(expected, penalties.as_slice(), &lambdas)?,
-                    expected.weight.view(),
-                )
+                self.expected_hessian(expected, penalties.as_slice(), &lambdas)?
             }
-            None => {
-                let firth_free = match bundle.firth_dense_operator {
-                    Some(_) => Some(self.effectivehessian(pirls_result)?),
-                    None => None,
-                };
-                let transformed = firth_free.as_ref().unwrap_or(bundle.h_total.as_ref());
-                (
-                    self.bundle_matrix_in_original_basis(pirls_result, transformed),
-                    pirls_result.finalweights.view(),
-                )
-            }
+            // A Firth fit's inner curvature `h_total` subtracts the Jeffreys part from this one
+            // (`super::firth_laplace`).
+            None => self.bundle_matrix_in_original_basis(
+                pirls_result,
+                &self.effectivehessian(pirls_result)?,
+            ),
         };
-        let (operator, predicate) =
-            self.identified_operator(rho, bundle, &hessian, weights, penalty_rank)?;
+        let operator = self
+            .penalized_root(rho, bundle)?
+            .spectral(&hessian)
+            .map_err(EstimationError::InvalidInput)?;
         let decision = Arc::new(super::CriterionRankDecision {
-            predicate,
             penalty_rank,
             hessian: Arc::new(hessian),
             operator: Arc::new(operator),
         });
         Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)))
-    }
-
-    /// `hessian`, which is `Xᵀdiag(weights)X + S_λ` in the original basis, on its identified
-    /// subspace, and how its rank was decided.
-    pub(crate) fn identified_operator(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        hessian: &Array2<f64>,
-        weights: ArrayView1<'_, f64>,
-        penalty_rank: usize,
-    ) -> Result<
-        (super::reml_outer_engine::DenseSpectralOperator, super::CriterionRankPredicate),
-        EstimationError,
-    > {
-        use super::reml_outer_engine::{DenseSpectralOperator, HessianFactorization as _};
-
-        // Every evaluation order prices this one spectral operator. A value-only
-        // Cholesky would resolve the smallest modes of an ill-conditioned H
-        // differently, so the search would rank one surface and differentiate
-        // another (#2834).
-        // The root must use the applied split-projected penalties, just as
-        // the inner solve and the outer penalty derivatives do (#2834).
-        // `reml::laml_logdet` builds the complete operator from this root
-        // instead of from the assembled matrix's spectrum, whose error is
-        // `O(ε·κ(H))` — the residual noise that stalls the outer line search
-        // once one λ has run away. It verifies for itself that the root
-        // reproduces the caller's `H`, and declines otherwise, so an
-        // active-constraint projection or a frame mismatch keeps the assembled
-        // value rather than silently getting the wrong one.
-        let root_lambdas: Vec<f64> = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-        let root_penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
-        let root_inputs = super::laml_logdet::HessianRootInputs {
-            design: self.x(),
-            weights,
-            penalties: root_penalties.as_slice(),
-            lambdas: &root_lambdas,
-            data_root: Some(&self.data_root_cache),
-        };
-        let assembled = DenseSpectralOperator::from_symmetric_on_identified_subspace(
-            hessian,
-            penalty_rank,
-        );
-        // `XᵀWX + S_λ` is PSD by construction. An assembled spectrum that leaves
-        // `log|H|` unresolved, leaves a mode out or is refused as indefinite may
-        // owe it to its own error alone; a root that reproduces this `H` and
-        // resolves every mode says so and prices it (gam#2644, gam#2735).
-        let whole = assembled
-            .as_ref()
-            .ok()
-            .filter(|op| op.active_rank() == op.dim())
-            .map(|op| (op.raw_spectrum(), op.logdet()));
-        let resolved = whole.is_some_and(|(spectrum, logdet)| {
-            super::laml_logdet::assembled_logdet_is_resolved(spectrum, logdet)
-        });
-        let root = (!resolved)
-            .then(|| super::laml_logdet::root_scale_hessian_operator(&root_inputs, hessian, whole))
-            .flatten();
-        let predicate = if root.is_some() {
-            super::CriterionRankPredicate::RootScale
-        } else {
-            super::CriterionRankPredicate::IdentifiedSubspace
-        };
-        let operator = match root {
-            Some(root) => root,
-            None => assembled.map_err(|e| {
-                EstimationError::InvalidInput(format!(
-                    "DenseSpectralOperator from original-basis PIRLS Hessian: {e}"
-                ))
-            })?,
-        };
-        Ok((operator, predicate))
     }
 
     /// The rank the criterion's `½log|H|₊` charges at `bundle`'s point (#2959 D1).
@@ -1861,7 +1796,7 @@ impl<'a> RemlState<'a> {
         };
         let ext_coords = self.build_link_ext_coords(&columns)?;
 
-        // #1876: the SAS/mixture flexible-link inner β̂ is certified at a finite
+        // #1876: the inner β̂ of a link with a shape is certified at a finite
         // KKT tolerance; the link-parameter gradient is hypersensitive to the
         // remaining residual (`coord.g ~ 1e4`+), so a ~1e-4 β̂ error
         // silently collapses the ε gradient to near-zero and the optimizer

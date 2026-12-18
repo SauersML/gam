@@ -319,7 +319,7 @@ impl RadialProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MaternNu, ThinPlateKernel, duchon_partial_fraction_coeffs};
+    use super::super::{MaternNu, duchon_partial_fraction_coeffs};
     use super::*;
 
     pub(crate) fn production_duchon_kind() -> RadialScalarKind {
@@ -387,8 +387,7 @@ mod tests {
         }
     }
 
-    /// A Matérn or thin-plate triplet is one exponential or logarithm and a short
-    /// polynomial, so a sweep of any size evaluates it exactly and never walks the
+    /// A Matérn triplet is one exponential and a short polynomial, so a sweep of any size evaluates it exactly and never walks the
     /// pairs for their radii.
     #[test]
     fn a_kernel_with_an_elementary_triplet_takes_no_profile() {
@@ -400,12 +399,8 @@ mod tests {
             });
             asked
         };
-        for kind in [
-            RadialScalarKind::Matern { length_scale: 0.3, nu: MaternNu::FiveHalves },
-            RadialScalarKind::ThinPlate { length_scale: 1.0, kernel: ThinPlateKernel::LogQuadratic },
-        ] {
-            assert!(!asks_for_radii(&kind, 1 << 40), "{kind:?}");
-        }
+        let matern = RadialScalarKind::Matern { length_scale: 0.3, nu: MaternNu::FiveHalves };
+        assert!(!asks_for_radii(&matern, 1 << 40));
         let hybrid = production_duchon_kind();
         assert!(asks_for_radii(&hybrid, RADIAL_PROFILE_MIN_PAIRS));
         assert!(!asks_for_radii(&hybrid, RADIAL_PROFILE_MIN_PAIRS - 1));

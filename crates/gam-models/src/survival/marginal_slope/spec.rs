@@ -101,7 +101,7 @@ pub(crate) fn survival_derivative_guard_violated(qd1: f64, derivative_guard: f64
         return true;
     }
     // NEG_INFINITY is the "no lower bound" sentinel used by callers that want to
-    // skip the guard entirely (e.g. GPU rowjet tests that don't compute a bound).
+    // skip the guard entirely.
     // Production paths assert derivative_guard is finite and positive before
     // calling this function, so this branch only fires in the unbounded case.
     if derivative_guard == f64::NEG_INFINITY {
@@ -153,7 +153,7 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// the anchoring equation — so it is the quantity a calibration check of
     /// the marginal index reads.
     pub fitted_exit_index: Array1<f64>,
-    pub z_normalization: LatentZNormalization,
+    pub z_normalization: SavedLatentZNormalization,
     /// The automatic latent-measure gate's decision, one entry per latent-score
     /// column in column order (gam#2768). `LatentMeasureCalibration::None` means
     /// the gate did not fire on that column and z reached the kernel unchanged.

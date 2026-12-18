@@ -173,28 +173,6 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         }
     }
 
-    /// Optional batched all-rows `(nll, grad, hess)` fast path for the row-kernel
-    /// cache build. When a kernel can compute every
-    /// row's primary-space `(v, g[K], H[K×K])` in one batched pass — e.g. an
-    /// A100 NVRTC kernel that evaluates the transcendental per-row jet for all
-    /// `n` rows in parallel — it returns the three parallel `n`-length vectors
-    /// here; otherwise the default `None` keeps the per-row `row_kernel(row)`
-    /// loop. `None` is exclusively an up-front policy/availability decline,
-    /// before accelerator execution starts. Once an override selects the
-    /// accelerator it must return `Some(Err(_))` on probe, compilation, launch,
-    /// transfer, or validation failure; the dispatcher must not substitute the
-    /// per-row CPU algorithm after that selection. The batched result MUST be
-    /// bit-close (≤1e-9) to the per-row path because it runs the same unified
-    /// row program on device. An override whose `auto` decision races an
-    /// untimed shape (gam#3024) runs [`evaluate_every_row`] against its
-    /// accelerator pass through `gam_gpu::race_row_kernel` and returns the
-    /// per-row result as `Some(Ok(_))`.
-    fn batched_value_grad_hess_all(
-        &self,
-    ) -> Option<Result<(Vec<f64>, Vec<[f64; K]>, Vec<[[f64; K]; K]>), String>> {
-        None
-    }
-
     /// `Jᵢ · F` for the half-open row range `[start, end)`, one row-major line of
     /// `K` segments per row. A caller walks the rows a tile at a time, so the
     /// product with all rows is never held. A kernel whose designs give their rows
@@ -415,12 +393,15 @@ pub struct RowKernelCache<const K: usize> {
     pub hessians: Vec<[[f64; K]; K]>,
 }
 
-/// Every row's `(nll, gradient, Hessian)` through the per-row `row_kernel(row)` loop.
-/// This is the CPU executor of the cache build, and the one a batched accelerator
-/// pass races against (gam#3024).
-pub(crate) fn evaluate_every_row<const K: usize>(
+/// Build the cache by evaluating all row kernels in parallel.
+///
+/// The first failing row's error is returned and the remaining work is dropped.
+///
+/// At large scale (n ≳ 3·10⁵) the per-row kernels for survival/GAMLSS
+/// families dominate this build (multiple `exp`/`erf`/special calls per row).
+pub fn build_row_kernel_cache<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-) -> Result<(Vec<f64>, Vec<[f64; K]>, Vec<[[f64; K]; K]>), String> {
+) -> Result<RowKernelCache<K>, String> {
     let n = kern.n_rows();
     let mut nll = vec![0.0_f64; n];
     let mut gradients = vec![[0.0_f64; K]; n];
@@ -460,34 +441,6 @@ pub(crate) fn evaluate_every_row<const K: usize>(
             }
             Ok(())
         })?;
-    Ok((nll, gradients, hessians))
-}
-
-/// Build the cache by evaluating all row kernels in parallel.
-///
-/// The first failing row's error is returned and the remaining work is dropped.
-///
-/// At large scale (n ≳ 3·10⁵) the per-row kernels for survival/GAMLSS
-/// families dominate this build (multiple `exp`/`erf`/special calls per row).
-pub fn build_row_kernel_cache<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-) -> Result<RowKernelCache<K>, String> {
-    let n = kern.n_rows();
-    // A kernel that evaluates every row in one batched device pass returns the
-    // three channels of the same row program here. Once such a pass is selected,
-    // an error or a malformed channel fails loudly; it never retries per row.
-    let (nll, gradients, hessians) = match kern.batched_value_grad_hess_all() {
-        Some(batched) => batched?,
-        None => evaluate_every_row(kern)?,
-    };
-    if nll.len() != n || gradients.len() != n || hessians.len() != n {
-        return Err(format!(
-            "batched row-kernel channel lengths ({}, {}, {}) do not match n={n}",
-            nll.len(),
-            gradients.len(),
-            hessians.len(),
-        ));
-    }
     Ok(RowKernelCache {
         n,
         p: kern.n_coefficients(),
@@ -986,57 +939,6 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
             })
         })
         .collect())
-}
-
-/// Contracted second derivative of the Hessian against a fixed coefficient-space
-/// weight: `∇²_β tr(W · H(β))`, whose `(c, d)` entry is `tr(W · H''[e_c, e_d])`.
-///
-/// [`row_kernel_second_directional_derivative`] builds
-/// `H''[u, v] = Σᵢ Jᵢᵀ T4ᵢ[Jᵢu, Jᵢv] Jᵢ` from the row's fourth-order contraction
-/// through the row Jacobian. Contracting with `W` gives
-/// `tr(W · H''[e_c, e_d]) = Σᵢ ⟨wᵢ, T4ᵢ[Jᵢe_c, Jᵢe_d]⟩` with `wᵢ = Jᵢ W Jᵢᵀ`, and the
-/// full symmetry of the fourth derivative turns every row into one pullback
-/// `Jᵢᵀ Mᵢ Jᵢ` with `Mᵢ = Σ_{a,b} wᵢ[a][b] · T4ᵢ[e_a, e_b]`. The fold therefore
-/// contracts `K(K+1)/2` unit primary pairs per row and pulls back ONE K×K matrix,
-/// where assembling the same matrix from `H''[e_c, e_d]` costs `p(p+1)/2` full-data
-/// passes with a pullback on every row of each. The result is linear in `W`, and
-/// `W` is never factorized, so signed (and non-symmetric) weights are exact.
-pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    weight: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let n = kern.n_rows();
-    let p = kern.n_coefficients();
-    if weight.dim() != (p, p) {
-        return Err(format!(
-            "row_kernel_contracted_trace_hessian: weight shape {:?}, expected ({p}, {p})",
-            weight.dim(),
-        ));
-    }
-    // The contraction reads the fourth-derivative cache: full outer-Hessian priming.
-    kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    par_try_reduce_rows(
-        n,
-        || Array2::<f64>::zeros((p, p)),
-        |mut acc, row| -> Result<_, String> {
-            // The row Jacobian `J_i` (K × p), one transpose action per primary.
-            let mut jacobian = vec![0.0_f64; K * p];
-            let mut unit = [0.0_f64; K];
-            for (primary, jacobian_row) in jacobian.chunks_exact_mut(p).enumerate() {
-                unit[primary] = 1.0;
-                kern.jacobian_transpose_action(row, &unit, jacobian_row);
-                unit[primary] = 0.0;
-            }
-            let jacobian = Array2::from_shape_vec((K, p), jacobian)
-                .map_err(|error| format!("row_kernel_contracted_trace_hessian: {error}"))?;
-            let row_weight = jacobian.dot(weight).dot(&jacobian.t());
-            let row_weight = std::array::from_fn(|a| std::array::from_fn(|b| row_weight[[a, b]]));
-            let contracted = row_fourth_trace(kern, row, &row_weight)?;
-            kern.add_pullback_hessian(row, &contracted, &mut acc);
-            Ok(acc)
-        },
-        |a, b| Ok(a + b),
-    )
 }
 
 /// `(J_r F)(J_r F)ᵀ` for the rows `[start, end)`.

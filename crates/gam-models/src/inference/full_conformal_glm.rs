@@ -3248,7 +3248,7 @@ mod reselection_tests {
     }
 
     #[test]
-    fn selection_failures_and_invalid_strength_are_not_frozen_answers() {
+    fn an_invalid_strength_or_start_is_not_a_frozen_answer() {
         let sub = fixture(1., Array1::zeros(2));
         let selected = sub.reselection.as_ref().unwrap();
         for rho in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e6] {
@@ -3257,16 +3257,6 @@ mod reselection_tests {
                     .is_err()
             );
         }
-        let mut invalid = sub.clone();
-        invalid.reselection.as_mut().unwrap().gram.fill(f64::NAN);
-        let error = invalid
-            .prediction_set_with_uniform(&array![1., 0.35], 0.1, 0.3, 0.1)
-            .err()
-            .expect("invalid domain must propagate");
-        assert!(
-            error.contains("spectrum") || error.contains("domain"),
-            "{error}"
-        );
         let zero = fixture(0., Array1::zeros(2));
         assert_eq!(zero.certificate, ConformalCertificate::ConservativeFrozen);
         assert!(zero.reselection.is_none());

@@ -68,32 +68,10 @@ fn probit_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
 }
 
 /// Stable Bernoulli log-probabilities and negative-log-likelihood score for the
-/// sinh-arcsinh (SAS) link, from its latent probit argument.
-///
-/// The SAS link *is* the probit CDF composed with a smooth, strictly increasing
-/// reparameterization `z(eta)` (see
-/// [`crate::mixture_link::sas_latent_probit_argument`]), so its log-space
-/// geometry is [`probit_binomial_geometry`] evaluated at `z` with the score
-/// chained through `dz = dz/deta`. Routing SAS through the mean instead — the
-/// only route it had — costs the whole saturating tail: at `eta = -59.45` the
-/// mean is exactly `0.0` in f64 while `ln mu = -1774.6` is an entirely ordinary
-/// number, so the row was refused as unrepresentable when nothing about it is.
-///
-/// `dz` is exactly `1.0` at the SAS identity parameters `(epsilon = 0,
-/// delta = 1)`, where this reduces bitwise to the standard probit geometry.
-#[inline]
-fn sas_binomial_geometry(y: f64, z: f64, dz: f64) -> (f64, f64, f64) {
-    let (log_mu, log_one_minus_mu, negative_score_z) = probit_binomial_geometry(y, z);
-    // `z` is bounded by `sinh` of the SAS latent domain, so the probit Mills ratios are
-    // finite and this product is a plain chain rule, never `inf * 0`.
-    (log_mu, log_one_minus_mu, negative_score_z * dz)
-}
-
-/// Stable Bernoulli log-probabilities and negative-log-likelihood score for the
 /// beta-logistic link (#2902 row 34).
 ///
 /// The link is a regularized incomplete beta of `logistic(η)`, and its mean
-/// route saturates the way SAS's did: at shapes `(0.01494, 0.00598)` and
+/// route saturates: at shapes `(0.01494, 0.00598)` and
 /// `η = 42.77`, `u` rounds to `1.0`, so `μ` is exactly `1.0` while `1 − μ` is
 /// `0.5532`. The pair comes from
 /// [`crate::mixture_link::beta_logistic_binomial_log_probabilities`], and the
@@ -1114,14 +1092,6 @@ pub fn deviance_eta_row_on_measure(
                         }
                         InverseLink::Standard(StandardLink::Cauchit) => {
                             cauchit_binomial_geometry(y, eta)
-                        }
-                        InverseLink::Sas(state) => {
-                            let (z, dz) = crate::mixture_link::sas_latent_probit_argument(
-                                eta,
-                                state.epsilon,
-                                state.log_delta,
-                            )?;
-                            sas_binomial_geometry(y, z, dz)
                         }
                         InverseLink::BetaLogistic(state) => {
                             beta_logistic_binomial_geometry(y, eta, state.log_delta, state.epsilon)

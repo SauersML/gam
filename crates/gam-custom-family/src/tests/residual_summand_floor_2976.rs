@@ -240,6 +240,42 @@ fn a_score_at_the_rounding_of_its_predictors_settles_4592() {
     assert!(result.converged, "score {score} after {} cycles", result.cycles);
 }
 
+/// `F = eᵘ − u − 100` at `u = β − 1`. Within 1e-6 of the mode its values read up to 1e-9 too high,
+/// as they do where large terms cancel within a row.
+#[derive(Clone)]
+struct RoundedValueFamily;
+
+impl CustomFamily for RoundedValueFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let u = block_states[0].beta[0] - 1.0;
+        let too_high = 1.0e-9 * (1.0 - u.abs() / 1.0e-6).max(0.0);
+        Ok(FamilyEvaluation {
+            log_likelihood: 100.0 + u - u.exp() - too_high,
+            blockworking_sets: vec![exact_newton_block(
+                array![1.0 - u.exp()],
+                array![[u.exp()]],
+            )],
+        })
+    }
+}
+
+/// Near the mode every step raises the value of `F`, by a rounding that the sum of its rows does
+/// not show. The slopes at both ends of a step still tell that `F` falls.
+#[test]
+fn the_last_steps_are_judged_by_their_slopes() {
+    let spec = ParameterBlockSpec {
+        initial_beta: Some(array![1.5]),
+        ..spec_from_dense("location", array![[1.0]])
+    };
+    let options = BlockwiseFitOptions { inner_tol: INNER_TOL, ..BlockwiseFitOptions::default() };
+    let result =
+        inner_blockwise_fit(&RoundedValueFamily, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("the solve ends with an inner result");
+    let beta = result.block_states[0].beta[0];
+    assert!(result.converged, "{beta} after {} cycles", result.cycles);
+    assert!((beta - 1.0).abs() < 1.0e-9, "{beta}");
+}
+
 /// `½(β₀ + β₁ − 1)²` and Huber's loss of `β₀ − β₁`, which beyond 1 has a slope and no curvature.
 #[derive(Clone)]
 struct LinearTailFamily;

@@ -59,7 +59,7 @@ fn check_outer_derivatives(armed: bool) {
     let options = laplace_options();
     let layout = CustomFamilyHyperLayout::new(vec![vec![]; specs.len()], vec![], Array1::zeros(0))
         .expect("rho-only layout");
-    let joint_specs = Arc::new(family.equivariant_class_penalty_specs().expect("class-function penalties"));
+    let joint_specs = Arc::new(family.class_penalty_specs().expect("class-function penalties"));
     let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();
     let evaluate = |rho: &Array1<f64>,
                     warm: Option<&gam_custom_family::CustomFamilyWarmStart>,
@@ -73,7 +73,7 @@ fn check_outer_derivatives(armed: bool) {
             &family, &specs, &point_options, &Array1::zeros(0), &layout, warm, mode,
         ).expect("converged fixed joint-rho Laplace mode")
     };
-    let dimension = family.joint_smoothing_dimension();
+    let dimension = joint_specs.len();
     assert_eq!(dimension, 6, "two penalties across three centered class contrasts");
     for shift in [0.0, -3.0] {
         let rho = Array1::from_shape_fn(dimension, |i| shift + (i as f64 - 2.5) * 0.3);
@@ -112,7 +112,7 @@ fn outer_hessian_at(family: &MultinomialFamily, rho: &Array1<f64>) -> Array2<f64
     let specs = family.build_block_specs();
     let layout = CustomFamilyHyperLayout::new(vec![vec![]; specs.len()], vec![], Array1::zeros(0))
         .expect("rho-only layout");
-    let joint_specs = Arc::new(family.equivariant_class_penalty_specs().expect("class-function penalties"));
+    let joint_specs = Arc::new(family.class_penalty_specs().expect("class-function penalties"));
     let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();
     let options = BlockwiseFitOptions {
         joint_penalties: Some(Arc::new(
@@ -181,7 +181,6 @@ fn armed_fit_certifies_on_the_exact_jeffreys_outer_hessian_2898() {
         "the mint must admit the selected point on the exact outer Hessian it measured \
          there, not on unspent or unavailable curvature: {certificate:?}"
     );
-    assert_eq!(rho_hat.len(), family.joint_smoothing_dimension());
     let armed = outer_hessian_at(&family, &rho_hat);
     let unarmed = outer_hessian_at(&quasi_separated_family(false), &rho_hat);
     let largest_relative_gap = armed

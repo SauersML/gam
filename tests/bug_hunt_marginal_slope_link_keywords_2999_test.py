@@ -1,6 +1,6 @@
 """gam#2999: ``family="bernoulli-marginal-slope"`` didn't read ``link=``.
 
-``link="logit"`` (or cloglog, sas, ``flexible(probit)``) fitted and predicted bit-identically to
+``link="logit"`` (or cloglog, ``flexible(probit)``) fitted and predicted bit-identically to
 the plain probit fit, while the same links written in the formula were refused. The keyword is
 now read on the one path the formula takes:
 
@@ -50,7 +50,7 @@ def _predictions(model) -> np.ndarray:
     return np.asarray(model.predict(_GRID), dtype=float)
 
 
-@pytest.mark.parametrize("link", ["logit", "cloglog", "sas", "cauchit", "flexible(logit)"])
+@pytest.mark.parametrize("link", ["logit", "cloglog", "cauchit", "flexible(logit)"])
 def test_a_non_probit_link_keyword_is_refused_by_name(link: str) -> None:
     with pytest.raises(gamfit.errors.FormulaError, match=re.escape(f"the link argument names '{link}'")):
         _fit("y ~ s(x, k=5)", link=link)

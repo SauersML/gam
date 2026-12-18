@@ -8,7 +8,6 @@ use super::install_flex::validate_spec;
 use super::pilot_total_jacobian::{BmsCalibratedPilot, BmsPilotInputs};
 use super::*;
 use crate::fit_orchestration::FitFailure;
-use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{FittedLatentScoreMap, LatentConditioningSpan};
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
 use faer::Side;
@@ -1966,7 +1965,7 @@ fn inner_fit_from_certified_outer(
     theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<UnifiedFitResult, FitFailure> {
-    let mut options = crate::outer_subsample::exact_outer_options(options);
+    let mut options = options.clone();
     options.use_outer_hessian = false;
     fit_custom_family_fixed_log_lambdas_from_mode_selection(
         family, blocks, &options, mode, theta, outer,
@@ -2176,7 +2175,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_terms(
     spec: BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<BernoulliMarginalSlopeFitResult, FitFailure> {
     // #3164: the Jeffreys/Firth arming lifecycle runs over the whole route, so
     // the fast path and the exact joint search solve one objective. Each run
@@ -2192,7 +2190,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_terms(
             &spec,
             options,
             kappa_options,
-            policy,
             armed,
             &search_refusal,
         )
@@ -2215,7 +2212,6 @@ fn fit_bernoulli_marginal_slope_route(
     spec: &BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
     armed: bool,
     search_refusal: &RefCell<Option<JeffreysArmingEvidence>>,
 ) -> Result<BernoulliMarginalSlopeFitResult, FitFailure> {
@@ -2228,7 +2224,6 @@ fn fit_bernoulli_marginal_slope_route(
         spec.clone(),
         options,
         kappa_options,
-        policy,
         None,
         armed,
         search_refusal,
@@ -2240,7 +2235,6 @@ fn fit_bernoulli_marginal_slope_route(
                 spec.clone(),
                 options,
                 kappa_options,
-                policy,
                 Some(fallback),
                 armed,
                 search_refusal,
@@ -2261,7 +2255,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     spec: BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
     fallback: Option<ClosedFormFallback>,
     armed: bool,
     search_refusal: &RefCell<Option<JeffreysArmingEvidence>>,
@@ -2389,16 +2382,12 @@ fn fit_bernoulli_marginal_slope_terms_under(
             let kind = LatentMeasureKind::GlobalEmpirical { grid: grid.clone() };
             kind.validate("bernoulli marginal-slope declared latent law")
                 .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-            LatentMeasureDecision {
+            LatentMeasureDecision::uncalibrated(
                 kind,
-                calibration: LatentMeasureCalibration::None,
-                empirical_build: None,
-                certificate_law: None,
-                moving_law: None,
-                consumed: LatentLawConsumed::DeclaredFiniteLaw {
+                LatentLawConsumed::DeclaredFiniteLaw {
                     nodes: grid.nodes.len(),
                 },
-            }
+            )
         }
         (None, None) => build_latent_measure_decision(
             &spec.z,
@@ -2425,7 +2414,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let (latent_measure, fit_units) =
         finite_law_in_standard_units(latent_measure, &latent_z_calibration, standard_units)
             .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    let z_normalization = LatentZNormalization {
+    let z_normalization = SavedLatentZNormalization {
         mean: fit_units.0,
         sd: fit_units.1,
     };
@@ -2446,17 +2435,13 @@ fn fit_bernoulli_marginal_slope_terms_under(
         LatentMeasureCalibration::None => None,
         LatentMeasureCalibration::ConditionalLocationScale(cal) => Some(cal),
     };
-    let saved_normalization = SavedLatentZNormalization {
-        mean: z_normalization.mean,
-        sd: z_normalization.sd,
-    };
     // The slope offset is a slope on the score as given; on the fit's score
     // `(z − mean)/sd` the same slope is `sd` times it (prediction applies the
     // identical factor).
-    spec.slope_offset *= saved_normalization.sd;
+    spec.slope_offset *= z_normalization.sd;
     let z = Arc::new(
         FittedLatentScoreMap {
-            normalization: &saved_normalization,
+            normalization: &z_normalization,
             conditional: conditional_calibration,
             span: LatentConditioningSpan::PrimaryDesign,
         }
@@ -2866,7 +2851,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             slope_design: kernel_slope_design,
             score_warp: score_warp_runtime.clone(),
             link_dev: link_dev_runtime.clone(),
-            policy: policy.clone(),
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
             outer_start_levels: spec.outer_start_levels.clone(),
         }
@@ -3165,9 +3149,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 }
                 other => other,
             };
-            let tolerance_options =
+            let eval_options =
                 joint_hyper_options_for_outer_tolerance(options, exact_spatial_outer_tol);
-            let eval_options = crate::outer_subsample::exact_outer_options(&tolerance_options);
             // At the θ of a value-only evaluation (a line search's accepted
             // step) the driver hands over that evaluation's converged mode.
             // Derivatives are assembled on it: re-solving from the anchor
@@ -3399,18 +3382,14 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     certificate.summary()
                 );
                 return Ok(CertifiedFit::ReSolve(ClosedFormFallback {
-                    decision: LatentMeasureDecision {
-                        kind: LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
-                        calibration: LatentMeasureCalibration::None,
-                        empirical_build: None,
-                        certificate_law: None,
-                        consumed: LatentLawConsumed::EstimatedGlobalByResidual {
+                    decision: LatentMeasureDecision::uncalibrated(
+                        LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
+                        LatentLawConsumed::EstimatedGlobalByResidual {
                             evidence: evidence.clone(),
                             adequacy: adequacy.clone(),
                             residual: certificate,
                         },
-                        moving_law: None,
-                    },
+                    ),
                     // The closed form reads the score as given; the finite law
                     // is solved in its standard units.
                     hints: hints_across_score_axes(

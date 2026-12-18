@@ -190,30 +190,6 @@ fn separated_frozen_score_fit_reaches_its_finite_mode_3467() {
     assert!(slope > 1e3, "the rows are fitted ever better by a steeper slope, got {slope}");
 }
 
-/// gam#4592: under the global-empirical latent law the same rows do not reproduce the planted law
-/// exactly, and the inner solve has a finite mode (slope ≈ 12.4 at the starting chart) that must
-/// certify. The penalized Hessian there has condition 1e14. The way to the mode is long: more
-/// than half of the solves of this fit were once given up while their objective was still falling.
-#[test]
-fn separated_global_empirical_fit_certifies_its_finite_mode_3467() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
-
-    let data = separated_dataset(400, 0x3467_0000_0001);
-    fit_and_report(
-        "separated global-empirical",
-        "Surv(time, event) ~ x",
-        &data,
-        &FitConfig {
-            frozen_score: false,
-            latent_measure: Some("global-empirical".to_string()),
-            ..constant_slope_config()
-        },
-    );
-}
-
 /// gam#2945, gam#2938: a learned Gaussian frailty σ on this fixture is refused once, by name, before
 /// the smoothing search. Its slope carries an intercept and a constant offset, so the likelihood
 /// reads σ only as the observed slope `s(σ)·g` and does not identify it: the inner objective was

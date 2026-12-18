@@ -125,19 +125,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 bending_order,
             )?;
         }
-        // Same knot-mean-centered polynomial chart `{1, x − x̄_C, …}` the dense
-        // builder emits (#1269), so a fit and its replay agree column for
-        // column whichever side of the materialization cap each lands on. The
-        // kernel block reads only `data − centers` and needs no shift.
-        let poly_block = {
-            let k_centers = centers.nrows().max(1) as f64;
-            let mut data_centered = data.to_owned();
-            for axis in 0..data.ncols() {
-                let mu = centers.column(axis).sum() / k_centers;
-                data_centered.column_mut(axis).mapv_inplace(|v| v - mu);
-            }
-            order.polynomial_block(data_centered.view())
-        };
+        let poly_block = order.polynomial_block(from_mean_of(centers.view(), data).view());
         let d = data.ncols();
         let length_scale_sq = spec.length_scale * spec.length_scale;
         let shared_data = shared_owned_data_matrix(data, &workspace.cache);
@@ -314,7 +302,6 @@ pub(crate) fn build_thin_plate_penalty_matrices(
     double_penalty: bool,
 ) -> Result<(Array2<f64>, Option<Array2<f64>>), BasisError> {
     let k = centers.nrows();
-    let d = centers.ncols();
     let kernel_cols = kernel_transform.ncols();
     let poly_cols = order.polynomials();
     let total_cols = kernel_cols + poly_cols;
@@ -338,15 +325,7 @@ pub(crate) fn build_thin_plate_penalty_matrices(
         // is O(k²), independent of the training row count, and remains available
         // to the n-free length-scale re-key.
         let center_kernel_design = fast_ab(&omega, kernel_transform);
-        let center_mean: Vec<f64> = (0..d)
-            .map(|axis| centers.column(axis).sum() / k.max(1) as f64)
-            .collect();
-        let mut centered = centers.to_owned();
-        for axis in 0..d {
-            let mean = center_mean[axis];
-            centered.column_mut(axis).mapv_inplace(|value| value - mean);
-        }
-        let center_poly = order.polynomial_block(centered.view());
+        let center_poly = order.polynomial_block(from_mean_of(centers, centers).view());
         let mut center_design = Array2::<f64>::zeros((k, total_cols));
         center_design
             .slice_mut(s![.., 0..kernel_cols])
@@ -433,15 +412,7 @@ mod thin_plate_function_metric_tests {
         })
         .expect("thin-plate center kernel");
         let center_kernel = fast_ab(&omega, &kernel_transform);
-        let center_mean: Vec<f64> = (0..d)
-            .map(|axis| centers.column(axis).sum() / k as f64)
-            .collect();
-        let mut centered = centers.clone();
-        for axis in 0..d {
-            let mean = center_mean[axis];
-            centered.column_mut(axis).mapv_inplace(|value| value - mean);
-        }
-        let poly = order.polynomial_block(centered.view());
+        let poly = order.polynomial_block(from_mean_of(centers.view(), centers.view()).view());
         let mut center_design = Array2::<f64>::zeros((k, kernel_cols + poly_cols));
         center_design
             .slice_mut(s![.., 0..kernel_cols])

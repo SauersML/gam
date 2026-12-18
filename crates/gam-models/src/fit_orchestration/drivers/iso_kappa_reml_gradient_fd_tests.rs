@@ -15,6 +15,7 @@ mod iso_kappa_reml_gradient_fd_tests {
     use gam_linalg_test_support::numeric_derivative::{
         FdDerivative, FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative, ridders_from_stencil,
     };
+    use gam_problem::PsiDerivative;
     use gam_solve::rho_optimizer::OuterEvalOrder;
     use gam_test_support::FdDerivativeJudgement;
     use ndarray::{Array1, Array2};
@@ -1095,42 +1096,31 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
     .expect("spatial psi derivatives present");
     assert_eq!(derivs.len(), fixture.psi_dim, "{label}: one block per ψ axis");
     let deriv = &derivs[axis];
-    let x_psi_an: Array2<f64> = if deriv.x_psi.nrows() == n && deriv.x_psi.ncols() == p_total {
-        deriv.x_psi.clone()
-    } else {
-        let op = deriv
-            .implicit_operator
-            .as_ref()
-            .expect("dense x_psi placeholder implies an implicit operator");
-        crate::custom_family::CustomFamilyPsiDerivativeOperator::as_materializable(op.as_ref())
-            .expect("materializable implicit operator")
-            .materialize_first(deriv.implicit_axis)
-            .expect("materialize ∂X/∂ψ")
-    };
+    let op = deriv.implicit_operator.as_ref().expect("the ψ axis moves the design");
+    let first = PsiDerivative::First(deriv.implicit_axis);
+    let x_psi_an: Array2<f64> = op.matrix(first).expect("∂X/∂ψ");
     assert_eq!(x_psi_an.dim(), (n, p_total), "{label}: ∂X/∂ψ shape");
     // The criterion never materializes ∂X/∂ψ: it drives the operator's
     // streaming products. Pin them to the materialized block here so a defect
     // in one streaming branch cannot hide behind a passing materialized gate.
-    if let Some(op) = deriv.implicit_operator.as_ref() {
-        let op = op.as_ref();
-        let axis = deriv.implicit_axis;
+    {
         let u = Array1::from_shape_fn(p_total, |j| ((j as f64) * 0.731 + 0.2).sin());
         let v = Array1::from_shape_fn(n, |i| ((i as f64) * 0.377 - 0.1).cos());
-        let fwd = op.forward_mul(axis, &u.view()).expect("operator forward_mul");
+        let fwd = op.forward(first, &u.view()).expect("operator forward");
         let fwd_dense = x_psi_an.dot(&u);
         let fwd_gap = (&fwd - &fwd_dense).mapv(f64::abs).sum() / fwd_dense.mapv(f64::abs).sum().max(1e-300);
-        let tr = op.transpose_mul(axis, &v.view()).expect("operator transpose_mul");
+        let tr = op.transpose(first, &v.view()).expect("operator transpose");
         let tr_dense = x_psi_an.t().dot(&v);
         let tr_gap = (&tr - &tr_dense).mapv(f64::abs).sum() / tr_dense.mapv(f64::abs).sum().max(1e-300);
-        let chunk = op.row_chunk_first(axis, 0..n).expect("operator row_chunk_first");
+        let chunk = op.row_chunk(first, 0..n).expect("operator row_chunk");
         let chunk_gap = frobenius(&(&chunk - &x_psi_an)) / frobenius(&x_psi_an).max(1e-300);
         eprintln!(
-            "[{label} COMPONENT] streaming vs materialized ∂X/∂ψ: forward_mul rel={fwd_gap:.3e} \
-             transpose_mul rel={tr_gap:.3e} row_chunk rel={chunk_gap:.3e}"
+            "[{label} COMPONENT] streaming vs materialized ∂X/∂ψ: forward rel={fwd_gap:.3e} \
+             transpose rel={tr_gap:.3e} row_chunk rel={chunk_gap:.3e}"
         );
-        assert!(fwd_gap < 1e-10, "{label}: forward_mul disagrees with materialized ∂X/∂ψ by {fwd_gap:.3e}");
-        assert!(tr_gap < 1e-10, "{label}: transpose_mul disagrees with materialized ∂X/∂ψ by {tr_gap:.3e}");
-        assert!(chunk_gap < 1e-10, "{label}: row_chunk_first disagrees with materialized ∂X/∂ψ by {chunk_gap:.3e}");
+        assert!(fwd_gap < 1e-10, "{label}: forward disagrees with materialized ∂X/∂ψ by {fwd_gap:.3e}");
+        assert!(tr_gap < 1e-10, "{label}: transpose disagrees with materialized ∂X/∂ψ by {tr_gap:.3e}");
+        assert!(chunk_gap < 1e-10, "{label}: row_chunk disagrees with materialized ∂X/∂ψ by {chunk_gap:.3e}");
     }
     // The spatial bridge emits the penalty ψ-derivatives as dense per-penalty
     // components (`s_psi_components`); the `PenaltyMatrix` form is only

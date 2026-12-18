@@ -48,8 +48,8 @@ row_program! {
         // The marginal-link stack is supplied, exactly as the production
         // program (`rigid_standard_normal_program`) declares it.
         supplied_link => supplied,
-        observed_scale => observed_scale_stack => observed_scale_stack_cuda,
-        signed_probit => signed_probit_stack => signed_probit_stack_cuda,
+        observed_scale => observed_scale_stack,
+        signed_probit => signed_probit_stack,
     }
     witnesses [];
     {

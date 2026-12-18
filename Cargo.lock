@@ -1155,7 +1155,6 @@ dependencies = [
 name = "gam-math"
 version = "0.3.157"
 dependencies = [
- "bumpalo",
  "gam-workspace-hack",
  "libm",
  "statrs",
@@ -1167,7 +1166,6 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "csv",
- "cudarc",
  "faer",
  "gam-custom-family",
  "gam-data",
@@ -2183,7 +2181,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "opt"
 version = "0.9.0"
-source = "git+https://github.com/SauersML/opt.git?rev=6383c81868698d6a9db7892618b21de43626b6b9#6383c81868698d6a9db7892618b21de43626b6b9"
+source = "git+https://github.com/SauersML/opt.git?rev=fc5a3964e8c668761d06cb9b22570762511efa8a#fc5a3964e8c668761d06cb9b22570762511efa8a"
 dependencies = [
  "faer",
  "log",

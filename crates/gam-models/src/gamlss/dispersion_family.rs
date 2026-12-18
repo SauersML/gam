@@ -1672,12 +1672,6 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     fn likelihood_blocks_uncoupled(&self) -> bool {
         false
     }
-
-    /// The joint Hessian is the true coupled observed one for every member, so mark
-    /// it explicit for the outer-REML trust dispatch.
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
 }
 
 /// Term spec consumed by [`fit_dispersion_glm_location_scale_terms`]; mirrors
