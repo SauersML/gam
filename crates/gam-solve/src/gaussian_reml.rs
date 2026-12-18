@@ -26,275 +26,62 @@ use modal_fit::{ModalFit, PenaltyBlock};
 
 const EIGEN_REL_TOL: f64 = 1.0e-10;
 
-/// The coefficient domain of the raw multi-block Gaussian REML entry point.
-///
-/// Every block is classified once by the terms-layer spectral policy. The resulting roots
-/// define both the nullities of the forward REML objective and the augmented operator whose
-/// full column rank identifies the coefficient map:
-///
-/// ```text
-/// A(lambda) = [sqrt(W) X; sqrt(lambda_1) R_1; ...; sqrt(lambda_F) R_F].
-/// ```
-///
-/// So forward and backward agree about penalty rank, and a null direction shared by design and
-/// penalty is rejected before the optimizer runs.
-#[derive(Clone)]
-pub(crate) struct GaussianRemlBlocksDomain {
-    p_total: usize,
-    canonical_penalties: Vec<CanonicalPenalty>,
+/// The penalty of one block with its root and its rank. One that charges nothing has no strength to
+/// find, and one with a negative direction is no prior.
+fn block_penalty(
+    columns: std::ops::Range<usize>,
+    penalty: &Array2<f64>,
+    p: usize,
+    block: usize,
+) -> Result<CanonicalPenalty, EstimationError> {
+    let blockwise = BlockwisePenalty::new(columns, penalty.clone());
+    let penalty = gam_terms::construction::canonicalize_penalty_spec(
+        &gam_terms::PenaltySpec::from_blockwise_ref(&blockwise),
+        p,
+        block,
+        "block Gaussian REML",
+    )?
+    .ok_or_else(|| {
+        EstimationError::InvalidInput(format!(
+            "block Gaussian REML penalty {block} has no positive-curvature direction"
+        ))
+    })?;
+    let (rank, nullity, dimension) = (penalty.rank(), penalty.nullity, penalty.block_dim());
+    if rank + nullity != dimension {
+        crate::bail_invalid_estim!(
+            "block Gaussian REML penalty {block} is not positive semidefinite: rank={rank}, \
+             nullity={nullity}, dimension={dimension}"
+        );
+    }
+    Ok(penalty)
 }
 
-impl GaussianRemlBlocksDomain {
-    pub(crate) fn from_blockwise_penalties(
-        p_total: usize,
-        penalties: &[BlockwisePenalty],
-    ) -> Result<Self, EstimationError> {
-        if p_total == 0 || penalties.is_empty() {
-            return Err(EstimationError::InvalidInput(
-                "block Gaussian REML domain requires at least one coefficient and one penalty block"
-                    .to_string(),
-            ));
+/// An orthonormal basis of all coefficients in which every penalty is diagonal, and that diagonal.
+fn penalty_eigenbasis(
+    penalties: &[CanonicalPenalty],
+    p: usize,
+) -> Result<(Array2<f64>, Array1<f64>), EstimationError> {
+    let mut basis = Array2::<f64>::zeros((p, p));
+    let mut spectrum = Array1::<f64>::zeros(p);
+    for penalty in penalties {
+        let own = penalty.col_range.clone();
+        for (mode, &delta) in penalty.positive_eigenvalues.iter().enumerate() {
+            spectrum[own.start + mode] = delta;
+            basis
+                .slice_mut(s![own.clone(), own.start + mode])
+                .assign(&(&penalty.root.row(mode) / delta.sqrt()));
         }
-
-        let mut canonical_penalties = Vec::with_capacity(penalties.len());
-        let mut expected_start = 0_usize;
-        for (block, penalty) in penalties.iter().enumerate() {
-            if penalty.col_range.start != expected_start
-                || penalty.col_range.end <= penalty.col_range.start
-            {
-                return Err(EstimationError::InvalidInput(format!(
-                    "block Gaussian REML penalties must form a non-empty contiguous partition: \
-                     block {block} has range {:?}, expected start {expected_start}",
-                    penalty.col_range
-                )));
+        if penalty.nullity > 0 {
+            let (null_basis, rank) =
+                gam_linalg::faer_ndarray::rrqr_nullspace_basis(&penalty.root.t().to_owned())
+                    .map_err(EstimationError::LinearSystemSolveFailed)?;
+            if rank != penalty.rank() {
+                crate::bail_invalid_estim!("canonical block penalty root has inconsistent rank");
             }
-            expected_start = penalty.col_range.end;
-
-            let spec = gam_terms::PenaltySpec::from_blockwise_ref(penalty);
-            let canonical = gam_terms::construction::canonicalize_penalty_spec(
-                &spec,
-                p_total,
-                block,
-                "block Gaussian REML domain",
-            )?
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(format!(
-                    "block Gaussian REML penalty {block} has no positive-curvature direction"
-                ))
-            })?;
-            let block_dim = canonical.block_dim();
-            let rank = canonical.rank();
-            if rank + canonical.nullity != block_dim {
-                return Err(EstimationError::InvalidInput(format!(
-                    "block Gaussian REML penalty {block} is not positive semidefinite under the \
-                     canonical spectral classification: rank={rank}, nullity={}, dimension={block_dim}",
-                    canonical.nullity
-                )));
-            }
-            if canonical.positive_eigenvalues.len() != rank {
-                return Err(EstimationError::InvalidInput(format!(
-                    "block Gaussian REML penalty {block} canonical root/eigenspectrum mismatch: \
-                     root rank={rank}, positive eigenvalues={}",
-                    canonical.positive_eigenvalues.len()
-                )));
-            }
-            canonical_penalties.push(canonical);
+            basis.slice_mut(s![own.clone(), own.start + rank..own.end]).assign(&null_basis);
         }
-        if expected_start != p_total {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML penalty partition ends at {expected_start}, \
-                 but the joint design has {p_total} columns"
-            )));
-        }
-
-        Ok(Self {
-            p_total,
-            canonical_penalties,
-        })
     }
-
-    fn local_penalties(&self) -> Vec<Array2<f64>> {
-        self.canonical_penalties
-            .iter()
-            .map(CanonicalPenalty::local_penalty)
-            .collect()
-    }
-
-    fn penalty_eigenbasis(&self) -> Result<(Array2<f64>, Array1<f64>), EstimationError> {
-        let mut basis = Array2::<f64>::zeros((self.p_total, self.p_total));
-        let mut spectrum = Array1::<f64>::zeros(self.p_total);
-        for penalty in &self.canonical_penalties {
-            let start = penalty.col_range.start;
-            for (mode, &delta) in penalty.positive_eigenvalues.iter().enumerate() {
-                spectrum[start + mode] = delta;
-                for row in 0..penalty.block_dim() {
-                    basis[[start + row, start + mode]] = penalty.root[[mode, row]] / delta.sqrt();
-                }
-            }
-            if penalty.nullity > 0 {
-                let (null_basis, rank) =
-                    gam_linalg::faer_ndarray::rrqr_nullspace_basis(&penalty.root.t().to_owned())
-                        .map_err(EstimationError::LinearSystemSolveFailed)?;
-                if rank != penalty.rank() {
-                    crate::bail_invalid_estim!(
-                        "canonical block penalty root has inconsistent rank"
-                    );
-                }
-                basis
-                    .slice_mut(s![
-                        penalty.col_range.clone(),
-                        start + rank..penalty.col_range.end
-                    ])
-                    .assign(&null_basis);
-            }
-        }
-        Ok((basis, spectrum))
-    }
-
-    fn normal_matrix(
-        &self,
-        xtwx: &Array2<f64>,
-        lambdas: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        if xtwx.dim() != (self.p_total, self.p_total) {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML Gram shape mismatch: expected {}x{}, got {}x{}",
-                self.p_total,
-                self.p_total,
-                xtwx.nrows(),
-                xtwx.ncols()
-            )));
-        }
-        if lambdas.len() != self.canonical_penalties.len() {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML lambda count mismatch: expected {}, got {}",
-                self.canonical_penalties.len(),
-                lambdas.len()
-            )));
-        }
-        let mut normal = xtwx.clone();
-        for (block, penalty) in self.canonical_penalties.iter().enumerate() {
-            let lambda = lambdas[block];
-            if !lambda.is_finite() || lambda <= 0.0 {
-                return Err(EstimationError::InvalidInput(format!(
-                    "block Gaussian REML lambda[{block}] must be finite and positive; got {lambda}"
-                )));
-            }
-            penalty.accumulate_weighted(&mut normal, lambda);
-        }
-        gam_linalg::matrix::symmetrize_in_place(&mut normal);
-        Ok(normal)
-    }
-
-    /// Certify that the supplied design and positive penalty scales determine
-    /// a unique coefficient vector.
-    pub(crate) fn certify_joint_coefficient_map(
-        &self,
-        design: ArrayView2<'_, f64>,
-        weights: ArrayView1<'_, f64>,
-        lambdas: ArrayView1<'_, f64>,
-    ) -> Result<(), EstimationError> {
-        if design.ncols() != self.p_total || weights.len() != design.nrows() {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML domain shape mismatch: design={}x{}, weights={}, coefficients={}",
-                design.nrows(),
-                design.ncols(),
-                weights.len(),
-                self.p_total
-            )));
-        }
-        if lambdas.len() != self.canonical_penalties.len() {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML lambda count mismatch: expected {}, got {}",
-                self.canonical_penalties.len(),
-                lambdas.len()
-            )));
-        }
-        if let Some(((row, col), value)) =
-            design.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML design[{row},{col}] must be finite; got {value}"
-            )));
-        }
-        if let Some((row, value)) = weights
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite() || **value < 0.0)
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML weights[{row}] must be finite and non-negative; got {value}"
-            )));
-        }
-        if let Some((block, value)) = lambdas
-            .iter()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite() || **value <= 0.0)
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML lambda[{block}] must be finite and positive; got {value}"
-            )));
-        }
-
-        let augmented_rows = design.nrows()
-            + self
-                .canonical_penalties
-                .iter()
-                .map(CanonicalPenalty::rank)
-                .sum::<usize>();
-        let mut augmented = Array2::<f64>::zeros((augmented_rows, self.p_total));
-        for row in 0..design.nrows() {
-            let scale = weights[row].sqrt();
-            for col in 0..self.p_total {
-                augmented[[row, col]] = scale * design[[row, col]];
-            }
-        }
-        let mut augmented_row = design.nrows();
-        for (block, penalty) in self.canonical_penalties.iter().enumerate() {
-            let scale = lambdas[block].sqrt();
-            for root_row in 0..penalty.rank() {
-                for local_col in 0..penalty.block_dim() {
-                    augmented[[
-                        augmented_row + root_row,
-                        penalty.col_range.start + local_col,
-                    ]] = scale * penalty.root[[root_row, local_col]];
-                }
-            }
-            augmented_row += penalty.rank();
-        }
-
-        let rank = rrqr_with_permutation(&augmented)
-            .map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "block Gaussian REML augmented-rank certificate failed: {error}"
-                ))
-            })?
-            .rank;
-        if rank != self.p_total {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML joint coefficient map is not identified: \
-                 augmented operator [sqrt(W)X; sqrt(lambda_k)R_k] has numerical \
-                 rank {rank} < {}; constrain shared design/penalty-null directions \
-                 before fitting",
-                self.p_total
-            )));
-        }
-
-        let xtwx = fast_xt_diag_x(&design, &weights);
-        let normal = self.normal_matrix(&xtwx, lambdas)?;
-        // `normal_matrix` symmetrizes `XᵀWX + Σ λ_k S_k` before returning it.
-        gam_linalg::utils::certified_spd_factorize(
-            &normal,
-            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-            "block Gaussian REML penalized normal matrix",
-        )
-        .map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "block Gaussian REML requires an exact SPD penalized normal matrix: {error}"
-            ))
-        })?;
-        Ok(())
-    }
+    Ok((basis, spectrum))
 }
 
 #[derive(Clone, Debug)]
@@ -310,8 +97,11 @@ pub struct GaussianRemlBlocksResult {
 }
 
 /// The criterion of [`gaussian_reml_fit_blocks_exact`] as a function of the log strengths.
+///
+/// Each penalty is classified once, so the fit and its gradient agree about its rank.
 struct GaussianRemlBlocksProfile {
-    domain: GaussianRemlBlocksDomain,
+    /// One for each block. Their ranges partition the columns of the design.
+    penalties: Vec<CanonicalPenalty>,
     design: Array2<f64>,
     weights: Array1<f64>,
     y: Array2<f64>,
@@ -357,43 +147,92 @@ impl GaussianRemlBlocksProfile {
         require_finite_shape("y", &y, &[n.max(1), responses.max(1)])?;
         let offsets = block_offsets(designs, penalties, n)?;
         let weights = gaussian_reml_weights(n, weights)?;
-        let p_total = offsets[designs.len()];
-        let mut design = Array2::<f64>::zeros((n, p_total));
-        let mut blockwise_penalties = Vec::with_capacity(designs.len());
+        let p = offsets[designs.len()];
+        let mut design = Array2::<f64>::zeros((n, p));
+        let mut canonical = Vec::with_capacity(designs.len());
         for (block, penalty) in penalties.iter().enumerate() {
             let columns = offsets[block]..offsets[block + 1];
             design.slice_mut(s![.., columns.clone()]).assign(&designs[block]);
-            blockwise_penalties.push(BlockwisePenalty::new(columns, penalty.clone()));
+            canonical.push(block_penalty(columns, penalty, p, block)?);
         }
-        let domain =
-            GaussianRemlBlocksDomain::from_blockwise_penalties(p_total, &blockwise_penalties)?;
-        let unit = Array1::<f64>::ones(designs.len());
-        domain.certify_joint_coefficient_map(design.view(), weights.view(), unit.view())?;
-        let nullity = domain.canonical_penalties.iter().map(|penalty| penalty.nullity).sum();
+        let nullity = canonical.iter().map(|penalty| penalty.nullity).sum();
         let nu = residual_degrees_of_freedom(weighted_row_count(weights.view()), nullity)?;
-        let (penalty_basis, penalty_spectrum) = domain.penalty_eigenbasis()?;
+        let (penalty_basis, penalty_spectrum) = penalty_eigenbasis(&canonical, p)?;
         let rotated = design.dot(&penalty_basis);
-        Ok(Self {
+        let profile = Self {
             xtwx: fast_xt_diag_x(&rotated, &weights),
             xtwy: fast_xt_diag_y(&rotated, &weights, &y),
             observation_measure: gaussian_reml_observation_measure(weights.view(), responses),
-            domain,
+            penalties: canonical,
             design,
             weights,
             y: y.to_owned(),
             nu,
             penalty_basis,
             penalty_spectrum,
-        })
+        };
+        profile.require_identified(Array1::ones(designs.len()).view())?;
+        Ok(profile)
+    }
+
+    /// Refuses strengths at which the design and the penalties together leave a direction of the
+    /// coefficients open: `[√W·X; √λ_1·R_1; …; √λ_F·R_F]` must have full column rank.
+    fn require_identified(&self, lambdas: ArrayView1<'_, f64>) -> Result<(), EstimationError> {
+        let (n, p) = self.design.dim();
+        let penalty_rows: usize = self.penalties.iter().map(CanonicalPenalty::rank).sum();
+        let mut stacked = Array2::<f64>::zeros((n + penalty_rows, p));
+        for (row, &weight) in self.weights.iter().enumerate() {
+            stacked.row_mut(row).assign(&(&self.design.row(row) * weight.sqrt()));
+        }
+        let mut start = n;
+        for (penalty, &lambda) in self.penalties.iter().zip(&lambdas) {
+            let rows = start..start + penalty.rank();
+            start = rows.end;
+            stacked
+                .slice_mut(s![rows, penalty.col_range.clone()])
+                .assign(&(&penalty.root * lambda.sqrt()));
+        }
+        let rank = rrqr_with_permutation(&stacked)
+            .map_err(|error| {
+                EstimationError::InvalidInput(format!(
+                    "block Gaussian REML augmented-rank certificate failed: {error}"
+                ))
+            })?
+            .rank;
+        if rank != p {
+            crate::bail_invalid_estim!(
+                "block Gaussian REML joint coefficient map is not identified: \
+                 augmented operator [sqrt(W)X; sqrt(lambda_k)R_k] has numerical \
+                 rank {rank} < {p}; constrain shared design/penalty-null directions \
+                 before fitting"
+            );
+        }
+
+        let mut normal = fast_xt_diag_x(&self.design, &self.weights);
+        for (penalty, &lambda) in self.penalties.iter().zip(&lambdas) {
+            penalty.accumulate_weighted(&mut normal, lambda);
+        }
+        gam_linalg::matrix::symmetrize_in_place(&mut normal);
+        gam_linalg::utils::certified_spd_factorize(
+            &normal,
+            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+            "block Gaussian REML penalized normal matrix",
+        )
+        .map_err(|error| {
+            EstimationError::InvalidInput(format!(
+                "block Gaussian REML requires an exact SPD penalized normal matrix: {error}"
+            ))
+        })?;
+        Ok(())
     }
 
     fn blocks(&self) -> Vec<std::ops::Range<usize>> {
-        self.domain.canonical_penalties.iter().map(|penalty| penalty.col_range.clone()).collect()
+        self.penalties.iter().map(|penalty| penalty.col_range.clone()).collect()
     }
 
     /// `values`, one for each block, at every coefficient of the block.
     fn at_coefficients(&self, values: &Array1<f64>) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(self.domain.p_total);
+        let mut out = Array1::<f64>::zeros(self.design.ncols());
         for (block, &value) in self.blocks().into_iter().zip(values) {
             out.slice_mut(s![block]).fill(value);
         }
@@ -404,7 +243,8 @@ impl GaussianRemlBlocksProfile {
     /// (#2812), and further down for a response whose penalized coefficients are far from zero beside
     /// its noise ([`lower_past_energy`](crate::estimate::rho_domain::lower_past_energy)).
     fn rho_domain(&self) -> (Array1<f64>, Array1<f64>) {
-        let penalties = self.domain.local_penalties();
+        let penalties: Vec<_> =
+            self.penalties.iter().map(CanonicalPenalty::local_penalty).collect();
         let (resolved, upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
             &fast_xt_diag_x(&self.design, &self.weights),
             self.blocks().into_iter().zip(&penalties),
@@ -422,10 +262,10 @@ impl GaussianRemlBlocksProfile {
                 let left = square(residual.column(response));
                 let total = square(self.y.column(response));
                 let rounding =
-                    gam_linalg::roundoff::accumulation_band(self.domain.p_total, total.sqrt());
+                    gam_linalg::roundoff::accumulation_band(self.design.ncols(), total.sqrt());
                 if left.sqrt() > rounding {
                     let beta = free.coefficients.column(response).to_owned();
-                    for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
+                    for (block, penalty) in self.penalties.iter().enumerate() {
                         lower[block] =
                             lower[block].min(crate::estimate::rho_domain::lower_past_energy(
                                 resolved[block],
@@ -443,13 +283,7 @@ impl GaussianRemlBlocksProfile {
         &self,
         rhos: ArrayView1<'_, f64>,
     ) -> Result<GaussianRemlBlocksProfileEval, EstimationError> {
-        let f_blocks = self.domain.canonical_penalties.len();
-        if rhos.len() != f_blocks {
-            return Err(EstimationError::InvalidInput(format!(
-                "block Gaussian REML rho count mismatch: expected {f_blocks}, got {}",
-                rhos.len()
-            )));
-        }
+        let f_blocks = self.penalties.len();
         let lambdas = Array1::from_vec(
             gam_problem::checked_exp_log_strengths(rhos.iter().copied())
                 .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
@@ -457,7 +291,7 @@ impl GaussianRemlBlocksProfile {
         // Rotate into the canonical penalty eigenbasis BEFORE λ is applied,
         // then equilibrate each mode. The penalty is exactly diagonal in this
         // frame, so its range cannot contaminate data-scale null directions.
-        let p = self.domain.p_total;
+        let p = self.design.ncols();
         let curvature = self.at_coefficients(&lambdas) * &self.penalty_spectrum;
         let scales = (&self.xtwx.diag() + &curvature).mapv(|value| value.sqrt().recip());
         let scaled_penalty = &curvature * &scales * &scales;
@@ -500,7 +334,7 @@ impl GaussianRemlBlocksProfile {
         let mut logdet_penalty = 0.0_f64;
         let mut logdet_penalty_magnitude = 0.0_f64;
         let mut ranks = Array1::<f64>::zeros(f_blocks);
-        for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
+        for (block, penalty) in self.penalties.iter().enumerate() {
             ranks[block] = penalty.rank() as f64;
             let logs = penalty.positive_eigenvalues.iter().map(|value| value.ln());
             logdet_penalty += logs.clone().sum::<f64>() + ranks[block] * rhos[block];
@@ -542,8 +376,7 @@ impl GaussianRemlBlocksProfile {
         };
         let traces = modal.traces();
         let edf = Array1::from_iter(
-            self.domain
-                .canonical_penalties
+            self.penalties
                 .iter()
                 .zip(&traces)
                 .map(|(penalty, trace)| penalty.block_dim() as f64 - trace),
@@ -744,11 +577,7 @@ pub fn gaussian_reml_fit_blocks_exact(
             init_rhos.map(|rhos| rhos[0]),
         )?;
         let lambdas = Array1::from_elem(1, one.lambda);
-        profile.domain.certify_joint_coefficient_map(
-            profile.design.view(),
-            profile.weights.view(),
-            lambdas.view(),
-        )?;
+        profile.require_identified(lambdas.view())?;
         return Ok(GaussianRemlBlocksResult {
             coefficients: one.coefficients,
             fitted: one.fitted,
@@ -794,11 +623,7 @@ pub fn gaussian_reml_fit_blocks_exact(
         reason: error.to_string(),
     })?;
     let final_eval = profile.evaluate(solution.final_point.view())?;
-    profile.domain.certify_joint_coefficient_map(
-        profile.design.view(),
-        profile.weights.view(),
-        final_eval.lambdas.view(),
-    )?;
+    profile.require_identified(final_eval.lambdas.view())?;
 
     Ok(GaussianRemlBlocksResult {
         coefficients: final_eval.coefficients,
