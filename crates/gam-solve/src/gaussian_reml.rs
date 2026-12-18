@@ -874,24 +874,6 @@ impl GaussianRemlEigenCache {
 }
 
 #[derive(Clone, Debug)]
-pub struct GaussianRemlResult {
-    pub lambda: f64,
-    pub rho: f64,
-    /// The ρ domain the search ran on (#2812); see `GaussianRemlMultiResult`.
-    pub rho_domain: (f64, f64),
-    pub coefficients: Array1<f64>,
-    pub fitted: Array1<f64>,
-    pub reml_score: f64,
-    pub reml_grad_lambda: f64,
-    pub reml_hess_lambda: f64,
-    pub reml_grad_rho: f64,
-    pub reml_hess_rho: f64,
-    pub edf: f64,
-    pub sigma2: f64,
-    pub cache: GaussianRemlEigenCache,
-}
-
-#[derive(Clone, Debug)]
 pub struct GaussianRemlMultiResult {
     pub lambda: f64,
     pub rho: f64,
@@ -910,9 +892,6 @@ pub struct GaussianRemlMultiResult {
     /// A consumer that compares two REML scores must treat it as "no established resolution",
     /// never as zero.
     pub reml_score_roundoff: Option<f64>,
-    pub reml_grad_lambda: f64,
-    pub reml_hess_lambda: f64,
-    pub reml_grad_rho: f64,
     pub reml_hess_rho: f64,
     /// Forward-error bound on `reml_hess_rho`, accumulated by the same evaluator from the same
     /// term bounds; `None` as in `reml_score_roundoff`. The implicit λ̂-root channel
@@ -1331,32 +1310,6 @@ fn dispersion_term_from_parts(
     }
 }
 
-pub fn gaussian_reml_closed_form(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView1<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_rho: Option<f64>,
-) -> Result<GaussianRemlResult, EstimationError> {
-    let y = y.insert_axis(Axis(1));
-    let result = gaussian_reml_multi_closed_form(x, y, penalty, weights, init_rho)?;
-    Ok(GaussianRemlResult {
-        lambda: result.lambda,
-        rho: result.rho,
-        rho_domain: result.rho_domain,
-        coefficients: result.coefficients.column(0).to_owned(),
-        fitted: result.fitted.column(0).to_owned(),
-        reml_score: result.reml_score,
-        reml_grad_lambda: result.reml_grad_lambda,
-        reml_hess_lambda: result.reml_hess_lambda,
-        reml_grad_rho: result.reml_grad_rho,
-        reml_hess_rho: result.reml_hess_rho,
-        edf: result.edf,
-        sigma2: result.sigma2[0],
-        cache: result.cache,
-    })
-}
-
 pub fn gaussian_reml_multi_closed_form(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
@@ -1388,8 +1341,6 @@ pub fn gaussian_reml_multi_closed_form_with_cache(
     let coefficients = prepared.coefficients(lambda);
     let fitted = dense_ab(x, coefficients.view());
     let sigma2 = prepared.sigma2(rho);
-    let (reml_grad_lambda, reml_hess_lambda) =
-        rho_derivatives_to_lambda(lambda, eval.grad, eval.hess);
     Ok(GaussianRemlMultiResult {
         rho_domain,
         lambda,
@@ -1398,9 +1349,6 @@ pub fn gaussian_reml_multi_closed_form_with_cache(
         fitted,
         reml_score: eval.cost,
         reml_score_roundoff: Some(eval.cost_roundoff),
-        reml_grad_lambda,
-        reml_hess_lambda,
-        reml_grad_rho: eval.grad,
         reml_hess_rho: eval.hess,
         reml_hess_rho_roundoff: Some(eval.hess_roundoff),
         edf: eval.edf,
@@ -1518,10 +1466,6 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
         grad_penalty: inputs.penalties.swap_remove(0),
         grad_weights: inputs.weights,
     })
-}
-
-fn rho_derivatives_to_lambda(lambda: f64, grad_rho: f64, hess_rho: f64) -> (f64, f64) {
-    (grad_rho / lambda, (hess_rho - grad_rho) / (lambda * lambda))
 }
 
 fn validate_gaussian_reml_backward_upstreams(
@@ -4054,10 +3998,10 @@ mod tests {
     /// with `S → S/c²` leaves it, and evidence and fit stay the same (#2496).
     #[test]
     fn the_optimum_of_one_mode_and_its_two_gauges_2496() {
-        let y = array![1.0, 1.0, 0.0];
+        let y = array![[1.0], [1.0], [0.0]];
         let fit = |column: f64, penalty: f64| {
             let (x, penalty) = (array![[column], [0.0], [0.0]], array![[penalty]]);
-            gaussian_reml_closed_form(x.view(), y.view(), penalty.view(), None, None)
+            gaussian_reml_multi_closed_form(x.view(), y.view(), penalty.view(), None, None)
                 .expect("one mode")
         };
         let evidence = fit(1.0, 1.0).reml_score;
@@ -4071,10 +4015,10 @@ mod tests {
             let fit = fit(column, penalty);
             for (what, got, want) in [
                 ("log strength", fit.rho, f64::ln(strength)),
-                ("fitted value", column * fit.coefficients[0], 0.5),
-                ("fitted value", fit.fitted[0], 0.5),
-                ("fitted value", fit.fitted[1], 0.0),
-                ("variance", fit.sigma2, 0.5),
+                ("fitted value", column * fit.coefficients[[0, 0]], 0.5),
+                ("fitted value", fit.fitted[[0, 0]], 0.5),
+                ("fitted value", fit.fitted[[1, 0]], 0.0),
+                ("variance", fit.sigma2[0], 0.5),
                 ("evidence", fit.reml_score, evidence),
             ] {
                 assert!(
@@ -4101,13 +4045,14 @@ mod tests {
         let y = array![0.5, 0.2, 0.0, 0.3, 1.1, 2.0];
         let both = Array2::from_shape_fn((6, 2), |(row, output)| (output + 1) as f64 * y[row]);
         let penalty = array![[0.0, 0.0], [0.0, 1.0]];
-        let one = gaussian_reml_closed_form(x.view(), y.view(), penalty.view(), None, None)
+        let one = both.slice(s![.., ..1]);
+        let one = gaussian_reml_multi_closed_form(x.view(), one, penalty.view(), None, None)
             .expect("one output");
         let two = gaussian_reml_multi_closed_form(x.view(), both.view(), penalty.view(), None, None)
             .expect("two outputs");
         assert!((two.rho - one.rho).abs() <= 1.0e-8);
         for ((row, output), &value) in two.coefficients.indexed_iter() {
-            assert!((value - (output + 1) as f64 * one.coefficients[row]).abs() <= 1.0e-8);
+            assert!((value - (output + 1) as f64 * one.coefficients[[row, 0]]).abs() <= 1.0e-8);
         }
     }
 
@@ -4482,7 +4427,6 @@ mod tests {
                 assert!((got - want).abs() <= 1.0e-9 * largest, "{got} is not {want}");
             }
             let slope = adaptive_central_difference(|step| dense_reml(&table, fit.rho + step).0);
-            assert_slope("the criterion at its optimum", fit.reml_grad_rho, slope);
             assert!(slope.abs() <= 1.0e-6, "{slope:e}");
         }
     }

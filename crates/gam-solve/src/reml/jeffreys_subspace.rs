@@ -212,6 +212,9 @@ pub struct JointJeffreysPlan {
     basis: Array2<f64>,
     evals: Array1<f64>,
     differences: Arc<DividedDifferences>,
+    /// The rounding band `b` of the computed spectrum: every computed eigenvalue lies within `b`
+    /// of one of the exact `Z_Jᵀ·H·Z_J`. It is the family's assembly band where it declares one,
+    /// the eigensolve's own, and that of forming the product.
     information_rounding_band: f64,
     /// The share of the rounding band that the family's own assembly left.
     assembly_band: f64,
@@ -228,7 +231,7 @@ pub struct JointJeffreysTerm {
     /// completion ([`JointJeffreysPlan::observed_hessian_completion`]).
     pub curvature: Array2<f64>,
     /// `|fl(∇Φ_k) − ∇Φ_k| ≤ score_rounding_band[k]`, to first order in the rounding of the
-    /// information ([`JointJeffreysPlan::information_rounding_band`]).
+    /// information (`JointJeffreysPlan::information_rounding_band`).
     pub score_rounding_band: Array1<f64>,
 }
 
@@ -330,13 +333,6 @@ impl JointJeffreysPlan {
         self.assembly_band = reduced.iter().map(|value| value * value).sum::<f64>().sqrt();
         self.information_rounding_band += self.assembly_band;
         Ok(())
-    }
-
-    /// The rounding band `b` of the computed spectrum: every computed eigenvalue lies within `b`
-    /// of one of the exact `Z_Jᵀ·H·Z_J`. It is the family's assembly band where it declares one,
-    /// the eigensolve's own, and that of forming the product.
-    pub fn information_rounding_band(&self) -> f64 {
-        self.information_rounding_band
     }
 
     /// Whether some direction has less than `spectral::SILENT_INFORMATION`. Otherwise the term
