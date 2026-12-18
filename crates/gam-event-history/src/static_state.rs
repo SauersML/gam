@@ -427,9 +427,8 @@ impl<S: JetField> Statistics<S> {
     /// The mode is searched on the values alone. The coefficient channels then
     /// follow it by the implicit function theorem: from the converged value,
     /// [`IMPLICIT_STEPS`] Newton steps over `S`, each with the Hessian at the
-    /// current jet, carry every channel. Searching in `S` itself cost a
-    /// jet-valued solve per step, and a running error bound grows at each of
-    /// them because it cannot see the map contract (#2965).
+    /// current jet, carry every channel. A search in `S` itself would need a
+    /// jet-valued solve at each of its steps (#2965).
     fn place(&self, inputs: &SubjectInputs<'_, S>) -> Result<Grid<S>, EventHistoryError> {
         let like = &inputs.eta0[0];
         let values = Statistics {
