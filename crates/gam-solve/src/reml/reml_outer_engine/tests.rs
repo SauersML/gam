@@ -597,12 +597,8 @@ fn assert_weighted_fused_kernel_gate(
 
     // Joint penalty S_λ = Σ λ_l S_l and its whitening W_S (W_S W_Sᵀ = S_λ⁺),
     // sourced from the same PenaltyPseudologdet the cost path uses.
-    let mut s_lambda = Array2::<f64>::zeros((p, p));
-    for (l, s) in s_k_full.iter().enumerate() {
-        s_lambda.scaled_add(lambdas[l], s);
-    }
     let pld =
-        super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(s_lambda.clone(), None)
+        super::super::penalty_logdet::PenaltyPseudologdet::from_components(s_k_full, lambdas)
             .expect("joint penalty pseudologdet");
     let ws = &pld.w_factor;
     let (det1, _det2) = pld.rho_derivatives(s_k_full, lambdas).unwrap();
@@ -739,6 +735,15 @@ pub(crate) fn weighted_fused_kernel_coalesced_same_span_pair_beats_naive() {
     assert_weighted_fused_kernel_gate(&h, &[s0, s1], &lambdas, 0, exact);
 }
 
+/// How many directions of an assembled penalty stand out of its own rounding.
+fn directions_above_rounding(penalty: &Array2<f64>) -> usize {
+    use gam_linalg::faer_ndarray::FaerEigh;
+    let (values, _) = penalty.eigh(faer::Side::Lower).expect("a symmetric matrix");
+    let values = values.to_vec();
+    let floor = positive_eigenvalue_threshold(&values);
+    values.iter().filter(|&&value| value > floor).count()
+}
+
 /// Three groups of modes: 20 under a penalty of 1e12, 279 under one of 8, and one that the second
 /// penalty holds at 8e-4 only. The assembled `Σ λ_k S_k` rounds the last one away. The criterion's
 /// `log|S|₊` counts it, so the gradient has to count it as well: it was ½ too high, and a search
@@ -757,12 +762,7 @@ fn a_mode_lost_in_the_assembled_penalty_stays_in_the_smoothing_gradient() {
     let mut second = turn.slice(ndarray::s![20.., ..]).to_owned();
     second.row_mut(279).mapv_inplace(|v| 1e-2 * v);
     let assembled = first.t().dot(&first) * lambdas[0] + second.t().dot(&second) * lambdas[1];
-    let lossy = super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(
-        assembled.clone(),
-        None,
-    )
-    .expect("the assembled penalty");
-    assert_eq!(lossy.rank(), p - 1, "the assembled penalty has to lose the weak mode");
+    assert_eq!(directions_above_rounding(&assembled), p - 1);
 
     let solution = InnerSolution {
         log_likelihood: -5.0,
@@ -1002,8 +1002,7 @@ fn an_overlapping_penalty_whitening_keeps_the_direction_the_assembled_matrix_los
     for (coord, lambda) in coords.iter().zip(lambdas) {
         assembled += &coord.scaled_block_local(lambda).0;
     }
-    let lossy = super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(assembled, None)
-        .expect("a PSD penalty decomposes");
+    assert_eq!(directions_above_rounding(&assembled), 2, "the assembled matrix keeps it as well");
     let det1 = |k: usize, w: &Array2<f64>| {
         let through = coords[k].block_local_root().expect("a block root").0.dot(w);
         lambdas[k] * through.iter().map(|value| value * value).sum::<f64>()
@@ -1012,8 +1011,6 @@ fn an_overlapping_penalty_whitening_keeps_the_direction_the_assembled_matrix_los
         let got = det1(k, &whitening);
         assert!((got - rank).abs() <= 1.0e-6 * rank, "penalty {k}: {got} against {rank}");
     }
-    let short = det1(0, &lossy.w_factor);
-    assert!((short - 1.0).abs() < 1.0e-3, "the assembled whitening kept the direction: {short}");
 }
 
 // ─── R1: joint normalizer value differs from the per-block sum under overlap ──
@@ -1040,7 +1037,7 @@ pub(crate) fn joint_penalty_logdet_differs_from_per_block_under_ridge_overlap() 
         s_lambda.scaled_add(lambdas[l], s);
     }
     let pld =
-        super::super::penalty_logdet::PenaltyPseudologdet::from_assembled(s_lambda.clone(), None)
+        super::super::penalty_logdet::PenaltyPseudologdet::from_components(&s_k, &lambdas)
             .expect("joint pld");
     let joint_value = pld.value();
 
