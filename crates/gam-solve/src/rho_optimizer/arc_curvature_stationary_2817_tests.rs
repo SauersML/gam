@@ -22,7 +22,6 @@
 // to be left, and the most a step may buy for the rung to decide.
 
 use super::*;
-use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::array;
 use opt::OperatorObjective;
 
@@ -148,9 +147,7 @@ fn drive_arc_oracle_publishing_2817(
     let problem = OuterProblem::new(point.len())
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Either);
-    let scripted_hessian = hessian.clone();
-    let (curvatures, _) = hessian.eigh(faer::Side::Lower).expect("scripted Hessian");
-    let saddle = curvatures.iter().any(|&curvature| curvature < 0.0);
+    let scripted_hessian = hessian;
     let mut obj = problem.build_objective_with_eval_order(
         (),
         move |_: &mut (), theta: &Array1<f64>| Ok(value(theta)),
@@ -200,7 +197,7 @@ fn drive_arc_oracle_publishing_2817(
         layout: OuterThetaLayout::new(point.len(), 0),
         hessian_source: HessianSource::Analytic,
         eval_count: 0,
-        inner_progress: Some(feedback.clone()),
+        inner_progress: Some(feedback),
         last_value_grad_rho: None,
         cost_stall: Some(guard),
         cost_stall_bounds: Some(bounds),
@@ -213,19 +210,11 @@ fn drive_arc_oracle_publishing_2817(
     // settling reaches is that evaluation's outcome.
     let mut outcomes = Vec::new();
     for (iter, trial) in points.iter().enumerate() {
-        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
         let outcome = SecondOrderObjective::eval_hessian(&mut bridge, trial)
             .and_then(|sample| {
                 report_accepted_trial_3017(&ledger, iter);
                 bridge.settle_pending_trial().map_or(Ok(sample.value), Err)
             });
-        assert_cold_solves_follow_the_search_3005(
-            &feedback,
-            bridge.cost_stall.as_ref(),
-            escapes,
-            outcome.is_ok(),
-            saddle,
-        );
         match outcome {
             Ok(value) => outcomes.push(Ok(value)),
             Err(err) => {
@@ -1263,7 +1252,7 @@ fn drive_operator_oracle_2817(
     let mut bridge = OuterOperatorBridge {
         obj: &mut obj,
         layout: OuterThetaLayout::new(point.len(), 0),
-        inner_progress: Some(feedback.clone()),
+        inner_progress: Some(feedback),
         eval_count: 0,
         last_value_grad_rho: None,
         cost_stall: Some(guard),
@@ -1273,19 +1262,11 @@ fn drive_operator_oracle_2817(
     };
     let mut outcomes = Vec::new();
     for iter in 0..samples.len() {
-        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
         let outcome = OperatorObjective::eval_value_grad_op(&mut bridge, &point)
             .and_then(|sample| {
                 report_accepted_trial_3017(&ledger, iter);
                 bridge.settle_pending_trial().map_or(Ok(sample.value), Err)
             });
-        assert_cold_solves_follow_the_search_3005(
-            &feedback,
-            bridge.cost_stall.as_ref(),
-            escapes,
-            outcome.is_ok(),
-            false,
-        );
         match outcome {
             Ok(value) => outcomes.push(Ok(value)),
             Err(err) => {

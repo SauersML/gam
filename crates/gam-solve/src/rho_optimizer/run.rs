@@ -602,45 +602,18 @@ impl OuterProblem {
         self
     }
 
-    /// Wire a one-shot "re-evaluate the inner solve COLD" signal that the outer
-    /// cost-stall guard raises when it grants a STUCK-stall escape (#2349).
+    /// Count the accepted outer steps in `accepted_steps`, which the optimizer's accept observer
+    /// advances once per step. The caller reads it in its objective, so that only an accepted
+    /// iterate seeds its inner solve. A rejected trial that seeded the next one with its own
+    /// inner mode made the objective depend on the search's history (#2668).
     ///
-    /// A profiled objective whose inner solve is warm-started along the outer
-    /// trajectory can carry value HYSTERESIS on a near-flat inner ridge — the
-    /// multinomial simplex-boundary regime where the softmax Fisher weight
-    /// `diag(p) − ppᵀ` collapses is the motivating case: two warm starts
-    /// converge to different ridge points whose Laplace `½log|H(β)|`, hence the
-    /// profiled objective, differ by more than the outer descent resolution, so
-    /// the optimizer's step-acceptance cannot separate real descent from that
-    /// hysteresis and grinds to `max_iter` at a non-stationary point. A fully
-    /// converged warm solve still lands on the warm-biased ridge point, so the
-    /// objective must re-solve COLD to see a consistent surface.
-    ///
-    /// The caller shares this `Arc<AtomicBool>` with its objective closure and
-    /// consults it there, re-solving the inner problem from a canonical seed
-    /// (dropping the warm cache) whenever the flag is raised. The signal rides
-    /// the internal inner-progress channel; its `last_iters` / `last_converged`
-    /// slots are private and never written, so the convergence gate reads the
-    /// same "no report" default as an unwired objective. Objectives that do not warm-start, or never near-separate, simply never
-    /// observe the flag raised.
-    ///
-    /// `accepted_steps` becomes the channel's accepted-step counter, which the
-    /// optimizer's accept observer advances once per accepted outer step. The
-    /// caller reads it in the same closure so that only an accepted iterate
-    /// seeds its warm start. A rejected trial that seeded the next trial with its
-    /// own inner mode made the objective depend on search history (#2668).
-    pub fn with_stuck_stall_cold_reeval_signal(
-        self,
-        signal: Arc<AtomicBool>,
-        accepted_steps: Arc<AtomicUsize>,
-    ) -> Self {
+    /// The count rides the inner-progress channel. No inner solve reports there, so
+    /// `inner_solve_converged` reads the default of an objective without the channel.
+    pub fn with_accepted_step_counter(self, accepted_steps: Arc<AtomicUsize>) -> Self {
         self.with_inner_progress_feedback(InnerProgressFeedback {
             accepted_iter: accepted_steps,
-            // `last_iters == 0` ⇒ `inner_solve_converged` reads the unwired
-            // default (`true`), so the convergence gate is unchanged.
             last_iters: Arc::new(AtomicUsize::new(0)),
             last_converged: Arc::new(AtomicBool::new(true)),
-            force_cold: signal,
         })
     }
 
@@ -2668,9 +2641,6 @@ fn fall_from_certified_point(
 /// Walk from a multistart's certified `winner` ([`TailWalk::From`]), and search from the lower
 /// state the walk finds. The error says that nothing lower was certified, so the winner stands:
 /// it is certified without this run.
-///
-/// The objective is a new one. If the winner's search had switched to cold inner solves (#2349),
-/// this run does not know, and may miss a fall that a cold solve would show.
 fn search_below_the_winner(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,

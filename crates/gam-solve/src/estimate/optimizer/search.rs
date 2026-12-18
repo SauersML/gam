@@ -12,7 +12,7 @@ use crate::rho_optimizer::{
     probe_face_for_a_lower_basin,
 };
 use gam_problem::{DeclaredHessianForm, Derivative, EfsEval, HessianValue, OrderedRhoBounds, OuterEval};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
 pub(super) struct SearchProblem<'a> {
@@ -58,9 +58,6 @@ impl SearchProblem<'_> {
                 accepted_iter: Arc::new(AtomicUsize::new(0)),
                 last_iters: Arc::clone(&state.last_inner_iters),
                 last_converged: Arc::clone(&state.last_inner_converged),
-                // The standard path has no reader of the cold re-evaluation
-                // pulse (#2349).
-                force_cold: Arc::new(AtomicBool::new(false)),
             })
             .with_problem_size(self.weights.len(), self.columns)
             .with_information_count(outer_information_count(self.scale, self.weights))

@@ -733,21 +733,39 @@ fn columns_that_are_almost_the_same_have_an_average() {
             (&roots[1] * strengths[1].sqrt()).view(),
         );
         let inverse_root = inverse_of_upper(&householder_r(stacked(design.view(), penalized.view())));
-        let correction = QuadraticFit {
+        let fit = QuadraticFit {
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,
             strengths: &strengths,
             noise: NoiseVariance::Known(0.05),
-        }
-        .smoothing_correction(&inverse_root, &Array2::zeros((2, 2)), &Array2::zeros((powers, 2)), None)
-        .expect("an average");
+        };
+        let (rho_covariance, slopes) = (Array2::zeros((2, 2)), Array2::zeros((powers, 2)));
+        let correction = fit
+            .smoothing_correction(&inverse_root, &rho_covariance, &slopes, None)
+            .expect("an average");
         assert_eq!(correction.narrowing.ncols(), 2 * powers, "every direction loses variance");
         let root = correction.covariance_root(&inverse_root);
         let conditional = inverse_root.dot(&inverse_root.t()) * 0.05;
         let size = conditional.diag().iter().fold(0.0_f64, |size, &value| size.max(value));
-        let gap = root.dot(&root.t()) - &conditional - &correction.matrix;
+        let averaged = root.dot(&root.t());
+        let gap = &averaged - &conditional - &correction.matrix;
         let gap = gap.iter().fold(0.0_f64, |gap, value| gap.max(value.abs()));
         assert!(gap <= 1e-9 * size, "{strengths}: {gap:e} beside {size:e}");
+        // The same from the assembled Hessian, for a fit without its inverse. The Hessian alone has
+        // lost the weak directions to rounding here, and `M·Mᵀ` holds them.
+        let hessian = &example.gram + &penalized.t().dot(&penalized);
+        let law = fit.averaged_law(&rho_covariance, &slopes, None).expect("no failure");
+        let factors = law.expect("an average").factors(&hessian, None);
+        let mut inverse = Array2::<f64>::eye(powers);
+        factors
+            .grown(&hessian)
+            .cholesky(Side::Lower)
+            .expect("a positive definite matrix")
+            .solve_mat_in_place(&mut inverse);
+        let gap = inverse * (0.05 * factors.noise) + factors.spread.dot(&factors.spread.t()) - &averaged;
+        let gap = gap.iter().fold(0.0_f64, |gap, value| gap.max(value.abs()));
+        let size = averaged.diag().iter().fold(0.0_f64, |size, &value| size.max(value));
+        assert!(gap <= 1e-7 * size, "{strengths}, without the inverse: {gap:e} beside {size:e}");
     }
 }

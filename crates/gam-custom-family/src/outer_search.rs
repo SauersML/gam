@@ -96,7 +96,6 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     layout: &PenaltyLabelLayout,
     rho: &Array1<f64>,
     starts: &[Option<&ConstrainedWarmStart>],
-    incumbent: usize,
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
@@ -110,7 +109,6 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
         specs,
         rho,
         starts,
-        incumbent,
         eval_mode,
         |start| {
             let (inner, _) =
@@ -133,8 +131,6 @@ pub(crate) struct OuterCriterion<'a> {
     pub(crate) options: &'a BlockwiseFitOptions,
     pub(crate) layout: &'a PenaltyLabelLayout,
     pub(crate) rho_prior: &'a gam_problem::RhoPrior,
-    /// Where a cold evaluation starts first: the mode the fit's rule chose (#2349).
-    pub(crate) canonical_start: Option<&'a ConstrainedWarmStart>,
     pub(crate) hessian_declared: bool,
 }
 
@@ -159,7 +155,6 @@ impl OuterCriterion<'_> {
             }
             _ => EvalMode::ValueAndGradient,
         };
-        let force_cold = outer.take_force_cold();
         outer.adopt_accepted_steps();
         // A failed evaluation prices no criterion, so it publishes no rank (#2765).
         outer.last_criterion_rank = None;
@@ -194,22 +189,13 @@ impl OuterCriterion<'_> {
             None => {
                 // Its outer Hessian may hold a whole workspace, and this solve needs the room.
                 outer.published = None;
-                let mut starts = outer.mode_starts_for(rho);
-                let mut incumbent = 0;
-                if force_cold && inner_objective_may_have_several_modes(family) {
-                    starts.insert(0, self.canonical_start);
-                    incumbent = 1;
-                } else if force_cold {
-                    starts = vec![self.canonical_start];
-                }
                 evaluate_labeled_lowest_mode(
                     family,
                     self.specs,
                     self.options,
                     self.layout,
                     rho,
-                    &starts,
-                    incumbent,
+                    &outer.mode_starts_for(rho),
                     self.rho_prior,
                     mode,
                 )
@@ -354,15 +340,6 @@ pub(crate) struct CustomOuterState {
     /// The last coefficient solve of this search that did not converge. Nothing clears it: a
     /// search that ends without a certificate names it even after later finite trials (#2943).
     pub(crate) last_inner_refusal: Option<CustomFamilyError>,
-    /// Raised by the optimizer to leave a stall that the history of modes caused (#2349).
-    pub(crate) force_cold_signal: Arc<AtomicBool>,
-    /// Set by the first such signal. In every later evaluation the canonical start then comes
-    /// before the walk's own mode, which it replaces within a tie. That holds for the terminal
-    /// evaluation too, so that the certificate reads the surface the search descended.
-    ///
-    /// The walk's mode stays among the starts. Without it a trial beside an accepted point could
-    /// publish a higher mode than that point's own, and no step from there was accepted.
-    pub(crate) force_cold_latched: bool,
     /// Accepted outer steps, counted by the optimizer.
     pub(crate) accepted_step_signal: Arc<AtomicUsize>,
     /// How many of them [`Self::adopt_accepted_steps`] has folded in.
@@ -450,9 +427,10 @@ impl PublishedAt {
 }
 
 impl CustomOuterState {
-    pub(crate) fn new_with_cold_signal(
+    /// The state of a search that starts from `warm_start` and whose accepted steps the
+    /// optimizer counts in `accepted_step_signal`.
+    pub(crate) fn with_accepted_steps(
         warm_start: Option<ConstrainedWarmStart>,
-        force_cold_signal: Arc<AtomicBool>,
         accepted_step_signal: Arc<AtomicUsize>,
     ) -> Self {
         let accepted_steps_adopted = accepted_step_signal.load(Ordering::Relaxed);
@@ -462,8 +440,6 @@ impl CustomOuterState {
             terminal_mode: None,
             last_error: None,
             last_inner_refusal: None,
-            force_cold_signal,
-            force_cold_latched: false,
             accepted_step_signal,
             accepted_steps_adopted,
             incumbent_established: false,
@@ -547,16 +523,6 @@ impl CustomOuterState {
         };
         (seed.as_ref() == Some(&itself) && !published.evaluation.warm_start.was_followed())
             .then_some((published, None))
-    }
-
-    /// Whether this evaluation starts cold ([`Self::force_cold_latched`]).
-    pub(crate) fn take_force_cold(&mut self) -> bool {
-        if self.force_cold_signal.swap(false, Ordering::Relaxed) && !self.force_cold_latched {
-            self.force_cold_latched = true;
-            // The walk's mode won its ties there.
-            self.published = None;
-        }
-        self.force_cold_latched
     }
 
     /// Fold in the steps accepted since the previous evaluation: the pending mode is the
@@ -667,19 +633,13 @@ pub(crate) fn publish_outer_selected_evaluation(result: &OuterObjectiveEvalResul
 #[cfg(test)]
 mod test_support {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::{ConstrainedWarmStart, CustomOuterState};
 
     impl CustomOuterState {
-        /// Test-only constructor: fresh private cold-reeval (#2349) and
-        /// accepted-step (#2668) signals, for tests that exercise neither.
+        /// The state of a search in which no step is accepted.
         pub(crate) fn new(warm_start: Option<ConstrainedWarmStart>) -> Self {
-            Self::new_with_cold_signal(
-                warm_start,
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicUsize::new(0)),
-            )
+            Self::with_accepted_steps(warm_start, Arc::default())
         }
     }
 }
