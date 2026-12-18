@@ -1619,11 +1619,6 @@ impl LikelihoodSpec {
     }
 
     #[inline]
-    pub fn binomial_mixture(state: MixtureLinkState) -> Self {
-        Self::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
-    }
-
-    #[inline]
     pub const fn poisson_log() -> Self {
         Self::new(
             ResponseFamily::Poisson,
@@ -2314,13 +2309,6 @@ impl ResolvedLikelihoodScale {
     pub fn gaussian_log_phi(self) -> Result<f64, InvalidLikelihoodScale> {
         match self {
             Self::FixedGaussian { phi } | Self::Dispersion { phi, .. } => Ok(phi.log_value()),
-            other => Err(other.wrong_family("a fixed Gaussian dispersion")),
-        }
-    }
-
-    pub fn gaussian_phi(self) -> Result<f64, InvalidLikelihoodScale> {
-        match self {
-            Self::FixedGaussian { phi } | Self::Dispersion { phi, .. } => Ok(phi.value()),
             other => Err(other.wrong_family("a fixed Gaussian dispersion")),
         }
     }
