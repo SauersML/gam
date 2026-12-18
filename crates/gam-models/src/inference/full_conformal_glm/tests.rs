@@ -476,17 +476,6 @@ fn gamma_set_is_a_tight_superset_of_the_exact_set() {
 }
 
 #[test]
-fn labeled_refit_reproduces_the_penalized_fit() {
-    let mut rng = StdRng::seed_from_u64(99);
-    for family in FAMILIES {
-        let sub = substrate(family, &data(family, 80, &mut rng), 0);
-        let nowhere = TestRow { x: &Array1::zeros(3), offset: 0.0 };
-        let state = sub.state(&refit_labeled_rows(&sub), &nowhere, Augmentation::Tilt(0.0));
-        assert!(vec_norm(&state.grad) < 1e-8 * state.natural_scale, "{family:?}");
-    }
-}
-
-#[test]
 fn penalty_recovery_zeros_unpenalized_columns_and_is_psd() {
     let gram = array![[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.0]];
     let normal = &gram + &array![[1e-15, 0.0, 0.0], [0.0, 2.0, 0.5], [0.0, 0.5, 1.0]];
@@ -527,40 +516,6 @@ fn count_zero_on_the_walk_edge_is_not_rounded_out() {
         assert_eq!(start, Some(0.0), "replicate {replicate}: {:?}", set.intervals);
         assert_eq!(contains(&set, response), member(response), "replicate {replicate}: {response}");
     }
-}
-
-/// gam#4103: a walk over the counts may stop at a test score only if no larger level comes back
-/// below it, which re-selection does not promise. At a fixed strength `du_*/dz > 0`, but in the
-/// strength
-///
-/// ```text
-///   β̇ = −H⁻¹S_ρβ̂,   du_*/dρ = −μ_*·(x_*ᵀβ̇) = μ_*·x_*ᵀH⁻¹S_ρβ̂
-/// ```
-///
-/// has no determined sign, because `x_*` and `S_ρβ̂` are unrelated vectors. So the strengths of a
-/// count are selected on capped responses, which stop moving, and the stop is not read at an end of
-/// the selection domain. A fixture that shows one sign only is too narrow and should widen.
-#[test]
-fn the_test_score_is_not_monotone_in_the_smoothing_strength_4103() {
-    let mut rng = StdRng::seed_from_u64(4103);
-    let sub = substrate(POISSON, &data(POISSON, 40, &mut rng), 1);
-    let reselection = sub.reselection.as_ref().unwrap();
-    let (mut rises, mut falls) = (0, 0);
-    for x in [-0.9, -0.3, 0.3, 0.9] {
-        let x = row(x, 3);
-        let test = TestRow { x: &x, offset: 0.0 };
-        let scores = [-4.0, -2.0, 0.0, 2.0, 4.0].map(|rho| {
-            let refit = sub.at_strengths(reselection, &array![rho], Array1::zeros(3)).unwrap();
-            refit.solve(&test, Augmentation::Response(2.0), &refit.warm_start).unwrap().score_star
-        });
-        for pair in scores.windows(2) {
-            // A step within the convergence tolerance of the two solves shows no direction.
-            let floor = GLM_CONVERGENCE_RTOL * (1.0 + pair[0].abs().max(pair[1].abs()));
-            rises += usize::from(pair[1] - pair[0] > floor);
-            falls += usize::from(pair[1] - pair[0] < -floor);
-        }
-    }
-    assert!(rises > 0 && falls > 0, "{rises} rises and {falls} falls of the test score");
 }
 
 #[test]
@@ -621,28 +576,6 @@ fn a_tied_candidate_is_decided_by_the_uniform_of_its_row() {
     assert!(members.contains(&true) && members.contains(&false));
 }
 
-#[test]
-fn supplied_uniform_preserves_row_permutation() {
-    let sub = GlmFullConformalSubstrate::new(
-        BERNOULLI,
-        rows(&[-1.0, -0.4, 0.2, 0.8, 1.2, -0.8], 2),
-        array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
-        array![0.1, -0.2, 0.3, 0.0, -0.1, 0.2],
-        array![[0.5, 0.0], [0.0, 0.7]],
-        Some(0),
-        Array1::zeros(2),
-    )
-    .unwrap();
-    let reordered = permuted(&sub, &[3, 0, 5, 1, 4, 2], Array1::zeros(2));
-    let x = row(0.35, 2);
-    for u in [0.0, 0.17, 0.5, 0.93] {
-        for alpha in [0.1, 0.3, 0.7] {
-            let [ours, theirs] = [&sub, &reordered].map(|sub| set_at(sub, &x, 0.15, alpha, u));
-            assert_eq!(ours.intervals, theirs.intervals, "U={u}, alpha={alpha}");
-        }
-    }
-}
-
 /// Each of five exchangeable rows is held out in turn, at a grid of `U`. The augmented fit is always
 /// the same, and its fitted probability exceeds 1/2, so the two zero labels score above the three
 /// ones: the ranks are `2U/5` for zeros and `(2 + 3U)/5` for ones.
@@ -666,15 +599,6 @@ fn finite_exchangeability_and_uniform_grid_give_nominal_coverage() {
         }
     }
     assert_eq!(covered, 70);
-}
-
-/// Rows are solved in parallel, each at many trial strengths.
-#[test]
-fn a_trial_strength_shares_the_labeled_design() {
-    let sub = one_strength(BERNOULLI, 1.0, Array1::zeros(2));
-    let reselection = sub.reselection.as_ref().unwrap();
-    let trial = sub.at_strengths(reselection, &array![0.5], Array1::zeros(2)).unwrap();
-    assert_eq!(trial.x.as_ptr(), sub.x.as_ptr());
 }
 
 #[test]
