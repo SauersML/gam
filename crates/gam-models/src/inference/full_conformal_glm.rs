@@ -2967,7 +2967,7 @@ mod reselection_tests {
     /// the reference weights `central(h)` by 4/3 and `central(2h)` by 1/3, for
     /// `1.5·evaluation_error/h`.
     ///
-    /// This is the shape `gam-custom-family`'s `richardson_derivative_at_zero`
+    /// This is the shape `gam-custom-family`'s `richardson`
     /// uses (gam#2765), with that site's `1e-9·|reference|` floor replaced by the
     /// roundoff term it stands in for.
     ///

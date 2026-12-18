@@ -308,31 +308,12 @@ impl JointPenaltySpec {
         self.matrix.nrows()
     }
 
-    /// Trace of the penalty matrix (`Σ_i S[i,i]`).
-    pub fn trace(&self) -> f64 {
-        self.matrix.diag().iter().copied().sum()
-    }
-
     /// Structural pseudo-rank, derived from the declared `nullspace_dim`.
     /// This is the rank used by the REML pseudo-logdet under the
     /// no-numerical-thresholds policy in the surrounding code.
     #[inline]
     pub(crate) fn pseudo_rank(&self) -> usize {
         self.dim().saturating_sub(self.nullspace_dim)
-    }
-
-    /// Quadratic form `βᵀ S β`. Mirrors
-    /// `crate::families::custom_family::PenaltyMatrix::quadratic_form` for
-    /// the full-width case.
-    pub fn quadratic_form(&self, beta: ArrayView1<'_, f64>) -> f64 {
-        assert_eq!(
-            beta.len(),
-            self.dim(),
-            "joint penalty quadratic form: beta length {} != dim {}",
-            beta.len(),
-            self.dim()
-        );
-        beta.dot(&self.matrix.dot(&beta))
     }
 
     /// Validate shape, finiteness, symmetry, PSD, and nullspace bookkeeping,

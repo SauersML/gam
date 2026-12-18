@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// reached the stream.
 static WRITE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
-/// Writes every record at or above `Info` straight to stderr, one line at a
+/// Writes every record at or above `Debug` straight to stderr, one line at a
 /// time, flushing each.
 ///
 /// Per-record flushing is the whole point rather than an inefficiency: the
@@ -84,7 +84,7 @@ static INSTALL_ONCE: Once = Once::new();
 /// backend is already receiving the records, which is the outcome the caller
 /// wanted.
 ///
-/// The level is chosen in code (`Info`) and is deliberately not configurable
+/// The level is chosen in code (`Debug`) and is deliberately not configurable
 /// from the environment: the workspace bans environment-dependent behaviour, and
 /// a diagnostic you have to know an env var to see is one nobody sees.
 pub fn install_diagnostic_logger() {
@@ -150,7 +150,7 @@ mod tests {
         // stay invisible and every caller of this module is misled.
         assert!(
             log::max_level() >= log::LevelFilter::Debug,
-            "diagnostic logger must leave Info records enabled, got {}",
+            "diagnostic logger must leave Debug records enabled, got {}",
             log::max_level()
         );
         assert!(log::log_enabled!(log::Level::Debug));

@@ -349,27 +349,6 @@ fn regularized_beta_lower_from_logs(log_x: f64, log_one_minus_x: f64, a: f64, b:
     beta_reg(a, b, log_x.exp())
 }
 
-/// `ln I_x(a,b)` from `ln(x)`, representable wherever the logarithm is on the
-/// ascending-series branch.
-///
-/// The Bernoulli row geometry of a regularized-beta inverse link needs `ln μ` and
-/// `ln(1 − μ)` long after `μ` or `1 − μ` has left `f64` (#2902 row 34). On the
-/// series branch the result never leaves log space. Off it, `x ≥ ½/max(1,b)` and
-/// the result is the logarithm of the canonical evaluator's value, which can
-/// still underflow when `a` is large.
-pub fn ln_regularized_beta_lower_from_log_x(log_x: f64, a: f64, b: f64) -> f64 {
-    if !(a.is_finite() && a > 0.0 && b.is_finite() && b > 0.0) || log_x.is_nan() || log_x > 0.0 {
-        return f64::NAN;
-    }
-    if log_x == 0.0 {
-        return 0.0;
-    }
-    if log_x == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    ln_regularized_beta_series(log_x, a, b).unwrap_or_else(|| beta_reg(a, b, log_x.exp()).ln())
-}
-
 /// `ln I_x(a,b) = a·ln(x) − ln B(a,b) + ln S(x)` on the ascending-series branch,
 /// `None` off it.
 ///
