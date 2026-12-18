@@ -329,10 +329,10 @@ mod tests {
     /// 51 nodes in each, which leaves 0.008 where `log σ` has a standard deviation of 3.
     #[test]
     fn the_mean_is_the_integral_over_threshold_and_scale() {
-        let beta = array![-0.4, -1.3];
+        let beta: Array1<f64> = array![-0.4, -1.3];
         let input = intercepts(array![0.0], array![0.0]);
         for ([threshold, cross, scale], bar) in [
-            ([0.02, 0.05, 0.3], 1e-10),
+            ([0.02_f64, 0.05, 0.3], 1e-10),
             ([0.2, 1.5, 20.0], 1e-3),
             ([0.2, 0.0, 10.0], 0.01),
         ] {
@@ -358,8 +358,8 @@ mod tests {
     fn the_mean_of_a_warped_link_is_that_of_its_draws() {
         use rand::SeedableRng;
         use rand_distr::{Distribution, StandardNormal};
-        let beta = array![-0.4, -1.3, 0.25, 0.10, 0.05, 0.02, 0.05, 0.10];
-        let variances = array![0.2, 10.0, 0.4, 0.3, 0.2, 0.1, 0.1, 0.1];
+        let beta: Array1<f64> = array![-0.4, -1.3, 0.25, 0.10, 0.05, 0.02, 0.05, 0.10];
+        let variances: Array1<f64> = array![0.2, 10.0, 0.4, 0.3, 0.2, 0.1, 0.1, 0.1];
         let input = intercepts(array![0.0], array![0.0]);
         let mut rng = rand::rngs::StdRng::seed_from_u64(99);
         let draws = 80_000;
