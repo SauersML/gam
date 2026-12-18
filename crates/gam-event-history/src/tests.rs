@@ -3592,7 +3592,8 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
 }
 
 /// Forty people followed for one unit of time, with `counts[d]` of them having mark `d`
-/// once. The people of each mark are spread over those of the mark before.
+/// once. The people of each mark are spread over those of the mark before, and as many
+/// people have two marks as would by chance.
 fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
     let subjects = 40;
     let steps = [1, 7, 11];
@@ -3609,7 +3610,7 @@ fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
                 entry: 0.0,
                 exit: 1.0,
                 events: (0..counts.len())
-                    .filter(|&mark| steps[mark] * s % subjects < counts[mark])
+                    .filter(|&mark| (steps[mark] * s + 2 * mark) % subjects < counts[mark])
                     .map(|mark| Event { time: (2 * s + 1 + mark) as f64 / (2 * subjects + 3) as f64, mark })
                     .collect(),
                 segments: vec![CovariateSegment { start: 0.0, row: s }],
