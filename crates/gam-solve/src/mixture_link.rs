@@ -1235,19 +1235,6 @@ pub fn inverse_link_pdfthird_derivative_for_inverse_link(
     inverse_link_derivatives::<4>(link, eta).map(|derivatives| derivatives[3])
 }
 
-/// Fifth derivative of the inverse-link CDF (= fourth derivative of the PDF).
-///
-/// Extends `inverse_link_pdfthird_derivative_for_inverse_link` by one order.
-/// Used for the outer REML Hessian Q[v_k, v_l] term in survival models,
-/// specifically the `m1 * u_{abcd}` Arbogast contribution.
-/// Standard-log inputs obey the same solver domain as every lower-order seam.
-pub fn inverse_link_pdffourth_derivative_for_inverse_link(
-    link: &InverseLink,
-    eta: f64,
-) -> Result<f64, EstimationError> {
-    inverse_link_derivatives::<5>(link, eta).map(|derivatives| derivatives[4])
-}
-
 /// θ-partials of the inverse-link density's third derivative `f‴ = ∂⁴μ/∂η⁴`,
 /// the quantity [`inverse_link_pdfthird_derivative_for_inverse_link`] returns,
 /// one per free shape parameter in [`LinkParamPartials`] order: `(ε, log δ)` for

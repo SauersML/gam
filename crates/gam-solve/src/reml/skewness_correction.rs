@@ -396,8 +396,9 @@ fn refused(reason: SkewnessRefusal) -> EstimationError {
     EstimationError::SkewnessCorrectionRefused { reason }
 }
 
-/// Whether `−ln p(y | η)` is convex on the whole line of `η`, at every `y`. Then the posterior is
-/// log-concave, and with any coefficients held anywhere the others have one mode.
+/// Whether `−ln p(y | η)` is convex where it is defined, at every `y`, and infinitely steep at an end
+/// of that range. Then the posterior is log-concave, and with any coefficients held in the range the
+/// others have one mode, and that inside it.
 fn has_convex_rows(family: &LikelihoodSpec) -> bool {
     let InverseLink::Standard(link) = &family.link else { return false };
     match family.response {
@@ -410,8 +411,9 @@ fn has_convex_rows(family: &LikelihoodSpec) -> bool {
         ),
         ResponseFamily::Poisson
         | ResponseFamily::NegativeBinomial { .. }
-        | ResponseFamily::Gamma
         | ResponseFamily::Tweedie { .. } => matches!(link, StandardLink::Log),
+        ResponseFamily::Gamma => matches!(link, StandardLink::Log | StandardLink::Inverse),
+        ResponseFamily::InverseGaussian => matches!(link, StandardLink::InverseSquared),
         _ => false,
     }
 }

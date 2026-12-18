@@ -485,12 +485,6 @@ fn coupled_blocks_without_a_joint_hessian_are_refused() {
 }
 
 #[test]
-fn a_non_finite_objective_is_refused() {
-    let error = checked_penalizedobjective(-1.0, 0.5, f64::NAN, "test objective").expect_err("NaN");
-    assert!(error.to_string().contains("non-finite penalized objective"), "{error}");
-}
-
-#[test]
 fn a_non_finite_hessian_drift_is_refused() {
     #[derive(Clone)]
     struct BrokenDrift;

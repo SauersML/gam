@@ -1,8 +1,4 @@
-//! Exact pseudo-logdet eigenspectrum kernels for the REML/LAML criteria:
-//! the relative positive-eigenvalue threshold and the exact pseudo-logdet on
-//! the positive eigenspace. Both are pure `&[f64] -> f64` scalar kernels with
-//! no dependency on the rest of `reml_outer_engine.rs`; relocated here verbatim to shrink
-//! the parent module, which re-imports them so every call site is unchanged.
+//! The relative threshold above which an eigenvalue counts as positive.
 
 /// Positive-eigenvalue threshold for a given eigenspectrum.
 ///
@@ -33,18 +29,4 @@ pub fn positive_eigenvalue_threshold(eigenvalues: &[f64]) -> f64 {
     // genuine small positive mode is never misclassified as numerical zero.
     const SAFETY_FACTOR: f64 = 100.0;
     SAFETY_FACTOR * (p as f64) * f64::EPSILON * max_ev
-}
-
-/// Exact pseudo-logdet on the positive eigenspace: L = Σ_{σ_i > threshold} log σ_i.
-///
-/// No δ-regularization, no nullity parameter. The structural nullspace is
-/// identified directly from the eigenspectrum. For PSD penalty sums
-/// S(ρ) = Σ exp(ρ_k) S_k, the positive eigenspace is structurally fixed,
-/// so this function is C∞ in ρ.
-pub(crate) fn exact_pseudo_logdet(eigenvalues: &[f64], threshold: f64) -> f64 {
-    eigenvalues
-        .iter()
-        .filter(|&&s| s > threshold)
-        .map(|&s| s.ln())
-        .sum()
 }

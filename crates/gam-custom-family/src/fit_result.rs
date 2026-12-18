@@ -747,26 +747,6 @@ pub fn blockwise_fit_from_parts(
     })
 }
 
-pub(crate) fn checked_penalizedobjective(
-    log_likelihood: f64,
-    penalty_value: f64,
-    reml_term: f64,
-    context: &str,
-) -> Result<f64, CustomFamilyError> {
-    let objective = -log_likelihood + penalty_value + reml_term;
-    if objective.is_finite() {
-        Ok(objective)
-    } else {
-        Err(CustomFamilyError::NumericalFailure {
-            reason: format!(
-                "{context}: non-finite penalized objective \
-             (log_likelihood={log_likelihood}, penalty_value={penalty_value}, \
-             reml_term={reml_term}, objective={objective})"
-            ),
-        })
-    }
-}
-
 #[cfg(test)]
 mod edf_trace_admission_2901_tests {
     use super::*;

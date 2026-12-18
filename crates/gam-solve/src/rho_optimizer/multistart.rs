@@ -734,10 +734,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.reset();
     }
 
-    fn owns_terminal_coefficient_mode(&self) -> bool {
-        self.inner.owns_terminal_coefficient_mode()
-    }
-
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
         self.inner.seed_inner_state(beta)
     }

@@ -1442,8 +1442,7 @@ pub struct OuterWarmStartRecord {
 /// A nonconvex inner objective can have several modes at one ρ, and `V(ρ)` is a function of ρ only
 /// once a rule says which one counts. The anchored continuation from maximal smoothing is that
 /// rule, and a homotopy of the objective that the family declares is a stronger one. Where the
-/// continuation declines, the fit goes on from the caller's seed and its mode depends on it. A
-/// consumer can refuse such a mode ([`Self::require_rule_selected`]).
+/// continuation declines, the fit goes on from the caller's seed and its mode depends on it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "kebab-case")]
 pub enum CoefficientModeSelection {
@@ -1465,25 +1464,6 @@ pub enum CoefficientModeSelection {
     /// `reason` says why no rule applied: the continuation's refusal, or the
     /// route having no smoothing parameter to anchor a continuation at.
     SeedSelected { reason: String },
-}
-
-impl CoefficientModeSelection {
-    /// Refuse a mode no rule selected: a seed-selected mode, naming the
-    /// continuation's refusal, and an unrecorded one.
-    pub fn require_rule_selected(&self, context: &str) -> Result<(), String> {
-        match self {
-            Self::UniqueMode
-            | Self::ObjectiveHomotopy { .. }
-            | Self::AnchoredContinuation { .. } => Ok(()),
-            Self::SeedSelected { reason } => Err(format!(
-                "{context}: the coefficient mode is the one the caller's seed reached, because the \
-                 selection rule did not apply: {reason}"
-            )),
-            Self::NotRecorded => Err(format!(
-                "{context}: no rule selecting the coefficient mode was recorded"
-            )),
-        }
-    }
 }
 
 impl std::fmt::Debug for FitArtifacts {

@@ -139,10 +139,7 @@ pub(crate) fn settle_on_one_mode(
 /// A path to the family's own objective at `rho`.
 struct ContinuationPath<'a, F> {
     family: &'a F,
-    specs: &'a [ParameterBlockSpec],
-    options: &'a BlockwiseFitOptions,
-    layout: &'a PenaltyLabelLayout,
-    rho_prior: &'a gam_problem::RhoPrior,
+    criterion: &'a OuterCriterion<'a>,
     /// The start of a path in ρ, or `None` for a path along the family's homotopy at `rho`.
     rho_anchor: Option<&'a Array1<f64>>,
     rho: &'a Array1<f64>,
@@ -155,15 +152,15 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
         family: &F,
         rho: &Array1<f64>,
     ) -> Result<ContinuationSeed, AnchoredContinuationRefusal> {
-        let (_, start) = self
-            .correct(family, rho, None)
+        let start = self
+            .waypoint_mode(family, rho, None)
             .map_err(|cause| AnchoredContinuationRefusal::WaypointFailed {
                 steps: 1,
                 waypoint: 0,
                 cause,
             })?;
         settle_on_one_mode(
-            self.family.observation_count(self.specs),
+            self.family.observation_count(self.criterion.specs),
             MAX_REFINEMENTS,
             |steps| self.sweep(steps, &start),
         )
@@ -182,26 +179,16 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
         };
         let mut carried = Cow::Borrowed(start);
         for step in 1..steps {
-            let (_, mode) = self
+            let mode = self
                 .waypoint(step as f64 / steps as f64)
-                .and_then(|(family, rho)| self.correct(&family, &rho, Some(&carried)))
+                .and_then(|(family, rho)| self.waypoint_mode(&family, &rho, Some(&carried)))
                 .map_err(|cause| failed(step, cause))?;
             carried = Cow::Owned(mode);
         }
         let eval = self
-            .correct(self.family, self.rho, Some(&carried))
-            .and_then(|(inner, _)| {
-                outerobjective_from_coefficient_mode_labeled(
-                    self.family,
-                    self.specs,
-                    self.options,
-                    self.layout,
-                    self.rho,
-                    self.rho_prior,
-                    inner,
-                    EvalMode::ValueOnly,
-                )
-            })
+            .criterion
+            .at(self.family, self.rho)
+            .and_then(|point| point.evaluated_from(Some(&carried), EvalMode::ValueOnly))
             .map_err(|cause| failed(steps, cause))?;
         if !eval.inner_converged || !eval.objective.is_finite() {
             return Err(failed(
@@ -213,6 +200,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
             ));
         }
         let predictors = self
+            .criterion
             .specs
             .iter()
             .zip(&eval.warm_start.block_beta)
@@ -240,36 +228,31 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
         Ok((Cow::Owned(member), Cow::Borrowed(self.rho)))
     }
 
-    fn correct(
+    /// What the mode at `rho` hands to the next waypoint. The criterion isn't priced here, so the
+    /// caller's own tolerance is strict enough.
+    fn waypoint_mode(
         &self,
         family: &F,
         rho: &Array1<f64>,
         start: Option<&ConstrainedWarmStart>,
-    ) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
-        correct_labeled_mode(family, self.specs, self.options, self.layout, rho, start)
+    ) -> Result<ConstrainedWarmStart, CustomFamilyError> {
+        let point = self.criterion.at(family, rho)?;
+        let inner_tol = self.criterion.options.inner_tol;
+        let options = BlockwiseFitOptions { inner_tol, ..point.options().clone() };
+        let mode = point.certified_mode(&options, start)?;
+        Ok(constrained_warm_start_from_inner(rho, &mode))
     }
 }
 
 /// The mode at `rho` on the path from the most smoothed point `rho_anchor`.
 pub(crate) fn anchored_continuation_seed<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho_prior: &gam_problem::RhoPrior,
+    criterion: &OuterCriterion<'_>,
     rho_anchor: &Array1<f64>,
     rho: &Array1<f64>,
 ) -> Result<ContinuationSeed, AnchoredContinuationRefusal> {
-    ContinuationPath {
-        family,
-        specs,
-        options,
-        layout,
-        rho_prior,
-        rho_anchor: Some(rho_anchor),
-        rho,
-    }
-    .follow(family, rho_anchor)
+    ContinuationPath { family, criterion, rho_anchor: Some(rho_anchor), rho }
+        .follow(family, rho_anchor)
 }
 
 /// The mode at `rho` on the path along the family's own homotopy, if it has one.
@@ -277,10 +260,7 @@ pub(crate) fn coefficient_objective_homotopy_seed<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
     family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho_prior: &gam_problem::RhoPrior,
+    criterion: &OuterCriterion<'_>,
     rho: &Array1<f64>,
 ) -> Result<Option<ContinuationSeed>, AnchoredContinuationRefusal> {
     let zero = family
@@ -293,15 +273,5 @@ pub(crate) fn coefficient_objective_homotopy_seed<
     let Some(zero) = zero else {
         return Ok(None);
     };
-    ContinuationPath {
-        family,
-        specs,
-        options,
-        layout,
-        rho_prior,
-        rho_anchor: None,
-        rho,
-    }
-    .follow(&zero, rho)
-    .map(Some)
+    ContinuationPath { family, criterion, rho_anchor: None, rho }.follow(&zero, rho).map(Some)
 }

@@ -435,9 +435,7 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::{
-            HessianFactorization, PenaltyLogdetDerivs, SparseCholeskyOperator,
-        };
+        use super::reml_outer_engine::{HessianFactorization, SparseCholeskyOperator};
         let sparse = bundle.sparse_exact.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput("missing sparse exact evaluation payload".to_string())
         })?;
@@ -445,14 +443,11 @@ impl<'a> RemlState<'a> {
 
         let beta = self.sparse_exact_beta_original(pirls_result);
         let p_dim = beta.len();
-        let hessian_op: std::sync::Arc<dyn HessianFactorization> = {
-            let mut op = SparseCholeskyOperator::new(sparse.factor.clone(), sparse.logdet_h, p_dim);
-            if let Some(ref taka) = sparse.takahashi {
-                op = op.with_takahashi(taka.clone());
-            }
-            op = op.with_hessian(sparse.hessian.clone());
-            std::sync::Arc::new(op)
-        };
+        let hessian_op: std::sync::Arc<dyn HessianFactorization> = std::sync::Arc::new(
+            SparseCholeskyOperator::new(sparse.factor.clone(), sparse.logdet_h, p_dim)
+                .with_takahashi(sparse.takahashi.clone())
+                .with_hessian(sparse.hessian.clone()),
+        );
 
         log::trace!(
             "SparseCholeskyOperator: dim={}, active_rank={}",
@@ -460,22 +455,8 @@ impl<'a> RemlState<'a> {
             hessian_op.active_rank()
         );
 
-        let nullspace_dim = p_dim.saturating_sub(sparse.penalty_rank) as f64;
-        let det2 = if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
-            let lambdas =
-                Array1::from_vec(gam_problem::checked_exp_log_strengths(rho.iter().copied())?);
-            let (_, det2) =
-                self.structural_penalty_logdet_derivatives_block_local(&lambdas, bundle)?;
-            Some(det2)
-        } else {
-            None
-        };
-        let penalty_logdet = PenaltyLogdetDerivs {
-            value: sparse.logdet_s_pos,
-            value_error: sparse.logdet_s_error,
-            first: sparse.det1_values.as_ref().clone(),
-            second: det2,
-        };
+        let (penalty_rank, penalty_logdet) = self.penalty_logdet_derivs(rho, bundle, mode)?;
+        let nullspace_dim = p_dim.saturating_sub(penalty_rank) as f64;
 
         // Firth fits take the dense builder.
         let ctx = self.build_derivative_context(pirls_result, None)?;
@@ -492,7 +473,7 @@ impl<'a> RemlState<'a> {
             hessian_op,
             beta,
             penalty_logdet,
-            sparse.penalty_rank,
+            penalty_rank,
             nullspace_dim,
             inner_kkt_residual,
             // A constrained mode is routed to the dense builder.
@@ -519,15 +500,7 @@ impl<'a> RemlState<'a> {
 
         let beta = self.sparse_exact_beta_original(pirls_result);
 
-        let e_for_logdet = &pirls_result.reparam_result.e_transformed;
-        // The Hessian-side kernel is intrinsic to H_pen (#901) and does not
-        // consume `range(S_+)`.
-        let (penalty_rank, penalty_logdet) = self.dense_penalty_logdet_derivs(
-            rho,
-            e_for_logdet,
-            bundle,
-            mode,
-        )?;
+        let (penalty_rank, penalty_logdet) = self.penalty_logdet_derivs(rho, bundle, mode)?;
 
         let root = self.penalized_root(rho, bundle)?;
         // The Jeffreys remainder reads single directions, so with it the criterion takes the
@@ -620,16 +593,14 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         bundle: &EvalShared,
     ) -> Result<Arc<super::penalized_root::PenalizedRoot>, EstimationError> {
-        if let Some(root) = bundle.penalized_root.get() {
-            return Ok(Arc::clone(root));
-        }
-        let pirls_result = bundle.pirls_result.as_ref();
-        let root = match (&bundle.expected_curvature, &pirls_result.penalized_root) {
-            (Some(expected), _) => self.factored_rows(rho, bundle, expected.weight.view())?,
-            (None, Some(solved)) => Arc::clone(solved),
-            (None, None) => self.factored_rows(rho, bundle, pirls_result.finalweights.view())?,
-        };
-        Ok(Arc::clone(bundle.penalized_root.get_or_init(|| root)))
+        let solved = bundle.pirls_result.as_ref();
+        super::kept_or_made(&bundle.penalized_root, || {
+            match (&bundle.expected_curvature, &solved.penalized_root) {
+                (Some(expected), _) => self.factored_rows(rho, bundle, expected.weight.view()),
+                (None, Some(root)) => Ok(Arc::clone(root)),
+                (None, None) => self.factored_rows(rho, bundle, solved.finalweights.view()),
+            }
+        })
     }
 
     /// The factorization of `Xᵀdiag(weights)X + S_λ`, with the penalties that the solve applied.
@@ -656,33 +627,31 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         penalty_rank: usize,
     ) -> Result<Arc<super::CriterionRankDecision>, EstimationError> {
-        if let Some(decision) = bundle.criterion_rank_decision.get() {
-            return Ok(Arc::clone(decision));
-        }
-        let pirls_result = bundle.pirls_result.as_ref();
-        let hessian = match &bundle.expected_curvature {
-            Some(expected) => {
-                let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
-                let penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
-                self.expected_hessian(expected, penalties.as_slice(), &lambdas)?
-            }
-            // A Firth fit's inner curvature `h_total` subtracts the Jeffreys part from this one
-            // (`super::firth_laplace`).
-            None => self.bundle_matrix_in_original_basis(
-                pirls_result,
-                &self.effectivehessian(pirls_result)?,
-            ),
-        };
-        let operator = self
-            .penalized_root(rho, bundle)?
-            .spectral(&hessian)
-            .map_err(EstimationError::InvalidInput)?;
-        let decision = Arc::new(super::CriterionRankDecision {
-            penalty_rank,
-            hessian: Arc::new(hessian),
-            operator: Arc::new(operator),
-        });
-        Ok(Arc::clone(bundle.criterion_rank_decision.get_or_init(|| decision)))
+        super::kept_or_made(&bundle.criterion_rank_decision, || {
+            let pirls_result = bundle.pirls_result.as_ref();
+            let hessian = match &bundle.expected_curvature {
+                Some(expected) => {
+                    let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
+                    let penalties = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
+                    self.expected_hessian(expected, penalties.as_slice(), &lambdas)?
+                }
+                // A Firth fit's inner curvature `h_total` subtracts the Jeffreys part from this one
+                // (`super::firth_laplace`).
+                None => self.bundle_matrix_in_original_basis(
+                    pirls_result,
+                    &self.effectivehessian(pirls_result)?,
+                ),
+            };
+            let operator = self
+                .penalized_root(rho, bundle)?
+                .spectral(&hessian)
+                .map_err(EstimationError::InvalidInput)?;
+            Ok(Arc::new(super::CriterionRankDecision {
+                penalty_rank,
+                hessian: Arc::new(hessian),
+                operator: Arc::new(operator),
+            }))
+        })
     }
 
     /// The rank the criterion's `½log|H|₊` charges at `bundle`'s point (#2959 D1).
@@ -702,12 +671,8 @@ impl<'a> RemlState<'a> {
         {
             return Ok(None);
         }
-        let (penalty_rank, _) = self.dense_penalty_logdet_derivs(
-            rho,
-            &pirls_result.reparam_result.e_transformed,
-            bundle,
-            super::reml_outer_engine::EvalMode::ValueOnly,
-        )?;
+        let value = super::reml_outer_engine::EvalMode::ValueOnly;
+        let (penalty_rank, _) = self.penalty_logdet_derivs(rho, bundle, value)?;
         self.dense_rank_decision(rho, bundle, penalty_rank).map(Some)
     }
 
@@ -989,7 +954,7 @@ impl<'a> RemlState<'a> {
         let start = std::time::Instant::now();
         let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
         let rho_key = self.rhokey_sanitized(rho);
-        if let Some(eval) = self.cached_outer_eval_at(rho, &rho_key)?
+        if let Some(eval) = self.cached_outer_eval_at(&rho_key)?
             && (mode != EvalMode::ValueGradientHessian || eval.hessian.is_some())
         {
             log::trace!("[REML] {order:?} from the cache | cost {:.12e}", eval.cost);
@@ -1116,17 +1081,9 @@ impl<'a> RemlState<'a> {
     }
 }
 
-pub(crate) fn positive_penalty_rank_and_logdet(eigenvalues: &[f64]) -> (usize, f64) {
-    let threshold = super::reml_outer_engine::positive_eigenvalue_threshold(eigenvalues);
-    let rank = eigenvalues.iter().filter(|&&ev| ev > threshold).count();
-    let log_det = super::reml_outer_engine::exact_pseudo_logdet(eigenvalues, threshold);
-    (rank, log_det)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use faer::Side;
     use gam_problem::{LikelihoodSpec, StandardLink};
     use ndarray::array;
 
@@ -1172,19 +1129,4 @@ mod tests {
         assert_eq!(eval.gradient, array![0.0]);
         assert_eq!(eval.hessian, None);
     }
-
-    #[test]
-    pub(crate) fn penalty_rank_uses_actual_positive_eigenspace_not_root_rows() {
-        let e = array![[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0],];
-        let s = e.t().dot(&e);
-        let (evals, _) = s.eigh(Side::Lower).expect("penalty eigensystem");
-        let (rank, log_det) = positive_penalty_rank_and_logdet(evals.as_slice().unwrap());
-
-        assert_eq!(rank, 1);
-        assert!(
-            (log_det - 2.0_f64.ln()).abs() < 1e-12,
-            "logdet should use the single positive eigenvalue, got {log_det}"
-        );
-    }
-
 }

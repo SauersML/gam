@@ -350,7 +350,6 @@ fn a_flexible_rows_contractions_and_traces_are_one_tensor() {
         // Neither symmetric nor definite.
         let gram =
             Array2::from_shape_fn((r, r), |(i, j)| (1.0 + 0.7 * i as f64 + 1.3 * j as f64).sin());
-        let root = Array2::from_shape_fn((r, 5), |(i, k)| directions[k][i]);
         let flat = |matrix: &Array2<f64>| matrix.iter().copied().collect::<Vec<f64>>();
         case.read(&case.p, FOURTH_DEGREE, |row| {
             for (direction, third) in together.iter().zip(row.third(&together)) {
@@ -359,20 +358,19 @@ fn a_flexible_rows_contractions_and_traces_are_one_tensor() {
             for (pair, fourth) in pairs.iter().zip(row.fourth(&pairs)) {
                 assert_eq!(row.fourth(&[*pair])[0], fourth, "{name}");
             }
-            let thirds = (0..r).map(|axis| {
-                let axis_direction = Array1::from_shape_fn(r, |k| f64::from(k == axis));
-                row.third(&[&axis_direction]).remove(0).dot(&gram.row(axis))
-            });
-            let want = thirds.fold(Array1::zeros(r), |sum: Array1<f64>, third| sum + third);
-            let got = row.third_trace(&flat(&gram));
-            assert_close(
-                &format!("{name}, third trace"),
-                &got.insert_axis(ndarray::Axis(0)),
-                &want.insert_axis(ndarray::Axis(0)),
-            );
-            let fourths = together.iter().map(|along| row.fourth(&[(*along, *along)]).remove(0));
-            let want = fourths.fold(Array2::zeros((r, r)), |sum: Array2<f64>, fourth| sum + fourth);
-            assert_close(&format!("{name}, fourth trace"), &row.fourth_trace(&flat(&root), 5), &want);
+            let (third, fourth) = row.traces(&flat(&gram));
+            let (mut want_third, mut want_fourth) =
+                (Array2::<f64>::zeros((1, r)), Array2::<f64>::zeros((r, r)));
+            for axis in 0..r {
+                let along = Array1::from_shape_fn(r, |k| f64::from(k == axis));
+                let weights = gram.row(axis).to_owned();
+                let mut line = want_third.row_mut(0);
+                line += &row.third(&[&along]).remove(0).dot(&weights);
+                want_fourth += &row.fourth(&[(&along, &weights)]).remove(0);
+            }
+            let third = third.insert_axis(ndarray::Axis(0));
+            assert_close(&format!("{name}, third trace"), &third, &want_third);
+            assert_close(&format!("{name}, fourth trace"), &fourth, &want_fourth);
         });
     }
 }
