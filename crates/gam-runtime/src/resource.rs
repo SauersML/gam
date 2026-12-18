@@ -9,8 +9,8 @@ use crate::cgroup_memory::detect_cgroup_memory;
 /// behind it; only the need for one copy does (#2704). Whoever retunes it overrides no
 /// derived budget.
 ///
-/// Size chunks with [`rows_for_target_bytes`]. `tests/test_source_rules.py` finds other
-/// spellings of 8 MiB: import this constant, or derive from it under a name.
+/// Size chunks with [`rows_for_target_bytes`]. Whoever needs these 8 MiB elsewhere imports this
+/// constant, or derives from it under a name.
 pub const LIBRARY_ROW_CHUNK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// Rows per streamed `rows × cols` `f64` chunk: near the row-chunk target, at least 512 so a

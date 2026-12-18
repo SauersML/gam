@@ -75,6 +75,23 @@ def _build_dependent_code(root: Path) -> list[str]:
     return [name for name, text in _shipped(root, "-E", either).items() if re.search(either, text)]
 
 
+def _finite_differences(root: Path) -> list[str]:
+    words = "finite.?diff|central.?(diff|fd)|numeric(al)?.gradient|numdiff|richardson"
+    # Not `fdr`, the false discovery rate, and not the digits of a hexadecimal number.
+    words += "|(?<![a-z0-9])fd_|_fd(?![a-z0-9])"
+    code = _shipped(root, "-iE", "fd|diff|gradient|richardson")
+    return [name for name, text in code.items() if re.search(words, text, flags=re.I)]
+
+
+def _first_calls_in_parallel(root: Path) -> list[str]:
+    # The other threads wait for the first call, and it can need one of them to finish.
+    start = r"\n *(?=(?:pub(?:\([a-z]+\))? |async )*fn )"
+    # `get_or_init(|| value)` stores what is there already, so no worker waits for a calculation.
+    call = re.compile(r"\.(into_)?par_\w+\(.*\bget_or_(try_)?init\((?!\|\| \w+\))", flags=re.S)
+    code = _shipped(root, "-E", r"get_or_(try_)?init\(")
+    return [name for name, text in code.items() if any(map(call.search, re.split(start, text)))]
+
+
 def _thread_dependent_factorizations(root: Path) -> list[str]:
     # faer's shorthand reads the global thread count, and its factor's last digits
     # change with it. `gam_linalg` factorizes with an explicit count.
@@ -135,6 +152,18 @@ RULES: dict[str, tuple[Callable[[Path], list[str]], str, *tuple[str, ...]]] = {
         "fn check() {\n    if cfg!(debug_assertions) {}\n}\n",
         "#[cfg(debug_assertions)]\nfn check() {}\n",
         "fn check() -> bool {\n    cfg!(test)\n}\n",
+    ),
+    "a derivative is exact, never a difference of two values (#1440)": (
+        _finite_differences,
+        "src/smooth_test.rs",
+        "#[cfg(test)]\nmod tests;\nfn slope() -> f64 {\n    let fd_step = 1e-6;\n}\n",
+        "fn new() -> A {\n    A { #[cfg(test)] n: 0 }\n}\nfn central_diff() {}\n",
+    ),
+    "a parallel loop does not make the first call of `get_or_init` (#1253)": (
+        _first_calls_in_parallel,
+        "src/lib.rs",
+        "fn sum() {\n    rows.par_iter().map(|_| C.get_or_init(new))\n}\n",
+        "fn sum() {\n    rows.into_par_iter().map(|_| C.get_or_try_init(new))\n}\n",
     ),
     "a sparse factorization names its thread count": (
         _thread_dependent_factorizations,
