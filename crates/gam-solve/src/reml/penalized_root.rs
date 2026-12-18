@@ -944,6 +944,8 @@ mod tests {
             (DATA[4], 5, 1e-60, 6),
             (DATA[4], 4, 1e-34, 5),
             (1e-10, 4, 1e-10, 5),
+            (1e-10, 4, 1e-20, 5),
+            (1e-10, 5, 1e-30, 6),
         ] {
             let design = [&DATA[..4], &[weakest]].concat();
             let design = DesignMatrix::from(waves(&turn, &design));
