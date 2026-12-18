@@ -173,7 +173,7 @@ fn a_steep_weibull_law_has_its_curvature_at_the_first_age() {
             &ages,
             None,
             &law,
-            HazardLoading::Full.into(),
+            HazardLoading::Full,
             &none,
             &none,
             &none,
