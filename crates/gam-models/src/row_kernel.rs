@@ -23,6 +23,9 @@ use crate::custom_family::{
 use gam_runtime::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
+use gam_problem::row_reduction::{
+    ARROW_ROW_CHUNK, arrow_row_chunk_count, par_reduce_rows, par_try_reduce_rows,
+};
 use gam_problem::{EvalMode, HyperOperator, ProjectedFactorCache, ProjectedFactorKey};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use rayon::prelude::*;
@@ -34,14 +37,6 @@ use std::sync::{Arc, OnceLock};
 /// machinery is pure noise. Above this, a silent multi-minute build is
 /// the documented failure mode this logging exists to expose.
 const ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS: usize = 100_000;
-// `ARROW_ROW_CHUNK` / `arrow_row_chunk_count` + the `RowSet` reduction type
-// moved DOWN to the `crate::outer_subsample` lower layer (#1135). Re-imported
-// here so the in-file uses keep resolving; `RowSet` is `pub use`-d so the many
-// in-family `crate::row_kernel::RowSet` call sites (allowed to depend
-// on `families`) keep working, while `terms` and the type definition both
-// reference the lower layer directly.
-pub use crate::outer_subsample::RowSet;
-use crate::outer_subsample::{ARROW_ROW_CHUNK, arrow_row_chunk_count};
 
 /// Row-block size for the parallel per-row **cache build** (`build_row_kernel_cache`).
 ///
@@ -70,58 +65,6 @@ fn cache_build_chunk_rows(n_rows: usize) -> usize {
     // integer count of arrow tiles and the scatter offset `block_idx * chunk_rows`
     // stays tile-aligned; floor at one tile so a tiny `n` still makes progress.
     by_target.div_ceil(ARROW_ROW_CHUNK).max(1) * ARROW_ROW_CHUNK
-}
-
-// ── Row selector ─────────────────────────────────────────────────────
-//
-// `RowSet` is the contract every outer-only assembly path uses to declare
-// *which* rows participate in this evaluation and *how* they should be
-// weighted. Two shapes:
-//
-// * `All` — iterate `0..n_total`, every row contributes with weight 1.0.
-//   The full-data behaviour every kernel had before subsampling existed.
-// * `Subsample { rows, n_full }` — iterate the pre-built
-//   `WeightedOuterRow` list, each row's `weight` is its Horvitz–Thompson
-//   inverse-inclusion scale so partial sums remain unbiased estimators
-//   of the full-data sum.
-//
-// The type lives here (alongside the `RowKernel` trait) so every
-// `row_kernel_*` assembly function can pattern-match on it without
-// importing the marginal-slope crate. Inner-PIRLS and final covariance
-// passes always run on the full data; only outer score/gradient hot
-// loops consume a non-`All` `RowSet`.
-//
-// Threading `RowSet` through every `row_kernel_*` function is Agent C's
-// job — this module exposes only the type definition and basic
-// constructors used by the κ-staging schedule in `smooth.rs`.
-// `RowSet` (and its `par_reduce_fold`/`par_try_reduce_fold` reduction methods)
-// moved DOWN to `crate::outer_subsample` (#1135) so `terms` and other consumers
-// can name it without the `Subsample` field reaching up into `solver`. The
-// family-specific `from_options` constructor below stays here because it reads
-// `custom_family::BlockwiseFitOptions`.
-/// Build a [`RowSet`] directly from the outer-only subsample carried on
-/// `BlockwiseFitOptions`. When `outer_score_subsample` is `None` this
-/// returns `RowSet::All` with the caller-supplied `n_total`.
-///
-/// `n_total` is the full data row count; it is recorded as `n_full`
-/// on the `Subsample` variant so downstream row-set consumers can validate
-/// Horvitz-Thompson weights against the population size.
-///
-/// A free function (not an inherent method on `RowSet`) because `RowSet` now
-/// lives in the lower `gam-problem` crate (#1135) and the orphan rule forbids
-/// an inherent `impl` on a foreign type; the family-specific
-/// `BlockwiseFitOptions` constructor stays in gam-models (#1521).
-pub(crate) fn row_set_from_options(
-    opts: &crate::custom_family::BlockwiseFitOptions,
-    n_total: usize,
-) -> RowSet {
-    match opts.outer_score_subsample.as_ref() {
-        None => RowSet::All,
-        Some(s) => RowSet::Subsample {
-            rows: Arc::clone(&s.rows),
-            n_full: n_total,
-        },
-    }
 }
 
 #[inline]
@@ -237,8 +180,8 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         }
     }
 
-    /// Optional batched all-rows `(nll, grad, hess)` fast path for the full-data
-    /// (`RowSet::All`) row-kernel cache build. When a kernel can compute every
+    /// Optional batched all-rows `(nll, grad, hess)` fast path for the row-kernel
+    /// cache build. When a kernel can compute every
     /// row's primary-space `(v, g[K], H[K×K])` in one batched pass — e.g. an
     /// A100 NVRTC kernel that evaluates the transcendental per-row jet for all
     /// `n` rows in parallel — it returns the three parallel `n`-length vectors
@@ -273,179 +216,95 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         row_kernel_jacobian_action_matrix_generic_rows(self, factor, start, end)
     }
 
-    /// Optional BLAS-3 fast path for the first directional derivative of the
-    /// dense Hessian, `∂H/∂β[d_beta] = Σ_i w_i · Jᵢᵀ T³ᵢ[J·d_beta] Jᵢ`.
+    /// The first directional derivative of the dense Hessian,
+    /// `∂H/∂β[d_beta] = Σ_i Jᵢᵀ T³ᵢ[J·d_beta] Jᵢ`, by the kernel's own route, or
+    /// `None` where it declines and the caller runs the generic per-row path.
     ///
-    /// The generic [`row_kernel_directional_derivative`] scatters, for every
-    /// row, the `K×K` contracted third tensor through `add_pullback_hessian`
-    /// — a per-row rank-`K` BLAS-1 update into the dense `p×p` accumulator.
-    /// When the Jeffreys/Firth head term drives this once per Jeffreys-subspace
-    /// column, that is `k·n·p²` BLAS-1 scatter (biobank rigid fit: the dominant
-    /// inner joint-Newton `hessian_qp` cost). A kernel whose pullback is a pure
-    /// design-row Gram (no structured cross terms) can instead accumulate the
-    /// per-row contraction weights over a row chunk and close each chunk with a
-    /// `Xᵀ diag(w) X` BLAS-3 product. The default returns the exact generic
-    /// per-row path; overrides return `None` only for row sets they explicitly
-    /// decline.
-    ///
-    /// An override handles every `RowSet`, subsamples with their Horvitz–Thompson weights included: walk
-    /// `rows`' positions, fold each position's weight into its row's
-    /// contribution, and keep every row-indexed cache addressed by the full-data
-    /// row. Declining a subsample would silently move the subsampled outer
-    /// objective onto the slow per-row path.
+    /// The generic path scatters every row's contracted `K×K` third tensor through
+    /// `add_pullback_hessian`, a rank-`K` update of the dense `p×p` accumulator.
+    /// The Jeffreys/Firth term asks for this once for each column of its
+    /// subspace, `k·n·p²` scalar work in all. A kernel whose pullback is a pure
+    /// design-row Gram can gather the contraction weights of a row chunk instead
+    /// and close it with one `Xᵀ diag(w) X` product.
     fn directional_derivative_dense_override(
         &self,
-        rows: &RowSet,
         d_beta: &[f64],
     ) -> Option<Result<Array2<f64>, String>> {
-        // Default = the exact generic per-row path, which consumes `rows`/`d_beta`.
-        // A kernel with a BLAS-3 fast path overrides this (see the rigid impl);
-        // returning `Some` here keeps the dispatcher's fall-through reserved for
-        // an override that explicitly declines (returns `None`) on a row-set it
-        // cannot accelerate.
-        Some(row_kernel_directional_derivative_generic(
-            self, rows, d_beta,
-        ))
+        Some(row_kernel_directional_derivative_generic(self, d_beta))
     }
 
-    /// Optional BLAS-3 fast path for the BATCHED all-axes FIRST directional
-    /// derivative of the dense Hessian: with the direction sweeping every
-    /// canonical axis `e_a`, return the `p` dense matrices `{Hdot[e_a]}_{a=0..p}`,
+    /// The first directional derivatives along every canonical axis at once, the `p`
+    /// dense matrices
     ///
     /// ```text
-    ///   Hdot[e_a] = Σ_i  Jᵢᵀ T³ᵢ[J·e_a] Jᵢ.
+    ///   Hdot[e_a] = Σ_i  Jᵢᵀ T³ᵢ[J·e_a] Jᵢ,
     /// ```
     ///
-    /// This is the per-cycle hotspot of the inner-Newton Jeffreys/Firth term
-    /// (`joint_jeffreys_term`'s `grad[k]`/`H_Φ` loop). The generic per-axis path
-    /// asks for `Hdot[e_a]` `p` separate times; for a kernel the family
-    /// reconstructs fresh per call (rigid Bernoulli marginal-slope) that rebuilds
-    /// the `O(n)` per-row tensor cache `p` times every cycle the Jeffreys term
-    /// acts in (gam#979). For a kernel whose pullback is a pure design-row Gram the
-    /// per-row third tensor is INDEPENDENT of the swept axis, so it is built once
-    /// and each axis closed with chunked `Xᵀ diag(w) X`-style BLAS-3 GEMMs. The
-    /// default declines this batched optimization, so the dispatcher runs the
-    /// exact generic per-axis path bit-for-bit. An override handles
-    /// every `RowSet`, subsamples with their Horvitz–Thompson weights included: walk
-    /// `rows`' positions, fold each position's weight into its row's
-    /// contribution, and keep every row-indexed cache addressed by the full-data
-    /// row. Declining a subsample would silently move the subsampled outer
-    /// objective onto the slow per-row path.
+    /// or `None` where the kernel declines and the caller sweeps the axes one by one.
     ///
-    /// **Correctness contract.** Output `a` must equal the generic per-axis
-    /// `row_kernel_directional_derivative(self, rows, e_a)` up to reassociation
-    /// of the row sums, for every `RowSet` (same contract as
-    /// [`Self::hessian_dense_override`]).
+    /// The Jeffreys/Firth term reads all of them in every inner Newton cycle. The
+    /// row's third tensor does not depend on the swept axis, so a kernel can build it
+    /// once and close each axis with `Xᵀ diag(w) X` products over row chunks
+    /// (gam#979).
+    ///
+    /// Matrix `a` must equal [`row_kernel_directional_derivative`] along `e_a` up to the
+    /// order in which the rows are added.
     fn directional_derivative_all_axes_dense_override(
         &self,
-        rows: &RowSet,
         p: usize,
     ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        // Default declines (the batched dispatcher then runs the generic
-        // per-axis sweep). The dispatcher passes `p = n_coefficients()`; a
-        // mismatch is a hard caller-contract violation regardless of which path
-        // runs, so it is surfaced here where both `rows` and `p` are consumed —
-        // keeping the default body free of unused bindings without masking a bad
-        // call (same idiom as the second-directional default below).
-        if p != self.n_coefficients() {
-            let all = matches!(rows, RowSet::All);
-            return Some(Err(format!(
-                "directional_derivative_all_axes_dense_override: axis count {} \
-                 disagrees with n_coefficients() {} (rows::All = {all})",
-                p,
+        (p != self.n_coefficients()).then(|| {
+            Err(format!(
+                "directional_derivative_all_axes_dense_override: axis count {p} \
+                 disagrees with n_coefficients() {}",
                 self.n_coefficients(),
-            )));
-        }
-        None
+            ))
+        })
     }
 
-    /// Optional BLAS-3 fast path for the dense joint Hessian assembly
-    /// `H = Σ_i w_i · Jᵢᵀ Hᵢ Jᵢ` from the cached per-row `K×K` Hessians.
+    /// The dense joint Hessian `H = Σ_i Jᵢᵀ Hᵢ Jᵢ` from the cached per-row `K×K`
+    /// Hessians by the kernel's own route, or `None` where it declines and the
+    /// caller runs the generic per-row pullback.
     ///
-    /// The generic [`row_kernel_hessian_dense`] scatters every row's `K×K`
-    /// block through `add_pullback_hessian` — a per-row rank-`K` BLAS-1 update
-    /// into the dense `p×p` accumulator. For the rigid marginal-slope kernel
-    /// that is `n·p²` scalar work that never reaches a BLAS-3 kernel; it is the
-    /// base-Hessian leg of the post-gradient-reload Jeffreys/Firth residual
-    /// term (which first materializes the
-    /// observed joint Hessian, then its directional derivatives). A kernel whose
-    /// pullback is a pure design-row Gram can instead gather the per-row
-    /// contraction weights and close each row chunk with `Xᵀ diag(w) X`
-    /// BLAS-3 products. The default returns the exact generic per-row path;
-    /// overrides return `None` only for row sets they explicitly decline and
-    /// surface failures from an algorithm they did select through `Err`.
-    /// An override handles every `RowSet`, subsamples with their Horvitz–Thompson weights included: walk
-    /// `rows`' positions, fold each position's weight into its row's
-    /// contribution, and keep every row-indexed cache addressed by the full-data
-    /// row. Declining a subsample would silently move the subsampled outer
-    /// objective onto the slow per-row path.
+    /// The generic pullback is `n·p²` scalar work. A kernel whose pullback is a
+    /// pure design-row Gram can gather the per-row contraction weights and close
+    /// each row chunk with `Xᵀ diag(w) X` products. A route that was taken and
+    /// then failed returns `Some(Err(_))`.
     fn hessian_dense_override(
         &self,
-        rows: &RowSet,
         row_hessians: &[[[f64; K]; K]],
     ) -> Option<Result<Array2<f64>, String>> {
-        // Default = the exact generic per-row pullback, which consumes
-        // `rows`/`row_hessians`. A kernel with a BLAS-3 fast path overrides this;
-        // returning `Some` keeps the dispatcher fall-through reserved for an
-        // override that declines (`None`) on a row-set it cannot accelerate.
-        Some(Ok(row_kernel_hessian_dense_generic(
-            self,
-            rows,
-            row_hessians,
-        )))
+        Some(Ok(row_kernel_hessian_dense_generic(self, row_hessians)))
     }
 
-    /// Optional BLAS-3 fast path for the BATCHED all-axes second directional
-    /// derivative of the dense Hessian: with one direction `d_beta_u` held fixed
-    /// and the second direction sweeping every canonical axis `e_a`, return the
-    /// `p` dense matrices `{H²dot[d_beta_u, e_a]}_{a=0..p}`,
+    /// The second directional derivatives along `d_beta_u` and every canonical axis at
+    /// once, the `p` dense matrices
     ///
     /// ```text
-    ///   H²dot[u, e_a] = Σ_i  Jᵢᵀ T⁴ᵢ[J·u, J·e_a] Jᵢ.
+    ///   H²dot[u, e_a] = Σ_i  Jᵢᵀ T⁴ᵢ[J·u, J·e_a] Jᵢ,
     /// ```
     ///
-    /// This is the dominant cost of the outer-REML Jeffreys `H_Φ` drift
-    /// (`coord_corrections`): the generic per-axis path
-    /// ([`row_kernel_second_directional_derivative`]) runs `p` independent
-    /// full-data sweeps, each scattering the `K×K` contracted fourth tensor
-    /// through `add_pullback_hessian` — a per-row rank-`K` BLAS-1 update — for a
-    /// total of `O(p · n · p²)` BLAS-1 scatter. For a kernel whose pullback is a
-    /// pure design-row Gram, the per-row jet work (the `J·u` projection and the
-    /// fourth-tensor partial contraction against `u`) is INDEPENDENT of the
-    /// swept axis, so it can be hoisted out of the `p`-loop and each axis closed
-    /// with chunked `Xᵀ diag(w) X`-style BLAS-3 GEMMs reading the shared cached
-    /// fourth tensor. The default returns `None`, preserving the exact generic
-    /// per-axis path for every other kernel bit-for-bit. An override handles
-    /// every `RowSet`, subsamples with their Horvitz–Thompson weights included: walk
-    /// `rows`' positions, fold each position's weight into its row's
-    /// contribution, and keep every row-indexed cache addressed by the full-data
-    /// row. Declining a subsample would silently move the subsampled outer
-    /// objective onto the slow per-row path.
+    /// or `None` where the kernel declines and the caller sweeps the axes one by one.
     ///
-    /// **Correctness contract.** Output `a` must equal the generic per-axis
-    /// `row_kernel_second_directional_derivative(self, rows, d_beta_u, e_a)` up
-    /// to reassociation of the row sums, for every `RowSet` (same contract as
-    /// [`Self::hessian_dense_override`]).
+    /// This is most of the cost of the Jeffreys `H_Φ` drift in the outer search: the
+    /// sweep is `O(p · n · p²)` scalar work. `J·u` and the fourth tensor contracted
+    /// with it do not depend on the swept axis, so a kernel can form them once and
+    /// close each axis with `Xᵀ diag(w) X` products over row chunks.
+    ///
+    /// Matrix `a` must equal [`row_kernel_second_directional_derivative`] along
+    /// `d_beta_u` and `e_a` up to the order in which the rows are added.
     fn second_directional_derivative_all_axes_dense_override(
         &self,
-        rows: &RowSet,
         d_beta_u: &[f64],
     ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        // Default declines (the batched dispatcher then runs the generic
-        // per-axis sweep). A shape mismatch in the fixed direction is a hard
-        // caller-contract violation regardless of which path runs, so it is
-        // surfaced here where both `rows` and `d_beta_u` are consumed — keeping
-        // the default body free of unused bindings without masking a bad call.
-        if d_beta_u.len() != self.n_coefficients() {
-            let all = matches!(rows, RowSet::All);
-            return Some(Err(format!(
+        (d_beta_u.len() != self.n_coefficients()).then(|| {
+            Err(format!(
                 "second_directional_derivative_all_axes_dense_override: fixed direction has \
-                 {} entries, expected {} (rows::All = {all})",
+                 {} entries, expected {}",
                 d_beta_u.len(),
                 self.n_coefficients(),
-            )));
-        }
-        None
+            ))
+        })
     }
 }
 
@@ -563,17 +422,16 @@ pub struct RowKernelCache<const K: usize> {
     pub hessians: Vec<[[f64; K]; K]>,
 }
 
-/// Write every row's `(nll, gradient, Hessian)` into its `n`-length slots
-/// through the per-row `row_kernel(row)` loop. This is the CPU executor of the
-/// full-data cache build, and the one a batched accelerator pass races against
-/// (gam#3024).
-pub(crate) fn evaluate_every_row_into<const K: usize>(
+/// Every row's `(nll, gradient, Hessian)` through the per-row `row_kernel(row)` loop.
+/// This is the CPU executor of the cache build, and the one a batched accelerator
+/// pass races against (gam#3024).
+pub(crate) fn evaluate_every_row<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    nll: &mut [f64],
-    gradients: &mut [[f64; K]],
-    hessians: &mut [[[f64; K]; K]],
-) -> Result<(), String> {
+) -> Result<(Vec<f64>, Vec<[f64; K]>, Vec<[[f64; K]; K]>), String> {
     let n = kern.n_rows();
+    let mut nll = vec![0.0_f64; n];
+    let mut gradients = vec![[0.0_f64; K]; n];
+    let mut hessians = vec![[[0.0_f64; K]; K]; n];
     let progress_ticker =
         (n >= ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS).then(LoopProgress::default_interval);
     // Pool-aware block size (issue #1045): a few-per-worker partition of
@@ -586,11 +444,11 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
         .zip(gradients.par_chunks_mut(block_rows))
         .zip(hessians.par_chunks_mut(block_rows))
         .enumerate()
-        .try_for_each(|(block, ((nll, gradients), hessians))| {
+        .try_for_each(|(block, ((nll, gradients), hessians))| -> Result<(), String> {
             let mut block_progress = progress_ticker.as_ref().map(|ticker| {
                 ticker.chunk(|progress, elapsed| {
                     log::debug!(
-                        "[STAGE] row-kernel cache (all) progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
+                        "[STAGE] row-kernel cache progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
                         progress.min(n),
                         n,
                         100.0 * progress.min(n) as f64 / n.max(1) as f64,
@@ -608,140 +466,38 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
                 }
             }
             Ok(())
-        })
-}
-
-/// Every row's `(nll, gradient, Hessian)` through the per-row loop
-/// ([`evaluate_every_row_into`]), as the three `n`-length channels a batched
-/// pass returns.
-///
-/// Materialising the channels is asked for by exactly one consumer: the CPU
-/// arm of the device race (`gam_gpu::race_row_kernel`), which has to hand back
-/// a value the accelerator arm can be compared against. Every other caller
-/// owns its slots already and goes through [`evaluate_every_row_into`]. The
-/// device row jet is compiled on Linux alone, so the race — and this
-/// function — have the same platform boundary as their consumer. Without it
-/// `-D warnings` fails the windows-msvc and apple-darwin release builds on
-/// `dead_code`.
-#[cfg(target_os = "linux")]
-pub(crate) fn evaluate_every_row<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-) -> Result<(Vec<f64>, Vec<[f64; K]>, Vec<[[f64; K]; K]>), String> {
-    let n = kern.n_rows();
-    let mut nll = vec![0.0_f64; n];
-    let mut gradients = vec![[0.0_f64; K]; n];
-    let mut hessians = vec![[[0.0_f64; K]; K]; n];
-    evaluate_every_row_into(kern, &mut nll, &mut gradients, &mut hessians)?;
+        })?;
     Ok((nll, gradients, hessians))
 }
 
-/// Build the cache by evaluating all row kernels in parallel over the
-/// supplied [`RowSet`].
+/// Build the cache by evaluating all row kernels in parallel.
 ///
-/// * `RowSet::All` evaluates every row `0..kern.n_rows()`; the resulting
-///   vectors satisfy `nll[i] = nll_i` for every i.
-/// * `RowSet::Subsample` evaluates only the sampled indices; the
-///   per-row slots not in the sample remain at their zero default. Aggregation
-///   in the assembly functions iterates the same `RowSet`, so the unwritten
-///   slots are never read.
-///
-/// Errors short-circuit via `Result` collection — the first failing row's
-/// `Err` is returned and remaining work is dropped.
+/// The first failing row's error is returned and the remaining work is dropped.
 ///
 /// At large scale (n ≳ 3·10⁵) the per-row kernels for survival/GAMLSS
-/// families dominate this build (multiple `exp`/`erf`/special calls per
-/// row); serial evaluation was the last sequential step in the otherwise
-/// fully-parallel row-kernel framework.
+/// families dominate this build (multiple `exp`/`erf`/special calls per row).
 pub fn build_row_kernel_cache<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
 ) -> Result<RowKernelCache<K>, String> {
     let n = kern.n_rows();
-    let p = kern.n_coefficients();
-    let mut nll = vec![0.0_f64; n];
-    let mut gradients = vec![[0.0_f64; K]; n];
-    let mut hessians = vec![[[0.0_f64; K]; K]; n];
-    let work_count = match rows {
-        RowSet::All => n,
-        RowSet::Subsample { rows: list, .. } => list.len(),
+    // A kernel that evaluates every row in one batched device pass returns the
+    // three channels of the same row program here. Once such a pass is selected,
+    // an error or a malformed channel fails loudly; it never retries per row.
+    let (nll, gradients, hessians) = match kern.batched_value_grad_hess_all() {
+        Some(batched) => batched?,
+        None => evaluate_every_row(kern)?,
     };
-    let progress_ticker =
-        (work_count >= ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS).then(LoopProgress::default_interval);
-    match rows {
-        RowSet::All => {
-            // GPU fast path (#932-GPU): a kernel that can evaluate every row's
-            // primary (v,g,H) in one batched device pass returns the three
-            // parallel n-length vectors here. The result is the SAME unified
-            // jet (≤1e-9), so the cache is bit-close. `None` means no batched
-            // path was selected. Once selected, errors and malformed channel
-            // lengths fail loudly rather than silently retrying per row.
-            if let Some(batched) = kern.batched_value_grad_hess_all() {
-                let (bv, bg, bh) = batched?;
-                if bv.len() != n || bg.len() != n || bh.len() != n {
-                    return Err(format!(
-                        "batched row-kernel channel lengths ({}, {}, {}) do not match n={n}",
-                        bv.len(),
-                        bg.len(),
-                        bh.len(),
-                    ));
-                }
-                return Ok(RowKernelCache {
-                    n,
-                    p,
-                    nll: bv,
-                    gradients: bg,
-                    hessians: bh,
-                });
-            }
-            evaluate_every_row_into(kern, &mut nll, &mut gradients, &mut hessians)?;
-        }
-        RowSet::Subsample { rows: list, .. } => {
-            // Evaluate only the sampled rows in parallel; scatter into
-            // the n-sized cache slots keyed by their full-data index.
-            let total = list.len();
-            // Pool-aware block size over the SAMPLED rows (issue #1045): same
-            // rationale as the `RowSet::All` arm — partition into a few blocks per
-            // worker, not one task per 256-row tile. Output is bit-identical; each
-            // slot is scattered by its full-data index `r.index`.
-            let block_rows = cache_build_chunk_rows(total);
-            let pair_chunks: Vec<Vec<(usize, (f64, [f64; K], [[f64; K]; K]))>> = list
-                .par_chunks(block_rows)
-                .map(|row_chunk| {
-                    let mut chunk = Vec::with_capacity(row_chunk.len());
-                    let mut block_progress = progress_ticker.as_ref().map(|ticker| {
-                        ticker.chunk(|progress, elapsed| {
-                            log::debug!(
-                                "[STAGE] row-kernel cache (subsample) progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
-                                progress.min(total),
-                                total,
-                                100.0 * progress.min(total) as f64 / total.max(1) as f64,
-                                elapsed,
-                                rayon::current_num_threads(),
-                            );
-                        })
-                    });
-                    for r in row_chunk {
-                        let out = kern.row_kernel(r.index).map(|out| (r.index, out))?;
-                        if let Some(block_progress) = block_progress.as_mut() {
-                            block_progress.advance(1);
-                        }
-                        chunk.push(out);
-                    }
-                    Ok(chunk)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            for chunk in pair_chunks {
-                for (idx, (l, g, h)) in chunk {
-                    nll[idx] = l;
-                    gradients[idx] = g;
-                    hessians[idx] = h;
-                }
-            }
-        }
+    if nll.len() != n || gradients.len() != n || hessians.len() != n {
+        return Err(format!(
+            "batched row-kernel channel lengths ({}, {}, {}) do not match n={n}",
+            nll.len(),
+            gradients.len(),
+            hessians.len(),
+        ));
     }
     Ok(RowKernelCache {
         n,
-        p,
+        p: kern.n_coefficients(),
         nll,
         gradients,
         hessians,
@@ -750,26 +506,22 @@ pub fn build_row_kernel_cache<const K: usize>(
 
 // ── Generic assembly functions ───────────────────────────────────────
 
-/// Hessian–vector product: H · v = Σ_i w_i · Jᵢᵀ Hᵢ Jᵢ v over `rows`.
+/// Hessian–vector product: H · v = Σ_i Jᵢᵀ Hᵢ Jᵢ v.
 ///
-/// Uses cached row Hessians. No dense p×p matrix is formed. Each row
-/// contributes its `RowSet` HT weight (`1.0` for `All`, `1/π_i` for
-/// `Subsample`), so the sum is an unbiased estimator of the full-data
-/// Hessian–vector product.
+/// Uses cached row Hessians. No dense p×p matrix is formed.
 pub(crate) fn row_kernel_hessian_matvec<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
-    rows: &RowSet,
     direction: &[f64],
 ) -> Array1<f64> {
     let p = cache.p;
-    let out = rows.par_reduce_fold(
+    let out = par_reduce_rows(
         cache.n,
         || vec![0.0_f64; p],
-        |mut acc, row, w| {
+        |mut acc, row| {
             // Project to K-dim primary space
             let dir_k = kern.jacobian_action(row, direction);
-            // Apply K×K row Hessian, scaled by HT weight
+            // Apply K×K row Hessian
             let h = &cache.hessians[row];
             let mut action = [0.0_f64; K];
             for a in 0..K {
@@ -777,7 +529,7 @@ pub(crate) fn row_kernel_hessian_matvec<const K: usize>(
                 for b in 0..K {
                     s += h[a][b] * dir_k[b];
                 }
-                action[a] = w * s;
+                action[a] = s;
             }
             // Pull back to coefficient space
             kern.jacobian_transpose_action(row, &action, &mut acc);
@@ -793,35 +545,20 @@ pub(crate) fn row_kernel_hessian_matvec<const K: usize>(
     Array1::from_vec(out)
 }
 
-/// Diagonal of the Hessian: diag(H) = Σ_i w_i · diag(Jᵢᵀ Hᵢ Jᵢ) over `rows`.
+/// Diagonal of the Hessian: diag(H) = Σ_i diag(Jᵢᵀ Hᵢ Jᵢ).
 ///
 /// Uses cached row Hessians and the family's sparse-aware diagonal
 /// accumulation. No dense p×p matrix is formed.
 pub(crate) fn row_kernel_hessian_diagonal<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
-    rows: &RowSet,
 ) -> Array1<f64> {
     let p = cache.p;
-    let out = rows.par_reduce_fold(
+    let out = par_reduce_rows(
         cache.n,
         || vec![0.0_f64; p],
-        |mut diag, row, w| {
-            if w == 1.0 {
-                kern.add_diagonal_quadratic(row, &cache.hessians[row], &mut diag);
-            } else {
-                // Multiply each row Hessian entry by HT weight before
-                // contributing to the diagonal — equivalent to scaling
-                // the resulting diag contributions by `w`.
-                let h = &cache.hessians[row];
-                let mut scaled = [[0.0_f64; K]; K];
-                for a in 0..K {
-                    for b in 0..K {
-                        scaled[a][b] = w * h[a][b];
-                    }
-                }
-                kern.add_diagonal_quadratic(row, &scaled, &mut diag);
-            }
+        |mut diag, row| {
+            kern.add_diagonal_quadratic(row, &cache.hessians[row], &mut diag);
             diag
         },
         |mut a, b| {
@@ -834,7 +571,7 @@ pub(crate) fn row_kernel_hessian_diagonal<const K: usize>(
     Array1::from_vec(out)
 }
 
-/// Gradient assembly: g = Σ_i w_i · Jᵢᵀ gᵢ over `rows`.
+/// Gradient assembly: g = Σ_i Jᵢᵀ gᵢ.
 ///
 /// Uses cached row gradients and the family's sparse-aware adjoint.
 /// The returned gradient is the negative log-likelihood gradient
@@ -842,23 +579,13 @@ pub(crate) fn row_kernel_hessian_diagonal<const K: usize>(
 pub fn row_kernel_gradient<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
-    rows: &RowSet,
 ) -> Array1<f64> {
     let p = cache.p;
-    let out = rows.par_reduce_fold(
+    let out = par_reduce_rows(
         cache.n,
         || vec![0.0_f64; p],
-        |mut acc, row, w| {
-            if w == 1.0 {
-                kern.jacobian_transpose_action(row, &cache.gradients[row], &mut acc);
-            } else {
-                let g = &cache.gradients[row];
-                let mut scaled = [0.0_f64; K];
-                for a in 0..K {
-                    scaled[a] = w * g[a];
-                }
-                kern.jacobian_transpose_action(row, &scaled, &mut acc);
-            }
+        |mut acc, row| {
+            kern.jacobian_transpose_action(row, &cache.gradients[row], &mut acc);
             acc
         },
         |mut a, b| {
@@ -874,7 +601,7 @@ pub fn row_kernel_gradient<const K: usize>(
 /// The absolute summands behind [`row_kernel_gradient`], and the depth of the
 /// reduction that sums them (#2976).
 ///
-/// `absolute_sums[j]` is `Σ_i Σ_a |(Jᵢᵀ e_a)_j · w_i g_{i,a}|`: every product the
+/// `absolute_sums[j]` is `Σ_i Σ_a |(Jᵢᵀ e_a)_j · g_{i,a}|`: every product the
 /// adjoint action adds into coordinate `j`, in absolute value, so cancellation
 /// inside a row does not hide its rounding. The gradient's reduction folds each
 /// `ARROW_ROW_CHUNK` tile sequentially, adding up to `K` products per row into a
@@ -883,52 +610,43 @@ pub fn row_kernel_gradient<const K: usize>(
 pub fn row_kernel_gradient_accumulation<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
-    rows: &RowSet,
 ) -> GradientAccumulation {
     let p = cache.p;
-    let (absolute_sums, _scratch, row_count) = rows.par_reduce_fold(
+    let (absolute_sums, _scratch) = par_reduce_rows(
         cache.n,
-        || (vec![0.0_f64; p], vec![0.0_f64; p], 0_usize),
-        |(mut acc, mut product, count), row, w| {
+        || (vec![0.0_f64; p], vec![0.0_f64; p]),
+        |(mut acc, mut product), row| {
             let g = &cache.gradients[row];
             for a in 0..K {
                 let mut axis = [0.0_f64; K];
-                axis[a] = w * g[a];
+                axis[a] = g[a];
                 product.iter_mut().for_each(|value| *value = 0.0);
                 kern.jacobian_transpose_action(row, &axis, &mut product);
                 for (total, value) in acc.iter_mut().zip(&product) {
                     *total += value.abs();
                 }
             }
-            (acc, product, count + 1)
+            (acc, product)
         },
-        |(mut a, scratch, a_count), (b, _, b_count)| {
+        |(mut a, scratch), (b, _)| {
             for (total, value) in a.iter_mut().zip(&b) {
                 *total += value;
             }
-            (a, scratch, a_count + b_count)
+            (a, scratch)
         },
     );
-    let tile = row_count.min(gam_problem::outer_subsample::ARROW_ROW_CHUNK);
     GradientAccumulation {
-        accumulation_depth: K * tile
-            + gam_problem::outer_subsample::arrow_row_chunk_count(row_count),
+        accumulation_depth: K * cache.n.min(ARROW_ROW_CHUNK) + arrow_row_chunk_count(cache.n),
         absolute_sums: Array1::from_vec(absolute_sums),
     }
 }
 
-/// Log-likelihood from cached row kernels: ℓ = -Σ_i w_i · nll_i over `rows`.
-pub fn row_kernel_log_likelihood<const K: usize>(cache: &RowKernelCache<K>, rows: &RowSet) -> f64 {
-    let total = rows.par_reduce_fold(
-        cache.n,
-        || 0.0_f64,
-        |acc, row, w| acc + w * cache.nll[row],
-        |a, b| a + b,
-    );
-    -total
+/// Log-likelihood from cached row kernels: ℓ = -Σ_i nll_i.
+pub fn row_kernel_log_likelihood<const K: usize>(cache: &RowKernelCache<K>) -> f64 {
+    -par_reduce_rows(cache.n, || 0.0_f64, |acc, row| acc + cache.nll[row], |a, b| a + b)
 }
 
-/// Dense Hessian assembly: H = Σ_i w_i · Jᵢᵀ Hᵢ Jᵢ over `rows`.
+/// Dense Hessian assembly: H = Σ_i Jᵢᵀ Hᵢ Jᵢ.
 ///
 /// Uses cached row Hessians and the family's sparse-aware pullback.
 /// Only needed for inference paths (ALO, posterior covariance) that
@@ -936,98 +654,61 @@ pub fn row_kernel_log_likelihood<const K: usize>(cache: &RowKernelCache<K>, rows
 pub fn row_kernel_hessian_dense<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     cache: &RowKernelCache<K>,
-    rows: &RowSet,
 ) -> Result<Array2<f64>, String> {
-    if let Some(dense) = kern.hessian_dense_override(rows, &cache.hessians) {
-        return dense;
-    }
-    Ok(row_kernel_hessian_dense_generic(
-        kern,
-        rows,
-        &cache.hessians,
-    ))
+    kern.hessian_dense_override(&cache.hessians)
+        .unwrap_or_else(|| Ok(row_kernel_hessian_dense_generic(kern, &cache.hessians)))
 }
 
-/// Generic per-row dense joint-Hessian pullback `H = Σ_i w_i · Jᵢᵀ Hᵢ Jᵢ`.
-/// This is the default body of [`RowKernel::hessian_dense_override`] and the
-/// dispatcher fall-through; a kernel with a BLAS-3 fast path overrides the hook
-/// and may still call this for row-sets it does not accelerate.
+/// Generic per-row dense joint-Hessian pullback `H = Σ_i Jᵢᵀ Hᵢ Jᵢ`: the default body
+/// of [`RowKernel::hessian_dense_override`], and what runs where a kernel declines it.
 pub(crate) fn row_kernel_hessian_dense_generic<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     row_hessians: &[[[f64; K]; K]],
 ) -> Array2<f64> {
     let p = kern.n_coefficients();
     let n = row_hessians.len();
-    rows.par_reduce_fold(
+    par_reduce_rows(
         n,
         || Array2::<f64>::zeros((p, p)),
-        |mut acc, row, w| {
-            if w == 1.0 {
-                kern.add_pullback_hessian(row, &row_hessians[row], &mut acc);
-            } else {
-                let h = &row_hessians[row];
-                let mut scaled = [[0.0_f64; K]; K];
-                for a in 0..K {
-                    for b in 0..K {
-                        scaled[a][b] = w * h[a][b];
-                    }
-                }
-                kern.add_pullback_hessian(row, &scaled, &mut acc);
-            }
+        |mut acc, row| {
+            kern.add_pullback_hessian(row, &row_hessians[row], &mut acc);
             acc
         },
         |a, b| a + b,
     )
 }
 
-/// First directional derivative of the Hessian: ∂H/∂β[d_beta] over `rows`.
+/// First directional derivative of the Hessian: ∂H/∂β[d_beta].
 ///
 /// For each row, computes the third-order contracted derivative in
 /// primary space, then pulls back to coefficient space. Returns a
-/// dense p×p matrix consumed by the REML outer gradient. Per-row
-/// contributions are HT-weighted.
+/// dense p×p matrix consumed by the REML outer gradient.
 pub fn row_kernel_directional_derivative<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     d_beta: &[f64],
 ) -> Result<Array2<f64>, String> {
-    if let Some(result) = kern.directional_derivative_dense_override(rows, d_beta) {
-        return result;
-    }
-    row_kernel_directional_derivative_generic(kern, rows, d_beta)
+    kern.directional_derivative_dense_override(d_beta)
+        .unwrap_or_else(|| row_kernel_directional_derivative_generic(kern, d_beta))
 }
 
 /// Generic per-row first directional derivative of the Hessian ∂H/∂β[d_beta].
-/// Default body of [`RowKernel::directional_derivative_dense_override`] and the
-/// dispatcher fall-through; a kernel with a BLAS-3 fast path overrides the hook
-/// and may still call this for row-sets it does not accelerate.
+/// Default body of [`RowKernel::directional_derivative_dense_override`], and what runs
+/// where a kernel declines it.
 pub(crate) fn row_kernel_directional_derivative_generic<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     d_beta: &[f64],
 ) -> Result<Array2<f64>, String> {
     let n = kern.n_rows();
     let p = kern.n_coefficients();
     // First directional derivative consumes only the third-derivative cache.
     kern.warm_up_directional_caches(EvalMode::ValueAndGradient)?;
-    rows.par_try_reduce_fold(
+    par_try_reduce_rows(
         n,
         || Array2::<f64>::zeros((p, p)),
-        |mut acc, row, w| -> Result<_, String> {
+        |mut acc, row| -> Result<_, String> {
             let dir_k = kern.jacobian_action(row, d_beta);
             let third = kern.row_third_contracted(row, &dir_k)?;
-            if w == 1.0 {
-                kern.add_pullback_hessian(row, &third, &mut acc);
-            } else {
-                let mut scaled = [[0.0_f64; K]; K];
-                for a in 0..K {
-                    for b in 0..K {
-                        scaled[a][b] = w * third[a][b];
-                    }
-                }
-                kern.add_pullback_hessian(row, &scaled, &mut acc);
-            }
+            kern.add_pullback_hessian(row, &third, &mut acc);
             Ok(acc)
         },
         |a, b| Ok(a + b),
@@ -1038,48 +719,36 @@ pub(crate) fn row_kernel_directional_derivative_generic<const K: usize>(
 /// every canonical axis `e_a`, return the `p` dense matrices
 /// `{Hdot[e_a]}_{a=0..p}`.
 ///
-/// Dispatches to [`RowKernel::directional_derivative_all_axes_dense_override`]
-/// when the kernel provides a BLAS-3 fast path on this row-set; otherwise falls
-/// back to `p` independent [`row_kernel_directional_derivative`] sweeps, one per
-/// unit axis `e_a` — bit-for-bit the generic per-axis path the inner-Newton
-/// Jeffreys term consumed before the batched hook existed. The fall-back runs
-/// the axis sweep on the Rayon pool (each axis is an independent full-data pure
-/// evaluation) so it is no slower than the prior per-axis parallel loop; the
-/// nested-BLAS guard pins each axis's GEMMs to `Par::Seq`.
+/// The kernel's own [`RowKernel::directional_derivative_all_axes_dense_override`], or,
+/// where it declines, one [`row_kernel_directional_derivative`] per unit axis on the
+/// Rayon pool.
 pub fn row_kernel_directional_derivative_all_axes<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized + Sync),
-    rows: &RowSet,
 ) -> Result<Vec<Array2<f64>>, String> {
     let p = kern.n_coefficients();
-    if let Some(result) = kern.directional_derivative_all_axes_dense_override(rows, p) {
+    if let Some(result) = kern.directional_derivative_all_axes_dense_override(p) {
         return result;
     }
-    // Generic fall-back: each axis `e_a` is one independent full-data
-    // first-directional sweep. Fan the `p` axes across the pool with the
-    // nested-BLAS guard so any inner GEMM stays `Par::Seq` (mirrors the prior
-    // Jeffreys per-axis parallel sweep). Index-ordered collection keeps the
-    // output bit-identical to a serial axis loop.
+    // Each axis is one independent sweep over the rows. The nested-BLAS guard keeps
+    // its products sequential, and the ordered collection keeps the output that of a
+    // serial axis loop.
     (0..p)
         .into_par_iter()
         .map(|a| {
             let mut axis = vec![0.0_f64; p];
             axis[a] = 1.0;
-            gam_problem::with_nested_parallel(|| {
-                row_kernel_directional_derivative(kern, rows, &axis)
-            })
+            gam_problem::with_nested_parallel(|| row_kernel_directional_derivative(kern, &axis))
         })
         .collect::<Result<Vec<_>, _>>()
 }
 
-/// Second directional derivative of the Hessian: ∂²H/∂β²[d_u, d_v] over `rows`.
+/// Second directional derivative of the Hessian: ∂²H/∂β²[d_u, d_v].
 ///
 /// For each row, computes the fourth-order contracted derivative in
 /// primary space, then pulls back to coefficient space. Returns a
-/// dense p×p matrix consumed by the REML outer Hessian. Per-row
-/// contributions are HT-weighted.
+/// dense p×p matrix consumed by the REML outer Hessian.
 pub fn row_kernel_second_directional_derivative<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     d_beta_u: &[f64],
     d_beta_v: &[f64],
 ) -> Result<Array2<f64>, String> {
@@ -1088,24 +757,14 @@ pub fn row_kernel_second_directional_derivative<const K: usize>(
     // Second directional derivative consumes the fourth-derivative cache (and
     // its third-derivative prerequisite): full outer-Hessian priming.
     kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    rows.par_try_reduce_fold(
+    par_try_reduce_rows(
         n,
         || Array2::<f64>::zeros((p, p)),
-        |mut acc, row, w| -> Result<_, String> {
+        |mut acc, row| -> Result<_, String> {
             let dir_u = kern.jacobian_action(row, d_beta_u);
             let dir_v = kern.jacobian_action(row, d_beta_v);
             let fourth = kern.row_fourth_contracted(row, &dir_u, &dir_v)?;
-            if w == 1.0 {
-                kern.add_pullback_hessian(row, &fourth, &mut acc);
-            } else {
-                let mut scaled = [[0.0_f64; K]; K];
-                for a in 0..K {
-                    for b in 0..K {
-                        scaled[a][b] = w * fourth[a][b];
-                    }
-                }
-                kern.add_pullback_hessian(row, &scaled, &mut acc);
-            }
+            kern.add_pullback_hessian(row, &fourth, &mut acc);
             Ok(acc)
         },
         |a, b| Ok(a + b),
@@ -1116,74 +775,30 @@ pub fn row_kernel_second_directional_derivative<const K: usize>(
 /// second direction sweeping every canonical axis `e_a`, return the `p` dense
 /// matrices `{H²dot[d_beta_u, e_a]}_{a=0..p}`.
 ///
-/// Dispatches to [`RowKernel::second_directional_derivative_all_axes_dense_override`]
-/// when the kernel provides a BLAS-3 fast path on this row-set; otherwise falls
-/// back to `p` independent [`row_kernel_second_directional_derivative`] sweeps,
-/// one per unit axis `e_a` — bit-for-bit the generic per-axis path the Jeffreys
-/// `H_Φ` drift consumed before the batched hook existed. The fall-back runs the
-/// axis sweep on the Rayon pool (each axis is an independent full-data pure
-/// evaluation) so it is no slower than the prior per-axis parallel loop; the
-/// nested-BLAS guard pins each axis's GEMMs to `Par::Seq`.
+/// The kernel's own [`RowKernel::second_directional_derivative_all_axes_dense_override`],
+/// or, where it declines, one [`row_kernel_second_directional_derivative`] per unit axis
+/// on the Rayon pool.
 pub fn row_kernel_second_directional_derivative_all_axes<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized + Sync),
-    rows: &RowSet,
     d_beta_u: &[f64],
 ) -> Result<Vec<Array2<f64>>, String> {
-    if let Some(result) = kern.second_directional_derivative_all_axes_dense_override(rows, d_beta_u)
-    {
+    if let Some(result) = kern.second_directional_derivative_all_axes_dense_override(d_beta_u) {
         return result;
     }
     let p = kern.n_coefficients();
-    // Generic fall-back: each axis `e_a` is one independent full-data
-    // second-directional sweep. Fan the `p` axes across the pool with the
-    // nested-BLAS guard so any inner GEMM stays `Par::Seq` (mirrors the prior
-    // Jeffreys per-axis parallel sweep). Index-ordered collection keeps the
-    // output bit-identical to a serial axis loop.
+    // Each axis is one independent sweep over the rows. The nested-BLAS guard keeps
+    // its products sequential, and the ordered collection keeps the output that of a
+    // serial axis loop.
     (0..p)
         .into_par_iter()
         .map(|a| {
             let mut axis = vec![0.0_f64; p];
             axis[a] = 1.0;
             gam_problem::with_nested_parallel(|| {
-                row_kernel_second_directional_derivative(kern, rows, d_beta_u, &axis)
+                row_kernel_second_directional_derivative(kern, d_beta_u, &axis)
             })
         })
         .collect::<Result<Vec<_>, _>>()
-}
-
-/// `J·F` for walk positions `[start, end)` of `rows`, one output row per
-/// position. Under `RowSet::All` a position is its row, so this is exactly
-/// [`RowKernel::jacobian_action_matrix_rows`]; under a subsample each run of
-/// consecutive stored rows is one row-range block, so a kernel's structured
-/// GEMM path still serves the gathered rows.
-fn row_set_jacobian_tile<const P: usize, R: RowKernel<P> + ?Sized>(
-    kern: &R,
-    rows: &RowSet,
-    factor: ArrayView2<'_, f64>,
-    start: usize,
-    end: usize,
-) -> Array2<f64> {
-    let RowSet::Subsample { rows: stored, .. } = rows else {
-        return kern.jacobian_action_matrix_rows(factor, start, end);
-    };
-    let positions = &stored[start..end];
-    let mut tile = Array2::<f64>::zeros((positions.len(), P * factor.ncols()));
-    let mut run_start = 0;
-    while run_start < positions.len() {
-        let mut run_end = run_start + 1;
-        while run_end < positions.len() && positions[run_end].index == positions[run_end - 1].index + 1 {
-            run_end += 1;
-        }
-        let first = positions[run_start].index;
-        let block = kern.jacobian_action_matrix_rows(factor, first, first + run_end - run_start);
-        if block.dim() != (run_end - run_start, tile.ncols()) {
-            // Surface the kernel's wrong shape through the caller's tile check.
-            return block;
-        }
-        tile.slice_mut(s![run_start..run_end, ..]).assign(&block);
-        run_start = run_end;
-    }
-    tile
 }
 
 /// The lines of a row-major tile of `J·F`, one for each row and primary.
@@ -1192,15 +807,14 @@ fn tile_lines(values: &[f64], columns: usize) -> ArrayView2<'_, f64> {
         .expect("a tile holds whole lines")
 }
 
-/// `Lᵀ·B·R` for `B = Σ_r w_r·J_rᵀ·T_r·J_r` over `rows`, where `matrix(r, steps)` is the symmetric
+/// `Lᵀ·B·R` for `B = Σ_r J_rᵀ·T_r·J_r`, where `matrix(r, steps)` is the symmetric
 /// `T_r` at the steps `steps[d] = J_r·directions[d]`. Without `left`, `L` is `R`.
 ///
-/// A chunk of rows stacks its `J_r L` and its `w_r·T_r·J_r R`, a line for each row and primary, and
+/// A chunk of rows stacks its `J_r L` and its `T_r·J_r R`, a line for each row and primary, and
 /// adds one matrix product. The chunks run in parallel and are added over a fixed tree, so the
 /// result does not depend on the thread count, and no product with the whole design is held.
 fn row_kernel_projected_product<const K: usize, const D: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     left: Option<ArrayView2<'_, f64>>,
     right: ArrayView2<'_, f64>,
     directions: [&[f64]; D],
@@ -1214,35 +828,33 @@ fn row_kernel_projected_product<const K: usize, const D: usize>(
     let directions = directions.map(|direction| {
         ArrayView2::from_shape((direction.len(), 1), direction).expect("a direction is one column")
     });
-    let walk = rows.walk_len(kern.n_rows());
+    let n = kern.n_rows();
     let product = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-        arrow_row_chunk_count(walk),
+        arrow_row_chunk_count(n),
         ARROW_ROW_CHUNK,
         |chunks| {
             gam_problem::with_nested_parallel(|| -> Result<Array2<f64>, String> {
                 let mut sum = Array2::<f64>::zeros((height, width));
                 for chunk in chunks {
                     let start = chunk * ARROW_ROW_CHUNK;
-                    let end = (start + ARROW_ROW_CHUNK).min(walk);
-                    let tile = |factor| row_set_jacobian_tile(kern, rows, factor, start, end);
+                    let end = (start + ARROW_ROW_CHUNK).min(n);
+                    let tile = |factor| kern.jacobian_action_matrix_rows(factor, start, end);
                     let right_tile = tile(right);
                     let images = right_tile.as_slice().expect("a J·F tile is row-major");
                     let step_tiles = directions.map(tile);
-                    let mut weighted = vec![0.0_f64; images.len()];
+                    let mut applied = vec![0.0_f64; images.len()];
                     let row_lines = images.chunks_exact(K * width);
-                    for (local, (image, weighted)) in
-                        row_lines.zip(weighted.chunks_exact_mut(K * width)).enumerate()
+                    for (local, (image, applied)) in
+                        row_lines.zip(applied.chunks_exact_mut(K * width)).enumerate()
                     {
-                        let (row, w) = rows.row_at(start + local);
                         let steps = std::array::from_fn(|d| {
                             std::array::from_fn(|primary| step_tiles[d][[local, primary]])
                         });
-                        let row_matrix = matrix(row, &steps)?;
-                        for (entries, target) in row_matrix.iter().zip(weighted.chunks_exact_mut(width)) {
+                        let row_matrix = matrix(start + local, &steps)?;
+                        for (entries, target) in row_matrix.iter().zip(applied.chunks_exact_mut(width)) {
                             for (entry, line) in entries.iter().zip(image.chunks_exact(width)) {
-                                let scale = w * entry;
                                 for (value, x) in target.iter_mut().zip(line) {
-                                    *value += scale * x;
+                                    *value += entry * x;
                                 }
                             }
                         }
@@ -1253,7 +865,7 @@ fn row_kernel_projected_product<const K: usize, const D: usize>(
                         .map_or(images, |tile| tile.as_slice().expect("a J·F tile is row-major"));
                     sum += &gam_linalg::faer_ndarray::fast_atb(
                         &tile_lines(left_images, height),
-                        &tile_lines(&weighted, width),
+                        &tile_lines(&applied, width),
                     );
                 }
                 Ok(sum)
@@ -1293,9 +905,7 @@ pub(crate) enum AllAxesPullbackError {
 /// axis: `Hdot[e_a] = Σ_i J_iᵀ T_i[J_i e_a] J_i` for every canonical axis `e_a`,
 /// with `J_i` the row's Jacobian from [`RowKernel::jacobian_action_matrix_rows`].
 /// Higher information derivatives first contract their fixed directions into
-/// `tensors`, so every order shares this one assembly. `tensors` holds one
-/// tensor per walk position of `rows`, each pulled back at that position's row
-/// and scaled by its Horvitz–Thompson weight, so every `RowSet` is handled. The
+/// `tensors`, one tensor per row, so every order shares this one assembly. The
 /// result is bit-identical at every thread count.
 ///
 /// Two contracts, which the assembly does not check:
@@ -1308,7 +918,6 @@ pub(crate) enum AllAxesPullbackError {
 ///   caller adds the terms carrying the primaries' own second derivatives.
 pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P> + ?Sized>(
     kern: &R,
-    rows: &RowSet,
     tensors: &[[[[f64; P]; P]; P]],
 ) -> Result<Vec<Array2<f64>>, AllAxesPullbackError> {
     use faer::Accum;
@@ -1324,7 +933,7 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
     const ALL_AXES_PULLBACK_ACCUMULATOR_BYTES: usize = 256 << 20;
 
     let p = kern.n_coefficients();
-    let n = rows.walk_len(gam_math::jet_tower::RowProgram::n_rows(kern));
+    let n = gam_math::jet_tower::RowProgram::n_rows(kern);
     if tensors.len() != n {
         return Err(AllAxesPullbackError::TensorRowCount {
             tensors: tensors.len(),
@@ -1341,9 +950,7 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
     // and one GEMM per row tile adds Σ_{i,γ} W_iγ[(a,j)] J_i[γ,k]: 4·n·p³ flops
     // against 20·n·p³ for ten weighted Grams per axis. Each tile's Jacobian rows
     // are built in place from the designs, so J is never materialized and the
-    // data a GEMM reads stays in cache; the former assembly streamed two n×p
-    // blocks from memory per Gram, 20·p times per call, which left it
-    // bandwidth-bound on a full node (gnomon#2337).
+    // data a GEMM reads stays in cache.
     //
     // Tiles fold in index order inside a group, and groups sum in group order.
     // The group count depends only on the problem shape, never on the pool
@@ -1367,7 +974,7 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
             for tile_index in group * n_tiles / n_groups..(group + 1) * n_tiles / n_groups {
                 let start = tile_index * tile;
                 let end = (start + tile).min(n);
-                let jacobian = row_set_jacobian_tile(kern, rows, identity.view(), start, end);
+                let jacobian = kern.jacobian_action_matrix_rows(identity.view(), start, end);
                 if jacobian.dim() != (end - start, P * p) {
                     return Err(AllAxesPullbackError::TileShape {
                         got: jacobian.dim(),
@@ -1391,7 +998,6 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
                 for local in 0..end - start {
                     let row = &jacobian_flat[local * P * p..][..P * p];
                     let tensor = &tensors[start + local];
-                    let weight = rows.row_at(start + local).1;
                     let primary_rows: [&[f64]; P] =
                         std::array::from_fn(|primary| &row[primary * p..][..p]);
                     for beta in 0..P {
@@ -1402,7 +1008,7 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
                                 for alpha in 0..P {
                                     sum += tensor[alpha][beta][gamma] * primary_rows[alpha][a];
                                 }
-                                *value = weight * sum;
+                                *value = sum;
                             }
                         }
                     }
@@ -1475,10 +1081,8 @@ pub(crate) fn all_axes_symmetric_tensor_pullback<const P: usize, R: RowKernel<P>
 /// where assembling the same matrix from `H''[e_c, e_d]` costs `p(p+1)/2` full-data
 /// passes with a pullback on every row of each. The result is linear in `W`, and
 /// `W` is never factorized, so signed (and non-symmetric) weights are exact.
-/// Per-row contributions are HT-weighted.
 pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     weight: &Array2<f64>,
 ) -> Result<Array2<f64>, String> {
     let n = kern.n_rows();
@@ -1491,10 +1095,10 @@ pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
     }
     // The contraction reads the fourth-derivative cache: full outer-Hessian priming.
     kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    rows.par_try_reduce_fold(
+    par_try_reduce_rows(
         n,
         || Array2::<f64>::zeros((p, p)),
-        |mut acc, row, w| -> Result<_, String> {
+        |mut acc, row| -> Result<_, String> {
             // The row Jacobian `J_i` (K × p), one transpose action per primary.
             let mut jacobian = vec![0.0_f64; K * p];
             let mut unit = [0.0_f64; K];
@@ -1506,7 +1110,7 @@ pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
             let jacobian = Array2::from_shape_vec((K, p), jacobian)
                 .map_err(|error| format!("row_kernel_contracted_trace_hessian: {error}"))?;
             let row_weight = jacobian.dot(weight).dot(&jacobian.t());
-            let row_weight = std::array::from_fn(|a| std::array::from_fn(|b| w * row_weight[[a, b]]));
+            let row_weight = std::array::from_fn(|a| std::array::from_fn(|b| row_weight[[a, b]]));
             let contracted = row_fourth_trace(kern, row, &row_weight)?;
             kern.add_pullback_hessian(row, &contracted, &mut acc);
             Ok(acc)
@@ -1515,27 +1119,24 @@ pub(crate) fn row_kernel_contracted_trace_hessian<const K: usize>(
     )
 }
 
-/// `w_r·(J_r F)(J_r F)ᵀ` for the walk positions `[start, end)` of `rows`.
+/// `(J_r F)(J_r F)ᵀ` for the rows `[start, end)`.
 fn row_chunk_grams<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     factor: ArrayView2<'_, f64>,
     start: usize,
     end: usize,
 ) -> Vec<[[f64; K]; K]> {
     let rank = factor.ncols();
-    let tile = row_set_jacobian_tile(kern, rows, factor, start, end);
+    let tile = kern.jacobian_action_matrix_rows(factor, start, end);
     (0..end - start)
         .map(|local| {
             let image = tile.row(local);
             let image = image.to_slice().expect("a J·F tile is row-major");
             let axes: [&[f64]; K] = std::array::from_fn(|a| &image[a * rank..][..rank]);
-            let weight = rows.row_at(start + local).1;
             let mut gram = [[0.0_f64; K]; K];
             for a in 0..K {
                 for b in 0..=a {
-                    let sum: f64 = axes[a].iter().zip(axes[b]).map(|(x, y)| x * y).sum();
-                    gram[a][b] = weight * sum;
+                    gram[a][b] = axes[a].iter().zip(axes[b]).map(|(x, y)| x * y).sum();
                     gram[b][a] = gram[a][b];
                 }
             }
@@ -1544,25 +1145,24 @@ fn row_chunk_grams<const K: usize>(
         .collect()
 }
 
-/// `Σ_r w_r·J_rᵀ T3_r[(J_r F)(J_r F)ᵀ]`, as one column. The third derivative is symmetric, so
+/// `Σ_r J_rᵀ T3_r[(J_r F)(J_r F)ᵀ]`, as one column. The third derivative is symmetric, so
 /// `tr(Fᵀ·D_β H[d]·F)` is the product of this vector with `d`: one pass over the rows answers every
 /// direction. The rows are summed by chunk in index order.
 fn row_kernel_third_trace_gradient<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     factor: ArrayView2<'_, f64>,
 ) -> Result<Array2<f64>, String> {
     let p = kern.n_coefficients();
-    let walk = rows.walk_len(kern.n_rows());
-    let partials = (0..arrow_row_chunk_count(walk))
+    let n = kern.n_rows();
+    let partials = (0..arrow_row_chunk_count(n))
         .into_par_iter()
         .map(|chunk| {
             let start = chunk * ARROW_ROW_CHUNK;
-            let end = (start + ARROW_ROW_CHUNK).min(walk);
+            let end = (start + ARROW_ROW_CHUNK).min(n);
             gam_problem::with_nested_parallel(|| -> Result<_, String> {
                 let mut slope = vec![0.0_f64; p];
-                for (local, gram) in row_chunk_grams(kern, rows, factor, start, end).iter().enumerate() {
-                    let row = rows.row_at(start + local).0;
+                for (local, gram) in row_chunk_grams(kern, factor, start, end).iter().enumerate() {
+                    let row = start + local;
                     kern.jacobian_transpose_action(row, &row_third_trace(kern, row, gram)?, &mut slope);
                 }
                 Ok(slope)
@@ -1634,14 +1234,13 @@ fn row_fourth_trace<const K: usize>(
 /// `tr(Fᵀ·(D_β H[uᵢ] + D²_β H[d_a, d_b])·F)` for each `i`, with `uᵢ` the `i`-th column of
 /// `second_modes`, `(a, b) = pairs[i]` and `d_a` the `a`-th column of `directions`.
 ///
-/// With `G_r = (J_r F)(J_r F)ᵀ` this is `Σ_r w_r·(T3_r[G_r]·J_r uᵢ + J_r d_a · T4_r[G_r] · J_r d_b)`.
+/// With `G_r = (J_r F)(J_r F)ᵀ` this is `Σ_r (T3_r[G_r]·J_r uᵢ + J_r d_a · T4_r[G_r] · J_r d_b)`.
 /// No contraction with `G_r` depends on the pair. One pass over the rows therefore leaves the
-/// coefficient vector `Σ_r w_r·J_rᵀ T3_r[G_r]` and one matrix over the directions, and every pair
+/// coefficient vector `Σ_r J_rᵀ T3_r[G_r]` and one matrix over the directions, and every pair
 /// is read off those two; an operator for each pair takes a pass over the rows for each of them.
 /// The rows are summed by chunk in index order, so the result does not depend on the thread count.
 pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-    rows: &RowSet,
     factor: &Array2<f64>,
     second_modes: &Array2<f64>,
     directions: &Array2<f64>,
@@ -1667,19 +1266,19 @@ pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
         ));
     }
     kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    let walk = rows.walk_len(kern.n_rows());
-    let partials = (0..arrow_row_chunk_count(walk))
+    let n = kern.n_rows();
+    let partials = (0..arrow_row_chunk_count(n))
         .into_par_iter()
         .map(|chunk| {
             let start = chunk * ARROW_ROW_CHUNK;
-            let end = (start + ARROW_ROW_CHUNK).min(walk);
+            let end = (start + ARROW_ROW_CHUNK).min(n);
             gam_problem::with_nested_parallel(|| -> Result<_, String> {
-                let grams = row_chunk_grams(kern, rows, factor.view(), start, end);
-                let moved = row_set_jacobian_tile(kern, rows, directions.view(), start, end);
+                let grams = row_chunk_grams(kern, factor.view(), start, end);
+                let moved = kern.jacobian_action_matrix_rows(directions.view(), start, end);
                 let mut slope = vec![0.0_f64; p];
                 let mut curvature = Array2::<f64>::zeros((width, width));
                 for (local, gram) in grams.iter().enumerate() {
-                    let row = rows.row_at(start + local).0;
+                    let row = start + local;
                     let third = row_third_trace(kern, row, gram)?;
                     kern.jacobian_transpose_action(row, &third, &mut slope);
                     let fourth = row_fourth_trace(kern, row, gram)?;
@@ -1740,14 +1339,12 @@ pub(crate) trait RowKernelFifth<const K: usize>: RowKernel<K> {
 /// once through [`RowKernelFifth::row_fifth_contracted_all_axes`]; every axis then
 /// contracts that tensor with the row Jacobian's column `J_i e_a` and pulls the
 /// K×K result back, so the row program runs once per row, not once per axis.
-/// Per-row contributions are HT-weighted.
 ///
 /// The rows are walked in order, one chunk at a time, and every axis adds a chunk
 /// into its own output matrix. So the memory is the `p³` output and one chunk of
 /// row data, whatever the row count, and the sum does not depend on the worker count.
 pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
     kern: &(impl RowKernelFifth<K> + ?Sized + Sync),
-    rows: &RowSet,
     d_beta_u: &[f64],
     d_beta_v: &[f64],
 ) -> Result<Vec<Array2<f64>>, String> {
@@ -1762,13 +1359,11 @@ pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
         ));
     }
     kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    let walk = rows.walk_len(n);
     let mut axes = vec![Array2::<f64>::zeros((p, p)); p];
-    for start in (0..walk).step_by(ARROW_ROW_CHUNK) {
-        let chunk = (start..(start + ARROW_ROW_CHUNK).min(walk))
+    for start in (0..n).step_by(ARROW_ROW_CHUNK) {
+        let chunk = (start..(start + ARROW_ROW_CHUNK).min(n))
             .into_par_iter()
-            .map(|position| {
-                let (row, w) = rows.row_at(position);
+            .map(|row| {
                 let dir_u = kern.jacobian_action(row, d_beta_u);
                 let dir_v = kern.jacobian_action(row, d_beta_v);
                 let fifth = kern.row_fifth_contracted_all_axes(row, &dir_u, &dir_v)?;
@@ -1780,15 +1375,15 @@ pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
                     kern.jacobian_transpose_action(row, &unit, jacobian_row);
                     unit[primary] = 0.0;
                 }
-                Ok((row, w, fifth, jacobian))
+                Ok((row, fifth, jacobian))
             })
             .collect::<Result<Vec<_>, String>>()?;
         axes.par_iter_mut().enumerate().for_each(|(axis, target)| {
-            for (row, w, fifth, jacobian) in &chunk {
+            for (row, fifth, jacobian) in &chunk {
                 let mut contracted = [[0.0_f64; K]; K];
                 let mut reached = false;
                 for (primary, slab) in fifth.iter().enumerate() {
-                    let weight = w * jacobian[primary * p + axis];
+                    let weight = jacobian[primary * p + axis];
                     if weight == 0.0 {
                         continue;
                     }
@@ -1812,7 +1407,6 @@ struct RowKernelDirectionalDerivativeOperator<const K: usize, T: RowKernel<K>> {
     kern: Arc<T>,
     direction: Vec<f64>,
     p: usize,
-    rows: RowSet,
 }
 
 impl<const K: usize, T: RowKernel<K>> HyperOperator
@@ -1826,10 +1420,10 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         let direction = v
             .as_slice()
             .expect("row-kernel directional derivative operator requires contiguous input");
-        let out = self.rows.par_reduce_fold(
+        let out = par_reduce_rows(
             self.kern.n_rows(),
             || vec![0.0_f64; self.p],
-            |mut acc, row, w| {
+            |mut acc, row| {
                 let dir_k = self.kern.jacobian_action(row, &self.direction);
                 let vec_k = self.kern.jacobian_action(row, direction);
                 let third = self
@@ -1842,7 +1436,7 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
                     for b in 0..K {
                         sum += third[a][b] * vec_k[b];
                     }
-                    action[a] = w * sum;
+                    action[a] = sum;
                 }
                 self.kern.jacobian_transpose_action(row, &action, &mut acc);
                 acc
@@ -1862,19 +1456,15 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         self.trace_along(&self.trace_gradient(factor))
     }
 
-    /// The trace's gradient does not depend on the direction. The operators of one kernel and row
-    /// set therefore share it through the cache, and only the first of them walks the rows.
+    /// The trace's gradient does not depend on the direction. The operators of one kernel
+    /// therefore share it through the cache, and only the first of them walks the rows.
     fn trace_projected_factor_cached(
         &self,
         factor: &Array2<f64>,
         cache: &ProjectedFactorCache,
     ) -> f64 {
         let kernel = Arc::as_ptr(&self.kern) as *const () as usize;
-        let rows = match &self.rows {
-            RowSet::All => 0,
-            RowSet::Subsample { rows, .. } => Arc::as_ptr(rows) as *const () as usize,
-        };
-        let key = ProjectedFactorKey::from_factor_view(kernel ^ rows.rotate_left(32), factor.view());
+        let key = ProjectedFactorKey::from_factor_view(kernel, factor.view());
         self.trace_along(&cache.get_or_insert_with(key, || self.trace_gradient(factor)))
     }
 
@@ -1893,7 +1483,7 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
     }
 
     fn to_dense(&self) -> Array2<f64> {
-        row_kernel_directional_derivative(&*self.kern, &self.rows, &self.direction)
+        row_kernel_directional_derivative(&*self.kern, &self.direction)
             .expect("row-kernel directional derivative dense materialization should succeed")
     }
 
@@ -1911,7 +1501,6 @@ impl<const K: usize, T: RowKernel<K>> RowKernelDirectionalDerivativeOperator<K, 
     ) -> Array2<f64> {
         row_kernel_projected_product(
             &*self.kern,
-            &self.rows,
             left,
             right,
             [self.direction.as_slice()],
@@ -1921,7 +1510,7 @@ impl<const K: usize, T: RowKernel<K>> RowKernelDirectionalDerivativeOperator<K, 
     }
 
     fn trace_gradient(&self, factor: &Array2<f64>) -> Array2<f64> {
-        row_kernel_third_trace_gradient(&*self.kern, &self.rows, factor.view())
+        row_kernel_third_trace_gradient(&*self.kern, factor.view())
             .expect("row-kernel third contraction should succeed for the unit directions")
     }
 
@@ -1935,7 +1524,6 @@ struct RowKernelSecondDirectionalDerivativeOperator<const K: usize, T: RowKernel
     direction_u: Vec<f64>,
     direction_v: Vec<f64>,
     p: usize,
-    rows: RowSet,
 }
 
 impl<const K: usize, T: RowKernel<K>> HyperOperator
@@ -1949,10 +1537,10 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         let direction = v
             .as_slice()
             .expect("row-kernel second directional derivative operator requires contiguous input");
-        let out = self.rows.par_reduce_fold(
+        let out = par_reduce_rows(
             self.kern.n_rows(),
             || vec![0.0_f64; self.p],
-            |mut acc, row, w| {
+            |mut acc, row| {
                 let dir_u = self.kern.jacobian_action(row, &self.direction_u);
                 let dir_v = self.kern.jacobian_action(row, &self.direction_v);
                 let vec_k = self.kern.jacobian_action(row, direction);
@@ -1965,7 +1553,7 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
                     for b in 0..K {
                         sum += fourth[a][b] * vec_k[b];
                     }
-                    action[a] = w * sum;
+                    action[a] = sum;
                 }
                 self.kern.jacobian_transpose_action(row, &action, &mut acc);
                 acc
@@ -1980,26 +1568,26 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
         Array1::from_vec(out)
     }
 
-    /// `tr(Fᵀ·B·F) = Σ_r w_r·⟨T_r, (J_r F)(J_r F)ᵀ⟩`: one contraction of the row's fourth
+    /// `tr(Fᵀ·B·F) = Σ_r ⟨T_r, (J_r F)(J_r F)ᵀ⟩`: one contraction of the row's fourth
     /// derivative for all columns of `F`.
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
-        let (kern, rows) = (&*self.kern, &self.rows);
+        let kern = &*self.kern;
         let directions = Array2::from_shape_fn((self.p, 2), |(i, side)| {
             if side == 0 { self.direction_u[i] } else { self.direction_v[i] }
         });
-        let walk = rows.walk_len(kern.n_rows());
-        deterministic_chunked_sum(walk, |chunk| {
+        let n = kern.n_rows();
+        deterministic_chunked_sum(n, |chunk| {
             let start = chunk * ARROW_ROW_CHUNK;
-            let end = (start + ARROW_ROW_CHUNK).min(walk);
+            let end = (start + ARROW_ROW_CHUNK).min(n);
             gam_problem::with_nested_parallel(|| {
-                let grams = row_chunk_grams(kern, rows, factor.view(), start, end);
-                let moved = row_set_jacobian_tile(kern, rows, directions.view(), start, end);
+                let grams = row_chunk_grams(kern, factor.view(), start, end);
+                let moved = kern.jacobian_action_matrix_rows(directions.view(), start, end);
                 let mut sum = 0.0_f64;
                 for (local, gram) in grams.iter().enumerate() {
                     let step_u: [f64; K] = std::array::from_fn(|a| moved[[local, 2 * a]]);
                     let step_v: [f64; K] = std::array::from_fn(|a| moved[[local, 2 * a + 1]]);
                     let fourth = kern
-                        .row_fourth_contracted(rows.row_at(start + local).0, &step_u, &step_v)
+                        .row_fourth_contracted(start + local, &step_u, &step_v)
                         .expect("row-kernel fourth contraction should succeed for validated directions");
                     for (entry, weight) in fourth.as_flattened().iter().zip(gram.as_flattened()) {
                         sum += entry * weight;
@@ -2025,13 +1613,8 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
     }
 
     fn to_dense(&self) -> Array2<f64> {
-        row_kernel_second_directional_derivative(
-            &*self.kern,
-            &self.rows,
-            &self.direction_u,
-            &self.direction_v,
-        )
-        .expect("row-kernel second directional derivative dense materialization should succeed")
+        row_kernel_second_directional_derivative(&*self.kern, &self.direction_u, &self.direction_v)
+            .expect("row-kernel second directional derivative dense materialization should succeed")
     }
 
     fn is_implicit(&self) -> bool {
@@ -2048,7 +1631,6 @@ impl<const K: usize, T: RowKernel<K>> RowKernelSecondDirectionalDerivativeOperat
     ) -> Array2<f64> {
         row_kernel_projected_product(
             &*self.kern,
-            &self.rows,
             left,
             right,
             [self.direction_u.as_slice(), self.direction_v.as_slice()],
@@ -2066,53 +1648,25 @@ impl<const K: usize, T: RowKernel<K>> RowKernelSecondDirectionalDerivativeOperat
 pub struct RowKernelHessianWorkspace<const K: usize, T: RowKernel<K>> {
     kern: Arc<T>,
     cache: RowKernelCache<K>,
-    rows: RowSet,
-    /// One authoritative dense pullback for this workspace's fixed β and row
-    /// measure. Several consumers in one Newton cycle need the identical H
+    /// One authoritative dense pullback for this workspace's fixed β. Several consumers in one Newton cycle need the identical H
     /// (solve source, Jeffreys value, accepted-mode certificate); rebuilding it
     /// from the same immutable row cache is pure duplicate work.
     dense_hessian: OnceLock<Result<Array2<f64>, String>>,
 }
 
 impl<const K: usize, T: RowKernel<K>> RowKernelHessianWorkspace<K, T> {
-    /// Full-data workspace: every row contributes with HT weight `1.0`.
-    /// Equivalent to [`Self::with_rows`] with `RowSet::All`.
-    pub fn new(kern: T) -> Result<Self, String> {
-        Self::with_rows(kern, RowSet::All)
-    }
-
-    /// Build a workspace honouring the supplied [`RowSet`]. When the row
-    /// set is a `Subsample`, the row-kernel cache only evaluates the
-    /// sampled rows (the unsampled slots stay zero and are never read,
-    /// because aggregation in the assembly functions iterates the same
-    /// row set). All `joint_*_evaluation`, `hessian_*`, and
-    /// `*_directional_derivative*` paths route through that row set with
-    /// per-row Horvitz–Thompson weights, so the resulting trace and
-    /// gradient are unbiased estimators of the full-data values.
+    /// Evaluate every row at the kernel's β.
     ///
-    /// Higher-order jet caches (third/fourth contracted) are NOT primed
-    /// here. PIRLS reuses this same workspace constructor for plain
-    /// gradient/Hessian evaluations and never touches `row_third_contracted`,
-    /// so priming at construction would burn ~3 s × n / scale on every
-    /// PIRLS cycle for a cache the gradient path never reads. Outer-eval
-    /// entry points instead call `warm_up_outer_caches_for_mode` on the
-    /// workspace trait once, at top-level rayon, before the ext-coord
-    /// `par_iter`.
-    pub fn with_rows(kern: T, rows: RowSet) -> Result<Self, String> {
+    /// The caches of the contracted third and fourth derivatives are not primed here: the
+    /// inner Newton iterations build this workspace for plain gradients and Hessians and
+    /// never read them. The outer search asks for them once through
+    /// `warm_up_outer_caches_for_mode`, before its parallel pass over the coordinates.
+    pub fn new(kern: T) -> Result<Self, String> {
         let kern = Arc::new(kern);
-        let cache = build_row_kernel_cache(&*kern, &rows)?;
-        // Higher-order jet caches (third/fourth contracted) are NOT primed
-        // here. PIRLS reuses this same workspace constructor for plain
-        // gradient/Hessian evaluations and never touches `row_third_contracted`,
-        // so priming at construction would burn ~3 s × n / scale on every
-        // PIRLS cycle for a cache the gradient path never reads. Outer-eval
-        // entry points instead call `warm_up_outer_caches_for_mode` on the
-        // workspace trait once, at top-level rayon, before the ext-coord
-        // `par_iter`.
+        let cache = build_row_kernel_cache(&*kern)?;
         Ok(Self {
             kern,
             cache,
-            rows,
             dense_hessian: OnceLock::new(),
         })
     }
@@ -2139,24 +1693,20 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     }
 
     fn joint_log_likelihood_evaluation(&self) -> Result<Option<f64>, String> {
-        Ok(Some(row_kernel_log_likelihood(&self.cache, &self.rows)))
+        Ok(Some(row_kernel_log_likelihood(&self.cache)))
     }
 
     fn joint_gradient_evaluation(
         &self,
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
         Ok(Some(ExactNewtonJointGradientEvaluation {
-            log_likelihood: row_kernel_log_likelihood(&self.cache, &self.rows),
-            gradient: -row_kernel_gradient(&*self.kern, &self.cache, &self.rows),
+            log_likelihood: row_kernel_log_likelihood(&self.cache),
+            gradient: -row_kernel_gradient(&*self.kern, &self.cache),
         }))
     }
 
     fn joint_gradient_accumulation(&self) -> Result<Option<GradientAccumulation>, String> {
-        Ok(Some(row_kernel_gradient_accumulation(
-            &*self.kern,
-            &self.cache,
-            &self.rows,
-        )))
+        Ok(Some(row_kernel_gradient_accumulation(&*self.kern, &self.cache)))
     }
 
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
@@ -2169,14 +1719,12 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
         // re-stream of the row data. At large scale (n~320k, p~200) that
         // is hundreds of seconds of pure waste per outer-Hessian build.
         //
-        // The workspace is immutable and belongs to one exact β/row measure,
+        // The workspace is immutable and belongs to one β,
         // so every dense consumer must see the same matrix. Cache both success
         // and failure: a structural assembly error is equally deterministic and
         // must not trigger repeated expensive retries inside one Newton cycle.
         self.dense_hessian
-            .get_or_init(|| {
-                row_kernel_hessian_dense(&*self.kern, &self.cache, &self.rows)
-            })
+            .get_or_init(|| row_kernel_hessian_dense(&*self.kern, &self.cache))
             .clone()
             .map(Some)
     }
@@ -2187,12 +1735,7 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
 
     fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
         let sl = v.as_slice().ok_or("hessian_matvec: non-contiguous input")?;
-        Ok(Some(row_kernel_hessian_matvec(
-            &*self.kern,
-            &self.cache,
-            &self.rows,
-            sl,
-        )))
+        Ok(Some(row_kernel_hessian_matvec(&*self.kern, &self.cache, sl)))
     }
 
     fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
@@ -2211,11 +1754,7 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     }
 
     fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(row_kernel_hessian_diagonal(
-            &*self.kern,
-            &self.cache,
-            &self.rows,
-        )))
+        Ok(Some(row_kernel_hessian_diagonal(&*self.kern, &self.cache)))
     }
 
     fn directional_derivative(
@@ -2225,7 +1764,7 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
         let sl = d_beta_flat
             .as_slice()
             .ok_or("directional_derivative: non-contiguous input")?;
-        row_kernel_directional_derivative(&*self.kern, &self.rows, sl).map(Some)
+        row_kernel_directional_derivative(&*self.kern, sl).map(Some)
     }
 
     fn directional_derivative_all_axes(
@@ -2235,7 +1774,7 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
         // Dispatch through the kernel's batched hook so rigid survival/BMS can
         // build direction-independent row towers once for the entire basis
         // sweep instead of reconstructing family state per axis.
-        row_kernel_directional_derivative_all_axes(&*self.kern, &self.rows).map(Some)
+        row_kernel_directional_derivative_all_axes(&*self.kern).map(Some)
     }
 
     fn directional_derivative_operator(
@@ -2250,7 +1789,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             kern: Arc::clone(&self.kern),
             direction,
             p: self.cache.p,
-            rows: self.rows.clone(),
         })))
     }
 
@@ -2265,7 +1803,7 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
         let sv = d_beta_v
             .as_slice()
             .ok_or("second_directional_derivative: non-contiguous v")?;
-        row_kernel_second_directional_derivative(&*self.kern, &self.rows, su, sv).map(Some)
+        row_kernel_second_directional_derivative(&*self.kern, su, sv).map(Some)
     }
 
     fn second_directional_derivative_operator(
@@ -2287,7 +1825,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
                 direction_u,
                 direction_v,
                 p: self.cache.p,
-                rows: self.rows.clone(),
             },
         )))
     }
@@ -2301,7 +1838,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     ) -> Result<Option<Array1<f64>>, String> {
         row_kernel_second_correction_traces(
             &*self.kern,
-            &self.rows,
             factor,
             second_modes,
             directions,
@@ -2495,10 +2031,9 @@ mod gram_inner_contraction_tests {
                 }
             }
         }
-        let rows = RowSet::All;
-        let cache = build_row_kernel_cache(&kernel, &rows).expect("row-kernel cache");
-        let gradient = row_kernel_gradient(&kernel, &cache, &rows);
-        let accumulation = row_kernel_gradient_accumulation(&kernel, &cache, &rows);
+        let cache = build_row_kernel_cache(&kernel).expect("row-kernel cache");
+        let gradient = row_kernel_gradient(&kernel, &cache);
+        let accumulation = row_kernel_gradient_accumulation(&kernel, &cache);
         // Independent reference: every product through the four design rows, in
         // absolute value, summed serially.
         let mut reference = vec![0.0_f64; p];
@@ -2654,7 +2189,6 @@ mod gram_inner_contraction_tests {
             kern: Arc::clone(&kern),
             direction: direction.clone(),
             p,
-            rows: RowSet::All,
         };
         let cache = ProjectedFactorCache::default();
         let got1_uncached = HyperOperator::trace_projected_factor(&op1, &factor);
@@ -2677,7 +2211,6 @@ mod gram_inner_contraction_tests {
             direction_u: direction_u.clone(),
             direction_v: direction_v.clone(),
             p,
-            rows: RowSet::All,
         };
         let cache2 = ProjectedFactorCache::default();
         let got2_uncached = HyperOperator::trace_projected_factor(&op2, &factor);
@@ -2695,100 +2228,33 @@ mod gram_inner_contraction_tests {
         );
     }
 
-    /// Under a Horvitz–Thompson subsample the trace channels must estimate the
-    /// same weighted drift the operator's dense form materializes (#3716):
-    /// `tr(Fᵀ·B·F)` with `B = Σ_{r∈S} w_r J_rᵀ T_r J_r`, not the full-data sum.
-    #[test]
-    fn gram_inner_contraction_walks_weighted_subsample() {
-        let n = 32;
-        let p = 11;
-        let rank = 7;
-        let kern = Arc::new(SyntheticKernel::new(n, p, 0xC0FFEE));
-        let rows = crate::test_support::row_set_overrides::weighted_subsample(n);
-
-        let mut s = 0xFACADE_u64;
-        let mut next = || -> f64 {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 33) as f64 / (u32::MAX as f64)) - 0.5
-        };
-        let direction: Vec<f64> = (0..p).map(|_| next()).collect();
-        let direction_u: Vec<f64> = (0..p).map(|_| next()).collect();
-        let direction_v: Vec<f64> = (0..p).map(|_| next()).collect();
-        let factor = Array2::from_shape_fn((p, rank), |_| next());
-        let dense_trace =
-            |dense: Array2<f64>| -> f64 { factor.t().dot(&dense.dot(&factor)).diag().sum() };
-
-        let op1 = RowKernelDirectionalDerivativeOperator {
-            kern: Arc::clone(&kern),
-            direction,
-            p,
-            rows: rows.clone(),
-        };
-        let op2 = RowKernelSecondDirectionalDerivativeOperator {
-            kern: Arc::clone(&kern),
-            direction_u,
-            direction_v,
-            p,
-            rows,
-        };
-        let cases = [
-            (
-                "first",
-                HyperOperator::trace_projected_factor(&op1, &factor),
-                op1.trace_projected_factor_cached(&factor, &ProjectedFactorCache::default()),
-                dense_trace(HyperOperator::to_dense(&op1)),
-            ),
-            (
-                "second",
-                HyperOperator::trace_projected_factor(&op2, &factor),
-                op2.trace_projected_factor_cached(&factor, &ProjectedFactorCache::default()),
-                dense_trace(HyperOperator::to_dense(&op2)),
-            ),
-        ];
-        for (order, uncached, cached, reference) in cases {
-            for (path, got) in [("uncached", uncached), ("cached", cached)] {
-                let rel = (got - reference).abs() / reference.abs().max(1e-12);
-                assert!(
-                    rel < 1e-10,
-                    "{order}-derivative {path} subsample trace drifted from its dense form: \
-                     rel={rel:.3e} got={got} dense={reference}",
-                );
-            }
-        }
-    }
-
     /// The operators of one kernel read their traces from one cached vector. Every direction gets
-    /// its own trace from it, and a weighted subsample does not read the vector of all rows.
+    /// its own trace from it.
     #[test]
     fn first_order_traces_share_one_vector_across_directions_4580() {
         let (n, p) = (300, 9);
         let kern = Arc::new(SyntheticKernel::new(n, p, 0x4582));
         let factor = Array2::from_shape_fn((p, 5), |(i, j)| ((i * 3 + j * 7 + 2) % 19) as f64 / 19.0 - 0.4);
         let cache = ProjectedFactorCache::default();
-        for rows in [RowSet::All, crate::test_support::row_set_overrides::weighted_subsample(n)] {
-            for shift in 0..3 {
-                let operator = RowKernelDirectionalDerivativeOperator {
-                    kern: Arc::clone(&kern),
-                    direction: (0..p).map(|i| ((i * 5 + shift) % 11) as f64 / 11.0 - 0.3).collect(),
-                    p,
-                    rows: rows.clone(),
-                };
-                let dense = HyperOperator::to_dense(&operator);
-                let expected = factor.t().dot(&dense.dot(&factor)).diag().sum();
-                let got = operator.trace_projected_factor_cached(&factor, &cache);
-                assert!(expected.abs() > 1e-9, "an empty trace checks nothing");
-                assert!(
-                    (got - expected).abs() <= 1e-10 * expected.abs(),
-                    "direction {shift}: {got} against the dense form's {expected}"
-                );
-            }
+        for shift in 0..3 {
+            let operator = RowKernelDirectionalDerivativeOperator {
+                kern: Arc::clone(&kern),
+                direction: (0..p).map(|i| ((i * 5 + shift) % 11) as f64 / 11.0 - 0.3).collect(),
+                p,
+            };
+            let dense = HyperOperator::to_dense(&operator);
+            let expected = factor.t().dot(&dense.dot(&factor)).diag().sum();
+            let got = operator.trace_projected_factor_cached(&factor, &cache);
+            assert!(expected.abs() > 1e-9, "an empty trace checks nothing");
+            assert!(
+                (got - expected).abs() <= 1e-10 * expected.abs(),
+                "direction {shift}: {got} against the dense form's {expected}"
+            );
         }
     }
 
-    /// One pass over the rows answers every pair as the operators of the pairs do, over all rows
-    /// and over a weighted subsample. The rows span two chunks.
+    /// One pass over the rows answers every pair as the operators of the pairs do. The rows span
+    /// two chunks.
     #[test]
     fn second_correction_traces_match_the_operators_of_each_pair_4580() {
         let (n, p, rank, width) = (300, 9, 6, 3);
@@ -2804,48 +2270,42 @@ mod gram_inner_contraction_tests {
         let directions = Array2::from_shape_fn((p, width), |_| next());
         let pairs = [(0, 0), (0, 1), (1, 1), (0, 2), (2, 1), (2, 2)];
         let second_modes = Array2::from_shape_fn((p, pairs.len()), |_| next());
-        for rows in [RowSet::All, crate::test_support::row_set_overrides::weighted_subsample(n)] {
-            let traces = row_kernel_second_correction_traces(
-                &*kern,
-                &rows,
-                &factor,
-                &second_modes,
-                &directions,
-                &pairs,
-            )
-            .expect("one-pass traces");
-            for (index, &(a, b)) in pairs.iter().enumerate() {
-                let first = RowKernelDirectionalDerivativeOperator {
-                    kern: Arc::clone(&kern),
-                    direction: second_modes.column(index).to_vec(),
-                    p,
-                    rows: rows.clone(),
-                };
-                let second = RowKernelSecondDirectionalDerivativeOperator {
-                    kern: Arc::clone(&kern),
-                    direction_u: directions.column(a).to_vec(),
-                    direction_v: directions.column(b).to_vec(),
-                    p,
-                    rows: rows.clone(),
-                };
-                let parts = [
-                    HyperOperator::trace_projected_factor(&first, &factor),
-                    HyperOperator::trace_projected_factor(&second, &factor),
-                ];
-                let expected = parts[0] + parts[1];
-                let scale = parts[0].abs() + parts[1].abs();
-                assert!(parts.iter().all(|part| part.abs() > 1e-9), "an empty part checks nothing");
-                assert!(
-                    (traces[index] - expected).abs() <= 1e-10 * scale,
-                    "pair ({a}, {b}): one pass {} against the operators {expected}",
-                    traces[index],
-                );
-            }
+        let traces = row_kernel_second_correction_traces(
+            &*kern,
+            &factor,
+            &second_modes,
+            &directions,
+            &pairs,
+        )
+        .expect("one-pass traces");
+        for (index, &(a, b)) in pairs.iter().enumerate() {
+            let first = RowKernelDirectionalDerivativeOperator {
+                kern: Arc::clone(&kern),
+                direction: second_modes.column(index).to_vec(),
+                p,
+            };
+            let second = RowKernelSecondDirectionalDerivativeOperator {
+                kern: Arc::clone(&kern),
+                direction_u: directions.column(a).to_vec(),
+                direction_v: directions.column(b).to_vec(),
+                p,
+            };
+            let parts = [
+                HyperOperator::trace_projected_factor(&first, &factor),
+                HyperOperator::trace_projected_factor(&second, &factor),
+            ];
+            let expected = parts[0] + parts[1];
+            let scale = parts[0].abs() + parts[1].abs();
+            assert!(parts.iter().all(|part| part.abs() > 1e-9), "an empty part checks nothing");
+            assert!(
+                (traces[index] - expected).abs() <= 1e-10 * scale,
+                "pair ({a}, {b}): one pass {} against the operators {expected}",
+                traces[index],
+            );
         }
     }
 
-    /// The operators' products with matrices equal their dense forms, over all rows and over a
-    /// weighted subsample. The rows span two chunks.
+    /// The operators' products with matrices equal their dense forms. The rows span two chunks.
     #[test]
     fn operator_products_with_matrices_match_the_dense_forms_4580() {
         fn check(label: &str, operator: &dyn HyperOperator, factor: &Array2<f64>) {
@@ -2874,153 +2334,24 @@ mod gram_inner_contraction_tests {
         let direction = |shift: usize| -> Vec<f64> {
             (0..p).map(|i| ((i * 7 + shift) % 13) as f64 / 13.0 - 0.4).collect()
         };
-        for rows in [RowSet::All, crate::test_support::row_set_overrides::weighted_subsample(n)] {
-            let first = RowKernelDirectionalDerivativeOperator {
-                kern: Arc::clone(&kern),
-                direction: direction(3),
-                p,
-                rows: rows.clone(),
-            };
-            check("first derivative", &first, &factor);
-            let second = RowKernelSecondDirectionalDerivativeOperator {
-                kern: Arc::clone(&kern),
-                direction_u: direction(5),
-                direction_v: direction(8),
-                p,
-                rows,
-            };
-            check("second derivative", &second, &factor);
-        }
-    }
-
-    // ── #979: all-axes Jeffreys directional derivative is BUILD-ONCE + exact ──
-    //
-    // The rigid survival-marginal-slope Jeffreys hot path used to call
-    // `exact_newton_joint_hessian_directional_derivative` once per coefficient
-    // axis, and that rigid branch rebuilt a whole `SurvivalMarginalSlopeRowKernel`
-    // (cloning the family + designs and its per-row cache) on EVERY axis — a
-    // `p`-fold kernel rebuild paid every cycle with the Jeffreys term (#979).
-    // The fix routes the all-axes sweep through
-    // `row_kernel_directional_derivative_all_axes`, which takes the kernel by
-    // reference (built ONCE) and either dispatches to the kernel's BLAS-3
-    // override or runs the generic per-axis sweep over that SAME single kernel —
-    // never rebuilding it.
-
-    /// Wraps a `SyntheticKernel` and counts how many times the EXPENSIVE per-row
-    /// cache is (re)built. A real kernel pays this build inside its constructor /
-    /// first cache touch; the pre-#979 per-axis path rebuilt the kernel `p`
-    /// times, so the build counter would read `p`. The all-axes dispatcher takes
-    /// the kernel by reference, so a build that happens once at construction is
-    /// observed exactly once regardless of `p`.
-    struct BuildCountingKernel {
-        inner: SyntheticKernel,
-        builds: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl BuildCountingKernel {
-        fn new(n: usize, p: usize, seed: u64) -> Self {
-            let builds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            // Constructing the kernel IS the expensive build the #979 hot path
-            // paid per axis; count it here.
-            builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Self {
-                inner: SyntheticKernel::new(n, p, seed),
-                builds,
-            }
-        }
-    }
-
-    // Forward the one RowProgram and all coefficient-space wiring to the inner
-    // synthetic kernel. No method touches the build counter — only construction
-    // does — so the counter measures kernel REBUILDS, exactly the quantity #979
-    // collapsed from `p` to 1.
-    impl gam_math::jet_tower::RowProgram<4> for BuildCountingKernel {
-        fn n_rows(&self) -> usize {
-            self.inner.n
-        }
-
-        fn primaries(&self, row: usize) -> Result<[f64; 4], String> {
-            gam_math::jet_tower::RowProgram::primaries(&self.inner, row)
-        }
-
-        fn eval<S: gam_math::jet_scalar::JetScalar<4>>(
-            &self,
-            row: usize,
-            p: &[S; 4],
-        ) -> Result<S, String> {
-            gam_math::jet_tower::RowProgram::eval(&self.inner, row, p)
-        }
-    }
-
-    impl RowKernel<4> for BuildCountingKernel {
-        fn n_coefficients(&self) -> usize {
-            self.inner.n_coefficients()
-        }
-        fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> [f64; 4] {
-            self.inner.jacobian_action(row, d_beta)
-        }
-        fn jacobian_transpose_action(&self, row: usize, v: &[f64; 4], out: &mut [f64]) {
-            self.inner.jacobian_transpose_action(row, v, out)
-        }
-        fn add_pullback_hessian(&self, row: usize, h: &[[f64; 4]; 4], target: &mut Array2<f64>) {
-            self.inner.add_pullback_hessian(row, h, target)
-        }
-        fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; 4]; 4], diag: &mut [f64]) {
-            self.inner.add_diagonal_quadratic(row, h, diag)
-        }
-    }
-
-    #[test]
-    fn all_axes_directional_derivative_is_build_once_and_matches_per_axis_loop_979() {
-        let n = 24usize;
-        let p = 7usize;
-        let kern = BuildCountingKernel::new(n, p, 0x979);
-        let builds = std::sync::Arc::clone(&kern.builds);
-
-        // Drive the BATCHED all-axes dispatcher on the single kernel reference.
-        let batched =
-            row_kernel_directional_derivative_all_axes(&kern, &RowSet::All).expect("all-axes ok");
-
-        // Build-once contract (#979): computing all `p` axes touched exactly ONE
-        // kernel build. The pre-#979 per-axis path rebuilt the kernel per axis,
-        // which on this fixture would read `p` = 7.
-        let n_builds = builds.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            n_builds, 1,
-            "all-axes Jeffreys sweep rebuilt the row kernel {n_builds} times for p={p}; \
-             the #979 fix must build it ONCE and sweep every axis off that single kernel \
-             (a revert to the per-axis `SurvivalMarginalSlopeRowKernel::new` loop reads p)",
-        );
-
-        // Correctness contract: each batched axis equals the generic per-axis
-        // `row_kernel_directional_derivative(self, RowSet::All, e_a)` to ~1e-9.
-        // (A BLAS-3 override, when present, must reproduce the per-axis sweep
-        // bit-for-bit; the generic fallback IS that sweep.) This makes the
-        // build-once route a true no-op on the math, not just faster.
-        assert_eq!(batched.len(), p, "one Hdot matrix per coefficient axis");
-        for (a, hdot_a) in batched.iter().enumerate() {
-            let mut e_a = vec![0.0_f64; p];
-            e_a[a] = 1.0;
-            let per_axis = row_kernel_directional_derivative(&kern, &RowSet::All, &e_a)
-                .expect("per-axis directional derivative ok");
-            assert_eq!(hdot_a.dim(), per_axis.dim(), "axis {a} shape mismatch");
-            let mut max_abs = 0.0_f64;
-            for (g, r) in hdot_a.iter().zip(per_axis.iter()) {
-                max_abs = max_abs.max((g - r).abs());
-            }
-            assert!(
-                max_abs <= 1e-9,
-                "batched all-axes Hdot[e_{a}] diverged from the per-axis sweep by \
-                 {max_abs:.3e} (> 1e-9); the #979 build-once route must be numerically \
-                 identical to the per-axis loop it replaced",
-            );
-        }
+        let first = RowKernelDirectionalDerivativeOperator {
+            kern: Arc::clone(&kern),
+            direction: direction(3),
+            p,
+        };
+        check("first derivative", &first, &factor);
+        let second = RowKernelSecondDirectionalDerivativeOperator {
+            kern: Arc::clone(&kern),
+            direction_u: direction(5),
+            direction_v: direction(8),
+            p,
+        };
+        check("second derivative", &second, &factor);
     }
 
     /// #2984 — above `ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS` rows the cache build counts
     /// its rows through per-block progress chunks. The progress count must not touch
-    /// the numerics: every cached slot holds its own row's kernel words, bit for bit,
-    /// over all rows and over a subsample, and the unsampled slots stay at zero.
+    /// the numerics: every cached slot holds its own row's kernel words, bit for bit.
     #[test]
     fn a_ticked_cache_build_stores_each_rows_own_kernel_words_2984() {
         let n = 2 * ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS;
@@ -3040,43 +2371,13 @@ mod gram_inner_contraction_tests {
             words(cache.nll[row], &cache.gradients[row], &cache.hessians[row])
         };
 
-        let all = build_row_kernel_cache(&kern, &RowSet::All).expect("full-row cache");
+        let all = build_row_kernel_cache(&kern).expect("row cache");
         let all_mismatches = (0..n)
             .filter(|&row| cached_words(&all, row) != own_words(row))
             .count();
         assert_eq!(
             all_mismatches, 0,
             "{all_mismatches} of {n} cached rows differ from their own kernel's words"
-        );
-
-        let sampled: Vec<crate::outer_subsample::WeightedOuterRow> = (0..n)
-            .step_by(2)
-            .map(|index| crate::outer_subsample::WeightedOuterRow {
-                index,
-                weight: 2.0,
-                stratum: 0,
-            })
-            .collect();
-        assert!(
-            sampled.len() >= ROW_KERNEL_CACHE_PROGRESS_MIN_ROWS,
-            "the subsample must be large enough to turn the progress count on"
-        );
-        let subsample = RowSet::Subsample {
-            rows: Arc::new(sampled),
-            n_full: n,
-        };
-        let partial = build_row_kernel_cache(&kern, &subsample).expect("subsample cache");
-        let zero = words(0.0, &[0.0; 4], &[[0.0; 4]; 4]);
-        let partial_mismatches = (0..n)
-            .filter(|&row| {
-                let expected = if row % 2 == 0 { own_words(row) } else { zero.clone() };
-                cached_words(&partial, row) != expected
-            })
-            .count();
-        assert_eq!(
-            partial_mismatches, 0,
-            "{partial_mismatches} of {n} subsample cache slots differ from their row's own \
-             kernel words (sampled) or from zero (unsampled)"
         );
     }
 }

@@ -552,7 +552,6 @@ impl SurvivalLocationScaleFamily {
             .survival_ls_coefficient_hessian(
                 &dynamic,
                 log_scale,
-                None,
                 SlsCoefficientHessianTarget::DenseFull,
             )?
             .into_dense_full()?;
@@ -614,7 +613,6 @@ impl SurvivalLocationScaleFamily {
                     self,
                     &dynamic,
                     log_rescale,
-                    &crate::row_kernel::RowSet::All,
                     d_beta_u_flat.as_slice().ok_or_else(|| {
                         "joint Hessian second directional u must be contiguous".to_string()
                     })?,
@@ -627,7 +625,6 @@ impl SurvivalLocationScaleFamily {
         let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, log_rescale);
         crate::row_kernel::row_kernel_second_directional_derivative(
             &kernel,
-            &crate::row_kernel::RowSet::All,
             d_beta_u_flat.as_slice().ok_or_else(|| {
                 "joint Hessian second directional u must be contiguous".to_string()
             })?,
@@ -651,25 +648,6 @@ impl SurvivalLocationScaleFamily {
         dynamic: &SurvivalDynamicGeometry,
         deriv_log_scale: f64,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_joint_hessian_directional_derivative_rescaled_from_parts_masked(
-            d_beta_flat,
-            dynamic,
-            deriv_log_scale,
-            None,
-        )
-    }
-
-    /// HT-mask-aware variant of
-    /// [`Self::exact_newton_joint_hessian_directional_derivative_rescaled_from_parts`].
-    /// `None` is byte-identical to the full-row expression at every site. The
-    /// mask scales each completed nonlinear row contribution exactly once.
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_rescaled_from_parts_masked(
-        &self,
-        d_beta_flat: &Array1<f64>,
-        dynamic: &SurvivalDynamicGeometry,
-        deriv_log_scale: f64,
-        row_mask: Option<&Array1<f64>>,
-    ) -> Result<Option<Array2<f64>>, String> {
         let offsets = self.joint_block_offsets();
         let p_total = *offsets
             .last()
@@ -686,10 +664,8 @@ impl SurvivalLocationScaleFamily {
 
         if self.row_kernel_directional_supported() {
             let kernel = self.survival_ls_row_kernel_rescaled(dynamic, deriv_log_scale);
-            let rows = row_set_from_survival_mask(row_mask, self.n);
             return crate::row_kernel::row_kernel_directional_derivative(
                 &kernel,
-                &rows,
                 d_beta_flat
                     .as_slice()
                     .ok_or_else(|| "joint d_beta must be contiguous".to_string())?,
@@ -707,7 +683,6 @@ impl SurvivalLocationScaleFamily {
         // rows — `row_kernel_directional_supported()` is `x_link_wiggle.is_none()`,
         // so the non-wiggle case already returned above — and the convention
         // matches that base path (same `row_kernel_directional_derivative`).
-        let rows = row_set_from_survival_mask(row_mask, self.n);
         let d = d_beta_flat
             .as_slice()
             .ok_or_else(|| "joint d_beta must be contiguous".to_string())?;
@@ -716,7 +691,6 @@ impl SurvivalLocationScaleFamily {
                 self,
                 dynamic,
                 deriv_log_scale,
-                &rows,
                 d,
             )?,
         ))
@@ -725,21 +699,6 @@ impl SurvivalLocationScaleFamily {
     pub(crate) fn evaluate_log_likelihood_and_block_gradients(
         &self,
         block_states: &[ParameterBlockState],
-    ) -> Result<(f64, Vec<Array1<f64>>), String> {
-        self.evaluate_log_likelihood_and_block_gradients_masked(block_states, None)
-    }
-
-    /// HT-mask-aware variant of
-    /// [`Self::evaluate_log_likelihood_and_block_gradients`]. `None` is
-    /// byte-identical to the pre-refactor implementation. `Some(m)`
-    /// multiplies each row's likelihood contribution and per-row partial
-    /// derivative contributions by `m[i]` before aggregation: the
-    /// downstream `X.t().dot(...)` / `transpose_vector_multiply` calls
-    /// then automatically produce the HT-weighted gradient.
-    pub(crate) fn evaluate_log_likelihood_and_block_gradients_masked(
-        &self,
-        block_states: &[ParameterBlockState],
-        row_mask: Option<&Array1<f64>>,
     ) -> Result<(f64, Vec<Array1<f64>>), String> {
         let n = self.n;
         let dynamic = self.build_dynamic_geometry(block_states)?;
@@ -752,10 +711,6 @@ impl SurvivalLocationScaleFamily {
         let mut d1_q1 = Array1::<f64>::zeros(n);
         let mut d1_qdot = Array1::<f64>::zeros(n);
 
-        // HT mask lookup: returns m[i] if mask is Some(m) else 1.0. For
-        // f64 multiplication, `x * 1.0 == x` exactly (IEEE 754), so the
-        // None path is byte-identical to the pre-refactor expression.
-        let mask_at = |i: usize| -> f64 { row_mask.map_or(1.0, |m| m[i]) };
         if n >= Self::EVALUATE_PARALLEL_ROW_THRESHOLD && rayon::current_num_threads() > 1 {
             const CHUNK: usize = 1024;
             let d1_q0_s = d1_q0
@@ -793,14 +748,13 @@ impl SurvivalLocationScaleFamily {
                             let i = start + local;
                             let state = self.row_predictor_state_at(&dynamic, i);
                             if let Some(row) = self.row_derivatives(i, state)? {
-                                let w = mask_at(i);
-                                acc += row.ll * w;
-                                d1q0_c[local] = row.d1_q0 * w;
-                                d1q1_c[local] = row.d1_q1 * w;
-                                d1qd_c[local] = row.d1_qdot1 * w;
-                                gh0_c[local] = row.grad_time_eta_h0 * w;
-                                gh1_c[local] = row.grad_time_eta_h1 * w;
-                                gd_c[local] = row.grad_time_eta_d * w;
+                                acc += row.ll;
+                                d1q0_c[local] = row.d1_q0;
+                                d1q1_c[local] = row.d1_q1;
+                                d1qd_c[local] = row.d1_qdot1;
+                                gh0_c[local] = row.grad_time_eta_h0;
+                                gh1_c[local] = row.grad_time_eta_h1;
+                                gd_c[local] = row.grad_time_eta_d;
                             }
                         }
                         Ok(acc)
@@ -814,14 +768,13 @@ impl SurvivalLocationScaleFamily {
                 let Some(row) = self.row_derivatives(i, state)? else {
                     continue;
                 };
-                let w = mask_at(i);
-                ll += row.ll * w;
-                d1_q0[i] = row.d1_q0 * w;
-                d1_q1[i] = row.d1_q1 * w;
-                d1_qdot[i] = row.d1_qdot1 * w;
-                grad_time_eta_h0[i] = row.grad_time_eta_h0 * w;
-                grad_time_eta_h1[i] = row.grad_time_eta_h1 * w;
-                grad_time_eta_d[i] = row.grad_time_eta_d * w;
+                ll += row.ll;
+                d1_q0[i] = row.d1_q0;
+                d1_q1[i] = row.d1_q1;
+                d1_qdot[i] = row.d1_qdot1;
+                grad_time_eta_h0[i] = row.grad_time_eta_h0;
+                grad_time_eta_h1[i] = row.grad_time_eta_h1;
+                grad_time_eta_d[i] = row.grad_time_eta_d;
             }
         }
 
@@ -865,14 +818,13 @@ impl SurvivalLocationScaleFamily {
                 let u1 = dynamic.hs_exit[i] + dynamic.q_exit[i];
                 let delta_u = (dynamic.hs_exit[i] - dynamic.hs_entry[i])
                     + (dynamic.q_exit[i] - dynamic.q_entry[i]);
-                let w_eff = self.w[i] * mask_at(i);
                 if let Some(sums) = paired_stacks::weighted_paired_index_sums(
                     &self.inverse_link,
                     u0,
                     u1,
                     delta_u,
                     self.y[i],
-                    w_eff,
+                    self.w[i],
                 ) {
                     paired_s1[i] = sums[0];
                     use_paired[i] = true;
@@ -935,7 +887,7 @@ impl SurvivalLocationScaleFamily {
         let ls_entry = &dynamic.dq_ls_entry - &dynamic.hs_entry;
         let log_scale_score = Array1::from_shape_fn(n, |i| {
             if self.w[i] > 0.0 {
-                -self.w[i] * self.y[i] * mask_at(i)
+                -self.w[i] * self.y[i]
             } else {
                 0.0
             }
@@ -1012,16 +964,6 @@ impl SurvivalLocationScaleFamily {
 /// (-nabla^2 log L) from the survival likelihood. This is the **observed** Hessian
 /// by construction, which is the correct quantity for the outer REML Laplace
 /// approximation (see response.md Section 3). No Fisher surrogate is used here.
-//
-// WS4a-survival-LS staged outer-score subsampling is enabled through
-// Horvitz-Thompson row reweighting. The log-likelihood override streams the
-// sampled rows through `exact_row_kernel` and multiplies each row contribution by
-// `WeightedOuterRow.weight`. The joint-Hessian and ψ workspaces carry a shared
-// row mask into the `_masked` assembly variants, where every row-additive
-// `Xᵀ diag(W) Y`, `Xᵀ w`, and dot-product site multiplies the final per-row
-// contribution by `mask[i]`. This deliberately masks after each row's nonlinear
-// survival derivative algebra has produced the final row coefficient, preserving
-// the invariant E[Σ_i (mask_i / π_i) contribution_i] = full-data sum.
 impl crate::custom_family::JeffreysArming for SurvivalLocationScaleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -1111,14 +1053,12 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         // per-row stack from scratch — an `O(p_total · n · special-fn)` cost the
         // inner-Newton Jeffreys term and the outer-REML Jeffreys drift pay on
         // every joint evaluation. The dispatcher's override is bit-for-bit equal
-        // to this loop (same kernel, same `RowSet::All` reduction); the wiggle
+        // to this loop (same kernel, same reduction); the wiggle
         // branch keeps the bespoke per-axis dense path the dispatcher does not
         // cover.
         if self.row_kernel_directional_supported() {
             let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, log_rescale);
-            let rows = crate::row_kernel::RowSet::All;
-            let axes =
-                crate::row_kernel::row_kernel_directional_derivative_all_axes(&kernel, &rows)?;
+            let axes = crate::row_kernel::row_kernel_directional_derivative_all_axes(&kernel)?;
             return Ok(Some(axes));
         }
 
@@ -1212,7 +1152,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
         crate::row_kernel::row_kernel_second_directional_derivative_all_axes(
             &kernel,
-            &crate::row_kernel::RowSet::All,
             d_beta_u_flat.as_slice().ok_or_else(|| {
                 "joint Jeffreys all-axes second directional u must be contiguous".to_string()
             })?,
@@ -1277,7 +1216,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
         crate::row_kernel::row_kernel_contracted_trace_hessian(
             &kernel,
-            &crate::row_kernel::RowSet::All,
             weight,
         )
         .map(Some)
@@ -1361,7 +1299,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             self.survival_ls_coefficient_hessian(
                 &dynamic,
                 0.0,
-                None,
                 SlsCoefficientHessianTarget::BlockDiagonal,
             )?
             .into_block_diagonal()?
@@ -1427,36 +1364,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         let mut ll = 0.0;
         for chunk_sum in chunk_sums {
             ll += chunk_sum?;
-        }
-        Ok(ll)
-    }
-
-    fn log_likelihood_only_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<f64, String> {
-        let Some(subsample) = options.outer_score_subsample.as_ref() else {
-            return self.log_likelihood_only(block_states);
-        };
-        let n = self.n;
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let mut ll = 0.0;
-        for row in subsample.rows.as_ref() {
-            let i = row.index;
-            if i >= n {
-                return Err(SurvivalLocationScaleError::DimensionMismatch {
-                    reason: format!(
-                        "SurvivalLocationScaleFamily outer subsample row index {i} out of bounds for n={n}"
-                    ),
-                }
-                .into());
-            }
-            let state = self.row_predictor_state_at(&dynamic, i);
-            ll += row.weight
-                * self
-                    .exact_row_kernel(i, state)?
-                    .map_or(0.0, |kernel| kernel.log_likelihood_at(&state));
         }
         Ok(ll)
     }
@@ -1527,7 +1434,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             .survival_ls_coefficient_hessian(
                 &dynamic,
                 0.0,
-                None,
                 SlsCoefficientHessianTarget::DenseFull,
             )?
             .into_dense_full()?;
@@ -1691,21 +1597,18 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         let direction = d_beta_flat
             .as_slice()
             .ok_or_else(|| "joint psi Hessian direction must be contiguous".to_string())?;
-        let rows = crate::row_kernel::RowSet::All;
         let link_axes = self.link_param_axis_count()?;
         if axis < link_axes {
             return self.link_param_joint_psihessian_directional_derivative(
                 block_states,
                 axis,
                 direction,
-                &rows,
             );
         }
         self.baseline_theta_joint_psihessian_directional_derivative(
             block_states,
             axis - link_axes,
             direction,
-            &rows,
         )
     }
 
@@ -1859,31 +1762,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             )?,
         )))
     }
-
-    fn exact_newton_joint_hessian_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint Hessian workspace with options",
-        )?;
-        // See the non-options workspace constructor above. The HT row mask is
-        // threaded into the supported RowKernel derivative paths by
-        // `row_set_from_survival_mask`.
-        let mut workspace = SurvivalLocationScaleExactNewtonJointHessianWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-        )?;
-        if let Some(subsample) = options.outer_score_subsample.as_ref() {
-            workspace.apply_outer_subsample(subsample.rows.as_ref());
-        } else {
-            workspace.clear_outer_subsample();
-        }
-        Ok(Some(Arc::new(workspace)))
-    }
 }
 
 impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalLocationScaleFamily {
@@ -1906,7 +1784,6 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalLocati
         let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
         crate::row_kernel::row_kernel_third_directional_derivative_all_axes(
             &kernel,
-            &crate::row_kernel::RowSet::All,
             d_beta_u_flat.as_slice().ok_or_else(|| {
                 "joint Jeffreys third directional u must be contiguous".to_string()
             })?,
@@ -1975,7 +1852,6 @@ pub(crate) struct SurvivalLocationScaleExactNewtonJointHessianWorkspace {
     pub(crate) family: SurvivalLocationScaleFamily,
     pub(crate) dynamic: SurvivalDynamicGeometry,
     pub(crate) deriv_log_scale: f64,
-    pub(crate) row_mask: Option<Arc<Array1<f64>>>,
 }
 
 impl SurvivalLocationScaleExactNewtonJointHessianWorkspace {
@@ -1989,26 +1865,7 @@ impl SurvivalLocationScaleExactNewtonJointHessianWorkspace {
             family,
             dynamic,
             deriv_log_scale: log_rescale,
-            row_mask: None,
         })
-    }
-
-    pub(crate) fn apply_outer_subsample(
-        &mut self,
-        rows: &[crate::outer_subsample::WeightedOuterRow],
-    ) {
-        let n = self.family.n;
-        let mut mask = Array1::<f64>::zeros(n);
-        for r in rows {
-            if r.index < n {
-                mask[r.index] = r.weight;
-            }
-        }
-        self.row_mask = Some(Arc::new(mask));
-    }
-
-    pub(crate) fn clear_outer_subsample(&mut self) {
-        self.row_mask = None;
     }
 }
 
@@ -2018,11 +1875,10 @@ impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointH
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessian_directional_derivative_rescaled_from_parts_masked(
+            .exact_newton_joint_hessian_directional_derivative_rescaled_from_parts(
                 d_beta_flat,
                 &self.dynamic,
                 self.deriv_log_scale,
-                self.row_mask.as_deref(),
             )
     }
 
@@ -2032,11 +1888,10 @@ impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointH
     ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
         Ok(self
             .family
-            .exact_newton_joint_hessian_directional_derivative_rescaled_from_parts_masked(
+            .exact_newton_joint_hessian_directional_derivative_rescaled_from_parts(
                 d_beta_flat,
                 &self.dynamic,
                 self.deriv_log_scale,
-                self.row_mask.as_deref(),
             )?
             .map(|matrix| Arc::new(DenseMatrixHyperOperator { matrix }) as Arc<dyn HyperOperator>))
     }
@@ -2061,7 +1916,6 @@ impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointH
             }
             .into());
         }
-        let rows = row_set_from_survival_mask(self.row_mask.as_deref(), self.family.n);
         if self.family.x_link_wiggle.is_some() {
             // #932: single-source the wiggle workspace SECOND directional
             // derivative through the §13 warp kernel (`TwoSeed<KW>`) — the
@@ -2072,7 +1926,6 @@ impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointH
                     &self.family,
                     &self.dynamic,
                     self.deriv_log_scale,
-                    &rows,
                     d_beta_u_flat.as_slice().ok_or_else(|| {
                         "joint Hessian workspace second directional u must be contiguous"
                             .to_string()
@@ -2089,7 +1942,6 @@ impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointH
             .survival_ls_row_kernel_rescaled(&self.dynamic, self.deriv_log_scale);
         crate::row_kernel::row_kernel_second_directional_derivative(
             &kernel,
-            &rows,
             d_beta_u_flat.as_slice().ok_or_else(|| {
                 "joint Hessian workspace second directional u must be contiguous".to_string()
             })?,

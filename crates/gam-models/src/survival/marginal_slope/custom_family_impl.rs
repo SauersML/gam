@@ -22,7 +22,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> crate::custom_family::ContractedTra
         let fourth = match self.fourth.get() {
             Some(fourth) => fourth,
             None => {
-                let built = self.kernel.row_derivatives(&crate::row_kernel::RowSet::All, 4)?;
+                let built = self.kernel.row_derivatives(4)?;
                 self.fourth.get_or_init(|| built)
             }
         };
@@ -350,12 +350,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                     self.clone(),
                     block_states.to_vec(),
                 );
-                let rows = crate::row_kernel::RowSet::All;
-                let cache = build_row_kernel_cache(&kern, &rows)?;
-                (
-                    row_kernel_log_likelihood(&cache, &rows),
-                    -row_kernel_gradient(&kern, &cache, &rows),
-                )
+                let cache = build_row_kernel_cache(&kern)?;
+                (row_kernel_log_likelihood(&cache), -row_kernel_gradient(&kern, &cache))
             })
         };
         Ok(Some(ExactNewtonJointGradientEvaluation {
@@ -393,20 +389,13 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
         if !self.composed() {
-            // Rigid path: RowKernel<4> operator wired through the supplied
-            // `RowSet`. The cache and every assembly function honour the
-            // mask uniformly through the Horvitz–Thompson weights on each
-            // `WeightedOuterRow`.
             return in_slope_frame!(self, P, Frame, {
                 let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
                     self.clone(),
                     block_states.to_vec(),
                 );
-                let rows = crate::row_kernel::row_set_from_options(options, self.n);
-                Ok(Some(
-                    Arc::new(RowKernelHessianWorkspace::with_rows(kern, rows)?)
-                        as Arc<dyn ExactNewtonJointHessianWorkspace>,
-                ))
+                Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern)?)
+                    as Arc<dyn ExactNewtonJointHessianWorkspace>))
             });
         }
         // The objective, gradient, Hessian and its products must read one row
@@ -492,7 +481,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             );
             crate::row_kernel::row_kernel_directional_derivative(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 sl,
             )
             .map(Some)
@@ -524,7 +512,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             );
             crate::row_kernel::row_kernel_second_directional_derivative(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 su,
                 sv,
             )
@@ -556,7 +543,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 );
                 let axes = crate::row_kernel::row_kernel_directional_derivative_all_axes(
                     &kern,
-                    &crate::row_kernel::RowSet::All,
                 )?;
                 Ok(Some(axes))
             });
@@ -613,7 +599,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             );
             crate::row_kernel::row_kernel_second_directional_derivative_all_axes(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 su,
             )
             .map(Some)

@@ -2369,7 +2369,7 @@ fn anchored_third_information_gate_rejects_the_closed_form_and_a_dropped_sixth_o
             })
             .collect();
         kernel
-            .all_axes_primary_tensor_pullback(&crate::row_kernel::RowSet::All, &tensors)
+            .all_axes_primary_tensor_pullback(&tensors)
             .expect("all-axes pullback")
     };
     let closed_form = from_fifth(&|(primaries, inputs)| {

@@ -169,7 +169,7 @@ impl SurvivalLocationScaleFamily {
     }
 
     /// Mixed coefficient drift `D_β H_θ[u]` of the observed information along
-    /// baseline shape axis `axis` over `rows`: the β-directional derivative of
+    /// baseline shape axis `axis`: the β-directional derivative of
     /// [`Self::baseline_theta_joint_psi_terms`]' `hessian_psi`, read by the
     /// explicit-ψ Jeffreys score correction and curvature drift.
     pub(crate) fn baseline_theta_joint_psihessian_directional_derivative(
@@ -177,7 +177,6 @@ impl SurvivalLocationScaleFamily {
         block_states: &[ParameterBlockState],
         axis: usize,
         d_beta_flat: &[f64],
-        rows: &crate::row_kernel::RowSet,
     ) -> Result<Option<Array2<f64>>, String> {
         let (augmented, states) = self.baseline_theta_pseudo_column(block_states, axis)?;
         let p_augmented = *augmented
@@ -204,7 +203,6 @@ impl SurvivalLocationScaleFamily {
                 &augmented,
                 &dynamic,
                 0.0,
-                rows,
                 &pseudo_axis,
                 &direction,
             )?
@@ -212,7 +210,6 @@ impl SurvivalLocationScaleFamily {
             let kernel = augmented.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
             crate::row_kernel::row_kernel_second_directional_derivative(
                 &kernel,
-                rows,
                 &pseudo_axis,
                 &direction,
             )?

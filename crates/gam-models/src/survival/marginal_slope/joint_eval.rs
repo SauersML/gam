@@ -23,12 +23,11 @@ impl SurvivalMarginalSlopeFamily {
         in_slope_frame!(self, P, Frame, {
             let kernel =
                 SurvivalMarginalSlopeRowKernel::<P, Frame>::new(self.clone(), block_states.to_vec());
-            let rows = crate::row_kernel::RowSet::All;
-            let cache = build_row_kernel_cache(&kernel, &rows)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             Ok((
-                row_kernel_log_likelihood(&cache, &rows),
-                -row_kernel_gradient(&kernel, &cache, &rows),
-                row_kernel_hessian_dense(&kernel, &cache, &rows)?,
+                row_kernel_log_likelihood(&cache),
+                -row_kernel_gradient(&kernel, &cache),
+                row_kernel_hessian_dense(&kernel, &cache)?,
             ))
         })
     }
