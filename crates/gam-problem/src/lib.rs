@@ -50,7 +50,6 @@ pub mod row_reduction;
 mod hyper_operator_tests;
 #[cfg(test)]
 mod projected_factor_cache_tests;
-mod seeding;
 pub mod solver_contract;
 pub mod test_support;
 pub mod types;
@@ -158,7 +157,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     Derivative,
     ObjectiveEvalError,

@@ -146,7 +146,7 @@ pub(crate) fn outer_start_point(
     {
         return Ok(initial.clone());
     }
-    let envelope = gam_problem::OrderedRhoBounds::envelope(
+    let envelope = crate::seeding::OrderedRhoBounds::envelope(
         model_domain_bounds.0.iter().copied(),
         model_domain_bounds.1.iter().copied(),
     )?;
