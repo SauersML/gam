@@ -134,7 +134,10 @@ fn the_correction_for_smoothing_widens_the_bands_by_its_share_2612() {
     assert!(largest > 0.0);
     for ((i, j), value) in correction.indexed_iter() {
         assert!((value - correction[[j, i]]).abs() <= 1e-10 * largest, "({i}, {j})");
-        assert!(i != j || *value >= -1e-12 * largest, "the variance of coefficient {i}: {value}");
+        // An average over a strength can leave a direction less variance than the optimum does, so
+        // the correction alone may be negative. The corrected variance may not.
+        let corrected = conditional[[i, j]] + value;
+        assert!(i != j || corrected > 0.0, "the variance of coefficient {i}: {corrected}");
     }
 
     let design = model.training_design().expect("the design");
