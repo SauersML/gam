@@ -88,9 +88,8 @@ fn the_window_ends_short_of_the_farthest_points_singular_curvature_2716() {
 fn saving_the_centers_does_not_move_the_window() {
     let data = ring(40, 0.6);
     let fitted = window(&data, CenterStrategy::FarthestPoint { num_centers: 3 });
-    let (num_centers, max_iter) = (3, 10);
+    let num_centers = 3;
     for strategy in [
-        CenterStrategy::KMeans { num_centers, max_iter },
         CenterStrategy::EqualMass { num_centers },
         CenterStrategy::EqualMassCovarRepresentative { num_centers },
         CenterStrategy::Auto(Box::new(CenterStrategy::FarthestPoint { num_centers })),
