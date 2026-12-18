@@ -2386,9 +2386,7 @@ pub fn spatial_term_psi_bounds(
     //   κ_original = κ_eff / σ_geom
     //              = κ_eff * compensate_length_scale(1, scales).
     //
-    // Convert exactly once here. Previously these standardized κ bounds were
-    // written directly into the spec; the basis builder then divided ℓ by
-    // σ_geom again, making the realized endpoint too long by 1/σ_geom.
+    // The basis builder divides ℓ by σ_geom itself, so the spec takes the bounds of ψ_original.
     let psi_chart_offset = input_scale.reciprocal().ln();
     // The edges in log space, so a sub-normal `r_min` cannot overflow `1/r_min`.
     // `r_min ≤ r_max`, so the window is at least `ln(1/ε)` wide and never empty.

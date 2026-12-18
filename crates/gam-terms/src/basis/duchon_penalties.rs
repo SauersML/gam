@@ -420,8 +420,8 @@ mod axis_relevance_factor_rank_2735_tests {
         let steady_ratios: [f64; 7] = [1.0, 0.25, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6];
         let crossing: [(f64, f64); 3] =
             [(1.0004, 5.057e-8), (0.9970, 5.013e-8), (0.9929, 4.958e-8)];
-        // The incident's cutoff, relative to λ_max: `dim · 1e-10`.
-        let incident_cutoff = columns as f64 * 1e-10;
+        // The cutoff that failed, as a share of the largest eigenvalue.
+        let failed_cutoff = columns as f64 * 1e-10;
         // Householder reflections, so neither the factor nor its Gram is
         // diagonal: U acts on the rows and V on the columns.
         let householder = |n: usize, slope: f64| {
@@ -436,7 +436,7 @@ mod axis_relevance_factor_rank_2735_tests {
         let v = householder(columns, 0.011);
 
         let mut shipped_ranks = Vec::new();
-        let mut incident_ranks = Vec::new();
+        let mut failed_ranks = Vec::new();
         for (length_scale, ratio) in crossing {
             let mut sigma_sq = steady_ratios.to_vec();
             sigma_sq.push(ratio);
@@ -490,19 +490,18 @@ mod axis_relevance_factor_rank_2735_tests {
                 .eigenvalues
                 .to_vec();
             let top = gram_spectrum.iter().copied().fold(0.0_f64, f64::max);
-            incident_ranks.push(
+            failed_ranks.push(
                 gram_spectrum
                     .iter()
-                    .filter(|&&value| value > incident_cutoff * top)
+                    .filter(|&&value| value > failed_cutoff * top)
                     .count(),
             );
             shipped_ranks.push(shipped_rank);
         }
         assert_eq!(
-            incident_ranks,
+            failed_ranks,
             vec![8, 8, 7],
-            "control: the incident's `dim·1e-10` cutoff must split the three builds, or this \
-             fixture could not have caught the flip"
+            "a cutoff at `500·1e-10` has to split the three, or this test could not see the fault"
         );
         assert!(
             shipped_ranks.windows(2).all(|pair| pair[0] == pair[1]),
@@ -684,13 +683,6 @@ mod native_penalty_tests {
 
 #[cfg(test)]
 mod hybrid_high_dim_psd_tests {
-    //! Regression tests for gam#1424: the high-dimensional hybrid
-    //! (Duchon–Matérn) constrained bending penalty must be positive
-    //! semidefinite. Before the fix, the kernel was assembled from an
-    //! alternating partial-fraction sum whose individually-huge polyharmonic /
-    //! Matérn blocks cancelled to the float noise floor; for d=16, p=2, s=7 the
-    //! constrained spectrum was λ_min ≈ −0.264 after normalization. The
-    //! single integral of `DuchonHybridEvaluator` has no such cancellation.
     use super::*;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
@@ -720,69 +712,25 @@ mod hybrid_high_dim_psd_tests {
         c
     }
 
-    /// Constrained bending-penalty spectrum λ_min for a hybrid Duchon smooth at
-    /// the resolved (p, s) for the given dimension. Mirrors the construction in
-    /// `duchon_native_penalty_candidates` (Z = null(Pᵀ), Ω = α²·ZᵀK_CC Z) but
-    /// stops at the eigenvalues so the test can assert PSD-ness directly.
-    fn hybrid_constrained_lambda_min(d: usize, s_order: usize) -> f64 {
-        let centers = deterministic_centers(d, 4 * d);
-        let nullspace = DuchonNullspaceOrder::Linear; // m = 2 ⇒ p = 2.
-        let poly_block = polynomial_block_from_order(centers.view(), nullspace);
-        let z = kernel_constraint_nullspace_from_matrix(poly_block.view())
-            .expect("kernel null-space basis must build");
-        let omega = DuchonKernel::new(centers.view(), Some(1.0), s_order as f64, nullspace, None)
-            .and_then(|kernel| kernel.bending_penalty(&z))
-            .expect("hybrid constrained bending penalty must build and pass the PSD check");
-        let sym = symmetrize(&omega);
-        let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).expect("eigh");
-        let max_abs = evals.iter().copied().fold(0.0_f64, |a, v| a.max(v.abs()));
-        let lambda_min = evals.iter().copied().fold(f64::INFINITY, f64::min);
-        // Report in spectral (scale-relative) units so the assertion is
-        // invariant to the penalty's overall magnitude.
-        lambda_min / max_abs.max(f64::MIN_POSITIVE)
-    }
-
+    /// The spectral density of a hybrid kernel is not negative, so the matrix of its bending has no
+    /// negative eigenvalue beyond rounding, in many dimensions either. A kernel summed from partial
+    /// fractions loses 7 digits at `d = 8` and all of them at 16, where the smallest eigenvalue was
+    /// −0.264 of the largest (#1424).
+    ///
+    /// The band is the one of rounding, not the cutoff of a rank, which errs to the other side
+    /// (#4057).
     #[test]
-    fn hybrid_d16_m2_s7_constrained_spectrum_is_psd_gam1424() {
-        // The exact spectral density ρ^{-2p}(κ²+ρ²)^{-s} is nonnegative, so the
-        // constrained Gram is PSD in exact arithmetic. Before gam#1424 the
-        // partial-fraction kernel evaluation lost every significant digit here
-        // and the normalized λ_min was ≈ −0.264. The stable single-integral
-        // kernel keeps λ_min at the float noise floor. The bar is the noise
-        // convention — "is this negative eigenvalue roundoff?" — read through
-        // its own predicate at a unit spectrum, since `lambda_min_rel` is
-        // already scale-relative. It used to restate the RANK constant's
-        // arithmetic, which is a different question with the opposite safety
-        // direction and would have dragged this refusal along with any move of
-        // the rank cutoff (gam#4057); the two constants are equal today, so the
-        // bar itself is unchanged. Do NOT weaken it.
-        let d = 16;
-        let n = 4 * d; // penalty dimension upper bound (kernel coeff frame).
-        let tol = spectral_noise_tolerance(&Array1::from_elem(n, 1.0));
-        let lambda_min_rel = hybrid_constrained_lambda_min(d, 7);
-        assert!(
-            lambda_min_rel >= -tol,
-            "d=16, m=2, s=7 hybrid constrained spectrum not PSD: \
-             λ_min/λ_max = {lambda_min_rel:.6e} (tol = −{tol:.6e}) (gam#1424)"
-        );
-    }
-
-    #[test]
-    fn hybrid_other_high_dims_constrained_spectrum_is_psd_gam1424() {
-        // A spread of high-d hybrid orders that also lost positive-definiteness
-        // through partial-fraction cancellation (d=8: ~7 digits lost; d=12: ~13;
-        // d=10). Each must now be PSD to the float noise floor.
-        for (d, s) in [(8usize, 3usize), (10, 4), (12, 5)] {
-            let n = 4 * d;
-            // The noise convention at a unit spectrum, as in the `d = 16` case
-            // above and for the same reason (gam#4057).
-            let tol = spectral_noise_tolerance(&Array1::from_elem(n, 1.0));
-            let lambda_min_rel = hybrid_constrained_lambda_min(d, s);
-            assert!(
-                lambda_min_rel >= -tol,
-                "d={d}, m=2, s={s} hybrid constrained spectrum not PSD: \
-                 λ_min/λ_max = {lambda_min_rel:.6e} (tol = −{tol:.6e}) (gam#1424)"
-            );
+    fn the_bending_of_a_hybrid_spline_in_many_dimensions_is_not_negative_1424() {
+        let order = DuchonNullspaceOrder::Linear;
+        for (d, s) in [(8, 3.0), (10, 4.0), (12, 5.0), (16, 7.0)] {
+            let centers = deterministic_centers(d, 4 * d);
+            let z = duchon_side_conditions(centers.view(), order).expect("the side conditions");
+            let bending = DuchonKernel::new(centers.view(), Some(1.0), s, order, None)
+                .and_then(|kernel| kernel.bending_penalty(&z))
+                .expect("the bending");
+            let (spectrum, _) = FaerEigh::eigh(&bending, Side::Lower).expect("its spectrum");
+            let smallest = spectrum.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(smallest >= -spectral_noise_tolerance(&spectrum), "d = {d}: {spectrum}");
         }
     }
 
