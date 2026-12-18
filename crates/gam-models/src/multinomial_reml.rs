@@ -708,6 +708,22 @@ fn projected_by_class(design: &Array2<f64>, factor: ArrayView2<'_, f64>, m: usiz
     projected
 }
 
+/// `x_rᵀ A_cd x_r` for every row `x_r` and pair of classes, `(N, M, M)`.
+pub(crate) fn row_forms(design: ArrayView2<'_, f64>, matrix: ArrayView2<'_, f64>, m: usize) -> Array3<f64> {
+    let (n, p) = design.dim();
+    let mut forms = Array3::<f64>::zeros((n, m, m));
+    for c in 0..m {
+        for d in 0..m {
+            let block = matrix.slice(ndarray::s![c * p..(c + 1) * p, d * p..(d + 1) * p]);
+            let images = fast_ab(&design, &block);
+            for row in 0..n {
+                forms[[row, c, d]] = images.row(row).dot(&design.row(row));
+            }
+        }
+    }
+    forms
+}
+
 /// The stacked coefficients `[a·P + i]` as a matrix with a column for each of `m` classes.
 fn by_class(stacked: &Array1<f64>, m: usize) -> Array2<f64> {
     let p = stacked.len() / m;
@@ -715,7 +731,7 @@ fn by_class(stacked: &Array1<f64>, m: usize) -> Array2<f64> {
 }
 
 /// The columns of `by_class` one under the other: the inverse of [`by_class`].
-fn stacked(by_class: &Array2<f64>) -> Array1<f64> {
+pub(crate) fn stacked(by_class: &Array2<f64>) -> Array1<f64> {
     by_class.t().iter().copied().collect()
 }
 
@@ -974,7 +990,7 @@ impl MultinomialFamily {
         })?;
         let covariance =
             directions.dot(&information.solve_mat(&directions.t().to_owned()));
-        let forms = self.row_forms(&covariance);
+        let forms = row_forms(self.design.view(), covariance.view(), self.active_classes());
         for (row, total) in leverage.iter_mut().enumerate() {
             let of = |blocks: &Array3<f64>| blocks.index_axis(ndarray::Axis(0), row).to_owned();
             *total = (of(&fisher) * of(&forms)).sum();
@@ -1087,23 +1103,6 @@ impl MultinomialFamily {
         Ok(rows)
     }
 
-    /// `x_rᵀ A_cd x_r` for every row and pair of classes, `(N, M, M)`.
-    fn row_forms(&self, matrix: &Array2<f64>) -> Array3<f64> {
-        let (n, p) = self.design.dim();
-        let m = self.active_classes();
-        let mut forms = Array3::<f64>::zeros((n, m, m));
-        for c in 0..m {
-            for d in 0..m {
-                let block = matrix.slice(ndarray::s![c * p..(c + 1) * p, d * p..(d + 1) * p]);
-                let images = fast_ab(self.design.as_ref(), &block);
-                for row in 0..n {
-                    forms[[row, c, d]] = images.row(row).dot(&self.design.row(row));
-                }
-            }
-        }
-        forms
-    }
-
     fn predictor_moves(&self, along: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String> {
         along.iter().map(|direction| self.d_eta_from_d_beta(direction)).collect()
     }
@@ -1177,7 +1176,7 @@ impl MultinomialFamily {
             );
         }
         let probabilities = self.row_probabilities(eta);
-        let forms = self.row_forms(trace_weight);
+        let forms = row_forms(self.design.view(), trace_weight.view(), m);
         let mut eta_hessian = Array3::<f64>::zeros((n, m, m));
         let mut kernel = FisherDerivative::new(m, 2);
         let mut fisher_second = vec![0.0_f64; m * m];

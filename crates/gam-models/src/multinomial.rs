@@ -19,12 +19,13 @@ use crate::model_types::EstimationError;
 use crate::multinomial_predictive::{
     MultinomialPredictiveModel, MultinomialPredictiveMoments, predictive_standard_deviation,
 };
-use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
+use crate::multinomial_reml::{MultinomialFamily, centered_class_metric, row_forms, stacked};
 use crate::vector_response::MultinomialLogitLikelihood;
 use gam_data::{
     ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
     project_encoded_to_schema,
 };
+use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_problem::ResponseColumnKind;
 use gam_solve::estimate::PValueUnavailable;
@@ -812,192 +813,85 @@ fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> S
 }
 
 impl MultinomialSavedModel {
+    /// Every size and index of a saved model, which may come from a damaged file.
     pub fn validate(&self) -> Result<(), EstimationError> {
-        if self.p_per_class == 0 || self.n_active_classes == 0 {
+        let (p, m, n) = (self.p_per_class, self.n_active_classes, self.training_rows);
+        if p == 0 || m == 0 || self.reference_class_index != m {
             crate::bail_invalid_estim!(
-                "multinomial saved model dimensions must be nonzero, got P={} and K-1={}",
-                self.p_per_class,
-                self.n_active_classes,
-            );
-        }
-        if self.class_levels.len() != self.n_active_classes + 1 {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} class levels but K-1={}",
-                self.class_levels.len(),
-                self.n_active_classes,
-            );
-        }
-        if self.reference_class_index != self.n_active_classes {
-            crate::bail_invalid_estim!(
-                "multinomial saved reference index {} does not equal the final class index {}",
+                "a saved multinomial model has {p} coefficients for each of {m} classes and class {} as \
+                 the reference; both must be positive and the reference the last class",
                 self.reference_class_index,
-                self.n_active_classes,
             );
         }
-        let d = self
-            .p_per_class
-            .checked_mul(self.n_active_classes)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved coefficient dimension overflowed usize".to_string(),
-                )
-            })?;
-        if self.coefficients_flat.len() != d {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} coefficient values, expected {d}",
-                self.coefficients_flat.len(),
-            );
-        }
-        if self.training_table_kind.trim().is_empty() {
-            crate::bail_invalid_estim!(
-                "multinomial saved model training_table_kind must be non-empty"
-            );
-        }
-        if self.lambdas_per_block.len() != self.n_active_classes {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} lambda blocks, expected {}",
-                self.lambdas_per_block.len(),
-                self.n_active_classes,
-            );
-        }
-        let lambda_count = self
-            .lambdas_per_block
-            .iter()
-            .try_fold(0usize, |total, &count| total.checked_add(count))
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved lambda count overflowed usize".to_string(),
-                )
-            })?;
-        if lambda_count != self.lambdas.len() {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} lambdas but its blocks require {lambda_count}",
-                self.lambdas.len(),
-            );
-        }
-        if self
-            .lambdas_per_block
-            .iter()
-            .any(|&count| count != self.lambda_labels.len())
-        {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} lambda labels but block sizes {:?}",
-                self.lambda_labels.len(),
-                self.lambdas_per_block,
-            );
-        }
-        if self
-            .lambda_labels
-            .iter()
-            .any(|label| label.trim().is_empty())
-        {
-            crate::bail_invalid_estim!("multinomial saved model lambda labels must be non-empty");
-        }
-        let covariance_len = d.checked_mul(d).ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "multinomial saved covariance dimension overflowed usize".to_string(),
-            )
-        })?;
-        if self.coefficient_covariance_flat.len() != covariance_len {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} covariance values, expected {covariance_len}",
-                self.coefficient_covariance_flat.len(),
-            );
-        }
-        if self.coefficient_influence_flat.len() != covariance_len {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} influence values, expected {covariance_len}",
-                self.coefficient_influence_flat.len(),
-            );
-        }
-        if let Some(correction) = self.smoothing_correction_flat.as_ref() {
-            // A correction that is present but mis-shaped is worse than one that
-            // is absent: absence is typed and the consumers fall back to the
-            // conditional definition, while a wrong shape would silently pair a
-            // ρ-uncertainty term with the wrong coefficients.
-            if correction.len() != covariance_len {
+        let size = |rows: usize, columns: usize| {
+            rows.checked_mul(columns).ok_or_else(|| {
+                EstimationError::InvalidInput(format!(
+                    "a saved multinomial model cannot hold {rows} x {columns} values"
+                ))
+            })
+        };
+        let (d, penalties) = (size(p, m)?, self.lambda_labels.len());
+        let square = size(d, d)?;
+        for (what, found, expected) in [
+            ("class levels", self.class_levels.len(), m + 1),
+            ("blocks of smoothing parameters", self.lambdas_per_block.len(), m),
+            ("smoothing parameters", self.lambdas.len(), size(m, penalties)?),
+            ("degrees of freedom of a class", self.edf_per_class.len(), m),
+            ("degrees of freedom of a penalty", self.edf_per_penalty.len(), self.lambdas.len()),
+            ("training labels", self.training_class_index.len(), n),
+        ] {
+            if found != expected {
                 crate::bail_invalid_estim!(
-                    "multinomial saved model has {} smoothing-correction values, expected \
-                     {covariance_len}",
-                    correction.len(),
+                    "a saved multinomial model has {found} {what}, expected {expected}"
                 );
             }
         }
-        if let Some((index, value)) = self
-            .coefficients_flat
-            .iter()
-            .chain(self.coefficient_covariance_flat.iter())
-            .chain(self.smoothing_correction_flat.iter().flatten())
-            .chain(self.coefficient_influence_flat.iter())
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
+        let numbers: [(&str, &[f64], usize); 8] = [
+            ("coefficients", &self.coefficients_flat, d),
+            ("covariance values", &self.coefficient_covariance_flat, square),
+            ("influence values", &self.coefficient_influence_flat, square),
+            ("joint-penalty values", &self.joint_penalty_flat, square),
+            ("training design values", &self.training_design_flat, size(n, p)?),
+            ("training weights", &self.training_weights, n),
+            ("prior weights", &self.prior_row_weights, n),
+            // Its absence is stated by the type.
+            (
+                "smoothing-correction values",
+                self.smoothing_correction_flat.as_deref().unwrap_or_default(),
+                self.smoothing_correction_flat.as_ref().map_or(0, |_| square),
+            ),
+        ];
+        for (what, values, expected) in numbers {
+            if values.len() != expected {
+                crate::bail_invalid_estim!(
+                    "a saved multinomial model has {} {what}, expected {expected}",
+                    values.len()
+                );
+            }
+            if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+                crate::bail_invalid_estim!(
+                    "number {index} of a saved multinomial model's {what} is {}",
+                    values[index]
+                );
+            }
+        }
+        if self.lambdas_per_block.iter().any(|&count| count != penalties) {
             crate::bail_invalid_estim!(
-                "multinomial saved numeric payload is non-finite at combined index {index}: {value}"
+                "a saved multinomial model names {penalties} penalties of a class, but its blocks \
+                 have {:?}",
+                self.lambdas_per_block,
             );
         }
-        // #2612: the training frame is what makes the published posterior mean
-        // computable at all, so its shape is a contract, not a hint.
-        let design_len = self
-            .training_rows
-            .checked_mul(self.p_per_class)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved training design size overflowed usize".to_string(),
-                )
-            })?;
-        if self.training_design_flat.len() != design_len {
+        let mut names = self.lambda_labels.iter().chain([&self.training_table_kind]);
+        if names.any(|name| name.trim().is_empty()) {
             crate::bail_invalid_estim!(
-                "multinomial saved model has {} training design values, expected \
-                 {design_len} = {} rows x {} columns",
-                self.training_design_flat.len(),
-                self.training_rows,
-                self.p_per_class,
+                "a saved multinomial model has a penalty or a kind of table without a name"
             );
         }
-        if self.training_class_index.len() != self.training_rows
-            || self.training_weights.len() != self.training_rows
-            || self.prior_row_weights.len() != self.training_rows
-        {
+        if let Some(label) = self.training_class_index.iter().find(|&&label| label as usize > m) {
             crate::bail_invalid_estim!(
-                "multinomial saved model has {} training rows, {} labels, {} weights and {} \
-                 prior weights",
-                self.training_rows,
-                self.training_class_index.len(),
-                self.training_weights.len(),
-                self.prior_row_weights.len(),
-            );
-        }
-        let n_classes = self.class_levels.len();
-        if let Some(label) = self
-            .training_class_index
-            .iter()
-            .find(|&&label| label as usize >= n_classes)
-        {
-            crate::bail_invalid_estim!(
-                "multinomial saved training label {label} is outside 0..{n_classes}"
-            );
-        }
-        if self.joint_penalty_flat.len() != covariance_len {
-            crate::bail_invalid_estim!(
-                "multinomial saved model has {} joint-penalty values, expected {covariance_len}",
-                self.joint_penalty_flat.len(),
-            );
-        }
-        if let Some((index, value)) = self
-            .training_design_flat
-            .iter()
-            .chain(self.training_weights.iter())
-            .chain(self.prior_row_weights.iter())
-            .chain(self.joint_penalty_flat.iter())
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            crate::bail_invalid_estim!(
-                "multinomial saved training payload is non-finite at combined index \
-                 {index}: {value}"
+                "a saved multinomial model has the training label {label}, but {} classes",
+                m + 1
             );
         }
         for span in &self.smooth_term_spans {
@@ -1203,97 +1097,38 @@ impl MultinomialSavedModel {
         x_new: ArrayView2<'_, f64>,
         correction: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, EstimationError> {
-        let p = self.p_per_class;
-        let m = self.n_active_classes;
-        let k = self.class_levels.len();
-        let d = p * m;
-        if correction.dim() != (d, d) {
+        let (m, k) = (self.n_active_classes, self.class_levels.len());
+        if x_new.ncols() != self.p_per_class {
             crate::bail_invalid_estim!(
-                "multinomial predict: smoothing correction is {}x{}, expected {d}x{d}",
-                correction.nrows(),
-                correction.ncols(),
-            );
-        }
-        if x_new.ncols() != p {
-            crate::bail_invalid_estim!(
-                "multinomial predict: design has {} columns, expected {p}",
+                "multinomial predict: design has {} columns, expected {}",
                 x_new.ncols(),
+                self.p_per_class,
             );
         }
-        let coefficients = self.coefficients_active()?;
-        let rows = x_new.nrows();
-        let mut out = Array2::<f64>::zeros((rows, k));
-        let mut gram = Array2::<f64>::zeros((m, m));
-        // `C x_b` for each active block `b`, reused across `a` and across classes.
-        let mut correction_times_x = Array2::<f64>::zeros((m, d));
-        let mut probabilities = vec![0.0_f64; k];
-        for row in 0..rows {
-            let x = x_new.row(row);
-            for b in 0..m {
-                for i in 0..d {
-                    let mut acc = 0.0;
-                    for j in 0..p {
-                        acc += correction[[i, b * p + j]] * x[j];
-                    }
-                    correction_times_x[[b, i]] = acc;
-                }
-            }
-            for a in 0..m {
-                for b in 0..m {
-                    let mut acc = 0.0;
-                    for j in 0..p {
-                        acc += correction_times_x[[b, a * p + j]] * x[j];
-                    }
-                    gram[[a, b]] = acc;
-                }
-            }
-            let eta: Vec<f64> = (0..m)
-                .map(|a| (0..p).map(|i| x[i] * coefficients[[i, a]]).sum::<f64>())
-                .collect();
-            multinomial_logit_probabilities_into(&eta, &mut probabilities);
-            for class in 0..k {
-                let jacobian: Vec<f64> = (0..m)
-                    .map(|a| {
-                        let delta = if class == a { 1.0 } else { 0.0 };
-                        probabilities[class] * (delta - probabilities[a])
-                    })
-                    .collect();
-                let mut variance = 0.0;
-                for a in 0..m {
-                    for b in 0..m {
-                        variance += jacobian[a] * gram[[a, b]] * jacobian[b];
-                    }
-                }
-                if !variance.is_finite() {
-                    crate::bail_invalid_estim!(
-                        "the smoothing correction of class {class} is not finite at prediction row {row}"
-                    );
-                }
-                // `C` is PSD by construction (`J V_ρ Jᵀ` with `V_ρ` PSD), so a
-                // negative quadratic form here is round-off on a direction the
-                // correction does not reach, not a measurement. Clamping at zero
-                // is exact for that case and the alternative — a NaN from
-                // `sqrt` — would destroy an otherwise valid band.
-                out[[row, class]] = variance.max(0.0);
-            }
+        let forms = row_forms(x_new, correction, m);
+        let logits = x_new.dot(&self.coefficients_active()?);
+        let probabilities = MultinomialLogitLikelihood::with_classes(k)?.probabilities(logits.view());
+        let variance = Array2::from_shape_fn((x_new.nrows(), k), |(row, class)| {
+            let own = probabilities.row(row);
+            let jacobian =
+                Array1::from_shape_fn(m, |a| own[class] * (f64::from(class == a) - own[a]));
+            jacobian.dot(&forms.index_axis(ndarray::Axis(0), row).dot(&jacobian))
+        });
+        if let Some(((row, class), _)) = variance.indexed_iter().find(|(_, value)| !value.is_finite()) {
+            crate::bail_invalid_estim!(
+                "the smoothing correction of class {class} is not finite at prediction row {row}"
+            );
         }
-        Ok(out)
+        // `C = J V_ρ Jᵀ` is positive semidefinite, so what is below zero is the rounding of a
+        // direction the correction doesn't reach.
+        Ok(variance.mapv(|value| value.max(0.0)))
     }
 
     /// The posterior mode in the stacked class-major order the joint covariance,
     /// the joint penalty and [`crate::multinomial_predictive`] all use:
     /// `θ[a·P + i] = β[i, a]`.
     pub(crate) fn stacked_mode(&self) -> Result<Array1<f64>, EstimationError> {
-        let coefficients = self.coefficients_active()?;
-        let p = self.p_per_class;
-        let m = self.n_active_classes;
-        let mut theta = Array1::<f64>::zeros(p * m);
-        for a in 0..m {
-            for i in 0..p {
-                theta[a * p + i] = coefficients[[i, a]];
-            }
-        }
-        Ok(theta)
+        Ok(stacked(&self.coefficients_active()?))
     }
 
     /// Posterior-predictive moments at fresh design rows, by the ratio of
@@ -1373,8 +1208,7 @@ impl MultinomialSavedModel {
             .with_row_weights(Array1::from(self.training_weights.clone()))?
             .value_gradient_hessian(logits.view(), observed.view())?;
         let information = dense_block_xtwx(design.view(), curvature.view(), None)?;
-        let scores = design.t().dot(&residual);
-        let gradient = Array1::from_shape_fn(d, |i| scores[[i % p, i / p]]);
+        let gradient = stacked(&design.t().dot(&residual));
         let hessian = &information + &penalty;
         let working_moment = information.dot(&theta) + &gradient;
         let influence = self.coefficient_influence()?;
@@ -1439,12 +1273,10 @@ impl MultinomialSavedModel {
             let permute_matrix = |matrix: &Array2<f64>| {
                 Array2::from_shape_fn((d, d), |(r, c)| matrix[[order[r], order[c]]])
             };
-            let class_contrast = Array2::from_shape_fn((m, m), |(a, b)| {
-                f64::from(u8::from(a == b)) - 1.0 / k as f64
-            });
+            let class_contrast = centered_class_metric(m, k);
             let joint_structural: Vec<Array2<f64>> = structural
                 .iter()
-                .map(|local| gam_problem::penalty_matrix::kronecker_product(&class_contrast, local))
+                .map(|local| kronecker_product(&class_contrast, local))
                 .collect();
             let joint_moment = permute_vector(&working_moment);
             out.push(MultinomialSmoothSignificance {
@@ -2733,8 +2565,7 @@ pub fn fit_penalized_multinomial_formula(
     // The covariance and the smoothing correction beside it are published in raw units, so that they
     // add up and belong to the raw coefficients. The influence matrix stays in the basis of the fit,
     // since its penalized columns are the same in both.
-    let joint_to_raw =
-        gam_problem::penalty_matrix::kronecker_product(&Array2::eye(m), &to_raw);
+    let joint_to_raw = kronecker_product(&Array2::eye(m), &to_raw);
     let to_raw_units = |matrix: &Array2<f64>| -> Vec<f64> {
         joint_to_raw.dot(matrix).dot(&joint_to_raw.t()).iter().copied().collect()
     };
