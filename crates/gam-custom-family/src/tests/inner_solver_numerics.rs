@@ -715,82 +715,12 @@ fn a_refused_step_is_excluded_from_the_next_radius() {
     );
 }
 
-/// The realized reduction is a difference of two evaluations, so each carries half
-/// of the ceiling; an evaluation of unknown rounding carries what was measured.
-#[test]
-fn the_evaluation_band_is_half_the_ceiling_or_the_larger_measurement() {
-    assert_eq!(joint_objective_evaluation_band(0.0, 2.0), 1.0);
-    assert_eq!(joint_objective_evaluation_band(3.0, 2.0), 3.0);
-    assert_eq!(joint_objective_evaluation_band(0.0, f64::INFINITY), 0.0);
-}
-
-/// A change of the objective that a finer step doesn't shrink is rounding, but only up to what the
-/// sums behind the objective can round by (#2612, #2718, #2748, #2959).
-///
-/// The ladders are measured ones, as `(‖δ‖, actual change, predicted change)`. Beyond its sums a
-/// claim is something else: the error of a quadratic model far outside its range, or two
-/// evaluators that disagree by a constant.
-#[test]
-fn a_ladder_measures_rounding_up_to_what_its_sums_can_carry() {
-    let sums = |summed_terms, magnitude, logdet_roundoff| ObjectiveAccumulation {
-        summed_terms,
-        magnitude,
-        logdet_roundoff,
-    };
-    let penalty: &[_] =
-        &[(1.0e-1, -2.6e-10, 6.7e-11), (1.0e-4, -2.1e-10, 5.9e-13), (1.0e-7, -1.9e-10, 5.9e-16)];
-    let cancelling: &[_] = &[
-        (1.034222e-5, -6.883027e-11, 5.176451e-16),
-        (2.309286e-6, -1.837535e-10, 2.053588e-16),
-        (3.608260e-8, -6.112799e-11, 3.605685e-18),
-    ];
-    let floored: &[_] = &[(1.0e-4, -3.0e-7, 1.0e-8), (1.0e-7, -6.0e-8, 1.0e-14)];
-    let far: &[_] = &[(2.144e5, -2.063e11, 2.064e10), (8.376e2, -8.049e8, 1.609e8)];
-    let two_evaluators: &[_] = &[
-        (2.074986e-4, -2.482921e-10, 2.031140e-13),
-        (1.037493e-4, -3.444886e-4, 1.523355e-13),
-        (1.621083e-6, -3.444896e-4, 3.161259e-15),
-        (1.036508e-12, -3.444889e-4, 2.029211e-21),
-    ];
-    // 3,000 rows and 432 penalty entries, with what the penalty summed at both ends.
-    let summed = ObjectiveAccumulation::between_endpoints(
-        3000,
-        432,
-        [2.837656175870e3, 2.837656520358e3],
-        [0.5 * 1.352930e8, 0.5 * 1.352930e8],
-        [0.0, 0.0],
-    );
-    for (name, sums, ladder, claim, admitted) in [
-        ("a penalty that cancels", sums(344, 2.0e8, 0.0), penalty, 2.1e-10, true),
-        ("a sum of unknown size", sums(1, f64::NAN, 0.0), penalty, 2.1e-10, true),
-        ("1,664 penalty entries", sums(180 + 1664, 6.005779e6, 0.0), cancelling, 6.11e-11, true),
-        ("a prior at its floor", sums(160, 2.2e2, 1.34e-4), floored, 6.0e-8, true),
-        ("a prior of unknown rounding", sums(160, 2.2e2, f64::NAN), floored, 6.0e-8, true),
-        ("the same without the prior", sums(160, 2.2e2, 0.0), floored, 6.0e-8, false),
-        ("a step far too long", sums(6000, 1.0e12, 0.0), far, 9.658e8, false),
-        ("two evaluators", summed, two_evaluators, 3.444896e-4, false),
-    ] {
-        let mut witness = ObjectiveResolutionWitness::default();
-        witness.start_ladder();
-        for &(step, actual, predicted) in ladder {
-            witness.observe(step, actual, predicted, sums);
-        }
-        let (found, other) = if admitted {
-            (witness.measured(), witness.refused().is_none())
-        } else {
-            let (found, ceiling) = witness.refused().expect(name);
-            (found, witness.measured() == 0.0 && ceiling == sums.roundoff_ceiling())
-        };
-        assert!((found - claim).abs() <= 0.01 * claim && other, "{name}: {witness:?}");
-    }
-}
-
 /// Two evaluations of an objective near 1.2e5 differed by 2.2e-10 at one point. That is no reason
 /// to refuse a step.
 #[test]
 fn rounding_at_a_large_objective_refuses_no_step() {
     let objective = 1.218530e5;
-    assert!(joint_objective_roundoff_slack(objective, objective + 2.183e-10, 0.0) > 2.183e-10);
+    assert!(joint_objective_roundoff_slack(objective, objective + 2.183e-10) > 2.183e-10);
 }
 
 /// The generalized eigenvalues `γ` of a design's Gram matrix `G` against a penalty `S` give the
