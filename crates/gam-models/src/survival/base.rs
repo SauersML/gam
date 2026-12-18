@@ -2251,7 +2251,7 @@ impl WorkingModelSurvival {
     }
 
     /// `G(β) = Σ w·(e^{η_exit} − e^{η_entry})`, the cumulative hazard the rows collect, which the
-    /// log likelihood subtracts.
+    /// log likelihood subtracts. It is not a number where an event has no hazard.
     pub fn exposure(
         &self,
         beta: ArrayView1<'_, f64>,
@@ -2261,6 +2261,9 @@ impl WorkingModelSurvival {
         (0..self.nrows())
             .filter(|&i| self.sampleweight[i] > 0.0)
             .map(|i| {
+                if self.event_target[i] > 0 && workspace.derivative[i] <= 0.0 {
+                    return f64::NAN;
+                }
                 let before =
                     if self.entry_at_origin[i] { 0.0 } else { workspace.eta_entry[i].exp() };
                 self.sampleweight[i] * (workspace.eta_exit[i].exp() - before)

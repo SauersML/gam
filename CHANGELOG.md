@@ -37,6 +37,11 @@
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
   posterior, as in every other fit with a curved mean, and the prior counts in it.
+- **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
+  the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
+- **Draws of a survival model with late entry and few events reach a baseline that hardly rises.** The
+  posterior can have a narrow corner there, which the chains seldom entered without any sign of it. With 24
+  events the level of a Weibull hazard spread up to 16% too little.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
