@@ -53,12 +53,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 mod alo_replay;
 pub mod deviation_runtime;
+mod saved_posterior;
 pub use alo_replay::BernoulliMarginalSlopeSavedAloReplay;
 pub(crate) use alo_replay::{
-    BernoulliMarginalSlopeSavedAloReplayInput, replay_saved_bernoulli_marginal_slope_alo,
+    BernoulliMarginalSlopeSavedRows, replay_saved_bernoulli_marginal_slope_alo,
 };
 pub use deviation_runtime::DeviationRuntime;
 pub use moving_law_rule::{MovingLawArm, MovingLawArmScore, MovingLawCertificate};
+pub use saved_posterior::BernoulliMarginalSlopePosterior;
 
 #[derive(Clone, Debug)]
 pub struct DeviationBlockConfig {

@@ -10,14 +10,11 @@ use gam_models::inference::model::{
     gaussian_location_scale_mean_beta, gaussian_location_scale_saved_response_scale,
     gaussian_location_scale_saved_sigma_floor, location_scale_noise_beta,
 };
-use gam_models::inference::predict_io::{BernoulliMarginalSlopePredictor, LatentConditioningSpan};
 use gam_problem::LikelihoodSpec;
 
 pub trait FittedModelPredictExt {
     /// The predictor of the saved model, or why its state cannot be replayed.
     fn predictor(&self) -> Result<Box<dyn Predictor>, String>;
-    fn bernoulli_marginal_slope_predictor(&self)
-    -> Result<BernoulliMarginalSlopePredictor, String>;
 }
 
 impl FittedModelPredictExt for FittedModel {
@@ -81,62 +78,6 @@ impl FittedModelPredictExt for FittedModel {
                 );
             }
         })
-    }
-
-    fn bernoulli_marginal_slope_predictor(
-        &self,
-    ) -> Result<BernoulliMarginalSlopePredictor, String> {
-        if !matches!(
-            self.predict_model_class(),
-            PredictModelClass::BernoulliMarginalSlope
-        ) {
-            return Err(format!(
-                "bernoulli_marginal_slope_predictor: model is not a bernoulli marginal-slope \
-                 model (class {:?})",
-                self.predict_model_class()
-            ));
-        }
-        let runtime = self
-            .saved_prediction_runtime()
-            .map_err(|err| format!("bernoulli marginal-slope predictor runtime: {err}"))?;
-        let unified = self.unified().ok_or_else(|| {
-            "bernoulli marginal-slope predictor requires a unified fit".to_string()
-        })?;
-        let payload = self.payload();
-        let z_column = payload.z_column().cloned().ok_or_else(|| {
-            "bernoulli marginal-slope predictor requires a saved z column".to_string()
-        })?;
-        BernoulliMarginalSlopePredictor::from_unified(
-            unified,
-            z_column,
-            payload.latent_z_normalization.ok_or_else(|| {
-                "marginal-slope predictor requires saved latent-z normalization".to_string()
-            })?,
-            payload.latent_measure.clone().ok_or_else(|| {
-                "marginal-slope predictor requires a saved latent measure".to_string()
-            })?,
-            payload.marginal_baseline.ok_or_else(|| {
-                "marginal-slope predictor requires a saved marginal baseline".to_string()
-            })?,
-            payload.baseline_slope.ok_or_else(|| {
-                "marginal-slope predictor requires a saved slope baseline".to_string()
-            })?,
-            runtime.inverse_link.clone().ok_or_else(|| {
-                "marginal-slope predictor requires a resolved inverse link".to_string()
-            })?,
-            self.family_state
-                .frailty()
-                .ok_or_else(|| {
-                    "marginal-slope predictor requires a saved frailty spec".to_string()
-                })?
-                .clone(),
-            runtime.score_warp,
-            runtime.link_deviation,
-            runtime.latent_z_conditional_calibration,
-            // The Bernoulli predictor's primary design IS the marginal design.
-            LatentConditioningSpan::PrimaryDesign,
-            runtime.residual_repair,
-        )
     }
 }
 
