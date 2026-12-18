@@ -99,18 +99,11 @@ def _draw_levels(effect: PartialEffect, ax: Any) -> None:
     pointwise, simultaneous = _band_labels(effect)
     positions = np.arange(effect.fit.size)
     bands = (
-        (
-            effect.simultaneous_lower,
-            effect.simultaneous_upper,
-            simultaneous,
-            {"ecolor": _POINTWISE, "elinewidth": 1, "capsize": 6},
-        ),
-        (effect.lower, effect.upper, pointwise, {"ecolor": _LINE, "elinewidth": 2, "capsize": 3}),
+        (effect.simultaneous_upper, simultaneous, {"ecolor": _POINTWISE, "elinewidth": 1, "capsize": 6}),
+        (effect.upper, pointwise, {"ecolor": _LINE, "elinewidth": 2, "capsize": 3}),
     )
-    # Under a curved link the fitted value is not the middle of its band.
-    for lower, upper, label, style in bands if effect.band_missing is None else ():
-        middle, half = 0.5 * (lower + upper), 0.5 * (upper - lower)
-        ax.errorbar(positions, middle, yerr=half, fmt="none", label=label, **style)
+    for upper, label, style in bands if effect.band_missing is None else ():
+        ax.errorbar(positions, effect.fit, yerr=upper - effect.fit, fmt="none", label=label, **style)
     ax.plot(positions, effect.fit, "o", color=_LINE, label="fit")
     ax.axhline(0.0, color="#94a3b8", linestyle="--", linewidth=1)
     ax.set_xticks(positions)

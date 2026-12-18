@@ -187,7 +187,7 @@ pub fn reported_covariance<'a>(
 pub(crate) fn posterior_mean_missing(fit: &UnifiedFitResult) -> Option<String> {
     match &fit.artifacts.posterior_center {
         PosteriorCenter::NotFound(reason) => Some(reason.clone()),
-        PosteriorCenter::AtCoefficients | PosteriorCenter::Shifted { .. } => {
+        PosteriorCenter::AtCoefficients | PosteriorCenter::Beside { .. } => {
             fit.posterior_moment_decline().map(|decline| decline.summary())
         }
     }
@@ -202,8 +202,17 @@ pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
     ))
 }
 
-/// The normal law of a fit's coefficients behind every band whose covariance the caller does not
-/// name. Under a curved link neither moment is that of the mode.
+/// The coefficients of the curves of `fit`: the mean of the published posterior, or the fitted ones
+/// where the data say too little for it ([`band_missing`]).
+pub fn curve_coefficients(fit: &UnifiedFitResult) -> Result<Array1<f64>, EstimationError> {
+    match band_missing(fit) {
+        Some(_) => Ok(fit.beta.clone()),
+        None => fit.posterior_mean(fit.published_covariance_mode()),
+    }
+}
+
+/// The normal law of a fit's coefficients behind every curve and band whose covariance the caller does
+/// not name.
 pub(crate) struct PublishedPosterior<'a> {
     pub center: Array1<f64>,
     covariance: PredictionCovarianceBackend<'a>,
@@ -211,11 +220,8 @@ pub(crate) struct PublishedPosterior<'a> {
 
 impl<'a> PublishedPosterior<'a> {
     pub fn of(fit: &'a UnifiedFitResult, label: &str) -> Result<Self, EstimationError> {
-        let center = match fit.posterior_shift()? {
-            Some(shift) => &fit.beta + shift,
-            None => fit.beta.clone(),
-        };
         let source = fit.published_covariance_mode();
+        let center = fit.posterior_mean(source)?;
         let covariance = reported_covariance(fit, center.len(), source, label)?;
         Ok(Self { center, covariance })
     }

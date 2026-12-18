@@ -10,7 +10,8 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_math::special::{logistic, softplus};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_inference::predict::{
-    BandRequest, InferenceCovarianceMode, PosteriorPrediction, RowTerms, predict_gam_posterior,
+    BandRequest, InferenceCovarianceMode, PosteriorPrediction, RowTerms, curve_coefficients,
+    predict_gam_posterior,
 };
 use gam_problem::{EstimationError, InverseLink, StandardLink};
 use gam_solve::estimate::reml::JeffreysHalfLogDet;
@@ -266,9 +267,11 @@ fn a_separated_fit_averages_over_its_own_posterior() {
 }
 
 #[test]
-fn a_posterior_without_a_centre_refuses_every_average() {
+fn without_a_centre_curves_are_at_the_coefficients_and_predictions_refuse() {
     let mut model = fitted("binomial", 300, &[40, 130, 170, 220, 285]).expect("a fit");
     model.fit.artifacts.posterior_center = PosteriorCenter::NotFound("too few events".to_string());
     let error = predicted(&model).expect_err("no centre");
     assert!(error.to_string().contains("too few events"), "{error}");
+    // The coefficients of a term's curve, of a difference and of the report.
+    assert_eq!(curve_coefficients(&model.fit).expect("the curve needs no centre"), model.fit.beta);
 }

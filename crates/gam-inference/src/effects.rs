@@ -68,11 +68,11 @@ pub(crate) struct EffectReport {
 }
 
 impl EffectReport {
-    /// `NaN` throughout, for a curve that has no band.
-    pub(crate) fn missing(rows: usize) -> Self {
-        let none = Array1::from_elem(rows, f64::NAN);
+    /// The curve `center` where no band can be given. The rest is `NaN`.
+    pub(crate) fn missing(center: Array1<f64>) -> Self {
+        let none = Array1::from_elem(center.len(), f64::NAN);
         Self {
-            center: none.clone(),
+            center,
             se: none.clone(),
             lower: none.clone(),
             upper: none,

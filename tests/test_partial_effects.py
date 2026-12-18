@@ -45,27 +45,28 @@ def gaussian():
 
 
 def _block(model, term, rows, source="smoothing-corrected"):
-    """The columns of ``term`` at ``rows``, its coefficients, and the centre and the covariance
-    named ``source`` of their posterior."""
+    """The columns of ``term`` at ``rows``, with the mean and the covariance named ``source`` of
+    its coefficients."""
     (block,) = [b for b in model.term_blocks if b.name == term]
     part = slice(block.start, block.end)
     design = model.design_matrix(rows)
     covariance = getattr(design, "covariance_" + source.replace("-", "_"))[part, part]
-    return design.matrix[:, part], design.coefficients[part], design.posterior_center[part], covariance
+    corrected = source == "smoothing-corrected"
+    mean = design.posterior_center_smoothing_corrected if corrected else design.posterior_center
+    return design.matrix[:, part], mean[part], covariance
 
 
-def _assert_effect(effect, columns, beta, center, covariance):
-    np.testing.assert_allclose(effect.fit, columns @ beta, rtol=0.0, atol=1e-10)
+def _assert_effect(effect, columns, mean, covariance):
+    np.testing.assert_allclose(effect.fit, columns @ mean, rtol=0.0, atol=1e-10)
     error = np.sqrt(np.einsum("ij,jk,ik->i", columns, covariance, columns))
     np.testing.assert_allclose(effect.se, error, rtol=1e-8)
-    middle = columns @ center
     for prefix, critical in (
         ("", effect.pointwise_critical),
         ("simultaneous_", effect.simultaneous_critical),
     ):
         for side, sign in (("lower", -1.0), ("upper", 1.0)):
             bound = getattr(effect, prefix + side)
-            np.testing.assert_allclose(bound, middle + sign * critical * effect.se, atol=1e-9)
+            np.testing.assert_allclose(bound, effect.fit + sign * critical * effect.se, atol=1e-9)
 
 
 @pytest.mark.parametrize("term", AXES)
@@ -86,7 +87,7 @@ def test_an_effect_is_the_block_of_its_term(data, model, term):
     _assert_effect(effect, *blocks[0])
     # Points that are off together need no wider band: those of a line, which has one coefficient,
     # and the levels of a group, which share the error of the intercept.
-    columns, _, _, covariance = blocks[0]
+    columns, _, covariance = blocks[0]
     correlation = columns @ covariance @ columns.T / np.outer(effect.se, effect.se)
     ratio = effect.simultaneous_critical / effect.pointwise_critical
     # The numerator is simulated.
@@ -105,14 +106,15 @@ def test_the_effects_add_up_to_the_predictor(data, model):
     by_level = dict(zip(levels.labels(), levels.fit))
     assert by_level["b"] - by_level["a"] == pytest.approx(SHIFTS["b"], abs=0.15)
     assert by_level["c"] - by_level["a"] == pytest.approx(SHIFTS["c"], abs=0.15)
-    _, (intercept,), _, _ = _block(model, model.term_blocks[0].name, data)
+    _, (intercept,), _ = _block(model, model.term_blocks[0].name, data)
     assert abs(intercept) > 1.0
     total = intercept + np.array([by_level[level] for level in data["g"]])
     for term, axes in AXES.items():
         if term != "g":
             grid = np.column_stack([data[name] for name in axes])
             total += model.partial_dependence(term, grid=grid).fit
-    predictor = np.asarray(model.predict(data, return_type="dict")["linear_predictor_plugin"])
+    design = model.design_matrix(data)
+    predictor = design.matrix @ design.posterior_center_smoothing_corrected
     np.testing.assert_allclose(total, predictor, rtol=0.0, atol=1e-9)
 
 
@@ -180,8 +182,8 @@ def test_a_group_without_events_has_the_spread_of_its_posterior():
     y = np.concatenate([np.arange(40) % 2, np.arange(40) % 4 == 0, np.zeros(40)]).astype(float)
     model = gamfit.fit({"g": g, "y": y}, "y ~ g", family="binomial")
     effect = model.partial_dependence("g")
-    columns, *posterior = _block(model, "g", {"g": effect.labels()}, effect.covariance_source)
-    _assert_effect(effect, columns, *posterior)
+    columns, mean, covariance = _block(model, "g", {"g": effect.labels()}, effect.covariance_source)
+    _assert_effect(effect, columns, mean, covariance)
     (block,) = [b for b in model.term_blocks if b.name == "g"]
     part = slice(block.start, block.end)
     at_coefficients = columns @ model.summary().covariance[part, part] @ columns.T
@@ -193,17 +195,24 @@ def test_a_group_without_events_has_the_spread_of_its_posterior():
 
 
 def test_a_curve_without_a_posterior_mean_stands_alone(data, model):
-    """The data can say too little for the mean that a band lies around. The curve needs none."""
+    """The data can say too little for the mean that a band lies around. The curve is that of the
+    coefficients then."""
     saved = json.loads(model.dumps())
     artifacts = saved["model"]["fit_result"]["artifacts"]
     artifacts["posterior_center"] = {"NotFound": "too few events"}
     bare = gamfit.loads(json.dumps(saved).encode())
-    for term in AXES:
-        whole = model.partial_dependence(term, n_points=15)
+    for term, axes in AXES.items():
+        assert model.partial_dependence(term, n_points=15).band_missing is None
         with pytest.warns(GamInferenceWarning, match="no band: too few events"):
             effect = bare.partial_dependence(term, n_points=15)
-        np.testing.assert_array_equal(effect.fit, whole.fit)
-        assert whole.band_missing is None and "too few events" in effect.band_missing
+        swept = {"g": effect.labels()} if term == "g" else dict(zip(axes, effect.grid.T))
+        rows = {name: [values[0]] * len(effect.fit) for name, values in data.items() if name != "y"}
+        design = model.design_matrix({**rows, **swept})
+        (block,) = [b for b in model.term_blocks if b.name == term]
+        part = slice(block.start, block.end)
+        curve = design.matrix[:, part] @ design.coefficients[part]
+        np.testing.assert_allclose(effect.fit, curve, rtol=0.0, atol=1e-10)
+        assert "too few events" in effect.band_missing
         bands = [effect.lower, effect.upper, effect.simultaneous_lower, effect.simultaneous_upper]
         assert np.isnan([effect.se, *bands]).all()
         assert np.isnan([effect.pointwise_critical, effect.simultaneous_critical]).all()
@@ -212,11 +221,12 @@ def test_a_curve_without_a_posterior_mean_stands_alone(data, model):
     assert [len(axis.lines) > 0 for axis in axes] == [True, True, True, False]
     plt.close("all")
 
-    asked = {"view": "x", "group": "g", "n": 5, "return_type": "dict"}
-    whole = model.difference_smooth(**asked)
     with pytest.warns(GamInferenceWarning, match="too few events"):
-        table = bare.difference_smooth(**asked)
-    np.testing.assert_array_equal(table["diff"], whole["diff"])
+        table = bare.difference_smooth(view="x", group="g", n=5, return_type="dict")
+        levels = bare.partial_dependence("g")
+    of = dict(zip(levels.labels(), levels.fit))
+    apart = [of[one] - of[two] for one, two in zip(table["level_1"], table["level_2"])]
+    np.testing.assert_allclose(table["diff"], apart, rtol=0.0, atol=1e-10)
     assert np.isnan([table[name] for name in ("se", "lower", "upper", "critical")]).all()
 
     # The report needs no prediction. It says what it leaves out.
@@ -229,7 +239,7 @@ def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):
     """The number was once moved to the ends of its training range, here 0.5 and 2."""
     z = np.array([-0.5, 0.0, 1.0, 3.0, 4.0])
     (value,) = gaussian.partial_dependence("s(x, by=z, k=8)", grid=[0.25]).fit
-    intercept = gaussian.summary().coefficients[0]["estimate"]
+    _, (intercept,), _ = _block(gaussian, gaussian.term_blocks[0].name, {"x": [0.25], "z": [0.0]})
     predicted = gaussian.predict({"x": np.full(5, 0.25), "z": z})
     np.testing.assert_allclose(predicted, intercept + z * value, rtol=0.0, atol=1e-9)
 

@@ -35,12 +35,16 @@ print(dict(zip(school.labels(), school.fit)))
 ```
 
 - **Two bands.** `lower` and `upper` cover the truth at one age. The simultaneous
-  band covers the whole curve at once; use it to ask whether the curve is flat. Under a
-  curved link the curve need not run through the middle of its band: the band is that of the
-  posterior, as in [`predict`](predictions.md#the-design-matrix).
+  band covers the whole curve at once; use it to ask whether the curve is flat. Curve and
+  bands are the mean and the spread of one posterior, averaged over the smoothing
+  parameters as in [`predict`](predictions.md#the-design-matrix).
 - **No band.** With very few events the data can say too little for a posterior mean, and
-  `predict` refuses. The curve needs none and is still given. Its standard errors and bands
-  are `NaN` (empty fields in a CSV file), and a warning gives the reason.
+  `predict` refuses. The curve is still given, at the best coefficients. Its standard errors
+  and bands are `NaN` (empty fields in a CSV file), and a warning gives the reason.
+- **What they add up to.** The curves of all terms and the intercept of the same posterior
+  add up to `design.matrix @ design.posterior_center_smoothing_corrected` of
+  `design = model.design_matrix(data)`. `model.summary()` lists the coefficients at the best
+  smoothing parameters, which can differ slightly.
 - **Scale.** The curve is the term's part of the linear predictor, centred around
   zero. For a logit or log link it is on that scale. For effects on the response,
   compare predictions instead.

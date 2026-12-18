@@ -163,7 +163,7 @@ fn model_variance_share_impl(
         .collect();
     Ok(gam_inference::predict::term_diagnostics::term_variance_shares(
         x.view(),
-        fit.beta.view(),
+        gam_inference::predict::curve_coefficients(fit)?.view(),
         &selected,
     )?)
 }

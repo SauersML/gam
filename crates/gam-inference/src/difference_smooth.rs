@@ -59,11 +59,10 @@ pub struct DifferenceSmoothInputs<'a> {
     pub schema: &'a DataSchema,
     pub training_feature_ranges: &'a [(f64, f64)],
     pub termspec: &'a TermCollectionSpec,
-    /// The coefficients of the curves that are compared.
+    /// The posterior mean and covariance of the coefficients of the curves that are compared.
     pub beta: ArrayView1<'a, f64>,
-    /// The centre and the covariance of their posterior, which the bands are of. Without it no row
-    /// has a band.
-    pub posterior: Option<(ArrayView1<'a, f64>, ArrayView2<'a, f64>)>,
+    /// Without a covariance no row has a band.
+    pub covariance: Option<ArrayView2<'a, f64>>,
     pub covariance_source: InferenceCovarianceMode,
     /// Law of the standardized band pivot, from [`IntervalReference::of_fit`]:
     /// Student-t on `n − edf` when `covariance` carries an estimated
@@ -228,17 +227,16 @@ pub fn difference_smooth_report(
         if !request.group_means {
             zero_ranges(&mut contrast, &group_ranges)?;
         }
-        let difference = contrast.dot(&inputs.beta);
-        let report = match inputs.posterior {
-            Some((center, covariance)) => effects::effect_report(
-                center,
+        let report = match inputs.covariance {
+            Some(covariance) => effects::effect_report(
+                inputs.beta,
                 covariance,
                 contrast.view(),
                 level,
                 request.simultaneous,
                 inputs.reference,
             )?,
-            None => effects::EffectReport::missing(grid.len()),
+            None => effects::EffectReport::missing(contrast.dot(&inputs.beta)),
         };
         for (index, &x) in grid.iter().enumerate() {
             output.push(DifferenceSmoothRow {
@@ -246,7 +244,7 @@ pub fn difference_smooth_report(
                 group: group.clone(),
                 level_1: levels[level_1].clone(),
                 level_2: levels[level_2].clone(),
-                diff: difference[index],
+                diff: report.center[index],
                 se: report.se[index],
                 lower: report.lower[index],
                 upper: report.upper[index],
@@ -384,18 +382,6 @@ mod tests {
         beta: &Array1<f64>,
         request: DifferenceSmoothRequest,
     ) -> Vec<DifferenceSmoothRow> {
-        report_about(schema, ranges, spec, beta, beta, request)
-    }
-
-    /// The report of a posterior centred on `center`.
-    fn report_about(
-        schema: &DataSchema,
-        ranges: &[(f64, f64)],
-        spec: &TermCollectionSpec,
-        beta: &Array1<f64>,
-        center: &Array1<f64>,
-        request: DifferenceSmoothRequest,
-    ) -> Vec<DifferenceSmoothRow> {
         let covariance = Array2::<f64>::eye(beta.len()) * 0.1;
         difference_smooth_report(
             DifferenceSmoothInputs {
@@ -403,7 +389,7 @@ mod tests {
                 training_feature_ranges: ranges,
                 termspec: spec,
                 beta: beta.view(),
-                posterior: Some((center.view(), covariance.view())),
+                covariance: Some(covariance.view()),
                 covariance_source: InferenceCovarianceMode::Conditional,
                 reference: IntervalReference::Normal,
             },
@@ -434,18 +420,9 @@ mod tests {
         };
         let beta = Array1::from_vec(vec![0.0, 0.0, 1.5]);
         let ranges = [(0.0, 1.0), (0.0, 1.0)];
-        let asked = || request(("B", "A"), false, true);
-        let rows = report(&schema, &ranges, &termspec, &beta, asked());
+        let rows = report(&schema, &ranges, &termspec, &beta, request(("B", "A"), false, true));
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| (row.diff - 1.5).abs() < 1.0e-12));
-
-        // The bands lie around the centre of the posterior, and the curves stay the fitted ones.
-        let center = Array1::from_vec(vec![0.0, 0.25, 2.0]);
-        let beside = report_about(&schema, &ranges, &termspec, &beta, &center, asked());
-        for (row, about_beta) in beside.iter().zip(&rows) {
-            assert_eq!((row.diff, row.se), (about_beta.diff, about_beta.se));
-            assert!((0.5 * (row.lower + row.upper) - 1.75).abs() < 1.0e-12);
-        }
     }
 
     /// #3522: without a global intercept column the linear term owns column 0

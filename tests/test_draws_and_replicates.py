@@ -29,9 +29,13 @@ def test_the_draws_spread_as_far_as_the_summary_says(formula, options):
     summary = model.summary()
     posterior = model.sample(data, seed=11, samples=10_000)
     assert posterior.covariance_source == summary.covariance_kind
-    reported = [row["std_error"] for row in summary.coefficients]
+    # The errors of the table are about the estimates, so the distance of the draws' mean belongs to them.
+    error, estimate = (
+        np.array([row[name] for row in summary.coefficients]) for name in ("std_error", "estimate")
+    )
+    about_the_estimate = np.hypot(posterior.std, np.asarray(posterior.samples).mean(axis=0) - estimate)
     # A standard deviation of 20,000 independent draws has a relative error of 0.5 %.
-    np.testing.assert_allclose(posterior.std, reported, rtol=0.03)
+    np.testing.assert_allclose(about_the_estimate, error, rtol=0.03)
 
     again, other = (model.sample(data, seed=seed, samples=100).samples for seed in (11, 12))
     np.testing.assert_array_equal(again, model.sample(data, seed=11, samples=100).samples)

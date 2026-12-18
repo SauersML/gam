@@ -122,12 +122,12 @@ pub fn difference_smooth(
 ) -> Result<DifferenceSmooth, WorkflowError> {
     let fit = saved_fit_result(model)?;
     let band_missing = band_missing(fit);
-    let posterior = match band_missing {
-        Some(_) => None,
+    let (curves, covariance) = match band_missing {
+        Some(_) => (fit.beta.clone(), None),
         None => {
             let posterior = PublishedPosterior::of(fit, "difference_smooth")?;
             let covariance = posterior.covariance_of(0..fit.beta.len())?;
-            Some((posterior.center, covariance))
+            (posterior.center, Some(covariance))
         }
     };
     let schema = model.require_data_schema()?;
@@ -140,10 +140,8 @@ pub fn difference_smooth(
             .resolved_termspec
             .as_ref()
             .ok_or("difference_smooth needs a model with additive terms")?,
-        beta: fit.beta.view(),
-        posterior: posterior
-            .as_ref()
-            .map(|(center, covariance)| (center.view(), covariance.view())),
+        beta: curves.view(),
+        covariance: covariance.as_ref().map(|covariance| covariance.view()),
         covariance_source: fit.published_covariance_mode(),
         reference: IntervalReference::of_fit(fit)?,
     };
@@ -229,10 +227,9 @@ pub fn partial_effect(
             term_design.ncols()
         )).into());
     }
-    let curve = term_design.dot(&fit.beta.slice(s![block.clone()]));
     let band_missing = band_missing(fit);
     let bands = if band_missing.is_some() {
-        EffectBands::missing(curve, level)
+        EffectBands::missing(term_design.dot(&fit.beta.slice(s![block])), level)
     } else {
         let posterior = PublishedPosterior::of(fit, &format!("partial effect of {term:?}"))?;
         let covariance = posterior.covariance_of(block.clone())?;
@@ -243,7 +240,6 @@ pub fn partial_effect(
             level,
             IntervalReference::of_fit(fit)?,
         )
-        .map(|bands| EffectBands { fit: curve, ..bands })
     }
     .map_err(|error| {
         FitFailure::from(WorkflowError::from(error)).context(format!("partial effect of {term:?}"))

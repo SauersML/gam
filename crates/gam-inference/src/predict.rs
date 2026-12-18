@@ -30,7 +30,7 @@ pub mod topology_selection;
 pub use affine_design::*;
 pub use alo::*;
 pub use conformal::*;
-pub use covariance::reported_covariance;
+pub use covariance::{curve_coefficients, reported_covariance};
 pub use expectile_curves::*;
 pub use crate::interval_reference::IntervalReference;
 pub use gam_models::inference::predict_io::{

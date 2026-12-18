@@ -4,7 +4,7 @@
 use crate::predict::alo::{
     SavedAloObservations, SavedModelAloDiagnostics, compute_saved_model_alo, saved_alo_input,
 };
-use crate::predict::covariance::posterior_mean_missing;
+use crate::predict::covariance::{curve_coefficients, posterior_mean_missing};
 use crate::predict::table::{PredictOptions, predict_table};
 use gam_data::EncodedDataset;
 use gam_linalg::roundoff::accumulation_growth;
@@ -549,6 +549,7 @@ fn add_smooths(
             status: status.to_string(),
         });
     }
+    let mean = curve_coefficients(fit)?;
     let anchored = term_collection_has_nonzero_anchor(&spec);
     for (name, range) in design.column_layout().smooth_ranges {
         let term = spec.smooth_terms.iter().find(|term| term.name == name);
@@ -556,7 +557,7 @@ fn add_smooths(
             continue;
         };
         let mut coefficients = Array1::<f64>::zeros(design.design.ncols());
-        coefficients.slice_mut(s![range.clone()]).assign(&fit.beta.slice(s![range]));
+        coefficients.slice_mut(s![range.clone()]).assign(&mean.slice(s![range]));
         let mut effect = design.design.dot(&coefficients);
         if anchored {
             // The fixed parts of the anchored smooths are one sum in the design. The design of this
