@@ -1286,30 +1286,6 @@ fn symbolic_scale_jet(value: SymbolicJet, scalar: &str) -> SymbolicJet {
     }
 }
 
-fn symbolic_compose_jet(input: SymbolicJet, stack: &[String], offset: usize) -> SymbolicJet {
-    let (value, first, second) = (&stack[offset], &stack[offset + 1], &stack[offset + 2]);
-    let dimension = input.gradient.len();
-    let mut gradient = vec![None; dimension];
-    let mut hessian = vec![None; dimension * dimension];
-    for axis in 0..dimension {
-        gradient[axis] = symbolic_scale_component(&input.gradient[axis], first);
-        for other in axis..dimension {
-            let index = axis * dimension + other;
-            let inherited = symbolic_scale_component(&input.hessian[index], first);
-            let curvature = symbolic_multiply_component(
-                &Some(second.clone()),
-                &symbolic_multiply_component(&input.gradient[axis], &input.gradient[other]),
-            );
-            hessian[index] = symbolic_add_component(&inherited, &curvature);
-        }
-    }
-    SymbolicJet {
-        value: value.clone(),
-        gradient,
-        hessian,
-    }
-}
-
 /// `left_a · right_b` as the Hessian channel, the only one an information has.
 fn symbolic_outer_product(left: SymbolicJet, right: SymbolicJet) -> SymbolicJet {
     let dimension = left.gradient.len();
@@ -1487,376 +1463,162 @@ fn symbolic_expression(
     }
 }
 
-/// The contracted derivative order a directional lowering carries. Each
-/// order adds one nilpotent seed to the second-order symbolic jet: `u` for
-/// the third derivative, `v` (with `uv`) for the fourth, and `w` (with `uw`,
-/// `vw`, `uvw`) for the fifth, whose `uvw` channel's Hessian is
-/// `Σ ℓ_abcde u_c v_d w_e`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DirectionalOrder {
-    Third,
-    Fourth,
-    Fifth,
-}
+/// The name of each channel of a [`DirectionalJet`]: bit 0 of its index is the seed `u`, bit 1
+/// `v`, bit 2 `w`.
+const SEED_CHANNELS: [&str; 8] = ["base", "u", "vdir", "uv", "wdir", "uw", "vw", "uvw"];
 
-impl DirectionalOrder {
-    /// Whether the second seed `v` and its product `uv` are carried.
-    fn carries_v(self) -> bool {
-        matches!(self, Self::Fourth | Self::Fifth)
-    }
-
-    /// Whether the third seed `w` and its products `uw`, `vw`, `uvw` are
-    /// carried.
-    fn carries_w(self) -> bool {
-        matches!(self, Self::Fifth)
-    }
-}
+/// A second-order symbolic jet for every set of nilpotent seeds, in the order of
+/// [`SEED_CHANNELS`]. Each seed is one contracted direction: the Hessian of the channel of all
+/// seeds is `Σ ℓ_abc u_c` for one, `Σ ℓ_abcd u_c v_d` for two and `Σ ℓ_abcde u_c v_d w_e` for
+/// three.
+#[derive(Clone)]
+struct DirectionalJet(Vec<SymbolicJet>);
 
 #[derive(Clone)]
-struct DirectionalJet {
-    base: SymbolicJet,
-    u: SymbolicJet,
-    v: SymbolicJet,
-    uv: SymbolicJet,
-    w: SymbolicJet,
-    uw: SymbolicJet,
-    vw: SymbolicJet,
-    uvw: SymbolicJet,
-}
-
-#[derive(Clone)]
-struct DirectionalSupport {
-    base: SymbolicSupport,
-    u: SymbolicSupport,
-    v: SymbolicSupport,
-    uv: SymbolicSupport,
-    w: SymbolicSupport,
-    uw: SymbolicSupport,
-    vw: SymbolicSupport,
-    uvw: SymbolicSupport,
-}
+struct DirectionalSupport(Vec<SymbolicSupport>);
 
 impl DirectionalSupport {
-    fn empty(dimension: usize) -> Self {
-        Self {
-            base: SymbolicSupport::empty(dimension),
-            u: SymbolicSupport::empty(dimension),
-            v: SymbolicSupport::empty(dimension),
-            uv: SymbolicSupport::empty(dimension),
-            w: SymbolicSupport::empty(dimension),
-            uw: SymbolicSupport::empty(dimension),
-            vw: SymbolicSupport::empty(dimension),
-            uvw: SymbolicSupport::empty(dimension),
-        }
-    }
-
     fn include(&mut self, jet: &DirectionalJet) {
-        self.base.include(&jet.base);
-        self.u.include(&jet.u);
-        self.v.include(&jet.v);
-        self.uv.include(&jet.uv);
-        self.w.include(&jet.w);
-        self.uw.include(&jet.uw);
-        self.vw.include(&jet.vw);
-        self.uvw.include(&jet.uvw);
+        for (support, channel) in self.0.iter_mut().zip(&jet.0) {
+            support.include(channel);
+        }
     }
 }
 
 impl DirectionalJet {
-    fn zero(dimension: usize) -> Self {
-        Self {
-            base: SymbolicJet::zero(dimension),
-            u: SymbolicJet::zero(dimension),
-            v: SymbolicJet::zero(dimension),
-            uv: SymbolicJet::zero(dimension),
-            w: SymbolicJet::zero(dimension),
-            uw: SymbolicJet::zero(dimension),
-            vw: SymbolicJet::zero(dimension),
-            uvw: SymbolicJet::zero(dimension),
-        }
+    fn zero(dimension: usize, seeds: usize) -> Self {
+        Self(vec![SymbolicJet::zero(dimension); 1 << seeds])
     }
 
-    fn primary(name: &str, axis: usize, dimension: usize, order: DirectionalOrder) -> Self {
-        Self {
-            base: SymbolicJet::primary(name, axis, dimension),
-            u: SymbolicJet::constant(format!("direction_u[{axis}]"), dimension),
-            v: if order.carries_v() {
-                SymbolicJet::constant(format!("direction_v[{axis}]"), dimension)
-            } else {
-                SymbolicJet::zero(dimension)
-            },
-            uv: SymbolicJet::zero(dimension),
-            w: if order.carries_w() {
-                SymbolicJet::constant(format!("direction_w[{axis}]"), dimension)
-            } else {
-                SymbolicJet::zero(dimension)
-            },
-            uw: SymbolicJet::zero(dimension),
-            vw: SymbolicJet::zero(dimension),
-            uvw: SymbolicJet::zero(dimension),
+    fn primary(name: &str, axis: usize, dimension: usize, seeds: usize) -> Self {
+        let mut out = Self::zero(dimension, seeds);
+        out.0[0] = SymbolicJet::primary(name, axis, dimension);
+        for (seed, letter) in ["u", "v", "w"].into_iter().enumerate().take(seeds) {
+            out.0[1 << seed] =
+                SymbolicJet::constant(format!("direction_{letter}[{axis}]"), dimension);
         }
+        out
     }
 
     /// [`SymbolicJet::named`] for every channel.
     fn named(self, name: &str) -> (Self, Self) {
-        let of = |[base, u, v, uv, w, uw, vw, uvw]: [SymbolicJet; 8]| Self {
-            base,
-            u,
-            v,
-            uv,
-            w,
-            uw,
-            vw,
-            uvw,
-        };
-        let both = [
-            ("base", self.base),
-            ("u", self.u),
-            ("vdir", self.v),
-            ("uv", self.uv),
-            ("wdir", self.w),
-            ("uw", self.uw),
-            ("vw", self.vw),
-            ("uvw", self.uvw),
-        ]
-        .map(|(channel, jet)| jet.named(&directional_prefix(name, channel)));
-        (of(both.clone().map(|(held, _)| held)), of(both.map(|(_, read)| read)))
+        let channels = self.0.into_iter().zip(SEED_CHANNELS);
+        let (held, read) = channels
+            .map(|(jet, channel)| jet.named(&directional_prefix(name, channel)))
+            .unzip();
+        (Self(held), Self(read))
     }
 
     fn map(self, channel: impl Fn(SymbolicJet) -> SymbolicJet) -> Self {
-        Self {
-            base: channel(self.base),
-            u: channel(self.u),
-            v: channel(self.v),
-            uv: channel(self.uv),
-            w: channel(self.w),
-            uw: channel(self.uw),
-            vw: channel(self.vw),
-            uvw: channel(self.uvw),
-        }
+        Self(self.0.into_iter().map(channel).collect())
     }
 
     fn support(&self) -> DirectionalSupport {
-        let mut support = DirectionalSupport::empty(self.base.gradient.len());
-        support.include(self);
-        support
+        DirectionalSupport(self.0.iter().map(SymbolicJet::support).collect())
     }
 }
 
+/// Every subset of a set of seeds, the empty one and the set itself included.
+fn seed_subsets(set: usize) -> impl Iterator<Item = usize> {
+    (0..=set).filter(move |part| part & !set == 0)
+}
+
 fn directional_add(left: DirectionalJet, right: DirectionalJet) -> DirectionalJet {
-    DirectionalJet {
-        base: symbolic_add_jets(left.base, right.base),
-        u: symbolic_add_jets(left.u, right.u),
-        v: symbolic_add_jets(left.v, right.v),
-        uv: symbolic_add_jets(left.uv, right.uv),
-        w: symbolic_add_jets(left.w, right.w),
-        uw: symbolic_add_jets(left.uw, right.uw),
-        vw: symbolic_add_jets(left.vw, right.vw),
-        uvw: symbolic_add_jets(left.uvw, right.uvw),
-    }
+    let channels = left.0.into_iter().zip(right.0);
+    DirectionalJet(channels.map(|(left, right)| symbolic_add_jets(left, right)).collect())
 }
 
 /// `left · right` channel by channel: the channel of a seed set `T` is the
 /// sum over every split `S ⊆ T` of `left_S · right_{T∖S}`, with `multiply` the
 /// product of two channels.
 fn directional_multiply(
-    left: DirectionalJet,
-    right: DirectionalJet,
-    order: DirectionalOrder,
+    left: &DirectionalJet,
+    right: &DirectionalJet,
     multiply: fn(SymbolicJet, SymbolicJet) -> SymbolicJet,
 ) -> DirectionalJet {
-    let dimension = left.base.gradient.len();
-    let base = multiply(left.base.clone(), right.base.clone());
-    let u = symbolic_add_jets(
-        multiply(left.u.clone(), right.base.clone()),
-        multiply(left.base.clone(), right.u.clone()),
-    );
-    if !order.carries_v() {
-        return DirectionalJet {
-            base,
-            u,
-            ..DirectionalJet::zero(dimension)
-        };
-    }
-    let v = symbolic_add_jets(
-        multiply(left.v.clone(), right.base.clone()),
-        multiply(left.base.clone(), right.v.clone()),
-    );
-    let uv = symbolic_add_jets(
-        symbolic_add_jets(
-            multiply(left.uv.clone(), right.base.clone()),
-            multiply(left.u.clone(), right.v.clone()),
-        ),
-        symbolic_add_jets(
-            multiply(left.v.clone(), right.u.clone()),
-            multiply(left.base.clone(), right.uv.clone()),
-        ),
-    );
-    if !order.carries_w() {
-        return DirectionalJet {
-            base,
-            u,
-            v,
-            uv,
-            ..DirectionalJet::zero(dimension)
-        };
-    }
-    let w = symbolic_add_jets(
-        multiply(left.w.clone(), right.base.clone()),
-        multiply(left.base.clone(), right.w.clone()),
-    );
-    let uw = symbolic_add_jets(
-        symbolic_add_jets(
-            multiply(left.uw.clone(), right.base.clone()),
-            multiply(left.u.clone(), right.w.clone()),
-        ),
-        symbolic_add_jets(
-            multiply(left.w.clone(), right.u.clone()),
-            multiply(left.base.clone(), right.uw.clone()),
-        ),
-    );
-    let vw = symbolic_add_jets(
-        symbolic_add_jets(
-            multiply(left.vw.clone(), right.base.clone()),
-            multiply(left.v.clone(), right.w.clone()),
-        ),
-        symbolic_add_jets(
-            multiply(left.w.clone(), right.v.clone()),
-            multiply(left.base.clone(), right.vw.clone()),
-        ),
-    );
-    let uvw = symbolic_add_jets(
-        symbolic_add_jets(
-            symbolic_add_jets(
-                multiply(left.uvw, right.base.clone()),
-                multiply(left.uv, right.w),
-            ),
-            symbolic_add_jets(
-                multiply(left.uw, right.v),
-                multiply(left.vw, right.u),
-            ),
-        ),
-        symbolic_add_jets(
-            symbolic_add_jets(
-                multiply(left.u, right.vw),
-                multiply(left.v, right.uw),
-            ),
-            symbolic_add_jets(
-                multiply(left.w, right.uv),
-                multiply(left.base, right.uvw),
-            ),
-        ),
-    );
-    DirectionalJet {
-        base,
-        u,
-        v,
-        uv,
-        w,
-        uw,
-        vw,
-        uvw,
-    }
+    let channel = |set: usize| {
+        seed_subsets(set)
+            .map(|part| multiply(left.0[part].clone(), right.0[set ^ part].clone()))
+            .reduce(symbolic_add_jets)
+            .expect("every set has the empty subset")
+    };
+    DirectionalJet((0..left.0.len()).map(channel).collect())
 }
 
-/// `f ∘ input`, with `stack` the derivatives `(f, f′, …)` at the input's value.
+/// `f ∘ input` through `depth` derivatives in the primaries and through the sets of at most `seeds`
+/// seeds, with `stack` the derivatives `(f, f′, …)` at the input's value.
+///
+/// The derivative of `f(q)` is `f′(q) ∂q`, along a primary and along a seed alike. So every
+/// channel is a sum of channels of `q`, each times a value or a slope of `f′ ∘ q`, and `f′ ∘ q`
+/// is formed once and `materialize`d, by the same rule. A pair of axes then pays one product for
+/// each split of the seeds. A chain of products of whole jets, `(f″(q) · q_u) · q_v`, forms the
+/// scalars that all pairs share again for every pair, and LLVM may not re-associate them.
 fn directional_compose(
-    input: DirectionalJet,
+    input: &DirectionalJet,
     stack: &[String],
-    order: DirectionalOrder,
+    depth: usize,
+    seeds: usize,
+    materialize: &mut dyn FnMut(DirectionalJet) -> DirectionalJet,
 ) -> DirectionalJet {
-    let dimension = input.base.gradient.len();
-    let base = symbolic_compose_jet(input.base.clone(), stack, 0);
-    let first = symbolic_compose_jet(input.base.clone(), stack, 1);
-    let u = symbolic_multiply_jets(first.clone(), input.u.clone());
-    if !order.carries_v() {
-        return DirectionalJet {
-            base,
-            u,
-            ..DirectionalJet::zero(dimension)
+    let dimension = input.0[0].gradient.len();
+    let mut out = input.clone().map(|_| SymbolicJet::zero(dimension));
+    out.0[0].value = stack[0].clone();
+    let (slope_depth, slope_seeds) = match (depth, seeds) {
+        (0, 0) => return out,
+        (0, _) => (0, seeds - 1),
+        _ => (depth - 1, seeds),
+    };
+    let slope = directional_compose(input, &stack[1..], slope_depth, slope_seeds, materialize);
+    let slope = materialize(slope);
+    let sum = |terms: Vec<Option<String>>| {
+        terms.iter().fold(None, |sum, term| symbolic_add_component(&sum, term))
+    };
+    let axes = if depth > 0 { dimension } else { 0 };
+    let others = if depth > 1 { dimension } else { 0 };
+    for (set, channel) in out.0.iter_mut().enumerate() {
+        if set.count_ones() as usize > seeds {
+            continue;
+        }
+        if set != 0 {
+            let seed = set & set.wrapping_neg();
+            let rest = set ^ seed;
+            channel.value = seed_subsets(rest).fold("0.0".to_string(), |sum, part| {
+                let moved = &input.0[part | seed].value;
+                symbolic_add(&sum, &symbolic_multiply(&slope.0[rest ^ part].value, moved))
+            });
+        }
+        // `Σ f′(q)_{T∖S} · of(q_S)`.
+        let inherited = |of: &dyn Fn(&SymbolicJet) -> Option<String>| {
+            let term = |part: usize| {
+                symbolic_scale_component(&of(&input.0[part]), &slope.0[set ^ part].value)
+            };
+            seed_subsets(set).map(term).collect::<Vec<_>>()
         };
+        for axis in 0..axes {
+            channel.gradient[axis] = sum(inherited(&|jet| jet.gradient[axis].clone()));
+            for other in axis..others {
+                let index = axis * dimension + other;
+                // Either axis may be the one that `f′(q)` moves along; the sum is the same.
+                let curvature = |bent: usize, moved: usize| -> Vec<Option<String>> {
+                    let term = |part: usize| {
+                        let slope = &slope.0[set ^ part].gradient[bent];
+                        symbolic_multiply_component(slope, &input.0[part].gradient[moved])
+                    };
+                    seed_subsets(set).map(term).filter(Option::is_some).collect()
+                };
+                let (forward, reverse) = (curvature(axis, other), curvature(other, axis));
+                let mut terms = if reverse.len() < forward.len() { reverse } else { forward };
+                terms.extend(inherited(&|jet| jet.hessian[index].clone()));
+                channel.hessian[index] = sum(terms);
+            }
+        }
     }
-    let v = symbolic_multiply_jets(first.clone(), input.v.clone());
-    let second = symbolic_compose_jet(input.base.clone(), stack, 2);
-    let uv = symbolic_add_jets(
-        symbolic_multiply_jets(
-            symbolic_multiply_jets(second.clone(), input.u.clone()),
-            input.v.clone(),
-        ),
-        symbolic_multiply_jets(first.clone(), input.uv.clone()),
-    );
-    if !order.carries_w() {
-        return DirectionalJet {
-            base,
-            u,
-            v,
-            uv,
-            ..DirectionalJet::zero(dimension)
-        };
-    }
-    // Faà di Bruno over the set partitions of each seed set: a block
-    // of `k` seeds reads that block's channel of the input, and a
-    // partition into `j` blocks reads the stack's `j`th derivative jet.
-    let third = symbolic_compose_jet(input.base, stack, 3);
-    let w = symbolic_multiply_jets(first.clone(), input.w.clone());
-    let uw = symbolic_add_jets(
-        symbolic_multiply_jets(
-            symbolic_multiply_jets(second.clone(), input.u.clone()),
-            input.w.clone(),
-        ),
-        symbolic_multiply_jets(first.clone(), input.uw.clone()),
-    );
-    let vw = symbolic_add_jets(
-        symbolic_multiply_jets(
-            symbolic_multiply_jets(second.clone(), input.v.clone()),
-            input.w.clone(),
-        ),
-        symbolic_multiply_jets(first.clone(), input.vw.clone()),
-    );
-    let uvw = symbolic_add_jets(
-        symbolic_add_jets(
-            symbolic_multiply_jets(
-                symbolic_multiply_jets(
-                    symbolic_multiply_jets(third, input.u.clone()),
-                    input.v.clone(),
-                ),
-                input.w.clone(),
-            ),
-            symbolic_add_jets(
-                symbolic_add_jets(
-                    symbolic_multiply_jets(
-                        symbolic_multiply_jets(second.clone(), input.u.clone()),
-                        input.vw,
-                    ),
-                    symbolic_multiply_jets(
-                        symbolic_multiply_jets(second.clone(), input.v.clone()),
-                        input.uw,
-                    ),
-                ),
-                symbolic_multiply_jets(
-                    symbolic_multiply_jets(second, input.w),
-                    input.uv,
-                ),
-            ),
-        ),
-        symbolic_multiply_jets(first, input.uvw),
-    );
-    DirectionalJet {
-        base,
-        u,
-        v,
-        uv,
-        w,
-        uw,
-        vw,
-        uvw,
-    }
+    out
 }
 
 fn materialize_directional(
     value: DirectionalJet,
     owner: &str,
-    order: DirectionalOrder,
     temporary_index: &mut usize,
     preludes: &mut Vec<String>,
 ) -> DirectionalJet {
@@ -1864,7 +1626,7 @@ fn materialize_directional(
     *temporary_index += 1;
     let (held, read) = value.named(&name);
     let mut source = String::new();
-    push_directional_declaration(&mut source, "", &name, "", &held, &held.support(), order);
+    push_directional_declaration(&mut source, "", &name, "", &held, &held.support());
     preludes.push(source);
     read
 }
@@ -1873,7 +1635,7 @@ struct DirectionalExpressionEnvironment<'a> {
     leaves: &'a [Leaf],
     constants: &'a HashSet<String>,
     dimension: usize,
-    order: DirectionalOrder,
+    seeds: usize,
 }
 
 /// An exact rational carried beside a dense Taylor coefficient's emitted
@@ -2492,7 +2254,7 @@ fn directional_expression(
     let leaves = environment.leaves;
     let constants = environment.constants;
     let dimension = environment.dimension;
-    let order = environment.order;
+    let seeds = environment.seeds;
     let mut child = |expression: &ProgramExpr| {
         directional_expression(
             expression,
@@ -2507,64 +2269,34 @@ fn directional_expression(
         ProgramExpr::Path(ident) => bindings.get(&ident.to_string()).cloned().ok_or_else(|| {
             syn::Error::new_spanned(ident, "directional row_program binding is not defined")
         }),
-        ProgramExpr::Zero => Ok(DirectionalJet::zero(dimension)),
+        ProgramExpr::Zero => Ok(DirectionalJet::zero(dimension, seeds)),
         ProgramExpr::Neg(value) => {
             let value = child(value)?.map(symbolic_negate_jet);
-            Ok(materialize_directional(
-                value,
-                owner,
-                order,
-                stack_index,
-                preludes,
-            ))
+            Ok(materialize_directional(value, owner, stack_index, preludes))
         }
         ProgramExpr::Scale(value, scalar) => {
             let value = child(value)?;
             let scalar = symbolic_scalar(scalar, constants)?;
             let value = value.map(|channel| symbolic_scale_jet(channel, &scalar));
-            Ok(materialize_directional(
-                value,
-                owner,
-                order,
-                stack_index,
-                preludes,
-            ))
+            Ok(materialize_directional(value, owner, stack_index, preludes))
         }
         ProgramExpr::AddConstant(value, scalar) => {
             let mut value = child(value)?;
-            value.base.value =
-                symbolic_add(&value.base.value, &symbolic_scalar(scalar, constants)?);
-            Ok(materialize_directional(
-                value,
-                owner,
-                order,
-                stack_index,
-                preludes,
-            ))
+            value.0[0].value =
+                symbolic_add(&value.0[0].value, &symbolic_scalar(scalar, constants)?);
+            Ok(materialize_directional(value, owner, stack_index, preludes))
         }
         ProgramExpr::Add(left, right) => {
             let left = child(left)?;
             let right = child(right)?;
             let value = directional_add(left, right);
-            Ok(materialize_directional(
-                value,
-                owner,
-                order,
-                stack_index,
-                preludes,
-            ))
+            Ok(materialize_directional(value, owner, stack_index, preludes))
         }
         ProgramExpr::Mul(left, right) => {
             let left = child(left)?;
             let right = child(right)?;
-            let value = directional_multiply(left, right, order, symbolic_multiply_jets);
-            Ok(materialize_directional(
-                value,
-                owner,
-                order,
-                stack_index,
-                preludes,
-            ))
+            let value = directional_multiply(&left, &right, symbolic_multiply_jets);
+            Ok(materialize_directional(value, owner, stack_index, preludes))
         }
         ProgramExpr::Compose {
             leaf,
@@ -2586,50 +2318,38 @@ fn directional_expression(
             // compose's third derivative jet, so it requires a certified
             // six-entry leaf; the lower orders keep calling the order-four
             // builder and pay nothing for it.
-            let application = if order.carries_w() {
+            let application = if seeds == 3 {
                 leaves[*leaf].rust_application_source_at_order(
-                    &input.base.value,
+                    &input.0[0].value,
                     &leaf_arguments,
                     5,
                 )?
             } else {
-                leaves[*leaf].rust_application_source(&input.base.value, &leaf_arguments)
+                leaves[*leaf].rust_application_source(&input.0[0].value, &leaf_arguments)
             };
             preludes.push(format!("let {stack} = {application};"));
 
             let entries = leaves[*leaf].stack_entries(&stack, &leaf_arguments);
+            let mut materialize =
+                |jet| materialize_directional(jet, owner, stack_index, preludes);
             let value = if *information {
                 // `f(x)·x_a·x_b` keeps its two gradients apart, so moving the row
                 // moves the weight and each gradient but never adds the `f·x_ab`
                 // a composition's next channel would (#2353). The weight joins
                 // the first gradient once, for every column that reads it.
-                let mut materialize =
-                    |jet| materialize_directional(jet, owner, order, stack_index, preludes);
-                let point = input
-                    .clone()
-                    .map(|channel| SymbolicJet::constant(channel.value, dimension));
-                let gradient = input.map(|channel| SymbolicJet {
+                let gradient = input.clone().map(|channel| SymbolicJet {
                     gradient: channel.gradient,
                     ..SymbolicJet::zero(dimension)
                 });
-                let weight = materialize(directional_compose(point, &entries, order));
-                let weighted = materialize(directional_multiply(
-                    weight,
-                    gradient.clone(),
-                    order,
-                    symbolic_multiply_jets,
-                ));
-                directional_multiply(weighted, gradient, order, symbolic_outer_product)
+                let weight = directional_compose(&input, &entries, 0, seeds, &mut materialize);
+                let weight = materialize(weight);
+                let weighted = directional_multiply(&weight, &gradient, symbolic_multiply_jets);
+                let weighted = materialize(weighted);
+                directional_multiply(&weighted, &gradient, symbolic_outer_product)
             } else {
-                directional_compose(input, &entries, order)
+                directional_compose(&input, &entries, 2, seeds, &mut materialize)
             };
-            Ok(materialize_directional(
-                value,
-                owner,
-                order,
-                stack_index,
-                preludes,
-            ))
+            Ok(materialize(value))
         }
     }
 }
@@ -3598,25 +3318,12 @@ fn directional_reference(
     name: &str,
     support: &DirectionalSupport,
     dimension: usize,
-    order: DirectionalOrder,
 ) -> DirectionalJet {
-    let carried = |carries: bool, component: &str, support: &SymbolicSupport| {
-        if carries {
-            SymbolicJet::reference(&directional_prefix(name, component), support, dimension)
-        } else {
-            SymbolicJet::zero(dimension)
-        }
+    let channels = support.0.iter().zip(SEED_CHANNELS);
+    let reference = |(support, channel)| {
+        SymbolicJet::reference(&directional_prefix(name, channel), support, dimension)
     };
-    DirectionalJet {
-        base: SymbolicJet::reference(&directional_prefix(name, "base"), &support.base, dimension),
-        u: SymbolicJet::reference(&directional_prefix(name, "u"), &support.u, dimension),
-        v: carried(order.carries_v(), "vdir", &support.v),
-        uv: carried(order.carries_v(), "uv", &support.uv),
-        w: carried(order.carries_w(), "wdir", &support.w),
-        uw: carried(order.carries_w(), "uw", &support.uw),
-        vw: carried(order.carries_w(), "vw", &support.vw),
-        uvw: carried(order.carries_w(), "uvw", &support.uvw),
-    }
+    DirectionalJet(channels.map(reference).collect())
 }
 
 fn directional_schedule(
@@ -3625,20 +3332,20 @@ fn directional_schedule(
     leaves: &[Leaf],
     statements: &[Statement],
     result: &ProgramExpr,
-    order: DirectionalOrder,
+    seeds: usize,
 ) -> Result<DirectionalSchedule> {
     let dimension = primaries.len();
     let expression_environment = DirectionalExpressionEnvironment {
         leaves,
         constants,
         dimension,
-        order,
+        seeds,
     };
     let mut bindings = HashMap::<String, DirectionalJet>::new();
     for (axis, primary) in primaries.iter().enumerate() {
         bindings.insert(
             primary.to_string(),
-            DirectionalJet::primary(&primary.to_string(), axis, dimension, order),
+            DirectionalJet::primary(&primary.to_string(), axis, dimension, seeds),
         );
     }
     let mut mutable_support = HashMap::<String, DirectionalSupport>::new();
@@ -3663,7 +3370,7 @@ fn directional_schedule(
                 )?;
                 let (value, read) = if *mutable {
                     let support = value.support();
-                    let read = directional_reference(&name.to_string(), &support, dimension, order);
+                    let read = directional_reference(&name.to_string(), &support, dimension);
                     mutable_support.insert(name.to_string(), support);
                     (value, read)
                 } else {
@@ -3699,7 +3406,7 @@ fn directional_schedule(
                     support.include(&value);
                     bindings.insert(
                         target_name.to_string(),
-                        directional_reference(&target_name.to_string(), support, dimension, order),
+                        directional_reference(&target_name.to_string(), support, dimension),
                     );
                     directional_assignments.push(DirectionalAssignment {
                         target: target_name.to_string(),
@@ -3799,58 +3506,10 @@ fn push_directional_declaration(
     mutable: &str,
     value: &DirectionalJet,
     support: &DirectionalSupport,
-    order: DirectionalOrder,
 ) {
-    push_symbolic_declaration(
-        source,
-        indentation,
-        &directional_prefix(name, "base"),
-        mutable,
-        &value.base,
-        &support.base,
-    );
-    push_symbolic_declaration(
-        source,
-        indentation,
-        &directional_prefix(name, "u"),
-        mutable,
-        &value.u,
-        &support.u,
-    );
-    if order.carries_v() {
-        push_symbolic_declaration(
-            source,
-            indentation,
-            &directional_prefix(name, "vdir"),
-            mutable,
-            &value.v,
-            &support.v,
-        );
-        push_symbolic_declaration(
-            source,
-            indentation,
-            &directional_prefix(name, "uv"),
-            mutable,
-            &value.uv,
-            &support.uv,
-        );
-    }
-    if order.carries_w() {
-        for (component, channel, channel_support) in [
-            ("wdir", &value.w, &support.w),
-            ("uw", &value.uw, &support.uw),
-            ("vw", &value.vw, &support.vw),
-            ("uvw", &value.uvw, &support.uvw),
-        ] {
-            push_symbolic_declaration(
-                source,
-                indentation,
-                &directional_prefix(name, component),
-                mutable,
-                channel,
-                channel_support,
-            );
-        }
+    for ((jet, support), channel) in value.0.iter().zip(&support.0).zip(SEED_CHANNELS) {
+        let prefix = directional_prefix(name, channel);
+        push_symbolic_declaration(source, indentation, &prefix, mutable, jet, support);
     }
 }
 
@@ -3860,53 +3519,10 @@ fn push_directional_assignment(
     name: &str,
     value: &DirectionalJet,
     support: &DirectionalSupport,
-    order: DirectionalOrder,
 ) {
-    push_symbolic_assignment(
-        source,
-        indentation,
-        &directional_prefix(name, "base"),
-        &value.base,
-        &support.base,
-    );
-    push_symbolic_assignment(
-        source,
-        indentation,
-        &directional_prefix(name, "u"),
-        &value.u,
-        &support.u,
-    );
-    if order.carries_v() {
-        push_symbolic_assignment(
-            source,
-            indentation,
-            &directional_prefix(name, "vdir"),
-            &value.v,
-            &support.v,
-        );
-        push_symbolic_assignment(
-            source,
-            indentation,
-            &directional_prefix(name, "uv"),
-            &value.uv,
-            &support.uv,
-        );
-    }
-    if order.carries_w() {
-        for (component, channel, channel_support) in [
-            ("wdir", &value.w, &support.w),
-            ("uw", &value.uw, &support.uw),
-            ("vw", &value.vw, &support.vw),
-            ("uvw", &value.uvw, &support.uvw),
-        ] {
-            push_symbolic_assignment(
-                source,
-                indentation,
-                &directional_prefix(name, component),
-                channel,
-                channel_support,
-            );
-        }
+    for ((jet, support), channel) in value.0.iter().zip(&support.0).zip(SEED_CHANNELS) {
+        let prefix = directional_prefix(name, channel);
+        push_symbolic_assignment(source, indentation, &prefix, jet, support);
     }
 }
 
@@ -4299,16 +3915,17 @@ fn rust_dense_taylor_uncontracted_body(
     generated_block(&source, &format!("uncontracted order-{order}"))
 }
 
+/// The Hessian contracted along `seeds` directions, one to three.
 fn rust_directional_body(
     primaries: &[Ident],
     constants: &HashSet<String>,
     leaves: &[Leaf],
     statements: &[Statement],
     result: &ProgramExpr,
-    order: DirectionalOrder,
+    seeds: usize,
 ) -> Result<syn::Block> {
     let dimension = primaries.len();
-    let schedule = directional_schedule(primaries, constants, leaves, statements, result, order)?;
+    let schedule = directional_schedule(primaries, constants, leaves, statements, result, seeds)?;
     let mut source = "{\n".to_string();
     for statement in &schedule.statements {
         match statement {
@@ -4335,7 +3952,6 @@ fn rust_directional_body(
                     mutable,
                     &local.value,
                     &support,
-                    order,
                 );
             }
             DirectionalStatement::If {
@@ -4355,7 +3971,6 @@ fn rust_directional_body(
                         &assignment.target,
                         &assignment.value,
                         support,
-                        order,
                     );
                 }
                 source.push_str("    }\n");
@@ -4363,11 +3978,7 @@ fn rust_directional_body(
         }
     }
     push_preludes(&mut source, &schedule.result_preludes, "    ");
-    let contracted = match order {
-        DirectionalOrder::Third => &schedule.result.u,
-        DirectionalOrder::Fourth => &schedule.result.uv,
-        DirectionalOrder::Fifth => &schedule.result.uvw,
-    };
+    let contracted = schedule.result.0.last().expect("the channel of all seeds");
     source.push_str("    [\n");
     for axis in 0..dimension {
         source.push_str("        [");
@@ -4386,12 +3997,7 @@ fn rust_directional_body(
         source.push_str("],\n");
     }
     source.push_str("    ]\n}\n");
-    let order_name = match order {
-        DirectionalOrder::Third => "third",
-        DirectionalOrder::Fourth => "fourth",
-        DirectionalOrder::Fifth => "fifth",
-    };
-    generated_block(&source, &format!("{order_name}-order contracted"))
+    generated_block(&source, &format!("order-{} contracted", seeds + 2))
 }
 
 fn rust_order2_body(
@@ -4845,7 +4451,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 &leaves,
                 &statements,
                 &result,
-                DirectionalOrder::Third,
+                1,
             )?
         };
         let third_primaries = primary_parameters(&primaries, &quote!(#third_body));
@@ -4879,7 +4485,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 &leaves,
                 &statements,
                 &result,
-                DirectionalOrder::Fourth,
+                2,
             )?
         };
         let fourth_primaries = primary_parameters(&primaries, &quote!(#fourth_body));
@@ -4932,7 +4538,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
             &leaves,
             &statements,
             &result,
-            DirectionalOrder::Fifth,
+            3,
         )?;
         let fifth_primaries = primary_parameters(&primaries, &quote!(#fifth_body));
         quote! {
@@ -6107,6 +5713,33 @@ mod tests {
             let at = rust.find(&line).expect("a gradient entry");
             let entry = &rust[at..at + rust[at..].find(';').expect("its end") + 1];
             assert!(entry.ends_with(gradient), "{entry}");
+        }
+    }
+
+    /// A pair of axes pays for a composition one product per split of the directions, for the
+    /// slopes and for each curvature of the point that is there (#932).
+    #[test]
+    fn a_composition_forms_what_all_pairs_share_once() {
+        let rust = emitted_function(
+            quote! {
+                fn row(x, y, z;)
+                emit [fourth];
+                leaves { curve => curve_stack }
+                witnesses [];
+                { let point = mul(mul(x, y), z); return compose(curve, point); }
+            },
+            "row_fourth_contracted",
+        )
+        .replace(' ', "");
+        // The point is cubic, so it has a curvature without a direction and along either one, off
+        // the diagonal, and none along both.
+        for (pair, products) in [("0_0", 4), ("0_1", 4 + 3), ("2_2", 4)] {
+            let ending = format!("_uv_h{pair}");
+            let entry = rust.split(';').filter_map(|line| line.split_once('=')).rfind(|(name, _)| {
+                name.trim_end_matches(":f64").ends_with(&ending)
+            });
+            let (_, entry) = entry.expect("an entry of the last composition");
+            assert_eq!(entry.matches('*').count(), products, "{pair}: {entry}");
         }
     }
 
