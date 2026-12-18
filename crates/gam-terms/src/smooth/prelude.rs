@@ -8,9 +8,9 @@ use crate::basis::{
     build_bspline_basis_1d, build_bspline_basis_1d_realizing,
     build_constant_curvature_basis,
     build_duchon_basis, build_matern_basis_seeded,
-    build_spherical_spline_basis_realizing, build_thin_plate_basis, center_strategy_is_auto,
-    center_strategy_with_num_centers,
-    filter_penalty_candidates,
+    build_spherical_spline_basis_realizing, build_thin_plate_basis, center_distance,
+    center_strategy_is_auto, center_strategy_with_num_centers, expand_periodic_centers,
+    filter_penalty_candidates, matern_value,
     pairwise_distance_bounds,
     pairwise_distance_bounds_sampled, points_in_aniso_y_space, select_centers_by_strategy,
 };
