@@ -238,19 +238,11 @@ pub fn penalty_posterior_moments(
 #[derive(Clone, Debug, Serialize)]
 pub struct SharedPrecisionContribution<K> {
     pub model: K,
-    pub label: String,
-    pub predictor: Option<&'static str>,
-    pub penalty_index: usize,
-    pub penalty_source: String,
-    pub coefficient_indices: Vec<usize>,
-    pub rank: usize,
-    pub normalization_scale: f64,
-    pub fitted_lambda: f64,
+    /// The shared block of this fit.
+    #[serde(flatten)]
+    pub block: PenaltyPosteriorMoments,
     /// `τ ν_f`: this fit's smoothing parameter under the shared precision.
     pub implied_lambda: f64,
-    pub coefficient_covariance_scale: f64,
-    pub quadratic_form: f64,
-    pub trace_penalty_covariance: f64,
     /// `E_f`, see [`PenaltyPosteriorMoments::physical_penalty_expectation`].
     pub quadratic_contribution: f64,
 }
@@ -386,18 +378,8 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
             ranks.insert(block.rank);
             contributions.push(SharedPrecisionContribution {
                 model: key.clone(),
-                label: label.clone(),
-                predictor: block.predictor,
-                penalty_index: block.penalty_index,
-                penalty_source: block.penalty_source.clone(),
-                coefficient_indices: block.coefficient_indices.clone(),
-                rank: block.rank,
-                normalization_scale: block.normalization_scale,
-                fitted_lambda: block.fitted_lambda,
+                block: block.clone(),
                 implied_lambda: f64::NAN,
-                coefficient_covariance_scale: block.coefficient_covariance_scale,
-                quadratic_form: block.quadratic_form,
-                trace_penalty_covariance: block.trace_penalty_covariance,
                 quadratic_contribution,
             });
         }
@@ -433,7 +415,7 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
         }
         let lambda = numerator / denominator;
         for contribution in &mut contributions {
-            contribution.implied_lambda = lambda * contribution.normalization_scale;
+            contribution.implied_lambda = lambda * contribution.block.normalization_scale;
         }
         updates.insert(
             group.name.clone(),
@@ -572,11 +554,11 @@ mod tests {
             direct_sum += direct;
 
             assert_eq!(
-                contribution.coefficient_indices,
+                contribution.block.coefficient_indices,
                 g_columns.clone().collect::<Vec<_>>()
             );
-            assert_eq!(contribution.rank, 3);
-            assert_eq!(contribution.normalization_scale, 1.0);
+            assert_eq!(contribution.block.rank, 3);
+            assert_eq!(contribution.block.normalization_scale, 1.0);
             // Each positive sum below has at most 12 terms, so each side is within
             // γ_12 ≈ 12ε of the exact value, and the two agree to 32ε.
             let tolerance = 32.0 * f64::EPSILON;
@@ -599,7 +581,7 @@ mod tests {
                 for j in g_columns.clone() {
                     let penalty = hessian[[i, j]] - gram[[i, j]];
                     let expected = if i == j {
-                        contribution.fitted_lambda
+                        contribution.block.fitted_lambda
                     } else {
                         0.0
                     };
@@ -693,7 +675,7 @@ mod tests {
         let updates = shared_precision_updates(&[(0, &model)], &[shared]).unwrap();
         let update = &updates[&smooth];
         let chosen = &update.fits[0];
-        assert_eq!(chosen.penalty_index, blocks[1].penalty_index);
+        assert_eq!(chosen.block.penalty_index, blocks[1].penalty_index);
         assert_eq!(update.dimension, blocks[1].rank);
         assert_eq!(
             chosen.quadratic_contribution,

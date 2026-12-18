@@ -24,7 +24,7 @@
 //! # The row program
 //!
 //! `β` enters a row through three numbers only: `t = r_iᵀβ`, `u = βᵀγ` and `v = βᵀΣ_rrβ`. So the
-//! kernel (`residual_repair_kernel`) is a `RowKernel<5>` over `(η_m, g, t, u, v)` at any width of the
+//! kernel (`residual_repair_kernel`) has the five primaries `(η_m, g, t, u, v)` at any width of the
 //! block, derived from the one row program `residual_row_nll`. In the coefficients the constant
 //! curvature `2Σ_rr` of `β ↦ v` is the one term that the generic pullback lacks.
 //!

@@ -90,7 +90,7 @@ def test_a_coefficient_that_varies_is_found() -> None:
 
 # The direction of the line in the test was one along the ends of the range: 7 % were found.
 def test_the_curve_of_one_group_is_found_in_a_yes_or_no_response() -> None:
-    found = 0
+    found, refused = 0, []
     for index in range(60):
         rng = _rng("by_factor_binomial_power", index)
         g, x, eta = _groups(rng, 600, 2.0)
@@ -98,11 +98,12 @@ def test_the_curve_of_one_group_is_found_in_a_yes_or_no_response() -> None:
         try:
             data = pd.DataFrame({"y": y, "x": x, "g": g})
             rows = _rows(data, "y ~ s(x, by=g)", family="binomial")
-        except gamfit.errors.ConvergenceError:
-            # Without a fit the curve is not found.
+        except gamfit.errors.ConvergenceError as error:
+            refused.append(f"table {index}: {error}")
             continue
         found += rows["s(x, by=g):by=g[a]"]["p_value"] <= 0.05
-    assert found >= 54
+    assert found >= 54, f"{found} found, {len(refused)} refused"
+    assert not refused, "\n".join(refused)
 
 
 @pytest.mark.parametrize("seed", [1, 3, 11, 21, 42])

@@ -2,7 +2,9 @@ use super::marginal_slope::cell_node_moments;
 use super::*;
 use crate::bms::LatentMeasureKind;
 use crate::coefficient_law::{CoefficientLaw, FunctionalScale, Functionals};
-use crate::inference::model::SavedLatentZNormalization;
+use crate::fit_orchestration::FitConfig;
+use crate::inference::model::{FittedModelPayload, SavedLatentZNormalization};
+use crate::inference::model_payload_builders::fit_formula_to_payload;
 use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
 use crate::probability::{normal_cdf, normal_pdf};
 use crate::survival::construction::{SurvivalInverseLinkInput, parse_survival_inverse_link};
@@ -598,9 +600,8 @@ impl Lcg3038 {
 /// which the fit's own notes already gave.
 #[test]
 fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
-    use crate::fit_orchestration::{FitConfig, FitNotes};
-    use crate::inference::model::FittedModel;
-    use crate::inference::model_payload_builders::{apply_request_metadata, fit_formula_to_payload};
+    use crate::fit_orchestration::FitNotes;
+    use crate::inference::model_payload_builders::apply_request_metadata;
     use gam_solve::model_types::CovarianceDeclined;
 
     let mut rng = Lcg3038(0x2768);
@@ -620,16 +621,10 @@ fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
     let headers = ["time", "event", "z", "x"].map(str::to_string).to_vec();
     let data = gam_data::encode_recordswith_inferred_schema(headers, records)
         .expect("encode the fixture");
-    let config = FitConfig {
-        survival_likelihood: Some("marginal-slope".to_string()),
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        frozen_score: true,
-        ..FitConfig::default()
-    };
+    let config = FitConfig { frozen_score: true, ..with_a_score() };
     let mut payload = fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
         .expect("survival marginal-slope fit");
-    let published = FittedModel::from_payload(payload.clone());
+    let published = Fitted::of(payload.clone(), &data, data.values.clone());
     let fit = payload.fit_result.as_mut().expect("a fitted state");
     let declined = CovarianceDeclined::SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
         unavailable_channel: "the test took it away".to_string(),
@@ -640,25 +635,11 @@ fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
     apply_request_metadata(&mut payload, &config, FitNotes::default());
     let notes = &payload.inference_notes;
     assert!(notes.iter().any(|note| note.contains("the test took it away")), "{notes:?}");
-    let withheld = FittedModel::from_payload(payload);
-
-    let col_map = data.column_map();
-    let zeros = Array1::<f64>::zeros(data.values.nrows());
-    let predict = |model: &FittedModel, with_uncertainty| {
-        predict_survival(
-            SurvivalPredictRequest {
-                model,
-                data: data.values.view(),
-                col_map: &col_map,
-                training_headers: Some(&data.headers),
-                primary_offset: &zeros,
-                noise_offset: &zeros,
-                time_grid: None,
-                with_uncertainty,
-                estimand: SurvivalPredictEstimand::PosteriorMean,
-            },
-            InferenceCovarianceMode::Conditional,
-        )
+    let withheld = Fitted::of(payload, &data, data.values.clone());
+    let predict = |fitted: &Fitted, with_uncertainty| {
+        let request =
+            fitted.request(None, SurvivalPredictEstimand::PosteriorMean, with_uncertainty);
+        predict_survival(request, InferenceCovarianceMode::Conditional)
     };
     let expected = predict(&published, false).expect("the published fit predicts");
     let point = predict(&withheld, false).expect("a declined covariance does not take the point");
@@ -670,33 +651,80 @@ fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
     assert!(refusal.contains("the test took it away"), "{refusal}");
 }
 
-/// A model fitted to records of `time, event, x`, with the entry time before them when it is there.
-fn fitted_model(
-    records: Vec<csv::StringRecord>,
-    formula: &str,
-    config: &crate::fit_orchestration::FitConfig,
-) -> (SavedModel, HashMap<String, usize>, Vec<String>) {
-    let columns = ["entry", "time", "event", "x"];
-    fitted_table(&columns[columns.len() - records[0].len()..], records, formula, config)
+fn likelihood(name: &str) -> FitConfig {
+    FitConfig { survival_likelihood: Some(name.to_string()), ..Default::default() }
 }
 
-/// A model fitted to `records` of `columns`.
-fn fitted_table(
-    columns: &[&str],
-    records: Vec<csv::StringRecord>,
-    formula: &str,
-    config: &crate::fit_orchestration::FitConfig,
-) -> (SavedModel, HashMap<String, usize>, Vec<String>) {
-    let headers = columns.iter().map(|name| name.to_string()).collect();
-    let data = gam_data::encode_recordswith_inferred_schema(headers, records)
-        .expect("encode the survival fixture");
-    let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
-        formula.to_string(),
-        &data,
-        config,
-    )
-    .expect("survival fit");
-    (SavedModel::from_payload(payload), data.column_map(), data.headers.clone())
+/// A marginal-slope model whose score `z` has one slope.
+fn with_a_score() -> FitConfig {
+    FitConfig {
+        slope_formula: Some("1".to_string()),
+        z_column: Some("z".to_string()),
+        ..likelihood("marginal-slope")
+    }
+}
+
+/// A fitted model and the rows to predict.
+struct Fitted {
+    model: SavedModel,
+    col_map: HashMap<String, usize>,
+    headers: Vec<String>,
+    rows: Array2<f64>,
+    zeros: Array1<f64>,
+}
+
+impl Fitted {
+    fn of(payload: FittedModelPayload, data: &EncodedDataset, rows: Array2<f64>) -> Self {
+        Self {
+            model: SavedModel::from_payload(payload),
+            col_map: data.column_map(),
+            headers: data.headers.clone(),
+            zeros: Array1::zeros(rows.nrows()),
+            rows,
+        }
+    }
+
+    /// `formula` fitted to `records` of `columns`. The `rows` have the same columns.
+    fn new(
+        columns: &[&str],
+        records: Vec<csv::StringRecord>,
+        formula: &str,
+        config: &FitConfig,
+        rows: Array2<f64>,
+    ) -> Self {
+        let headers = columns.iter().map(|name| name.to_string()).collect();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records)
+            .expect("encode the survival fixture");
+        let payload =
+            fit_formula_to_payload(formula.to_string(), &data, config).expect("survival fit");
+        Self::of(payload, &data, rows)
+    }
+
+    /// The rows at `times`, or each at its own exit time.
+    fn request<'a>(
+        &'a self,
+        times: Option<&'a [f64]>,
+        estimand: SurvivalPredictEstimand,
+        with_uncertainty: bool,
+    ) -> SurvivalPredictRequest<'a> {
+        SurvivalPredictRequest {
+            model: &self.model,
+            data: self.rows.view(),
+            col_map: &self.col_map,
+            training_headers: Some(&self.headers),
+            primary_offset: &self.zeros,
+            noise_offset: &self.zeros,
+            time_grid: times,
+            with_uncertainty,
+            estimand,
+        }
+    }
+
+    /// The posterior means at `times` and their standard errors.
+    fn posterior(&self, times: &[f64]) -> SurvivalPredictResult {
+        let request = self.request(Some(times), SurvivalPredictEstimand::PosteriorMean, true);
+        predict_survival(request, InferenceCovarianceMode::Conditional).expect("a prediction")
+    }
 }
 
 fn record(time: f64, event: u8, x: f64) -> csv::StringRecord {
@@ -878,6 +906,44 @@ fn moments_match_draws(draws: &[Vec<f64>], mean: &[f64], spread: &[f64]) -> Resu
     Ok(())
 }
 
+fn flat(surface: &Array2<f64>) -> Vec<f64> {
+    surface.iter().copied().collect()
+}
+
+/// The published survival, its spread and its hazard are those of draws of the truncated law. The
+/// hazard is `E[f]/E[S]`, that of the published survival. Returns the published surfaces and the
+/// survival of each draw.
+fn assert_truncated_law(
+    fitted: &Fitted,
+    seed: u64,
+    times: &[f64],
+) -> (SurvivalPredictResult, Vec<Vec<f64>>) {
+    let published = fitted.posterior(times);
+    let plugin = fitted.request(Some(times), SurvivalPredictEstimand::Plugin, false);
+    let draws = cone_draws(&fitted.model, seed, |draw| {
+        let law = predict_survival_coefficient_law(SurvivalPredictRequest { model: draw, ..plugin })
+            .expect("the survival law at a feasible coefficient vector");
+        let density = &law.survival * &law.hazard;
+        law.survival.iter().chain(&density).copied().collect()
+    });
+    let cells = published.survival.len();
+    let survival: Vec<_> = draws.iter().map(|draw| draw[..cells].to_vec()).collect();
+    let spread = published.survival_se.as_ref().expect("survival SE");
+    moments_match_draws(&survival, &flat(&published.survival), &flat(spread))
+        .expect("the published moments are those of the truncated law");
+    let count = draws.len() as f64;
+    for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
+        let values = || draws.iter().map(|draw| draw[cells + cell]);
+        let mean = values().sum::<f64>() / count;
+        let sd = (values().map(|f| (f - mean).powi(2)).sum::<f64>() / count).sqrt();
+        assert!(
+            (density - mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * sd,
+            "cell {cell}: density {density} against Monte Carlo {mean} (sd {sd})"
+        );
+    }
+    (published, survival)
+}
+
 /// gam#3038: a location-scale survival fit whose time channel sits against its cone publishes the
 /// posterior mean and spread of the cone-truncated posterior it reports, not of the moment-matched
 /// normal `N(E_π[β], Σ_π)`, whose nodes leave the cone where the model has no hazard.
@@ -896,63 +962,18 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
             record(event_time.min(censor), u8::from(event_time <= censor), x)
         })
         .collect();
-    let (model, col_map, headers) = fitted_model(
+    let fitted = Fitted::new(
+        &["time", "event", "x"],
         records,
         "Surv(time, event) ~ x",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("location-scale".to_string()),
+        &FitConfig {
             survival_distribution: "gaussian".to_string(),
             noise_formula: Some("x".to_string()),
-            ..Default::default()
+            ..likelihood("location-scale")
         },
+        ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]],
     );
-    let frame = ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]];
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.1, 0.25, 1.0, 4.0, 10.0];
-    let request = SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty: true,
-        estimand: SurvivalPredictEstimand::PosteriorMean,
-    };
-    let published = predict_survival(request, InferenceCovarianceMode::Conditional)
-        .expect("the posterior-mean surfaces integrate the truncated law");
-    let draws = cone_draws(&model, 0x5eed_3038, |draw| {
-        let law = predict_survival_coefficient_law(SurvivalPredictRequest {
-            model: draw,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-            ..request
-        })
-        .expect("the survival law at a feasible coefficient vector");
-        let density = &law.survival * &law.hazard;
-        law.survival.iter().chain(&density).copied().collect()
-    });
-    let survival_draws: Vec<Vec<f64>> =
-        draws.iter().map(|draw| draw[..published.survival.len()].to_vec()).collect();
-    let spread = published.survival_se.as_ref().expect("survival SE");
-    moments_match_draws(
-        &survival_draws,
-        &published.survival.iter().copied().collect::<Vec<_>>(),
-        &spread.iter().copied().collect::<Vec<_>>(),
-    )
-    .expect("the published moments are those of the truncated law");
-    // The published hazard is `E[f]/E[S]`, the hazard of the published survival.
-    let count = draws.len() as f64;
-    for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
-        let values = || draws.iter().map(|draw| draw[published.survival.len() + cell]);
-        let mean = values().sum::<f64>() / count;
-        let sd = (values().map(|f| (f - mean).powi(2)).sum::<f64>() / count).sqrt();
-        assert!(
-            (density - mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * sd,
-            "cell {cell}: density {density} against Monte Carlo {mean} (sd {sd})"
-        );
-    }
+    assert_truncated_law(&fitted, 0x5eed_3038, &[0.1, 0.25, 1.0, 4.0, 10.0]);
 }
 
 /// A location-scale survival far in its tail is the average over the coefficients' whole law. At an
@@ -970,37 +991,22 @@ fn location_scale_survival_far_in_its_tail_is_the_posterior_mean_3560() {
             record(event_time.min(censor), u8::from(event_time <= censor), x)
         })
         .collect();
-    let (model, col_map, headers) = fitted_model(
+    let fitted = Fitted::new(
+        &["time", "event", "x"],
         records,
         "Surv(time, event) ~ x",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("location-scale".to_string()),
+        &FitConfig {
             survival_distribution: "gaussian".to_string(),
-            ..Default::default()
+            ..likelihood("location-scale")
         },
+        ndarray::array![[1.0, 0.0, -2.0], [1.0, 0.0, 0.5]],
     );
-    let frame = ndarray::array![[1.0, 0.0, -2.0], [1.0, 0.0, 0.5]];
-    let zeros = Array1::<f64>::zeros(frame.nrows());
     let times = [1.0, 6.0, 30.0, 100.0];
-    let published = predict_survival(
-        SurvivalPredictRequest {
-            model: &model,
-            data: frame.view(),
-            col_map: &col_map,
-            training_headers: Some(&headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: Some(&times),
-            with_uncertainty: true,
-            estimand: SurvivalPredictEstimand::PosteriorMean,
-        },
-        InferenceCovarianceMode::Conditional,
-    )
-    .expect("the posterior-mean surfaces of a normal law");
+    let published = fitted.posterior(&times);
     let plugin = published.survival_plugin.as_ref().expect("plug-in survival");
     let spread = published.survival_se.as_ref().expect("survival SE");
 
-    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    let fit = fit_result_from_saved_model_for_prediction(&fitted.model).expect("saved fit");
     let covariance = fit.beta_covariance().expect("conditional covariance");
     let first = |role: BlockRole| {
         let before = fit.blocks.iter().take_while(|block| block.role != role);
@@ -1076,55 +1082,18 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
             record(event_time.min(censor), u8::from(event_time <= censor), x)
         })
         .collect();
-    let (model, col_map, headers) = fitted_model(
+    let fitted = Fitted::new(
+        &["time", "event", "x"],
         records,
         "Surv(time, event) ~ x",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("transformation".to_string()),
-            ..Default::default()
-        },
+        &likelihood("transformation"),
+        ndarray::array![[1.0, 0.0, -1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]],
     );
-    let frame = ndarray::array![[1.0, 0.0, -1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]];
-    let zeros = Array1::<f64>::zeros(frame.nrows());
     let times = [0.15, 0.25, 1.0, 4.0, 9.0, 11.0];
-    let request = SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty: true,
-        estimand: SurvivalPredictEstimand::PosteriorMean,
-    };
-    let published = predict_survival(request, InferenceCovarianceMode::Conditional)
-        .expect("the posterior-mean surfaces integrate the truncated law");
+    let (published, draws) = assert_truncated_law(&fitted, 0x5eed_3575, &times);
     let spread = published.survival_se.as_ref().expect("survival SE");
-    assert!(
-        spread.iter().all(|&se| se > 0.0),
-        "the truncated posterior carries mass off the bound: {spread}"
-    );
-    assert_ne!(
-        Some(&published.survival),
-        published.survival_plugin.as_ref(),
-        "the posterior mean must integrate the law, not re-publish the plug-in"
-    );
-    let draws = cone_draws(&model, 0x5eed_3575, |draw| {
-        predict_survival_coefficient_law(SurvivalPredictRequest {
-            model: draw,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-            ..request
-        })
-        .expect("the survival law at a feasible coefficient vector")
-        .survival
-        .into_iter()
-        .collect()
-    });
-    let flat = |surface: &Array2<f64>| surface.iter().copied().collect::<Vec<_>>();
-    moments_match_draws(&draws, &flat(&published.survival), &flat(spread))
-        .expect("the published moments are those of the truncated law");
+    assert!(spread.iter().all(|&se| se > 0.0), "there is mass off the bound: {spread}");
+    assert_ne!(Some(&published.survival), published.survival_plugin.as_ref());
     // What the replaced rule published is refused: the plug-in with a standard error near zero.
     // It is the standard error that gives it away, for the draws do not resolve how far the
     // plug-in of this fit is from the mean.
@@ -1132,7 +1101,7 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
     assert!(moments_match_draws(&draws, &flat(plugin), &flat(&(spread * 1e-3))).is_err());
 
     // The smoothing-corrected law is the mixture whose moments the fit publishes under that name.
-    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    let fit = fit_result_from_saved_model_for_prediction(&fitted.model).expect("saved fit");
     let corrected = CoefficientLaw::of_fit(&fit, InferenceCovarianceMode::SmoothingCorrected)
         .expect("the smoothing-corrected law");
     let coefficients = corrected
@@ -1200,38 +1169,30 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
             text_record(&[event.min(censor), f64::from(event <= censor), x, z, offset])
         })
         .collect::<Vec<_>>();
-    let (model, col_map, headers) = fitted_table(
+    let data = Array2::from_shape_fn((records.len(), 5), |(row, column)| {
+        records[row][column].parse::<f64>().expect("a number")
+    });
+    let fitted = Fitted::new(
         &["time", "event", "x", "z", "o"],
-        records.clone(),
+        records,
         "Surv(time, event) ~ x",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("marginal-slope".to_string()),
-            slope_formula: Some("1".to_string()),
-            z_column: Some("z".to_string()),
+        &FitConfig {
             noise_offset_column: Some("o".to_string()),
             baseline_target: "weibull".to_string(),
             time_num_internal_knots: 3,
-            ..Default::default()
+            ..with_a_score()
         },
+        data,
     );
+    let (model, data) = (&fitted.model, &fitted.rows);
     let Some(LatentMeasureKind::GlobalEmpirical { grid: law }) = &model.latent_measure else {
         panic!("the law of a score that is not standard is estimated: {:?}", model.latent_measure);
     };
     assert!(model.latent_z_conditional_calibration.is_none(), "the score is unrelated to x");
-    let data = Array2::from_shape_fn((records.len(), 5), |(row, column)| {
-        records[row][column].parse::<f64>().expect("a number")
-    });
-    let (offset, zeros) = (data.column(4).to_owned(), Array1::zeros(data.nrows()));
+    let offset = data.column(4).to_owned();
     let request = SurvivalPredictRequest {
-        model: &model,
-        data: data.view(),
-        col_map: &col_map,
-        training_headers: Some(&headers),
-        primary_offset: &zeros,
         noise_offset: &offset,
-        time_grid: None,
-        with_uncertainty: false,
-        estimand: SurvivalPredictEstimand::Plugin,
+        ..fitted.request(None, SurvivalPredictEstimand::Plugin, false)
     };
     let FittedSurvivalBlocks::MarginalSlope(rows) =
         fitted_survival_rows(&request).expect("likelihood rows").blocks
@@ -1241,7 +1202,7 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
     let scale = model.latent_z_normalization.expect("score normalization");
     assert!((scale.sd - 2.0).abs() < 0.1 && (scale.mean - 1.0).abs() < 0.1, "{scale:?}");
     let baseline = model.baseline_slope.expect("slope baseline");
-    let fit = saved_fit_result(&model).expect("saved fit");
+    let fit = saved_fit_result(model).expect("saved fit");
     let predicted = predict_survival(request, InferenceCovarianceMode::Conditional)
         .expect("plug-in prediction")
         .linear_predictor;
@@ -1291,60 +1252,14 @@ fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
             text_record(&[event.min(censor), f64::from(event <= censor), z])
         })
         .collect();
-    let (model, col_map, headers) = fitted_table(
+    let fitted = Fitted::new(
         &["time", "event", "z"],
         records,
         "Surv(time, event) ~ 1",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("marginal-slope".to_string()),
-            slope_formula: Some("1".to_string()),
-            z_column: Some("z".to_string()),
-            ..Default::default()
-        },
+        &with_a_score(),
+        ndarray::array![[1.0, 0.0, -2.0], [1.0, 0.0, 1.0], [1.0, 0.0, 4.0]],
     );
-    let frame = ndarray::array![[1.0, 0.0, -2.0], [1.0, 0.0, 1.0], [1.0, 0.0, 4.0]];
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.15, 0.25, 1.0, 4.0, 9.0, 11.0];
-    let request = SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty: true,
-        estimand: SurvivalPredictEstimand::PosteriorMean,
-    };
-    let published = predict_survival(request, InferenceCovarianceMode::Conditional)
-        .expect("the posterior-mean surfaces integrate the truncated law");
-    let cells = published.survival.len();
-    let draws = cone_draws(&model, 0x5eed_2765, |draw| {
-        let law = predict_survival_coefficient_law(SurvivalPredictRequest {
-            model: draw,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-            ..request
-        })
-        .expect("the survival law at a feasible coefficient vector");
-        let density = &law.survival * &law.hazard;
-        law.survival.iter().chain(&density).copied().collect()
-    });
-    let flat = |surface: &Array2<f64>| surface.iter().copied().collect::<Vec<_>>();
-    let survival: Vec<_> = draws.iter().map(|draw| draw[..cells].to_vec()).collect();
-    let spread = published.survival_se.as_ref().expect("survival SE");
-    moments_match_draws(&survival, &flat(&published.survival), &flat(spread))
-        .expect("the published moments are those of the truncated law");
-    let count = draws.len() as f64;
-    for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
-        let values = || draws.iter().map(|draw| draw[cells + cell]);
-        let mean = values().sum::<f64>() / count;
-        let sd = (values().map(|f| (f - mean).powi(2)).sum::<f64>() / count).sqrt();
-        assert!(
-            (density - mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * sd,
-            "cell {cell}: density {density} against Monte Carlo {mean} (sd {sd})"
-        );
-    }
+    assert_truncated_law(&fitted, 0x5eed_2765, &[0.15, 0.25, 1.0, 4.0, 9.0, 11.0]);
 }
 
 /// One of the patients held out of this fit has an ejection fraction of 80, 3.7 deviations from the mean
@@ -1374,36 +1289,19 @@ fn a_marginal_slope_survival_is_predicted_at_a_score_far_from_the_fit() {
         })
         .enumerate()
         .partition(|patient| HELD_OUT.contains(&patient.0));
-    let (model, col_map, headers) = fitted_table(
+    let model = Fitted::new(
         &columns,
         fitted.iter().map(|patient| text_record(&patient.1)).collect(),
         "Surv(time, DEATH_EVENT) ~ sex + age",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("marginal-slope".to_string()),
+        &FitConfig {
             slope_formula: Some("s(age, k=4)".to_string()),
             z_column: Some("ejection_fraction".to_string()),
             baseline_target: "linear".to_string(),
-            ..Default::default()
+            ..likelihood("marginal-slope")
         },
+        Array2::from_shape_fn((held_out.len(), columns.len()), |(row, at)| held_out[row].1[at]),
     );
-    let frame =
-        Array2::from_shape_fn((held_out.len(), columns.len()), |(row, at)| held_out[row].1[at]);
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let published = predict_survival(
-        SurvivalPredictRequest {
-            model: &model,
-            data: frame.view(),
-            col_map: &col_map,
-            training_headers: Some(&headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid: Some(&[10.0, 60.0, 100.0, 150.0, 250.0]),
-            with_uncertainty: true,
-            estimand: SurvivalPredictEstimand::PosteriorMean,
-        },
-        InferenceCovarianceMode::Conditional,
-    )
-    .expect("a survival in its tail is integrated along its index");
+    let published = model.posterior(&[10.0, 60.0, 100.0, 150.0, 250.0]);
     let spread = published.survival_se.as_ref().expect("survival SE");
     for (mean, spread) in published.survival.iter().zip(spread) {
         assert!((0.0..=1.0).contains(mean) && *spread > 0.0, "survival {mean} with spread {spread}");
@@ -1449,29 +1347,17 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             record(time, event, x)
         })
         .collect();
-    let (model, col_map, headers) = fitted_model(
+    let fitted = Fitted::new(
+        &["time", "event", "x"],
         records,
         "Surv(time, event) ~ x",
-        &crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some("transformation".to_string()),
-            ..Default::default()
-        },
+        &likelihood("transformation"),
+        ndarray::array![[1.0, 1.0, -1.0], [1.0, 1.0, 1.0]],
     );
     let mode = InferenceCovarianceMode::Conditional;
-    let frame = ndarray::array![[1.0, 1.0, -1.0], [1.0, 1.0, 1.0]];
-    let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.0, 0.2, 4.0, 11.0];
     let level = 0.9;
-    let request = |estimand, with_uncertainty| SurvivalPredictRequest {
-        model: &model,
-        data: frame.view(),
-        col_map: &col_map,
-        training_headers: Some(&headers),
-        primary_offset: &zeros,
-        noise_offset: &zeros,
-        time_grid: Some(&times),
-        with_uncertainty,
-        estimand,
+    let request = |estimand, with_uncertainty| {
+        fitted.request(Some(&[0.0, 0.2, 4.0, 11.0]), estimand, with_uncertainty)
     };
     let published = predict_competing_risks_with_band(
         request(SurvivalPredictEstimand::PosteriorMean, true),
@@ -1502,7 +1388,7 @@ fn competing_risks_surfaces_describe_the_cone_truncated_law_3575_3560() {
             .copied()
             .collect()
     };
-    let draws = cone_draws(&model, 0x5eed_3560, |draw_model| {
+    let draws = cone_draws(&fitted.model, 0x5eed_3560, |draw_model| {
         let draw = predict_competing_risks_survival(
             SurvivalPredictRequest {
                 model: draw_model,
@@ -1656,42 +1542,32 @@ fn assert_close(got: f64, want: f64, what: &str) {
 /// which is the origin, under delayed entry, and with a parametric baseline offset.
 #[test]
 fn royston_parmar_cells_match_their_own_one_row_basis() {
-    for (likelihood, baseline, delayed_entry) in [
+    for (name, baseline, delayed_entry) in [
         ("transformation", None, false),
         ("transformation", None, true),
         ("transformation", Some("gompertz"), false),
         ("weibull", None, true),
     ] {
-        let mut config = crate::fit_orchestration::FitConfig {
-            survival_likelihood: Some(likelihood.to_string()),
-            ..Default::default()
-        };
+        let mut config = likelihood(name);
         if let Some(target) = baseline {
             config.baseline_target = target.to_string();
         }
-        let records = two_cause_records(0x4613, false, delayed_entry);
-        let (model, col_map, headers) =
-            fitted_model(records, "Surv(entry, time, event) ~ x", &config);
-        let beta = &saved_fit_result(&model).expect("saved fit").beta;
-        let frame = ndarray::array![
-            [0.3, 2.5, 1.0, -1.0],
-            [0.3, 0.9, 0.0, 0.4],
-            [0.3, 5.0, 1.0, 1.3],
-            [0.0, 0.0, 0.0, 0.4]
-        ];
-        let zeros = Array1::<f64>::zeros(frame.nrows());
-        let predict = |time_grid: Option<&[f64]>| {
-            let request = SurvivalPredictRequest {
-                model: &model,
-                data: frame.view(),
-                col_map: &col_map,
-                training_headers: Some(&headers),
-                primary_offset: &zeros,
-                noise_offset: &zeros,
-                time_grid,
-                with_uncertainty: false,
-                estimand: SurvivalPredictEstimand::Plugin,
-            };
+        let fitted = Fitted::new(
+            &["entry", "time", "event", "x"],
+            two_cause_records(0x4613, false, delayed_entry),
+            "Surv(entry, time, event) ~ x",
+            &config,
+            ndarray::array![
+                [0.3, 2.5, 1.0, -1.0],
+                [0.3, 0.9, 0.0, 0.4],
+                [0.3, 5.0, 1.0, 1.3],
+                [0.0, 0.0, 0.0, 0.4]
+            ],
+        );
+        let (model, frame) = (&fitted.model, &fitted.rows);
+        let beta = &saved_fit_result(model).expect("saved fit").beta;
+        let predict = |times: Option<&[f64]>| {
+            let request = fitted.request(times, SurvivalPredictEstimand::Plugin, false);
             predict_survival(request, InferenceCovarianceMode::Conditional).expect("a prediction")
         };
         let grid = [3.0, 0.0, 0.5, 1.7, 3.0];
@@ -1701,15 +1577,15 @@ fn royston_parmar_cells_match_their_own_one_row_basis() {
         assert_eq!(at_origin.map(|surface| surface[[origin, 0]]), [1.0, 0.0, 0.0]);
         for row in 0..origin {
             let (exit, x) = (frame[[row, 1]], frame[[row, 3]]);
-            let (eta, cumulative, hazard) = single_cell_reference(&model, beta, exit, x);
-            let what = format!("{likelihood} {baseline:?} delayed={delayed_entry} row {row}");
+            let (eta, cumulative, hazard) = single_cell_reference(model, beta, exit, x);
+            let what = format!("{name} {baseline:?} delayed={delayed_entry} row {row}");
             assert_close(on_grid.linear_predictor[row], eta, &format!("{what} grid predictor"));
             assert_close(at_exit.linear_predictor[row], eta, &format!("{what} exit predictor"));
             assert_close(at_exit.cumulative_hazard[[row, 0]], cumulative, &format!("{what} exit H"));
             assert_close(at_exit.hazard[[row, 0]], hazard, &format!("{what} exit h"));
             for (column, &time) in grid.iter().enumerate() {
                 let (cumulative, hazard) = if time > 0.0 {
-                    let (_, cumulative, hazard) = single_cell_reference(&model, beta, time, x);
+                    let (_, cumulative, hazard) = single_cell_reference(model, beta, time, x);
                     (cumulative, hazard)
                 } else {
                     (0.0, 0.0)
@@ -1728,34 +1604,23 @@ fn royston_parmar_cells_match_their_own_one_row_basis() {
 /// grid it is asked for on.
 #[test]
 fn competing_risks_surfaces_match_one_row_bases() {
-    let config = crate::fit_orchestration::FitConfig {
-        survival_likelihood: Some("transformation".to_string()),
-        ..Default::default()
-    };
-    let records = two_cause_records(0x1385, true, false);
-    let (model, col_map, headers) =
-        fitted_model(records, "Surv(entry, time, event) ~ x", &config);
-    let fit = saved_fit_result(&model).expect("saved fit");
-    assert_eq!(fit.blocks.len(), 2, "one coefficient block per cause");
     let rows = 70;
-    let frame = Array2::from_shape_fn((rows, 4), |(row, column)| match column {
-        1 => 0.5 + 0.07 * row as f64,
-        3 => -1.5 + 3.0 * row as f64 / rows as f64,
-        _ => 0.0,
-    });
-    let zeros = Array1::<f64>::zeros(rows);
-    let predict = |time_grid: Option<&[f64]>| {
-        let request = SurvivalPredictRequest {
-            model: &model,
-            data: frame.view(),
-            col_map: &col_map,
-            training_headers: Some(&headers),
-            primary_offset: &zeros,
-            noise_offset: &zeros,
-            time_grid,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        };
+    let fitted = Fitted::new(
+        &["entry", "time", "event", "x"],
+        two_cause_records(0x1385, true, false),
+        "Surv(entry, time, event) ~ x",
+        &likelihood("transformation"),
+        Array2::from_shape_fn((rows, 4), |(row, column)| match column {
+            1 => 0.5 + 0.07 * row as f64,
+            3 => -1.5 + 3.0 * row as f64 / rows as f64,
+            _ => 0.0,
+        }),
+    );
+    let (model, frame) = (&fitted.model, &fitted.rows);
+    let fit = saved_fit_result(model).expect("saved fit");
+    assert_eq!(fit.blocks.len(), 2, "one coefficient block per cause");
+    let predict = |times: Option<&[f64]>| {
+        let request = fitted.request(times, SurvivalPredictEstimand::Plugin, false);
         predict_competing_risks_survival(request, InferenceCovarianceMode::Conditional)
             .expect("a competing-risks prediction")
     };
@@ -1767,7 +1632,7 @@ fn competing_risks_surfaces_match_one_row_bases() {
             for cause in 0..2 {
                 let (cumulative, hazard) = if time > 0.0 {
                     let beta = &fit.blocks[cause].beta;
-                    let (_, cumulative, hazard) = single_cell_reference(&model, beta, time, x);
+                    let (_, cumulative, hazard) = single_cell_reference(model, beta, time, x);
                     (cumulative, hazard)
                 } else {
                     (0.0, 0.0)

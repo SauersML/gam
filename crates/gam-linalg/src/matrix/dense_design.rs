@@ -207,6 +207,13 @@ impl DenseDesignMatrix {
         }
     }
 
+    pub(super) fn has_full_rows(&self) -> bool {
+        match self {
+            Self::Materialized(_) => true,
+            Self::Lazy(lazy) => self.as_dense_ref().is_some() || lazy.op.has_full_rows(),
+        }
+    }
+
     pub const fn is_materialized_dense(&self) -> bool {
         matches!(self, Self::Materialized(_))
     }
@@ -309,6 +316,10 @@ impl LinearOperator for DenseDesignMatrix {
 }
 
 impl DenseDesignOperator for DenseDesignMatrix {
+    fn has_full_rows(&self) -> bool {
+        DenseDesignMatrix::has_full_rows(self)
+    }
+
     fn sparse_factor(&self) -> Option<SparseFactor> {
         match self {
             Self::Materialized(matrix) => Some(match &matrix.factor {

@@ -113,6 +113,16 @@ impl DesignBlock {
         }
     }
 
+    /// The entries of a row that a product of the block alone multiplies one by one.
+    fn full_columns(&self) -> usize {
+        match self {
+            Self::Dense(design) if design.has_full_rows() => design.ncols(),
+            Self::Dense(_) => 0,
+            Self::Sparse(design) => design.val().len() / design.nrows().max(1),
+            Self::RandomEffect(_) | Self::Intercept(_) => 1,
+        }
+    }
+
     /// `selfᵀ·diag(weights)·right` for two blocks of the same rows, neither of which is formed as
     /// a whole. The weights are finite and may be negative: the observed curvature of a
     /// non-canonical link is.
@@ -360,6 +370,13 @@ impl LinearOperator for BlockDesignOperator {
 }
 
 impl DenseDesignOperator for BlockDesignOperator {
+    /// One product over whole rows then takes less than twice the multiplications of the products
+    /// of the blocks, and spares the work of a pass over the rows for each pair of them.
+    fn has_full_rows(&self) -> bool {
+        let full: usize = self.blocks.iter().map(DesignBlock::full_columns).sum();
+        4 * full >= 3 * self.total_cols
+    }
+
     fn sparse_factor(&self) -> Option<SparseFactor> {
         let parts = self.blocks.iter().map(|block| match block {
             DesignBlock::Dense(design) => design.sparse_factor(),

@@ -69,10 +69,9 @@ class PartialEffect:
         A band that covers the whole curve over the grid with probability
         :attr:`level`: ``middle ∓ simultaneous_critical · se``. The critical value
         is the ``level`` quantile of ``max |standardized curve error|`` over
-        the grid (a multivariate-t supremum when the dispersion is estimated),
-        calibrated from :attr:`simulations` posterior draws (seed :attr:`seed`);
-        the draw count holds the Monte-Carlo error of the attained coverage to
-        a fixed fraction of its miss rate.
+        the grid (a multivariate-t supremum when the dispersion is estimated).
+        It is simulated, with so many draws that the share of curves the band
+        misses is within about a tenth of what was asked for.
     band_missing:
         ``None``, or why the curve stands alone: the data say too little for the mean
         of the posterior that a band would lie around. The standard errors, both bands
@@ -98,8 +97,6 @@ class PartialEffect:
     level: float
     pointwise_critical: float
     simultaneous_critical: float
-    simulations: int
-    seed: int
     covariance_source: str
     band_missing: str | None
     scale: str

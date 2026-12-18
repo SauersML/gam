@@ -19,8 +19,8 @@ use std::fmt;
 
 /// Default confidence level for effect bands.
 pub(crate) const DEFAULT_BAND_LEVEL: f64 = 0.95;
-/// Default deterministic random seed for simultaneous bands.
-pub const DEFAULT_SIMULATION_SEED: u64 = 12_345;
+/// Simultaneous bands are the same in every run.
+const SIMULATION_SEED: u64 = 12_345;
 
 /// Target Monte Carlo error of a simultaneous band's attained miss rate,
 /// relative to the nominal miss rate `alpha = 1 - level`.
@@ -33,13 +33,13 @@ pub const DEFAULT_SIMULATION_SEED: u64 = 12_345;
 /// `alpha` fixes `N` (see [`simultaneous_band_simulations`]); at 5%, two Monte
 /// Carlo standard deviations keep the attained miss rate within a tenth of
 /// nominal.
-pub const SIMULTANEOUS_BAND_RELATIVE_MC_ERROR: f64 = 0.05;
+const SIMULTANEOUS_BAND_RELATIVE_MC_ERROR: f64 = 0.05;
 
 /// Monte Carlo draw count whose attained-coverage standard deviation is
 /// [`SIMULTANEOUS_BAND_RELATIVE_MC_ERROR`] times the nominal miss rate:
 /// `N = ceil(level / (alpha * delta^2))`, which is 7,600 draws at 95% and
 /// 39,600 at 99%.
-pub fn simultaneous_band_simulations(level: f64) -> Result<usize, EffectError> {
+fn simultaneous_band_simulations(level: f64) -> Result<usize, EffectError> {
     validate_level(level)?;
     let miss_rate = 1.0 - level;
     let delta = SIMULTANEOUS_BAND_RELATIVE_MC_ERROR;
@@ -55,57 +55,6 @@ fn validate_level(level: f64) -> Result<(), EffectError> {
         return Err(EffectError::InvalidLevel { level });
     }
     Ok(())
-}
-
-/// Configuration for a pointwise confidence band.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PointwiseBandOptions {
-    pub level: f64,
-}
-
-impl Default for PointwiseBandOptions {
-    fn default() -> Self {
-        Self {
-            level: DEFAULT_BAND_LEVEL,
-        }
-    }
-}
-
-/// Configuration for a simulated simultaneous confidence band.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SimultaneousBandOptions {
-    pub level: f64,
-    pub simulations: usize,
-    pub seed: u64,
-}
-
-impl SimultaneousBandOptions {
-    /// A band at `level` with the Monte Carlo size its target error implies.
-    pub fn at_level(level: f64) -> Result<Self, EffectError> {
-        Ok(Self {
-            level,
-            simulations: simultaneous_band_simulations(level)?,
-            seed: DEFAULT_SIMULATION_SEED,
-        })
-    }
-}
-
-/// Confidence-band procedure for a linear effect curve.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum BandOptions {
-    /// Independent marginal intervals at each contrast row, priced off the
-    /// fit's [`IntervalReference`].
-    Pointwise(PointwiseBandOptions),
-    /// A common critical value calibrated from the supremum of the standardized
-    /// effect curve: Gaussian for a known scale, multivariate-t for an
-    /// estimated one.
-    Simultaneous(SimultaneousBandOptions),
-}
-
-impl Default for BandOptions {
-    fn default() -> Self {
-        Self::Pointwise(PointwiseBandOptions::default())
-    }
 }
 
 /// A matrix-level effect report, with one entry per contrast-design row.
@@ -140,7 +89,6 @@ pub enum EffectError {
     InvalidLevel {
         level: f64,
     },
-    InvalidSimulationCount,
     InvalidDegreesOfFreedom {
         degrees_of_freedom: f64,
     },
@@ -191,9 +139,6 @@ impl fmt::Display for EffectError {
                     "confidence level must be finite and in (0, 1), got {level}"
                 )
             }
-            Self::InvalidSimulationCount => {
-                formatter.write_str("simultaneous-band simulation count must be positive")
-            }
             Self::InvalidDegreesOfFreedom { degrees_of_freedom } => write!(
                 formatter,
                 "Student-t band reference needs finite positive degrees of freedom, got {degrees_of_freedom}"
@@ -242,13 +187,13 @@ impl fmt::Display for EffectError {
 
 impl Error for EffectError {}
 
-/// A level or a number of draws that gives no band is a wrong call. The rest is about the saved
-/// fit, about two parts of the engine that disagree, or a computation that failed.
+/// A level that gives no band is a wrong call. The rest is about the saved fit, about two parts of
+/// the engine that disagree, or a computation that failed.
 impl From<EffectError> for WorkflowError {
     fn from(error: EffectError) -> Self {
         let reason = error.to_string();
         match error {
-            EffectError::InvalidLevel { .. } | EffectError::InvalidSimulationCount => reason.into(),
+            EffectError::InvalidLevel { .. } => reason.into(),
             EffectError::InvalidDegreesOfFreedom { .. }
             | EffectError::NonFiniteInput { .. }
             | EffectError::NonSymmetricCovariance { .. }
@@ -270,11 +215,11 @@ impl From<EffectError> for WorkflowError {
 ///
 /// For `m x p` contrast design `C`, coefficient vector `beta`, and covariance
 /// `V`, the report center is `C beta` and its covariance is `C V C'`.
-/// Pointwise bands compute only the diagonal of that covariance, with O(p)
-/// working memory. Simultaneous bands calibrate `max_i |T_i|` for the
-/// standardized curve and factor whichever covariance space is smaller:
-/// coefficient space when `p <= m`, projected curve space otherwise.
-/// Positive-semidefinite singular matrices are supported without a ridge.
+/// A pointwise band has an interval at each row and computes only the diagonal
+/// of that covariance, with O(p) working memory. A simultaneous one has one
+/// critical value for the whole curve, the `level` quantile of `max_i |T_i|` for
+/// the standardized curve, from a factor of `V`. Positive-semidefinite singular
+/// matrices are supported without a ridge.
 ///
 /// `reference` is the law of the standardized pivot, owned by the fit
 /// ([`IntervalReference::of_fit`]). When `V` carries a dispersion `φ̂`
@@ -286,36 +231,22 @@ pub(crate) fn effect_report(
     beta: ArrayView1<'_, f64>,
     covariance: ArrayView2<'_, f64>,
     contrast_design: ArrayView2<'_, f64>,
-    options: BandOptions,
+    level: f64,
+    simultaneous: bool,
     reference: IntervalReference,
 ) -> Result<EffectReport, EffectError> {
-    validate_inputs(beta, covariance, contrast_design, options, reference)?;
+    validate_inputs(beta, covariance, contrast_design, level, reference)?;
 
     let covariance = validated_symmetric_matrix(covariance)?;
     let center = contrast_design.dot(&beta);
-    let (se, critical) = match options {
-        BandOptions::Pointwise(pointwise) => {
-            let se = pointwise_standard_errors(contrast_design, covariance.view())?;
-            let critical = reference.central_multiplier(pointwise.level).map_err(|error| {
-                EffectError::ReferenceQuantile {
-                    detail: error.to_string(),
-                }
-            })?;
-            (se, critical)
-        }
-        BandOptions::Simultaneous(simultaneous) => {
-            let curve_factor = simultaneous_curve_factor(contrast_design, covariance.view())?;
-            let se = factor_standard_errors(&curve_factor);
-            let critical = simultaneous_critical(
-                &curve_factor,
-                se.view(),
-                simultaneous.level,
-                simultaneous.simulations,
-                simultaneous.seed,
-                reference,
-            );
-            (se, critical)
-        }
+    let (se, critical) = if simultaneous {
+        let curve_factor = simultaneous_curve_factor(contrast_design, covariance.view())?;
+        let se = factor_standard_errors(&curve_factor);
+        let critical = simultaneous_critical(&curve_factor, se.view(), level, reference)?;
+        (se, critical)
+    } else {
+        let se = pointwise_standard_errors(contrast_design, covariance.view())?;
+        (se, pointwise_critical(level, reference)?)
     };
 
     let half_width = se.mapv(|value| critical * value);
@@ -338,9 +269,8 @@ pub(crate) fn effect_report(
 /// quantile (normal, or Student-t on `n − edf` for an estimated dispersion).
 /// The simultaneous one is the `level` quantile of the supremum of the
 /// standardized curve — `max_i |Z_i|` for a known scale, the multivariate-t
-/// `max_i |Z_i| / S` for an estimated one — calibrated from
-/// [`simultaneous_band_simulations`] Gaussian draws, so the band covers the
-/// whole curve over the rows of `C` jointly.
+/// `max_i |Z_i| / S` for an estimated one — calibrated from Gaussian draws, so
+/// the band covers the whole curve over the rows of `C` jointly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectBands {
     pub fit: Array1<f64>,
@@ -352,16 +282,12 @@ pub struct EffectBands {
     pub level: f64,
     pub pointwise_critical: f64,
     pub simultaneous_critical: f64,
-    /// The Monte Carlo draws behind `simultaneous_critical`.
-    pub simulations: usize,
-    /// The random seed behind `simultaneous_critical`.
-    pub seed: u64,
 }
 
 impl EffectBands {
-    /// The curve `fit` where no band can be given. The rest is `NaN`, and nothing was drawn.
+    /// The curve `fit` where no band can be given. The rest is `NaN`.
     pub(crate) fn missing(fit: Array1<f64>, level: f64) -> Result<Self, EffectError> {
-        let seed = SimultaneousBandOptions::at_level(level)?.seed;
+        validate_level(level)?;
         let none = Array1::from_elem(fit.len(), f64::NAN);
         Ok(Self {
             fit,
@@ -373,8 +299,6 @@ impl EffectBands {
             level,
             pointwise_critical: f64::NAN,
             simultaneous_critical: f64::NAN,
-            simulations: 0,
-            seed,
         })
     }
 }
@@ -389,51 +313,26 @@ pub fn effect_bands(
     level: f64,
     reference: IntervalReference,
 ) -> Result<EffectBands, EffectError> {
-    let options = SimultaneousBandOptions::at_level(level)?;
-    validate_inputs(
-        beta,
-        covariance,
-        contrast_design,
-        BandOptions::Simultaneous(options),
-        reference,
-    )?;
-    let covariance = validated_symmetric_matrix(covariance)?;
-    let fit = contrast_design.dot(&beta);
-    let curve_factor = simultaneous_curve_factor(contrast_design, covariance.view())?;
-    let se = factor_standard_errors(&curve_factor);
-    let pointwise_critical =
-        reference
-            .central_multiplier(level)
-            .map_err(|error| EffectError::ReferenceQuantile {
-                detail: error.to_string(),
-            })?;
-    let simultaneous_critical = simultaneous_critical(
-        &curve_factor,
-        se.view(),
-        level,
-        options.simulations,
-        options.seed,
-        reference,
-    );
-    let band = |critical: f64| {
-        let half_width = se.mapv(|value| critical * value);
-        (&fit - &half_width, &fit + &half_width)
-    };
-    let (lower, upper) = band(pointwise_critical);
-    let (simultaneous_lower, simultaneous_upper) = band(simultaneous_critical);
+    let whole_curve = effect_report(beta, covariance, contrast_design, level, true, reference)?;
+    let pointwise_critical = pointwise_critical(level, reference)?;
+    let half_width = whole_curve.se.mapv(|value| pointwise_critical * value);
     Ok(EffectBands {
-        fit,
-        se,
-        lower,
-        upper,
-        simultaneous_lower,
-        simultaneous_upper,
+        lower: &whole_curve.center - &half_width,
+        upper: &whole_curve.center + &half_width,
+        fit: whole_curve.center,
+        se: whole_curve.se,
+        simultaneous_lower: whole_curve.lower,
+        simultaneous_upper: whole_curve.upper,
         level,
         pointwise_critical,
-        simultaneous_critical,
-        simulations: options.simulations,
-        seed: options.seed,
+        simultaneous_critical: whole_curve.critical,
     })
+}
+
+fn pointwise_critical(level: f64, reference: IntervalReference) -> Result<f64, EffectError> {
+    reference
+        .central_multiplier(level)
+        .map_err(|error| EffectError::ReferenceQuantile { detail: error.to_string() })
 }
 
 fn pointwise_standard_errors(
@@ -482,7 +381,7 @@ fn validate_inputs(
     beta: ArrayView1<'_, f64>,
     covariance: ArrayView2<'_, f64>,
     contrast_design: ArrayView2<'_, f64>,
-    options: BandOptions,
+    level: f64,
     reference: IntervalReference,
 ) -> Result<(), EffectError> {
     if beta.is_empty() {
@@ -519,16 +418,7 @@ fn validate_inputs(
         });
     }
 
-    let (level, simulations) = match options {
-        BandOptions::Pointwise(pointwise) => (pointwise.level, None),
-        BandOptions::Simultaneous(simultaneous) => {
-            (simultaneous.level, Some(simultaneous.simulations))
-        }
-    };
     validate_level(level)?;
-    if simulations == Some(0) {
-        return Err(EffectError::InvalidSimulationCount);
-    }
     if let IntervalReference::StudentT { degrees_of_freedom } = reference
         && !(degrees_of_freedom.is_finite() && degrees_of_freedom > 0.0)
     {
@@ -635,12 +525,11 @@ fn simultaneous_critical(
     curve_factor: &Array2<f64>,
     se: ArrayView1<'_, f64>,
     level: f64,
-    simulations: usize,
-    seed: u64,
     reference: IntervalReference,
-) -> f64 {
+) -> Result<f64, EffectError> {
+    let simulations = simultaneous_band_simulations(level)?;
     if curve_factor.ncols() == 0 {
-        return 0.0;
+        return Ok(0.0);
     }
 
     let mut standardized_factor = curve_factor.clone();
@@ -662,7 +551,7 @@ fn simultaneous_critical(
         standardized_factor.nrows(),
         simulations,
     );
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(SIMULATION_SEED);
     let mut draws = Array2::<f64>::zeros((block, rank));
     let mut maxima = Vec::with_capacity(simulations);
     while maxima.len() < simulations {
@@ -684,12 +573,12 @@ fn simultaneous_critical(
         );
     }
     maxima.sort_by(f64::total_cmp);
-    match reference {
+    Ok(match reference {
         IntervalReference::Normal => quantile_from_sorted(&maxima, level),
         IntervalReference::StudentT { degrees_of_freedom } => {
             studentized_sup_critical(&maxima, level, degrees_of_freedom)
         }
-    }
+    })
 }
 
 /// The `level` quantile of `sup_i |Z_i| / S` from sorted Gaussian sup draws
@@ -787,7 +676,8 @@ mod tests {
             beta.view(),
             covariance.view(),
             contrast.view(),
-            BandOptions::default(),
+            DEFAULT_BAND_LEVEL,
+            false,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -803,16 +693,13 @@ mod tests {
         let beta = array![0.5, -0.5];
         let covariance = array![[1.0, 1.0], [1.0, 1.0]];
         let contrast = array![[1.0, 0.0], [0.0, 1.0], [1.0, -1.0]];
-        let options = BandOptions::Simultaneous(SimultaneousBandOptions {
-            simulations: 2_000,
-            ..SimultaneousBandOptions::at_level(DEFAULT_BAND_LEVEL).unwrap()
-        });
 
         let first = effect_report(
             beta.view(),
             covariance.view(),
             contrast.view(),
-            options,
+            DEFAULT_BAND_LEVEL,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -820,7 +707,8 @@ mod tests {
             beta.view(),
             covariance.view(),
             contrast.view(),
-            options,
+            DEFAULT_BAND_LEVEL,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -858,7 +746,8 @@ mod tests {
             array![0.0, 0.0].view(),
             array![[1.0, 0.0], [0.0, -0.1]].view(),
             array![[0.0, 1.0]].view(),
-            BandOptions::default(),
+            DEFAULT_BAND_LEVEL,
+            false,
             IntervalReference::Normal,
         )
         .unwrap_err();
@@ -878,7 +767,8 @@ mod tests {
             array![0.0].view(),
             array![[1.0]].view(),
             array![[1.0]].view(),
-            BandOptions::default(),
+            DEFAULT_BAND_LEVEL,
+            false,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -891,15 +781,12 @@ mod tests {
     fn simultaneous_critical_is_beta_and_contrast_sign_invariant() {
         let covariance = array![[2.0, 0.25], [0.25, 1.0]];
         let contrast = array![[1.0, 0.5], [-0.25, 1.0]];
-        let options = BandOptions::Simultaneous(SimultaneousBandOptions {
-            simulations: 1_000,
-            ..SimultaneousBandOptions::at_level(DEFAULT_BAND_LEVEL).unwrap()
-        });
         let first = effect_report(
             array![1.0, -2.0].view(),
             covariance.view(),
             contrast.view(),
-            options,
+            DEFAULT_BAND_LEVEL,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -907,7 +794,8 @@ mod tests {
             array![8.0, 3.0].view(),
             covariance.view(),
             contrast.view(),
-            options,
+            DEFAULT_BAND_LEVEL,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -915,7 +803,8 @@ mod tests {
             array![1.0, -2.0].view(),
             covariance.view(),
             (-&contrast).view(),
-            options,
+            DEFAULT_BAND_LEVEL,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -937,10 +826,8 @@ mod tests {
             array![0.0].view(),
             array![[1.0]].view(),
             array![[1.0], [1e-9]].view(),
-            BandOptions::Simultaneous(SimultaneousBandOptions {
-                simulations: 64,
-                ..SimultaneousBandOptions::at_level(DEFAULT_BAND_LEVEL).unwrap()
-            }),
+            DEFAULT_BAND_LEVEL,
+            true,
             IntervalReference::Normal,
         )
         .expect("scaled contrasts of the same Gaussian coefficient");
@@ -998,12 +885,13 @@ mod tests {
         let (contrast, covariance) = correlated_curve_fixture();
         let beta = Array1::zeros(covariance.nrows());
         let level = 0.95;
-        let options = SimultaneousBandOptions::at_level(level).unwrap();
+        let simulations = simultaneous_band_simulations(level).unwrap();
         let simultaneous = effect_report(
             beta.view(),
             covariance.view(),
             contrast.view(),
-            BandOptions::Simultaneous(options),
+            level,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -1011,7 +899,8 @@ mod tests {
             beta.view(),
             covariance.view(),
             contrast.view(),
-            BandOptions::Pointwise(PointwiseBandOptions { level }),
+            level,
+            false,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -1034,7 +923,7 @@ mod tests {
         // Coverage error from the replicate count and from the calibration's
         // own quantile estimate at the level's derived simulation count.
         let mcse = (level * (1.0 - level) / replicates as f64
-            + level * (1.0 - level) / options.simulations as f64)
+            + level * (1.0 - level) / simulations as f64)
             .sqrt();
         let whole_curve = coverage(simultaneous.critical);
         assert!(
@@ -1058,7 +947,8 @@ mod tests {
             array![0.0].view(),
             array![[1.0]].view(),
             array![[1.0]].view(),
-            BandOptions::default(),
+            DEFAULT_BAND_LEVEL,
+            false,
             IntervalReference::StudentT {
                 degrees_of_freedom: 10.0,
             },
@@ -1075,9 +965,8 @@ mod tests {
                 array![0.0].view(),
                 array![[1.0]].view(),
                 array![[1.0]].view(),
-                BandOptions::Simultaneous(
-                    SimultaneousBandOptions::at_level(DEFAULT_BAND_LEVEL).unwrap(),
-                ),
+                DEFAULT_BAND_LEVEL,
+                true,
                 IntervalReference::StudentT { degrees_of_freedom },
             )
             .unwrap_err();
@@ -1111,13 +1000,13 @@ mod tests {
         let beta = Array1::zeros(covariance.nrows());
         let level = 0.95;
         let degrees_of_freedom = 6_usize;
-        let simultaneous = SimultaneousBandOptions::at_level(level).unwrap();
-        let options = BandOptions::Simultaneous(simultaneous);
+        let simulations = simultaneous_band_simulations(level).unwrap();
         let studentized = effect_report(
             beta.view(),
             covariance.view(),
             contrast.view(),
-            options,
+            level,
+            true,
             IntervalReference::StudentT {
                 degrees_of_freedom: degrees_of_freedom as f64,
             },
@@ -1127,7 +1016,8 @@ mod tests {
             beta.view(),
             covariance.view(),
             contrast.view(),
-            options,
+            level,
+            true,
             IntervalReference::Normal,
         )
         .unwrap();
@@ -1163,7 +1053,7 @@ mod tests {
         // own estimate at the level's derived simulation count; three standard
         // errors bound a two-sided normal deviation with probability 0.997.
         let mcse = (level * (1.0 - level) / replicates as f64
-            + level * (1.0 - level) / simultaneous.simulations as f64)
+            + level * (1.0 - level) / simulations as f64)
             .sqrt();
         let whole_curve = coverage(studentized.critical);
         assert!(
@@ -1197,13 +1087,13 @@ mod tests {
         let attained =
             (2.0 * gam_math::probability::normal_cdf(bands.simultaneous_critical) - 1.0)
                 .powi(m as i32);
-        let mc_sd = (level * (1.0 - level) / bands.simulations as f64).sqrt();
+        let simulations = simultaneous_band_simulations(level).unwrap();
+        let mc_sd = (level * (1.0 - level) / simulations as f64).sqrt();
         assert!(
             (attained - level).abs() <= 4.0 * mc_sd,
             "attained {attained} at critical {}",
             bands.simultaneous_critical
         );
-        assert_eq!(bands.simulations, simultaneous_band_simulations(level).unwrap());
         assert_abs_diff_eq!(bands.pointwise_critical, 1.959_963_984_540_054, epsilon = 1e-9);
         assert!(bands.simultaneous_critical > bands.pointwise_critical);
         for row in 0..m {
@@ -1227,7 +1117,8 @@ mod tests {
         )
         .unwrap();
         let attained = 2.0 * gam_math::probability::normal_cdf(bands.simultaneous_critical) - 1.0;
-        let mc_sd = (level * (1.0 - level) / bands.simulations as f64).sqrt();
+        let simulations = simultaneous_band_simulations(level).unwrap();
+        let mc_sd = (level * (1.0 - level) / simulations as f64).sqrt();
         assert!((attained - level).abs() <= 4.0 * mc_sd);
         let again = effect_bands(
             array![0.3].view(),
@@ -1262,7 +1153,8 @@ mod tests {
                 bands.simultaneous_critical,
                 degrees_of_freedom,
             );
-        let mc_sd = (level * (1.0 - level) / bands.simulations as f64).sqrt();
+        let simulations = simultaneous_band_simulations(level).unwrap();
+        let mc_sd = (level * (1.0 - level) / simulations as f64).sqrt();
         assert!(
             (attained - level).abs() <= 4.0 * mc_sd,
             "attained {attained} at critical {}",

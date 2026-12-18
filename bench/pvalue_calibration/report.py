@@ -73,6 +73,18 @@ SURFACE_LABEL = {
     "pygam_gs.wald": "pyGAM, gridsearch",
 }
 
+# How docs/pvalues.md names the libraries, the responses and the tested terms.
+DOCS_LIBRARIES = {"gamfit": "gamfit", "pygam_gs": "pyGAM, `gridsearch()`", "pygam": "pyGAM, `fit()`"}
+DOCS_RESPONSES = {"negbin": "negative binomial"}
+DOCS_TERMS = {
+    "smooth": "`s(x2)`",
+    "concurvity": "`s(x2)` when `x2` follows `x1`",
+    "linear": "`x2`",
+    "factor": "a factor with 3 levels",
+    "re": "`group(g)`",
+    "ti": "`ti(x1, x2)`",
+}
+
 
 @dataclass(frozen=True)
 class Row:
@@ -282,7 +294,7 @@ def _flag(kind: str, level: float | None) -> str:
 
 
 def calibration_table(records: list[Record]) -> str:
-    """The generated block of docs/pvalues.md, also the core of report.md."""
+    """Every row with all its checks: the core of report.md."""
     table = rows(records)
     bad: dict[tuple[str, str], list[str]] = {}
     for r, kind, a in miscalibrated(table):
@@ -390,14 +402,45 @@ def splice_docs(page: str, block: str) -> str:
     return pattern.sub(lambda _: f"{DOCS_BEGIN}\n\n{block}\n{DOCS_END}", page)
 
 
+def _docs_cell(row: Row | None, failed: bool) -> str:
+    """The shares below 0.05 without and with an effect, in percent; bold when a check failed."""
+    if row is None:
+        return ""
+    size = row.size(LEVELS.index(POWER_LEVEL))
+    if size is None:
+        return "**no p-value**"
+    power = "-" if row.power is None else f"{100 * row.power:.0f}"
+    shares = f"{100 * size:.1f} / {power}"
+    lost = row.reps - row.usable
+    return (f"**{shares}**" if failed else shares) + (f", {lost} without" if lost else "")
+
+
 def docs_block(records: list[Record], meta: dict[str, Any]) -> str:
-    runs = meta.get("invocations") or []
-    head = runs[-1] if runs else {}
-    return (
-        f"Plan `{meta.get('plan')}` at git `{(head.get('git_sha') or '?')[:12]}`, "
-        f"{', '.join(meta.get('lib_versions') or [])}.\n\n"
-        + calibration_table(records)
-    )
+    """The table of docs/pvalues.md: one line per response and tested term, one column per library."""
+    table = rows(records)
+    failed = {(r.cell, r.surface) for r, _, _ in miscalibrated(table)}
+    cells: dict[str, dict[str, Row]] = {}
+    for r in table:
+        cells.setdefault(r.cell, {})[r.surface.split(".")[0]] = r
+    body = []
+    for cell, by_library in cells.items():
+        family, _, null = cell.split("/")
+        found = [by_library.get(library) for library in DOCS_LIBRARIES]
+        body.append(
+            [DOCS_RESPONSES.get(family, family), DOCS_TERMS[null]]
+            + [_docs_cell(r, r is not None and (r.cell, r.surface) in failed) for r in found]
+        )
+    reps = max(r.reps for r in table)
+    chance = 200 * math.sqrt(POWER_LEVEL * (1 - POWER_LEVEL) / reps)
+    head = (meta.get("invocations") or [{}])[-1]
+    lines = [
+        f"{reps} datasets of each kind, so chance alone moves a right 5.0 by up to {chance:.1f}. "
+        f"Measured at commit `{(head.get('git_sha') or '?')[:12]}` with "
+        f"{', '.join(meta.get('lib_versions') or [])}.",
+        "",
+        *_table(["response", "tested term", *DOCS_LIBRARIES.values()], body),
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def load(paths: Iterable[Path]) -> tuple[list[Record], dict[str, Any]]:
