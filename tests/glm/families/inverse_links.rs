@@ -7,16 +7,14 @@ use faer::Side;
 use gam::FitConfig;
 use gam::faer_ndarray::FaerCholesky;
 use gam::families::survival::lognormal_kernel::latent_cloglog_jet5;
-use gam::inference::quadrature::{
-    QuadratureContext, integrated_family_moments_jet, integrated_inverse_link_mean_and_derivative,
-};
+use gam::inference::quadrature::{QuadratureContext, link_posterior_mean};
 use gam::mixture_link::{inverse_link_mu_d1_for_inverse_link, state_fromspec};
 use gam::pirls::update_glmvectors_by_family;
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{
     BetaLogisticState, GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodSpec,
-    LinkComponent, LinkFunction, MixtureLinkSpec, ResponseFamily, StandardLink,
+    LinkComponent, MixtureLinkSpec, ResponseFamily, StandardLink,
 };
 use gam_math::special::logistic;
 use ndarray::{Array1, array};
@@ -174,49 +172,34 @@ fn averages(link: fn(f64) -> [f64; 2], mu: f64, sigma: f64) -> [f64; 2] {
     sums
 }
 
-/// The slope of the logit once was twice too large for small deviations, its mean off by 0.1
-/// for large ones, and the slope of the complementary log-log fell to 0 there.
+/// The mean of the logit once was off by 0.1 for large deviations, and the slope of the
+/// complementary log-log fell to 0 there.
 #[test]
 fn averages_over_a_normal_predictor_are_those_of_the_integral() {
     let logit: fn(f64) -> [f64; 2] = |x| [logistic(x), logistic(x) * logistic(-x)];
     let cloglog: fn(f64) -> [f64; 2] = |x| [-(-x.exp()).exp_m1(), (x - x.exp()).exp()];
     let context = QuadratureContext::new();
     let library = |link, mu, sigma| {
-        let result = integrated_inverse_link_mean_and_derivative(&context, link, mu, sigma);
-        let result = result.expect("averages");
-        [result.mean, result.dmean_dmu]
+        let link = InverseLink::Standard(link);
+        vec![link_posterior_mean(&context, &link, mu, sigma).expect("a mean")]
     };
     let mut results = Vec::new();
     let small = [(0.0, 0.3), (0.0, 0.4), (0.0, 0.5)];
     let large = [(3.0, 3.0), (4.0, 4.0), (2.0, 5.0), (5.0, 5.0)];
     for (mu, sigma) in small.into_iter().chain(large) {
-        results.push(("logit", mu, sigma, library(LinkFunction::Logit, mu, sigma), logit));
+        results.push(("logit", mu, sigma, library(StandardLink::Logit, mu, sigma), logit));
     }
     for (mu, sigma) in [(1.0, 4.0), (0.5, 4.0), (-1.0, 4.0), (0.0, 4.0)] {
-        results.push(("cloglog", mu, sigma, library(LinkFunction::CLogLog, mu, sigma), cloglog));
+        results.push(("cloglog", mu, sigma, library(StandardLink::CLogLog, mu, sigma), cloglog));
     }
     for (mu, sigma) in [(0.0, 8.0), (0.0, 12.0), (10.0, 10.0), (-2.0, 30.0)] {
         let jet = latent_cloglog_jet5(&context, mu, sigma).expect("averages");
-        results.push(("latent cloglog", mu, sigma, [jet.mean, jet.d1], cloglog));
+        results.push(("latent cloglog", mu, sigma, vec![jet.mean, jet.d1], cloglog));
     }
     for (link, mu, sigma, got, function) in results {
         let expected = averages(function, mu, sigma);
         let near = got.iter().zip(&expected).all(|(got, expected)| (got - expected).abs() < 1e-4);
         assert!(near, "{link} with mean {mu} and deviation {sigma}: {got:?}, not {expected:?}");
-    }
-}
-
-#[test]
-fn integrated_family_moments_jet_matches_lognormal_mean_for_poisson_log_link() {
-    let context = QuadratureContext::new();
-    let link = InverseLink::Standard(StandardLink::Log);
-    let family = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(ResponseFamily::Poisson, link));
-    for i in 0..32 {
-        let eta = -2.0 + 4.0 * f64::from(13 * i % 32) / 31.0;
-        let sigma = 0.01 + 1.19 * f64::from(i) / 31.0;
-        let mean = integrated_family_moments_jet(&context, &family, eta, sigma);
-        let ratio = mean.expect("averages").mean / (eta + 0.5 * sigma * sigma).exp();
-        assert!((ratio - 1.0).abs() < 2e-8, "mean {eta}, deviation {sigma}: off by {ratio}");
     }
 }
 

@@ -117,7 +117,7 @@ pub(crate) fn standard_ladder_link_jet6<const N: usize>(
 
 /// The probability distribution whose CDF a standard link inverts, `None` on the
 /// power/log ladder.
-fn standard_component(link: StandardLink) -> Option<LinkComponent> {
+pub(crate) fn standard_component(link: StandardLink) -> Option<LinkComponent> {
     match link {
         StandardLink::Logit => Some(LinkComponent::Logit),
         StandardLink::Probit => Some(LinkComponent::Probit),
