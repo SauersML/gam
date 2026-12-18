@@ -121,11 +121,6 @@ pub struct OuterCapability {
     /// Number of ψ (design-moving) coordinates among the extended
     /// hyperparameter coordinates.
     pub psi_dim: usize,
-    /// Whether the objective implements `eval_efs()`, the step of the per-atom
-    /// fixed point that takes over at [`PER_ATOM_EFS_MIN_RHO_DIM`] strengths.
-    ///
-    /// [`PER_ATOM_EFS_MIN_RHO_DIM`]: crate::estimate::reml::per_atom_efs::PER_ATOM_EFS_MIN_RHO_DIM
-    pub fixed_point_available: bool,
     /// Reserve analytic Hessian work for the terminal mint certificate.
     ///
     /// The generic REML/LAML Hessian consumes the row-family derivative ladder
@@ -136,11 +131,6 @@ pub struct OuterCapability {
     /// Hessian does not consume an order-four family tower may set this false
     /// and use ARC during search.
     pub prefer_gradient_only: bool,
-    /// The caller's word that the fixed point's step does not hold for this
-    /// criterion: the Wood–Fasiolo property (`H^{-1/2} B_k H^{-1/2} ≽ 0` and a null
-    /// space that does not move) fails, for instance under a joint Hessian that
-    /// moves with β across blocks.
-    pub disable_fixed_point: bool,
 }
 
 impl OuterCapability {
@@ -150,11 +140,6 @@ impl OuterCapability {
 
     pub fn validate_layout(&self, context: &str) -> Result<(), EstimationError> {
         self.theta_layout().validate_capability(context)
-    }
-
-    /// True when all coordinates are penalty-like (no ψ coords).
-    pub(crate) const fn all_penalty_like(&self) -> bool {
-        self.psi_dim == 0
     }
 }
 

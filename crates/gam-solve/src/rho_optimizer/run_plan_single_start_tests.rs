@@ -34,7 +34,6 @@ fn quadratic_bowl_objective(
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     )
 }
 
@@ -132,7 +131,6 @@ fn run_starts_solver_with_direct_startup_eval() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     // This test pins the STARTUP eval ORDER, not convergence. The single-iter
     // budget leaves a small residual gradient above the tight stationarity bound,
@@ -171,7 +169,6 @@ fn run_rejects_invalid_theta_layout() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let err = problem
         .run(&mut obj, "test invalid layout")
@@ -219,7 +216,6 @@ fn run_arc_projects_seed_before_seed_validation_eval() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     problem
         .run(&mut obj, "arc seed projection")
@@ -258,7 +254,6 @@ fn run_bfgs_projects_seed_before_seed_validation_eval() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     // This test pins seed PROJECTION (the initial ρ=[2.0] is clamped to the box
     // upper bound [1.0] before the first sample eval), not convergence. The

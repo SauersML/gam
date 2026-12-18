@@ -914,7 +914,6 @@ impl GaussianRemlMultiPenaltyProblem {
             .with_gradient(Derivative::Analytic)
             .with_hessian(Derivative::Analytic)
             .with_prefer_gradient_only(false)
-            .with_disable_fixed_point(true)
             .with_bounds(lower.clone(), upper.clone())
             .with_fallback_policy(FallbackPolicy::Disabled)
             .with_problem_size(observations, coefficients)
@@ -924,12 +923,6 @@ impl GaussianRemlMultiPenaltyProblem {
             multi_penalty_cost,
             multi_penalty_outer_eval,
             None::<fn(&mut GaussianRemlMultiPenaltyProblem)>,
-            None::<
-                fn(
-                    &mut GaussianRemlMultiPenaltyProblem,
-                    &Array1<f64>,
-                ) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
         );
         let optimum = problem.run(&mut objective, "multi-penalty Gaussian REML")?;
         let evaluation = objective.state.evaluate(optimum.rho.view())?;

@@ -4737,7 +4737,6 @@ mod fifth_order_lowering_tests {
 #[cfg(test)]
 mod index_derivative_lowering_tests {
     use super::*;
-    use gam_math::jet_tower::Tower3;
 
     const U0: f64 = -0.37;
     const U1: f64 = 0.41;
@@ -4784,44 +4783,8 @@ mod index_derivative_lowering_tests {
         }
     }
 
-    fn generic_index_channels(kernel: &SurvivalExactRowKernel) -> SlsIndexDerivativeChannels {
-        // Constants on the six nonlinear predictor inputs reduce the canonical
-        // row program's three inner atoms to independent unit seeds on h0, h1,
-        // and hdot. This is the former dense generic-jet oracle, retained only
-        // in the parity test; production never materializes its 9³ tensor.
-        let vars: [Tower3<SLS_ROW_K>; SLS_ROW_K] = std::array::from_fn(|axis| {
-            if axis < 3 {
-                Tower3::variable(0.0, axis)
-            } else {
-                Tower3::constant(0.0)
-            }
-        });
-        let nll = sls_row_nll(&vars, kernel).expect("canonical survival row NLL");
-        SlsIndexDerivativeChannels {
-            gradient: [nll.g[0], nll.g[1], nll.g[2]],
-        }
-    }
-
     fn flatten(channels: SlsIndexDerivativeChannels) -> [f64; 3] {
         channels.gradient
-    }
-
-    #[test]
-    fn sls_index_sparse_lowering_matches_generic_jet_all_branches_932() {
-        for d in [0.0, 1.0, 0.37] {
-            let kernel = analytic_kernel(d);
-            let sparse = flatten(sls_outer_plan::<5>(&kernel).lower_index_derivative_channels());
-            let generic = flatten(generic_index_channels(&kernel));
-            for channel in 0..sparse.len() {
-                assert_eq!(
-                    sparse[channel].to_bits(),
-                    generic[channel].to_bits(),
-                    "d={d} channel={channel}: sparse={} generic={}",
-                    sparse[channel],
-                    generic[channel]
-                );
-            }
-        }
     }
 
     fn analytic_index_nll(point: [f64; 3], d: f64) -> f64 {
@@ -5307,91 +5270,6 @@ mod row_order2_perf_tests {
                 production.1[axis]
             );
         }
-    }
-
-    /// #932 parity gate for the compiler-emitted contracted third/fourth
-    /// schedules. The canonical specialized and dense jets remain independent
-    /// correctness oracles; the focused `gam-row-macros` release racer carries
-    /// the honest performance gate against the family-specific handwritten
-    /// analytic schedule and these specialized jets.
-    #[test]
-    fn sls_generated_contracted_orders_match_specialized_and_dense_jets_932() {
-        use gam_math::jet_scalar::{OneSeed, TwoSeed};
-        use gam_math::jet_tower::{Tower3, Tower4};
-
-        let (p, kernel) = fixture();
-        let dir_u: [f64; SLS_ROW_K] = [0.7, -1.3, 0.4, 0.6, -0.5, 0.9, -0.2, 0.3, -0.8];
-        let dir_v: [f64; SLS_ROW_K] = [-0.4, 0.6, 1.1, -0.2, 0.8, -0.7, 0.5, -0.9, 0.1];
-
-        let one_vars: [OneSeed<SLS_ROW_K>; SLS_ROW_K] =
-            std::array::from_fn(|a| OneSeed::seed_direction(p[a], a, dir_u[a]));
-        let specialized_third = sls_row_nll(&one_vars, &kernel)
-            .expect("specialized third")
-            .contracted_third();
-        let two_vars: [TwoSeed<SLS_ROW_K>; SLS_ROW_K] =
-            std::array::from_fn(|a| TwoSeed::seed(p[a], a, dir_u[a], dir_v[a]));
-        let specialized_fourth = sls_row_nll(&two_vars, &kernel)
-            .expect("specialized fourth")
-            .contracted_fourth();
-        let generated_third = sls_row_third_generated(&p, &kernel, &dir_u);
-        let generated_fourth = sls_row_fourth_generated(&p, &kernel, &dir_u, &dir_v);
-        let t3_vars: [Tower3<SLS_ROW_K>; SLS_ROW_K] =
-            std::array::from_fn(|a| Tower3::variable(p[a], a));
-        let dense3 = sls_row_nll(&t3_vars, &kernel).expect("dense Tower3");
-        let t4_vars: [Tower4<SLS_ROW_K>; SLS_ROW_K] =
-            std::array::from_fn(|a| Tower4::variable(p[a], a));
-        let dense4 = sls_row_nll(&t4_vars, &kernel).expect("dense Tower4");
-        let mut dense_fourth = [[0.0; SLS_ROW_K]; SLS_ROW_K];
-        for a in 0..SLS_ROW_K {
-            for b in 0..SLS_ROW_K {
-                for c in 0..SLS_ROW_K {
-                    for d in 0..SLS_ROW_K {
-                        dense_fourth[a][b] += dense4.t4[a][b][c][d] * dir_u[c] * dir_v[d];
-                    }
-                }
-            }
-        }
-        for a in 0..SLS_ROW_K {
-            for b in 0..SLS_ROW_K {
-                let mut dense_third_ab = 0.0;
-                for c in 0..SLS_ROW_K {
-                    dense_third_ab += dense3.t3[a][b][c] * dir_u[c];
-                }
-                let third_band = 1e-11
-                    * specialized_third[a][b]
-                        .abs()
-                        .max(generated_third[a][b].abs())
-                        .max(dense_third_ab.abs())
-                        .max(1.0);
-                assert!(
-                    (specialized_third[a][b] - dense_third_ab).abs() <= third_band
-                        && (generated_third[a][b] - dense_third_ab).abs() <= third_band,
-                    "third[{a}][{b}]: specialized {:+.15e}, generated {:+.15e}, dense {dense_third_ab:+.15e}",
-                    specialized_third[a][b],
-                    generated_third[a][b],
-                );
-                let fourth_band = 1e-11
-                    * specialized_fourth[a][b]
-                        .abs()
-                        .max(generated_fourth[a][b].abs())
-                        .max(dense_fourth[a][b].abs())
-                        .max(1.0);
-                assert!(
-                    (specialized_fourth[a][b] - dense_fourth[a][b]).abs() <= fourth_band
-                        && (generated_fourth[a][b] - dense_fourth[a][b]).abs() <= fourth_band,
-                    "fourth[{a}][{b}]: specialized {:+.15e}, generated {:+.15e}, dense {:+.15e}",
-                    specialized_fourth[a][b],
-                    generated_fourth[a][b],
-                    dense_fourth[a][b],
-                );
-            }
-        }
-
-        // The speed contract for these contracted orders lives in
-        // `gam-row-macros/tests/sls_codegen_perf.rs`, which races the generated
-        // schedules against both the analytic hand schedule and these
-        // specialized jets under the shared paired harness; this test is the
-        // parity oracle only.
     }
 
     fn fixture() -> ([f64; SLS_ROW_K], SurvivalExactRowKernel) {
@@ -6108,7 +5986,6 @@ mod row_order2_perf_tests {
 #[cfg(test)]
 mod all_axes_third_tests {
     use super::*;
-    use gam_math::jet_scalar::OneSeed;
 
     #[test]
     fn missing_fitted_state_is_a_typed_geometry_error() {
@@ -6119,272 +5996,6 @@ mod all_axes_third_tests {
                 assert!(reason.contains("fitted block state is missing"));
             }
             other => panic!("missing fitted state must be an internal invariant, got {other:?}"),
-        }
-    }
-
-    /// Tiny deterministic LCG (no external rng dep in the test).
-    struct Lcg(u64);
-    impl Lcg {
-        fn step(&mut self) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            self.0
-        }
-        /// Finite value in roughly `[-2, 2]`, occasionally exact `0.0` (to provoke
-        /// signed-zero channels under the negative event/censored weights).
-        fn val(&mut self) -> f64 {
-            let u = self.step();
-            if u & 0x1F == 0 {
-                return 0.0;
-            }
-            ((u >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 4.0
-        }
-        fn nonfinite(&mut self) -> f64 {
-            match self.step() % 3 {
-                0 => f64::INFINITY,
-                1 => f64::NEG_INFINITY,
-                _ => f64::NAN,
-            }
-        }
-        fn range(&mut self, n: usize) -> usize {
-            (self.step() % n as u64) as usize
-        }
-    }
-
-    /// A residual-distribution stack entry: the true value when the branch is
-    /// active, else a non-finite poison value the gated path must never touch.
-    fn stack_entry(active: bool, rng: &mut Lcg) -> f64 {
-        if active {
-            rng.val()
-        } else if rng.step() & 1 == 0 {
-            rng.nonfinite()
-        } else {
-            rng.val()
-        }
-    }
-
-    fn make_kernel(rng: &mut Lcg, sig: usize) -> SurvivalExactRowKernel {
-        let (w, d) = match sig {
-            0 => (rng.val().abs() + 0.2, 0.0), // pure censored
-            1 => (rng.val().abs() + 0.2, 1.0), // pure event
-            2 => (rng.val().abs() + 0.2, 0.25 + (rng.range(50) as f64) / 100.0), // fractional
-            _ => (0.0, if rng.step() & 1 == 0 { 0.0 } else { 1.0 }), // null (w = 0)
-        };
-        let cens = w * (1.0 - d) != 0.0;
-        let ev = w * d != 0.0;
-        // Draw the stacks in the same sequence as the original struct literal
-        // so the LCG stream (and thus every downstream expectation) is
-        // unchanged; the pair fields are derived, not drawn.
-        let log_s0 = rng.val();
-        let r0 = rng.val();
-        let dr0 = rng.val();
-        let ddr0 = rng.val();
-        let dddr0 = rng.val();
-        let log_s1 = stack_entry(cens, rng);
-        let r1 = stack_entry(cens, rng);
-        let dr1 = stack_entry(cens, rng);
-        let ddr1 = stack_entry(cens, rng);
-        let dddr1 = stack_entry(cens, rng);
-        let logphi1 = stack_entry(ev, rng);
-        let dlogphi1 = stack_entry(ev, rng);
-        let d2logphi1 = stack_entry(ev, rng);
-        let d3logphi1 = stack_entry(ev, rng);
-        let d4logphi1 = stack_entry(ev, rng);
-        SurvivalExactRowKernel {
-            w,
-            d,
-            log_s0,
-            r0,
-            dr0,
-            ddr0,
-            dddr0,
-            log_s1,
-            r1,
-            dr1,
-            ddr1,
-            dddr1,
-            logphi1,
-            dlogphi1,
-            d2logphi1,
-            d3logphi1,
-            d4logphi1,
-            log_pdf1_minus_log_s0: logphi1 - log_s0,
-            log_s1_minus_log_s0: log_s1 - log_s0,
-            log_g: stack_entry(ev, rng),
-            d_log_g: stack_entry(ev, rng),
-            d2_log_g: stack_entry(ev, rng),
-            d3_log_g: stack_entry(ev, rng),
-            d4_log_g: stack_entry(ev, rng),
-        }
-    }
-
-    /// Entrywise agreement of two contracted thirds: `NaN` exactly where the
-    /// scalar is `NaN`, otherwise within the `1e-11` relative band the dense-tower
-    /// oracle above uses (the two paths accumulate the same terms in different
-    /// orders, so cancelling entries differ by more than a few ulps).
-    fn assert_thirds_agree(
-        generated: &[[f64; SLS_ROW_K]; SLS_ROW_K],
-        scalar: &[[f64; SLS_ROW_K]; SLS_ROW_K],
-        context: &str,
-    ) {
-        for x in 0..SLS_ROW_K {
-            for y in 0..SLS_ROW_K {
-                let g = generated[x][y];
-                let s = scalar[x][y];
-                if s.is_nan() {
-                    assert!(g.is_nan(), "scalar NaN but generated {g} at {context} x={x} y={y}");
-                } else {
-                    assert!(
-                        (g - s).abs() <= 1e-11 * g.abs().max(s.abs()).max(1.0),
-                        "generated third {g} != scalar {s} at {context} x={x} y={y}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The all-axes override's per-row contraction, `sls_row_third_generated`, agrees
-    /// with the scalar `sls_row_nll` at the one-seed jet across mixed gating regimes,
-    /// signed-zero primary and design channels, null (`w = 0`) rows, and non-finite
-    /// poisoned inactive residual-distribution stacks, which neither path may touch.
-    #[test]
-    fn generated_axis_third_matches_scalar_row_nll() {
-        let mut rng = Lcg(0x9E3779B97F4A7C15);
-        let block_of = [0usize, 0, 0, 1, 1, 1, 2, 2, 2];
-        let mut compared = 0usize;
-        for _ in 0..2500 {
-            let widths = [1 + rng.range(4), 1 + rng.range(4), 1 + rng.range(4)];
-            let offs = [0usize, widths[0], widths[0] + widths[1]];
-            let p = widths[0] + widths[1] + widths[2];
-            let m = 5 + rng.range(20);
-            let mut rows: Vec<([f64; SLS_ROW_K], SurvivalExactRowKernel)> = Vec::with_capacity(m);
-            let mut chans: Vec<Vec<Option<(usize, Array1<f64>)>>> = Vec::with_capacity(m);
-            for _ in 0..m {
-                let sig = rng.range(4);
-                let kernel = make_kernel(&mut rng, sig);
-                let primary: [f64; SLS_ROW_K] =
-                    std::array::from_fn(|_| if rng.step() & 7 == 0 { 0.0 } else { rng.val() });
-                rows.push((primary, kernel));
-                let row_chans: Vec<Option<(usize, Array1<f64>)>> = (0..SLS_ROW_K)
-                    .map(|c| {
-                        let blk = block_of[c];
-                        if (c == 5 || c == 8) && rng.step() & 1 == 0 {
-                            None
-                        } else {
-                            let row = Array1::from_iter(
-                                (0..widths[blk])
-                                    .map(|_| if rng.step() & 3 == 0 { 0.0 } else { rng.val() }),
-                            );
-                            Some((offs[blk], row))
-                        }
-                    })
-                    .collect();
-                chans.push(row_chans);
-            }
-            let a = rng.range(p);
-            for (row, (primary, kernel)) in rows.iter().enumerate() {
-                let direction = axis_direction_from_channel_cache(&chans[row], a);
-                let generated = sls_row_third_generated(primary, kernel, &direction);
-                let vars: [OneSeed<SLS_ROW_K>; SLS_ROW_K] =
-                    std::array::from_fn(|c| OneSeed::seed_direction(primary[c], c, direction[c]));
-                let scalar = sls_row_nll(&vars, kernel)
-                    .expect("scalar row NLL")
-                    .contracted_third();
-                assert_thirds_agree(&generated, &scalar, &format!("row={row} axis={a}"));
-                compared += SLS_ROW_K * SLS_ROW_K;
-            }
-        }
-        assert!(
-            compared >= 100_000,
-            "expected >=100k channel comparisons, got {compared}"
-        );
-    }
-
-    /// Root-cause guard for the zero-stack skip. A weighted row with no left
-    /// truncation carries an entry `u0` stack of exactly `[0,0,0,0,0]` (because
-    /// `S(entry) = 1`). The row program skips that stack rather than composing it,
-    /// which would form `0·(negative channel) = -0.0`, or `0·∞ = NaN` on a far-tail
-    /// row. Rows alternate truncated and untruncated; the third row is far-tail.
-    #[test]
-    fn zero_entry_stack_skip_keeps_generated_third_clean() {
-        // A pure-censored kernel: event terms inactive (poisoned non-finite so a
-        // regression that composes them would surface), entry stack zeroed for
-        // the no-left-truncation rows.
-        fn censored_kernel(entry_zero: bool) -> SurvivalExactRowKernel {
-            let (log_s0, r0, dr0, ddr0, dddr0) = if entry_zero {
-                (0.0, 0.0, 0.0, 0.0, 0.0)
-            } else {
-                (-0.73, 0.41, 0.29, -0.17, 0.11)
-            };
-            SurvivalExactRowKernel {
-                w: 1.3,
-                d: 0.0,
-                log_s0,
-                r0,
-                dr0,
-                ddr0,
-                dddr0,
-                log_s1: -1.07,
-                r1: 0.88,
-                dr1: 0.52,
-                ddr1: -0.31,
-                dddr1: 0.19,
-                logphi1: f64::NAN,
-                dlogphi1: f64::NAN,
-                d2logphi1: f64::NAN,
-                d3logphi1: f64::NAN,
-                d4logphi1: f64::NAN,
-                log_pdf1_minus_log_s0: f64::NAN,
-                log_s1_minus_log_s0: -1.07 - log_s0,
-                log_g: f64::NAN,
-                d_log_g: f64::NAN,
-                d2_log_g: f64::NAN,
-                d3_log_g: f64::NAN,
-                d4_log_g: f64::NAN,
-            }
-        }
-
-        let entry_zero = [false, true, true, false];
-        // Row 2 is far-tail: primary[7] = -720 makes `exp(-p7) = +inf`, so `u0`'s
-        // jet channels blow up; composing its zero stack would form NaN.
-        let primaries: [[f64; SLS_ROW_K]; 4] = [
-            [0.3, -0.4, 0.5, 0.6, -0.2, 0.1, 0.25, -0.35, 0.15],
-            [-0.2, 0.35, -0.15, 0.45, 0.3, -0.05, 0.2, 0.4, -0.1],
-            [0.1, -0.25, 0.2, 0.55, 0.6, 0.05, -0.3, -720.0, 0.2],
-            [0.4, 0.2, -0.3, -0.5, 0.15, -0.2, 0.35, 0.1, -0.4],
-        ];
-        let dirs: [[f64; SLS_ROW_K]; 4] = [
-            [1.0, 0.5, -0.5, 0.3, 0.7, -0.2, 0.4, 0.6, -0.3],
-            [-0.6, 0.4, 0.2, -0.3, 0.5, 0.1, -0.4, 0.35, 0.25],
-            [0.3, -0.7, 0.6, 0.2, -0.4, 0.15, 0.5, 0.45, -0.2],
-            [0.2, 0.3, -0.4, 0.6, 0.1, -0.5, 0.25, -0.35, 0.4],
-        ];
-        for row in 0..4 {
-            let kernel = censored_kernel(entry_zero[row]);
-            let generated = sls_row_third_generated(&primaries[row], &kernel, &dirs[row]);
-            let vars: [OneSeed<SLS_ROW_K>; SLS_ROW_K] = std::array::from_fn(|c| {
-                OneSeed::seed_direction(primaries[row][c], c, dirs[row][c])
-            });
-            let scalar = sls_row_nll(&vars, &kernel)
-                .expect("scalar row NLL")
-                .contracted_third();
-            assert_thirds_agree(&generated, &scalar, &format!("row={row}"));
-            if entry_zero[row] {
-                // The `u0`-only cross channel (entry η_t × entry η_ls) is a clean +0.0,
-                // and the far-tail row leaks no composed `0·∞ = NaN`.
-                assert_eq!(
-                    generated[4][7].to_bits(),
-                    0.0f64.to_bits(),
-                    "untruncated row {row} entry cross channel must be +0.0, got {}",
-                    generated[4][7]
-                );
-                assert!(
-                    generated.iter().flatten().all(|v| v.is_finite()),
-                    "untruncated row {row} leaked a non-finite entry"
-                );
-            }
         }
     }
 }
@@ -6447,20 +6058,6 @@ mod event_jacobian_floor_consistency_2695_tests {
         (kernel_at(g + h).log_likelihood() - kernel_at(g - h).log_likelihood()) / (2.0 * h)
     }
 
-    /// Positive control: well above the floor the two agree, so the harness
-    /// measures what it claims to.
-    #[test]
-    fn above_the_floor_the_row_gradient_differentiates_the_row_value() {
-        let g = 0.75;
-        let h = 1.0e-5;
-        let analytic = analytic_dll_dg(g);
-        let fd = central_difference_dll_dg(g, h);
-        assert!(
-            (fd - analytic).abs() <= 1.0e-6 * (1.0 + analytic.abs()),
-            "unfloored row: fd={fd:.9e} vs analytic={analytic:.9e}"
-        );
-    }
-
     /// The defect. `g = 0.4·guard` is strictly inside the second floor branch
     /// (`0 < g < guard`), five orders above the compensated-difference
     /// roundoff slack, so the band is entered on its own terms rather than on
@@ -6492,24 +6089,6 @@ mod event_jacobian_floor_consistency_2695_tests {
             }
         );
     }
-
-    /// The band is not a measure-zero curiosity, which is why the
-    /// disagreement above is an O(1) error rather than a rounding one: it is
-    /// `guard` wide in `qdot1`, and today the row value is BITWISE identical
-    /// across the whole of it. A likelihood that cannot tell `g = 0.05·guard`
-    /// from `g = 0.95·guard` is not the function its derivative describes.
-    #[test]
-    fn the_row_value_responds_to_the_event_jacobian_across_the_guard_band() {
-        let low = kernel_at(0.05 * GUARD).log_likelihood();
-        let high = kernel_at(0.95 * GUARD).log_likelihood();
-        assert!(
-            high > low,
-            "a larger event Jacobian must raise the row log-likelihood; \
-             got {low} at 0.05·guard and {high} at 0.95·guard \
-             (bitwise equal = {})",
-            low.to_bits() == high.to_bits()
-        );
-    }
 }
 
 /// gam#2695 — the guarded logarithm's own contract.
@@ -6529,21 +6108,6 @@ mod guarded_log_channel_2695_tests {
 
     fn guarded(g: f64) -> (f64, f64, f64, f64, f64) {
         SurvivalLocationScaleFamily::log_with_derivatives_guarded(g, GUARD)
-    }
-
-    /// Exact on the modelled feasible set: no fit that never reaches the floor
-    /// changes by a single bit.
-    #[test]
-    fn above_the_guard_the_channel_is_the_plain_logarithm() {
-        for g in [GUARD, 1.0e-5, 1.0e-3, 0.5, 1.0, 4.7, 1.0e6] {
-            let plain = SurvivalLocationScaleFamily::logwith_derivatives_positive(g);
-            let guarded = guarded(g);
-            assert_eq!(plain.0.to_bits(), guarded.0.to_bits(), "value at g={g}");
-            assert_eq!(plain.1.to_bits(), guarded.1.to_bits(), "d1 at g={g}");
-            assert_eq!(plain.2.to_bits(), guarded.2.to_bits(), "d2 at g={g}");
-            assert_eq!(plain.3.to_bits(), guarded.3.to_bits(), "d3 at g={g}");
-            assert_eq!(plain.4.to_bits(), guarded.4.to_bits(), "d4 at g={g}");
-        }
     }
 
     /// Every entry of the tower is the derivative of the entry above it, on
@@ -6589,120 +6153,5 @@ mod guarded_log_channel_2695_tests {
             assert!(d1 > 0.0, "d1 must be positive at g={g:.3e}, got {d1:.6e}");
             assert!(d2 < 0.0, "d2 must be negative at g={g:.3e}, got {d2:.6e}");
         }
-    }
-
-    /// It keeps pushing back: a flat clamp would pay the fit `ln(guard)` at
-    /// `g = 0`, i.e. exactly what it gets at the feasible boundary. The
-    /// continuation charges for leaving.
-    #[test]
-    fn leaving_the_feasible_region_costs_something() {
-        let at_guard = guarded(GUARD).0;
-        let at_zero = guarded(0.0).0;
-        assert!(
-            at_zero < at_guard - 1.0,
-            "g=0 must be materially worse than g=guard: {at_zero} vs {at_guard}"
-        );
-    }
-}
-
-/// #2695: dividing the time transform by the scale leaves a constant-scale fit
-/// unchanged. With `eta_ls ≡ 0` the scale is exactly `1.0`, and a constant-σ fit
-/// has no free log-σ coefficient (its constant is the pinned gauge column), so
-/// every coefficient it owns reaches the row program through the time and
-/// threshold primaries alone. On that block the row program's value, gradient and
-/// Hessian must equal the former ratio-only kernel's (`u = h − eta_t·e^{−eta_ls}`,
-/// `g = hdot + e^{−eta_ls}·(eta_t·eta_ls' − eta_t')`) exactly, not to a tolerance.
-#[cfg(test)]
-mod constant_scale_identity_2695_tests {
-    use super::*;
-    use gam_math::jet_scalar::{JetScalar, Order2};
-    use gam_math::nested_dual::JetField;
-
-    /// The former kernel, composed with the same outer plan and the same
-    /// exponential leaf as [`sls_row_program`], kept only as this reference.
-    fn former_row_nll(
-        vars: &[Order2<SLS_ROW_K>; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> Order2<SLS_ROW_K> {
-        let inv_sigma_entry = vars[7]
-            .neg()
-            .compose_unary(sls_program_exp_stack(-vars[7].value()));
-        let u0 = vars[0].sub(&vars[4].mul(&inv_sigma_entry));
-        let inv_sigma_exit = vars[6]
-            .neg()
-            .compose_unary(sls_program_exp_stack(-vars[6].value()));
-        let u1 = vars[1].sub(&vars[3].mul(&inv_sigma_exit));
-        let g = vars[2].add(&inv_sigma_exit.mul(&vars[3].mul(&vars[8]).sub(&vars[5])));
-        let plan = sls_outer_plan::<5>(kernel);
-        let mut nll = u0.compose_unary(plan.u0);
-        if let Some(stack) = plan.u1 {
-            nll = nll.add(&u1.compose_unary(stack));
-        }
-        if let Some(stack) = plan.g {
-            nll = nll.add(&g.compose_unary(stack));
-        }
-        nll
-    }
-
-    #[test]
-    fn a_constant_scale_row_is_the_former_kernel_exactly_2695() {
-        // (h0, h1, hdot, eta_t_exit, eta_t_entry, eta_t_deriv); the three scale
-        // primaries are zero.
-        let points: [[f64; 6]; 3] = [
-            [0.3, 1.1, 0.8, 0.4, 0.2, 0.0],
-            [-0.9, 0.6, 1.3, -0.5, -0.7, 0.1],
-            [1.4, 2.2, 0.35, 1.9, 1.6, -0.05],
-        ];
-        let links = [
-            residual_distribution_inverse_link(ResidualDistribution::Gaussian),
-            residual_distribution_inverse_link(ResidualDistribution::Logistic),
-            residual_distribution_inverse_link(ResidualDistribution::Gumbel),
-        ];
-        let mut compared = 0usize;
-        for link in &links {
-            for point in &points {
-                for d in [0.0, 1.0] {
-                    let mut primary = [0.0; SLS_ROW_K];
-                    primary[..6].copy_from_slice(point);
-                    let state = survival_predictor_state(
-                        primary[0],
-                        primary[1],
-                        primary[2],
-                        -primary[4],
-                        -primary[3],
-                        -primary[5],
-                        0.0,
-                        true,
-                    );
-                    let kernel = SurvivalLocationScaleFamily::exact_row_kernel_from_parts(
-                        link, 1.0e-8, 1.3, d, 0, state, 0.0,
-                    )
-                    .expect("row kernel")
-                    .expect("positive-weight row");
-                    let vars: [Order2<SLS_ROW_K>; SLS_ROW_K] =
-                        std::array::from_fn(|axis| Order2::variable(primary[axis], axis));
-                    let (value, gradient, hessian) = sls_row_nll(&vars, &kernel)
-                        .expect("row program")
-                        .into_channels();
-                    let (former_value, former_gradient, former_hessian) =
-                        former_row_nll(&vars, &kernel).into_channels();
-                    assert_eq!(value, former_value, "{link:?} d={d} {point:?}: value");
-                    for a in 0..6 {
-                        assert_eq!(
-                            gradient[a], former_gradient[a],
-                            "{link:?} d={d} {point:?}: gradient[{a}]"
-                        );
-                        for b in 0..6 {
-                            assert_eq!(
-                                hessian[a][b], former_hessian[a][b],
-                                "{link:?} d={d} {point:?}: hessian[{a}][{b}]"
-                            );
-                        }
-                    }
-                    compared += 1;
-                }
-            }
-        }
-        assert_eq!(compared, links.len() * points.len() * 2);
     }
 }

@@ -185,7 +185,7 @@ pub(crate) fn reml_fixed_glm_dispersion(
     let phi = match resolved {
         // These likelihoods carry their complete scale in the family geometry:
         // NB through theta, Beta through its precision-dependent likelihood and
-        // Hessian. Treating Beta precision as EDM dispersion double-scales EFS.
+        // Hessian. Beta precision is no EDM dispersion on top of it.
         Scale::Unit | Scale::NegativeBinomial { .. } | Scale::BetaPrecision { .. } => 1.0,
         Scale::FixedGaussian { phi } | Scale::Tweedie { phi, .. } => phi.value(),
         Scale::Dispersion { phi, .. } => phi.value(),

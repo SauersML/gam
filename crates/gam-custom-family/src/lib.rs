@@ -51,7 +51,6 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     PenaltyLogdetDerivs,
     PenaltySubspaceTrace,
     active_constraint_tangent_geometry,
-    compute_efs_update,
     factor_penalized_curvature,
     positive_eigenvalue_threshold,
 };

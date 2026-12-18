@@ -60,9 +60,7 @@ impl OuterObjective for PlantedCriterion {
             hessian: Derivative::Analytic,
             n_params: self.gradient.len(),
             psi_dim: 0,
-            fixed_point_available: false,
             prefer_gradient_only: false,
-            disable_fixed_point: true,
         }
     }
     fn eval_cost(&mut self, theta: &Array1<f64>) -> Result<f64, EstimationError> {

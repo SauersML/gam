@@ -400,10 +400,10 @@ pub(crate) fn first_order_correction(
     })
 }
 
-/// `average` of the quadratic that the fit is around its mode ([`crate::strength_average`]).
-/// `scale` is the coefficients' covariance scale, `step` is `H⁻¹·g` for the gradient `g` that the
-/// penalized deviance has at the solved coefficients, and `walls` are the constraints within reach.
-pub(crate) fn averaged_smoothing_correction<T>(
+/// What `average` makes of a fit whose likelihood is replaced by its parabola at the mode
+/// ([`crate::strength_average`]). `scale` is the coefficients' covariance scale, and `step` is `H⁻¹`
+/// times the penalized gradient: the parabola has its minimum at the mode less it.
+pub(crate) fn with_parabola<T>(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
     strengths: &Array1<f64>,
@@ -411,7 +411,7 @@ pub(crate) fn averaged_smoothing_correction<T>(
     hessian: &Array2<f64>,
     step: &Array1<f64>,
     walls: Option<&crate::strength_average::Walls>,
-    average: impl FnOnce(crate::strength_average::QuadraticFit<'_>) -> Result<T, String>,
+    average: impl FnOnce(&crate::strength_average::QuadraticFit<'_>) -> Result<T, String>,
 ) -> Result<T, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
@@ -470,7 +470,7 @@ pub(crate) fn averaged_smoothing_correction<T>(
     } else {
         NoiseVariance::Known(scale)
     };
-    average(QuadraticFit {
+    average(&QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,

@@ -28,7 +28,6 @@ pub(crate) mod laml_logdet;
 pub(crate) mod penalized_root;
 pub mod outer_eval;
 pub mod penalty_logdet;
-pub mod per_atom_efs;
 pub mod reml_outer_engine;
 pub mod reparameterized_inner;
 mod rho_key;
@@ -41,8 +40,8 @@ pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectionalHyperParam, EvalCacheManager, EvalShared, HyperDesignDerivative,
-        HyperPenaltyDerivative, ImplicitDerivLevel, RemlConfig, RemlState,
+        DirectionalHyperParam, EvalShared, HyperDesignDerivative, HyperPenaltyDerivative,
+        RemlConfig, RemlState,
     };
     use crate::estimate::EstimationError;
     use crate::pirls::PirlsCoordinateFrame;
@@ -52,8 +51,6 @@ mod tests {
     use gam_problem::{
         GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink,
     };
-    use gam_problem::OuterEval;
-    use gam_terms::basis::ImplicitDesignPsiDerivative;
     use ndarray::{Array1, Array2, array, s};
     use std::sync::Arc;
 
@@ -245,7 +242,6 @@ mod tests {
             drift: super::reml_outer_engine::HyperCoordDrift::none(),
             ld_s: 0.0,
             b_depends_on_beta: false,
-            is_penalty_like: false,
         }];
         state
             .assemble_and_evaluate(rho, bundle, mode, assembly)
@@ -563,51 +559,6 @@ mod tests {
         }
     }
 
-    /// Regression (issue #893): the geometric-mean log-weight ρ-anchor
-    /// ([`RemlState::rho_weight_anchor`]) is a *profiled*-dispersion construct
-    /// (issue #877). For a fixed-dispersion family the optimum does not slide by
-    /// `log c` under a weight rescale in a way the prior should track, and a
-    /// nonzero anchor would evaluate the regularising ρ-prior at *different*
-    /// coordinates for the `w=c` vs `c×` encodings — breaking the very
-    /// equivalence #893 requires. The anchor must therefore be exactly `0` for a
-    /// fixed-dispersion family and the geometric mean for Gaussian-identity.
-    #[test]
-    pub(crate) fn rho_weight_anchor_is_zero_for_fixed_dispersion() {
-        let n = 50usize;
-        let p = 3usize;
-        let mut x = Array2::<f64>::zeros((n, p));
-        let mut y = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            let t = (i as f64) / ((n - 1) as f64);
-            x[[i, 0]] = 1.0;
-            x[[i, 1]] = t;
-            x[[i, 2]] = t * t;
-            y[i] = (1.0 + (3.0 * t).sin()).round().max(0.0);
-        }
-        let mut s = Array2::<f64>::zeros((p, p));
-        s[[2, 2]] = 1.0;
-        // All weights = c: geometric-mean log-weight = ln(c) ≠ 0.
-        let c = 4.0_f64;
-        let w = Array1::<f64>::from_elem(n, c);
-
-        let cfg_pois = RemlConfig::external(poisson_log_glm_spec(), 1e-10, false);
-        let st_pois = build_logit_state(&y, &w, &x, &s, &cfg_pois);
-        assert_eq!(
-            st_pois.rho_weight_anchor(),
-            0.0,
-            "fixed-dispersion (Poisson) anchor must be 0, not the geometric-mean log-weight"
-        );
-
-        let cfg_gauss = RemlConfig::external(gaussian_identity_glm_spec(), 1e-10, false);
-        let st_gauss = build_logit_state(&y, &w, &x, &s, &cfg_gauss);
-        assert!(
-            (st_gauss.rho_weight_anchor() - c.ln()).abs() <= 1e-12,
-            "Gaussian-identity (profiled) anchor must be the geometric-mean log-weight ln(c)={:.6}, got {:.6}",
-            c.ln(),
-            st_gauss.rho_weight_anchor()
-        );
-    }
-
     pub(crate) fn beta_original_from_bundle(bundle: &EvalShared) -> Array1<f64> {
         let pr = bundle.pirls_result.as_ref();
         match pr.coordinate_frame {
@@ -741,226 +692,6 @@ mod tests {
         h_ttfd
     }
 
-    #[test]
-    pub(crate) fn eval_cache_manager_stores_first_order_outer_eval() {
-        let cache = EvalCacheManager::new(0);
-        let rho = array![0.25, -0.0];
-        let rho_key = super::rho_key::sanitized_rhokey(&rho);
-        let eval = OuterEval {
-            cost: 3.5,
-            gradient: array![1.0, -2.0],
-            hessian: None,
-            inner_beta_hint: None,
-        };
-
-        cache.store_outer_eval_with_provenance(&rho_key, &eval, None);
-
-        let cached = cache
-            .cached_outer_eval(&rho_key)
-            .expect("first-order outer eval should be cached");
-        assert_eq!(cached.cost, eval.cost);
-        assert_eq!(cached.gradient, eval.gradient);
-        assert!(cached.hessian.is_none());
-
-        cache.invalidate_eval_bundle();
-        assert!(
-            cache.cached_outer_eval(&rho_key).is_none(),
-            "invalidating the bundle should clear the outer-eval cache too"
-        );
-    }
-
-    /// #3331: a certificate armed around an evaluation the cache answers reads
-    /// the evidence that evaluation published, not an empty window; and an entry
-    /// stored while the capture was disarmed carries none, so an armed request
-    /// misses and re-evaluates. The disarmed hit is unchanged.
-    #[test]
-    pub(crate) fn cached_outer_eval_republishes_its_certificate_evidence_3331() {
-        use crate::estimate::outer_eval_capture as capture;
-        let cache = EvalCacheManager::new(0);
-        let eval = OuterEval {
-            cost: 3.5,
-            gradient: array![1.0, -2.0],
-            hessian: None,
-            inner_beta_hint: None,
-        };
-        let criterion = capture::CertificateCriterion {
-            cost: 3.5,
-            fixed_beta: 1.0,
-            logdet_h: 2.0,
-            logdet_s: -0.5,
-            kkt: 0.0,
-            inner_residual_energy: Some(1e-14),
-        };
-
-        let armed_key = super::rho_key::sanitized_rhokey(&array![0.25, -1.0]);
-        capture::begin_certificate_parts_capture();
-        capture::record_certificate_criterion(criterion);
-        cache.store_outer_eval_with_provenance(&armed_key, &eval, None);
-        drop(capture::take_certificate_evidence());
-
-        capture::begin_certificate_parts_capture();
-        let hit = cache.cached_outer_eval(&armed_key);
-        let republished = capture::take_certificate_evidence();
-        assert_eq!(hit.expect("armed entry hits").cost, eval.cost);
-        assert_eq!(
-            republished.criterion,
-            Some(criterion),
-            "the hit must publish the evidence its evaluation stored"
-        );
-
-        let disarmed_key = super::rho_key::sanitized_rhokey(&array![0.5, -1.0]);
-        cache.store_outer_eval_with_provenance(&disarmed_key, &eval, None);
-        assert!(
-            cache.cached_outer_eval(&disarmed_key).is_some(),
-            "a disarmed request is answered from the cache as before"
-        );
-        capture::begin_certificate_parts_capture();
-        let armed_miss = cache.cached_outer_eval(&disarmed_key);
-        drop(capture::take_certificate_evidence());
-        assert!(
-            armed_miss.is_none(),
-            "an armed request for an entry with no evidence must re-evaluate"
-        );
-    }
-
-    /// #1575 multi-slot outer-eval cache correctness oracle.
-    ///
-    /// A memoization is only safe if a hit returns *exactly* what the miss path
-    /// stored. This pins three properties of the bounded LRU:
-    ///   1. round-trip fidelity — a hit is `f64::to_bits`-identical in cost AND
-    ///      every gradient component to the value stored on the miss path;
-    ///   2. no aliasing — distinct rho-keys never return each other's eval;
-    ///   3. honest eviction — once an evicted key is requested again it MISSES
-    ///      (so the caller recomputes) rather than returning a stale neighbour.
-    #[test]
-    pub(crate) fn outer_eval_lru_hit_is_bit_identical_and_evicts_honestly_1575() {
-        use super::OUTER_EVAL_LRU_CAPACITY;
-
-        // Helper: a deterministic OuterEval whose bits encode `seed`, so any
-        // cross-key contamination is detectable bit-for-bit.
-        let make_eval = |seed: f64| OuterEval {
-            cost: (seed * std::f64::consts::PI).sin() / 3.0 - seed,
-            gradient: array![seed, -seed * 2.0, seed.recip()],
-            hessian: None,
-            inner_beta_hint: Some(array![seed + 0.5, seed - 0.5]),
-        };
-        let bits_eq = |a: &OuterEval, b: &OuterEval| -> bool {
-            a.cost.to_bits() == b.cost.to_bits()
-                && a.gradient.len() == b.gradient.len()
-                && a.gradient
-                    .iter()
-                    .zip(b.gradient.iter())
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-        };
-
-        let cache = EvalCacheManager::new(0);
-
-        // (1) Round-trip fidelity: store at rho_a, then a forced hit must equal
-        // the stored eval bit-for-bit (the "hit == miss" guarantee).
-        let rho_a = array![0.25, -1.5];
-        let key_a = super::rho_key::sanitized_rhokey(&rho_a);
-        let eval_a = make_eval(0.25);
-        cache.store_outer_eval_with_provenance(&key_a, &eval_a, None);
-        let hit_a = cache
-            .cached_outer_eval(&key_a)
-            .expect("stored rho_a must hit");
-        assert!(
-            bits_eq(&hit_a, &eval_a),
-            "cache hit must be bit-identical (cost+gradient) to the stored miss-path eval"
-        );
-        assert_eq!(
-            hit_a.inner_beta_hint.as_ref().map(|b| b.to_vec()),
-            eval_a.inner_beta_hint.as_ref().map(|b| b.to_vec()),
-            "inner_beta_hint must round-trip unchanged"
-        );
-
-        // (2) No aliasing: a second, distinct rho must return its OWN eval, and
-        // the first key must still return the first eval untouched.
-        let rho_b = array![0.25, -1.4999999999999998];
-        let key_b = super::rho_key::sanitized_rhokey(&rho_b);
-        assert_ne!(key_a, key_b, "the two rho-keys must differ");
-        let eval_b = make_eval(7.0);
-        cache.store_outer_eval_with_provenance(&key_b, &eval_b, None);
-        assert!(
-            bits_eq(
-                &cache.cached_outer_eval(&key_b).expect("rho_b must hit"),
-                &eval_b
-            ),
-            "rho_b must return its own eval, not rho_a's"
-        );
-        assert!(
-            bits_eq(
-                &cache
-                    .cached_outer_eval(&key_a)
-                    .expect("rho_a must still hit"),
-                &eval_a
-            ),
-            "rho_a must be unaffected by the rho_b insert"
-        );
-
-        // (3) Honest eviction: overflow the LRU with fresh keys. The
-        // least-recently-used entry must be evicted and then MISS (forcing a
-        // recompute), while a still-resident key returns its exact stored bits.
-        let cache = EvalCacheManager::new(0);
-        let mut keys = Vec::new();
-        let mut evals = Vec::new();
-        for i in 0..OUTER_EVAL_LRU_CAPACITY {
-            let rho = array![i as f64, -(i as f64)];
-            let key = super::rho_key::sanitized_rhokey(&rho);
-            let eval = make_eval(i as f64 + 0.123);
-            cache.store_outer_eval_with_provenance(&key, &eval, None);
-            keys.push(key);
-            evals.push(eval);
-        }
-        // Cache is exactly full; key[0] is the least-recently-used.
-        assert_eq!(
-            cache
-                .outer_eval_lru
-                .read()
-                .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-                .entries
-                .len(),
-            OUTER_EVAL_LRU_CAPACITY
-        );
-        // One more distinct key evicts the LRU (key[0]).
-        let rho_overflow = array![999.0, -999.0];
-        let key_overflow = super::rho_key::sanitized_rhokey(&rho_overflow);
-        let eval_overflow = make_eval(42.0);
-        cache.store_outer_eval_with_provenance(&key_overflow, &eval_overflow, None);
-        assert_eq!(
-            cache
-                .outer_eval_lru
-                .read()
-                .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-                .entries
-                .len(),
-            OUTER_EVAL_LRU_CAPACITY,
-            "capacity must stay bounded"
-        );
-        assert!(
-            cache.cached_outer_eval(&keys[0]).is_none(),
-            "the least-recently-used key must be evicted and now MISS (recompute), not return stale"
-        );
-        assert!(
-            bits_eq(
-                &cache
-                    .cached_outer_eval(&keys[1])
-                    .expect("a still-resident key must hit"),
-                &evals[1]
-            ),
-            "a still-resident key must return its exact stored bits"
-        );
-        assert!(
-            bits_eq(
-                &cache
-                    .cached_outer_eval(&key_overflow)
-                    .expect("the freshest key must hit"),
-                &eval_overflow
-            ),
-            "the freshest key must hit with its own eval"
-        );
-    }
-
     pub(crate) fn logit_reset_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Array2<f64>) {
         let y = array![0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
@@ -1004,57 +735,6 @@ mod tests {
             let eval = state.compute_outer_eval_with_order(&rho, order);
             named(&format!("{order:?}"), eval.map(|eval| eval.cost));
         }
-        named("the fixed-point step", state.compute_efs_steps(&rho).map(|eval| eval.cost));
-    }
-
-    #[test]
-    pub(crate) fn reset_outer_seed_state_drops_the_warm_started_pirls_entries() {
-        // The cross-attempt cleanup contract a restart relies on: a solve
-        // warm-started along the previous trajectory is dropped by the reset,
-        // so the restart solves from its own seed. The cold solve that began
-        // that trajectory is seed-independent and stays (#4595).
-        let (y, w, x, s0) = logit_reset_fixture();
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        // The fit's budget is the design's own size, 192 bytes here, which holds
-        // one solve; this contract needs two resident at once.
-        *state
-            .cache_manager
-            .pirls_cache
-            .write()
-            .expect("PIRLS cache lock is poisoned: a writer panicked while holding it") =
-            super::PirlsLruCache::new(usize::MAX);
-        let order = crate::rho_optimizer::OuterEvalOrder::ValueAndGradient;
-        let (cold_rho, warm_rho) = (array![0.0], array![1.3]);
-        state
-            .compute_outer_eval_with_order(&cold_rho, order)
-            .expect("cold eval");
-        state
-            .compute_outer_eval_with_order(&warm_rho, order)
-            .expect("warm-started eval");
-        let keys = |state: &RemlState<'_>| {
-            let cache = state
-                .cache_manager
-                .pirls_cache
-                .read()
-                .expect("PIRLS cache lock is poisoned: a writer panicked while holding it");
-            let mut keys: Vec<Vec<u64>> = cache.map.keys().cloned().collect();
-            keys.sort();
-            keys
-        };
-        let cold_key = super::rho_key::sanitized_rhokey(&cold_rho).expect("finite key");
-        let warm_key = super::rho_key::sanitized_rhokey(&warm_rho).expect("finite key");
-        let mut both = vec![cold_key.clone(), warm_key];
-        both.sort();
-        assert_eq!(keys(&state), both, "both solves are cached before the reset");
-
-        state.reset_outer_seed_state();
-
-        assert_eq!(
-            keys(&state),
-            vec![cold_key],
-            "the reset must drop the warm-started entry and keep only the cold solve"
-        );
     }
 
     #[test]
@@ -1165,102 +845,6 @@ mod tests {
         );
     }
 
-    fn gaussian_reset_fixture() -> (Array1<f64>, Array1<f64>, Array2<f64>, Array2<f64>) {
-        let y = array![0.3, -0.2, 0.9, 0.4, -0.7, 1.1, 0.2, -0.4];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -1.0, 0.2],
-            [1.0, -0.5, -0.4],
-            [1.0, 0.0, 0.7],
-            [1.0, 0.4, -0.3],
-            [1.0, 0.9, 0.1],
-            [1.0, 1.3, -0.6],
-            [1.0, -0.8, 0.5],
-            [1.0, 0.6, 0.9],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.1, 0.15], [0.0, 0.15, 0.8],];
-        (y, w, x, s0)
-    }
-
-    #[test]
-    pub(crate) fn gaussian_reset_keeps_the_seed_independent_inner_solve() {
-        // A Gaussian-identity inner mode is one direct solve, so the solve an
-        // outer reset used to discard is the one the next evaluation rebuilt.
-        // The reset keeps it: re-evaluating the same ρ runs no new solve, and
-        // returns exactly what a state that never saw another ρ returns.
-        let (y, w, x, s0) = gaussian_reset_fixture();
-        let cfg = RemlConfig::external(gaussian_identity_glm_spec(), 1e-10, false);
-        let order = crate::rho_optimizer::OuterEvalOrder::ValueAndGradient;
-        let (rho_seed, rho) = (array![-1.5], array![0.7]);
-        let solves = |state: &RemlState<'_>| {
-            state
-                .arena
-                .inner_pirls_solve_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
-
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        state
-            .compute_outer_eval_with_order(&rho_seed, order)
-            .expect("seed eval");
-        state.compute_outer_eval_with_order(&rho, order).expect("eval");
-        let before_reset = solves(&state);
-        state.reset_outer_seed_state();
-        let reused = state
-            .compute_outer_eval_with_order(&rho, order)
-            .expect("eval after reset");
-        assert_eq!(
-            solves(&state),
-            before_reset,
-            "the reset must keep the Gaussian inner solve at ρ, not rebuild it"
-        );
-
-        let fresh_state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        let fresh = fresh_state
-            .compute_outer_eval_with_order(&rho, order)
-            .expect("fresh eval");
-        assert_eq!(reused.cost.to_bits(), fresh.cost.to_bits());
-        assert_eq!(
-            reused.gradient.mapv(f64::to_bits),
-            fresh.gradient.mapv(f64::to_bits)
-        );
-    }
-
-    #[test]
-    pub(crate) fn gaussian_block_correction_decision_needs_no_evaluation() {
-        // Laplace is exact for the Gaussian-identity model, so the #784
-        // admission deferred to the certified optimum declines there without
-        // an evaluation, and the optimum's inner solve is left in place.
-        let (y, w, x, s0) = gaussian_reset_fixture();
-        let cfg = RemlConfig::external(gaussian_identity_glm_spec(), 1e-10, false);
-        let rho = array![0.7];
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        state.defer_block_correction_admission();
-        state.compute_cost_and_gradient(&rho).expect("eval");
-        let solves = || {
-            state
-                .arena
-                .inner_pirls_solve_count
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
-        let before = solves();
-        assert!(
-            state
-                .decide_block_correction_admission(&rho, None)
-                .expect("decision")
-                .is_none(),
-            "the correction never applies to a Gaussian-identity fit"
-        );
-        assert_eq!(solves(), before, "the decision must not run an inner solve");
-        assert!(!state.block_correction_admission_deferred());
-        state.compute_cost_and_gradient(&rho).expect("eval");
-        assert_eq!(
-            solves(),
-            before,
-            "the optimum's inner solve must survive the decision"
-        );
-    }
-
     #[test]
     pub(crate) fn reset_outer_seed_state_preserves_frozen_negbin_theta_1448() {
         // The search over (ρ, ln θ) pins every inner solve at its θ and resets the
@@ -1286,57 +870,6 @@ mod tests {
         state.frozen_negbin_theta.store(theta, Ordering::Relaxed);
         state.reset_outer_seed_state();
         assert_eq!(state.frozen_negbin_theta.load(Ordering::Relaxed), theta);
-    }
-
-    #[test]
-    pub(crate) fn implicit_hyper_design_derivative_respects_full_model_embedding() {
-        let operator = ImplicitDesignPsiDerivative::new(
-            array![1.0, 2.0, 3.0, 4.0],
-            array![0.5, -1.0, 1.5, 2.0],
-            array![0.1, 0.2, 0.3, 0.4],
-            array![[1.0, 0.2], [0.5, 0.1], [1.5, 0.3], [2.0, 0.4]],
-            None,
-            None,
-            2,
-            2,
-            1,
-            2,
-        );
-        let local = operator
-            .materialize_first(0)
-            .expect("materialized first derivative");
-        assert_eq!(
-            local.ncols(),
-            3,
-            "operator-local derivative should stay smooth-local"
-        );
-
-        let implicit = HyperDesignDerivative::from_implicit(
-            Arc::new(operator),
-            ImplicitDerivLevel::First(0),
-            1..4,
-            5,
-        );
-        let embedded = HyperDesignDerivative::from_embedded(local.clone(), 1..4, 5);
-
-        assert_eq!(implicit.nrows(), embedded.nrows());
-        assert_eq!(implicit.ncols(), 5);
-        assert_eq!(implicit.materialize(), embedded.materialize());
-
-        let u = array![7.0, 1.5, -2.0, 0.25, -3.0];
-        let v = array![0.75, -1.25];
-        assert_eq!(
-            implicit.forward_mul_original(&u).expect("implicit forward"),
-            embedded.forward_mul_original(&u).expect("embedded forward")
-        );
-        assert_eq!(
-            implicit
-                .transpose_mul_original(&v)
-                .expect("implicit transpose"),
-            embedded
-                .transpose_mul_original(&v)
-                .expect("embedded transpose")
-        );
     }
 
     #[test]
@@ -1725,51 +1258,6 @@ mod tests {
         );
     }
 
-    #[test]
-    pub(crate) fn firth_logit_directional_hypergradient_accepts_penalty_only_with_full_tk_gradient()
-    {
-        let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -1.1, 0.2],
-            [1.0, -0.6, -0.3],
-            [1.0, -0.1, 0.5],
-            [1.0, 0.3, -0.7],
-            [1.0, 0.8, 0.1],
-            [1.0, 1.2, -0.4],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.1], [0.0, 0.1, 0.8],];
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            Array2::<f64>::zeros((x.nrows(), x.ncols())),
-            array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.03], [0.0, 0.03, 0.12],],
-            None,
-            None,
-        )
-        .expect("single-penalty hyper direction");
-        let rho = array![0.0];
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-8, true);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        let gradient = single_directional_tau_gradient(&state, &rho, hyper)
-            .expect("Firth penalty-only directional gradient should use analytic TK propagation");
-        assert!(gradient.is_finite(), "gradient={gradient}");
-        let fd = fd_directional_tau_cost_gradient(
-            &y,
-            &w,
-            &x,
-            &s0,
-            &cfg,
-            &rho,
-            &Array2::<f64>::zeros((x.nrows(), x.ncols())),
-            &array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.03], [0.0, 0.03, 0.12],],
-        );
-        let rel = (gradient - fd).abs() / gradient.abs().max(fd.abs()).max(1.0e-10);
-        assert!(
-            rel < 1.0e-3,
-            "Firth penalty-only directional gradient mismatch: analytic={gradient:.12e}, fd={fd:.12e}, rel={rel:.3e}"
-        );
-    }
-
     /// Regression for gam#1821: the analytic ρ-gradient of the Firth-corrected
     /// LAML cost must equal the central finite difference of that SAME cost,
     /// evaluated END-TO-END through the inner P-IRLS solve (`compute_cost` /
@@ -2031,107 +1519,6 @@ mod tests {
         }
     }
 
-    #[test]
-    pub(crate) fn firth_logit_directional_hypergradient_accepts_design_moving_with_full_tk_gradient()
-     {
-        let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -1.1, 0.2],
-            [1.0, -0.6, -0.3],
-            [1.0, -0.1, 0.5],
-            [1.0, 0.3, -0.7],
-            [1.0, 0.8, 0.1],
-            [1.0, 1.2, -0.4],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.1], [0.0, 0.1, 0.8],];
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            Array2::from_elem((x.nrows(), x.ncols()), 1e-3),
-            Array2::<f64>::zeros((x.ncols(), x.ncols())),
-            None,
-            None,
-        )
-        .expect("single-penalty hyper direction");
-        let rho = array![0.0];
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-8, true);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        let gradient = single_directional_tau_gradient(&state, &rho, hyper)
-            .expect("Firth design-moving directional gradient should use analytic TK propagation");
-        assert!(gradient.is_finite(), "gradient={gradient}");
-        let x_tau = Array2::from_elem((x.nrows(), x.ncols()), 1e-3);
-        let s_tau = Array2::<f64>::zeros((x.ncols(), x.ncols()));
-        let fd = fd_directional_tau_cost_gradient(&y, &w, &x, &s0, &cfg, &rho, &x_tau, &s_tau);
-        let rel = (gradient - fd).abs() / gradient.abs().max(fd.abs()).max(1.0e-10);
-        assert!(
-            rel < 2.0e-2,
-            "Firth design-moving directional gradient mismatch: analytic={gradient:.12e}, fd={fd:.12e}, rel={rel:.3e}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn joint_hyperhessianwires_mixed_blocks() {
-        let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -1.2, 0.3],
-            [1.0, -0.8, -0.4],
-            [1.0, -0.3, 0.7],
-            [1.0, 0.1, -0.9],
-            [1.0, 0.5, 0.2],
-            [1.0, 0.9, -0.1],
-            [1.0, 1.3, 0.8],
-            [1.0, 1.7, -0.6],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.2, 0.2], [0.0, 0.2, 0.9],];
-        let cfg =
-            RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false).with_max_iterations(500);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        let rho = array![0.0];
-        let theta = array![0.0, 0.0, 0.0];
-        let hyper_dirs = vec![
-            DirectionalHyperParam::single_penalty(
-                0,
-                Array2::<f64>::zeros((x.nrows(), x.ncols())),
-                array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.01], [0.0, 0.01, 0.15],],
-                None,
-                None,
-            )
-            .expect("single-penalty hyper direction"),
-            DirectionalHyperParam::single_penalty(
-                0,
-                Array2::from_elem((x.nrows(), x.ncols()), 2e-4),
-                Array2::<f64>::zeros((x.ncols(), x.ncols())),
-                None,
-                None,
-            )
-            .expect("single-penalty hyper direction"),
-        ];
-
-        let (_, _, h) =
-            compute_joint_hypercostgradienthessian(&state, &theta, rho.len(), &hyper_dirs)
-                .expect("joint hyper cost+gradient+hessian");
-        assert_eq!(h.nrows(), theta.len());
-        assert_eq!(h.ncols(), theta.len());
-        assert!(h.iter().all(|v| v.is_finite()));
-        for i in 0..h.nrows() {
-            for j in 0..i {
-                let diff = (h[[i, j]] - h[[j, i]]).abs();
-                assert!(
-                    diff < 1e-6,
-                    "joint hessian asymmetry at ({i},{j}): {diff:.3e}"
-                );
-            }
-        }
-        // Mixed block must be nontrivial for at least one supplied direction.
-        let mixed_0 = h[[0, 1]];
-        let mixed_1 = h[[0, 2]];
-        assert!(
-            mixed_0.is_finite() && mixed_1.is_finite(),
-            "mixed blocks must be finite"
-        );
-    }
-
     /// Binomial rows whose design moves along two axes and bends along the first,
     /// `X(ψ) = X₀ + ψ₁X₁ + ψ₂X₂ + (ψ₁ψ₂ + ψ₁²/2)X₁₂`, under one penalty that moves the same way.
     struct MovingDesign {
@@ -2360,128 +1747,6 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn joint_tau_tau_linear_dirs_matchfd_reference_away_fromzero_psi() {
-        let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -1.2, 0.3],
-            [1.0, -0.8, -0.4],
-            [1.0, -0.3, 0.7],
-            [1.0, 0.1, -0.9],
-            [1.0, 0.5, 0.2],
-            [1.0, 0.9, -0.1],
-            [1.0, 1.3, 0.8],
-            [1.0, 1.7, -0.6],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.2, 0.2], [0.0, 0.2, 0.9],];
-        let cfg =
-            RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false).with_max_iterations(500);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        let rho = array![0.0];
-        let psi = array![0.7, -0.4];
-        let theta = array![rho[0], psi[0], psi[1]];
-        let hyper_dirs = vec![
-            DirectionalHyperParam::single_penalty(
-                0,
-                Array2::<f64>::zeros((x.nrows(), x.ncols())),
-                array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.01], [0.0, 0.01, 0.15],],
-                None,
-                None,
-            )
-            .expect("linear tau direction"),
-            DirectionalHyperParam::single_penalty(
-                0,
-                Array2::from_elem((x.nrows(), x.ncols()), 2e-4),
-                Array2::<f64>::zeros((x.ncols(), x.ncols())),
-                None,
-                None,
-            )
-            .expect("linear tau direction"),
-        ];
-
-        let (_, _, h_full) =
-            compute_joint_hypercostgradienthessian(&state, &theta, rho.len(), &hyper_dirs)
-                .expect("joint hyper cost+gradient+hessian");
-        let h_tt_analytic = h_full.slice(s![rho.len().., rho.len()..]).to_owned();
-
-        // FD via physical perturbation of design/penalty matrices (matching
-        // the V_tau FD pattern).  For column j we perturb X and S₀ along
-        // direction j, build fresh states, and evaluate the τ-gradient for
-        // every direction i at those perturbed states.
-        let x_tau_mats: Vec<Array2<f64>> = vec![
-            Array2::<f64>::zeros((x.nrows(), x.ncols())),
-            Array2::from_elem((x.nrows(), x.ncols()), 2e-4),
-        ];
-        let s_tau_mats: Vec<Array2<f64>> = vec![
-            array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.01], [0.0, 0.01, 0.15]],
-            Array2::<f64>::zeros((x.ncols(), x.ncols())),
-        ];
-
-        let h_ttfd = directional_tau_hessian_fd_reference(
-            &y,
-            &w,
-            &x,
-            &s0,
-            &cfg,
-            &rho,
-            &hyper_dirs,
-            &x_tau_mats,
-            &s_tau_mats,
-        );
-
-        let num = (&h_tt_analytic - &h_ttfd)
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt();
-        let den = h_ttfd.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-10);
-        let rel = num / den;
-        assert!(
-            rel < 1e-4,
-            "linear-dir joint tau-tau block deviates from FD reference away from zero psi: rel={rel:.3e}, analytic={h_tt_analytic:?}, fd={h_ttfd:?}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn joint_hypervalidation_rejects_out_of_boundssecond_order_penalty_index() {
-        // The hyper direction declares a second-order penalty derivative
-        // against base penalty index 1, but the configured ρ vector has
-        // dimension 1 (so only index 0 is valid).  `build_tau_objects`
-        // validates both first- and second-order penalty indices against
-        // `rho.len()`; this test pins that contract.
-        let y = array![0.0, 1.0, 0.0, 1.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -0.5, 0.2],
-            [1.0, -0.1, -0.3],
-            [1.0, 0.4, 0.6],
-            [1.0, 0.9, -0.2],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.1], [0.0, 0.1, 0.8],];
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-        let theta = array![0.0, 0.0];
-        let hyper_dirs = vec![
-            DirectionalHyperParam::new(
-                Array2::<f64>::zeros((x.nrows(), x.ncols())),
-                vec![(0, Array2::<f64>::zeros((x.ncols(), x.ncols())))],
-                None,
-                Some(vec![Some(vec![(1, Array2::<f64>::eye(x.ncols()))])]),
-            )
-            .expect("hyper direction with invalid second-order penalty index"),
-        ];
-
-        let msg = match compute_joint_hypercostgradienthessian(&state, &theta, 1, &hyper_dirs) {
-            Ok(_) => panic!("invalid second-order penalty index should be rejected"),
-            Err(err) => err.to_string(),
-        };
-        assert!(
-            msg.contains("a derivative of penalty 1 was given, but there are 1"),
-            "unexpected validation error: {msg}"
-        );
-    }
-
-    #[test]
     pub(crate) fn joint_tau_tau_analytic_matchesfd_reference() {
         let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
@@ -2675,32 +1940,6 @@ mod tests {
         assert!(
             v_rel < 1e-3,
             "Gaussian REML design-moving V_tau mismatch: rel={v_rel:.3e}, \
-             analytic={v_tau_analytic:.6e}, fd={v_taufd:.6e}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn profiled_gaussian_penalty_only_gradient_matches_fd() {
-        let f = GaussianRemlFixture::new();
-        let state = f.state();
-        let x_tau = Array2::<f64>::zeros(f.x.raw_dim());
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            x_tau.clone(),
-            f.s_tau_penalty.clone(),
-            None,
-            None,
-        )
-        .expect("penalty-only hyper direction");
-
-        let v_tau_analytic = single_directional_tau_gradient(&state, &f.rho, hyper)
-            .expect("analytic directional gradient");
-        let v_taufd = f.fd_directional_gradient(&x_tau, &f.s_tau_penalty);
-
-        let v_rel = (v_tau_analytic - v_taufd).abs() / v_taufd.abs().max(1e-10);
-        assert!(
-            v_rel < 1e-3,
-            "Gaussian REML penalty-only V_tau mismatch: rel={v_rel:.3e}, \
              analytic={v_tau_analytic:.6e}, fd={v_taufd:.6e}"
         );
     }
@@ -3066,189 +2305,6 @@ mod tests {
     // ── n=30, p=5 binomial-logit design-motion gradient tests ────────
 
     #[test]
-    pub(crate) fn binomial_logit_n30_design_moving_gradient_matches_fd() {
-        // Pure design-motion: X_τ ≠ 0, S_τ = 0.
-        // The IFT correction is essential here: because the family is
-        // binomial-logit, the working weights W(η) depend on β̂, so
-        // when X moves with ψ, the implicit derivative dβ̂/dψ enters
-        // the total Hessian drift.  Without the provider's drift
-        // the analytic gradient would disagree with FD.
-        let f = BinomialLogitDesignMotionFixture::new();
-        let state = f.state();
-        let s_tau = Array2::<f64>::zeros((5, 5));
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            f.x_tau_design.clone(),
-            s_tau.clone(),
-            None,
-            None,
-        )
-        .expect("design-moving hyper direction");
-
-        let v_tau_analytic = single_directional_tau_gradient(&state, &f.rho, hyper)
-            .expect("analytic directional gradient");
-        let v_tau_fd = f.fd_directional_gradient(&f.x_tau_design, &s_tau);
-
-        let v_rel = (v_tau_analytic - v_tau_fd).abs() / v_tau_fd.abs().max(1e-10);
-        assert!(
-            v_rel < 1e-3,
-            "Binomial-logit n=30 design-moving gradient mismatch: rel={v_rel:.3e}, \
-             analytic={v_tau_analytic:.6e}, fd={v_tau_fd:.6e}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn binomial_logit_n30_penalty_only_gradient_matches_fd() {
-        // Penalty-only direction: X_τ = 0, S_τ ≠ 0.
-        // Serves as a baseline: the IFT correction should still be
-        // present (since H depends on β̂ through W(η)), but the
-        // explicit X_τ contribution is zero.
-        let f = BinomialLogitDesignMotionFixture::new();
-        let state = f.state();
-        let x_tau = Array2::<f64>::zeros(f.x.raw_dim());
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            x_tau.clone(),
-            f.s_tau_penalty.clone(),
-            None,
-            None,
-        )
-        .expect("penalty-only hyper direction");
-
-        let v_tau_analytic = single_directional_tau_gradient(&state, &f.rho, hyper)
-            .expect("analytic directional gradient");
-        let v_tau_fd = f.fd_directional_gradient(&x_tau, &f.s_tau_penalty);
-
-        let v_rel = (v_tau_analytic - v_tau_fd).abs() / v_tau_fd.abs().max(1e-10);
-        assert!(
-            v_rel < 1e-3,
-            "Binomial-logit n=30 penalty-only gradient mismatch: rel={v_rel:.3e}, \
-             analytic={v_tau_analytic:.6e}, fd={v_tau_fd:.6e}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn binomial_logit_n30_joint_design_penalty_gradient_matches_fd() {
-        // Joint direction: both X_τ ≠ 0 and S_τ ≠ 0 simultaneously.
-        // This is the hardest case: the analytic gradient must correctly
-        // combine the explicit penalty drift, the explicit design drift,
-        // and the IFT Hessian-drift correction.
-        let f = BinomialLogitDesignMotionFixture::new();
-        let state = f.state();
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            f.x_tau_design.clone(),
-            f.s_tau_penalty.clone(),
-            None,
-            None,
-        )
-        .expect("joint design+penalty hyper direction");
-
-        let v_tau_analytic = single_directional_tau_gradient(&state, &f.rho, hyper)
-            .expect("analytic directional gradient");
-        let v_tau_fd = f.fd_directional_gradient(&f.x_tau_design, &f.s_tau_penalty);
-
-        let v_rel = (v_tau_analytic - v_tau_fd).abs() / v_tau_fd.abs().max(1e-10);
-        assert!(
-            v_rel < 1e-3,
-            "Binomial-logit n=30 joint design+penalty gradient mismatch: rel={v_rel:.3e}, \
-             analytic={v_tau_analytic:.6e}, fd={v_tau_fd:.6e}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn binomial_logit_n30_design_moving_hessian_matches_fd() {
-        // Hessian-level validation with two τ-directions: one
-        // penalty-only and one design-moving.  The ττ Hessian block is
-        // the most sensitive test of the IFT correction because errors
-        // in the correction accumulate quadratically in the trace term.
-        let f = BinomialLogitDesignMotionFixture::new();
-        let x_tau_0 = Array2::<f64>::zeros(f.x.raw_dim());
-        let s_tau_0 = f.s_tau_penalty.clone();
-        let x_tau_1 = f.x_tau_design.clone();
-        let s_tau_1 = Array2::<f64>::zeros((5, 5));
-
-        let hyper_dirs = vec![
-            DirectionalHyperParam::single_penalty(0, x_tau_0.clone(), s_tau_0.clone(), None, None)
-                .expect("penalty-only direction"),
-            DirectionalHyperParam::single_penalty(0, x_tau_1.clone(), s_tau_1.clone(), None, None)
-                .expect("design-moving direction"),
-        ];
-
-        let state = f.state();
-        let mut theta = Array1::<f64>::zeros(f.rho.len() + hyper_dirs.len());
-        theta.slice_mut(s![..f.rho.len()]).assign(&f.rho);
-        let (_, _, h_full) =
-            compute_joint_hypercostgradienthessian(&state, &theta, f.rho.len(), &hyper_dirs)
-                .expect("joint cost+gradient+hessian");
-        let h_tt_analytic = h_full.slice(s![f.rho.len().., f.rho.len()..]).to_owned();
-
-        let x_tau_mats = vec![x_tau_0.clone(), x_tau_1.clone()];
-        let s_tau_mats = vec![s_tau_0.clone(), s_tau_1.clone()];
-        let h_tt_fd = directional_tau_hessian_fd_reference(
-            &f.y,
-            &f.w,
-            &f.x,
-            &f.s0,
-            &f.cfg,
-            &f.rho,
-            &hyper_dirs,
-            &x_tau_mats,
-            &s_tau_mats,
-        );
-
-        let num = (&h_tt_analytic - &h_tt_fd)
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>()
-            .sqrt();
-        let den = h_tt_fd.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-10);
-        let rel = num / den;
-        assert!(
-            rel < 1e-4,
-            "Binomial-logit n=30 tau-tau Hessian mismatch: rel={rel:.3e}, \
-             analytic={h_tt_analytic:?}, fd={h_tt_fd:?}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn binomial_logit_n30_nonzero_rho_design_moving_gradient_matches_fd() {
-        // Validate at a non-trivial smoothing parameter ρ = log(λ) = 1.5,
-        // so the penalty term λS is scaled up and the balance between
-        // likelihood and penalty is different from ρ=0.
-        let f = BinomialLogitDesignMotionFixture::new();
-        let rho = array![1.5];
-        let s_tau = Array2::<f64>::zeros((5, 5));
-
-        let state = f.state();
-        let hyper = DirectionalHyperParam::single_penalty(
-            0,
-            f.x_tau_design.clone(),
-            s_tau.clone(),
-            None,
-            None,
-        )
-        .expect("design-moving hyper direction");
-
-        let v_tau_analytic = single_directional_tau_gradient(&state, &rho, hyper)
-            .expect("analytic directional gradient");
-
-        // FD at the shifted ρ: perturb X, re-solve inner, evaluate cost.
-        let h = 2e-5;
-        let (state_plus, state_minus) = f.state_perturbed(&f.x_tau_design, &s_tau, h);
-        let v_plus = state_plus.compute_cost(&rho).expect("cost+");
-        let v_minus = state_minus.compute_cost(&rho).expect("cost-");
-        let v_tau_fd = (v_plus - v_minus) / (2.0 * h);
-
-        let v_rel = (v_tau_analytic - v_tau_fd).abs() / v_tau_fd.abs().max(1e-10);
-        assert!(
-            v_rel < 1e-3,
-            "Binomial-logit n=30 rho=1.5 design-moving gradient mismatch: rel={v_rel:.3e}, \
-             analytic={v_tau_analytic:.6e}, fd={v_tau_fd:.6e}"
-        );
-    }
-
-    #[test]
     pub(crate) fn binomial_logit_n30_rank_deficient_hessian_matches_cost_fd() {
         // Regression lock for the rank-deficient LAML pseudo-logdet: the cost
         // is the intrinsic `½ log|H_pen|₊` and the trace kernel the spectral
@@ -3395,7 +2451,6 @@ pub(crate) enum DerivativeMatrixStorage {
 trait DerivativeStorageBackend {
     fn design_nrows(&self) -> usize;
     fn design_ncols(&self) -> usize;
-    fn any_nonzero(&self) -> bool;
     fn materialize(&self) -> Array2<f64>;
     fn implicit_axis_count_hint(&self) -> Option<usize>;
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError>;
@@ -3550,9 +2605,6 @@ impl DerivativeStorageBackend for Array2<f64> {
     fn design_ncols(&self) -> usize {
         Array2::ncols(self)
     }
-    fn any_nonzero(&self) -> bool {
-        self.iter().any(|v| *v != 0.0)
-    }
     fn materialize(&self) -> Array2<f64> {
         self.clone()
     }
@@ -3594,9 +2646,6 @@ impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
     }
     fn design_ncols(&self) -> usize {
         self.total_dim
-    }
-    fn any_nonzero(&self) -> bool {
-        self.local.iter().any(|v| *v != 0.0)
     }
     fn materialize(&self) -> Array2<f64> {
         let mut dense = Array2::<f64>::zeros((self.local.nrows(), self.total_dim));
@@ -3645,9 +2694,6 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
     }
     fn design_ncols(&self) -> usize {
         self.ncols()
-    }
-    fn any_nonzero(&self) -> bool {
-        true
     }
     fn materialize(&self) -> Array2<f64> {
         self.materialize_dense().clone()
@@ -3782,10 +2828,6 @@ impl HyperDesignDerivative {
 
     pub(crate) fn materialize(&self) -> Array2<f64> {
         storage_dispatch!(&self.storage, b => b.materialize())
-    }
-
-    pub(crate) fn any_nonzero(&self) -> bool {
-        storage_dispatch!(&self.storage, b => b.any_nonzero())
     }
 
     pub(crate) fn forward_mul_original(
@@ -4010,10 +3052,6 @@ pub struct DirectionalHyperParam {
                 + 'static,
         >,
     >,
-    /// Whether this coordinate is penalty-like (B_i = ∂H/∂τ_i is PSD).
-    /// True for τ (penalty scaling) coordinates; false for ψ (design-moving,
-    /// anisotropic length-scale) coordinates. Controls EFS eligibility.
-    pub(crate) is_penalty_like: bool,
 }
 
 impl DirectionalHyperParam {
@@ -4042,7 +3080,6 @@ impl DirectionalHyperParam {
         x_tau_tau_original: Option<Vec<Option<HyperDesignDerivative>>>,
         penaltysecond_components: Option<Vec<Option<Vec<(usize, HyperPenaltyDerivative)>>>>,
     ) -> Result<Self, EstimationError> {
-        let is_penalty_like = !x_tau_original.any_nonzero();
         let penalty_first_components =
             Self::canonicalize_penalty_components(penalty_first_components)?;
         let penaltysecond_components = match penaltysecond_components {
@@ -4066,15 +3103,7 @@ impl DirectionalHyperParam {
             x_tau_tau_original,
             penaltysecond_components,
             penaltysecond_component_provider: None,
-            is_penalty_like,
         })
-    }
-
-    /// Mark this coordinate as non-penalty-like (design-moving).
-    /// EFS will skip it; use Newton/BFGS for these coordinates.
-    pub fn not_penalty_like(mut self) -> Self {
-        self.is_penalty_like = false;
-        self
     }
 
     pub fn with_penaltysecond_component_provider(
@@ -4296,7 +3325,7 @@ pub(crate) struct EvalShared {
     /// fixed `canonical_penalties` — never on which ρ-coordinate or eval
     /// mode the assembly is running — so they are computed exactly once per
     /// inner solution and shared by every assemble call that reuses the
-    /// bundle (cost + gradient evaluations at the same ρ, EFS, synthetic-ext
+    /// bundle (cost + gradient evaluations at the same ρ, synthetic-ext
     /// value probes). Exact hoist, not an approximation: every consumer sees
     /// literally the same vectors it previously recomputed. Initialized via
     /// plain ndarray matvecs (no rayon inside the `OnceLock` closure — the

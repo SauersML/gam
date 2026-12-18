@@ -1954,13 +1954,6 @@ fn optimize_survival_transformation_smoothing(
             })
         },
         None::<fn(&mut ())>,
-        None::<
-            fn(
-                &mut (),
-                &Array1<f64>,
-            )
-                -> Result<gam_problem::EfsEval, gam_solve::estimate::EstimationError>,
-        >,
     );
     let result = problem.run(&mut obj, &context).map_err(FitFailure::from)?;
     let outer_iterations = result.iterations;

@@ -93,7 +93,6 @@ fn run_well(max_iter: usize, from_flat_top: bool, label: &str) -> Result<OuterRe
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     if from_flat_top {
         search_flat_top_carrying_the_capped_stop(&problem, &mut objective, label)
@@ -151,7 +150,6 @@ fn run_slope(max_iter: usize, label: &str) -> Result<OuterResult, EstimationErro
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     search_flat_top_carrying_the_capped_stop(&problem, &mut objective, label)
 }
@@ -343,7 +341,6 @@ macro_rules! ridge_objective {
                     state.armed = true;
                 }
             }),
-            None::<fn(&mut RidgeState, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
     };
 }
@@ -570,7 +567,6 @@ macro_rules! reentry_objective {
                 let since_reset = std::mem::take(&mut state.since_reset);
                 state.earlier.extend(since_reset);
             }),
-            None::<fn(&mut ReentryState, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
     };
 }
@@ -821,7 +817,6 @@ macro_rules! continuation_objective {
                 let since_reset = std::mem::take(&mut state.reentry.since_reset);
                 state.reentry.earlier.extend(since_reset);
             }),
-            None::<fn(&mut ContinuationState, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
     };
 }
@@ -998,7 +993,6 @@ fn a_carried_checkpoint_is_repriced_under_the_current_criterion_before_it_declin
             Ok(well_eval(rho, Some(array![[well_curvature(rho[0])]])))
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let capability = objective.capability();
     let the_plan = plan(&capability);

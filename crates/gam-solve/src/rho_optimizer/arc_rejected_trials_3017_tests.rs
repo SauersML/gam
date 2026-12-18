@@ -77,7 +77,6 @@ fn arc_reaches_the_optimum_through_a_run_of_rejected_trials_3017() {
             })
         },
         None::<fn(&mut State)>,
-        None::<fn(&mut State, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let config = problem.config();
     let cap = obj.capability();
@@ -154,7 +153,6 @@ fn arc_takes_the_newton_step_whose_represented_point_rounds_3286() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let cap = obj.capability();
     assert_eq!(plan(&cap).solver, Solver::Arc, "the fixture must run the dense ARC route");
@@ -200,7 +198,6 @@ fn drive_trials_3017(trials: &[f64], report_accepted: bool) -> Vec<Result<f64, S
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     // The guard exactly as the dense ARC route builds and seeds it. The scripted
@@ -313,7 +310,6 @@ fn a_search_stopped_by_refused_trials_names_the_refusal() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     assert_eq!(plan(&obj.capability()).solver, Solver::Arc, "the fixture must run dense ARC");
     let error = problem

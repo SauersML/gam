@@ -10,7 +10,7 @@ use crate::estimate::outer_eval_capture::{
 };
 use crate::rho_optimizer::bridges::evaluate_with_certificate_evidence;
 use crate::rho_optimizer::{
-    CertifiedOuterResult, Derivative, EfsEval, OuterEval,
+    CertifiedOuterResult, Derivative, OuterEval,
     OuterEvalOrder, OuterObjective, OuterProblem, OuterResult, plan,
 };
 use ndarray::{Array1, array};
@@ -75,7 +75,6 @@ fn on_contrasts<R>(
             })
         },
         Some(|state: &mut (usize, f64)| state.1 = 0.0),
-        None::<fn(&mut (usize, f64), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     if refuses.is_some() {
         obj = obj.with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
@@ -157,7 +156,6 @@ fn the_certified_point_is_taken_again_in_the_certificates_order() {
                 })
             },
             Some(|fresh: &mut bool| *fresh = true),
-            None::<fn(&mut bool, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
         .with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
     let plan = plan(&obj.capability());

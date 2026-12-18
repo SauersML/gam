@@ -25,17 +25,3 @@ success-output = "never"
 [[profile.default.overrides]]
 filter = 'test(/declared_latent_law_2923::|joint_latent_law_2929::|bms_residual_repair_2924::residual_block_anchors_on_a_declared_skewed_score_law|moving_law_certificate_2926::|competing_risks_cif_is_invariant_to_cause_label_permutation_1593|survival_marginal_slope_auto_matern_slope_centers12_converges/)'
 slow-timeout = { period = "600s", terminate-after = 4 }
-
-[[profile.default.overrides]]
-filter = 'test(/survival_marginal_slope_posterior_tests::/)'
-slow-timeout = { period = "600s", terminate-after = 3 }
-
-# The zz_* tests print diagnostics for open issues and can run for minutes. Two
-# at a time leaves runner slots for the tests that assert. The anchor keeps out
-# names that have zz inside a word.
-[test-groups]
-diagnostic-probes = { max-threads = 2 }
-
-[[profile.default.overrides]]
-filter = 'test(/(^|::)zz/)'
-test-group = 'diagnostic-probes'

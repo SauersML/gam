@@ -88,22 +88,6 @@ pub(crate) fn raw_joint_penalties<F: CustomFamily + ?Sized>(
         })
 }
 
-/// Does the family declare a linear inequality on any block (gam#2765)?
-///
-/// Such a family's criterion prices the constrained Laplace normalizer, which the EFS fixed point
-/// does not model, so its outer search takes the gradient route. A family that cannot answer
-/// at the seeded coefficients is treated as constrained: the gradient route is valid for every
-/// family, the fixed point is not.
-fn pre_fit_declares_linear_constraints<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-) -> bool {
-    let states = pilot_states(specs);
-    specs.iter().enumerate().any(|(index, spec)| {
-        !matches!(family.block_linear_constraints(&states, index, spec), Ok(None))
-    })
-}
-
 /// Give every block the output channel its family declares in
 /// [`CustomFamily::output_channel_assignment`], so the identifiability audit does
 /// not read a covariate basis shared by two predictors as an alias (#558). A block
@@ -228,14 +212,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let outer_hessian_absence =
         crate::joint_newton::custom_family_outer_hessian_absence(family, specs, options);
     let hessian_declared = hessian.is_analytic();
-    // The fixed-point step needs `H^{-1/2} B_k H^{-1/2} ≽ 0` and a parameter-independent null
-    // space (Wood and Fasiolo). A coupled likelihood whose Hessian moves with β has neither, the
-    // step does not model the cone normalizer that a constrained criterion prices (gam#2765),
-    // and its evaluator reads one free ρ per per-block penalty.
-    let fixed_point_applies = !(specs.len() > 1
-        && family.exact_newton_joint_hessian_beta_dependent())
-        && !pre_fit_declares_linear_constraints(family, raw_specs)
-        && label_layout.supports_direct_physical_efs();
     let domain = resolvability_rho_domain_and_limit_faces(
         specs,
         &label_layout,
@@ -277,7 +253,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         // declares no Hessian nothing can measure that, and the requirement would refuse
         // every fit for want of evidence.
         .with_require_measured_psd(hessian_declared)
-        .with_disable_fixed_point(!fixed_point_applies)
         .with_tolerance(options.outer_tol)
         .with_max_iter(options.outer_max_iter)
         .with_initial_rho(rho0.clone())
@@ -318,9 +293,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     criterion.evaluate(family, outer, rho, order)
                 },
                 Some(|outer: &mut CustomOuterState| outer.reset()),
-                Some(|outer: &mut CustomOuterState, rho: &Array1<f64>| {
-                    criterion.fixed_point_step(family, outer, rho)
-                }),
             )
             .with_seed_inner_state(|outer: &mut CustomOuterState, beta: &Array1<f64>| {
                 outer.seed_cached_beta(n_rho, specs, beta)
@@ -511,7 +483,6 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
         penalty_counts,
         log_lambdas,
         Array1::zeros(0),
-        gam_problem::RhoPrior::Flat,
         inner,
         EvalMode::ValueOnly,
     )

@@ -22,8 +22,7 @@
 
 use super::hyper::TauGeometry;
 use super::reml_outer_engine::{
-    DenseSpectralOperator, FreeCurvature, HessianFactorization as _, ModeResponseRhsCorrectionFn,
-    SinglePredictorGlmDerivatives,
+    DenseSpectralOperator, FreeCurvature, ModeResponseRhsCorrectionFn, SinglePredictorGlmDerivatives,
 };
 use super::*;
 use gam_linalg::matrix::{DesignMatrix, FiniteSignedWeightsView, LinearOperator as _};

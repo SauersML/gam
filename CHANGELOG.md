@@ -14,6 +14,9 @@
 - **Default thin-plate, Duchon and curved smooths compare fewer sizes.** Bases twice and four times as
   large as needed were built twice, which took most of the time of a Duchon smooth of three
   variables on 5,000 rows. A test of the residuals now decides whether to look at larger sizes at all.
+- **A `duchon()` on a cylinder charges as much for bending around it as along it.** With `period=` on one
+  of several variables, the closed direction was penalized 24 times less than the open one under
+  the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
@@ -33,9 +36,9 @@
   types are independent given the smoothing, so each now has its own run of the same sampler, and
   `method` is `"hmc"`. A fit whose events are separated by a covariate keeps the approximation. An event
   code the model was not fitted to is refused.
-- **`sample()` draws from the exact posterior of a model with a `noise_formula`.**
-  These models drew from a normal approximation, cut at the constraints of a link wiggle. They now draw
-  from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
+- **`sample()` draws from the exact posterior of a model with a `noise_formula` and of a location-scale
+  survival model.** These models drew from a normal approximation, cut at their constraints. They now
+  draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
 - **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with

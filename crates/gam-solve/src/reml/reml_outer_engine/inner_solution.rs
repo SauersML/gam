@@ -379,11 +379,6 @@ pub struct InnerSolution<'dp> {
     /// play.
     pub rho_curvature_scale: f64,
 
-    /// Configured prior over rho coordinates. The evaluator receives the
-    /// realized cost/gradient tuple separately; this copy lets EFS use the
-    /// conjugate Gamma rate in its multiplicative denominator.
-    pub rho_prior: gam_problem::RhoPrior,
-
     // === Model dimensions ===
     /// Number of observations.
     pub n_observations: usize,
@@ -546,7 +541,6 @@ impl<'dp> InnerSolution<'dp> {
             penalty_subspace_trace: None,
             free_curvature: None,
             rho_curvature_scale: 1.0,
-            rho_prior: gam_problem::RhoPrior::Flat,
             n_observations,
             gaussian_weight_log_sum_half: 0.0,
             dp_floor_scale: 1.0,

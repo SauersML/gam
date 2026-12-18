@@ -3123,7 +3123,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             use gam_problem::EvalMode;
             // One-shot row-measure waypoint. This closure runs on EVERY outer
             // objective evaluation (value/gradient/Hessian probes, line-search
-            // cost-only probes, EFS evals), so an unconditional per-eval line
+            // cost-only probes), so an unconditional per-eval line
             // floods the biobank fit log with thousands of near-identical
             // entries. The bridge already emits a timed `[STAGE] outer eval`
             // marker per eval; this one records the row-measure exactly once.

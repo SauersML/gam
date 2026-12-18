@@ -12,7 +12,6 @@ pub(crate) fn evaluate_custom_family_hyper_internal<
     rho_current: &Array1<f64>,
     hyper_layout: &CustomFamilyHyperLayout,
     warm_start: Option<&ConstrainedWarmStart>,
-    rho_prior: gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     evaluate_custom_family_hyper_internal_shared(
@@ -23,7 +22,6 @@ pub(crate) fn evaluate_custom_family_hyper_internal<
         rho_current,
         Arc::new(hyper_layout.clone()),
         warm_start,
-        rho_prior,
         eval_mode,
         None,
     )
@@ -70,7 +68,6 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     penalty_counts: &[usize],
     rho_current: &Array1<f64>,
     parameters: Array1<f64>,
-    rho_prior: gam_problem::RhoPrior,
     inner: BlockwiseInnerResult,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
@@ -87,7 +84,6 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
         rho_current,
         Arc::new(hyper_layout),
         None,
-        rho_prior,
         eval_mode,
         Some(inner),
     )
@@ -115,7 +111,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     rho_current: &Array1<f64>,
     hyper_layout: SharedCustomFamilyHyperLayout,
     warm_start: Option<&ConstrainedWarmStart>,
-    rho_prior: gam_problem::RhoPrior,
     eval_mode: EvalMode,
     precomputed_inner: Option<BlockwiseInnerResult>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
@@ -228,7 +223,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         specs,
         eval_mode,
         options,
-        rho_prior,
         family.pseudo_logdet_mode(),
         ext_bundle,
         jeffreys.map(|jeffreys| jeffreys.into_criterion(completion_priced)),
@@ -279,7 +273,6 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
         rho_current,
         hyper_layout,
         warm_start.map(|warm| &warm.inner),
-        gam_problem::RhoPrior::Flat,
         eval_mode,
     )?;
     Ok(outer_eval_result_into_joint_hyper_owned_result(eval_result))
@@ -380,7 +373,6 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
             rho_current,
             Arc::clone(&hyper_layout),
             None,
-            gam_problem::RhoPrior::Flat,
             eval_mode,
             Some(inner),
         )
@@ -463,7 +455,6 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         rho_current,
         Arc::clone(&hyper_layout),
         None,
-        gam_problem::RhoPrior::Flat,
         eval_mode,
         Some(mode.inner),
     )

@@ -255,7 +255,6 @@ impl MovingRows {
                 include_logdet_s: true,
             },
             rho_curvature_scale: 1.0,
-            rho_prior: gam_problem::RhoPrior::Flat,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
             free_curvature: None,
@@ -281,7 +280,6 @@ impl MovingRows {
                     drift: HyperCoordDrift::from_dense(psi_curvature()),
                     ld_s: 0.0,
                     b_depends_on_beta: false,
-                    is_penalty_like: false,
                 },
                 HyperCoord {
                     a: 0.0,
@@ -289,7 +287,6 @@ impl MovingRows {
                     drift: HyperCoordDrift::none(),
                     ld_s: 0.0,
                     b_depends_on_beta: false,
-                    is_penalty_like: false,
                 },
             ],
             ext_coord_pair_fn: Some(Box::new(|_, _| Ok(no_second_order()))),

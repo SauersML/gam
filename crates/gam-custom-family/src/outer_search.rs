@@ -291,36 +291,6 @@ impl OuterCriterion<'_> {
             eval.objective
         )))
     }
-
-    /// The Fellner–Schall step at `rho`. It exists only at a converged mode.
-    pub(crate) fn fixed_point_step<F: CustomFamily + Clone + Send + Sync + 'static>(
-        &self,
-        family: &F,
-        outer: &mut CustomOuterState,
-        rho: &Array1<f64>,
-    ) -> Result<gam_problem::EfsEval, gam_solve::model_types::EstimationError> {
-        let refusal = match outerobjectiveefs(
-            family,
-            self.specs,
-            self.options,
-            &self.layout.penalty_counts,
-            rho,
-            outer.seed_for(rho),
-            self.rho_prior.clone(),
-        ) {
-            Ok((step, mode, true, _)) => {
-                outer.warm_cache = Some(mode);
-                outer.last_error = None;
-                return Ok(step);
-            }
-            Ok((_, _, false, inner)) => {
-                inner_solve_not_converged_error(&inner, self.options, rho.len(), 0)
-            }
-            Err(error) => error.into_trial_point(),
-        };
-        outer.record_refusal(refusal.clone());
-        Err(refusal.into())
-    }
 }
 
 /// What the outer search remembers between evaluations.
