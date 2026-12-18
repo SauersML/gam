@@ -314,12 +314,8 @@ impl<'a> NativePenaltyChart<'a> {
         z: &'a Array2<f64>,
         identifiability: Option<&'a Array2<f64>>,
     ) -> Self {
-        let mut centered = centers.to_owned();
-        for (axis, mut column) in centered.columns_mut().into_iter().enumerate() {
-            let mean = centers.column(axis).sum() / centers.nrows().max(1) as f64;
-            column.mapv_inplace(|value| value - mean);
-        }
-        let polynomials = polynomial_block_from_order(centered.view(), nullspace_order);
+        let polynomials =
+            polynomial_block_from_order(from_mean_of(centers, centers).view(), nullspace_order);
         Self { z, polynomials, identifiability }
     }
 
@@ -929,14 +925,7 @@ mod native_penalty_tests {
             duchon_center_kernel_value_matrix(centers.view(), None, 0.0, order, None)
                 .expect("center kernel");
         let center_kernel_design = fast_ab(&center_kernel, &z).mapv(|value| value * amplification);
-        let center_mean: Vec<f64> = (0..centers.ncols())
-            .map(|axis| centers.column(axis).sum() / centers.nrows() as f64)
-            .collect();
-        let mut centered = centers.clone();
-        for axis in 0..centers.ncols() {
-            let mean = center_mean[axis];
-            centered.column_mut(axis).mapv_inplace(|value| value - mean);
-        }
+        let centered = from_mean_of(centers.view(), centers.view());
         let poly = polynomial_block_from_order(centered.view(), order);
         let mut center_design = Array2::<f64>::zeros((centers.nrows(), n_kernel + poly.ncols()));
         center_design

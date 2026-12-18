@@ -8,7 +8,7 @@
 use crate::basis::{
     BasisMetadata, BasisWorkspace, CenterStrategy, PenaltySource, SpatialIdentifiability,
     ThinPlateBasisSpec, build_thin_plate_basiswithworkspace, build_thin_plate_penalty_matrices,
-    mean_centered_centers, thin_plate_side_conditions,
+    from_mean_of, thin_plate_side_conditions,
 };
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
@@ -38,7 +38,7 @@ fn max_abs_diff(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
 fn thin_plate_constraint_frame_is_translation_invariant() {
     for &(offset, scale) in &[(0.0, 1.0), (0.0, 10.0), (100.0, 1.0), (-37.5, 4.0)] {
         let centers = scattered_cloud(20, offset, scale);
-        let centered = mean_centered_centers(centers.view());
+        let centered = from_mean_of(centers.view(), centers.view());
         let mut ws_raw = BasisWorkspace::default();
         let mut ws_centered = BasisWorkspace::default();
         let (_, z_raw) = thin_plate_side_conditions(centers.view(), &mut ws_raw.cache)

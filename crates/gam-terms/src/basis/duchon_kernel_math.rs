@@ -598,30 +598,6 @@ impl PolyharmonicBlockCoeff {
         }
     }
 
-    /// `(φ, q, t)` at `r > 0`, with `q = φ'/r` and `t = q'/r`.
-    ///
-    /// Every derivative of `φ = c·r^α·(a·ln r + b)` stays in that family: `d/dr`
-    /// then `1/r` takes `(α, a, b)` to `(α − 2, α·a, α·b + a)`.
-    #[inline]
-    pub(crate) fn operator_scalars(&self, r: f64) -> (f64, f64, f64) {
-        let (a, b) = if self.is_log_case { (1.0, 0.0) } else { (0.0, 1.0) };
-        let (q_a, q_b) = (self.power * a, self.power * b + a);
-        let q_power = self.power - 2.0;
-        let (t_a, t_b) = (q_power * q_a, q_power * q_b + q_a);
-        let log_r = if self.is_log_case { r.ln() } else { 0.0 };
-        let power = |drop: i32| {
-            self.power_i32.map_or_else(
-                || r.powf(self.power - f64::from(drop)),
-                |power| r.powi(power - drop),
-            )
-        };
-        (
-            self.c * power(0) * (a * log_r + b),
-            self.c * power(2) * (q_a * log_r + q_b),
-            self.c * power(4) * (t_a * log_r + t_b),
-        )
-    }
-
     /// The kernel and its first `N − 1` derivatives at `r`.
     #[inline]
     pub(crate) fn derivatives<const N: usize>(&self, r: f64) -> Result<[f64; N], BasisError> {
