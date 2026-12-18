@@ -44,6 +44,10 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **The draws of `sample()` no longer depend on the units of the data.** After sampling, the draws of a model
+  without constraints are widened by the uncertainty of the smoothing. The map that did it changed with
+  the units of the response and of the columns, though the covariance it gave was right. It now belongs
+  to the two covariances alone.
 - **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
   a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link drew from a
   normal distribution cut at the constraint, unless it was Gaussian, where that is exact. All of them
