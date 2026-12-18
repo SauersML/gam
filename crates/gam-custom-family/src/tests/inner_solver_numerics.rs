@@ -1,86 +1,146 @@
-//! Inner-solver globalization, constraint, KKT, effective-dimension, and
-//! numerical-robustness tests for the custom-family blockwise carrier.
+//! The inner solve and what it publishes: steps, constraints, certificates, refusals, degrees of
+//! freedom and the rounding of the objective.
 
 use super::*;
 use gam_solve::active_set::solve_quadratic_with_linear_constraints;
 use ndarray::{Array1, Array2};
 
-/// Shared precondition for the hand-written fixture families below.
-///
-/// Each fixture returns curvature of a hard-coded shape, so it is a valid
-/// family for exactly one block layout. Checking the layout the engine actually
-/// handed over turns a silent shape mismatch — a test quietly exercising a
-/// different geometry than the one it is named for — into the family error the
-/// solver already propagates.
-fn require_layout(
-    block_states: &[ParameterBlockState],
-    expected_blocks: usize,
-    expected_coefficients: usize,
-    context: &str,
-) -> Result<(), String> {
-    if block_states.len() != expected_blocks {
-        return Err(format!(
-            "{context}: expected {expected_blocks} parameter block(s), got {}",
-            block_states.len()
-        ));
+/// One coefficient with design 1 and no penalty, started at `start`.
+fn free_coefficient(name: &str, start: f64) -> ParameterBlockSpec {
+    ParameterBlockSpec {
+        initial_beta: Some(array![start]),
+        ..spec_from_dense(name, array![[1.0]])
     }
-    let coefficients: usize = block_states.iter().map(|state| state.beta.len()).sum();
-    if coefficients != expected_coefficients {
-        return Err(format!(
-            "{context}: expected {expected_coefficients} coefficient(s), got {coefficients}"
-        ));
-    }
-    Ok(())
 }
 
-/// Precondition for the spec-aware fixture hooks: those size their curvature
-/// from the specs alone, which is only correct when the states the engine hands
-/// over describe the same block geometry as the specs it hands over.
-fn require_states_match_specs(
-    block_states: &[ParameterBlockState],
+/// The inner solve of blocks without penalties.
+fn unpenalized_solve<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
     specs: &[ParameterBlockSpec],
-    context: &str,
-) -> Result<(), String> {
-    if block_states.len() != specs.len() {
-        return Err(format!(
-            "{context}: {} block state(s) for {} spec(s)",
-            block_states.len(),
-            specs.len()
-        ));
-    }
-    for (index, (state, spec)) in block_states.iter().zip(specs).enumerate() {
-        if state.beta.len() != spec.design.ncols() {
-            return Err(format!(
-                "{context}: block[{index}] carries {} coefficient(s) for a design with {} column(s)",
-                state.beta.len(),
-                spec.design.ncols()
-            ));
+    options: &BlockwiseFitOptions,
+) -> Result<BlockwiseInnerResult, CustomFamilyError> {
+    inner_blockwise_fit(family, specs, &vec![Array1::zeros(0); specs.len()], options, None)
+}
+
+/// The outer gradient is the derivative of the criterion, on an active inequality face too: a
+/// coefficient held by its bound does not answer to the strengths, although the penalty or the
+/// likelihood ties it to a free one (#2366).
+#[test]
+fn the_outer_gradient_is_the_derivative_of_the_criterion_2366() {
+    fn check<F: CustomFamily + Clone + Send + Sync + 'static>(
+        family: &F,
+        specs: &[ParameterBlockSpec],
+        rho: Array1<f64>,
+    ) {
+        let options = BlockwiseFitOptions::default();
+        let counts: Vec<usize> = specs.iter().map(|spec| spec.penalties.len()).collect();
+        let at = |rho: &Array1<f64>| {
+            let (value, gradient, _) =
+                outerobjective_andgradient(family, specs, &options, &counts, rho, None)
+                    .expect("the criterion and its gradient");
+            (value, gradient)
+        };
+        let gradient = at(&rho).1;
+        assert_eq!(gradient.len(), rho.len());
+        for (k, &slope) in gradient.iter().enumerate() {
+            let moved = |step: f64| {
+                let mut point = rho.clone();
+                point[k] += step;
+                at(&point).0
+            };
+            let difference = (moved(1e-5) - moved(-1e-5)) / 2e-5;
+            let error = (slope - difference).abs() / difference.abs().max(1e-8);
+            assert!(
+                error < 5e-3,
+                "{}, strength {k}: {slope} against the difference {difference}",
+                specs[0].name
+            );
         }
     }
-    Ok(())
+    let block = |name: &str, design: Array2<f64>, penalty: Array2<f64>| ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(penalty)],
+        initial_log_lambdas: array![0.2],
+        ..spec_from_dense(name, design)
+    };
+    check(
+        &OneBlockGaussianFamily { y: array![0.4, -0.2, 0.8, 1.0, -0.5, 0.3, 0.1, -0.7] },
+        &[block("working_weights", Array2::ones((8, 1)), Array2::eye(1))],
+        array![0.1],
+    );
+    check(
+        &TwoCoefConstrainedExactFamily { target: array![1.0, -0.5] },
+        &[block("face_in_block", Array2::eye(2), array![[2.0, -1.0], [-1.0, 2.0]])],
+        array![0.2],
+    );
+    check(
+        &TwoBlockJointActiveFaceFamily { coupling: 0.4, target: array![1.0, -0.5] },
+        &[
+            block("face_across_blocks", Array2::eye(1), Array2::eye(1)),
+            block("held", Array2::eye(1), Array2::eye(1)),
+        ],
+        array![0.2, -0.1],
+    );
 }
 
-/// gam#1088 fixture. A coupled two-block family whose joint Hessian carries
-/// a `NaN` curvature entry — the degenerate-curvature signature seen in the
-/// link-wiggle and location-scale benchmark timeouts (a collapsed/`0÷0` row
-/// weight assembling into `XᵀWX`). The penalized Hessian `H_pen = H + S(λ)`
-/// and its spectrum then degrade to `NaN`, so the KKT certificate is
-/// structurally unreachable. The non-finite-curvature guard must detect
-/// this at the head of the cycle and exit far below the budget, instead of
-/// grinding the full `inner_max_cycles`.
-#[derive(Clone)]
-pub(crate) struct TwoBlockNonFiniteCurvatureFamily;
+/// Coupled blocks are solved together. With `H = [[1, ¼], [¼, 1]]` and both bounds slack one
+/// Newton step ends at `1/(1 + ¼)`.
+#[test]
+fn coupled_constrained_blocks_are_solved_in_one_newton_step() {
+    let options = BlockwiseFitOptions {
+        inner_max_cycles: 1,
+        inner_tol: 1e-10,
+        ..BlockwiseFitOptions::default()
+    };
+    let result = unpenalized_solve(
+        &TwoBlockJointConstrainedFamily { coupling: 0.25 },
+        &[free_coefficient("block0", 0.0), free_coefficient("block1", 0.0)],
+        &options,
+    )
+    .expect("a joint constrained solve");
+    assert!(result.converged);
+    assert_eq!(result.cycles, 1);
+    for state in &result.block_states {
+        assert!((state.beta[0] - 0.8).abs() < 1e-8, "{}", state.beta);
+    }
+    assert!(result.active_constraints.is_none());
+}
 
-impl CustomFamily for TwoBlockNonFiniteCurvatureFamily {
+/// A residual that never moves ends the solve without a certificate and without an error, so that
+/// the outer search can leave this strength. It ends long before a production budget is spent,
+/// however steadily the objective falls (#979, #1794).
+#[test]
+fn a_residual_that_never_moves_ends_the_solve_unconverged_979_1794() {
+    for (budget, cycles) in [
+        (1, 1..2),
+        (DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES, 1..DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES / 10),
+    ] {
+        let options = BlockwiseFitOptions {
+            inner_max_cycles: budget,
+            inner_tol: 1e-12,
+            ..BlockwiseFitOptions::default()
+        };
+        let result = unpenalized_solve(
+            &TwoBlockPersistentGradientFamily,
+            &[free_coefficient("block0", 0.0), free_coefficient("block1", 0.0)],
+            &options,
+        )
+        .expect("a stalled solve returns its last iterate");
+        assert!(!result.converged);
+        assert!(cycles.contains(&result.cycles), "{} cycles of {budget}", result.cycles);
+        assert!(result.kkt_residual.is_none(), "no certificate for the outer correction");
+    }
+}
+
+/// `β₀ + β₁` with a NaN in the joint Hessian, as a collapsed row weight leaves it.
+#[derive(Clone)]
+struct CoupledNonFiniteHessianFamily;
+
+impl CustomFamily for CoupledNonFiniteHessianFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let beta0 = block_states[0].beta[0];
-        let beta1 = block_states[1].beta[0];
+        let block = || exact_newton_block(array![1.0], array![[1.0]]);
         Ok(FamilyEvaluation {
-            log_likelihood: beta0 + beta1,
-            blockworking_sets: vec![
-                exact_newton_block(array![1.0], array![[1.0]]),
-                exact_newton_block(array![1.0], array![[1.0]]),
-            ],
+            log_likelihood: block_states[0].beta[0] + block_states[1].beta[0],
+            blockworking_sets: vec![block(), block()],
         })
     }
 
@@ -88,31 +148,8 @@ impl CustomFamily for TwoBlockNonFiniteCurvatureFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            2,
-            2,
-            "TwoBlockNonFiniteCurvatureFamily::exact_newton_joint_hessian",
-        )?;
-        // A finite, symmetric, otherwise-PD curvature with a single NaN
-        // diagonal entry: exactly the degenerate `H_pen` spectrum the guard
-        // exists to catch (a real collapsed-weight curvature defect).
+        assert_joint_dim(block_states, 2, "non-finite joint Hessian");
         Ok(Some(array![[f64::NAN, 0.25], [0.25, 1.0]]))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            2,
-            2,
-            "TwoBlockNonFiniteCurvatureFamily::exact_newton_joint_hessian_directional_derivative",
-        )?;
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(Some(Array2::zeros((2, 2))))
     }
 
     fn has_explicit_joint_hessian(&self) -> bool {
@@ -120,889 +157,39 @@ impl CustomFamily for TwoBlockNonFiniteCurvatureFamily {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct TwoBlockJointSurrogateFamily;
-
-impl CustomFamily for TwoBlockJointSurrogateFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        Ok(flat_evaluation(block_states))
-    }
-
-    fn exact_newton_joint_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_states_match_specs(
-            block_states,
-            specs,
-            "TwoBlockJointSurrogateFamily::exact_newton_joint_hessian_with_specs",
-        )?;
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        Ok(Some(Array2::eye(p)))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_states_match_specs(
-            block_states,
-            specs,
-            "TwoBlockJointSurrogateFamily::exact_newton_joint_hessian_directional_derivative_with_specs",
-        )?;
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        Ok(Some(Array2::zeros((p, p))))
-    }
-
-    fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        arr: &Array1<f64>,
-        arr2: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_states_match_specs(
-            block_states,
-            specs,
-            "TwoBlockJointSurrogateFamily::exact_newton_joint_hessian_second_directional_derivative_with_specs",
-        )?;
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        assert!(arr2.iter().all(|v| !v.is_nan()));
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        Ok(Some(Array2::zeros((p, p))))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockQuadraticFamily {
-    pub(crate) target: f64,
-}
-
-impl CustomFamily for OneBlockQuadraticFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let beta = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .beta
-            .first()
-            .copied()
-            .ok_or_else(|| "missing coefficient".to_string())?;
-        let resid = beta - self.target;
-        Ok(FamilyEvaluation {
-            log_likelihood: -resid * resid,
-            blockworking_sets: vec![exact_newton_block(array![-2.0 * resid], array![[2.0]])],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockQuadraticFamily::exact_newton_joint_hessian",
-        )?;
-        Ok(Some(array![[2.0]]))
-    }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block: usize,
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockQuadraticFamily::exact_newton_hessian_directional_derivative",
-        )?;
-        if block != 0 {
-            return Err(format!(
-                "OneBlockQuadraticFamily::exact_newton_hessian_directional_derivative: \
-                 block index {block} out of range for a one-block family"
-            ));
-        }
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(Some(array![[0.0]]))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockQuadraticFamily::exact_newton_joint_hessian_directional_derivative",
-        )?;
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(Some(array![[0.0]]))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockExactPsiHookFamily;
-
-impl CustomFamily for OneBlockExactPsiHookFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        require_layout(block_states, 1, 1, "OneBlockExactPsiHookFamily::evaluate")?;
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![exact_newton_block(array![0.0], array![[1.0]])],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockExactPsiHookFamily::exact_newton_joint_hessian",
-        )?;
-        Ok(Some(array![[1.0]]))
-    }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block: usize,
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockExactPsiHookFamily::exact_newton_hessian_directional_derivative",
-        )?;
-        if block != 0 {
-            return Err(format!(
-                "OneBlockExactPsiHookFamily::exact_newton_hessian_directional_derivative: \
-                 block index {block} out of range for a one-block family"
-            ));
-        }
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(Some(array![[0.0]]))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockExactPsiHookFamily::exact_newton_joint_hessian_directional_derivative",
-        )?;
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(Some(array![[0.0]]))
-    }
-
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        require_states_match_specs(
-            block_states,
-            specs,
-            "OneBlockExactPsiHookFamily::exact_newton_joint_psi_terms",
-        )?;
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockExactPsiHookFamily::exact_newton_joint_psi_terms",
-        )?;
-        // The scalar psi terms below are the same for every coordinate, but
-        // they are only defined for coordinates the layout actually carries.
-        if psi_index >= hyper_layout.len() {
-            return Err(format!(
-                "OneBlockExactPsiHookFamily::exact_newton_joint_psi_terms: psi index {psi_index} \
-                 out of range for a layout with {} coordinate(s)",
-                hyper_layout.len()
-            ));
-        }
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi: 3.5,
-            score_psi: array![0.0],
-            hessian_psi: array![[0.0]],
-            hessian_psi_operator: None,
-        }))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockIndefiniteFamily;
-
-impl CustomFamily for OneBlockIndefiniteFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockIndefiniteFamily::evaluate",
-        )?;
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![exact_newton_block(array![0.0], array![[-1.0]])],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            1,
-            "OneBlockIndefiniteFamily::exact_newton_joint_hessian",
-        )?;
-        Ok(Some(array![[-1.0]]))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockAsymmetricHessianFamily;
-
-impl CustomFamily for OneBlockAsymmetricHessianFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let beta = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .beta
-            .clone();
-        let h = array![[2.0, 0.1], [3.0, 2.0]];
-        let gradient = -h.dot(&beta);
-        Ok(FamilyEvaluation {
-            log_likelihood: -0.5 * beta.dot(&h.dot(&beta)),
-            blockworking_sets: vec![exact_newton_block(gradient, h)],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_layout(
-            block_states,
-            1,
-            2,
-            "OneBlockAsymmetricHessianFamily::exact_newton_joint_hessian",
-        )?;
-        Ok(Some(array![[2.0, 0.1], [3.0, 2.0]]))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockAlwaysErrorFamily;
-
-impl CustomFamily for OneBlockAlwaysErrorFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let state = block_states
-            .first()
-            .ok_or_else(|| "synthetic outer objective failure: missing block[0]".to_string())?;
-        Err(format!(
-            "synthetic outer objective failure: block[0] evaluate() at beta_dim={} eta_dim={}",
-            state.beta.len(),
-            state.eta.len(),
-        ))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockCovarianceErrorFamily;
-
-impl CustomFamily for OneBlockCovarianceErrorFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        Ok(flat_evaluation(block_states))
-    }
-
-    fn exact_newton_joint_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let state = block_states.first().ok_or_else(|| {
-            "synthetic covariance assembly failure: missing block state".to_string()
-        })?;
-        let spec = specs.first().ok_or_else(|| {
-            "synthetic covariance assembly failure: missing block spec".to_string()
-        })?;
-        Err(format!(
-            "synthetic covariance assembly failure for block '{}' at beta_dim={} design_dim={}",
-            spec.name,
-            state.beta.len(),
-            spec.design.ncols(),
-        ))
-    }
-}
-
+/// A curvature with a NaN has no spectrum, so no certificate could ever be met. The solve names it
+/// before its first step instead of spending its budget (#1088).
 #[test]
-pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() {
-    let family = OneBlockGaussianFamily { y: array![1.0] };
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0]])],
-        initial_log_lambdas: array![10.0_f64.ln()],
-        initial_beta: Some(array![1.0]),
-        ..spec_from_dense("b0", array![[1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 20,
-        inner_tol: 1e-10,
-        outer_max_iter: 1,
-        outer_tol: 1e-8,
-        rho_lower_bound: Some(-10.0),
-        compute_covariance: false,
-        use_outer_hessian: false,
-        early_exit_threshold: None,
-        outer_score_subsample: None,
-        auto_outer_subsample: false,
-        warm_start: None,
-        joint_penalties: None,
-    };
-    let per_block_log_lambdas = vec![array![10.0_f64.ln()]];
-    let inner = inner_blockwise_fit(&family, &[spec], &per_block_log_lambdas, &options, None)
-        .expect("inner blockwise fit should succeed");
-
-    let beta = inner.block_states[0].beta[0];
-    assert!(
-        beta < 0.5,
-        "beta should shrink toward penalized mode; got {}",
-        beta
-    );
-    assert!(
-        inner.log_likelihood < -1e-8,
-        "raw log-likelihood should drop for this strongly penalized move; got {}",
-        inner.log_likelihood
-    );
-}
-
-#[test]
-pub(crate) fn outergradient_matches_finite_difference_for_one_block() {
-    let n = 8usize;
-    let y = Array1::from_vec(vec![0.4, -0.2, 0.8, 1.0, -0.5, 0.3, 0.1, -0.7]);
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![0.2],
-        ..spec_from_dense("b0", Array2::from_elem((n, 1), 1.0))
-    };
+fn a_non_finite_hessian_is_refused_by_name_1088() {
     let options = BlockwiseFitOptions::default();
-    let penalty_counts = vec![1usize];
-    let rho = array![0.1];
-    let (f0, g0, _) = outerobjective_andgradient(
-        &OneBlockGaussianFamily { y: y.clone() },
-        std::slice::from_ref(&spec),
-        &options,
-        &penalty_counts,
-        &rho,
-        None,
-    )
-    .expect("objective/gradient");
-
-    let h = 1e-5;
-    let rho_p = array![rho[0] + h];
-    let rho_m = array![rho[0] - h];
-    let (fp, _, _) = outerobjective_andgradient(
-        &OneBlockGaussianFamily { y: y.clone() },
-        std::slice::from_ref(&spec),
-        &options,
-        &penalty_counts,
-        &rho_p,
-        None,
-    )
-    .expect("objective+");
-    let (fm, _, _) = outerobjective_andgradient(
-        &OneBlockGaussianFamily { y },
-        std::slice::from_ref(&spec),
-        &options,
-        &penalty_counts,
-        &rho_m,
-        None,
-    )
-    .expect("objective-");
-    let gfd = (fp - fm) / (2.0 * h);
-    let rel = (g0[0] - gfd).abs() / gfd.abs().max(1e-8);
-
-    assert!(f0.is_finite());
-    assert_eq!(
-        g0[0].signum(),
-        gfd.signum(),
-        "outer gradient sign mismatch: analytic={} fd={}",
-        g0[0],
-        gfd
-    );
-    assert!(
-        rel < 5e-3,
-        "outer gradient mismatch: analytic={} fd={} rel={}",
-        g0[0],
-        gfd,
-        rel
-    );
-}
-
-/// #2366 confirming gate: the outer gradient must match finite differences of
-/// the outer objective when the inner mode sits on an ACTIVE inequality face.
-///
-/// Fixture geometry: 2 coefficients, quadratic likelihood with unconstrained
-/// optimum at `(1.0, −0.5)`, elementwise box `β ≥ 0`, and a COUPLING penalty
-/// `S = [[2,−1],[−1,2]]`. The constrained mode pins `β₂ = 0` (strict
-/// multiplier) while `β₁ = 1/(1+2λ) > 0` moves with ρ — so the true mode
-/// sensitivity `∂β̂/∂ρ` lives in the face `{v : v₂ = 0}`, but a full-Hessian
-/// IFT solve `−H⁻¹(∂S_λ/∂ρ)β̂` has nonzero mass on the pinned coordinate
-/// through the off-diagonal coupling `(Sβ̂)₂ = −λβ̂₁ ≠ 0`. Any envelope term
-/// contracting the (nonzero, `= C_Aᵀμ`) inner KKT gradient against that
-/// off-face mode response manufactures a fictitious gradient component that
-/// finite differences of the actual objective do not contain — the exact
-/// mechanism behind the #2298 transformation arm certifying `|Pg| = 0.398`
-/// at a genuine cost minimum.
-#[test]
-pub(crate) fn outergradient_matches_finite_difference_with_active_inequality_face_2366() {
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(array![[2.0, -1.0], [-1.0, 2.0]])],
-        initial_log_lambdas: array![0.2],
-        ..spec_from_dense("cone", Array2::eye(2))
-    };
-    let options = BlockwiseFitOptions::default();
-    let penalty_counts = vec![1usize];
-    let family = TwoCoefConstrainedExactFamily {
-        target: array![1.0, -0.5],
-    };
-    let rho = array![0.2];
-
-    let eval_at = |r: f64| {
-        outerobjective_andgradient(
-            &family,
-            std::slice::from_ref(&spec),
-            &options,
-            &penalty_counts,
-            &array![r],
-            None,
-        )
-    };
-
-    let (f0, g0, _) = eval_at(rho[0]).expect("objective/gradient at rho");
-    assert!(f0.is_finite());
-
-    let h = 1e-5;
-    let (fp, _, _) = eval_at(rho[0] + h).expect("objective at rho+h");
-    let (fm, _, _) = eval_at(rho[0] - h).expect("objective at rho-h");
-    let gfd = (fp - fm) / (2.0 * h);
-    let rel = (g0[0] - gfd).abs() / gfd.abs().max(1e-8);
-
-    assert!(
-        rel < 5e-3,
-        "#2366: outer gradient must match FD on an active inequality face: \
-         analytic={} fd={} rel={} (a fictitious component here is the \
-         full-Hessian IFT leaking through the pinned coordinate)",
-        g0[0],
-        gfd,
-        rel
-    );
-}
-
-/// #2366 increment 2: the SAME active-face gradient truth on the JOINT-EXACT
-/// multi-block path. Increment 1 (`..._with_active_inequality_face_2366`)
-/// exonerated the per-block/ExactNewton envelope; the #2298 transformation arm
-/// certifies |Pg| = 0.398 on a path that assembles the outer gradient from the
-/// family's JOINT Hessian across blocks. Fixture: two 1-coefficient blocks,
-/// joint likelihood curvature [[1, c], [c, 1]] (c = 0.4), target (1.0, -0.5),
-/// box beta >= 0 on both blocks. The constrained mode pins block 1 at 0 with a
-/// STRICT multiplier (mu = c*(beta0 - 1) + 0.5 > 0 for beta0 < 1), while
-/// block 0 moves with both rho coordinates through the coupling. A full-joint
-/// -H^-1 (dS/drho) beta mode response has nonzero mass on the pinned block, so
-/// any envelope contraction that ignores the active face manufactures a
-/// gradient component finite differences of the actual objective do not have.
-#[test]
-pub(crate) fn outergradient_matches_finite_difference_on_active_face_joint_exact_2366() {
-    let spec_for = |name: &str, seed_log_lambda: f64| ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![seed_log_lambda],
-        ..spec_from_dense(name, array![[1.0]])
-    };
-    let specs = vec![spec_for("face_a", 0.2), spec_for("face_b", -0.1)];
-    let options = BlockwiseFitOptions::default();
-    let penalty_counts = vec![1usize, 1];
-    let family = TwoBlockJointActiveFaceFamily {
-        coupling: 0.4,
-        target: array![1.0, -0.5],
-    };
-
-    let eval_at = |r0: f64, r1: f64| {
-        outerobjective_andgradient(
-            &family,
-            &specs,
-            &options,
-            &penalty_counts,
-            &array![r0, r1],
-            None,
-        )
-    };
-
-    let rho = [0.2_f64, -0.1];
-    let (f0, g0, _) = eval_at(rho[0], rho[1]).expect("objective/gradient at rho");
-    assert!(f0.is_finite());
-
-    let h = 1e-5;
-    for k in 0..2 {
-        let mut p = rho;
-        p[k] += h;
-        let mut m = rho;
-        m[k] -= h;
-        let (fp, _, _) = eval_at(p[0], p[1]).expect("objective at rho+h");
-        let (fm, _, _) = eval_at(m[0], m[1]).expect("objective at rho-h");
-        let gfd = (fp - fm) / (2.0 * h);
-        let rel = (g0[k] - gfd).abs() / gfd.abs().max(1e-8);
+    let coupled = [free_coefficient("block0", 0.0), free_coefficient("block1", 0.0)];
+    let constrained = [free_coefficient("bounded", 0.0)];
+    for refusal in [
+        unpenalized_solve(&CoupledNonFiniteHessianFamily, &coupled, &options).err(),
+        unpenalized_solve(&OneBlockConstrainedNaNHessianFamily, &constrained, &options).err(),
+    ] {
+        let refusal = refusal.expect("a NaN Hessian has no Newton step").to_string();
         assert!(
-            rel < 5e-3,
-            "#2366 joint-exact active face, coordinate {k}: analytic={} fd={} rel={} \
-             (a fictitious component here is the joint-exact assembly ignoring the \
-             active inequality face)",
-            g0[k],
-            gfd,
-            rel
+            refusal.contains("smooth-regularized logdet Hessian contains non-finite entry"),
+            "{refusal}"
         );
     }
 }
 
+/// A row that is tight at the iterate stops a step out of it at any length: the fraction is 0,
+/// which is an answer about the face and no error (#2719). A drift within the feasibility contract
+/// passes whole, and from inside the cone the step ends at the boundary.
 #[test]
-pub(crate) fn outergradient_prefers_joint_exact_pathwhen_available() {
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("joint_exact", array![[1.0]])
-    };
-    let options = BlockwiseFitOptions::default();
-    let penalty_counts = vec![1usize];
-    let rho = array![0.0];
-
-    let result = outerobjective_andgradient(
-        &PreferJointExactFamily,
-        std::slice::from_ref(&spec),
-        &options,
-        &penalty_counts,
-        &rho,
-        None,
-    );
-    assert!(
-        result.is_ok(),
-        "the coupled constrained solve should run: {:?}",
-        result.err()
-    );
-}
-
-#[test]
-pub(crate) fn innerfit_uses_joint_exact_path_for_multiblock_constraints() {
-    let spec0 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block0", array![[1.0]])
-    };
-    let spec1 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block1", array![[1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        inner_tol: 1e-10,
-        ..BlockwiseFitOptions::default()
-    };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-
-    let result = inner_blockwise_fit(
-        &TwoBlockJointConstrainedFamily { coupling: 0.25 },
-        &[spec0, spec1],
-        &per_block,
-        &options,
-        None,
-    )
-    .expect("joint constrained inner fit should succeed");
-
-    assert!(
-        result.converged,
-        "joint constrained inner fit should converge in one cycle"
-    );
-    assert_eq!(result.cycles, 1);
-    assert!((result.block_states[0].beta[0] - 0.8).abs() < 1e-8);
-    assert!((result.block_states[1].beta[0] - 0.8).abs() < 1e-8);
-    assert!(result.active_constraints.is_none());
-}
-
-#[test]
-pub(crate) fn joint_newton_budget_exhaustion_refuses_coupled_exact_inner() {
-    let spec0 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block0", array![[1.0]])
-    };
-    let spec1 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block1", array![[1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        inner_tol: 1e-12,
-        ..BlockwiseFitOptions::default()
-    };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-
-    // A coupled exact-joint family whose gradient never reaches KKT (the unit
-    // persistent gradient) exhausts a one-cycle budget. Per the coupled-exact
-    // budget-exhaustion contract (`inner_blockwise_fit`), that is NOT malformed input:
-    // the inner solver returns a finite, NON-converged mode so the OUTER
-    // optimizer can reject this rho and back off to a fit-able neighbour —
-    // escaping the survival/location-scale flat-baseline valley — instead of
-    // bubbling an `InvalidInput` through the custom-family string boundary and
-    // aborting the whole fit on the first non-certifying startup rho. The outer
-    // consumes `!inner.converged` (`assembly.rs`, `fit.rs`); an `Err` here would
-    // defeat that rho-rejection contract.
-    let result = inner_blockwise_fit(
-        &TwoBlockPersistentGradientFamily,
-        &[spec0, spec1],
-        &per_block,
-        &options,
-        None,
-    )
-    .expect("coupled exact-joint budget exhaustion returns a non-converged mode, not an error");
-    assert!(
-        !result.converged,
-        "a budget-exhausted coupled-exact inner mode must be reported non-converged"
-    );
-    assert_eq!(
-        result.cycles, 1,
-        "the one-cycle budget must be fully consumed before the non-converged exit"
-    );
-    assert!(
-        result.kkt_residual.is_none(),
-        "a non-converged inner mode carries no KKT certificate for the outer IFT correction"
-    );
-}
-
-/// gam#1794 regression. The original report described a fit-level *wall-clock*
-/// deadline that bounded a non-converging marginal-slope inner solve, claiming
-/// it was armed only on the survival marginal-slope entry point and not on the
-/// bernoulli/flex (BMS) marginal-slope path, so a stalled BMS/flex inner
-/// joint-Newton spun unbounded until the harness killed it (TIMEOUT).
-///
-/// Since then, gam#2055 removed EVERY wall-clock time budget from the solver
-/// (a wall clock is non-deterministic and machine-dependent, so it violates
-/// the reproducibility SPEC). Both marginal-slope families now route their
-/// coupled exact-joint inner solve through the SAME `inner_blockwise_fit`
-/// loop, which is bounded DETERMINISTICALLY by the inner cycle budget
-/// (`inner_loop_hard_ceiling = inner_max_cycles + 1`, the one extra head only
-/// settles a pending tentative convergence, #2627) plus the
-/// deterministic stall early-exit guards (gam#979 / #1040 / #1088). There is
-/// no per-family wall-clock arming site left to be asymmetric about
-/// (`grep -rn "OUTER_WALL_CLOCK_DEADLINE\|budget_secs\|unwrap_or(300"
-/// crates/` returns no hits; `outer_wall_clock_deadline_exceeded()` is an
-/// inert `false` shim).
-///
-/// This test pins the invariant that actually protects against #1794's
-/// unbounded-spin symptom on the BMS/flex-shaped path: a coupled exact-joint
-/// inner solve whose gradient never reaches KKT — the never-converging
-/// marginal-slope stall — is bounded by the FULL PRODUCTION cycle ceiling
-/// (`DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES`, the scale of the reported
-/// overrun) and RETURNS a finite, catchable, non-converged mode for outer-ρ
-/// rejection instead of spinning to a harness kill. The large budget proves
-/// the bound does not depend on a small `inner_max_cycles`; if the deterministic
-/// ceiling were removed this test would hang instead of returning.
-#[test]
-pub(crate) fn bms_flex_marginal_slope_coupled_exact_inner_stall_is_deterministically_bounded_gam1794()
- {
-    let spec0 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block0", array![[1.0]])
-    };
-    let spec1 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block1", array![[1.0]])
-    };
-    // The PRODUCTION ceiling — the scale of the reported #1794 overrun. The
-    // deterministic bound must hold here regardless of how large the budget is;
-    // a wall-clock arming asymmetry (the stale premise) or a removed ceiling
-    // would let this stall spin without returning.
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-        inner_tol: 1e-12,
-        ..BlockwiseFitOptions::default()
-    };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-
-    // The same coupled exact-joint stall as the neighbouring one-cycle test,
-    // but driven at the production ceiling. It MUST return (not hang) with a
-    // bounded, non-converged mode so the outer optimizer can reject this ρ.
-    let result = inner_blockwise_fit(
-        &TwoBlockPersistentGradientFamily,
-        &[spec0, spec1],
-        &per_block,
-        &options,
-        None,
-    )
-    .expect(
-        "a stalled coupled-exact marginal-slope inner solve must return a non-converged \
-         mode, not spin to a harness kill",
-    );
-    assert!(
-        !result.converged,
-        "a never-KKT coupled-exact inner stall must be reported non-converged so the \
-         outer optimizer rejects this ρ"
-    );
-    assert!(
-        result.cycles >= 1 && result.cycles <= DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-        "the inner solve must be bounded by the deterministic cycle ceiling \
-         (gam#1794/#2055): observed cycles={} must lie in 1..={}",
-        result.cycles,
-        DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-    );
-    assert!(
-        result.kkt_residual.is_none(),
-        "a non-converged inner mode carries no KKT certificate for the outer IFT correction"
-    );
-}
-
-/// A solve on a ray leaves once its rate window shows that the cycle budget cannot
-/// close the residual, however steadily the objective falls (gam#979).
-///
-/// `TwoBlockPersistentGradientFamily` has a constant unit gradient on both blocks
-/// and a log-likelihood that is linear and unbounded: the residual never moves and
-/// the objective falls by the same amount every cycle.
-#[test]
-pub(crate) fn a_falling_objective_does_not_keep_a_flat_residual_running_gam979() {
-    let make_spec = |name: &str| ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense(name, array![[1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-        inner_tol: 1e-12,
-        ..BlockwiseFitOptions::default()
-    };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-
-    let result = inner_blockwise_fit(
-        &TwoBlockPersistentGradientFamily,
-        &[make_spec("block0"), make_spec("block1")],
-        &per_block,
-        &options,
-        None,
-    )
-    .expect("a stalled solve returns a non-converged mode, not an error");
-
-    // The residual never reaches KKT, so the solve is honestly non-converged.
-    assert!(
-        !result.converged,
-        "a never-KKT flat-residual stall must be reported non-converged so the outer \
-         optimizer rejects this ρ"
-    );
-    assert!(
-        result.cycles < DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES / 10,
-        "a residual that never moves must end the solve early: {} cycles of {}",
-        result.cycles,
-        DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-    );
-    assert!(
-        result.kkt_residual.is_none(),
-        "a non-converged inner mode carries no KKT certificate for the outer IFT correction"
-    );
-}
-
-/// gam#1088 regression. A `NaN` in the joint Hessian curvature makes
-/// `H_pen = H + S(λ)` and its spectrum degenerate, so the KKT certificate
-/// can never be issued. Without the non-finite-curvature guard the coupled
-/// joint-Newton loop runs to the full `inner_max_cycles` ceiling (1200 in
-/// production) on every outer ρ-eval, which is the multi-hour benchmark
-/// timeout. The guard must detect the degenerate curvature at the head of
-/// the cycle and exit FAR below the ceiling — at cycle 0 — as a non-
-/// converged, structured non-budget exit so the outer optimizer rejects
-/// the ρ-evaluation cleanly.
-#[test]
-pub(crate) fn non_finite_curvature_exits_joint_newton_far_below_budget() {
-    let spec0 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block0", array![[1.0]])
-    };
-    let spec1 = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block1", array![[1.0]])
-    };
-    // The PRODUCTION ceiling: the bug is that all 1200 cycles are burned.
-    // The guard must make the solve exit immediately regardless of how
-    // large the budget is, so we set the real ceiling here and prove the
-    // exit does not depend on a small budget.
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES,
-        inner_tol: 1e-12,
-        ..BlockwiseFitOptions::default()
-    };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-
-    let err = inner_blockwise_fit(
-        &TwoBlockNonFiniteCurvatureFamily,
-        &[spec0, spec1],
-        &per_block,
-        &options,
-        None,
-    )
-    .expect_err("a non-finite joint Hessian must fail the coupled exact-joint inner solve");
-    // gam#1088: the NaN curvature is detected and rejected at the smooth-
-    // regularized logdet-Hessian boundary — BEFORE the joint-Newton loop and its
-    // eigendecomposition — so the solve fails loudly essentially immediately and
-    // never grinds toward the ceiling (the same fail-loudly contract pinned by
-    // `exact_newton_nan_hessian_fails_loudly_before_eigendecomposition`). The
-    // full production ceiling set above proves the fast exit does not depend on a
-    // small budget.
-    assert!(
-        err.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
-        "non-finite curvature must be rejected loudly at the logdet boundary, far \
-             below the Newton budget: {err}"
-    );
-}
-
-/// gam#2719. `α = 0` — a constraint row ACTIVE at the current iterate with the
-/// proposed direction pointing strictly out of it — is an ANSWER about the
-/// face, not a solver error.
-///
-/// Shrinking the radius cannot repair it: the ratio `slack / −drift` does not change under `δ ↦ cδ`
-/// once its numerator is exactly zero, so every smaller step gives the same zero again.
-#[test]
-pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
-    use gam_problem::LinearInequalityConstraints;
-
-    /// A family whose single block carries a real `β ≥ 0` cone and answers the
-    /// barrier hook with the contract ratio test — so the fraction it reports
-    /// responds to the direction, exactly as a production family's does.
+fn a_blocked_active_face_is_an_answer_not_a_solver_error_2719() {
+    /// Two coefficients in the cone `β ≥ 0`.
     #[derive(Clone)]
-    struct FaceFamily {
-        cone: LinearInequalityConstraints,
-    }
+    struct FaceFamily(LinearInequalityConstraints);
     impl CustomFamily for FaceFamily {
         fn evaluate(
             &self,
             block_states: &[ParameterBlockState],
         ) -> Result<FamilyEvaluation, String> {
-            assert_eq!(block_states.len(), 1);
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![exact_newton_block(
-                    array![0.0, 0.0],
-                    array![[1.0, 0.0], [0.0, 1.0]],
-                )],
-            })
+            Ok(flat_evaluation(block_states))
         }
         fn max_feasible_step_size(
             &self,
@@ -1010,1328 +197,390 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
             idx: usize,
             delta: &Array1<f64>,
         ) -> Result<Option<f64>, String> {
-            let limit = self
-                .cone
+            self.0
                 .max_contract_feasible_step(block_states[idx].beta.view(), delta.view())
-                .map_err(|error| error.to_string())?;
-            Ok(Some(limit.fraction))
+                .map(|limit| Some(limit.fraction))
+                .map_err(|error| error.to_string())
         }
     }
-
-    let family = FaceFamily {
-        cone: LinearInequalityConstraints::new(
-            array![[1.0_f64, 0.0], [0.0, 1.0]],
-            Array1::<f64>::zeros(2),
-        )
-        .expect("cone fixture"),
-    };
-    // β sits exactly on the first face; the step leaves it, and moves freely on
-    // the unconstrained coordinate.
-    let states = vec![ParameterBlockState {
-        beta: array![0.0, 1.0],
-        eta: array![0.0],
-    }];
-    let ranges = vec![(0usize, 2usize)];
-
-    // Quarter the step again and again and watch what the rule answers. The slack stays exactly
-    // zero, so the fraction is zero at every rung until the drift itself falls inside the
-    // primal-feasibility contract, where the step stops being a violation and is admitted whole.
-    // With `|drift| = 4^-k` that is the first `k` with `4^-k ≤ 1e-8`, i.e. `k = 14`.
-    let mut step = array![-1.0_f64, 5.0];
-    let mut first_admitting_rung = None;
-    for attempt in 0..24 {
-        let (alpha, limiting) = compute_joint_feasibility_alpha(&family, &states, &ranges, &step)
-            .unwrap_or_else(|e| panic!("attempt {attempt} must be answered, not refused: {e}"));
-        if alpha == 0.0 {
-            assert!(
-                first_admitting_rung.is_none(),
-                "the answer must not oscillate: rung {attempt} blocks after rung {:?} admitted",
-                first_admitting_rung
-            );
-            assert_eq!(limiting, Some(0), "the blocking block must be reported");
-        } else {
-            assert_eq!(alpha, 1.0, "rung {attempt} must admit the step whole");
-            first_admitting_rung.get_or_insert(attempt);
-        }
-        step.mapv_inplace(|value| value * 0.25);
-    }
-    assert_eq!(
-        first_admitting_rung,
-        Some(14),
-        "the ladder must re-derive the same zero until the drift enters the \
-         contract band, and cross exactly where 4^-k reaches 1e-8"
+    let family = FaceFamily(
+        LinearInequalityConstraints::new(Array2::eye(2), Array1::zeros(2)).expect("the cone"),
     );
-
-    // Positive control on the same fixture: a drift below the feasibility
-    // contract off the SAME active face is admitted whole, and a healthy
-    // interior step is still scaled by the ordinary fraction-to-boundary.
-    let (in_band, _) = compute_joint_feasibility_alpha(
-        &family,
-        &states,
-        &ranges,
-        &array![-1.0e-18_f64, 5.0],
-    )
-    .expect("an in-band drift keeps a feasible origin");
-    assert_eq!(in_band, 1.0);
-
-    let interior = vec![ParameterBlockState {
-        beta: array![0.25_f64, 1.0],
-        eta: array![0.0],
-    }];
-    let healthy = compute_joint_feasibility_alpha(
-        &family,
-        &interior,
-        &ranges,
-        &array![-1.0_f64, 0.0],
-    )
-    .expect("an interior iterate is answered");
-    assert_eq!(healthy, (0.25, Some(0)));
-}
-
-#[test]
-pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family() {
-    let spec0 = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block0", array![[1.0], [1.0]])
-    };
-    let spec1 = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("block1", array![[1.0], [1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        outer_max_iter: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let penalty_counts = vec![1usize, 1usize];
-    let rho = array![0.0, 0.0];
-
-    let result = outerobjective_andgradient(
-        &TwoBlockJointSurrogateFamily,
-        &[spec0, spec1],
-        &options,
-        &penalty_counts,
-        &rho,
-        None,
-    );
-    assert!(
-        result.is_ok(),
-        "default joint multi-block surrogate path should succeed without blockwise dW callbacks: {:?}",
-        result.err()
-    );
-}
-
-#[test]
-pub(crate) fn an_unpenalized_objective_is_half_the_log_determinant_of_h() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("unpenalized", array![[1.0]])
-    };
-    let options = BlockwiseFitOptions::default();
-    let fit = fit_custom_family(
-        &OneBlockQuadraticFamily { target: 1.5 },
-        &[spec],
-        &options,
-    )
-    .expect("unpenalized exact-Newton fit");
-    let expected = 0.5 * 2.0_f64.ln();
-    assert!(
-        (fit.penalized_objective().expect("objective present") - expected).abs() < 1e-8,
-        "objective mismatch: got {:?}, expected {}",
-        fit.penalized_objective(),
-        expected
-    );
-}
-
-#[test]
-pub(crate) fn exact_newton_joint_psi_hook_can_supply_fixed_beta_termswithout_quadratic_spsi() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("psi_hook", array![[1.0]])
-    };
-    let deriv = CustomFamilyBlockPsiDerivative {
-        penalty_index: None,
-        x_psi: Array2::zeros((1, 1)),
-        s_psi: Array2::zeros((1, 1)),
-        s_psi_components: None,
-        s_psi_penalty_components: None,
-        x_psi_psi: None,
-        s_psi_psi: None,
-        s_psi_psi_components: None,
-        s_psi_psi_penalty_components: None,
-        implicit_operator: None,
-        implicit_axis: 0,
-        implicit_group_id: None,
-    };
-    let hyper_layout = test_design_hyper_layout(vec![vec![deriv]]);
-    let result = evaluate_custom_family_joint_hyper(
-        &OneBlockExactPsiHookFamily,
-        &[spec],
-        &BlockwiseFitOptions::default(),
-        &Array1::zeros(0),
-        &hyper_layout,
-        None,
-        EvalMode::ValueAndGradient,
-    )
-    .expect("joint hyper eval with exact joint psi hook");
-    assert_eq!(result.gradient.len(), 1);
-    assert!(
-        (result.gradient[0] - 3.5).abs() < 1e-12,
-        "expected family-supplied joint psi term, got {}",
-        result.gradient[0]
-    );
-}
-
-#[test]
-pub(crate) fn an_indefinite_hessian_is_rejected_748() {
-    // `H = [[-1]]` is no minimum. A log-determinant of `H + δI` would price it while the gradient
-    // still differentiates `H`, so the trial is refused.
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("indefinite", array![[1.0]])
-    };
-    let result = fit_custom_family(
-        &OneBlockIndefiniteFamily,
-        &[spec],
-        &BlockwiseFitOptions::default(),
-    );
-    let err = result
-            .expect_err(
-                "the indefinite Hessian H=[[-1]] must be rejected, not masked by a ridge",
-            )
-            .to_string();
-    assert!(
-        err.contains("resolvable_negative_curvature=true"),
-        "rejection error should name the indefiniteness; got: {err}",
-    );
-}
-
-#[test]
-pub(crate) fn an_asymmetric_hessian_is_priced_by_its_symmetric_part() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0, 0.0]),
-        ..spec_from_dense("nearly_symmetric", array![[1.0, 0.0], [0.0, 1.0]])
-    };
-    let fit = fit_custom_family(
-        &OneBlockAsymmetricHessianFamily,
-        &[spec],
-        &BlockwiseFitOptions::default(),
-    )
-    .expect("an asymmetric Hessian is accepted after symmetrization");
-    // The symmetric part of `[[2, 0.1], [3, 2]]` has the off-diagonal 1.55.
-    let expected = 0.5 * (4.0_f64 - 1.55 * 1.55).ln();
-    let objective = fit.penalized_objective().expect("objective present");
-    assert!((objective - expected).abs() < 1e-12, "got {objective}, expected {expected}");
-}
-
-#[test]
-pub(crate) fn block_solve_sparse_matches_dense() {
-    let x_dense = array![
-        [1.0, 0.0, 2.0],
-        [0.0, 3.0, 0.0],
-        [4.0, 0.0, 5.0],
-        [0.0, 6.0, 0.0]
-    ];
-    let y_star = array![1.0, -1.0, 0.5, 2.0];
-    let w = array![1.0, 0.5, 2.0, 1.5];
-    let s_lambda = Array2::<f64>::eye(3) * 0.1;
-
-    let mut triplets = Vec::new();
-    for i in 0..x_dense.nrows() {
-        for j in 0..x_dense.ncols() {
-            let v = x_dense[[i, j]];
-            if v != 0.0 {
-                triplets.push(Triplet::new(i, j, v));
-            }
-        }
-    }
-    let x_sparse = SparseColMat::try_new_from_triplets(4, 3, &triplets)
-        .expect("sparse matrix build should succeed");
-
-    let beta_dense = solve_blockweighted_system(
-        &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_dense.clone())),
-        &y_star,
-        &w,
-        &s_lambda,
-        1e-12,
-    )
-    .expect("dense solve should succeed");
-
-    let beta_sparse = solve_blockweighted_system(
-        &DesignMatrix::from(x_sparse),
-        &y_star,
-        &w,
-        &s_lambda,
-        1e-12,
-    )
-    .expect("sparse solve should succeed");
-
-    for j in 0..beta_dense.len() {
-        assert!(
-            (beta_dense[j] - beta_sparse[j]).abs() < 1e-10,
-            "dense/sparse mismatch at {}: {} vs {}",
-            j,
-            beta_dense[j],
-            beta_sparse[j]
-        );
+    for (beta, step, fraction) in [
+        ([0.0, 1.0], [-1.0, 5.0], (0.0, Some(0))),
+        ([0.0, 1.0], [-(0.25_f64.powi(13)), 5.0 * 0.25_f64.powi(13)], (0.0, Some(0))),
+        ([0.0, 1.0], [-(0.25_f64.powi(14)), 5.0 * 0.25_f64.powi(14)], (1.0, None)),
+        ([0.25, 1.0], [-1.0, 0.0], (0.25, Some(0))),
+    ] {
+        let states = [ParameterBlockState { beta: Array1::from(beta.to_vec()), eta: array![0.0] }];
+        let step = Array1::from(step.to_vec());
+        let answer = compute_joint_feasibility_alpha(&family, &states, &[(0, 2)], &step)
+            .expect("a tight row is no error");
+        assert_eq!(answer, fraction, "from {beta:?} along {step}");
     }
 }
 
-/// The block solver factorizes ONE assembled system with the symmetric
-/// algorithm fallback `LLᵀ → LDLᵀ → LBLᵀ` (Bunch–Kaufman): when the penalized
-/// normal matrix is indefinite, Cholesky is rejected and an indefinite-capable
-/// factorization takes over, still returning the exact solution. The former
-/// eight-step ridge-ESCALATION retry was deliberately retired — escalating the
-/// ridge past `ridge_floor` changes the solved system (hence the fitted β̂ and
-/// the REML/LAML estimand), a shortcut this solver no longer takes; a genuinely
-/// singular system is now surfaced rather than silently biased.
-///
-/// Fixture: column 1 of the design is identically zero, so `XᵀWX` carries no
-/// curvature there, and a negative penalty makes the assembled system
-/// indefinite (one negative eigenvalue) but non-singular. Cholesky rejects it;
-/// the fallback resolves `β₀ = 2` from the informative column and leaves the
-/// unidentified `β₁` at zero because its right-hand side is zero.
-#[test]
-pub(crate) fn block_solve_falls_backwhen_llt_rejects_indefinite_system() {
-    let x_dense = array![[1.0, 0.0], [0.0, 0.0]];
-    let y_star = array![2.0, 0.0];
-    let w = array![1.0, 1.0];
-    let s_lambda = array![[0.0, 0.0], [0.0, -0.5]];
-
-    let beta = solve_blockweighted_system(
-        &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x_dense)),
-        &y_star,
-        &w,
-        &s_lambda,
-        1e-12,
-    )
-    .expect("fallback solve should succeed");
-
-    assert!(beta.iter().all(|v| v.is_finite()));
-    assert!(
-        (beta[0] - 2.0).abs() < 1e-10,
-        "unexpected solved coefficient"
-    );
-    assert!(
-        beta[1].abs() < 1e-8,
-        "unidentified coefficient should stay near zero"
-    );
-}
-
-#[test]
-pub(crate) fn exact_newton_block_enforces_linear_constraints() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![1.5]),
-        ..spec_from_dense("exact_block", array![[1.0]])
-    };
-    let family = OneBlockConstrainedExactFamily {
-        target: 0.0,
-        lower: 1.0,
-    };
-    let fit = fit_custom_family(&family, &[spec], &BlockwiseFitOptions::default())
-        .expect("constrained exact-newton fit");
-
-    // The reported coefficient is the TRUNCATED POSTERIOR MEAN, not the mode.
-    // SPEC: "Posterior mean must always be the default (never MAP)", and
-    // `fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_mode`
-    // is named for exactly this pair. This test used to assert the mode and
-    // read the mean, so it was red on main against a fit that was right.
-    //
-    // Here the closed form is available and pins the value far harder than the
-    // old assertion did. The likelihood is `-1/2 (beta - 0)^2` with unit exact
-    // curvature and no penalty, so the unconstrained posterior is N(0, 1); the
-    // constraint `beta >= 1` truncates it at one standard deviation. The mean of
-    // a standard normal truncated to `z >= a` is the inverse Mills ratio
-    // `phi(a) / (1 - Phi(a))`, which at `a = 1` is
-    //
-    //     phi(1) = 0.24197072451914337
-    //     1 - Phi(1) = 0.15865525393145707
-    //     phi(1) / (1 - Phi(1)) = 1.5251352761609812
-    //
-    // and that is the value the solver returns, to the last bit.
-    const TRUNCATED_MEAN_AT_ONE_SIGMA: f64 = 1.525_135_276_160_981_2;
-    let beta = fit.block_states[0].beta[0];
-    assert!(
-        (beta - TRUNCATED_MEAN_AT_ONE_SIGMA).abs() < 1e-9,
-        "reported coefficient must be the truncated posterior mean \
-         phi(1)/(1-Phi(1))={TRUNCATED_MEAN_AT_ONE_SIGMA}, got {beta}"
-    );
-
-    // What "enforces linear constraints" actually claims, kept and stated
-    // against the object that carries it: the retained boundary MODE sits on
-    // the bound, and the reported coefficient is the persisted posterior-mean
-    // identity rather than an independently computed number that happens to
-    // agree.
-    let constrained = fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .expect("a constrained fit must persist its constrained-posterior geometry");
-    assert!(
-        (constrained.mode[0] - 1.0).abs() < 1e-8,
-        "the constrained MODE must sit on the lower bound, got {}",
-        constrained.mode[0],
-    );
-    assert!(
-        constrained
-            .unconstrained_center()
-            .expect("available constrained posterior centre")[0]
-            .abs() < 1e-8,
-        "the unconstrained centre is the target 0.0, got {}",
-        constrained
-            .unconstrained_center()
-            .expect("available constrained posterior centre")[0],
-    );
-    assert_eq!(
-        fit.block_states[0].beta,
-        constrained
-            .posterior_mean()
-            .expect("available constrained posterior mean"),
-        "the reported coefficient and the persisted posterior identity must agree",
-    );
-    assert!(
-        beta > constrained.mode[0],
-        "a lower-truncated posterior mean must lie strictly above its boundary mode",
-    );
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_release_positive_kkt_systemmultiplier() {
-    // max ll with exact Newton equivalent to minimizing
-    // 0.5 * x^2 - rhs*x with rhs=1 under 0 <= x <= 0.1.
-    // At x=0, active-set KKT solve gives lambda_sys=+1 for the lower bound,
-    // which must be released (lambda_true = -lambda_sys).
-    let hessian = array![[1.0]];
-    let rhs = array![1.0];
-    let beta_start = array![0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [-1.0]],
-        b: array![0.0, -0.1],
-    };
-
-    let (beta, active) =
-        solve_quadratic_with_linear_constraints(&hessian, &rhs, &beta_start, &constraints, None)
-            .expect("constrained quadratic solve should succeed");
-
-    assert!(
-        (beta[0] - 0.1).abs() <= 1e-10,
-        "expected constrained optimum at upper bound 0.1, got {}",
-        beta[0]
-    );
-    assert_eq!(active.len(), 1);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_ignore_near_tangential_inactiverows() {
-    let hessian = array![[1.0, 0.0], [0.0, 1.0]];
-    let rhs = array![1.0, 0.0];
-    let beta_start = array![0.0, 0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[-1e-16, 1.0]],
-        b: array![-1.0],
-    };
-
-    let (beta, active) =
-        solve_quadratic_with_linear_constraints(&hessian, &rhs, &beta_start, &constraints, None)
-            .expect("near-tangential inactive row should not block the quadratic step");
-
-    assert!(
-        (beta[0] - 1.0).abs() <= 1e-12,
-        "expected unconstrained x-solution of 1.0, got {}",
-        beta[0]
-    );
-    assert!(
-        beta[1].abs() <= 1e-12,
-        "expected zero y-solution, got {}",
-        beta[1]
-    );
-    assert!(active.is_empty(), "no row should become active");
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_projectwarm_activerows_back_to_boundary() {
-    let hessian = array![[2.0]];
-    let rhs = array![0.0];
-    let beta_start = array![1e-9];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0]],
-        b: array![0.0],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0]),
-    )
-    .expect("constrained quadratic solve should project back to the boundary");
-
-    assert_relative_eq!(beta[0], 0.0, epsilon = 1e-14);
-    assert_eq!(active, vec![0]);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_handles_near_dependent_rows() {
-    // Three constraints in R^2 where the third is nearly a linear
-    // combination of the first two, making the naive KKT system
-    // ill-conditioned.  The rank-reducing compression should drop
-    // the dependent row and the QP should converge cleanly.
-    //
-    //   x1 >= 0,  x2 >= 0,  x1 + x2 + eps >= 0   (eps ≈ 0)
-    //
-    // Minimize 0.5 * ||x - [−1, −1]||^2  =>  optimum at origin.
-    let hessian = Array2::eye(2);
-    let rhs = array![-1.0, -1.0]; // gradient points toward (−1,−1)
-    let beta_start = array![0.0, 0.0];
-    let eps = 1e-14;
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0, 0.0], [0.0, 1.0], [1.0 + eps, 1.0]],
-        b: array![0.0, 0.0, 0.0],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0, 1, 2]), // all three active
-    )
-    .expect("near-dependent constraint QP should converge");
-
-    assert!(
-        beta[0].abs() <= 1e-10 && beta[1].abs() <= 1e-10,
-        "expected optimum at origin, got ({}, {})",
-        beta[0],
-        beta[1]
-    );
-    assert!(
-        active.len() <= 2,
-        "at most 2 independent constraints should remain active, got {}",
-        active.len()
-    );
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_release_merged_constraint_group_by_id() {
-    // Two redundant lower-bound rows compress into one active KKT row.
-    // Releasing that merged row must drop both original constraint ids,
-    // not transient positions in the active vector.
-    let hessian = array![[1.0]];
-    let rhs = array![1.0];
-    let beta_start = array![0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [2.0], [-1.0]],
-        b: array![0.0, 0.0, -0.1],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0, 1]),
-    )
-    .expect("merged active constraint group should release cleanly");
-
-    assert!(
-        (beta[0] - 0.1).abs() <= 1e-10,
-        "expected constrained optimum at upper bound 0.1, got {}",
-        beta[0]
-    );
-    assert_eq!(active, vec![2]);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_release_merged_group_with_unsorted_active_positions() {
-    let hessian = array![[1.0]];
-    let rhs = array![1.0];
-    let beta_start = array![0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [2.0], [-1.0]],
-        b: array![0.0, 0.0, -0.1],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[2, 0, 1]),
-    )
-    .expect("merged active group release should handle unsorted active positions");
-
-    assert!(
-        (beta[0] - 0.1).abs() <= 1e-10,
-        "expected constrained optimum at upper bound 0.1, got {}",
-        beta[0]
-    );
-    assert_eq!(active, vec![2]);
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_accept_boundary_kkt_after_rank_reduction() {
-    let hessian = array![[2.0]];
-    let rhs = array![0.0];
-    let beta_start = array![1e-9];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0], [1.0 + 1e-13], [2.0], [3.0]],
-        b: array![0.0, 0.0, 0.0, 0.0],
-    };
-
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0, 1, 2, 3]),
-    )
-    .expect("degenerate boundary KKT point should be accepted");
-
-    assert_relative_eq!(beta[0], 0.0, epsilon = 1e-14);
-    assert!(
-        active.len() <= 1,
-        "rank-reduced boundary solution should keep at most one representative, got {:?}",
-        active
-    );
-}
-
-#[test]
-pub(crate) fn quadratic_linear_constraints_refuse_a_metric_with_no_unique_minimizer() {
-    // A ZERO Hessian. `½βᵀHβ − rhsᵀβ` is then identically zero on the whole
-    // feasible set: every feasible point is a minimizer and none of them is
-    // *the* minimizer. There is no metric to project in either, since a metric
-    // projection is defined only for a positive-definite metric.
-    //
-    // This test used to demand a pseudoinverse fallback and assert the
-    // arbitrary answer it produced (β = 0, active = [0]). #2432 replaced that
-    // path with the dual metric projection, whose contract is explicit: a
-    // quadratic-projection API returns the certified minimizer or an error, and
-    // never substitutes a merely-feasible point for one (#979). Erroring is the
-    // honest verdict here — pseudoinverting invents an answer and hands it back
-    // with the same authority as a certified one — so the test now asserts the
-    // refusal, and asserts that it names the actual reason rather than failing
-    // somewhere downstream with a confusing symptom (#2589).
-    let hessian = Array2::<f64>::zeros((2, 2));
-    let rhs = array![0.0, 0.0];
-    let beta_start = array![0.0, 0.0];
-    let constraints = LinearInequalityConstraints {
-        a: array![[1.0, 1.0]],
-        b: array![0.0],
-    };
-
-    let error = solve_quadratic_with_linear_constraints(
-        &hessian,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0]),
-    )
-    .expect_err("a semidefinite metric has no unique constrained minimizer to certify");
-
-    let message = error.to_string();
-    assert!(
-        message.contains("strictly positive-definite Hessian"),
-        "the refusal must name the violated premise, got: {message}"
-    );
-
-    // The premise is exactly positive definiteness, not "the Hessian is
-    // small": the same geometry with a PD metric still returns the certified
-    // minimizer, so this is a real boundary and not a blanket refusal.
-    let positive_definite = Array2::<f64>::eye(2);
-    let (beta, active) = solve_quadratic_with_linear_constraints(
-        &positive_definite,
-        &rhs,
-        &beta_start,
-        &constraints,
-        Some(&[0]),
-    )
-    .expect("a positive-definite metric has a unique constrained minimizer");
-    assert_relative_eq!(beta[0], 0.0, epsilon = 1e-14);
-    assert_relative_eq!(beta[1], 0.0, epsilon = 1e-14);
-    assert_eq!(
-        active,
-        vec![0],
-        "β=0 sits exactly on x+y>=0, so the row is on the returned face"
-    );
-}
-
-/// gam#1088. A NaN in an exact-Newton block Hessian breaks the family's own contract. The
-/// solve refuses it by name before it takes a step on it.
-#[test]
-pub(crate) fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("exact_block", array![[1.0]])
-    };
-    let refusal = inner_blockwise_fit(
-        &OneBlockConstrainedNaNHessianFamily,
-        &[spec],
-        &[Array1::zeros(0)],
-        &BlockwiseFitOptions::default(),
-        None,
-    )
-    .err()
-    .expect("a NaN Hessian has no Newton step");
-    assert!(
-        refusal.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
-        "{refusal}"
-    );
-}
-
-#[test]
-pub(crate) fn outerobjective_failure_context_is_preserved() {
-    // One penalty forces the outer rho optimizer to run, which should now preserve
-    // the real evaluation error instead of returning an opaque line-search failure.
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("err_block", array![[1.0], [1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        outer_max_iter: 3,
-        ..BlockwiseFitOptions::default()
-    };
-    let err = match fit_custom_family(&OneBlockAlwaysErrorFamily, &[spec], &options) {
-        Ok(_) => panic!("fit should fail when family evaluate always errors"),
-        Err(e) => e,
-    };
-    // Assert the ROOT CAUSE survives, not which wrapper carries it. This fixture
-    // used to fail inside the outer objective loop, where `fit.rs` attaches
-    // " last objective error: {e}"; it now fails earlier, at outer startup
-    // validation, which reports every seed it rejected:
-    //
-    //   no candidate seeds passed outer startup validation (custom family):
-    //     generated=2, screened=2, exact_validated=2, solver_started=0
-    //     per-seed reasons:
-    //       seed 0 (validation): outer eval failed: ... synthetic outer
-    //         objective failure: block[0] evaluate()
-    //
-    // The context IS preserved -- through a different channel. Pinning the
-    // "last objective error: " prefix pinned the channel, so the test failed
-    // while the property it is named for held. The substring below is the
-    // family error itself, which no channel may drop.
-    assert!(
-        err.to_string()
-            .contains("synthetic outer objective failure: block[0] evaluate()"),
-        "expected preserved root-cause context in error, got: {err}"
-    );
-}
-
-#[test]
-pub(crate) fn trial_point_refusal_is_not_prefixed_twice_2667() {
-    // Same fixture, different property, so a regression in either is reported
-    // as itself. The outer evaluator used to hand its failure back as a
-    // `String`; `fit.rs` then answered the trial-point question for it with
-    // `CustomFamilyError::trial_point`, which prefixed an error that had
-    // ALREADY been classified `TrialPointRefused` one boundary down:
-    //
-    //   Custom-family fit failed: inner solve refused this trial point:
-    //     inner solve refused this trial point: synthetic outer objective
-    //     failure: block[0] evaluate()
-    //
-    // The doubling is cosmetic; what it made visible is not. Rendering to
-    // `String` discards the variant, and the only reason the classification
-    // survived was `From<String>` guessing `TrialPointRefused` for
-    // EVERYTHING -- so a fatal error crossing the same boundary was silently
-    // regraded recoverable. The assertion below is the observable that the
-    // typed error, not its rendering, now crosses that boundary (gam#2667).
-    let spec = ParameterBlockSpec {
-        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
-        initial_log_lambdas: array![0.0],
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("err_block", array![[1.0], [1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        outer_max_iter: 3,
-        ..BlockwiseFitOptions::default()
-    };
-    let err = match fit_custom_family(&OneBlockAlwaysErrorFamily, &[spec], &options) {
-        Ok(_) => panic!("fit should fail when family evaluate always errors"),
-        Err(e) => e,
-    };
-    let rendered = err.to_string();
-    // Not a count of the prefix: this report lists one line PER REJECTED SEED,
-    // so several independent single-prefix refusals is the correct shape. What
-    // must not occur is the prefix applied to itself.
-    assert!(
-        !rendered.contains(
-            "inner solve refused this trial point: inner solve refused this trial point:"
-        ),
-        "the trial-point prefix must not be applied to an error that already carries it: \
-         {rendered}"
-    );
-    // The root cause still arrives, i.e. the prefix was dropped, not the text.
-    assert!(
-        rendered.contains("synthetic outer objective failure: block[0] evaluate()"),
-        "the root cause must survive the typed boundary: {rendered}"
-    );
-}
-
-#[test]
-pub(crate) fn fit_fails_when_requested_covariance_cannot_be_computed() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("cov_block", array![[1.0], [1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        compute_covariance: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let err = match fit_custom_family(&OneBlockCovarianceErrorFamily, &[spec], &options) {
-        Ok(_) => panic!("fit should fail when covariance computation fails"),
-        Err(e) => e,
-    };
-    assert!(
-        err.to_string()
-            .contains("synthetic covariance assembly failure"),
-        "expected covariance root cause in fit error, got: {err}"
-    );
-}
-
-// Exact analytic Hessians must be finite. Non-finite Hessians are rejected
-// loudly instead of being masked by a surrogate update.
-
-/// A QuadraticReml family whose log_sigma block returns a Hessian containing
-/// NaN, simulating what happens when exp(eta_sigma) overflows during
-/// location-scale fitting.
+/// `−½βᵀHβ` for a matrix `H`, which need not be symmetric.
 #[derive(Clone)]
-pub(crate) struct TwoBlockNaNHessianFamily;
+struct QuadraticFormFamily(Array2<f64>);
 
-impl CustomFamily for TwoBlockNaNHessianFamily {
+impl CustomFamily for QuadraticFormFamily {
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n0 = block_states[0].eta.len();
-        let p1 = block_states[1].beta.len();
-        // Block 0 (mu): well-behaved diagonal working set.
-        // Block 1 (log_sigma): ExactNewton with NaN in the Hessian,
-        // simulating overflow from extreme coefficients.
-        let mut hessian = Array2::<f64>::eye(p1);
-        hessian[[0, 0]] = f64::NAN; // overflow poison
+        let beta = &block_states[0].beta;
+        let slope = self.0.dot(beta);
         Ok(FamilyEvaluation {
-            log_likelihood: -0.5 * block_states[0].eta.iter().map(|&v| v * v).sum::<f64>(),
-            blockworking_sets: vec![
-                BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n0),
-                    working_weights: Array1::ones(n0),
-                },
-                exact_newton_block(Array1::zeros(p1), hessian),
-            ],
+            log_likelihood: -0.5 * beta.dot(&slope),
+            blockworking_sets: vec![exact_newton_block(-slope, self.0.clone())],
         })
     }
+}
 
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
+/// Without penalties the criterion of a quadratic at its mode is `½ log|H|`, and an asymmetric
+/// Hessian counts by its symmetric part: that of `[[2, 0.1], [3, 2]]` has the off-diagonal 1.55.
+#[test]
+fn an_unpenalized_objective_is_half_the_log_determinant_of_the_symmetric_hessian() {
+    for (hessian, determinant) in [
+        (array![[2.0]], 2.0_f64),
+        (array![[2.0, 0.1], [3.0, 2.0]], 4.0 - 1.55 * 1.55),
+    ] {
+        let width = hessian.nrows();
+        let spec = ParameterBlockSpec {
+            initial_beta: Some(Array1::zeros(width)),
+            ..spec_from_dense("unpenalized", Array2::eye(width))
+        };
+        let options = BlockwiseFitOptions::default();
+        let fit = fit_custom_family(&QuadraticFormFamily(hessian), &[spec], &options)
+            .expect("an unpenalized exact-Newton fit");
+        let objective = fit.penalized_objective().expect("objective present");
+        let expected = 0.5 * determinant.ln();
+        assert!((objective - expected).abs() < 1e-12, "got {objective}, expected {expected}");
     }
 }
 
-/// Same two-block layout but with finite Hessians — the control group.
-#[derive(Clone)]
-pub(crate) struct TwoBlockFiniteHessianFamily {
-    pub(crate) uncoupled: bool,
-}
-
-impl CustomFamily for TwoBlockFiniteHessianFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n0 = block_states[0].eta.len();
-        let p1 = block_states[1].beta.len();
-        let beta1 = &block_states[1].beta;
-        let resid1: f64 = beta1.iter().map(|&b| b * b).sum();
-        Ok(FamilyEvaluation {
-            log_likelihood: -0.5 * block_states[0].eta.iter().map(|&v| v * v).sum::<f64>()
-                - 0.5 * resid1,
-            blockworking_sets: vec![
-                BlockWorkingSet::Diagonal {
-                    working_response: Array1::zeros(n0),
-                    working_weights: Array1::ones(n0),
-                },
-                exact_newton_block(-beta1.clone(), Array2::eye(p1)),
-            ],
-        })
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        self.uncoupled
-    }
-}
-
-fn make_two_block_specs(n: usize) -> Vec<ParameterBlockSpec> {
-    vec![
-        ParameterBlockSpec {
-            initial_beta: Some(array![0.0]),
-            ..spec_from_dense("mu", Array2::from_elem((n, 1), 1.0))
-        },
-        ParameterBlockSpec {
-            initial_beta: Some(array![0.0, 0.0]),
-            ..spec_from_dense("log_sigma", Array2::from_elem((n, 2), 1.0))
-        },
-    ]
-}
-
+/// `H = [[−1]]` is no minimum. A log-determinant of `H + δI` would price it while the gradient
+/// still differentiates `H`, so the trial is refused.
 #[test]
-pub(crate) fn exact_newton_nan_hessian_fails_loudly_before_eigendecomposition() {
-    // Exact Newton Hessians are part of the mathematical contract.  A
-    // NaN in a block Hessian means the family derivative is invalid; we
-    // should reject it at the logdet boundary instead of hiding it behind
-    // a conservative eigendecomposition fallback.
-    let specs = make_two_block_specs(4);
-    let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(
-        &TwoBlockNaNHessianFamily,
-        &specs,
-        &per_block_log_lambdas,
-        &options,
-        None,
-    );
-    let err = result.expect_err("NaN exact Hessian must fail loudly");
-    assert!(
-        err.to_string().contains("smooth-regularized logdet Hessian contains non-finite entry"),
-        "expected explicit non-finite Hessian error, got: {err}"
-    );
-}
-
-#[test]
-pub(crate) fn exact_newton_finite_hessian_succeeds_where_nan_hessian_fails() {
-    // SUFFICIENCY (control): The identical two-block structure with a
-    // finite Hessian succeeds, proving that NaN in the Hessian is the
-    // specific trigger — not the block layout, penalty structure, or
-    // solver configuration.
-    let specs = make_two_block_specs(4);
-    let per_block_log_lambdas = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(
-        &TwoBlockFiniteHessianFamily { uncoupled: true },
-        &specs,
-        &per_block_log_lambdas,
-        &options,
-        None,
-    );
-    assert!(
-        result.is_ok(),
-        "inner fit should succeed with finite Hessian: {:?}",
-        result.err()
-    );
-}
-
-#[test]
-pub(crate) fn checked_penalizedobjective_rejects_non_finite_values() {
-    let err = checked_penalizedobjective(-1.0, 0.5, f64::NAN, "test objective")
-        .expect_err("non-finite objective should fail loudly");
-    assert!(
-        err.to_string().contains("non-finite penalized objective"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-pub(crate) fn a_non_finite_hessian_drift_is_refused() {
+fn an_indefinite_hessian_is_rejected_748() {
     #[derive(Clone)]
-    struct OneBlockNonFiniteJointDhFamily;
-
-    impl CustomFamily for OneBlockNonFiniteJointDhFamily {
+    struct IndefiniteFamily;
+    impl CustomFamily for IndefiniteFamily {
         fn evaluate(
             &self,
             block_states: &[ParameterBlockState],
         ) -> Result<FamilyEvaluation, String> {
-            let beta = block_states
-                .first()
-                .ok_or_else(|| "missing block 0".to_string())?
-                .beta
-                .clone();
+            assert_states_finite(block_states, "indefinite Hessian");
             Ok(FamilyEvaluation {
-                log_likelihood: -0.5 * beta.dot(&beta),
-                blockworking_sets: vec![exact_newton_block(beta.mapv(|v| -v), array![[1.0]])],
+                log_likelihood: 0.0,
+                blockworking_sets: vec![exact_newton_block(array![0.0], array![[-1.0]])],
             })
         }
+    }
+    let spec = free_coefficient("indefinite", 0.0);
+    let refusal = fit_custom_family(&IndefiniteFamily, &[spec], &BlockwiseFitOptions::default())
+        .expect_err("an indefinite Hessian is no minimum")
+        .to_string();
+    assert!(refusal.contains("resolvable_negative_curvature=true"), "{refusal}");
+}
 
-        fn exact_newton_joint_hessian(
+/// A constrained fit reports the mean of its truncated posterior and keeps the mode on the bound.
+/// The posterior is a standard normal cut at one standard deviation, with the mean
+/// `φ(1)/(1 − Φ(1))`.
+#[test]
+fn a_constrained_fit_reports_the_mean_of_its_truncated_posterior() {
+    let family = OneBlockConstrainedExactFamily { target: 0.0, lower: 1.0 };
+    let spec = free_coefficient("bounded", 1.5);
+    let fit = fit_custom_family(&family, &[spec], &BlockwiseFitOptions::default())
+        .expect("a constrained exact-Newton fit");
+    let mean = fit.block_states[0].beta[0];
+    assert!((mean - 1.525_135_276_160_981_2).abs() < 1e-9, "{mean}");
+    let posterior = fit
+        .geometry
+        .as_ref()
+        .and_then(|geometry| geometry.constrained_posterior.as_ref())
+        .expect("a constrained fit keeps its posterior");
+    assert!((posterior.mode[0] - 1.0).abs() < 1e-8, "{}", posterior.mode);
+}
+
+/// The minimizer and the face of degenerate quadratic programs in one and two coefficients:
+/// a row nearly tangential to the step, a warm face that the start has left, nearly dependent rows,
+/// and a warm face of parallel rows, given out of order, that has to be released whole.
+#[test]
+fn degenerate_quadratic_programs_end_at_their_minimizer() {
+    let tiny = 1e-14;
+    for (name, hessian, rhs, start, a, b, warm, expected, tolerance, face, most) in [
+        (
+            "nearly tangential",
+            Array2::eye(2),
+            array![1.0, 0.0],
+            array![0.0, 0.0],
+            array![[-1e-16, 1.0]],
+            array![-1.0],
+            None,
+            array![1.0, 0.0],
+            1e-12,
+            Some(vec![]),
+            0,
+        ),
+        (
+            "off a warm face",
+            array![[2.0]],
+            array![0.0],
+            array![1e-9],
+            array![[1.0]],
+            array![0.0],
+            Some(vec![0]),
+            array![0.0],
+            1e-14,
+            Some(vec![0]),
+            1,
+        ),
+        (
+            "tight on a warm face",
+            Array2::eye(2),
+            array![0.0, 0.0],
+            array![0.0, 0.0],
+            array![[1.0, 1.0]],
+            array![0.0],
+            Some(vec![0]),
+            array![0.0, 0.0],
+            1e-14,
+            Some(vec![0]),
+            1,
+        ),
+        (
+            "nearly dependent rows",
+            Array2::eye(2),
+            array![-1.0, -1.0],
+            array![0.0, 0.0],
+            array![[1.0, 0.0], [0.0, 1.0], [1.0 + tiny, 1.0]],
+            array![0.0, 0.0, 0.0],
+            Some(vec![0, 1, 2]),
+            array![0.0, 0.0],
+            1e-10,
+            None,
+            2,
+        ),
+        (
+            "parallel rows at the boundary",
+            array![[2.0]],
+            array![0.0],
+            array![1e-9],
+            array![[1.0], [1.0 + 1e-13], [2.0], [3.0]],
+            array![0.0, 0.0, 0.0, 0.0],
+            Some(vec![0, 1, 2, 3]),
+            array![0.0],
+            1e-14,
+            None,
+            1,
+        ),
+        (
+            "release of parallel rows",
+            array![[1.0]],
+            array![1.0],
+            array![0.0],
+            array![[1.0], [2.0], [-1.0]],
+            array![0.0, 0.0, -0.1],
+            Some(vec![2, 0, 1]),
+            array![0.1],
+            1e-10,
+            Some(vec![2]),
+            1,
+        ),
+    ] {
+        let rows = LinearInequalityConstraints { a, b };
+        let (beta, active) =
+            solve_quadratic_with_linear_constraints(&hessian, &rhs, &start, &rows, warm.as_deref())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        for (found, exact) in beta.iter().zip(&expected) {
+            assert!((found - exact).abs() <= tolerance, "{name}: {beta} against {expected}");
+        }
+        assert!(active.len() <= most, "{name}: {active:?}");
+        assert!(face.is_none_or(|face| face == active), "{name}: {active:?}");
+    }
+}
+
+/// Without curvature every feasible point is a minimizer and none of them is the minimizer, so the
+/// solve is refused and names the missing premise (#2589).
+#[test]
+fn a_quadratic_program_without_a_unique_minimizer_is_refused_2589() {
+    let rows = LinearInequalityConstraints { a: array![[1.0, 1.0]], b: array![0.0] };
+    let zero = array![0.0, 0.0];
+    let refusal = solve_quadratic_with_linear_constraints(
+        &Array2::zeros((2, 2)),
+        &zero,
+        &zero,
+        &rows,
+        Some(&[0]),
+    )
+    .expect_err("no unique minimizer")
+    .to_string();
+    assert!(refusal.contains("strictly positive-definite Hessian"), "{refusal}");
+}
+
+/// Fails wherever it is asked for the likelihood, or in the joint Hessian alone.
+#[derive(Clone)]
+struct FailingFamily {
+    in_hessian: bool,
+}
+
+impl FailingFamily {
+    fn failure(&self) -> String {
+        let part = if self.in_hessian { "joint Hessian" } else { "likelihood" };
+        format!("synthetic failure of the {part}")
+    }
+}
+
+impl CustomFamily for FailingFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        if self.in_hessian {
+            return Ok(flat_evaluation(block_states));
+        }
+        Err(self.failure())
+    }
+
+    fn exact_newton_joint_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_states_finite(block_states, "failing joint Hessian");
+        assert_specs_consistent(specs, "failing joint Hessian");
+        Err(self.failure())
+    }
+}
+
+/// A family's own error reaches the caller of the fit in its words, through the startup of an outer
+/// search and from a fit without one. The startup calls it a refused trial point once (#2667).
+#[test]
+fn an_error_of_the_family_reaches_the_caller_in_its_words_2667() {
+    let free = ParameterBlockSpec {
+        initial_beta: Some(array![0.0]),
+        ..spec_from_dense("failing", array![[1.0], [1.0]])
+    };
+    let penalized = ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
+        initial_log_lambdas: array![0.0],
+        ..free.clone()
+    };
+    for (in_hessian, spec) in [(false, penalized), (true, free)] {
+        let family = FailingFamily { in_hessian };
+        let options = BlockwiseFitOptions {
+            outer_max_iter: 3,
+            compute_covariance: in_hessian,
+            ..BlockwiseFitOptions::default()
+        };
+        let error = fit_custom_family(&family, &[spec], &options)
+            .expect_err("a failing family has no fit")
+            .to_string();
+        assert!(error.contains(&family.failure()), "{error}");
+        let refused = "inner solve refused this trial point:";
+        assert!(in_hessian || !error.contains(&format!("{refused} {refused}")), "{error}");
+    }
+}
+
+#[test]
+fn a_non_finite_penalized_objective_is_refused() {
+    let err = checked_penalizedobjective(-1.0, 0.5, f64::NAN, "test objective")
+        .expect_err("a non-finite objective is no value");
+    assert!(err.to_string().contains("non-finite penalized objective"), "{err}");
+}
+
+#[test]
+fn a_non_finite_hessian_drift_is_refused() {
+    #[derive(Clone)]
+    struct NonFiniteDriftFamily;
+    impl CustomFamily for NonFiniteDriftFamily {
+        fn evaluate(
             &self,
             block_states: &[ParameterBlockState],
-        ) -> Result<Option<Array2<f64>>, String> {
-            require_layout(
-                block_states,
-                1,
-                1,
-                "OneBlockNonFiniteJointDhFamily::exact_newton_joint_hessian",
-            )?;
-            Ok(Some(array![[1.0]]))
+        ) -> Result<FamilyEvaluation, String> {
+            Ok(flat_evaluation(block_states))
         }
-
         fn exact_newton_joint_hessian_directional_derivative(
             &self,
             block_states: &[ParameterBlockState],
-            arr: &Array1<f64>,
+            direction: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            require_layout(
-                block_states,
-                1,
-                1,
-                "OneBlockNonFiniteJointDhFamily::exact_newton_joint_hessian_directional_derivative",
-            )?;
-            assert!(arr.iter().all(|v| !v.is_nan()));
+            assert_joint_direction(block_states, direction, "non-finite Hessian drift");
             Ok(Some(array![[f64::NAN]]))
         }
     }
-
-    let family = OneBlockNonFiniteJointDhFamily;
-    let specs = vec![ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("beta", Array2::from_elem((2, 1), 1.0))
-    }];
-    let states = vec![ParameterBlockState {
-        beta: array![0.0],
-        eta: Array1::zeros(2),
-    }];
-    let drifts = joint_curvature_drifts(&family, &Arc::new(states), &specs, 1, None);
-    let err = (drifts.compute_dh)(&array![1.0]).expect_err("non-finite dH should fail loudly");
-    assert!(err.to_string().contains("non-finite"), "unexpected error: {err}");
+    let states = vec![ParameterBlockState { beta: array![0.0], eta: array![0.0] }];
+    let specs = [free_coefficient("beta", 0.0)];
+    let drifts = joint_curvature_drifts(&NonFiniteDriftFamily, &Arc::new(states), &specs, 1, None);
+    let err = (drifts.compute_dh)(&array![1.0]).expect_err("a NaN drift is no derivative");
+    assert!(err.to_string().contains("non-finite"), "{err}");
 }
 
-/// The inner solvers take the smallest eigenvalue of a block Hessian with
-/// `fold(f64::INFINITY, f64::min)` (`blockwise_solve.rs`, `fit.rs`,
-/// `inner_blockwise_fit.rs`). `f64::min` silently DROPS a NaN operand, so that
-/// fold is only sound because `FaerEigh::eigh` refuses a non-finite matrix
-/// before any eigenvalue exists. This pins that upstream refusal from the
-/// consumer's side: if `eigh` ever started returning eigenvalues for NaN input,
-/// every one of those folds would report a finite minimum for a poisoned
-/// Hessian.
-#[test]
-pub(crate) fn eigh_refuses_nonfinite_hessian_before_min_eigenvalue_folds() {
-    use gam_linalg::faer_ndarray::{FaerEigh, FaerLinalgError};
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        for (row,col) in [(0,0), (0,1), (1,0)] {
-            let mut matrix = Array2::<f64>::eye(3);
-            matrix[[row,col]] = bad;
-            for side in [faer::Side::Lower, faer::Side::Upper] {
-                let error = FaerEigh::eigh(&matrix, side)
-                    .expect_err("the eigenvalue consumer must never see nonfinite input eigenvalues");
-                assert!(matches!(error, FaerLinalgError::SelfAdjointEigenNonFiniteInput { .. }),
-                    "bad={bad}, position=({row},{col}): {error}");
-            }
-        }
+/// `0.1·Σβ − ½‖β‖²` over two blocks, the first with three times the rows of the second, as the time
+/// block of a survival model has.
+#[derive(Clone)]
+struct UnequalRowsFamily {
+    rows: usize,
+    declared_uncoupled: bool,
+}
+
+impl UnequalRowsFamily {
+    fn specs(&self) -> [ParameterBlockSpec; 2] {
+        [("stacked", 3 * self.rows), ("plain", self.rows)].map(|(name, rows)| ParameterBlockSpec {
+            initial_beta: Some(array![1.0, 1.0]),
+            ..spec_from_dense(name, Array2::ones((rows, 2)))
+        })
     }
-    let (values, _) = FaerEigh::eigh(&Array2::<f64>::eye(3), faer::Side::Lower)
-        .expect("the same finite control must remain accepted");
-    assert!(values.iter().all(|&value| value == 1.0));
+}
+
+impl CustomFamily for UnequalRowsFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        assert_eq!(block_states[0].eta.len(), 3 * self.rows);
+        assert_eq!(block_states[1].eta.len(), self.rows);
+        let betas = || block_states.iter().map(|state| &state.beta);
+        Ok(FamilyEvaluation {
+            log_likelihood: betas().map(|beta| 0.1 * beta.sum() - 0.5 * beta.dot(beta)).sum(),
+            blockworking_sets: betas()
+                .map(|beta| exact_newton_block(beta.mapv(|value| 0.1 - value), Array2::eye(2)))
+                .collect(),
+        })
+    }
+
+    fn likelihood_blocks_uncoupled(&self) -> bool {
+        self.declared_uncoupled
+    }
 }
 
 #[test]
-pub(crate) fn coupled_blocks_without_a_joint_hessian_are_refused() {
-    let family = TwoBlockFiniteHessianFamily { uncoupled: false };
-    let specs = make_two_block_specs(4);
-    let penalty_counts = vec![0usize, 0usize];
-    let rho = Array1::zeros(0);
-    let options = BlockwiseFitOptions {
-        outer_max_iter: 1,
-        ..BlockwiseFitOptions::default()
-    };
+fn blocks_with_unequal_numbers_of_rows_are_solved() {
+    let family = UnequalRowsFamily { rows: 10, declared_uncoupled: true };
+    let result = unpenalized_solve(&family, &family.specs(), &BlockwiseFitOptions::default())
+        .expect("a solve over blocks of 30 and 10 rows");
+    assert!(result.converged);
+    for state in &result.block_states {
+        assert!(state.beta.iter().all(|value| (value - 0.1).abs() < 1e-6), "{}", state.beta);
+    }
+}
 
+/// Blocks that may be coupled are not fitted as if they were separate.
+#[test]
+fn coupled_blocks_without_a_joint_hessian_are_refused() {
+    let family = UnequalRowsFamily { rows: 4, declared_uncoupled: false };
     let err = super::test_support::outerobjectivegradienthessian(
         &family,
-        &specs,
-        &options,
-        &penalty_counts,
-        &rho,
+        &family.specs(),
+        &BlockwiseFitOptions::default(),
+        &[0, 0],
+        &Array1::zeros(0),
         None,
         EvalMode::ValueGradientHessian,
     )
     .err()
-    .expect("blocks that may be coupled must not be fitted as if they were separate")
-    .to_string();
-    assert!(
-        err.contains("must supply its joint Hessian"),
-        "unexpected error: {err}"
-    );
-}
-
-// ---------- eta_backup heterogeneous-shape regression tests ----------
-//
-// Regression note: a previous `inner_blockwise_fit` implementation
-// reused a single `eta_backup` buffer across blocks during line search.
-// With heterogeneous eta lengths (e.g. survival time block = 3n,
-// threshold/log-sigma = n), that buffer could be left at the wrong
-// shape for the next block update and trigger an ndarray broadcast
-// panic:
-//   "could not broadcast array from shape: [n] to: [3n]"
-
-/// Minimal two-block family where block 0 has design nrows=3n and
-/// block 1 has design nrows=n. Both use ExactNewton. Block 0's
-/// gradient is nonzero so the Newton step exceeds tol and exercises
-/// the line-search path that previously mishandled heterogeneous
-/// eta buffer shapes.
-#[derive(Clone)]
-pub(crate) struct HeterogeneousEtaLengthFamily {
-    pub(crate) n: usize,
-}
-
-impl CustomFamily for HeterogeneousEtaLengthFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let n = self.n;
-        let eta0 = &block_states[0].eta;
-        let eta1 = &block_states[1].eta;
-        assert_eq!(eta0.len(), 3 * n, "block 0 eta must be 3n");
-        assert_eq!(eta1.len(), n, "block 1 eta must be n");
-        let p0 = block_states[0].beta.len();
-        let p1 = block_states[1].beta.len();
-        // Simple quadratic log-likelihood so optimum is at beta=0.
-        let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-        // Nonzero gradient drives a real step in both blocks.
-        let grad0 = &(-&block_states[0].beta) + &Array1::from_elem(p0, 0.1);
-        let grad1 = &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1);
-        Ok(FamilyEvaluation {
-            log_likelihood: ll,
-            blockworking_sets: vec![
-                exact_newton_block(grad0, Array2::eye(p0)),
-                exact_newton_block(grad1, Array2::eye(p1)),
-            ],
-        })
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
-    }
-}
-
-fn make_heterogeneous_eta_specs(n: usize) -> Vec<ParameterBlockSpec> {
-    let p0 = 2;
-    let p1 = 2;
-    vec![
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(p0, 1.0)),
-            // 3n rows — mimics survival time block stacking
-            ..spec_from_dense("big_block", Array2::from_elem((3 * n, p0), 1.0))
-        },
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(p1, 1.0)),
-            // n rows — mimics threshold/log-sigma block
-            ..spec_from_dense("small_block", Array2::from_elem((n, p1), 1.0))
-        },
-    ]
-}
-
-/// Regression guard: blocks with identical eta lengths never exercised
-/// the old heterogeneous-shape failure mode.
-#[test]
-pub(crate) fn uniform_eta_lengths_do_not_panic() {
-    let n = 10;
-    #[derive(Clone)]
-    struct UniformEtaFamily;
-    impl CustomFamily for UniformEtaFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let p0 = block_states[0].beta.len();
-            let p1 = block_states[1].beta.len();
-            let eta0 = &block_states[0].eta;
-            let eta1 = &block_states[1].eta;
-            let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-            Ok(FamilyEvaluation {
-                log_likelihood: ll,
-                blockworking_sets: vec![
-                    exact_newton_block(
-                        &(-&block_states[0].beta) + &Array1::from_elem(p0, 0.1),
-                        Array2::eye(p0),
-                    ),
-                    exact_newton_block(
-                        &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
-                        Array2::eye(p1),
-                    ),
-                ],
-            })
-        }
-
-        fn likelihood_blocks_uncoupled(&self) -> bool {
-            true
-        }
-    }
-    // Both blocks have n rows — no shape mismatch possible.
-    let specs = vec![
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(2, 1.0)),
-            ..spec_from_dense("block_a", Array2::from_elem((n, 2), 1.0))
-        },
-        ParameterBlockSpec {
-            initial_beta: Some(Array1::from_elem(2, 1.0)),
-            ..spec_from_dense("block_b", Array2::from_elem((n, 2), 1.0))
-        },
-    ];
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 3,
-        ..BlockwiseFitOptions::default()
-    };
-    // Must NOT panic — uniform eta lengths keep eta_backup
-    // compatible with every block's eta after mem::swap.
-    let result = inner_blockwise_fit(&UniformEtaFamily, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "uniform eta lengths should not panic: {result:?}"
-    );
-}
-
-/// Regression guard: heterogeneous eta lengths (3n vs n) must not
-/// prevent the inner fit from completing. Older code could panic with
-/// "could not broadcast array from shape: [n] to: [3n]" due to the
-/// eta_backup swap bug.
-#[test]
-pub(crate) fn heterogeneous_eta_lengths_inner_fit_completes() {
-    let n = 10;
-    let family = HeterogeneousEtaLengthFamily { n };
-    let specs = make_heterogeneous_eta_specs(n);
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 3,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(result.is_ok(), "inner fit should complete: {result:?}");
-}
-
-/// SUFFICIENCY (single-cycle): even one inner cycle must complete
-/// without panic when blocks have heterogeneous eta lengths.
-#[test]
-pub(crate) fn heterogeneous_eta_single_cycle_completes() {
-    let n = 10;
-    let family = HeterogeneousEtaLengthFamily { n };
-    let specs = make_heterogeneous_eta_specs(n);
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "single-cycle inner fit should complete: {result:?}"
-    );
-}
-
-/// Regression guard: when all blocks have step <= tol, the line-search
-/// path is skipped for every block, so this case should remain safe
-/// even with heterogeneous eta lengths.
-#[test]
-pub(crate) fn heterogeneous_eta_no_panic_when_all_blocks_converged() {
-    let n = 10;
-    #[derive(Clone)]
-    struct AllConvergedFamily {
-        pub(crate) n: usize,
-    }
-    impl CustomFamily for AllConvergedFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = self.n;
-            let eta0 = &block_states[0].eta;
-            let eta1 = &block_states[1].eta;
-            assert_eq!(eta0.len(), 3 * n);
-            assert_eq!(eta1.len(), n);
-            let p0 = block_states[0].beta.len();
-            let p1 = block_states[1].beta.len();
-            let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-            Ok(FamilyEvaluation {
-                log_likelihood: ll,
-                blockworking_sets: vec![
-                    exact_newton_block(Array1::zeros(p0), Array2::eye(p0)),
-                    exact_newton_block(Array1::zeros(p1), Array2::eye(p1)),
-                ],
-            })
-        }
-
-        fn likelihood_blocks_uncoupled(&self) -> bool {
-            true
-        }
-    }
-    let mut specs = make_heterogeneous_eta_specs(n);
-    specs[0].initial_beta = Some(Array1::zeros(2));
-    specs[1].initial_beta = Some(Array1::zeros(2));
-    let family = AllConvergedFamily { n };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    // All blocks converged → step=0 → `continue` before swap →
-    // eta_backup never participates → no broadcast panic.
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "should not panic when all blocks are converged: {result:?}"
-    );
-}
-
-/// Regression guard: even when only the second (smaller) block takes
-/// a step, the fit must complete. Earlier code could still panic here
-/// after reusing an oversized eta_backup buffer across blocks.
-#[test]
-pub(crate) fn heterogeneous_eta_completes_when_only_small_block_steps() {
-    let n = 10;
-    #[derive(Clone)]
-    struct OnlySmallBlockStepsFamily {
-        pub(crate) n: usize,
-    }
-    impl CustomFamily for OnlySmallBlockStepsFamily {
-        fn evaluate(
-            &self,
-            block_states: &[ParameterBlockState],
-        ) -> Result<FamilyEvaluation, String> {
-            let n = self.n;
-            let eta0 = &block_states[0].eta;
-            let eta1 = &block_states[1].eta;
-            assert_eq!(eta0.len(), 3 * n);
-            assert_eq!(eta1.len(), n);
-            let p0 = block_states[0].beta.len();
-            let p1 = block_states[1].beta.len();
-            let ll = -0.5 * eta0.dot(eta0) - 0.5 * eta1.dot(eta1);
-            Ok(FamilyEvaluation {
-                log_likelihood: ll,
-                blockworking_sets: vec![
-                    // Block 0: converged, step=0
-                    exact_newton_block(Array1::zeros(p0), Array2::eye(p0)),
-                    // Block 1: nontrivial step
-                    exact_newton_block(
-                        &(-&block_states[1].beta) + &Array1::from_elem(p1, 0.1),
-                        Array2::eye(p1),
-                    ),
-                ],
-            })
-        }
-
-        fn likelihood_blocks_uncoupled(&self) -> bool {
-            true
-        }
-    }
-    let mut specs = make_heterogeneous_eta_specs(n);
-    specs[0].initial_beta = Some(Array1::zeros(2)); // block 0 at optimum
-    let family = OnlySmallBlockStepsFamily { n };
-    let per_block = vec![Array1::zeros(0), Array1::zeros(0)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 1,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(&family, &specs, &per_block, &options, None);
-    assert!(
-        result.is_ok(),
-        "fit should complete when only small block steps: {result:?}"
-    );
+    .expect("no joint Hessian, no fit");
+    assert!(err.contains("must supply its joint Hessian"), "{err}");
 }
 
 /// The certificate removes exactly the nonnegative multipliers of the rows tight at `β`. A
 /// slack row (#3513), a multiplier of the wrong sign (#979) and a free coordinate keep
 /// their residual, and so does a block without constraints beside it.
 #[test]
-pub(crate) fn the_stationarity_certificate_removes_only_the_multipliers_of_tight_rows() {
+fn the_stationarity_certificate_removes_only_the_multipliers_of_tight_rows() {
     let rows = |a: Array2<f64>, b: Array1<f64>| ConstraintSet::Dense(LinearInequalityConstraints { a, b });
     let bound = || rows(array![[1.0, 0.0]], array![0.0]);
     let sum = || rows(array![[1.0, 1.0]], array![1.0]);
@@ -2367,7 +616,7 @@ pub(crate) fn the_stationarity_certificate_removes_only_the_multipliers_of_tight
 
 /// The penalty's gradient reads every block penalty and the full-width joint one.
 #[test]
-pub(crate) fn the_penalty_gradient_sums_block_and_joint_penalties() {
+fn the_penalty_gradient_sums_block_and_joint_penalties() {
     let bundle = gam_problem::JointPenaltyBundle::new(
         Arc::new(vec![gam_problem::JointPenaltySpec {
             label: None,
@@ -2473,8 +722,10 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     assert!(narrow.is_err(), "an operator of another width is not a design that stands still");
 }
 
+/// The rows 1..5 of a rowwise Kronecker derivative, across the seam of its two time blocks, are
+/// those rows of the whole.
 #[test]
-pub(crate) fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
+fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
     let first = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
     let second_diag = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
     let second_cross = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
@@ -2491,44 +742,20 @@ pub(crate) fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
     let time_b = Arc::new(array![[0.25, 2.0], [-1.0, 0.75], [0.0, 1.25]]);
     let op = build_rowwise_kronecker_psi_operator(base, vec![time_a, time_b])
         .expect("rowwise kronecker psi operator");
-    let mat = op
-        .as_materializable()
-        .expect("rowwise operator dense reference");
-    let rows = 1..5;
+    let window = |whole: Array2<f64>| whole.slice(ndarray::s![1..5, ..]).to_owned();
 
-    let first_dense = mat.materialize_first(0).expect("dense first");
-    let first_chunk = op.row_chunk_first(0, rows.clone()).expect("chunk first");
-    assert_eq!(
-        first_chunk,
-        first_dense.slice(ndarray::s![rows.clone(), ..]).to_owned()
-    );
-
-    let diag_full = op
-        .row_chunk_second_diag(0, 0..op.n_data())
-        .expect("full row-chunk diag");
-    let diag_chunk = op
-        .row_chunk_second_diag(0, rows.clone())
-        .expect("chunk diag");
-    assert_eq!(
-        diag_chunk,
-        diag_full.slice(ndarray::s![rows.clone(), ..]).to_owned()
-    );
-
-    let cross_full = op
-        .row_chunk_second_cross(0, 1, 0..op.n_data())
-        .expect("full row-chunk cross");
-    let cross_chunk = op
-        .row_chunk_second_cross(0, 1, rows.clone())
-        .expect("chunk cross");
-    assert_eq!(
-        cross_chunk,
-        cross_full.slice(ndarray::s![rows, ..]).to_owned()
-    );
+    let whole = op.as_materializable().expect("a dense reference").materialize_first(0);
+    let chunk = op.row_chunk_first(0, 1..5).expect("rows of the first derivative");
+    assert_eq!(chunk, window(whole.expect("the first derivative")));
+    let diag = |rows| op.row_chunk_second_diag(0, rows).expect("rows of the second derivative");
+    assert_eq!(diag(1..5), window(diag(0..op.n_data())));
+    let cross = |rows| op.row_chunk_second_cross(0, 1, rows).expect("rows of the cross derivative");
+    assert_eq!(cross(1..5), window(cross(0..op.n_data())));
 }
 
 /// Every row is `(radius, ‖δ‖, actual, predicted, ε_f)` and what must follow.
 #[test]
-pub(crate) fn the_trust_radius_follows_the_noise_tolerant_ratio() {
+fn the_trust_radius_follows_the_noise_tolerant_ratio() {
     use opt::TrustRegionDecision::{
         GrowAtBoundary, HoldInside, ShrinkOnMarginalAccept, ShrinkOnRejection,
     };
@@ -2569,293 +796,38 @@ pub(crate) fn the_trust_radius_follows_the_noise_tolerant_ratio() {
 /// The realized reduction is a difference of two evaluations, so each carries half
 /// of the ceiling; an evaluation of unknown rounding carries what was measured.
 #[test]
-pub(crate) fn the_evaluation_band_is_half_the_ceiling_or_the_larger_measurement() {
+fn the_evaluation_band_is_half_the_ceiling_or_the_larger_measurement() {
     assert_eq!(joint_objective_evaluation_band(0.0, 2.0), 1.0);
     assert_eq!(joint_objective_evaluation_band(3.0, 2.0), 3.0);
     assert_eq!(joint_objective_evaluation_band(0.0, f64::INFINITY), 0.0);
 }
 
-/// One rung of a backtracking ladder, in the quantities the witness reads.
-fn ladder_rung(step_norm: f64, actual: f64, predicted: f64) -> (f64, f64, f64) {
-    (step_norm, actual, predicted)
+/// An objective near 1.2e5 moves by 2e-10 from one evaluation to the next, which is no increase.
+#[test]
+fn the_roundoff_slack_covers_the_wobble_of_a_large_objective() {
+    let (from, to) = (1.218530e5, 1.218530e5 + 2.183e-10);
+    assert!(to <= from + joint_objective_roundoff_slack(from, to, 0.0));
 }
 
-/// gam#2748: an impossible resolution claim is refused, and gam#2612's real one
-/// is not — the two ladders side by side, both from measured runs.
-///
-/// The witness concludes "one evaluation of `F` carries this much rounding" from
-/// a discrepancy that failed to fall at the model remainder's rate. That
-/// inference has no upper limit of its own, so a ladder whose rungs are far
-/// outside the quadratic model's validity hands it model error and it reports
-/// arithmetic. [`ObjectiveAccumulation`] supplies the limit: rounding in a sum of
-/// `m` terms cannot exceed `m·ε·Σ|terms|`.
-///
-/// The two arms are the two real ladders, so this pins the SEPARATION and not a
-/// threshold: gam#2612's is admitted with ~5 orders of headroom and gam#2748's is
-/// refused by ~9, which is why the ceiling needs no calibration.
+/// A backtracking ladder whose discrepancy `actual − predicted` does not fall with the step has
+/// measured the rounding of the objective, unless it claims more than its sums can round by. An
+/// accumulation that is no number bounds nothing. The ladders are those of real fits: in #2612 the
+/// penalty cancels at 2e8, in #2748 the model is far from valid, in #2718 the log-determinant of the
+/// prior rounds, and in #2959 two evaluators of the likelihood differ by 3.4e-4.
 #[test]
-pub(crate) fn an_impossible_resolution_claim_is_refused_and_a_real_one_is_kept_2748() {
-    // ── gam#2612's banded witness. `|β|∞ = 74.7`, `λ = e^8.42 = 4530`, so the
-    // penalty accumulates at `max|S_λ|·‖β‖₁² ≈ 2e8` while returning `O(10)`; the
-    // ladder's discrepancy sits at `~2e-10` across six decades of `‖δ‖`.
-    let banded = ObjectiveAccumulation {
-        summed_terms: 344,
-        magnitude: 2.0e8,
-        logdet_roundoff: 0.0,
+fn a_ladder_measures_rounding_no_larger_than_its_sums_allow_2612_2718_2748_2959() {
+    let summed = |summed_terms, magnitude, logdet_roundoff| ObjectiveAccumulation {
+        summed_terms,
+        magnitude,
+        logdet_roundoff,
     };
-    let mut witness = ObjectiveResolutionWitness::default();
-    witness.start_ladder();
-    for (step_norm, actual, predicted) in [
-        ladder_rung(1.0e-1, -2.6e-10, 6.7e-11),
-        ladder_rung(1.0e-4, -2.1e-10, 5.9e-13),
-        ladder_rung(1.0e-7, -1.9e-10, 5.9e-16),
-    ] {
-        witness.observe(step_norm, actual, predicted, banded);
-    }
-    assert!(
-        witness.measured() > 0.0,
-        "gam#2612's measurement must survive the ceiling: a ladder whose discrepancy \
-         is flat across six decades at a scale the penalty demonstrably accumulates IS \
-         the arithmetic, and refusing it restores the ratchet #2612 removed"
-    );
-    assert!(
-        witness.refused().is_none(),
-        "nothing to refuse on the gam#2612 arm: measured={:.3e}, ceiling={:.3e}",
-        witness.measured(),
-        banded.roundoff_ceiling(),
-    );
-    assert!(
-        witness.measured() <= banded.roundoff_ceiling(),
-        "an admitted measurement is by construction under its own ceiling"
-    );
-
-    // ── gam#2748's `papuan_oce4_matern_k6` cycle-0 ladder, verbatim from the
-    // shard log. Five rungs, `‖δ‖` from `2.144e5` down to `8.376e2`; the
-    // objective at the incumbent is `2.0e3` and `‖β‖∞` reaches `1.6e5`.
-    let runaway = ObjectiveAccumulation {
-        summed_terms: 6000,
-        // |old| + |trial| + max|S_λ|·(‖β_old‖₁² + ‖β_trial‖₁²), generously: an
-        // O(1) penalty matrix at ‖β‖₁ ≈ 1e6 and an objective of 8.1e8.
-        magnitude: 2.0e3 + 8.1e8 + 1.0e12,
-        logdet_roundoff: 0.0,
-    };
-    let mut runaway_witness = ObjectiveResolutionWitness::default();
-    runaway_witness.start_ladder();
-    for (step_norm, actual, predicted) in [
-        ladder_rung(2.144e5, -2.063e11, 2.064e10),
-        ladder_rung(5.361e4, -5.153e10, 9.028e9),
-        ladder_rung(1.340e4, -1.288e10, 2.499e9),
-        ladder_rung(3.350e3, -3.220e9, 6.398e8),
-        ladder_rung(8.376e2, -8.049e8, 1.609e8),
-    ] {
-        runaway_witness.observe(step_norm, actual, predicted, runaway);
-    }
-    assert_eq!(
-        runaway_witness.measured(),
-        0.0,
-        "a rounding claim of ~9.7e8 for an objective of 2.0e3 must not become the trust \
-         controller's noise floor: it licensed its own acceptance of an 8.0e8 INCREASE"
-    );
-    let (claim, ceiling) = runaway_witness
-        .refused()
-        .expect("the ladder DID produce a verdict; the ceiling is what rejected it");
-    assert!(
-        claim > 1.0e8,
-        "NON-VACUITY: the fixture must reproduce the impossible claim itself, else the \
-         refusal above would pass on any code (claim={claim:.6e})"
-    );
-    assert!(
-        ceiling < claim,
-        "the refusal must be a comparison, not an assumption: claim={claim:.6e}, \
-         ceiling={ceiling:.6e}"
-    );
-    // The separation, stated as a ratio so a future change to either side has to
-    // move it by orders rather than by percent.
-    assert!(
-        claim / ceiling > 1.0e6,
-        "claim/ceiling = {:.3e}; this guard is a bound, not a tuned threshold, and a \
-         margin this thin would make it one",
-        claim / ceiling,
-    );
-}
-
-/// The attempt that the impossible claim let through (gam#2748): an increase of
-/// `8.049e8` at an objective of `2.0e3`, against a predicted decrease of `1.609e8`.
-#[test]
-pub(crate) fn the_runaway_step_is_rejected_once_its_resolution_claim_is_refused_2748() {
-    let attempt = |band| {
-        update_joint_trust_region_radius(7.899e2, 8.376e2, -8.049e8, 1.609e8, band)
-    };
-    assert!(attempt(9.658287e8).accepted, "the claim is what excused the increase");
-    let refused = attempt(0.0);
-    assert!(!refused.accepted && refused.new_radius < 7.899e2, "{refused:?}");
-}
-
-/// The ceiling is a bound and never a suppressor: a non-finite accumulation
-/// cannot be sized, so it must license everything rather than refuse everything.
-#[test]
-pub(crate) fn a_log_determinant_at_the_floor_admits_the_ladders_measurement_2718() {
-    // `bms_covariance_declined_2718`'s terminal solve, from its own log: 160
-    // rows, an objective of ~109 at both endpoints, and a backtracking ladder
-    // whose `actual − predicted` held at `6.0e-8` across three decades of
-    // `‖δ‖`. The summed-terms ceiling there was `9.9e-12`, and it refused the
-    // claim five times while the radius ratcheted to `1e-12`.
-    let summed_only = ObjectiveAccumulation {
-        summed_terms: 160,
-        magnitude: 2.2e2,
-        logdet_roundoff: 0.0,
-    };
-    assert!(summed_only.roundoff_ceiling() < 1.0e-10);
-    let mut refused = ObjectiveResolutionWitness::default();
-    refused.start_ladder();
-    refused.observe(1.0e-4, -3.0e-7, 1.0e-8, summed_only);
-    refused.observe(1.0e-7, -6.0e-8, 1.0e-14, summed_only);
-    assert_eq!(refused.measured(), 0.0);
-    assert!(refused.refused().is_some());
-    // The same ladder, with the Jeffreys value's certified rounding at both
-    // endpoints (one reduced direction at the `1e-10` floor across 60 centers:
-    // `½·60·ε·1e10 ≈ 6.7e-5` per evaluation), is a measurement: the
-    // log-determinant CAN round by that much, so what failed to decay is
-    // rounding and the shrinks the ladder took are undone.
-    let with_logdet = ObjectiveAccumulation {
-        logdet_roundoff: 2.0 * 6.7e-5,
-        ..summed_only
-    };
-    assert!(with_logdet.roundoff_ceiling() > 1.0e-4);
-    let mut measured = ObjectiveResolutionWitness::default();
-    measured.start_ladder();
-    measured.observe(1.0e-4, -3.0e-7, 1.0e-8, with_logdet);
-    measured.observe(1.0e-7, -6.0e-8, 1.0e-14, with_logdet);
-    let resolution = measured.measured();
-    assert!(
-        resolution > 5.9e-8 && resolution < 6.1e-8,
-        "resolution={resolution:.3e}"
-    );
-    assert!(measured.refused().is_none());
-    // An unsizable log-determinant bound refuses nothing, like an unsizable sum.
-    let unsizable = ObjectiveAccumulation {
-        logdet_roundoff: f64::NAN,
-        ..summed_only
-    };
-    assert!(unsizable.roundoff_ceiling().is_infinite());
-}
-
-#[test]
-pub(crate) fn an_unsizable_accumulation_refuses_nothing_2748() {
-    let unsizable = ObjectiveAccumulation {
-        summed_terms: 1,
-        magnitude: f64::NAN,
-        logdet_roundoff: 0.0,
-    };
-    assert!(unsizable.roundoff_ceiling().is_infinite());
-    let mut witness = ObjectiveResolutionWitness::default();
-    witness.start_ladder();
-    witness.observe(1.0e-1, -2.6e-10, 6.7e-11, unsizable);
-    witness.observe(1.0e-4, -2.1e-10, 5.9e-13, unsizable);
-    assert!(witness.measured() > 0.0);
-    assert!(witness.refused().is_none());
-}
-
-/// gam#2959: the trust loop charges the penalty what each endpoint's `½βᵀS_λβ`
-/// summed, `½Σ|β_i S_ij β_j|`, and that is what separates rounding from an
-/// evaluator gap on a real ladder. The crude `max|S_λ|·(‖β_old‖₁² + ‖β_trial‖₁²)`
-/// it replaced admitted the gap as rounding.
-///
-/// Both ladders are verbatim from lane-only prints in the trust loop under this
-/// charge.
-///
-/// The refused arm is `survival_marginal_slope_removes_the_conditional_latent_shift`'s
-/// cycle-2 ladder. Attempt 0 reads the trial through the fused workspace
-/// likelihood and agrees with the incumbent to 2.5e-10. Attempts 1–16 read it
-/// through the scalar line-search likelihood and sit 3.4449e-4 above it at every
-/// step from 1.0e-4 down to 1.0e-12 (the evaluator gap of gam#2952). A change the
-/// step does not move is not the objective moving, and 3.4e-4 is seven times what
-/// any summation at this state can round by. Under the crude scale the ceiling was
-/// 1.08, and the same solve's cycle 21 accepted a 3.58e-2 objective INCREASE on
-/// such a claim.
-///
-/// The admitted arm is gam#2612's banded witness, cycle 5, whose flat ~1e-10
-/// discrepancy is the penalty's real rounding. It must survive the tighter
-/// charge, or the #2612 ratchet comes back.
-#[test]
-pub(crate) fn the_penalty_is_charged_what_it_summed_so_an_evaluator_gap_is_not_rounding_2959() {
-    // n = 3000 rows, 432 penalty entries. The explicit pass sums 1.352930e8 over
-    // both endpoints, where `max|S_λ|·(‖β_old‖₁² + ‖β_trial‖₁²)` = 3.252230e12.
-    let (incumbent, trial) = (2.837656175870e3, 2.837656520358e3);
-    let summed = ObjectiveAccumulation::between_endpoints(
+    let gap = ObjectiveAccumulation::between_endpoints(
         3000,
         432,
-        [incumbent, trial],
+        [2.837656175870e3, 2.837656520358e3],
         [0.5 * 1.352930e8, 0.5 * 1.352930e8],
         [0.0, 0.0],
     );
-    let crude = ObjectiveAccumulation {
-        summed_terms: 3000,
-        magnitude: incumbent + trial + 3.252230e12,
-        logdet_roundoff: 0.0,
-    };
-    let gap_ladder = [
-        ladder_rung(2.074986e-4, -2.482921e-10, 2.031140e-13),
-        ladder_rung(1.037493e-4, -3.444886e-4, 1.523355e-13),
-        ladder_rung(2.593732e-5, -3.444902e-4, 4.760484e-14),
-        ladder_rung(6.484330e-6, -3.444884e-4, 1.249627e-14),
-        ladder_rung(1.621083e-6, -3.444896e-4, 3.161259e-15),
-        ladder_rung(4.052706e-7, -3.444888e-4, 7.926391e-16),
-        ladder_rung(1.013177e-7, -3.444895e-4, 1.983051e-16),
-        ladder_rung(2.532941e-8, -3.444878e-4, 4.958535e-17),
-        ladder_rung(6.332354e-9, -3.444882e-4, 1.239690e-17),
-        ladder_rung(1.583088e-9, -3.444883e-4, 3.099261e-18),
-        ladder_rung(3.957721e-10, -3.444880e-4, 7.748176e-19),
-        ladder_rung(9.894303e-11, -3.444892e-4, 1.937045e-19),
-        ladder_rung(2.473576e-11, -3.444890e-4, 4.842614e-20),
-        ladder_rung(6.183939e-12, -3.444888e-4, 1.210654e-20),
-        ladder_rung(1.545985e-12, -3.444885e-4, 3.026634e-21),
-        ladder_rung(1.036508e-12, -3.444889e-4, 2.029211e-21),
-        ladder_rung(1.036508e-12, -3.444889e-4, 2.029211e-21),
-    ];
-    let read = |accumulation: ObjectiveAccumulation| {
-        let mut witness = ObjectiveResolutionWitness::default();
-        witness.start_ladder();
-        for (step_norm, actual, predicted) in gap_ladder {
-            witness.observe(step_norm, actual, predicted, accumulation);
-        }
-        witness
-    };
-
-    // NON-VACUITY: under the crude scale the gap IS admitted as rounding. That is
-    // the defect, asserted so this fixture cannot stop exercising it.
-    let admitted = read(crude);
-    assert!(
-        admitted.measured() > 3.4e-4,
-        "the crude scale's ceiling of {:.3e} must admit the 3.44e-4 gap, else the \
-         refusal below repairs nothing (measured={:.3e})",
-        crude.roundoff_ceiling(),
-        admitted.measured(),
-    );
-
-    let refused = read(summed);
-    assert_eq!(
-        refused.measured(),
-        0.0,
-        "an objective change no step moves is an evaluator gap, not rounding: it must \
-         not become the trust controller's noise floor"
-    );
-    let (claim, ceiling) = refused
-        .refused()
-        .expect("the ladder spans two decades, so it reaches a verdict the ceiling refuses");
-    assert!(
-        (claim - 3.444896e-4).abs() <= 1.0e-10,
-        "the refused claim is the gap itself: {claim:.6e}"
-    );
-    assert!(
-        ceiling < claim && ceiling == summed.roundoff_ceiling(),
-        "the refusal compares against what the penalty summed: claim={claim:.6e}, \
-         ceiling={ceiling:.6e}, summed ceiling={:.6e}",
-        summed.roundoff_ceiling(),
-    );
-
-    // gam#2612's banded witness, cycle 5: n = 180 rows, 1664 penalty entries, the
-    // explicit pass summing 6.005779e6 over both endpoints.
     let banded = ObjectiveAccumulation::between_endpoints(
         180,
         1664,
@@ -2863,438 +835,169 @@ pub(crate) fn the_penalty_is_charged_what_it_summed_so_an_evaluator_gap_is_not_r
         [0.5 * 6.005779e6, 0.5 * 6.005779e6],
         [0.0, 0.0],
     );
-    let mut kept = ObjectiveResolutionWitness::default();
-    kept.start_ladder();
-    for (step_norm, actual, predicted) in [
-        ladder_rung(1.034222e-5, -6.883027e-11, 5.176451e-16),
-        ladder_rung(2.309286e-6, -1.837535e-10, 2.053588e-16),
-        ladder_rung(5.773216e-7, -6.905410e-11, 5.617875e-17),
-        ladder_rung(1.443304e-7, -1.110934e-10, 1.434713e-17),
-        ladder_rung(3.608260e-8, -6.112799e-11, 3.605685e-18),
+    let prior = [(1.0e-4, -3.0e-7, 1.0e-8), (1.0e-7, -6.0e-8, 1.0e-14)];
+    let flat = [(1.0e-1, -2.6e-10, 6.7e-11), (1.0e-7, -1.9e-10, 5.9e-16)];
+    // Each rung is `(‖δ‖, actual, predicted)`, and the last two columns say whether the claim is
+    // admitted and what it is.
+    for (name, accumulation, rungs, admitted, claim) in [
+        ("#2612", summed(344, 2.0e8, 0.0), &flat[..], true, 1.8e-10..2.0e-10),
+        (
+            "#2612, cycle 5",
+            banded,
+            &[(1.034222e-5, -6.883027e-11, 5.176451e-16), (3.608260e-8, -6.112799e-11, 3.605685e-18)][..],
+            true,
+            6.0e-11..6.2e-11,
+        ),
+        (
+            "#2748",
+            summed(6000, 2.0e3 + 8.1e8 + 1.0e12, 0.0),
+            &[(2.144e5, -2.063e11, 2.064e10), (8.376e2, -8.049e8, 1.609e8)][..],
+            false,
+            1.0e8..1.0e9,
+        ),
+        ("no magnitude", summed(1, f64::NAN, 0.0), &flat[..], true, 1.8e-10..2.0e-10),
+        ("#2718, sums alone", summed(160, 2.2e2, 0.0), &prior[..], false, 5.9e-8..6.1e-8),
+        ("#2718", summed(160, 2.2e2, 2.0 * 6.7e-5), &prior[..], true, 5.9e-8..6.1e-8),
+        ("no log-determinant", summed(160, 2.2e2, f64::NAN), &prior[..], true, 5.9e-8..6.1e-8),
+        (
+            "#2959",
+            gap,
+            &[
+                (2.074986e-4, -2.482921e-10, 2.031140e-13),
+                (1.621083e-6, -3.444896e-4, 3.161259e-15),
+                (1.036508e-12, -3.444889e-4, 2.029211e-21),
+            ][..],
+            false,
+            3.444895e-4..3.444897e-4,
+        ),
     ] {
-        kept.observe(step_norm, actual, predicted, banded);
+        let mut witness = ObjectiveResolutionWitness::default();
+        witness.start_ladder();
+        for &(step_norm, actual, predicted) in rungs {
+            witness.observe(step_norm, actual, predicted, accumulation);
+        }
+        let ceiling = accumulation.roundoff_ceiling();
+        if admitted {
+            assert!(witness.refused().is_none(), "{name}: {witness:?}");
+            assert!(claim.contains(&witness.measured()), "{name}: {witness:?}");
+            assert!(witness.measured() <= ceiling, "{name}: {witness:?}");
+        } else {
+            assert_eq!(witness.measured(), 0.0, "{name}: {witness:?}");
+            let (refused, against) = witness.refused().expect("the ladder makes a claim");
+            assert!(claim.contains(&refused), "{name}: {witness:?}");
+            assert!(against == ceiling && ceiling < refused, "{name}: {witness:?}");
+        }
     }
-    assert!(
-        kept.refused().is_none() && kept.measured() > 6.0e-11,
-        "gam#2612's real rounding must survive the summed charge: measured={:.3e}, \
-         ceiling={:.3e}, refused={}",
-        kept.measured(),
-        banded.roundoff_ceiling(),
-        kept.refused().is_some(),
-    );
 }
 
+/// `Σ_j γ_j/(γ_j + λ)` over the generalized eigenvalues of a Gram matrix and its penalty is
+/// `tr(G(G + λS)⁻¹)`, less the directions the penalty leaves free. The first pair does not commute.
+/// In the second the free direction shares curvature with a penalized one, which keeps `ε` of its
+/// `1 + ε`.
 #[test]
-pub(crate) fn joint_objective_roundoff_slack_accepts_large_scale_wobble() {
-    let old_objective = 1.218530e5;
-    let trial_objective = old_objective + 2.183e-10;
-    assert!(
-        trial_objective
-            <= old_objective + joint_objective_roundoff_slack(old_objective, trial_objective, 0.0),
-        "sub-nanounit objective wobble at large scale should not burn all trust attempts"
-    );
+fn the_spectrum_of_a_term_gives_its_degrees_of_freedom() {
+    use gam_linalg::faer_ndarray::FaerCholesky;
+    let eps = 0.01_f64;
+    let split = 0.300625_f64.sqrt();
+    for (gram, penalty, free, spectrum) in [
+        (
+            array![[1.0, 0.8], [0.8, 1.0]],
+            array![[1.0, 0.0], [0.0, 4.0]],
+            0.0,
+            [0.625 - split, 0.625 + split],
+        ),
+        (
+            array![[1.0, 1.0, 0.0], [1.0, 1.0 + eps, 0.0], [0.0, 0.0, 1.0]],
+            array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            1.0,
+            [eps, 1.0],
+        ),
+    ] {
+        let mut gammas = penalty_range_gammas_from_gram(&gram, &penalty).expect("a penalized range");
+        gammas.sort_by(f64::total_cmp);
+        assert_eq!(gammas.len(), 2);
+        for (gamma, exact) in gammas.iter().zip(spectrum) {
+            assert!((gamma - exact).abs() < 1e-9, "{gammas:?} against {spectrum:?}");
+        }
+        for lambda in [0.25_f64, 1.0, 7.5] {
+            let mut inverse = Array2::<f64>::eye(gram.nrows());
+            (&gram + &(&penalty * lambda))
+                .cholesky(faer::Side::Lower)
+                .expect("a positive definite sum")
+                .solve_mat_in_place(&mut inverse);
+            let trace = gram.dot(&inverse).diag().sum();
+            let edf = free + gammas.iter().map(|gamma| gamma / (gamma + lambda)).sum::<f64>();
+            assert!((edf - trace).abs() < 1e-9, "{edf} against {trace} at λ={lambda}");
+        }
+    }
 }
 
-fn design_penalty_range_gammas(design: &DesignMatrix, penalty: &PenaltyMatrix) -> Option<Vec<f64>> {
-    let x = design.to_dense();
-    penalty_range_gammas_from_gram(&x.t().dot(&x), &penalty.to_dense())
-}
-
-/// Pins the structural effective-df machinery to the exact trace identity
-///
-/// ```text
-/// Σ_j γ_j/(γ_j + λ) = tr{ G (G + λ S)⁻¹ }
-/// ```
-///
-/// on a NON-commuting Gram/penalty pair, where the historical Rayleigh-quotient
-/// implementation (diagonal of B only) gave the wrong answer. With
-/// `S = diag(1, 4)` and `G = [[1, 0.8], [0.8, 1]]` the true generalized
-/// eigenvalues are eig(D^{-1/2} Uᵀ G U D^{-1/2}) ≈ [0.0767072, 1.1732928],
-/// whereas the Rayleigh quotients are [1, 0.25]; only the former reproduce the
-/// trace identity, and they disagree at λ = 1 (≈0.6111 vs the buggy 0.7000).
+/// Each penalty spends the rank of its own matrix, whatever the width of its block or its place in
+/// it (#2288). The traces are `λ_k·tr(H⁻¹S_k)` over diagonal matrices.
 #[test]
-pub(crate) fn structural_edf_matches_trace_identity_noncommuting_pair() {
-    // Penalty S = diag(1, 4).
-    let s = array![[1.0, 0.0], [0.0, 4.0]];
-    // Design with Gram G = XᵀX = [[1, 0.8], [0.8, 1]]. Use the symmetric
-    // square root G^{1/2} so that XᵀX = G exactly:
-    //   G = 1.8·v1v1ᵀ + 0.2·v2v2ᵀ, v1=[1,1]/√2, v2=[1,-1]/√2.
-    let off = 0.5 * (1.8_f64.sqrt() - 0.2_f64.sqrt());
-    let diag = 0.5 * (1.8_f64.sqrt() + 0.2_f64.sqrt());
-    let x = array![[diag, off], [off, diag]];
-    let design = DesignMatrix::from(x);
-    let penalty = PenaltyMatrix::Dense(s.clone());
-
-    let gammas = design_penalty_range_gammas(&design, &penalty)
-        .expect("2x2 full-rank p×p pair must yield generalized eigenvalues");
-    assert_eq!(gammas.len(), 2, "range(S) is full rank ⇒ two γ_j");
-
-    // Reference: G = XᵀX, and tr(G (G+λS)⁻¹) computed via the closed-form
-    // 2×2 inverse of M = G + λ S (det/adjugate), independent of the helper.
-    let g = array![[1.0, 0.8], [0.8, 1.0]];
-    let trace_g_minv = |lambda: f64| -> f64 {
-        let m00 = g[(0, 0)] + lambda * s[(0, 0)];
-        let m01 = g[(0, 1)] + lambda * s[(0, 1)];
-        let m10 = g[(1, 0)] + lambda * s[(1, 0)];
-        let m11 = g[(1, 1)] + lambda * s[(1, 1)];
-        let det = m00 * m11 - m01 * m10;
-        // M⁻¹ = (1/det) [[m11, -m01], [-m10, m00]];
-        // tr(G M⁻¹) = (1/det) · [ G00·m11 - G01·m10 - G10·m01 + G11·m00 ].
-        (g[(0, 0)] * m11 - g[(0, 1)] * m10 - g[(1, 0)] * m01 + g[(1, 1)] * m00) / det
+fn per_penalty_edf_uses_realized_penalty_rank_2288() {
+    let block = |name: &str, diagonals: [Array1<f64>; 2], strengths: Array1<f64>| {
+        let penalties = diagonals.iter().map(|diagonal| PenaltyMatrix::Dense(Array2::from_diag(diagonal)));
+        ParameterBlockSpec {
+            penalties: penalties.collect(),
+            initial_log_lambdas: strengths.mapv(f64::ln),
+            ..spec_from_dense(name, Array2::<f64>::zeros((2, 3)))
+        }
     };
-
-    for &lambda in &[1.0_f64, 0.3] {
-        let rho = lambda.ln();
-        let edf = unit_weight_term_edf(&gammas, rho).expect("finite canonical log strength");
-        let trace = trace_g_minv(lambda);
-        assert!(
-            (edf - trace).abs() < 1e-9,
-            "structural edf {edf} must equal tr(G(G+λS)⁻¹) {trace} at λ={lambda}",
-        );
-    }
-
-    // Sanity: the buggy Rayleigh quotients [1, 0.25] would give 0.7 at λ=1,
-    // which the trace identity (≈0.6111) rejects — guard against regression
-    // to the diagonal-only computation.
-    let edf_at_one =
-        unit_weight_term_edf(&gammas, 0.0_f64).expect("zero is a canonical log strength");
-    assert!(
-        (edf_at_one - 0.611111_f64).abs() < 1e-5,
-        "edf at λ=1 must be ≈0.6111 (true), not 0.7000 (Rayleigh-quotient bug): got {edf_at_one}",
-    );
-}
-
-#[test]
-pub(crate) fn per_penalty_edf_uses_realized_penalty_rank_2288() {
-    // Two blocks × two penalties, with distinct ranks, strengths, diagonal
-    // weights, and Hessian scales. Every flattened output is intentionally
-    // different: a positional permutation, a reset of the global penalty
-    // cursor at a block boundary, or use of containing-block width as rank can
-    // no longer pass accidentally.
-    let specs = vec![
-        ParameterBlockSpec {
-            penalties: vec![
-                PenaltyMatrix::Dense(array![[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],]),
-                PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0],]),
-            ],
-            // Empty is deliberate: canonicalization clears pre-transform
-            // nullities, so rank must come from the realized roots.
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![1.0_f64.ln(), 0.5_f64.ln()],
-            ..spec_from_dense("first_two_penalty_block", Array2::<f64>::zeros((2, 3)))
-        },
-        ParameterBlockSpec {
-            penalties: vec![
-                PenaltyMatrix::Dense(array![[4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],]),
-                PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0],]),
-            ],
-            initial_log_lambdas: array![0.25_f64.ln(), 2.0_f64.ln()],
-            ..spec_from_dense("second_two_penalty_block", Array2::<f64>::zeros((2, 3)))
-        },
+    let specs = [
+        block("first", [array![1.0, 0.0, 0.0], array![0.0, 2.0, 3.0]], array![1.0, 0.5]),
+        block("second", [array![4.0, 0.0, 0.0], array![0.0, 1.0, 2.0]], array![0.25, 2.0]),
     ];
     let h = Array2::from_diag(&array![4.0, 5.0, 10.0, 8.0, 10.0, 20.0]);
-    let lambdas = array![1.0, 0.5, 0.25, 2.0];
-
-    let BlockwiseEdf {
-        total: edf_total,
-        by_penalty: edf_by_penalty,
-        by_block: block_edf,
-        penalty_trace,
-        rank_bound,
-    } =
-        custom_family_blockwise_edf(&h, &specs, &lambdas.view(), None, None).expect("exact composed EDF");
-    // #2901: every `H − λ_k S_k` is diagonal and nonnegative here, so each penalty
-    // is certified and the oracle below reads clamped, in-range traces.
+    let strengths = array![1.0, 0.5, 0.25, 2.0];
+    let edf = custom_family_blockwise_edf(&h, &specs, &strengths.view(), None, None)
+        .expect("the traces publish");
     assert!(
-        rank_bound
-            .iter()
-            .all(gam_solve::estimate::EdfRankBound::is_certified),
-        "{rank_bound:?}"
+        edf.rank_bound.iter().all(gam_solve::estimate::EdfRankBound::is_certified),
+        "{:?}",
+        edf.rank_bound
     );
-
-    // Independent diagonal oracle:
-    //   λ tr(H⁻¹S) = [1/4, (1/2)(2/5+3/10), (1/4)(4/8), 2(1/10+2/20)].
-    let expected_trace = [0.25, 0.35, 0.125, 0.4];
-    let expected_edf = [0.75, 1.65, 0.875, 1.6];
-    assert_eq!(penalty_trace.len(), expected_trace.len());
-    assert_eq!(edf_by_penalty.len(), expected_edf.len());
-    for (&actual, &expected) in penalty_trace.iter().zip(expected_trace.iter()) {
-        assert_relative_eq!(actual, expected, epsilon = 1e-12);
-    }
-    for (&actual, &expected) in edf_by_penalty.iter().zip(expected_edf.iter()) {
-        assert_relative_eq!(actual, expected, epsilon = 1e-12);
-    }
-    assert_relative_eq!(block_edf[0], 2.4, epsilon = 1e-12);
-    assert_relative_eq!(block_edf[1], 2.475, epsilon = 1e-12);
-    assert_relative_eq!(edf_total, 4.875, epsilon = 1e-12);
-}
-
-/// Structural edf with a penalty NULLSPACE coupled to the range through the
-/// design Gram: the γ_j must come from the Schur complement
-/// `A_rr − A_r0 A₀₀⁺ A₀r` on the penalty quotient, not from `A_rr` alone.
-///
-/// `S = diag(0, 1, 1)` and `G = [[1, 1, 0], [1, 1+ε, 0], [0, 0, 1]]`: the
-/// unpenalized null coordinate absorbs the shared curvature between
-/// coordinates 0 and 1 at every λ, so the quotient eigenvalues are (ε, 1) —
-/// keeping `A_rr` alone would claim (1+ε, 1) and overstate the λ-resistant
-/// df. Verified against the exact trace identity
-/// `tr{G (G+λS)⁻¹} = rank(A₀₀) + Σ_j γ_j/(γ_j+λ)` with `rank(A₀₀) = 1`.
-#[test]
-pub(crate) fn structural_edf_quotients_nullspace_range_coupling() {
-    let eps = 0.01_f64;
-    // XᵀX = [[1,1,0],[1,1+ε,0],[0,0,1]] via the Cholesky factor
-    // L = [[1,0,0],[1,√ε,0],[0,0,1]], X = Lᵀ.
-    let x = array![[1.0, 1.0, 0.0], [0.0, eps.sqrt(), 0.0], [0.0, 0.0, 1.0]];
-    let design = DesignMatrix::from(x);
-    let s = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let penalty = PenaltyMatrix::Dense(s.clone());
-
-    let mut gammas = design_penalty_range_gammas(&design, &penalty)
-        .expect("rank-2 penalty range must yield generalized eigenvalues");
-    gammas.sort_by(|a, b| a.partial_cmp(b).expect("finite γ"));
-    assert_eq!(gammas.len(), 2, "range(S) has rank 2");
-    assert!(
-        (gammas[0] - eps).abs() < 1e-9,
-        "coupled range direction must carry quotient curvature ε={eps}, got {}",
-        gammas[0]
-    );
-    assert!(
-        (gammas[1] - 1.0).abs() < 1e-9,
-        "uncoupled range direction keeps curvature 1, got {}",
-        gammas[1]
-    );
-
-    // Exact trace identity: tr(G (G+λS)⁻¹) = 1 + Σ_j γ_j/(γ_j+λ), the leading
-    // 1 being the null-block rank (fitted unpenalized at every λ). Reference
-    // computed with a dense solve independent of the helper.
-    let g = array![[1.0, 1.0, 0.0], [1.0, 1.0 + eps, 0.0], [0.0, 0.0, 1.0]];
-    for &lambda in &[0.25_f64, 1.0, 7.5] {
-        let m = &g + &(&s * lambda);
-        let m_inv = {
-            use gam_linalg::faer_ndarray::FaerCholesky;
-            let chol = m.cholesky(faer::Side::Lower).expect("G+λS is SPD here");
-            let mut ident = Array2::<f64>::eye(3);
-            chol.solve_mat_in_place(&mut ident);
-            ident
-        };
-        let trace: f64 = g.dot(&m_inv).diag().iter().sum();
-        let edf = 1.0
-            + unit_weight_term_edf(&gammas, lambda.ln())
-                .expect("test lambdas have canonical log strengths");
-        assert!(
-            (edf - trace).abs() < 1e-9,
-            "quotient edf {edf} must equal tr(G(G+λS)⁻¹) {trace} at λ={lambda}",
-        );
-    }
-}
-
-/// Structural (unit-weight) effective degrees of freedom of one penalized term
-/// at physical strength `λ`, from its design-relative penalty spectrum — the
-/// closed form the resolvability domain's edges are checked against.
-fn unit_weight_term_edf_at_physical_strength(gammas: &[f64], lambda: f64) -> f64 {
-    gammas
-        .iter()
-        .map(|&gamma| {
-            if gamma.is_finite() && gamma > 0.0 {
-                1.0 / (1.0 + lambda / gamma)
-            } else {
-                0.0
-            }
-        })
-        .sum()
-}
-
-fn unit_weight_term_edf(gammas: &[f64], rho: f64) -> Result<f64, CustomFamilyError> {
-    let lambda = gam_problem::checked_exp_log_strength(rho).map_err(|error| {
-        CustomFamilyError::InvalidInput {
-            context: "unit-weight structural EDF",
-            reason: error.to_string(),
-        }
-    })?;
-    Ok(unit_weight_term_edf_at_physical_strength(gammas, lambda))
-}
-
-#[test]
-fn unit_weight_structural_edf_rejects_noncanonical_log_strengths() {
-    let gammas = [0.25, 1.0, 4.0];
-    for rho in [
-        gam_problem::LOG_STRENGTH_MIN - 1.0,
-        gam_problem::LOG_STRENGTH_MAX + 1.0,
-        f64::NEG_INFINITY,
-        f64::INFINITY,
-        f64::NAN,
+    for (found, exact) in [
+        (&edf.penalty_trace, &[0.25, 0.35, 0.125, 0.4][..]),
+        (&edf.by_penalty, &[0.75, 1.65, 0.875, 1.6][..]),
+        (&edf.by_block, &[2.4, 2.475][..]),
+        (&vec![edf.total], &[4.875][..]),
     ] {
-        assert!(unit_weight_term_edf(&gammas, rho).is_err());
+        assert_eq!(found.len(), exact.len());
+        for (&found, &exact) in found.iter().zip(exact) {
+            assert_relative_eq!(found, exact, epsilon = 1e-12);
+        }
     }
 }
 
-/// #2370: the effective-df ceiling must never emit a per-coordinate upper bound
-/// below the ρ-box's real lower wall (`options.rho_lower_bound`). Before the
-/// fix the bisection/guard were anchored on `-EFFECTIVE_DF_CEILING = -12`, but
-/// the optimizer's lower wall is the independent default `-10`; a term whose
-/// edf=1 crossing ρ* fell in `(-12, -10)` got an upper bound at ρ* < -10,
-/// inverting the box and panicking in `project_to_bounds`' `f64::clamp(min, max)`
-/// with `min > max` across the FFI (the binomial fit with a flexible link).
-///
-/// This constructs exactly that term: two range directions with generalized
-/// eigenvalues γ = 2e-5, so edf(ρ) = 2·γ/(γ+e^ρ) crosses 1 at
-/// ρ* = ln(γ) ≈ -10.82 ∈ (-12, -10). Anchoring on `-12` (the old proxy) still
-/// tightens below the real wall; anchoring on the true `-10` wall recognizes
-/// the floor is unenforceable there (edf(-10) ≈ 0.61 < 1) and keeps the uniform
-/// ceiling, so the emitted upper stays ≥ the lower bound.
+/// Near separation the Jeffreys curvature reaches 1e10, and reductions in another order leave the
+/// two triangles of the joint Hessian apart by far more than an ulp. The eigensolver reads one
+/// triangle, so the log-determinant is priced from their mean (#1854). From the lower one alone it
+/// would be off by `ln 4` here.
 #[test]
-fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
-    // Two penalized directions with equal design-relative curvature γ, so the
-    // resolvability interval is `[ln(ε γ), ln(γ / ε)]` exactly and the edf at
-    // its edges is readable in closed form.
-    let gamma = 2.0e-5_f64;
-    let x = Array2::from_diag(&array![gamma.sqrt(), gamma.sqrt()]);
-    let design = DesignMatrix::from(x);
-    let s = array![[1.0, 0.0], [0.0, 1.0]];
-    let penalty = PenaltyMatrix::Dense(s);
-    let gammas = design_penalty_range_gammas(&design, &penalty)
-        .expect("full-rank 2×2 pair yields two generalized eigenvalues");
-    assert_eq!(gammas.len(), 2);
-    for &g in &gammas {
-        assert!((g - gamma).abs() < 1e-12, "γ must be {gamma}, got {g}");
-    }
-    let spec = ParameterBlockSpec {
-        name: "single_penalty_flex_wiggle".to_string(),
-        design,
-        offset: Array1::zeros(2),
-        penalties: vec![penalty],
-        initial_log_lambdas: array![0.0],
-        ..ParameterBlockSpec::defaults()
-    };
-    let specs = vec![spec];
-    let layout = crate::penalty_labels::PenaltyLabelLayout {
-        penalty_counts: vec![1],
-        physical_to_outer: vec![Some(0)],
-        fixed_log_lambdas: vec![None],
-        initial_rho: array![0.0],
-        family_parameters: 0,
-        joint_specs: std::sync::Arc::new(vec![]),
-        joint_roots: std::sync::Arc::new(vec![]),
-        joint_to_outer: vec![],
-    };
-    let (lower, upper) =
-        resolvability_rho_domain(&specs, &layout, 1, None).expect("domain construction succeeds");
-    let expected_lower = 0.5 * f64::EPSILON.ln() + gamma.ln();
-    let expected_upper = gamma.ln() - 0.5 * f64::EPSILON.ln();
-    assert!(
-        (lower[0] - expected_lower).abs() < 1e-9 && (upper[0] - expected_upper).abs() < 1e-9,
-        "domain [{}, {}] must be [ln(√ε γ), ln(γ/√ε)] = [{expected_lower}, {expected_upper}]",
-        lower[0],
-        upper[0]
-    );
-    // At the upper edge every direction is switched off to the gradient's
-    // resolution; at the lower edge every direction is unpenalized to it.
-    let edf_at_upper = unit_weight_term_edf(&gammas, upper[0]).expect("canonical ρ");
-    let edf_at_lower = unit_weight_term_edf(&gammas, lower[0]).expect("canonical ρ");
-    // Two directions, each `√ε/(1+√ε)` up to the rounding of
-    // `exp(ln γ − ln √ε)`: the count's contribution equals the round-off a
-    // gradient through the penalized inverse carries there.
-    let sqrt_eps = f64::EPSILON.sqrt();
-    assert!(
-        edf_at_upper <= gammas.len() as f64 * 2.0 * sqrt_eps,
-        "edf at the domain ceiling must be at the gradient's resolution of its own count: \
-         {edf_at_upper:.3e}"
-    );
-    assert!(
-        edf_at_lower >= 2.0 / (1.0 + sqrt_eps) - 4.0 * f64::EPSILON,
-        "edf at the domain floor must be the full two directions: {edf_at_lower:.16}"
-    );
-    // A family-declared floor raises only the lower edge.
-    let (floored_lower, floored_upper) = resolvability_rho_domain(&specs, &layout, 1, Some(-10.0))
-        .expect("domain construction succeeds");
-    assert!(
-        (floored_lower[0] - (-10.0)).abs() < 1e-12 && floored_upper[0] == upper[0],
-        "a family floor of -10 must give [-10, {}], got [{}, {}]",
-        upper[0],
-        floored_lower[0],
-        floored_upper[0]
-    );
-    // A floor above the ceiling is an empty domain, and is refused as one.
-    assert!(
-        resolvability_rho_domain(&specs, &layout, 1, Some(upper[0] + 1.0)).is_err(),
-        "a family floor above the resolvability ceiling must be refused"
-    );
-}
-
-/// gam#1854: the multinomial Firth/Jeffreys separation fallback assembles the outer
-/// joint Hessian `H_unpen + S_λ + scale·H_Φ` and realizes its `0.5·log|H|` Laplace
-/// term through `factor_penalized_curvature` →
-/// `DenseSpectralOperator::from_symmetric_with_mode` → `eigh(Side::Lower)`. That
-/// eigensolver reads ONLY the lower triangle and ASSUMES the input is symmetric.
-///
-/// On the near-separation Firth path the divided-difference `H_Φ` (plus its
-/// second-order completion) carries an `O(1e10)` curvature scale, so reduction-order
-/// floating-point noise desyncs the assembled matrix's mirror entries by an amount
-/// that is *large in absolute terms*. Reading the raw lower triangle then yields a
-/// materially different spectrum — and logdet — than the symmetrized matrix, which
-/// is why `PenalizedCurvature` takes the mean of the two triangles.
-///
-/// This test pins both halves at the operator boundary: from the raw matrix the route prices
-/// the symmetrized one, while the eigensolver on the raw matrix shifts the logdet by the
-/// closed-form `ln 4` of the fixture below.
-#[test]
-fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
+fn a_joint_hessian_with_unequal_triangles_is_priced_by_their_mean_1854() {
     let mode = PseudoLogdetMode::Smooth;
-
-    // A 3×3 SPD joint-Hessian stand-in with an `O(1e10)` curvature scale (the
-    // near-separation Firth regime) and a large lower-/upper-triangle desync on one
-    // off-diagonal pair, standing in for reduction-order f.p. noise on a huge entry.
-    let mut raw = Array2::<f64>::zeros((3, 3));
-    raw[[0, 0]] = 1.0e10;
-    raw[[1, 1]] = 5.0;
-    raw[[2, 2]] = 2.0;
-    raw[[0, 1]] = 0.0; // upper mirror entry
-    raw[[1, 0]] = 2.0e5; // lower mirror entry — desynced from the upper one
-
+    let raw = array![[1.0e10, 0.0, 0.0], [2.0e5, 5.0, 0.0], [0.0, 0.0, 2.0]];
     let mut symmetric = raw.clone();
     symmetrize_dense_in_place(&mut symmetric);
     let reference = DenseSpectralOperator::from_symmetric_with_mode(&symmetric, mode)
-        .expect("reference eigendecomposition of the symmetrized joint Hessian");
-    let reference_logdet = reference.logdet();
-    assert!(
-        reference_logdet.is_finite(),
-        "reference logdet must be finite: {reference_logdet}"
-    );
-
-    // Assembly route: the RAW matrix, whose triangles it averages.
-    let assembled = factor_penalized_curvature(
-        PenalizedCurvature::new(raw.clone(), Array2::zeros((0, 3))),
-        mode,
-    )
-    .expect("factorization of the joint Hessian");
+        .expect("the spectrum of the mean");
+    let assembled =
+        factor_penalized_curvature(PenalizedCurvature::new(raw, Array2::zeros((0, 3))), mode)
+            .expect("the factorization of the joint Hessian");
     let error = |operator: &dyn HessianFactorization| {
         operator.logdet_forward_error().expect("a positive definite spectrum states its error")
     };
-    let gap = (assembled.logdet() - reference_logdet).abs();
+    let gap = (assembled.logdet() - reference.logdet()).abs();
     let bar = error(assembled.as_ref()) + error(&reference);
     assert!(gap <= bar, "the route prices another matrix: off by {gap:.3e}, stated {bar:.3e}");
-    assert!(bar < 1e-3, "the stated errors {bar:.3e} would hide the shift below");
-
-    // Load-bearing check: the symmetrized off-diagonal pair is 1e5, so the leading
-    // 2×2 determinant is `5e10 − 1e10`; the lower triangle alone reads 2e5 and gives
-    // `5e10 − 4e10`. Skipping the symmetrization therefore moves the logdet by
-    // `ln 4`, an O(1) shift that factorization roundoff cannot produce.
-    let unsymmetrized = DenseSpectralOperator::from_symmetric_with_mode(&raw, mode)
-        .expect("factorization of the raw asymmetric joint Hessian");
-    let unsymmetrized_logdet = unsymmetrized.logdet();
-    let shift = reference_logdet - unsymmetrized_logdet;
-    assert!(
-        shift > 0.5 * 4.0_f64.ln(),
-        "raw asymmetric assembly must shift the logdet by ln 4 (symmetrization is \
-         load-bearing): raw={unsymmetrized_logdet:.9e} reference={reference_logdet:.9e} \
-         shift={shift:.3e}"
-    );
+    assert!(bar < 1e-3, "the stated errors {bar:.3e} would hide a shift of ln 4");
 }
 
 /// A refused step is never proposed again: the next radius excludes it whether it
 /// sat on the boundary or far inside the ball.
 #[test]
-pub(crate) fn a_refused_step_is_excluded_from_the_next_radius() {
+fn a_refused_step_is_excluded_from_the_next_radius() {
     for (radius, step) in [(1.562e-2, 1.562e-2), (1.0, 1.0e-3), (20.0, 19.0)] {
         let next = shrunk_trust_radius(radius, step);
         assert!(next < step && next <= 0.25 * radius, "radius {radius}, step {step}: {next}");

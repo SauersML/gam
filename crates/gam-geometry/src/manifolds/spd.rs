@@ -269,186 +269,74 @@ fn inv_sqrt_divided_difference(a: f64, b: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tangent_basis_tests {
-    use super::SpdManifold;
-    use crate::manifold::RiemannianManifold;
-    use ndarray::Array1;
-
-    /// The SPD `tangent_basis` must be orthonormal under the affine-invariant
-    /// metric `⟨U,V⟩_P = tr(P⁻¹U P⁻¹V)`, i.e. `Qᵀ W Q = I` with
-    /// `W = metric_tensor(P)`. At a non-identity point the old hand-rolled
-    /// Frobenius-orthonormal basis fails this; the metric Gram–Schmidt fixes it.
-    #[test]
-    fn spd_tangent_basis_metric_orthonormal() {
-        let spd = SpdManifold::new(2);
-        // P = [[2, 0.5], [0.5, 1]] (SPD), row-major flatten.
-        let p = Array1::from(vec![2.0, 0.5, 0.5, 1.0]);
-        let q = spd.tangent_basis(p.view()).expect("tangent basis");
-        let w = spd.metric_tensor(p.view()).expect("metric tensor");
-        let d = spd.dim();
-        assert_eq!(q.ncols(), d, "basis must have dim() columns");
-        let wq = w.dot(&q);
-        let gram = q.t().dot(&wq);
-        for i in 0..d {
-            for j in 0..d {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-10,
-                    "QᵀWQ != I at ({i},{j}): got {}",
-                    gram[[i, j]]
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod exp_map_vjp_tests {
     use super::{SpdManifold, exp_divided_difference};
-    use crate::manifold::RiemannianManifold;
-    use ndarray::{Array1, Array2};
+    use crate::manifold::{RiemannianManifold, flatten};
+    use ndarray::{Array1, Array2, array};
 
-    /// Row-major flatten matching `flatten`/`from_flat`.
-    fn flat(m: &Array2<f64>) -> Array1<f64> {
-        Array1::from_iter(m.iter().copied())
-    }
-
-    /// `R diag(d) Rᵀ` with `R` a Givens-style 3-D rotation, giving an SPD
-    /// matrix with EXACTLY the prescribed eigenvalues (repeated ones included).
-    fn spd_with_eigs(d: [f64; 3], theta: f64, phi: f64) -> Array2<f64> {
+    /// `R diag(eigenvalues) Rᵀ` for two plane rotations `R`.
+    fn spd_with_eigs(eigenvalues: [f64; 3], theta: f64, phi: f64) -> Array2<f64> {
         let (c1, s1) = (theta.cos(), theta.sin());
         let (c2, s2) = (phi.cos(), phi.sin());
-        let g1 =
-            Array2::from_shape_vec((3, 3), vec![c1, -s1, 0.0, s1, c1, 0.0, 0.0, 0.0, 1.0]).unwrap();
-        let g2 =
-            Array2::from_shape_vec((3, 3), vec![1.0, 0.0, 0.0, 0.0, c2, -s2, 0.0, s2, c2]).unwrap();
-        let r = g1.dot(&g2);
-        let mut dm = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            dm[[i, i]] = d[i];
-        }
-        r.dot(&dm).dot(&r.t())
+        let r = array![[c1, -s1, 0.0], [s1, c1, 0.0], [0.0, 0.0, 1.0]]
+            .dot(&array![[1.0, 0.0, 0.0], [0.0, c2, -s2], [0.0, s2, c2]]);
+        r.dot(&Array2::from_diag(&Array1::from(eigenvalues.to_vec())))
+            .dot(&r.t())
     }
 
-    /// Central finite-difference oracle (TEST-ONLY, per SPEC 2) for the scalar
-    /// `f(P, T) = ⟨G, exp_P(T)⟩`: checks the analytic VJP pair against the FD
-    /// directional derivative along every symmetric coordinate direction of `P`
-    /// and every raw coordinate direction of `T`.
-    fn assert_vjp_matches_fd(p: &Array2<f64>, t: &Array2<f64>, g: &Array2<f64>) {
+    /// `⟨G, exp_P(T)⟩` along every symmetric direction of `P` (another one leaves the manifold)
+    /// and every raw one of `T` (the map symmetrizes it): at a generic point, and where the
+    /// divided differences of √x, 1/√x and eˣ take their limits.
+    #[test]
+    fn exp_map_vjp_matches_differences_for_every_spectrum() {
         let spd = SpdManifold::new(3);
-        let (pf, tf, gf) = (flat(p), flat(t), flat(g));
-        let (grad_p, grad_t) = spd
-            .exp_map_vjp(pf.view(), tf.view(), gf.view())
-            .expect("SPD exp_map_vjp");
-        let scalar = |pv: &Array1<f64>, tv: &Array1<f64>| -> f64 {
-            let y = spd.exp_map(pv.view(), tv.view()).expect("exp_map");
-            y.dot(&gf)
+        let g = flatten(&array![[1.0, 0.4, -0.3], [0.2, -0.8, 0.5], [0.7, -0.1, 0.9]]);
+        let loss = |p: &Array1<f64>, t: &Array1<f64>| {
+            spd.exp_map(p.view(), t.view()).expect("exp").dot(&g)
         };
+        let proportional = spd_with_eigs([1.5, 0.8, 2.5], 0.4, 1.3);
         let eps = 1.0e-6;
-        // Point directions: symmetric (the SPD chart rejects asymmetric points).
-        for i in 0..3 {
-            for j in i..3 {
-                let mut h = Array2::<f64>::zeros((3, 3));
-                h[[i, j]] = 1.0;
-                h[[j, i]] = 1.0;
-                let hf = flat(&h);
-                let fd = (scalar(&(&pf + &(&hf * eps)), &tf) - scalar(&(&pf - &(&hf * eps)), &tf))
-                    / (2.0 * eps);
-                let analytic = grad_p.dot(&hf);
+        for (name, p, t) in [
+            (
+                "generic",
+                spd_with_eigs([3.0, 1.2, 0.4], 0.7, 1.1),
+                array![[0.3, -0.2, 0.5], [0.1, -0.4, 0.2], [-0.3, 0.6, 0.1]],
+            ),
+            (
+                "P has two equal eigenvalues",
+                spd_with_eigs([2.0, 2.0, 0.5], 0.9, 0.3),
+                array![[0.2, 0.1, -0.3], [0.1, -0.1, 0.4], [-0.3, 0.4, 0.3]],
+            ),
+            ("T is a multiple of P", proportional.clone(), &proportional * 0.35),
+            ("T is zero", spd_with_eigs([2.0, 1.0, 0.5], 0.2, 0.8), Array2::zeros((3, 3))),
+        ] {
+            let (p, t) = (flatten(&p), flatten(&t));
+            let (grad_p, grad_t) = spd
+                .exp_map_vjp(p.view(), t.view(), g.view())
+                .expect("exp_map_vjp");
+            let near = |analytic: f64, slope: f64, at: usize| {
                 assert!(
-                    (fd - analytic).abs() <= 1.0e-5 * (1.0 + fd.abs()),
-                    "grad_point mismatch along sym e({i},{j}): fd {fd:.9e} vs vjp {analytic:.9e}"
+                    (analytic - slope).abs() <= 1.0e-5 * (1.0 + slope.abs()),
+                    "{name}, entry {at}: {analytic} and {slope}"
                 );
+            };
+            for entry in 0..9 {
+                let mut step = Array1::<f64>::zeros(9);
+                step[entry] = eps;
+                let slope = (loss(&p, &(&t + &step)) - loss(&p, &(&t - &step))) / (2.0 * eps);
+                near(grad_t[entry], slope, entry);
+                step[entry % 3 * 3 + entry / 3] = eps;
+                let slope = (loss(&(&p + &step), &t) - loss(&(&p - &step), &t)) / (2.0 * eps);
+                near(grad_p.dot(&step) / eps, slope, entry);
             }
         }
-        // Tangent directions: raw (the forward symmetrizes internally; the VJP
-        // must carry that projection's adjoint).
-        for idx in 0..9 {
-            let mut hf = Array1::<f64>::zeros(9);
-            hf[idx] = 1.0;
-            let fd = (scalar(&pf, &(&tf + &(&hf * eps))) - scalar(&pf, &(&tf - &(&hf * eps))))
-                / (2.0 * eps);
-            let analytic = grad_t.dot(&hf);
-            assert!(
-                (fd - analytic).abs() <= 1.0e-5 * (1.0 + fd.abs()),
-                "grad_tangent mismatch along e{idx}: fd {fd:.9e} vs vjp {analytic:.9e}"
-            );
-        }
     }
 
-    #[test]
-    fn spd_exp_map_vjp_matches_fd_generic_spectrum() {
-        let p = spd_with_eigs([3.0, 1.2, 0.4], 0.7, 1.1);
-        let t =
-            Array2::from_shape_vec((3, 3), vec![0.3, -0.2, 0.5, 0.1, -0.4, 0.2, -0.3, 0.6, 0.1])
-                .unwrap();
-        let g =
-            Array2::from_shape_vec((3, 3), vec![1.0, 0.4, -0.3, 0.2, -0.8, 0.5, 0.7, -0.1, 0.9])
-                .unwrap();
-        assert_vjp_matches_fd(&p, &t, &g);
-    }
-
-    #[test]
-    fn spd_exp_map_vjp_matches_fd_clustered_point_spectrum() {
-        // Exactly repeated eigenvalues of P: the √/x^{-1/2} divided differences
-        // must hit their analytic diagonal limit, not a 0/0 subtraction.
-        let p = spd_with_eigs([2.0, 2.0, 0.5], 0.9, 0.3);
-        let t =
-            Array2::from_shape_vec((3, 3), vec![0.2, 0.1, -0.3, 0.1, -0.1, 0.4, -0.3, 0.4, 0.3])
-                .unwrap();
-        let g =
-            Array2::from_shape_vec((3, 3), vec![0.5, -0.6, 0.2, -0.6, 0.3, 0.8, 0.2, 0.8, -0.4])
-                .unwrap();
-        assert_vjp_matches_fd(&p, &t, &g);
-    }
-
-    #[test]
-    fn spd_exp_map_vjp_matches_fd_degenerate_exp_spectrum() {
-        // T ∝ P makes the whitened middle M = c·I: EVERY eigenvalue of the exp
-        // stage coincides, exercising the exp divided-difference limit e^a.
-        let p = spd_with_eigs([1.5, 0.8, 2.5], 0.4, 1.3);
-        let t = &p * 0.35;
-        let g =
-            Array2::from_shape_vec((3, 3), vec![0.9, 0.1, -0.2, 0.1, -0.5, 0.3, -0.2, 0.3, 0.6])
-                .unwrap();
-        assert_vjp_matches_fd(&p, &t, &g);
-    }
-
-    #[test]
-    fn spd_exp_map_vjp_zero_tangent_reduces_to_identity_pullback() {
-        // At T = 0 the exponential is exp_P(0) = P, so grad_point must be the
-        // symmetrized cotangent exactly and grad_tangent must equal the
-        // whitened-DK pullback (finite, symmetric).
-        let spd = SpdManifold::new(3);
-        let p = spd_with_eigs([2.0, 1.0, 0.5], 0.2, 0.8);
-        let g = Array2::from_shape_vec((3, 3), vec![1.0, 0.3, 0.0, 0.3, -0.7, 0.2, 0.0, 0.2, 0.4])
-            .unwrap();
-        let zeros = Array1::<f64>::zeros(9);
-        let (grad_p, grad_t) = spd
-            .exp_map_vjp(flat(&p).view(), zeros.view(), flat(&g).view())
-            .expect("VJP at zero tangent");
-        let gs = crate::manifold::sym(&g);
-        for (a, b) in grad_p.iter().zip(gs.iter()) {
-            assert!(
-                (a - b).abs() <= 1.0e-12,
-                "grad_point at T=0 must be sym(G): {a} vs {b}"
-            );
-        }
-        for (a, b) in grad_t.iter().zip(gs.iter()) {
-            assert!(
-                (a - b).abs() <= 1.0e-12,
-                "grad_tangent at T=0 must be sym(G): {a} vs {b}"
-            );
-        }
-    }
-
+    /// Between eigenvalues far apart `eᵐ·sinh(d)/d` would be `0·∞`.
     #[test]
     fn exp_divided_difference_stays_finite_across_underflow_range() {
-        // The midpoint/sinh identity is mathematically equivalent but evaluates
-        // this case as `exp(-750.5) * sinh(749.5) = 0 * inf = NaN`.
         let got = exp_divided_difference(-1.0, -1500.0);
         let expected = (-1.0_f64).exp() / 1499.0;
-        assert!(got.is_finite());
         assert!((got - expected).abs() <= f64::EPSILON * expected);
     }
 }

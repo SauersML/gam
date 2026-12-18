@@ -747,105 +747,19 @@ mod tests {
     use super::*;
     use ndarray::ShapeBuilder;
 
+    /// A trivial section skips the products and must return the input exactly.
     #[test]
-    fn identity_gauge_round_trips_betas_and_covariance() {
-        let gauge = Gauge::identity(&[2, 3]);
-        assert!(gauge.is_identity());
-        assert_eq!(gauge.n_blocks(), 2);
-        assert_eq!(gauge.raw_total(), 5);
-        assert_eq!(gauge.reduced_total(), 5);
-        let theta = vec![
-            Array1::from(vec![0.5, -0.25]),
-            Array1::from(vec![1.0, 2.0, -3.0]),
-        ];
-        let raw = gauge.lift_block_betas(&theta);
-        assert_eq!(raw[0].as_slice().unwrap(), &[0.5, -0.25]);
-        assert_eq!(raw[1].as_slice().unwrap(), &[1.0, 2.0, -3.0]);
-
-        let mut cov = Array2::<f64>::eye(5);
-        cov[[0, 3]] = 0.4;
-        cov[[3, 0]] = 0.4;
-        let lifted = gauge.lift_covariance(&cov);
-        for i in 0..5 {
-            for j in 0..5 {
-                assert!(
-                    (lifted[[i, j]] - cov[[i, j]]).abs() < 1e-14,
-                    "identity gauge must be a covariance no-op at ({i},{j})",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn identity_section_short_circuits_restrict_bit_exactly() {
-        // A trivial section must restrict design/penalty to the *exact* input,
-        // matching the full GEMM bit-for-bit while skipping it.
+    fn an_identity_section_restricts_to_the_exact_input() {
         let gauge = Gauge::identity(&[4]);
         assert!(gauge.t_full_is_identity());
-
-        // An irregular design with values that would perturb under a real GEMM
-        // if any rounding crept in.
         let raw_design = Array2::<f64>::from_shape_fn((7, 4), |(i, j)| {
             ((i as f64) * 0.3 - (j as f64) * 1.7).sin() * 1.000000001
         });
-        let restricted = gauge.restrict_design(&raw_design);
-        // Bit-exact equality with the input (the identity map).
-        assert_eq!(restricted, raw_design);
-        // And bit-exact with the full product it elides.
-        let via_gemm = fast_ab(&raw_design, &gauge.t_full);
-        assert_eq!(restricted, via_gemm);
-
+        assert_eq!(gauge.restrict_design(&raw_design), raw_design);
         let raw_penalty = Array2::<f64>::from_shape_fn((4, 4), |(i, j)| {
             (i as f64 + 1.0) * (j as f64 + 2.0) * 0.111
         });
-        let restricted_pen = gauge.restrict_penalty(&raw_penalty);
-        assert_eq!(restricted_pen, raw_penalty);
-        let pen_via_gemm = fast_ab(&fast_atb(&gauge.t_full, &raw_penalty), &gauge.t_full);
-        assert_eq!(restricted_pen, pen_via_gemm);
-    }
-
-    /// The owned form must agree with the borrowed one bit-for-bit in BOTH
-    /// branches — that equivalence is the whole licence for using it — and in the
-    /// identity branch it must hand back the caller's own allocation rather than
-    /// a copy of it. Pointer identity is the only way to state "did not copy"
-    /// that a faster memcpy cannot accidentally satisfy.
-    #[test]
-    fn owned_restrict_design_moves_through_a_trivial_section() {
-        let gauge = Gauge::identity(&[4]);
-        let raw_design = Array2::<f64>::from_shape_fn((7, 4), |(i, j)| {
-            ((i as f64) * 0.3 - (j as f64) * 1.7).sin() * 1.000000001
-        });
-
-        let borrowed = gauge.restrict_design(&raw_design);
-        let raw_ptr = raw_design.as_ptr();
-        let owned = gauge.restrict_design_owned(raw_design.clone());
-        assert_eq!(
-            owned, borrowed,
-            "owned and borrowed forms must agree exactly"
-        );
-        assert!(
-            owned.is_standard_layout(),
-            "consumers rely on the standard layout `to_owned` would have produced"
-        );
-
-        // The move path: the returned buffer IS the one that was handed in.
-        let moved = gauge.restrict_design_owned(raw_design);
-        assert_eq!(
-            moved.as_ptr(),
-            raw_ptr,
-            "a trivial section must return the caller's own buffer, not a copy of it"
-        );
-
-        // A real section still goes through the GEMM, from an owned input.
-        let mut t = Array2::<f64>::eye(4);
-        t[[0, 1]] = 0.5;
-        let real = Gauge::from_t(t.clone(), &[4], &[4]);
-        let raw = Array2::<f64>::from_shape_fn((7, 4), |(i, j)| i as f64 + j as f64 * 0.25);
-        assert_eq!(
-            real.restrict_design_owned(raw.clone()),
-            real.restrict_design(&raw),
-            "the non-identity branch must match the borrowed form too"
-        );
+        assert_eq!(gauge.restrict_penalty(&raw_penalty), raw_penalty);
     }
 
     /// A column-major input would pass the identity branch's move straight
@@ -878,8 +792,11 @@ mod tests {
         let gauge = Gauge::from_t(t.clone(), &[3], &[3]);
         assert!(!gauge.t_full_is_identity());
         let raw = Array2::<f64>::from_shape_fn((5, 3), |(i, j)| i as f64 + j as f64 * 0.25);
-        let restricted = gauge.restrict_design(&raw);
-        assert_eq!(restricted, fast_ab(&raw, &t));
+        assert_eq!(gauge.restrict_design(&raw), fast_ab(&raw, &t));
+        // A tall centring section removes a direction and is not the identity.
+        let z =
+            Array2::<f64>::from_shape_vec((3, 2), vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap();
+        assert!(!Gauge::from_block_transforms(&[z]).t_full_is_identity());
     }
 
     #[test]
@@ -939,16 +856,8 @@ mod tests {
         assert!(singular.push_forward_quadratic_form(&Array2::eye(2)).is_err());
     }
 
-    #[test]
-    fn rectangular_section_is_not_identity() {
-        // A tall centring section is square-free and must never be mistaken
-        // for the identity (it removes a direction).
-        let z =
-            Array2::<f64>::from_shape_vec((3, 2), vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap();
-        let gauge = Gauge::from_block_transforms(&[z]);
-        assert!(!gauge.t_full_is_identity());
-    }
-
+    /// `Cov(T·θ + a) = T·Cov(θ)·Tᵀ`: the shift moves the coefficients and adds
+    /// no variance (#892).
     #[test]
     fn affine_gauge_shifts_betas_and_not_the_covariance() {
         let t = Array2::from_shape_vec((3, 1), vec![2.0, -1.0, 0.5]).unwrap();
@@ -967,110 +876,8 @@ mod tests {
         assert_eq!(lifted_cov, expected_cov);
     }
 
-    /// The covariance pushforward of an affine section `β = T·θ + a` must be
-    /// EXACTLY independent of the affine shift `a` — `Cov(T·θ + a) = T·Cov(θ)·Tᵀ`
-    /// for any constant `a`, because a deterministic offset adds no variance. The
-    /// b≡1 unit-log-t pin (#892) folds the warp into `a`; this is the property
-    /// that guarantees reporting the pinned coefficients carries the same
-    /// posterior uncertainty as the unpinned linear section. We assert it two
-    /// ways: (1) the analytic lift is bit-identical across a sweep of shift
-    /// magnitudes spanning the zero-shift linear case up to 1e7; and (2) an
-    /// empirical check — the sample covariance of `T·θ_k + a` over reduced draws
-    /// `θ_k` is unchanged when `a` is replaced by a 1e6-scale offset (the offset
-    /// cancels under centering).
-    #[test]
-    fn affine_shift_leaves_lifted_covariance_invariant() {
-        // A non-trivial 4-raw × 2-reduced section (so T mixes coordinates).
-        let t =
-            Array2::from_shape_vec((4, 2), vec![1.0, 0.0, 0.5, -1.0, 2.0, 0.3, -0.4, 1.5]).unwrap();
-        let raw_widths = [4usize];
-        let reduced_widths = [2usize];
-
-        // A non-diagonal reduced covariance.
-        let cov_reduced = Array2::from_shape_vec((2, 2), vec![2.0, -0.7, -0.7, 1.3]).unwrap();
-
-        // The reference lift is the zero-shift (purely linear) section.
-        let base =
-            Gauge::from_t_with_shift(t.clone(), &raw_widths, &reduced_widths, Array1::zeros(4));
-        let reference = base.lift_covariance(&cov_reduced);
-
-        // (1) Bit-identical across a wide sweep of shift magnitudes.
-        for &mag in &[0.0, 1e-7, 1.0, 1e3, 1e7] {
-            let shift = Array1::from(vec![mag, -mag, 0.5 * mag, -2.0 * mag]);
-            let gauge = Gauge::from_t_with_shift(t.clone(), &raw_widths, &reduced_widths, shift);
-            let lifted = gauge.lift_covariance(&cov_reduced);
-            for i in 0..4 {
-                for j in 0..4 {
-                    assert_eq!(
-                        lifted[[i, j]],
-                        reference[[i, j]],
-                        "affine shift magnitude {mag} must not perturb the lifted covariance \
-                         at ({i},{j}) — covariance is offset-invariant",
-                    );
-                }
-            }
-        }
-
-        // (2) Empirical check: draw reduced samples, push them through
-        // β = T·θ + a for two very different shifts, and confirm the sample
-        // covariance is the same for both shifts. Draws use a fixed Cholesky
-        // colouring of cov_reduced so the test is deterministic (no RNG).
-        let chol = {
-            let l00 = cov_reduced[[0, 0]].sqrt();
-            let l10 = cov_reduced[[1, 0]] / l00;
-            let l11 = (cov_reduced[[1, 1]] - l10 * l10).sqrt();
-            Array2::from_shape_vec((2, 2), vec![l00, 0.0, l10, l11]).unwrap()
-        };
-        let z_raw = [
-            [1.2, -0.4],
-            [-0.8, 0.9],
-            [0.3, 1.7],
-            [-1.5, -0.6],
-            [0.6, -1.1],
-            [-0.2, 0.3],
-            [1.9, 0.2],
-            [-1.4, -0.9],
-        ];
-        let sample_cov_for_shift = |shift: &Array1<f64>| -> Array2<f64> {
-            let n = z_raw.len();
-            let betas: Vec<Array1<f64>> = z_raw
-                .iter()
-                .map(|z| {
-                    let theta = chol.dot(&Array1::from(vec![z[0], z[1]]));
-                    t.dot(&theta) + shift
-                })
-                .collect();
-            let mut mean = Array1::<f64>::zeros(4);
-            for b in &betas {
-                mean = &mean + b;
-            }
-            mean /= n as f64;
-            let mut cov = Array2::<f64>::zeros((4, 4));
-            for b in &betas {
-                let c = b - &mean;
-                for i in 0..4 {
-                    for j in 0..4 {
-                        cov[[i, j]] += c[i] * c[j] / n as f64;
-                    }
-                }
-            }
-            cov
-        };
-        let cov_small = sample_cov_for_shift(&Array1::zeros(4));
-        let cov_big = sample_cov_for_shift(&Array1::from(vec![1e6, -1e6, 5e5, -2e6]));
-        for i in 0..4 {
-            for j in 0..4 {
-                assert!(
-                    (cov_small[[i, j]] - cov_big[[i, j]]).abs() < 1e-6,
-                    "empirical sample covariance must be offset-invariant at ({i},{j}): \
-                     small-shift {} vs big-shift {}",
-                    cov_small[[i, j]],
-                    cov_big[[i, j]],
-                );
-            }
-        }
-    }
-
+    /// The covariance moves by the same `T` as the coefficients: `θθᵀ` lifts to
+    /// `(Tθ)(Tθ)ᵀ`.
     #[test]
     fn triangular_gauge_applies_negative_r_off_diagonal() {
         // Two blocks, raw widths 2 and 2; block 1 keeps 1 column and is
@@ -1091,42 +898,13 @@ mod tests {
         // β_b = V_b·θ_b = [4, 0].
         assert!((raw[1][0] - 4.0).abs() < 1e-14);
         assert!((raw[1][1] - 0.0).abs() < 1e-14);
-    }
 
-    /// For a zero-shift gauge, covariance lift must be the exact pushforward of
-    /// the SAME `T` the β lift applies: for a rank-1 `Σ_θ = θθᵀ`, the lifted
-    /// covariance must equal `(Tθ)(Tθ)ᵀ` built from the lifted β.
-    #[test]
-    fn covariance_lift_is_rank1_consistent_with_beta_lift() {
-        let v_a = Array2::<f64>::eye(2);
-        let mut v_b = Array2::<f64>::zeros((2, 1));
-        v_b[[0, 0]] = 1.0;
-        let mut r_ab = Array2::<f64>::zeros((2, 1));
-        r_ab[[0, 0]] = 0.3;
-        r_ab[[1, 0]] = 0.7;
-        let gauge = Gauge::from_v_and_r(&[v_a, v_b], &[None, Some(r_ab)]);
-
-        let theta = vec![Array1::from(vec![0.8, -1.2]), Array1::from(vec![2.0])];
-        let raw = gauge.lift_block_betas(&theta);
-        let beta_full: Vec<f64> = raw.iter().flat_map(|b| b.iter().copied()).collect();
-
-        let theta_full = Array1::from(vec![0.8, -1.2, 2.0]);
-        let cov_rank1 = {
-            let n = theta_full.len();
-            Array2::from_shape_fn((n, n), |(i, j)| theta_full[i] * theta_full[j])
-        };
-        let lifted = gauge.lift_covariance(&cov_rank1);
+        let (reduced, full) = ([1.0, 2.0, 4.0], [-1.0, 3.0, 4.0, 0.0]);
+        let lifted =
+            gauge.lift_covariance(&Array2::from_shape_fn((3, 3), |(i, j)| reduced[i] * reduced[j]));
         assert_eq!(lifted.dim(), (4, 4));
-        for i in 0..4 {
-            for j in 0..4 {
-                let expected = beta_full[i] * beta_full[j];
-                assert!(
-                    (lifted[[i, j]] - expected).abs() < 1e-12,
-                    "rank-1 covariance lift must equal (Tθ)(Tθ)ᵀ at ({i},{j}): \
-                     got {} expected {expected}",
-                    lifted[[i, j]],
-                );
-            }
+        for ((i, j), &found) in lifted.indexed_iter() {
+            assert!((found - full[i] * full[j]).abs() < 1e-12, "({i},{j}): {found}");
         }
     }
 

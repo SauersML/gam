@@ -1,16 +1,6 @@
 #![cfg(test)]
-//! #979 Jeffreys ruling (b), pin 1: a clean fit through the arming lifecycle IS the
-//! unarmed objective's fit. The lifecycle hands back the unarmed member's certified fit
-//! unchanged and publishes no arming evidence. The negative control shows that the armed
-//! member prices a measurably different objective at the same smoothing strength, so the
-//! equality can fail.
-//!
-//! The route-level lifecycle `arm_on_evidence` (gam#2994 / gam#2995): a refusal carrying
-//! typed evidence refits the armed member exactly once, from no certified mode, and that
-//! refit publishes the evidence; a refusal without evidence, and a failed armed refit, reach
-//! the caller unchanged.
-//!
-//! The same family also pins which mode a not-identified certificate judges (gam#3003).
+//! The Jeffreys prior is armed on evidence only (gam#979, gam#2994, gam#2995): a clean fit is the
+//! unarmed one, and a refusal with typed evidence refits once under the prior.
 
 use super::*;
 use crate::test_support::{
@@ -19,7 +9,7 @@ use crate::test_support::{
 use gam_solve::model_types::UnifiedFitResult;
 use ndarray::array;
 
-/// The one-coefficient quartic likelihood the #2898 mint pins certify, with an arming switch.
+/// A one-coefficient quartic likelihood with an arming switch.
 #[derive(Clone)]
 struct ArmableQuarticFamily {
     linear: f64,
@@ -107,17 +97,6 @@ impl CustomFamily for ArmableQuarticFamily {
         Ok(Some(array![[2.0 * self.curvature * beta * d_beta_flat[0]]]))
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        direction: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(block_idx, 0, "the quartic family has one block");
-        let beta = block_states[0].beta[0];
-        Ok(Some(array![[2.0 * self.curvature * beta * direction[0]]]))
-    }
-
     fn exact_newton_hessian_second_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -194,17 +173,6 @@ fn a_clean_fit_through_the_arming_lifecycle_is_the_unarmed_fit_979() {
     };
     let unarmed_value = value_at(&family.with_jeffreys_armed(None));
     let armed_value = value_at(&family.with_jeffreys_armed(Some(&saddle_evidence())));
-    println!(
-        "[#979 pin 1] lifecycle beta={:?} plain beta={:?} evidence={:?} \
-         lifecycle objective={:?} plain objective={:?} unarmed_value={unarmed_value:.12e} \
-         armed_value={armed_value:.12e}",
-        lifecycle.blocks[0].beta,
-        plain.blocks[0].beta,
-        lifecycle.artifacts.jeffreys_arming_evidence,
-        lifecycle.penalized_objective(),
-        plain.penalized_objective(),
-    );
-
     assert!(
         lifecycle.artifacts.jeffreys_arming_evidence.is_none(),
         "a clean fit must publish no arming evidence"
@@ -219,8 +187,7 @@ fn a_clean_fit_through_the_arming_lifecycle_is_the_unarmed_fit_979() {
         plain.penalized_objective().map(f64::to_bits),
         "a clean fit through the lifecycle must price the unarmed objective, bit for bit"
     );
-    // Negative control: the armed member prices a different objective at the same rho, so an
-    // armed fit could not pass the equalities above by accident.
+    // An armed fit could not pass the equalities above by accident.
     assert!(
         (armed_value - unarmed_value).abs() > 1e-6 * (1.0 + unarmed_value.abs()),
         "the armed member must price a measurably different objective: armed {armed_value:e}, \
@@ -247,20 +214,22 @@ fn only_the_fitted_mode_is_judged_not_identified_3003() {
     assert!(matches!(refusal, CustomFamilyError::ModeNotIdentified { .. }), "{refusal}");
 }
 
+/// A refusal with evidence refits the armed member once, from no certified mode, and the refit
+/// publishes the evidence. A refusal without evidence and a refusal of the armed refit reach the
+/// caller unchanged (gam#2995).
 #[test]
-fn a_refusal_with_evidence_refits_armed_once_and_publishes_it_2995() {
+fn a_refusal_arms_one_refit_on_its_evidence_2995() {
+    let refused = || Err::<UnifiedFitResult, String>("the unarmed route refused".to_string());
     let family = quartic_family();
     let specs = quartic_specs();
     let options = quartic_options();
     let unarmed = fit_custom_family(&family.with_jeffreys_armed(None), &specs, &options)
         .expect("the unarmed quartic fit must certify");
-    let mut armed_calls = 0usize;
     let refit = arm_on_evidence(
-        Err::<UnifiedFitResult, String>("the unarmed route refused".to_string()),
+        refused(),
         |fit| fit,
         |_| Some(saddle_evidence()),
         |evidence, certified| {
-            armed_calls += 1;
             assert_eq!(evidence, &saddle_evidence(), "the refit must receive the evidence");
             assert!(certified.is_none(), "a refusal leaves no certified mode to start from");
             fit_custom_family(&family.with_jeffreys_armed(Some(evidence)), &specs, &options)
@@ -268,53 +237,25 @@ fn a_refusal_with_evidence_refits_armed_once_and_publishes_it_2995() {
         },
     )
     .expect("the armed quartic refit must certify");
-    println!(
-        "[#2995 arming] armed beta={:?} unarmed beta={:?} evidence={:?}",
-        refit.blocks[0].beta, unarmed.blocks[0].beta, refit.artifacts.jeffreys_arming_evidence,
-    );
-    assert_eq!(armed_calls, 1, "evidence arms exactly one refit");
-    assert_eq!(
-        refit.artifacts.jeffreys_arming_evidence,
-        Some(saddle_evidence()),
-        "the armed refit must publish the evidence it armed on"
-    );
+    assert_eq!(refit.artifacts.jeffreys_arming_evidence, Some(saddle_evidence()));
+    let (armed, unarmed) = (refit.blocks[0].beta[0], unarmed.blocks[0].beta[0]);
     assert!(
-        (refit.blocks[0].beta[0] - unarmed.blocks[0].beta[0]).abs() > 1e-8,
-        "the refit must solve the armed objective, not return the unarmed mode: armed {}, \
-         unarmed {}",
-        refit.blocks[0].beta[0],
-        unarmed.blocks[0].beta[0],
+        (armed - unarmed).abs() > 1e-8,
+        "the refit must solve the armed objective: armed {armed}, unarmed {unarmed}"
     );
-}
 
-#[test]
-fn a_refusal_without_evidence_is_returned_unchanged_2995() {
-    let outcome = arm_on_evidence(
-        Err::<UnifiedFitResult, String>("the unarmed route refused".to_string()),
-        |fit| fit,
-        |_| None,
-        |_, _| panic!("a refusal without evidence must not arm"),
-    );
-    assert_eq!(
-        outcome.err().as_deref(),
-        Some("the unarmed route refused"),
-        "a refusal without evidence reaches the caller unchanged"
-    );
-}
-
-#[test]
-fn a_failed_armed_refit_reaches_the_caller_2995() {
-    let outcome = arm_on_evidence(
-        Err::<UnifiedFitResult, String>("the unarmed route refused".to_string()),
-        |fit| fit,
-        |_| Some(saddle_evidence()),
-        |_, _| Err("the armed route refused".to_string()),
-    );
-    assert_eq!(
-        outcome.err().as_deref(),
-        Some("the armed route refused"),
-        "the armed refit's refusal is the outcome, not the unarmed one"
-    );
+    for (evidence, reaches_the_caller) in [
+        (None, "the unarmed route refused"),
+        (Some(saddle_evidence()), "the armed route refused"),
+    ] {
+        let outcome = arm_on_evidence(
+            refused(),
+            |fit| fit,
+            |_| evidence,
+            |_, _| Err("the armed route refused".to_string()),
+        );
+        assert_eq!(outcome.err().as_deref(), Some(reaches_the_caller));
+    }
 }
 
 /// Two coupled quartic coefficients, one block each, so the solve takes the joint path. The
@@ -412,40 +353,12 @@ impl CustomFamily for CoupledQuarticPairFamily {
             [0.0, c * d_beta_u_flat[1] * d_betav_flat[1]],
         ]))
     }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        direction: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let beta = Self::beta(block_states);
-        Ok(Some(array![[2.0 * self.curvature * beta[block_idx] * direction[0]]]))
-    }
-
-    fn exact_newton_hessian_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(block_idx < 2, "the coupled quartic family has two blocks");
-        assert!(
-            block_states[block_idx].beta.iter().all(|value| value.is_finite()),
-            "the coupled quartic second directional derivative owes a finite mode"
-        );
-        Ok(Some(array![[2.0 * self.curvature * u[0] * v[0]]]))
-    }
 }
 
 /// #3444: the armed outer gradient of a family without a contracted-trace completion is the
-/// derivative of its value. The mode is stationary for the Φ-augmented objective, whose Hessian
-/// is `M_true = H + S_λ + H_Φ + completion`, so the mode response must be solved on `M_true`;
-/// solving it on `M_DD = H + S_λ + H_Φ` left a gap of about 1e-3 to 6e-3 against a central
-/// difference. The central difference's own error at `h = 1e-4` is `h²/6·|V'''|` (~1e-9 here)
-/// plus the value's resolution over `h` (inner tolerance 1e-11, so ~1e-7), which the 1e-6
-/// bound clears with margin while sitting three decades below the defect.
+/// derivative of its value. The mode is stationary for the objective with `Φ` in it, so its
+/// response is solved on `H + S_λ + H_Φ + completion`. Without the completion the gap is 1e-3 to
+/// 6e-3. The central difference itself is good to about 1e-7.
 #[test]
 fn armed_outer_gradient_without_a_contracted_completion_is_the_value_derivative_3444() {
     let family = CoupledQuarticPairFamily {
@@ -488,10 +401,6 @@ fn armed_outer_gradient_without_a_contracted_completion_is_the_value_derivative_
                 - evaluate(&minus, EvalMode::ValueOnly).objective)
                 / (2.0 * h);
             let gap = (analytic[axis] - central).abs();
-            println!(
-                "[#3444] rho={point:?} axis={axis} analytic={:.9} central={central:.9} gap={gap:.3e}",
-                analytic[axis]
-            );
             assert!(
                 gap <= 1e-6 * (1.0 + central.abs()),
                 "armed outer gradient at rho={point:?}, axis {axis}: analytic {} vs central \

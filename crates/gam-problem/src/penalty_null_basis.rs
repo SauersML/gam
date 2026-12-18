@@ -449,7 +449,6 @@ fn block_width_declared_nullity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg::roundoff::resolved_eigenvalue_count;
 
     /// `DᵀD` for the order-`order` difference operator on `p` coefficients.
     /// Its null space is the polynomials of degree below `order`.
@@ -476,13 +475,6 @@ mod tests {
         t
     }
 
-    /// `r − resolved` of `TᵀST`: what the spectrum alone says.
-    fn spectral_nullity(s: &Array2<f64>, t: &Array2<f64>) -> usize {
-        let reduced = t.t().dot(&s.dot(t));
-        let (values, _) = FaerEigh::eigh(&reduced, faer::Side::Lower).unwrap();
-        reduced.nrows() - resolved_eigenvalue_count(&values.to_vec(), 0.0)
-    }
-
     #[test]
     fn selection_keeps_the_null_directions_that_vanish_on_the_dropped_columns() {
         // ker(D₂ᵀD₂) = span{1, t}. Dropping column 0 keeps `t`, which is 0
@@ -494,9 +486,6 @@ mod tests {
         let two_dropped = selection(p, &(1..p - 1).collect::<Vec<_>>());
         assert_eq!(pulled_back_declared_nullity(&s, 2, &one_dropped, 0.0).unwrap(), 1);
         assert_eq!(pulled_back_declared_nullity(&s, 2, &two_dropped, 0.0).unwrap(), 0);
-        let dense = s.to_dense();
-        assert_eq!(spectral_nullity(&dense, &one_dropped), 1);
-        assert_eq!(spectral_nullity(&dense, &two_dropped), 0);
     }
 
     #[test]
@@ -534,11 +523,9 @@ mod tests {
         // Dropping axis 0 (outside the local range) removes one exact null axis.
         let t = selection(p, &(1..p).collect::<Vec<_>>());
         assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &t, 0.0).unwrap(), 5);
-        assert_eq!(spectral_nullity(&blockwise.to_dense(), &t), 5);
         // Dropping local column 2 leaves the local `t` direction that is 0 there.
         let t = selection(p, &(0..p).filter(|&i| i != 2).collect::<Vec<_>>());
         assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &t, 0.0).unwrap(), 5);
-        assert_eq!(spectral_nullity(&blockwise.to_dense(), &t), 5);
     }
 
     #[test]

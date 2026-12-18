@@ -905,12 +905,9 @@ pub(crate) fn smoothing_corrected(
 
 #[cfg(test)]
 mod required_covariance_tests {
-    //! Pins the #2299 posterior-completeness invariant at its production seam.
-    //! A converged mode whose joint posterior precision `M = H + S_λ` is
-    //! singular cannot define the required posterior mean. Covariance
-    //! factorization must therefore refuse fit assembly, never mint a
-    //! mode-only artifact. The fixture is genuinely singular (not a marginal
-    //! knife-edge), so the assertion is deterministic and load-independent.
+    //! #2299: a converged mode whose joint precision `M = H + S_λ` is singular has
+    //! no posterior mean, so the assembly refuses the fit and never reports the
+    //! mode alone.
     use super::*;
     use crate::test_support::exact_newton_block;
     use gam_problem::test_support::spec_from_dense;
@@ -929,42 +926,46 @@ mod required_covariance_tests {
         }
     }
 
+    /// `β_i ≥ 0` for the first so many coefficients. The assembly reads a
+    /// certified mode and nothing else of its family.
     #[derive(Clone)]
-    struct TrivialFamily;
+    struct LowerBounded(usize);
 
-    impl CustomFamily for TrivialFamily {
+    impl CustomFamily for LowerBounded {
         fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            if states.len() != 1 {
-                return Err(format!(
-                    "TrivialFamily is a single-block fixture; got {} blocks",
-                    states.len()
-                ));
-            }
+            assert_eq!(states.len(), 1);
             Ok(FamilyEvaluation {
                 log_likelihood: 0.0,
                 blockworking_sets: vec![],
             })
         }
+
+        fn block_linear_constraints(
+            &self,
+            states: &[ParameterBlockState],
+            block_idx: usize,
+            spec: &ParameterBlockSpec,
+        ) -> Result<Option<ConstraintSet>, String> {
+            let width = states[block_idx].beta.len();
+            assert_eq!(spec.design.ncols(), width);
+            Ok((self.0 > 0).then(|| {
+                ConstraintSet::Dense(LinearInequalityConstraints {
+                    a: Array2::from_shape_fn((self.0, width), |(i, j)| f64::from(u8::from(i == j))),
+                    b: Array1::zeros(self.0),
+                })
+            }))
+        }
     }
 
-    /// One-dimensional Jeffreys fixture whose information is locally
-    /// `I(beta) = 0.5 - 2 beta²` at `beta = 0`. Its first derivative vanishes,
-    /// so the divided-difference `H_Phi` is exactly zero, while the omitted
-    /// second-directional completion is
-    /// `-0.5 * I'' / I = 4`. This isolates the terminal-covariance seam: a
-    /// precision assembled from only `H + H_Phi` is 1, while the true
-    /// inner-objective precision is 5.
+    /// One coefficient whose Jeffreys information `0.5 − 2β²` has no slope at the
+    /// mode `β = 0`: `H_Φ` is zero there, and only the completion moves the
+    /// precision away from `H = 1`.
     #[derive(Clone)]
     struct CompletionOnlyJeffreysFamily;
 
     impl CustomFamily for CompletionOnlyJeffreysFamily {
         fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            if states.len() != 1 {
-                return Err(format!(
-                    "CompletionOnlyJeffreysFamily is a single-block fixture; got {} blocks",
-                    states.len()
-                ));
-            }
+            assert_eq!(states.len(), 1);
             Ok(FamilyEvaluation {
                 log_likelihood: -0.5 * states[0].beta[0].powi(2),
                 blockworking_sets: vec![exact_newton_block(
@@ -1027,7 +1028,7 @@ mod required_covariance_tests {
             inner_blockwise_fit(&family, &[spec.clone()], &[Array1::zeros(0)], &options, None)
                 .expect("the coefficient solve");
         let posterior = compute_joint_posterior(&family, &[spec], &mode, &options)
-        .expect("completion-augmented posterior");
+            .expect("completion-augmented posterior");
         // `H = 1`, `H_Φ = 0`, and the completion is `−½·K·(−4)`.
         let weight = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
             array![[0.5]].view(),
@@ -1050,38 +1051,6 @@ mod required_covariance_tests {
             "the covariance must invert the true precision {precision}, got {}",
             covariance[[0, 0]]
         );
-    }
-
-    #[derive(Clone)]
-    struct LowerBoundedQuadratic;
-
-    impl CustomFamily for LowerBoundedQuadratic {
-        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            let beta = states[0].beta[0];
-            Ok(FamilyEvaluation {
-                log_likelihood: -0.5 * (beta + 1.0).powi(2),
-                blockworking_sets: vec![exact_newton_block(array![-1.0 - beta], array![[1.0]])],
-            })
-        }
-
-        fn block_linear_constraints(
-            &self,
-            states: &[ParameterBlockState],
-            block_idx: usize,
-            spec: &ParameterBlockSpec,
-        ) -> Result<Option<ConstraintSet>, String> {
-            assert_eq!(block_idx, 0);
-            assert_eq!(
-                states[block_idx].beta.len(),
-                1,
-                "block `{}` must carry the single bounded coefficient this constraint row addresses",
-                spec.name
-            );
-            Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-                a: array![[1.0]],
-                b: array![0.0],
-            })))
-        }
     }
 
     /// The posterior of a certified mode whose likelihood Hessian and `∇F` are given.
@@ -1107,253 +1076,104 @@ mod required_covariance_tests {
         )
     }
 
-    /// One 3-coefficient block whose unpenalized Hessian and penalty share the
-    /// null direction `e3`, so `M = H + S_λ` (at λ = e^0 = 1) is
-    /// `[[5, 0.2, 0], [0.2, 11, 0], [0, 0, 0]]` -- singular along `e3`, i.e. the
-    /// posterior is improper and no finite covariance exists.
-    fn singular_joint_fixture() -> (
-        Vec<ParameterBlockSpec>,
-        Vec<ParameterBlockState>,
-        Vec<Array1<f64>>,
-        Array2<f64>,
-    ) {
-        let s = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-        let unpenalized = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
-        let beta = array![1.0, -1.0, 3.0];
+    /// The posterior at the mode `beta` of one block whose penalty has strength one.
+    fn posterior_of_block(
+        bounded: usize,
+        penalty: Array2<f64>,
+        nullity: usize,
+        beta: Array1<f64>,
+        likelihood: &Array2<f64>,
+        gradient: Array1<f64>,
+        compute_covariance: bool,
+    ) -> Result<JointPosteriorAssembly, CustomFamilyError> {
         let spec = ParameterBlockSpec {
-            penalties: vec![PenaltyMatrix::Dense(s)],
-            nullspace_dims: vec![1],
+            penalties: vec![PenaltyMatrix::Dense(penalty)],
+            nullspace_dims: vec![nullity],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            ..spec_from_dense("degenerate", Array2::zeros((1, 3)))
+            ..spec_from_dense("block", Array2::zeros((1, beta.len())))
         };
         let state = ParameterBlockState {
             beta,
             eta: Array1::zeros(1),
         };
-        (vec![spec], vec![state], vec![array![0.0]], unpenalized)
+        posterior_at(
+            &LowerBounded(bounded),
+            &[spec],
+            &[state],
+            &[array![0.0]],
+            likelihood,
+            gradient,
+            compute_covariance,
+        )
     }
 
-    /// One 2-coefficient block with a lower bound on the first coordinate and an
-    /// unpenalized Hessian whose ambient form is INDEFINITE. `H + S_λ` is
-    /// `[[1, 0], [0, -2]]`: strictly positive along the constrained coordinate
-    /// and negative along the free one, which is the shape a constrained
-    /// optimum takes when curvature is blocked by an active bound (#2387's
-    /// Gaussian location-scale case, whose per-row information has determinant
-    /// `−2r²κ² < 0`).
-    fn indefinite_ambient_constrained_fixture() -> (
-        Vec<ParameterBlockSpec>,
-        Vec<ParameterBlockState>,
-        Vec<Array1<f64>>,
-        Array2<f64>,
-    ) {
-        // `[[1, 3], [3, 1]]` has eigenvalues `-2` and `4`, so the AMBIENT
-        // precision is indefinite and the SPD gate must refuse it — and it is
-        // strictly copositive on the nonnegative orthant, so the posterior
-        // truncated to `{beta >= 0}` is PROPER. Both halves are load-bearing:
-        // the test's whole claim is that a proper-but-unreachable law costs the
-        // covariance channel and nothing else, and a fixture whose law does not
-        // exist cannot exhibit that.
-        //
-        // TWO constraint rows are not a stylistic choice. With one inequality
-        // the recession cone is a half-space, which contains a full line
-        // through the origin, so it contains `d` or `-d` for EVERY direction —
-        // an indefinite `H` is then improper on it no matter which coordinate
-        // the row touches. Properness with an indefinite ambient needs a cone
-        // salient enough to exclude the negative direction together with its
-        // negation, and that takes at least two rows.
-        let unpenalized = array![[1.0, 3.0], [3.0, 1.0]];
-        let beta = array![0.25, 0.5];
-        let spec = ParameterBlockSpec {
-            penalties: vec![PenaltyMatrix::Dense(Array2::zeros((2, 2)))],
-            nullspace_dims: vec![2],
-            initial_log_lambdas: array![0.0],
-            initial_beta: Some(beta.clone()),
-            ..spec_from_dense("indefinite-ambient", Array2::zeros((1, 2)))
-        };
-        let state = ParameterBlockState {
-            beta,
-            eta: Array1::zeros(1),
-        };
-        (vec![spec], vec![state], vec![array![0.0]], unpenalized)
-    }
-
-    #[derive(Clone)]
-    struct TwoCoefficientLowerBounded;
-
-    impl CustomFamily for TwoCoefficientLowerBounded {
-        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            let beta = states[0].beta.clone();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![exact_newton_block(
-                    array![-beta[0] - 3.0 * beta[1], -3.0 * beta[0] - beta[1]],
-                    array![[1.0, 3.0], [3.0, 1.0]],
-                )],
-            })
-        }
-
-        fn block_linear_constraints(
-            &self,
-            states: &[ParameterBlockState],
-            block_idx: usize,
-            spec: &ParameterBlockSpec,
-        ) -> Result<Option<ConstraintSet>, String> {
-            assert_eq!(block_idx, 0);
-            assert_eq!(
-                states[block_idx].beta.len(),
-                2,
-                "block `{}` must carry both coefficients the constraint row spans",
-                spec.name
-            );
-            Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-                a: array![[1.0, 0.0], [0.0, 1.0]],
-                b: array![0.0, 0.0],
-            })))
-        }
-    }
-
-    /// #2442, and the executable form of a boundary that a comment could not
-    /// hold: an indefinite AMBIENT precision must cost the covariance channel
-    /// and nothing else.
+    /// #2442: an ambient precision that is indefinite, under bounds that make the
+    /// posterior proper, costs the covariance and nothing else. The fit is not
+    /// refused (#2387), and no covariance of the active face is reported in its
+    /// place, whose variance across a bound would be zero (#748).
     ///
-    /// Two ways to break this, and the test fails on both.
-    ///
-    /// * Propagate the SPD refusal (a bare `?` on the ambient inverse) and the
-    ///   whole fit disappears. The optimization converged; a derived quantity
-    ///   being unreachable by one route is not a fit-quality failure, and
-    ///   #2387 already showed what refusing here costs — one Gaussian
-    ///   location-scale wiggle configuration stopped assembling.
-    /// * Substitute the active-face reduction and a covariance comes back that
-    ///   reports exactly zero variance in every constraint-normal direction.
-    ///   That is the `λ → ∞` endpoint of the truncated formula and the #748
-    ///   fabrication this path exists to remove.
-    ///
-    /// The honest answer is neither: report the fit, decline the covariance,
-    /// and leave the estimand gap visible until the cone-truncated moments can
-    /// be reached without inverting an indefinite `H`.
-    ///
-    /// The fixture was replaced rather than tuned. It used to be
-    /// `H = diag(1, -2)` under the single row `beta_0 >= 0`, whose cone-truncated
-    /// posterior is IMPROPER — `d = (0, 1)` is feasible with `d'Hd = -2` — so the
-    /// `expect` message below was asserting the opposite of what its own fixture
-    /// exhibited, and the test passed only because a declined covariance channel
-    /// looked the same either way. That fixture now has its own test, directly
-    /// below, asserting that the fit keeps its mode under a decline naming the
-    /// impropriety (#979). See
-    /// `a_cone_improper_posterior_keeps_the_mode_under_a_named_decline`.
+    /// `[[1, 3], [3, 1]]` has eigenvalues −2 and 4 and is copositive on `β ≥ 0`.
+    /// One bound could not do that: a half-space holds a whole line.
     #[test]
     fn indefinite_ambient_precision_declines_the_covariance_and_keeps_the_fit() {
-        let (specs, states, per_block, unpenalized) = indefinite_ambient_constrained_fixture();
-        let assembly = posterior_at(
-            &TwoCoefficientLowerBounded,
-            &specs,
-            &states,
-            &per_block,
-            &unpenalized,
+        let hessian = array![[1.0, 3.0], [3.0, 1.0]];
+        let assembly = posterior_of_block(
+            2,
+            Array2::zeros((2, 2)),
+            2,
+            array![0.25, 0.5],
+            &hessian,
             Array1::zeros(2),
             true,
         )
-        .expect(
-            "a converged constrained fit whose ambient precision is indefinite must still \
-             assemble: the posterior is proper on the feasible cone and only this ROUTE to \
-             its moments is unavailable",
-        );
+        .expect("a proper posterior whose moments are out of reach keeps its fit");
         assert!(
             assembly.covariance_conditional.is_none(),
-            "the covariance channel must be declined, not filled with the active-face \
-             answer: a zero-variance constraint-normal direction is the #748 fabrication, \
-             got {:?}",
+            "the covariance must be declined, got {:?}",
             assembly.covariance_conditional,
         );
         let constrained = assembly
             .geometry
             .constrained_posterior
             .as_ref()
-            .expect("the fitted cone identity must survive the moment decline");
-        let decline = constrained
-            .decline()
-            .expect("an ambient-indefinite proper cone must carry a typed moment decline");
-        assert_eq!(
-            decline.properness.is_proper(),
-            Some(true),
-            "the decline must preserve the live proof that the cone posterior exists",
-        );
-        assert_eq!(
-            constrained.constraints.a,
-            Array2::<f64>::eye(2),
-            "the declaration that makes the indefinite posterior proper must not be erased",
-        );
+            .expect("the fitted cone survives the decline");
+        let decline = constrained.decline().expect("a typed moment decline");
+        assert_eq!(decline.properness.is_proper(), Some(true));
+        assert_eq!(constrained.constraints.a, Array2::<f64>::eye(2));
         assert!(
             assembly.reported_beta.is_none(),
-            "the posterior mean is a function of the same unreachable ambient covariance, so \
-             the caller must keep the converged mode rather than receive a fabricated centre",
+            "the mean needs the same moments, so the caller keeps the mode",
         );
-        assert_eq!(
-            assembly.geometry.penalized_hessian.as_array(),
-            &array![[1.0, 3.0], [3.0, 1.0]],
-            "the full-space precision is still the honest curvature of the fit and must be \
-             reported unchanged",
-        );
+        assert_eq!(assembly.geometry.penalized_hessian.as_array(), &hessian);
     }
 
-    /// The fixture the test above used to carry, kept because it is a
-    /// counterexample rather than a variant: `H = diag(1, -2)` with the single
-    /// row `beta_0 >= 0`. The recession cone is the half-space `{d_0 >= 0}`,
-    /// which contains the whole `d_0 = 0` line, so `d = (0, 1)` is feasible with
-    /// `d'Hd = -2`. The cone-truncated posterior is IMPROPER — its mass diverges
-    /// along a direction the constraint does not touch.
-    ///
-    /// It sat under an assertion that the posterior "is proper on the feasible
-    /// cone and only this ROUTE to its moments is unavailable". That reading is
-    /// false here by one line of arithmetic, and the decline must say so: its
-    /// certificate proves the quadratic approximation IMPROPER.
-    ///
-    /// #979: that proof says nothing against the converged mode, so the fit keeps
-    /// the mode. What it may not do is publish covariance, and it may not be a
-    /// silent absence either: the decline carries the verdict, the inertia that
-    /// decided it, the ambient gate's reason and the rows the mode binds, and
-    /// every moment consumer refuses by that summary.
+    /// #979: `diag(1, −2)` under `β₀ ≥ 0` alone is improper, since `(0, 1)` is
+    /// feasible and curves down. That says nothing against the converged mode, so
+    /// the fit keeps it and publishes no moments, and every reader of a moment is
+    /// refused with the verdict, the inertia behind it and the rows the mode binds.
     #[test]
     fn a_cone_improper_posterior_keeps_the_mode_under_a_named_decline() {
-        let (specs, states, per_block, unpenalized) = cone_improper_constrained_fixture();
-        let assembly = posterior_at(
-            &OneCoefficientLowerBoundedIndefinite,
-            &specs,
-            &states,
-            &per_block,
-            &unpenalized,
+        let assembly = posterior_of_block(
+            1,
+            Array2::zeros((2, 2)),
+            2,
+            array![0.0, 0.5],
+            &array![[1.0, 0.0], [0.0, -2.0]],
             Array1::zeros(2),
             true,
         )
         .expect("a proved-improper cone keeps its converged mode under a typed decline");
-        assert!(
-            assembly.covariance_conditional.is_none(),
-            "an improper quadratic approximation has no covariance to publish, got {:?}",
-            assembly.covariance_conditional,
-        );
-        assert!(
-            assembly.reported_beta.is_none(),
-            "no posterior mean exists to report, so the caller keeps the converged mode",
-        );
+        assert!(assembly.covariance_conditional.is_none());
+        assert!(assembly.reported_beta.is_none());
         let constrained = assembly
             .geometry
             .constrained_posterior
             .as_ref()
-            .expect("the fitted cone identity must survive the moment decline");
-        let decline = constrained
-            .decline()
-            .expect("a proved-improper cone must carry a typed moment decline");
-        assert_eq!(
-            decline.properness.is_proper(),
-            Some(false),
-            "the decline must preserve the proof that the quadratic approximation is improper",
-        );
-        assert_eq!(
-            decline.active_rows,
-            vec![0],
-            "the mode binds the single lower bound beta_0 >= 0",
-        );
+            .expect("the fitted cone survives the decline");
+        let decline = constrained.decline().expect("a typed moment decline");
+        assert_eq!(decline.properness.is_proper(), Some(false));
+        assert_eq!(decline.active_rows, vec![0]);
         let summary = decline.summary();
         for needle in [
             "IMPROPER",
@@ -1366,17 +1186,13 @@ mod required_covariance_tests {
                 "the decline must name {needle:?}, got: {summary}"
             );
         }
-        let refusals = [
+        for refusal in [
             constrained.posterior_mean().err(),
             constrained.unconstrained_center().err(),
             constrained.correction().err(),
-        ];
-        for refusal in refusals {
+        ] {
             let reason = refusal.expect("a declined posterior has no moments to hand out");
-            assert!(
-                reason.contains("IMPROPER"),
-                "every moment consumer must refuse by the decline's summary, got: {reason}"
-            );
+            assert!(reason.contains("IMPROPER"), "{reason}");
         }
     }
 
@@ -1387,20 +1203,12 @@ mod required_covariance_tests {
     /// the law's own, and the evidence that arms the Jeffreys refit stays with it.
     #[test]
     fn a_mode_held_by_its_multiplier_reports_a_mean_and_covariance_not_the_mode() {
-        let (specs, states, per_block, unpenalized_indefinite_on_the_face) =
-            cone_improper_constrained_fixture();
-        assert_eq!(
-            unpenalized_indefinite_on_the_face[[1, 1]],
-            -2.0,
-            "the shared fixture is the face-indefinite one; this test swaps in its own curvature"
-        );
-        let unpenalized = array![[-1.0, 0.0], [0.0, 2.0]];
-        let assembly = posterior_at(
-            &OneCoefficientLowerBoundedIndefinite,
-            &specs,
-            &states,
-            &per_block,
-            &unpenalized,
+        let assembly = posterior_of_block(
+            1,
+            Array2::zeros((2, 2)),
+            2,
+            array![0.0, 0.5],
+            &array![[-1.0, 0.0], [0.0, 2.0]],
             array![100.0, 0.0],
             true,
         )
@@ -1449,123 +1257,31 @@ mod required_covariance_tests {
         );
     }
 
-    fn cone_improper_constrained_fixture() -> (
-        Vec<ParameterBlockSpec>,
-        Vec<ParameterBlockState>,
-        Vec<Array1<f64>>,
-        Array2<f64>,
-    ) {
-        let unpenalized = array![[1.0, 0.0], [0.0, -2.0]];
-        let beta = array![0.0, 0.5];
-        let spec = ParameterBlockSpec {
-            penalties: vec![PenaltyMatrix::Dense(Array2::zeros((2, 2)))],
-            nullspace_dims: vec![2],
-            initial_log_lambdas: array![0.0],
-            initial_beta: Some(beta.clone()),
-            ..spec_from_dense("cone-improper", Array2::zeros((1, 2)))
-        };
-        let state = ParameterBlockState {
-            beta,
-            eta: Array1::zeros(1),
-        };
-        (vec![spec], vec![state], vec![array![0.0]], unpenalized)
-    }
-
-    #[derive(Clone)]
-    struct OneCoefficientLowerBoundedIndefinite;
-
-    impl CustomFamily for OneCoefficientLowerBoundedIndefinite {
-        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            let beta = states[0].beta.clone();
-            Ok(FamilyEvaluation {
-                log_likelihood: 0.0,
-                blockworking_sets: vec![exact_newton_block(
-                    array![-beta[0], 2.0 * beta[1]],
-                    array![[1.0, 0.0], [0.0, -2.0]],
-                )],
-            })
-        }
-
-        fn block_linear_constraints(
-            &self,
-            states: &[ParameterBlockState],
-            block_idx: usize,
-            spec: &ParameterBlockSpec,
-        ) -> Result<Option<ConstraintSet>, String> {
-            assert_eq!(block_idx, 0);
-            assert_eq!(
-                states[block_idx].beta.len(),
-                2,
-                "block `{}` must carry both coefficients the constraint row spans",
-                spec.name
-            );
-            Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
-                a: array![[1.0, 0.0]],
-                b: array![0.0],
-            })))
-        }
-    }
-
+    /// #2299: `M` is singular along `e₃` where the likelihood carries nothing
+    /// there. With information on it the covariance is `M⁻¹`.
     #[test]
     fn required_covariance_errors_on_singular_posterior_precision() {
-        let (specs, states, per_block, unpenalized) = singular_joint_fixture();
-        let result = posterior_at(
-            &TrivialFamily,
-            &specs,
-            &states,
-            &per_block,
-            &unpenalized,
-            Array1::zeros(3),
-            true,
-        );
-        assert!(
-            result.is_err(),
-            "a singular joint posterior must refuse fit assembly; got {result:?}"
-        );
-    }
-
-    /// A comfortably positive-definite joint precision must yield a finite
-    /// covariance (the ordinary success path), so the singular-case tests above
-    /// are pinning the degenerate branch and not a blanket refusal.
-    #[test]
-    fn well_conditioned_covariance_is_computed() {
-        // M = H + S_lambda = diag(5, 11, 4): strictly PD, invertible.
-        let s = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
-        let unpenalized = array![[4.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 3.0]];
-        let beta = array![0.5, -0.5, 0.25];
-        let spec = ParameterBlockSpec {
-            penalties: vec![PenaltyMatrix::Dense(s)],
-            nullspace_dims: vec![0],
-            initial_log_lambdas: array![0.0],
-            initial_beta: Some(beta.clone()),
-            ..spec_from_dense("identified", Array2::zeros((1, 3)))
+        let posterior = |information: f64, compute_covariance: bool| {
+            posterior_of_block(
+                0,
+                Array2::from_diag(&array![1.0, 2.0, 0.0]),
+                1,
+                array![1.0, -1.0, 3.0],
+                &array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, information]],
+                Array1::zeros(3),
+                compute_covariance,
+            )
         };
-        let states = vec![ParameterBlockState {
-            beta,
-            eta: Array1::zeros(1),
-        }];
-        let result = posterior_at(
-            &TrivialFamily,
-            &[spec],
-            &states,
-            &[array![0.0]],
-            &unpenalized,
-            Array1::zeros(3),
-            true,
-        );
-        match result {
-            Ok(JointPosteriorAssembly {
-                covariance_conditional: Some(cov),
-                ..
-            }) => {
-                assert_eq!(cov.dim(), (3, 3));
-                assert!(cov.iter().all(|v| v.is_finite()));
-                // Σ = M⁻¹ = diag(1/5, 1/11, 1/4).
-                assert!((cov[[0, 0]] - 0.2).abs() < 1e-9);
-                assert!((cov[[2, 2]] - 0.25).abs() < 1e-9);
-            }
-            other => panic!("a PD joint precision must yield a finite covariance; got {other:?}"),
-        }
+        let refused = posterior(0.0, true);
+        assert!(refused.is_err(), "a singular joint posterior; got {refused:?}");
+        let unasked = posterior(0.0, false).expect("no covariance was asked for");
+        assert!(unasked.covariance_conditional.is_none());
+        let covariance = posterior(3.0, true)
+            .expect("a positive definite precision")
+            .covariance_conditional
+            .expect("requested covariance");
+        assert!((covariance[[0, 0]] - 11.0 / (5.0 * 11.0 - 0.04)).abs() < 1e-9);
+        assert!((covariance[[2, 2]] - 1.0 / 3.0).abs() < 1e-9);
     }
 
     /// #3164: an unpenalized direction the likelihood carries no information
@@ -1629,7 +1345,7 @@ mod required_covariance_tests {
             ..spec_from_dense("second-difference", Array2::zeros((1, p)))
         };
         let posterior = posterior_at(
-            &TrivialFamily,
+            &LowerBounded(0),
             &[spec],
             &[ParameterBlockState { beta: Array1::zeros(p), eta: Array1::zeros(1) }],
             &[array![0.01_f64.ln()]],
@@ -1652,41 +1368,12 @@ mod required_covariance_tests {
     }
 
     #[test]
-    fn covariance_disabled_returns_none_before_any_factorization() {
-        let (specs, states, per_block, unpenalized) = singular_joint_fixture();
-        let result = posterior_at(
-            &TrivialFamily,
-            &specs,
-            &states,
-            &per_block,
-            &unpenalized,
-            Array1::zeros(3),
-            false,
-        );
-        assert!(matches!(
-            result,
-            Ok(JointPosteriorAssembly {
-                covariance_conditional: None,
-                ..
-            })
-        ));
-    }
-
-    #[test]
     fn inequality_reports_the_truncated_mean_and_nonzero_normal_variance() {
-        let spec = ParameterBlockSpec {
-            initial_beta: Some(array![0.0]),
-            ..spec_from_dense("lower-bounded", Array2::zeros((1, 1)))
-        };
-        let states = vec![ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        }];
-        let posterior = posterior_at(
-            &LowerBoundedQuadratic,
-            &[spec],
-            &states,
-            &[Array1::<f64>::zeros(0)],
+        let posterior = posterior_of_block(
+            1,
+            Array2::zeros((1, 1)),
+            1,
+            array![0.0],
             &array![[1.0]],
             array![1.0],
             true,

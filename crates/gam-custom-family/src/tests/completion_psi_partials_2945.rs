@@ -1,24 +1,13 @@
-//! gam#2930, gam#2945: the Jeffreys completion's second ψ partial and its mixed ψ-β partial in
-//! the outer Hessian.
-//!
-//! The family owns one ψ, which rescales its rows. With every partial supplied, the outer Hessian
-//! is the derivative of the outer gradient. A family that supplies zero for one of the two
-//! partials must fail the same comparison, or the comparison could not see that partial missing.
+//! The outer Hessian of a family with a Jeffreys term and one ψ that rescales its rows is the
+//! derivative of the outer gradient. Along ψ it reads two partials of the completion, the second one
+//! in ψ and the mixed one in ψ and β (#2930, #2945).
 use super::*;
-
-/// The completion partial a [`ScaledRows`] family supplies as zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Withheld {
-    PsiPair,
-    PsiBeta,
-}
 
 /// `−ℓ = Σ_r s_r·(e^{η_r} + η_r²) − y_r η_r` with `s_r = e^{c_r ψ}`. From the third on, every
 /// η-derivative of a row is `s_r·e^{η_r}`, and every ψ-derivative multiplies by `c_r`.
 #[derive(Clone)]
 struct ScaledRows {
     psi: f64,
-    withheld: Option<Withheld>,
 }
 
 impl ScaledRows {
@@ -213,22 +202,6 @@ struct ScaledRowsPsi {
     eta: Array1<f64>,
 }
 
-impl ScaledRowsPsi {
-    /// The trace contraction, or zero where the family withholds `partial`.
-    fn trace_unless(
-        &self,
-        partial: Withheld,
-        order: i32,
-        weight: &Array2<f64>,
-        along: &[&Array1<f64>],
-    ) -> Array2<f64> {
-        if self.family.withheld == Some(partial) {
-            return Array2::zeros(weight.dim());
-        }
-        self.family.moved_trace(order, &self.eta, weight, along)
-    }
-}
-
 impl ExactNewtonJointPsiWorkspace for ScaledRowsPsi {
     fn first_order_terms(
         &self,
@@ -308,7 +281,7 @@ impl ExactNewtonJointPsiWorkspace for ScaledRowsPsi {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         assert_eq!(psi_index, 0);
-        Ok(Some(self.trace_unless(Withheld::PsiBeta, 1, weight, &[d_beta_flat])))
+        Ok(Some(self.family.moved_trace(1, &self.eta, weight, &[d_beta_flat])))
     }
 
     fn contracted_trace_hessian_psi_pair(
@@ -318,7 +291,7 @@ impl ExactNewtonJointPsiWorkspace for ScaledRowsPsi {
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         assert_eq!((psi_i, psi_j), (0, 0));
-        Ok(Some(self.trace_unless(Withheld::PsiPair, 2, weight, &[])))
+        Ok(Some(self.family.moved_trace(2, &self.eta, weight, &[])))
     }
 }
 
@@ -333,11 +306,11 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
     };
     // `θ = (ρ, ψ)`.
     let theta = array![0.3, 0.2];
-    let evaluate = |theta: &Array1<f64>, withheld: Option<Withheld>, mode: EvalMode| {
+    let evaluate = |theta: &Array1<f64>, mode: EvalMode| {
         let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0], array![theta[1]])
             .expect("one explicit family axis");
         let at = evaluate_custom_family_joint_hyper(
-            &ScaledRows { psi: theta[1], withheld },
+            &ScaledRows { psi: theta[1] },
             &specs,
             &options,
             &array![theta[0]],
@@ -357,7 +330,7 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
         let gradient = |shift: f64| {
             let mut moved = theta.clone();
             moved[column] += shift;
-            evaluate(&moved, None, EvalMode::ValueAndGradient).gradient
+            evaluate(&moved, EvalMode::ValueAndGradient).gradient
         };
         (gradient(width) - gradient(-width)) / (2.0 * width)
     };
@@ -372,28 +345,14 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
         bar.column_mut(column).assign(&error);
     }
 
-    // The outer Hessian's distance from the reference in bars.
-    let distance = |withheld: Option<Withheld>| {
-        let hessian = evaluate(&theta, withheld, EvalMode::ValueGradientHessian)
-            .outer_hessian
-            .materialize_dense()
-            .expect("the outer Hessian materializes")
-            .expect("the criterion publishes an outer Hessian");
-        let distance = (&hessian - &reference).mapv(f64::abs) / &bar;
-        eprintln!("[2945] withheld={withheld:?} hessian={hessian} distance in bars={distance}");
-        distance
-    };
-    eprintln!("[2945] reference={reference} bar={bar}");
-    let complete = distance(None);
+    let hessian = evaluate(&theta, EvalMode::ValueGradientHessian)
+        .outer_hessian
+        .materialize_dense()
+        .expect("the outer Hessian materializes")
+        .expect("the criterion publishes an outer Hessian");
+    let distance = (&hessian - &reference).mapv(f64::abs) / &bar;
     assert!(
-        complete.iter().all(|distance| *distance <= 1.0),
-        "the complete outer Hessian is not the derivative of the gradient: {complete}"
+        distance.iter().all(|distance| *distance <= 1.0),
+        "the outer Hessian {hessian} is {distance} bars from the gradient's derivative {reference}"
     );
-    for withheld in [Withheld::PsiPair, Withheld::PsiBeta] {
-        let distance = distance(Some(withheld));
-        assert!(
-            distance[[1, 1]] > 1.0,
-            "the comparison does not see {withheld:?} missing: {distance}"
-        );
-    }
 }

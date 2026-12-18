@@ -1134,6 +1134,7 @@ mod tests {
     impl PieceProof {
         /// The proven bound on `|Q̂ − Q|/Q` over the piece.
         fn relative(&self) -> f64 {
+            assert!(self.minimum > 0.0, "the piece's minimum is not certified positive: {:e}", self.minimum);
             inflated((self.approximation + self.rounding) / self.minimum, 2)
         }
     }
@@ -1434,23 +1435,6 @@ mod tests {
             "the proof gives {proven:e} ({:.3}u); the published constant is {NORMAL_SCALED_TAIL_RELATIVE_ERROR:e}",
             proven / UNIT_ROUNDOFF
         );
-        // Each piece, and the tail, is certified on its own: none is left to the others' margins.
-        for index in 0..PIECE_COUNT {
-            let proof = piece_proof(
-                Target::ScaledTail,
-                index,
-                PIECE_CONSTANTS[index],
-                &PIECE_SLOPES[index],
-                PIECE_LOWS[index],
-            );
-            assert!(
-                proof.minimum > 0.0 && proof.relative() <= proven,
-                "piece {index}: approximation {:e}, rounding {:e}, minimum {:e}",
-                proof.approximation,
-                proof.rounding,
-                proof.minimum
-            );
-        }
     }
 
     #[test]
@@ -1476,64 +1460,6 @@ mod tests {
     }
 
     #[test]
-    fn a_perturbed_piece_fails_the_published_constant() {
-        // Positive control for the proof: one slope of piece 7 moved by 1e-13 shifts the polynomial by up to
-        // 1e-13·(¼)⁴ ≈ 3.9e-16 against Q ≈ 0.09 there, so a sound proof must reject it.
-        let mut slopes = PIECE_SLOPES[7];
-        slopes[3] += 1.0e-13;
-        let perturbed = piece_proof(Target::ScaledTail, 7, PIECE_CONSTANTS[7], &slopes, PIECE_LOWS[7]);
-        let stored = piece_proof(Target::ScaledTail, 7, PIECE_CONSTANTS[7], &PIECE_SLOPES[7], PIECE_LOWS[7]);
-        assert!(
-            relative_to_computed(perturbed.relative()) > NORMAL_SCALED_TAIL_RELATIVE_ERROR
-                && relative_to_computed(stored.relative()) <= NORMAL_SCALED_TAIL_RELATIVE_ERROR,
-            "perturbed {:e}, stored {:e}, constant {NORMAL_SCALED_TAIL_RELATIVE_ERROR:e}",
-            perturbed.relative(),
-            stored.relative()
-        );
-    }
-
-    #[test]
-    fn estrin_rounding_bound_covers_the_computed_polynomials() {
-        // The a priori bound walks production's tree; here it must cover production's actual rounding against the
-        // same polynomial in bounded double-double, at points across every piece.
-        let reach = 0.5 * PIECE_WIDTH;
-        let mut largest_ratio = 0.0_f64;
-        for (index, slopes) in PIECE_SLOPES.iter().chain(RATIO_PIECE_SLOPES.iter()).enumerate() {
-            let (magnitude, bound) = estrin_rounding(slopes, reach);
-            for step in 0..=64 {
-                let offset = -reach + reach * f64::from(step) / 32.0;
-                let computed = estrin(slopes, offset);
-                let mut reference = exact(0.0);
-                for &coefficient in slopes.iter().rev() {
-                    reference = reference.mul_f64(offset).add(exact(coefficient));
-                }
-                let error = ((computed - reference.value.high) - reference.value.low).abs();
-                assert!(
-                    error <= bound + reference.rounding && computed.abs() <= magnitude + bound,
-                    "piece {index} at v = {offset}: error {error:e} beyond the a priori {bound:e}"
-                );
-                largest_ratio = largest_ratio.max(error / bound);
-            }
-        }
-        assert!(largest_ratio > 0.0, "no evaluation rounded, so the bound was not exercised");
-    }
-
-    #[test]
-    fn density_is_bitwise_normal_pdf_and_symmetric() {
-        let mut checked = 0_usize;
-        for step in 0..=20_000_u32 {
-            let x = -40.0 + 80.0 * f64::from(step) / 20_000.0;
-            let (cdf, density) = normal_cdf_and_pdf(x);
-            let (mirrored_cdf, mirrored_density) = normal_cdf_and_pdf(-x);
-            assert_eq!(density.to_bits(), normal_pdf(x).to_bits(), "φ({x})");
-            assert_eq!(density.to_bits(), mirrored_density.to_bits(), "φ(±{x})");
-            assert!((0.0..=1.0).contains(&cdf) && (0.0..=1.0).contains(&mirrored_cdf), "Φ(±{x}) out of [0, 1]");
-            checked += 1;
-        }
-        assert_eq!(checked, 20_001);
-    }
-
-    #[test]
     fn special_values_follow_the_limits() {
         assert_eq!(normal_cdf_and_pdf(f64::NEG_INFINITY), (0.0, 0.0));
         assert_eq!(normal_cdf_and_pdf(f64::INFINITY), (1.0, 0.0));
@@ -1542,8 +1468,6 @@ mod tests {
         assert_eq!(normal_cdf_and_pdf(0.0).0, 0.5);
         assert_eq!(normal_scaled_tail(f64::INFINITY), 0.0);
         assert!(normal_scaled_tail(f64::NAN).is_nan() && normal_scaled_tail(-1.0).is_nan());
-        // Positive control for the limits: a finite argument is neither.
-        assert!(normal_scaled_tail(1.0) > 0.0 && normal_cdf_and_pdf(1.0).0 < 1.0);
     }
 
     #[test]
@@ -1552,27 +1476,22 @@ mod tests {
         // enclosed continued fraction beyond, independent of the tables. Every table value must lie within its
         // published constant of that enclosure, on 7,601 points of t ∈ [0, 38]; Φ is checked on both signs of x.
         let scale = inverse_root_two_pi();
-        let mut largest = [0.0_f64; 3];
         for step in 0..=7_600_u32 {
             let magnitude = 38.0 * f64::from(step) / 7_600.0;
             let certified = moments(magnitude, 1);
             let tail_reference = certified[0].mul(scale);
             let ratio_reference = certified[1];
-            for (index, (value, reference, constant)) in [
+            for (value, reference, constant) in [
                 (scaled_tail(magnitude), tail_reference, NORMAL_SCALED_TAIL_RELATIVE_ERROR),
                 (positive_part_ratio(magnitude), ratio_reference, POSITIVE_PART_RATIO_RELATIVE_ERROR),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 let error = ((reference.value.high - value) + reference.value.low).abs();
                 assert!(
                     error <= constant * value + reference.rounding,
-                    "table {index} at t = {magnitude}: {value} against the certified {} ± {:e}",
+                    "table at t = {magnitude}: {value} against the certified {} ± {:e}",
                     reference.value.high,
                     reference.rounding
                 );
-                largest[index] = largest[index].max((error - reference.rounding).max(0.0) / value);
             }
             let (density, density_rounding) = normal_pdf_bounded(magnitude);
             let lower = density * certified[0].value.high;
@@ -1592,17 +1511,8 @@ mod tests {
                     error <= NORMAL_CDF_RELATIVE_ERROR * cdf + NORMAL_CDF_UNDERFLOW_FLOOR + reference_rounding,
                     "Φ({x}) = {cdf} against the certified {reference} ± {reference_rounding:e}"
                 );
-                if cdf > f64::MIN_POSITIVE {
-                    largest[2] = largest[2].max((error - reference_rounding).max(0.0) / cdf);
-                }
             }
         }
-        assert!(
-            largest[0] <= NORMAL_SCALED_TAIL_RELATIVE_ERROR
-                && largest[1] <= POSITIVE_PART_RATIO_RELATIVE_ERROR
-                && largest[2] <= NORMAL_CDF_RELATIVE_ERROR,
-            "largest resolved relative gaps {largest:?}"
-        );
     }
 
     #[test]

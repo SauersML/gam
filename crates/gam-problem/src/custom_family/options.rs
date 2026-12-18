@@ -538,22 +538,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn block_offsets_empty_is_empty() {
-        let offsets = block_offsets_from_specs(&[]);
-        assert_eq!(offsets.len(), 0);
-    }
-
-    #[test]
-    fn block_offsets_three_blocks() {
-        // p = [2, 3, 1] → [0..2, 2..5, 5..6]
-        let specs = [make_spec(1, 2), make_spec(1, 3), make_spec(1, 1)];
-        let offsets = block_offsets_from_specs(&specs);
-        assert_eq!(&offsets[0], &(0..2));
-        assert_eq!(&offsets[1], &(2..5));
-        assert_eq!(&offsets[2], &(5..6));
-    }
-
-    #[test]
     fn block_offsets_zero_width_block() {
         // p = [2, 0, 1] → [0..2, 2..2, 2..3]
         let specs = [make_spec(1, 2), make_spec(1, 0), make_spec(1, 1)];

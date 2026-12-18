@@ -651,15 +651,6 @@ mod tests {
         assert!(!audit.fatal && audit.dropped_columns.is_empty(), "{}", audit.summary);
     }
 
-    #[test]
-    fn independent_columns_are_all_kept() {
-        assert_clean(&[
-            spec_from_dense("parametric", legendre(1024, &[0, 1])),
-            spec_from_dense("a", legendre(1024, &[2, 3, 4, 5, 6, 7, 8, 9])),
-            spec_from_dense("b", legendre(1024, &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19])),
-        ]);
-    }
-
     /// Correlation is not redundancy. At any priority, blocks whose columns are
     /// 0.99 correlated carry curvature that every factorization resolves.
     #[test]

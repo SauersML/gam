@@ -538,8 +538,7 @@ mod tests {
 
     /// The free step moves only the stiff coefficient. The wall stops that one at a tenth of the
     /// way, and what it leaves of the coupling pushes the weak one far out of the region. The step
-    /// goes to the boundary along it. Damped by the median curvature the first case moved by
-    /// `2e-9` instead of 10 (gam#4592).
+    /// goes to the boundary along it (gam#4592).
     #[test]
     fn a_weak_mode_that_a_wall_excites_reaches_the_radius_4592() {
         let set = walls(array![[-1.0, 0.0]], array![-0.1]);
