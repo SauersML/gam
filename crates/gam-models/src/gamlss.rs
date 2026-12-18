@@ -171,6 +171,9 @@ pub use gaussian::*;
 mod binomial;
 pub use binomial::*;
 
+mod saved_posterior;
+pub use saved_posterior::{LocationScalePosterior, SavedRows};
+
 mod alo_replay;
 pub use alo_replay::{
     BinomialLocationScaleAloRowInput, GaussianLocationScaleAloRowInput,
