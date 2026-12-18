@@ -3104,10 +3104,11 @@ impl FittedModel {
                 Ok(stateful.or_else(|| link.map(InverseLink::Standard)))
             }
             FittedFamily::MarginalSlope { base_link, .. } => Ok(Some(base_link.clone())),
-            FittedFamily::Survival { .. }
-            | FittedFamily::LatentSurvival { .. }
-            | FittedFamily::LatentBinary { .. } => Ok(None),
-            FittedFamily::TransformationNormal { .. } => Ok(None),
+            // Its family state has no field for a link. A likelihood on the hazard has none.
+            FittedFamily::Survival { .. } => Ok(self.payload().link.clone()),
+            FittedFamily::LatentSurvival { .. }
+            | FittedFamily::LatentBinary { .. }
+            | FittedFamily::TransformationNormal { .. } => Ok(None),
         }
     }
 
