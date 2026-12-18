@@ -966,7 +966,7 @@ pub(crate) fn best_new_atom(
     marks: usize,
     time_scale: f64,
     band: (f64, f64),
-    resolution: f64,
+    evidence_resolution: f64,
 ) -> Result<Option<NewAtom>, EventHistoryError> {
     let evaluate = |rho: f64| -> Result<GainPoint, EventHistoryError> {
         let [m0, m1, _] = covariance_score(subjects, marks, rho, time_scale);
@@ -1098,7 +1098,7 @@ pub(crate) fn best_new_atom(
             }
         }))
         .collect();
-    let ridge = empirical_bayes_ridge(&directions, resolution)?;
+    let ridge = empirical_bayes_ridge(&directions, evidence_resolution)?;
     let standardised_gain = if point.information > 0.0 {
         point.top * point.top.abs() / (4.0 * point.information)
     } else {
