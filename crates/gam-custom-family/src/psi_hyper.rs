@@ -427,7 +427,7 @@ impl<'a, F: CustomFamily + Clone + Send + Sync + 'static> JointPoint<'a, F> {
         mode: CustomFamilyOwnedMode,
         eval_mode: EvalMode,
     ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-        let same_rho = same_bits(&mode.rho, &self.rho);
+        let same_rho = same_bits(&mode.rho, self.rho());
         let same_hyper_values = same_bits(&mode.hyper_values, self.layout.values());
         if !same_rho || !same_hyper_values {
             return Err(CustomFamilyError::InvalidInput {

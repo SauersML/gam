@@ -155,12 +155,13 @@ impl OuterCriterion<'_> {
         rho: &'a Array1<f64>,
     ) -> Result<LabeledPoint<'a, F>, CustomFamilyError> {
         let OuterCriterion { specs, layout, .. } = *self;
+        let options = labeled_options_for_rho(self.options, specs, layout, rho)?;
         let parameters = layout.parameters_of(rho);
         let spread = JointPoint::of(
             layout.family_at(family, rho)?,
             specs,
             layout.penalty_counts.clone(),
-            &labeled_options_for_rho(self.options, specs, layout, rho)?,
+            &options,
             std::borrow::Cow::Owned(expand_labeled_log_lambdas(rho, layout)?),
             Arc::new(CustomFamilyHyperLayout::of_the_family(specs.len(), parameters)?),
         )?;
