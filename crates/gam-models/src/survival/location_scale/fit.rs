@@ -327,15 +327,16 @@ pub(crate) fn fit_survival_location_scale_terms(
     let invariant =
         |reason: String| FitFailure::raised(gam_problem::FailureCategory::Invariant, reason);
     // The inverse-link shape parameters (#2904) and a nonlinear baseline's
-    // shape θ (#3413) are family-owned outer coordinates. The family serves
-    // their first-order terms and declines the second-order ones, so a fit
-    // that carries either runs a gradient-only outer.
+    // shape θ (#3413) are family-owned outer coordinates.
     let link_shape0 = inverse_link_shape(&spec.inverse_link);
     let baseline_theta0 = spec
         .baseline_chart
         .as_ref()
         .map_or_else(|| Array1::zeros(0), |chart| chart.initial_theta().clone());
-    let outer_hessian_available = link_shape0.is_empty() && baseline_theta0.is_empty();
+    // The curvature of the prior along a baseline's shape reads the fifth derivative of a row,
+    // and a row with a wiggle ends at the fourth. The search then goes by the gradient alone.
+    let wiggles = spec.linkwiggle_block.is_some() || spec.timewiggle_block.is_some();
+    let outer_hessian_available = baseline_theta0.is_empty() || !wiggles;
 
     // The blocks that the preparation gets, so that both count the same strengths.
     let threshold_boot_block = build_survival_covariate_block_from_design(
@@ -496,6 +497,11 @@ pub(crate) fn fit_survival_location_scale_terms(
                     entry: b.offset_entry_theta_first.clone(),
                     exit: b.offset_exit_theta_first.clone(),
                     deriv: b.derivative_offset_exit_theta_first.clone(),
+                    second: [
+                        b.offset_entry_theta_second.clone(),
+                        b.offset_exit_theta_second.clone(),
+                        b.derivative_offset_exit_theta_second.clone(),
+                    ],
                 })
             }),
         })

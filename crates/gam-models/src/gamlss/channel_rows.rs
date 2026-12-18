@@ -347,7 +347,7 @@ fn pairs_of(places: &[usize], live: impl Fn(usize, usize) -> bool) -> Vec<(usize
 }
 
 /// The derivative of the first designs along one ψ, and that derivative applied
-/// to the current coefficients.
+/// to the current coefficients. A channel past the last one stands still.
 pub(crate) struct Motion {
     designs: Vec<PsiDesignMap>,
     values: Vec<Array1<f64>>,
@@ -361,6 +361,11 @@ impl Motion {
     ) -> Self {
         let values = applied(&designs, coefficients);
         Self { designs, values }
+    }
+
+    /// The designs stand still, and the value of channel `c` moves by `values[c]`.
+    pub(crate) fn of_values(values: Vec<Array1<f64>>) -> Self {
+        Self { designs: Vec::new(), values }
     }
 
     /// `X_a u`.
@@ -560,22 +565,35 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
     Ok((pairwise_sum(&values), score, hessian))
 }
 
-/// `V_a`, `s_a` and `H_a`, which is an operator as the designs' derivatives are.
+/// `V_a`, `s_a` and `H_a`, which is an operator as the designs' derivatives are, and a matrix
+/// where no design moves.
 pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
     channels: &Channels,
     a: &Motion,
     rows: &[R],
 ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-    let row_terms = |i: usize| {
+    let row_terms = |i: usize| -> Result<RowTerms<K, 2, 2>, String> {
         let row = &rows[i];
         let (gradient, hessian) = row.gradient_hessian();
         let z = channels.at(&a.values, i);
-        Ok(RowTerms::<K, 2, 2> {
+        Ok(RowTerms {
             value: dot(&gradient, &z),
             score: [times(&hessian, &z), gradient],
             curvature: [row.curvature(&[&z])?, row.straight(&[]).unwrap_or(hessian)],
         })
     };
+    if a.designs.is_empty() {
+        let (objective_psi, score_psi, hessian_psi) = channels.sums(|i| {
+            let RowTerms { value, score: [score, _], curvature: [curvature, _] } = row_terms(i)?;
+            Ok((value, score, curvature))
+        })?;
+        return Ok(gam_problem::ExactNewtonJointPsiTerms {
+            objective_psi,
+            score_psi,
+            hessian_psi,
+            hessian_psi_operator: None,
+        });
+    }
     let n = channels.designs[0].matrix().nrows();
     let total = channels.coefficient_count();
     let count = channels.designs.len();

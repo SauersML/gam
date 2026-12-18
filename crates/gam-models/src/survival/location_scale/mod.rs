@@ -16,9 +16,9 @@
 //! - `wiggle_row`       — the row program with a link wiggle, a time wiggle or both.
 //! - `far_tail`         — the entry and exit terms of a far-tail row, added.
 //! - `channel_rows`     — the rows as channels of the coefficients: the gradient, the
-//!                          Hessian and its derivatives, and the design motions.
+//!                          Hessian and its derivatives, and what a hyperparameter moves.
 //! - `wiggle_geometry`  — the rows' indices at one β, and the wiggles that bend them.
-//! - `baseline_theta`   — the parametric baseline's shape as outer hyper axes.
+//! - `baseline_theta`   — the parametric baseline's shape, which moves the time channels.
 //! - `covariate_blocks` — covariate-block preparation, time-varying tensor designs,
 //!                          and the spatial-ψ transform.
 //! - `time_block`       — time-block identifiability, structural constraints, the
@@ -36,8 +36,7 @@
 use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, JointPoint, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
 
 use gam_problem::{
-    DenseMatrixHyperOperator, DriftDerivResult, ExactNewtonJointPsiSecondOrderTerms,
-    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, HyperOperator,
+    DenseMatrixHyperOperator, ExactNewtonJointPsiWorkspace, HyperOperator,
 };
 
 use gam_linalg::faer_ndarray::{
@@ -68,9 +67,7 @@ use gam_linalg::matrix::{
     SymmetricMatrix, symmetrize,
 };
 
-use gam_solve::mixture_link::{
-    inverse_link_jet_for_inverse_link, inverse_link_pdfthird_derivative_for_inverse_link,
-};
+use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 
 use gam_solve::pirls::LinearInequalityConstraints;
 

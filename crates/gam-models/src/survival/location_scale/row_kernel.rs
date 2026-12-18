@@ -648,87 +648,6 @@ impl SurvivalLocationScaleFamily {
         })
     }
 
-    /// How many shape parameters the inverse link has, when `axis` can be a hyper axis of
-    /// the joint fit; `None` when it has none.
-    fn link_shape_axes(&self, axis: usize) -> Result<Option<usize>, String> {
-        let axes = self.link_param_axis_count();
-        if axes == 0 {
-            return Ok(None);
-        }
-        if axis >= axes {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "inverse-link shape axis {axis} is out of range for a link with {axes} free \
-                     parameters"
-                ),
-            }
-            .into());
-        }
-        if self.x_link_wiggle.is_some() {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: "inverse-link shape hyper axes are not available with a link wiggle block"
-                    .to_string(),
-            }
-            .into());
-        }
-        Ok(Some(axes))
-    }
-
-    /// Every row's partial along inverse-link shape axis `axis` of `axes`.
-    fn link_shape_partials(
-        &self,
-        dynamic: &SurvivalDynamicGeometry,
-        axis: usize,
-        axes: usize,
-    ) -> Result<Vec<Option<SurvivalExactRowKernel>>, String> {
-        self.each_row(|row| Ok(Some(self.link_shape_partial_rows(dynamic, row, axes)?[axis])))
-    }
-
-    /// First-order terms of inverse-link shape axis `axis` as a family-owned
-    /// hyper axis (#2904): `objective_psi = ∂(−ℓ)/∂θ`, `score_psi = ∂θ ∇_β(−ℓ)`
-    /// and `hessian_psi = ∂θ ∇²_β(−ℓ)`, at fixed β: the score and the Hessian of the row's
-    /// partial ([`Self::link_shape_partial_rows`]). `None` when the link has no free
-    /// parameters.
-    pub(crate) fn link_param_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        let Some(axes) = self.link_shape_axes(axis)? else {
-            return Ok(None);
-        };
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let partials = self.link_shape_partials(&dynamic, axis, axes)?;
-        let objective_psi: f64 =
-            partials.iter().flatten().map(|partial| partial.u0[0] + partial.u1[0]).sum();
-        let moved = self.derivatives_of(&dynamic, partials)?;
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi: moved.gradient()?,
-            hessian_psi: moved.hessian()?,
-            hessian_psi_operator: None,
-        }))
-    }
-
-    /// Mixed coefficient drift `D_β H_θ[u]` of the observed information along
-    /// inverse-link shape axis `axis` (#2904): the β-directional
-    /// derivative of `link_param_joint_psi_terms`' `hessian_psi`, which the
-    /// explicit-ψ Jeffreys score correction and curvature drift read along every
-    /// coefficient axis. `None` when the link has no free parameters.
-    pub(crate) fn link_param_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-        d: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some(axes) = self.link_shape_axes(axis)? else {
-            return Ok(None);
-        };
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let partials = self.link_shape_partials(&dynamic, axis, axes)?;
-        self.derivatives_of(&dynamic, partials)?.hessian_along(d).map(Some)
-    }
-
     /// The predictor state of `row` in `dynamic`: the one construction every
     /// likelihood consumer shares, so the scaled time channels and the log
     /// rate scale cannot be paired with the wrong row or left out.
@@ -798,6 +717,7 @@ mod fifth_order_lowering_tests {
             log_scale: W * d,
             far_tail: None,
             log_likelihood: 0.0,
+            ends_at_fourth: false,
         }
     }
 
@@ -877,6 +797,7 @@ mod row_lowering_tests {
             log_scale: 1.3 * d,
             far_tail: None,
             log_likelihood: 0.0,
+            ends_at_fourth: false,
         };
         ([0.4, -0.7, 0.2, 0.8, -0.35, 0.11, -0.25, 0.31, -0.17], kernel)
     }

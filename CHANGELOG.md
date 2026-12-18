@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A learned link or baseline shape in a survival location-scale fit is searched with exact curvature.** With
+  `link(type=beta-logistic)`, a blended link, or a Weibull, Gompertz or Gompertz-Makeham baseline, the search for
+  the smoothing went by the gradient alone, and what it ended on was judged without the criterion's curvature.
+  Both use the exact second derivatives now. A baseline shape beside `timewiggle()` or `linkwiggle()` is still
+  searched by the gradient ([#3201](https://github.com/SauersML/gam/issues/3201)).
 - **`scale_dimensions=` of `gamfit.fit` and `--scale-dimensions` of `gam fit` are gone.** Ask for one length scale
   per axis in the term: `gamfit.fit(data, "y ~ matern(x, z, scale_dims=true)")` instead of
   `gamfit.fit(data, "y ~ matern(x, z)", scale_dimensions=True)`. Thin plates of several covariates take it too, as in

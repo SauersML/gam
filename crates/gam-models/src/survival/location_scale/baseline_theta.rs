@@ -1,51 +1,51 @@
-//! The parametric baseline's shape θ as family-owned outer hyper axes (#3413).
+//! The parametric baseline's shape θ as outer hyperparameters of the family (#3413).
 //!
-//! A non-linear baseline target (Weibull, Gompertz, Gompertz–Makeham) enters
-//! the survival location-scale likelihood only through the time block's fixed
-//! offsets: `offset(θ) = fixed + b(θ)` on the stacked `[exit; entry; deriv]`
-//! channels. The outer REML/LAML criterion is therefore a smooth function of θ
-//! whose partials at fixed β are the partials of the row likelihood along the
-//! offset tangent `∂b/∂θ_k`.
-//!
-//! An offset shift along a tangent `t` is exactly a new time-block column `t`
-//! whose coefficient is held at zero: the time block's predictor is linear in
-//! its stacked design, every downstream quantity (the time warp, its wiggle
-//! evaluated at the base predictor, the link wiggle) reads the time block only
-//! through that predictor, and the time block's Jacobian is the design pushed
-//! through the same chain rule. So prepending `t` as coefficient 0 of the
-//! time block gives, at `β₀ = 0`,
-//!
-//! * `∂(−ℓ)/∂θ_k            = ∂(−ℓ)/∂β₀`,
-//! * `∂θ_k ∇_β(−ℓ)          = H[1.., 0]`,
-//! * `∂θ_k ∇²_β(−ℓ)         = (D_β H[e₀])[1.., 1..]`,
-//! * `D_β(∂θ_k ∇²_β(−ℓ))[u] = (D²_β H[e₀, (0, u)])[1.., 1..]`,
-//!
-//! all from the family's own exact row program, with and without a link or
-//! time wiggle. No second model of the likelihood is kept.
+//! A nonlinear baseline (Weibull, Gompertz, Gompertz–Makeham) enters the likelihood only through
+//! the time block's offsets at entry, at exit and of the rate, `offset(θ) = fixed + b(θ)`. So θ moves
+//! the values of the three time channels by the partials of `b`, with every design at rest, and the
+//! terms of the criterion are those of any [`Motion`] of the channels, with a wiggle or without.
 
 use super::*;
+use crate::gamlss::channel_rows::Motion;
+use ndarray::Array3;
 
-/// Per-row θ-tangents of the baseline time offsets, one column per baseline
-/// shape axis: `entry[i, k] = ∂b_entry(i)/∂θ_k` (zero for a row entering at the
-/// origin), `exit[i, k] = ∂b_exit(i)/∂θ_k`, `deriv[i, k] = ∂b'_exit(i)/∂θ_k`.
+/// The partials of the baseline's time offsets in its shape, by row.
 #[derive(Clone, Debug)]
 pub struct SurvivalBaselineThetaTangents {
+    /// `∂b/∂θ_k` at entry, one column per shape axis; zero for a row that enters at the origin.
     pub entry: Array2<f64>,
+    /// The same at exit.
     pub exit: Array2<f64>,
+    /// The same of the rate at exit.
     pub deriv: Array2<f64>,
+    /// `∂²b/∂θ_j∂θ_k` at entry, at exit and of the rate.
+    pub second: [Array3<f64>; 3],
 }
 
 impl SurvivalBaselineThetaTangents {
     pub fn axis_count(&self) -> usize {
         self.exit.ncols()
     }
-}
 
-fn prepend_column(design: &Array2<f64>, column: ArrayView1<'_, f64>) -> Array2<f64> {
-    let mut out = Array2::<f64>::zeros((design.nrows(), design.ncols() + 1));
-    out.column_mut(0).assign(&column);
-    out.slice_mut(s![.., 1..]).assign(design);
-    out
+    /// The partials at entry, at exit and of the rate along the shape axis `axes`, or along two.
+    pub(crate) fn along(&self, axes: &[usize]) -> Result<[Array1<f64>; 3], String> {
+        let count = self.axis_count();
+        match *axes {
+            [axis] if axis < count => Ok([&self.entry, &self.exit, &self.deriv]
+                .map(|partials| partials.column(axis).to_owned())),
+            [i, j] if i.max(j) < count => Ok(self
+                .second
+                .each_ref()
+                .map(|partials| partials.slice(s![.., i, j]).to_owned())),
+            _ => Err(SurvivalLocationScaleError::DimensionMismatch {
+                reason: format!(
+                    "no first or second derivative along the shape axes {axes:?} of a baseline \
+                     with {count} shape parameters"
+                ),
+            }
+            .into()),
+        }
+    }
 }
 
 impl SurvivalLocationScaleFamily {
@@ -55,115 +55,13 @@ impl SurvivalLocationScaleFamily {
         self.inverse_link.shape_dim()
     }
 
-    /// The family and block states with baseline tangent `axis` prepended as
-    /// time-block coefficient 0 at value zero. The predictor, and so every
-    /// likelihood quantity at the current β, is unchanged.
-    fn baseline_theta_pseudo_column(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-    ) -> Result<(Self, Vec<ParameterBlockState>), String> {
+    /// The motion of the time channels along one shape axis of the baseline or along two.
+    pub(super) fn baseline_motion(&self, axes: &[usize]) -> Result<Motion, String> {
         let tangents = self.baseline_theta_tangents.as_ref().ok_or_else(|| {
-            SurvivalLocationScaleError::InvalidConfiguration {
-                reason: format!(
-                    "baseline θ hyper axis {axis} requested but the family carries no baseline \
-                     tangents"
-                ),
-            }
-            .to_string()
+            String::from(SurvivalLocationScaleError::InvalidConfiguration {
+                reason: format!("the family has no baseline with the shape axes {axes:?}"),
+            })
         })?;
-        let count = tangents.axis_count();
-        if axis >= count {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "baseline θ hyper axis {axis} is out of range for a baseline with {count} \
-                     shape parameters"
-                ),
-            }
-            .into());
-        }
-        if block_states.len() != self.expected_blocks() {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "baseline θ hyper terms expect {} block states, got {}",
-                    self.expected_blocks(),
-                    block_states.len()
-                ),
-            }
-            .into());
-        }
-        let mut augmented = self.clone();
-        augmented.x_time_entry = Arc::new(prepend_column(
-            &self.x_time_entry,
-            tangents.entry.column(axis),
-        ));
-        augmented.x_time_exit = Arc::new(prepend_column(
-            &self.x_time_exit,
-            tangents.exit.column(axis),
-        ));
-        augmented.x_time_deriv = Arc::new(prepend_column(
-            &self.x_time_deriv,
-            tangents.deriv.column(axis),
-        ));
-        // The pseudo coefficient is never stepped, so it carries no feasibility
-        // constraint; the tangent is not re-applied inside the augmented family.
-        augmented.time_linear_constraints = None;
-        augmented.baseline_theta_tangents = None;
-        let mut states = block_states.to_vec();
-        let time = &block_states[Self::BLOCK_TIME];
-        let mut beta = Array1::<f64>::zeros(time.beta.len() + 1);
-        beta.slice_mut(s![1..]).assign(&time.beta);
-        states[Self::BLOCK_TIME] = ParameterBlockState {
-            beta,
-            eta: time.eta.clone(),
-        };
-        Ok((augmented, states))
-    }
-
-    /// First-order terms of baseline shape axis `axis` as a family-owned hyper
-    /// axis: `objective_psi = ∂(−ℓ)/∂θ`, `score_psi = ∂θ ∇_β(−ℓ)` and
-    /// `hessian_psi = ∂θ ∇²_β(−ℓ)` at fixed β, in the unscaled observed
-    /// information the other ψ terms use.
-    pub(crate) fn baseline_theta_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        let (augmented, states) = self.baseline_theta_pseudo_column(block_states, axis)?;
-        let loss = augmented.derivatives(&states)?;
-        // The pseudo coefficient is the first of the time block, the first of the blocks.
-        let objective_psi = loss.gradient()?[0];
-        let hessian = loss.hessian()?;
-        let score_psi = hessian.slice(s![1.., 0]).to_owned();
-        let mut pseudo_axis = Array1::<f64>::zeros(hessian.nrows());
-        pseudo_axis[0] = 1.0;
-        let d_hessian = loss.hessian_along(&pseudo_axis)?;
-        let hessian_psi = d_hessian.slice(s![1.., 1..]).to_owned();
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator: None,
-        }))
-    }
-
-    /// Mixed coefficient drift `D_β H_θ[u]` of the observed information along
-    /// baseline shape axis `axis`: the β-directional derivative of
-    /// [`Self::baseline_theta_joint_psi_terms`]' `hessian_psi`, read by the
-    /// explicit-ψ Jeffreys score correction and curvature drift.
-    pub(crate) fn baseline_theta_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        axis: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let (augmented, states) = self.baseline_theta_pseudo_column(block_states, axis)?;
-        let mut pseudo_axis = Array1::<f64>::zeros(d_beta_flat.len() + 1);
-        pseudo_axis[0] = 1.0;
-        let mut direction = Array1::<f64>::zeros(d_beta_flat.len() + 1);
-        direction.slice_mut(s![1..]).assign(d_beta_flat);
-        let loss = augmented.derivatives(&states)?;
-        let second = loss.hessian_along_both(&pseudo_axis, &direction)?;
-        Ok(Some(second.slice(s![1.., 1..]).to_owned()))
+        Ok(Motion::of_values(tangents.along(axes)?.into()))
     }
 }

@@ -85,19 +85,32 @@ impl SurvivalLocationScaleFamily {
             let map = resolve_custom_family_x_psi_map(axis, 3 * n, p, 2 * n..3 * n, RATE);
             return moved_rows(specs, map, &rows).map(Some);
         }
-        let shape = layout
-            .family_axis(psi)
-            .and_then(|axis| axis.checked_sub(self.link_param_axis_count()));
-        let (Some(shape), Some(tangents)) = (shape, &self.baseline_theta_tangents) else {
-            return Ok(None);
-        };
-        let still = Array2::zeros((rows.len(), joint_width(specs)));
-        let bounds = -tangents.deriv.column(shape).select(Axis(0), &rows);
-        LinearInequalityConstraints::new(still, bounds).map(Some)
+        self.moved_by_the_baseline(specs, layout, &[psi], &rows)
     }
 
-    /// The second derivative of these rows along two design axes; the caller refuses any other
-    /// pair.
+    /// The derivative of these rows along the baseline's shape axes `psis`, one or two: they move
+    /// the offset of the time transform's rate. `None` where another axis is among them.
+    fn moved_by_the_baseline(
+        &self,
+        specs: &[ParameterBlockSpec],
+        layout: &CustomFamilyHyperLayout,
+        psis: &[usize],
+        rows: &[usize],
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        let links = self.link_param_axis_count();
+        let shapes = psis.iter().map(|&psi| layout.family_axis(psi)?.checked_sub(links));
+        let (Some(shapes), Some(tangents)) =
+            (shapes.collect::<Option<Vec<usize>>>(), &self.baseline_theta_tangents)
+        else {
+            return Ok(None);
+        };
+        let [_, _, rate] = tangents.along(&shapes)?;
+        let still = Array2::zeros((rows.len(), joint_width(specs)));
+        LinearInequalityConstraints::new(still, -rate.select(Axis(0), rows)).map(Some)
+    }
+
+    /// The second derivative of these rows along two design axes, or along two shapes of the
+    /// baseline. An axis of either kind doesn't move what the other moves.
     pub(crate) fn event_rate_bounds_along_both(
         &self,
         specs: &[ParameterBlockSpec],
@@ -110,7 +123,7 @@ impl SurvivalLocationScaleFamily {
         let (Some((block_i, _, first)), Some((block_j, _, second))) =
             (layout.design_derivative(psi_i), layout.design_derivative(psi_j))
         else {
-            return Ok(None);
+            return self.moved_by_the_baseline(specs, layout, &[psi_i, psi_j], &rows);
         };
         if [block_i, block_j] != [Self::BLOCK_THRESHOLD; 2] {
             return Ok(None);

@@ -1,14 +1,15 @@
 //! The survival location-scale row as a [`ChannelRow`]: the gradient of a fit, its Hessian and
-//! that matrix's derivatives, and what a ψ that moves the location or the log-σ design adds to
-//! the joint criterion ([`design_motion`]), all out of the row programs.
+//! that matrix's derivatives, and what a ψ that moves the location or the log-σ design, the shape
+//! of the inverse link or that of the baseline adds to the joint criterion ([`design_motion`]),
+//! all out of the row programs.
 
 use super::far_tail::End;
 use super::wiggle_row::{Bend, ENTRY_ORDERS, EXIT_ORDERS, LOCATION};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::gamlss::SharedDesign;
-use crate::gamlss::channel_rows::ChannelRow;
-use crate::gamlss::design_motion;
+use crate::gamlss::channel_rows::{ChannelRow, Motion};
+use crate::gamlss::design_motion::{self, Partial, PsiMotion};
 use crate::gamlss::likelihood_rows::{
     ChannelDesign, ChannelRowFamily, LikelihoodRows, PointDerivatives, PointRows,
 };
@@ -110,13 +111,17 @@ impl ChannelRow<SLS_ROW_K> for SurvivalLsRow {
         let Some((primary, kernel)) = &self.likelihood else {
             return Ok([[0.0; SLS_ROW_K]; SLS_ROW_K]);
         };
+        if kernel.ends_at_fourth {
+            return Err("the partial along a link's shape ends at its fourth derivative".to_string());
+        }
         let [z, w, v] = along.map(|direction| self.tied.spread(direction));
         Ok(self.tied.gather_both(sls_row_fifth_generated(primary, kernel, &z, &w, &v)))
     }
 }
 
 impl SurvivalLocationScaleFamily {
-    /// What the ψ of the location and log-σ designs add to the joint criterion.
+    /// What the ψ of the location and log-σ designs and the family's own add to the joint
+    /// criterion.
     pub(crate) fn design_motion(
         &self,
         block_states: &[ParameterBlockState],
@@ -172,9 +177,7 @@ impl SurvivalLocationScaleFamily {
     ) -> Result<(f64, Box<dyn PointDerivatives>), String> {
         let dynamic = self.build_dynamic_geometry(block_states)?;
         let parts = self.parts_at(&dynamic, 0.0)?;
-        let values = parts.iter().map(|parts| parts.map_or(0.0, |parts| parts.log_likelihood));
-        let log_likelihood = pairwise_sum(&values.collect::<Vec<f64>>());
-        Ok((log_likelihood, self.derivatives_of(&dynamic, parts)?))
+        Ok((log_likelihood_of(&parts), self.derivatives_of(&dynamic, parts)?))
     }
 
     /// The log-likelihood at `block_states` and its gradient in the joint coefficients.
@@ -196,23 +199,73 @@ impl SurvivalLocationScaleFamily {
         parts: Vec<Option<SurvivalExactRowKernel>>,
     ) -> Result<Box<dyn PointDerivatives>, String> {
         if self.has_wiggle() {
-            let wiggles = self.wiggles(dynamic)?;
-            let rows = self.wiggle_rows(dynamic, &wiggles, parts);
-            Ok(self.reading::<SLS_WIGGLE_K, _>(&self.wiggle_designs(wiggles), rows))
+            Ok(Box::new(self.wiggle_point(dynamic, parts)?))
         } else {
-            let rows = self.plain_rows(dynamic, parts);
-            Ok(self.reading::<SLS_ROW_K, _>(&self.plain_designs(), rows))
+            Ok(Box::new(self.plain_point(dynamic, parts)))
         }
     }
 
-    fn reading<const K: usize, R: ChannelRow<K> + Send + Sync + 'static>(
+    fn wiggle_point(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        parts: Vec<Option<SurvivalExactRowKernel>>,
+    ) -> Result<PointRows<SLS_WIGGLE_K, SurvivalLsWiggleRow>, String> {
+        let wiggles = self.wiggles(dynamic)?;
+        let rows = self.wiggle_rows(dynamic, &wiggles, parts);
+        Ok(self.reading(&self.wiggle_designs(wiggles), rows))
+    }
+
+    fn plain_point(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        parts: Vec<Option<SurvivalExactRowKernel>>,
+    ) -> PointRows<SLS_ROW_K, SurvivalLsRow> {
+        self.reading(&self.plain_designs(), self.plain_rows(dynamic, parts))
+    }
+
+    fn reading<const K: usize, R: ChannelRow<K> + Send + Sync>(
         &self,
         designs: &[ChannelDesign],
         rows: Vec<R>,
-    ) -> Box<dyn PointDerivatives> {
+    ) -> PointRows<K, R> {
         let rows = LikelihoodRows { rows, basis: Vec::new() };
         let channels = rows.reading(designs, &self.joint_block_offsets());
-        Box::new(PointRows::<K, R> { channels, rows: rows.rows })
+        PointRows { channels, rows: rows.rows }
+    }
+
+    /// [`ChannelRowFamily::own_motion`]. The shape parameters of the inverse link come first, in the
+    /// link's own order, and move the likelihood (#2904). Those of the parametric baseline follow
+    /// and move the time channels (#3413). `point` makes the loss of rows with given likelihoods.
+    fn motion_of_a_shape<const K: usize, R: ChannelRow<K> + Send + Sync>(
+        &self,
+        block_states: &[ParameterBlockState],
+        axes: &[usize],
+        point: impl FnOnce(
+            &SurvivalDynamicGeometry,
+            Vec<Option<SurvivalExactRowKernel>>,
+        ) -> Result<PointRows<K, R>, String>,
+    ) -> Result<PsiMotion<K, R>, String> {
+        let links = self.link_param_axis_count();
+        if axes.iter().any(|&axis| axis >= links) {
+            let shapes: Option<Vec<usize>> =
+                axes.iter().map(|axis| axis.checked_sub(links)).collect();
+            // A link and a baseline move nothing together: neither reads the other.
+            return Ok(PsiMotion::Channels(match shapes {
+                Some(shapes) => self.baseline_motion(&shapes)?,
+                None => Motion::of_values(Vec::new()),
+            }));
+        }
+        if self.x_link_wiggle.is_some() {
+            return Err(SurvivalLocationScaleError::InvalidConfiguration {
+                reason: "inverse-link shape hyper axes are not available with a link wiggle block"
+                    .to_string(),
+            }
+            .into());
+        }
+        let dynamic = self.build_dynamic_geometry(block_states)?;
+        let parts = self.each_row(|row| self.link_shape_partial(&dynamic, row, axes))?;
+        let value = -log_likelihood_of(&parts);
+        Ok(PsiMotion::Likelihood(Partial { value, loss: point(&dynamic, parts)? }))
     }
 
     /// The likelihood of every row at `dynamic`, its parts divided by `exp(log_scale)`.
@@ -374,6 +427,12 @@ impl SurvivalLocationScaleFamily {
     }
 }
 
+/// The log-likelihood of rows with these parts.
+fn log_likelihood_of(parts: &[Option<SurvivalExactRowKernel>]) -> f64 {
+    let values = parts.iter().map(|parts| parts.map_or(0.0, |parts| parts.log_likelihood));
+    pairwise_sum(&values.collect::<Vec<f64>>())
+}
+
 /// A monotone wiggle at every row's exit and entry index.
 struct BentRows {
     /// The derivatives of its basis that the Taylor channels read, exit before entry.
@@ -427,6 +486,16 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
         let rows = self.plain_rows(&dynamic, self.parts_at(&dynamic, 0.0)?);
         Ok(LikelihoodRows { rows, basis: Vec::new() })
     }
+
+    fn own_motion(
+        &self,
+        block_states: &[ParameterBlockState],
+        axes: &[usize],
+    ) -> Result<PsiMotion<SLS_ROW_K, SurvivalLsRow>, String> {
+        self.motion_of_a_shape(block_states, axes, |dynamic, parts| {
+            Ok(self.plain_point(dynamic, parts))
+        })
+    }
 }
 
 impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
@@ -456,5 +525,15 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         let wiggles = self.wiggles(&dynamic)?;
         let rows = self.wiggle_rows(&dynamic, &wiggles, self.parts_at(&dynamic, 0.0)?);
         Ok(LikelihoodRows { rows, basis: Vec::new() })
+    }
+
+    fn own_motion(
+        &self,
+        block_states: &[ParameterBlockState],
+        axes: &[usize],
+    ) -> Result<PsiMotion<SLS_WIGGLE_K, SurvivalLsWiggleRow>, String> {
+        self.motion_of_a_shape(block_states, axes, |dynamic, parts| {
+            self.wiggle_point(dynamic, parts)
+        })
     }
 }
