@@ -209,6 +209,28 @@ def test_a_term_that_does_not_exist_is_refused_with_what_does(term, message):
         gamfit.validate_formula(_categorical_frame(), f"y ~ {term}")
 
 
+@pytest.mark.parametrize(
+    ("category", "change", "message"),
+    [
+        ("DataError", {"exit": ["4", "soon"]}, "subjects table has 'soon' in row 2 of the column 'exit'"),
+        ("DataError", {"exit": pd.to_datetime(["2020-01-01", "2021-01-01"])}, "a date to days since"),
+        ("DataError", {"exit": [0.5, 4.0]}, "after its exit"),
+        ("DataError", {"leave": [4.0, 4.0]}, r"subjects table has no column 'exit'; it has \['id'"),
+        ("FormulaError", {"formula": "s(time"}, ""),
+        ("FormulaError", {"marks": {"visit": "often"}}, "unknown mark kind"),
+    ],
+)
+def test_an_event_history_says_whether_a_table_or_the_call_is_wrong(category, change, message):
+    subjects = {"id": ["a", "b"], "entry": [0.0, 0.0], "exit": [4.0, 4.0]}
+    call = {"formula": "1", "marks": {"visit": "recurrent"}}
+    for name, value in change.items():
+        (call if name in call else subjects)[name] = value
+    if "leave" in subjects:
+        del subjects["exit"]
+    with pytest.raises(getattr(gamfit.errors, category), match=message):
+        gamfit.fit_event_history(subjects, [{"id": "a", "time": 1.0, "mark": "visit"}], **call)
+
+
 def test_a_document_that_is_no_model_is_refused_in_words():
     with pytest.raises(gamfit.errors.DataError, match="names no kind"):
         gamfit.loads(b'{"a": 1}')
