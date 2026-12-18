@@ -1136,6 +1136,60 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
     );
 }
 
+/// Many penalties on few rows take their pairs from one product of the rows, and on many rows from
+/// one Gram for each penalty.
+#[test]
+fn outer_hessian_of_many_penalties_matches_its_definition_on_few_and_on_many_rows() {
+    let (p, k) = (8, 8);
+    let wave = |a: f64, i: usize, j: usize| (a * (i + 1) as f64 + 0.9 * (j * j) as f64).sin();
+    let h = Array2::from_shape_fn((p, p), |(i, j)| {
+        if i == j { 2.0 + 0.3 * i as f64 } else { 0.4 / (1 + i + j) as f64 }
+    });
+    let lambdas: Vec<f64> = (0..k).map(|i| (0.8 * i as f64 - 2.0).exp()).collect();
+    for (n, by_rows) in [(6, true), (300, false)] {
+        assert_eq!(rows_answer_sooner(n + k, p, k), by_rows);
+        let x = Array2::from_shape_fn((n, p), |(i, j)| wave(1.7, i, j));
+        let backends: [Arc<dyn HessianFactorization>; 2] = [
+            Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap()),
+            factor_joint_hessian(&h, PseudoLogdetMode::PositiveDefinite).unwrap(),
+        ];
+        for hessian_op in backends {
+            let solution = InnerSolution {
+                hessian_op,
+                beta: Array1::from_shape_fn(p, |j| wave(0.6, j, 1)),
+                penalty_coords: (0..k)
+                    .map(|i| {
+                        let root = Array2::from_shape_fn((1, p), |(_, j)| wave(2.3, i, j));
+                        PenaltyCoordinate::from_dense_root(root)
+                    })
+                    .collect(),
+                penalty_logdet: PenaltyLogdetDerivs {
+                    value_error: 0.0,
+                    value: 0.0,
+                    first: Array1::zeros(k),
+                    second: Some(Array2::zeros((k, k))),
+                },
+                deriv_provider: Arc::new(SinglePredictorGlmDerivatives {
+                    c_array: Array1::from_shape_fn(n, |i| wave(1.1, i, 2)),
+                    d_array: Some(Array1::from_shape_fn(n, |i| wave(0.4, i, 3))),
+                    x_transformed: DesignMatrix::Dense(
+                        gam_linalg::matrix::DenseDesignMatrix::from(x.clone()),
+                    ),
+                    mode_response_rhs: None,
+                }),
+                n_observations: n,
+                dispersion: DispersionHandling::Fixed {
+                    phi: 1.0,
+                    include_logdet_h: true,
+                    include_logdet_s: true,
+                },
+                ..plain_solution()
+            };
+            assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
+        }
+    }
+}
+
 /// #740: ψψ pairs read from the direction-contracted hook must give the outer Hessian the pair
 /// callback gives. The hook here is the `α`-contraction of the same constant ψψ pairs over two ψ
 /// coordinates. The family side of the gate (contracted kernel == per-pair) lives in

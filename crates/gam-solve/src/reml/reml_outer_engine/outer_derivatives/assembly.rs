@@ -396,6 +396,25 @@ fn logdet_cross_traces(
 ) -> Result<Vec<f64>, String> {
     let solution = first.solution;
     let hop = &*solution.hessian_op;
+    // `F` with `H⁻¹ = F·Fᵀ`, where it leaves no direction out.
+    let whole = match spectral {
+        Some(ds) => ds
+            .logdet_hessian_kernel_factor()
+            .filter(|_| ds.active_mask.iter().all(|&active| active)),
+        None => factor.map(|(factor, _)| factor).filter(|_| hop.left_out().is_none()),
+    };
+    if let Some(ingredients) = solution.deriv_provider.scalar_glm_ingredients()
+        && let Some(whole) = whole.filter(|_| solution.penalty_subspace_trace.is_none())
+        && let Some(roots) = coords.iter().map(|coord| coord.penalty).collect::<Option<Vec<_>>>()
+        && rows_answer_sooner(
+            ingredients.x.nrows() + roots.iter().map(|root| root.root.nrows()).sum::<usize>(),
+            whole.ncols(),
+            roots.len(),
+        )
+    {
+        let apart = spectral.is_some();
+        return Ok(row_cross_traces(hop, whole, &ingredients, coords, &roots, apart, indices));
+    }
     if let Some(ds) = spectral {
         let rotate = |drift: &DriftDerivResult| {
             EigenbasisDrift::Rotated(match drift {
@@ -476,6 +495,80 @@ fn logdet_cross_traces(
             .collect();
     }
     Ok(factored_cross_traces(hop, &roots, &drifts, indices))
+}
+
+/// Whether [`row_cross_traces`] multiplies less than one `p × p` Gram for each of `k` coordinates.
+pub(crate) fn rows_answer_sooner(rows: usize, p: usize, k: usize) -> bool {
+    rows * (p + 2 * k) < k * p * p
+}
+
+/// [`logdet_cross_traces`] of a GLM over its smoothing parameters, from one product of the rows.
+///
+/// With `H⁻¹ = F·Fᵀ` every `FᵀḢᵢF` is a Gram `Yᵀdiag(ωᵢ)Y` of the same rows `Y`: those of `XF`, under
+/// `−c⊙Xvᵢ`, and those of the penalties' roots, each under its own strength. So
+/// `tr(H⁻¹ḢᵢH⁻¹Ḣⱼ) = ωᵢᵀ(M∘M)ωⱼ` with `M = Y·Yᵀ`. The square of a penalty with itself is left out
+/// where the caller forms it with the trace: if `apart`, and for a penalty the backend holds as rows.
+fn row_cross_traces(
+    hop: &dyn HessianFactorization,
+    factor: &Array2<f64>,
+    ingredients: &ScalarGlmIngredients<'_>,
+    coords: &[OuterCoordinate<'_>],
+    roots: &[BlockRootDrift<'_>],
+    apart: bool,
+    indices: &[(usize, usize)],
+) -> Vec<f64> {
+    use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
+    const CHUNK: usize = 256;
+    let x = ingredients.x;
+    let roots: Vec<(Array2<f64>, f64, bool)> = roots
+        .iter()
+        .enumerate()
+        .map(|(index, root)| match hop.penalty_range(index, root.scale) {
+            Some(range) => (range.rows().to_owned(), 1.0, true),
+            None => {
+                (DenseSpectralOperator::block_root_through(factor, root), root.scale, apart)
+            }
+        })
+        .collect();
+    let total = x.nrows() + roots.iter().map(|(root, ..)| root.nrows()).sum::<usize>();
+    let mut rows = Array2::<f64>::zeros((total, factor.ncols()));
+    for_each_shared_projected_row_chunk(x, factor, None, |range, xf| {
+        rows.slice_mut(ndarray::s![range, ..]).assign(&xf);
+    });
+    let mut weights = Array2::<f64>::zeros((total, coords.len()));
+    let mut left_out = Vec::with_capacity(roots.len());
+    let mut start = x.nrows();
+    for (index, (root, scale, own)) in roots.iter().enumerate() {
+        let moved = -(ingredients.c_array * &x.matrixvectormultiply(coords[index].v));
+        weights.slice_mut(ndarray::s![..x.nrows(), index]).assign(&moved);
+        let range = start..start + root.nrows();
+        rows.slice_mut(ndarray::s![range.clone(), ..]).assign(root);
+        weights.slice_mut(ndarray::s![range.clone(), index]).fill(*scale);
+        start = range.end;
+        if *own {
+            left_out.push(range);
+        }
+    }
+
+    // `M` is symmetric: each chunk meets itself, at half weight, and the rows after it.
+    let mut half = Array2::<f64>::zeros((coords.len(), coords.len()));
+    for start in (0..total).step_by(CHUNK) {
+        let end = (start + CHUNK).min(total);
+        let here = rows.slice(ndarray::s![start..end, ..]);
+        let mut met = fast_abt(&here, &rows.slice(ndarray::s![start.., ..]));
+        met.mapv_inplace(|value| value * value);
+        met.slice_mut(ndarray::s![.., ..end - start]).mapv_inplace(|value| 0.5 * value);
+        for range in &left_out {
+            let (first, last) = (range.start.max(start), range.end.min(end));
+            if first < last {
+                let (first, last, stop) = (first - start, last - start, range.end - start);
+                met.slice_mut(ndarray::s![first..last, first..stop]).fill(0.0);
+            }
+        }
+        let met = fast_ab(&met, &weights.slice(ndarray::s![start.., ..]));
+        half += &fast_atb(&weights.slice(ndarray::s![start..end, ..]), &met);
+    }
+    indices.iter().map(|&(i, j)| -(half[[i, j]] + half[[j, i]])).collect()
 }
 
 /// `−tr(H⁻¹ḢᵢH⁻¹Ḣⱼ) = −Σᵣ⟨Ḣᵢ H⁻¹eᵣ, H⁻¹Ḣⱼ eᵣ⟩` for every pair, in one pass over blocks of unit
@@ -586,6 +679,9 @@ fn second_response_traces(
     if !deriv.has_corrections() {
         return Ok(vec![0.0; indices.len()]);
     }
+    if let Some(ingredients) = ingredients {
+        return glm_second_response_traces(first, coords, indices, pairs, &ingredients, slope);
+    }
     let subspace = solution.penalty_subspace_trace.as_deref();
     let modes: Vec<&Array1<f64>> = coords.iter().map(|coord| coord.v).collect();
     let rhs_correction = deriv.mode_response_motion().required()?;
@@ -623,29 +719,6 @@ fn second_response_traces(
         })
         .collect::<Result<_, String>>()?;
 
-    // For `DᵦH[u] = Xᵀdiag(c⊙Xu)X` the trace is `uᵀXᵀ(c⊙h)` with `h = diag(X G Xᵀ)`, so one solve
-    // against `Xᵀ(c⊙h)` serves every `β̈`.
-    if let Some(ingredients) = ingredients {
-        let mode_kernel = solution.mode_response_operator();
-        let mut leverage = match subspace {
-            Some(kernel) => kernel.xt_projected_kernel_x_diagonal(ingredients.x),
-            None => solution.hessian_op.xt_logdet_kernel_x_diagonal(ingredients.x),
-        };
-        if let Some(free) = &solution.free_curvature {
-            leverage -= &free.leverage(ingredients.x);
-        }
-        let mut adjoint = compute_adjoint_z_c(&ingredients, mode_kernel, &leverage)?;
-        if let Some(slope) = slope {
-            adjoint.scaled_add(2.0, &mode_kernel.solve(slope));
-        }
-        let fourth = compute_fourth_derivative_trace_matrix(&ingredients, &modes, &leverage)?;
-        return Ok(indices
-            .iter()
-            .zip(&right_hand_sides)
-            .map(|(&(i, j), rhs)| rhs.dot(&adjoint) + fourth.as_ref().map_or(0.0, |q| q[[i, j]]))
-            .collect());
-    }
-
     let responses = first.second_responses(indices, &right_hand_sides)?;
     let responses: Vec<PairResponse> = indices
         .iter()
@@ -679,90 +752,66 @@ fn second_response_traces(
     .collect()
 }
 
-//   C[u]            = Xᵀ diag(c ⊙ Xu) X
-//   h^G             = diag(X G_ε(H) Xᵀ)
-//   v               = Xᵀ (c ⊙ h^G)
-//   z_c             = H⁻¹ v
-//   tr(G_ε C[u])    = uᵀ Xᵀ (c ⊙ h^G) = uᵀ v
-pub(crate) fn compute_adjoint_z_c(
-    ing: &ScalarGlmIngredients<'_>,
-    mode_kernel: &dyn HessianFactorization,
-    leverage: &Array1<f64>,
-) -> Result<Array1<f64>, String> {
-    let mut weighted = Array1::<f64>::zeros(ing.c_array.len());
-    Zip::from(&mut weighted)
-        .and(ing.c_array)
-        .and(leverage)
-        .for_each(|w, &c, &h| *w = c * h);
-    // Matrix-free Xᵀ · weighted via DesignMatrix transpose-apply, so
-    // operator-backed (Lazy) designs at large scale never densify.
-    let v = ing.x.transpose_vector_multiply(&weighted);
-    // tr(K_logdet C[u]) = u^T v with u = K_mode rhs. Thus the adjoint
-    // is K_mode v. The trace kernel enters through the leverage; the solve
-    // follows the stationarity Jacobian and its active-constraint geometry.
-    Ok(mode_kernel.solve(&v))
-}
-
-/// Compute every fourth-derivative trace for a coordinate set in one pass.
+/// [`second_response_traces`] of a single-predictor GLM, without a product per pair or coordinate
+/// with the design.
 ///
-/// For scalar GLM Hessian corrections,
+/// With `h = diag(X G Xᵀ)`, `tr(G·DᵦH[u]) = uᵀXᵀ(c⊙h)`, so one solve `z = K(Xᵀ(c⊙h) + 2·slope)`
+/// answers for every `β̈ = K·r`, and `r` is needed only in its product with `z`. There
+/// `DᵦH[β̇ⱼ]vᵢ = −Xᵀ(c⊙Xvⱼ⊙Xvᵢ)`, which joins the fourth derivative in one Gram of the modes' rows:
 ///
 /// ```text
-///   Q_ij = tr(G X' diag(d * (Xv_i) * (Xv_j)) X)
-///        = Σ_r d_r h^G_r (Xv_i)_r (Xv_j)_r.
+///   Σᵣ (d⊙h − c⊙Xz)ᵣ (Xvᵢ)ᵣ (Xvⱼ)ᵣ + vᵢᵀ(∂ⱼH)z + vⱼᵀ(∂ᵢH)z − gᵢⱼᵀz
 /// ```
-///
-/// This is a weighted Gram matrix of the row-space mode matrix `XV`: `T` design
-/// products and one `T×T` Gram for all pairs.
-pub(crate) fn compute_fourth_derivative_trace_matrix(
-    ing: &ScalarGlmIngredients<'_>,
-    modes: &[&Array1<f64>],
-    leverage: &Array1<f64>,
-) -> Result<Option<Array2<f64>>, String> {
-    let Some(d_array) = ing.d_array else {
-        return Ok(None);
+fn glm_second_response_traces(
+    first: &OuterFirstOrder<'_>,
+    coords: &[OuterCoordinate<'_>],
+    indices: &[(usize, usize)],
+    pairs: &[OuterPair],
+    ingredients: &ScalarGlmIngredients<'_>,
+    slope: Option<&Array1<f64>>,
+) -> Result<Vec<f64>, RemlLamlError> {
+    let solution = first.solution;
+    let x = ingredients.x;
+    let rhs_correction = solution.deriv_provider.mode_response_motion().required()?;
+    let mut leverage = match solution.penalty_subspace_trace.as_deref() {
+        Some(kernel) => kernel.xt_projected_kernel_x_diagonal(x),
+        None => solution.hessian_op.xt_logdet_kernel_x_diagonal(x),
     };
-    let n = ing.c_array.len();
-    let t = modes.len();
-    if t == 0 {
-        return Ok(Some(Array2::zeros((0, 0))));
+    if let Some(free) = &solution.free_curvature {
+        leverage -= &free.leverage(x);
     }
-    if d_array.len() != n || leverage.len() != n {
-        return Err(RemlError::DimensionMismatch {
-            reason: format!(
-                "fourth-derivative trace shape mismatch: c={}, d={}, leverage={}",
-                n,
-                d_array.len(),
-                leverage.len()
-            ),
-        }
-        .into());
+    // The trace kernel enters through the leverage. The solve follows the stationarity system and
+    // its active constraints.
+    let mut score = x.transpose_vector_multiply(&(ingredients.c_array * &leverage));
+    if let Some(slope) = slope {
+        score.scaled_add(2.0, slope);
     }
+    let adjoint = solution.mode_response_operator().solve(&score);
 
-    let mut x_modes = Array2::<f64>::zeros((n, t));
-    for (j, mode) in modes.iter().enumerate() {
-        let x_v = ing.x.matrixvectormultiply(mode);
-        if x_v.len() != n {
-            return Err(RemlError::DimensionMismatch {
-                reason: format!(
-                    "fourth-derivative trace Xv length mismatch for mode {j}: got {}, expected {n}",
-                    x_v.len()
-                ),
+    let mut weights = -(ingredients.c_array * &x.matrixvectormultiply(&adjoint));
+    if let Some(d) = ingredients.d_array {
+        weights += &(d * &leverage);
+    }
+    let mut rows = Array2::<f64>::zeros((x.nrows(), coords.len()));
+    for (mut column, coord) in rows.columns_mut().into_iter().zip(coords) {
+        column.assign(&x.matrixvectormultiply(coord.v));
+    }
+    let gram = gam_linalg::faer_ndarray::fast_xt_diag_x(&rows, &weights);
+    let met: Vec<Array1<f64>> =
+        coords.par_iter().map(|coord| coord.frozen_drift.mul_vec(&adjoint)).collect();
+    indices
+        .iter()
+        .zip(pairs)
+        .map(|(&(i, j), pair)| {
+            let mut value = gram[[i, j]] + coords[i].v.dot(&met[j]) + coords[j].v.dot(&met[i]);
+            if let Some(g) = &pair.g {
+                value -= g.dot(&adjoint);
             }
-            .into());
-        }
-        x_modes.column_mut(j).assign(&x_v);
-    }
-
-    let mut weighted = x_modes.clone();
-    Zip::from(weighted.rows_mut())
-        .and(d_array)
-        .and(leverage)
-        .for_each(|mut row, &d, &h| {
-            let scale = d * h;
-            row.mapv_inplace(|value| value * scale);
-        });
-    Ok(Some(gam_linalg::faer_ndarray::fast_atb(
-        &x_modes, &weighted,
-    )))
+            if let Some(correction) = &rhs_correction {
+                value += correction(coords[i].ext, coords[j].ext, coords[i].v, coords[j].v)?
+                    .dot(&adjoint);
+            }
+            Ok(value)
+        })
+        .collect()
 }
