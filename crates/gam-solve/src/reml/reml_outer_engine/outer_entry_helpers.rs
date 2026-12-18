@@ -112,11 +112,9 @@ impl RemlLamlResult {
 /// `σ/|t₃|` with the inner mode's motion along `v`, and is its own derivation.
 ///
 /// `t₃ = vᵀ D_β M[v] v` prices the complete operator the mode response inverts: the drift of the
-/// log-determinant operator (`HessianDerivativeProvider::hessian_derivative_correction`) plus the
+/// log-determinant operator ([`HessianDerivativeProvider::first`]) plus the
 /// motion of the stationarity operator's difference from it
-/// (`HessianDerivativeProvider::mode_response_rhs_correction`), which that hook's contract omits
-/// exactly when the difference is constant. Where the difference moves without its derivatives the
-/// record says so ([`CompletionShare::NotSupplied`]). The quartic share is not priced: the verdict
+/// ([`ModeResponseMotion`]). Where the difference moves without its derivatives the record says so ([`CompletionShare::NotSupplied`]). The quartic share is not priced: the verdict
 /// refuses on the cubic share and the rounding band, which is sufficient for invalidity. Grading
 /// the softest eigenpair alone describes one direction: a stiffer direction with a much larger
 /// `t₃`, and mixed third derivatives coupling `v` to stiff directions, also enter the multivariate
@@ -1506,92 +1504,6 @@ impl HessianFactorization for FaceModeResponse {
     }
 }
 
-/// Borrowing adapter that lets the constrained-response `InnerSolution` reuse
-/// the original `HessianDerivativeProvider` without taking ownership. The
-/// provider's drift matrices stay in the full coefficient space because the
-/// LAML value and trace kernel stay there; only the mode-response vectors fed
-/// into those drifts are tangent-restricted.
-pub(crate) struct BorrowedDerivProvider<'a>(&'a dyn HessianDerivativeProvider);
-
-impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
-    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
-        self.0.mode_response_rhs_correction()
-    }
-    fn mode_response_rhs_correction_supplied(&self) -> bool {
-        self.0.mode_response_rhs_correction_supplied()
-    }
-    fn hessian_derivative_correction(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.0.hessian_derivative_correction(v)
-    }
-    fn hessian_derivative_correction_result(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        self.0.hessian_derivative_correction_result(v)
-    }
-    fn hessian_derivative_corrections_result(
-        &self,
-        vs: &[Array1<f64>],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        self.0.hessian_derivative_corrections_result(vs)
-    }
-    fn has_batched_hessian_derivative_corrections(&self) -> bool {
-        self.0.has_batched_hessian_derivative_corrections()
-    }
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.0.hessian_second_derivative_correction(v_k, v_l, u_kl)
-    }
-    fn hessian_second_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        self.0
-            .hessian_second_derivative_correction_result(v_k, v_l, u_kl)
-    }
-    fn hessian_second_derivative_corrections_result(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        self.0.hessian_second_derivative_corrections_result(triples)
-    }
-    fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
-        self.0.has_batched_hessian_second_derivative_corrections()
-    }
-    fn hessian_second_derivative_corrections_applied(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-        loads: &Array2<f64>,
-    ) -> Result<Vec<Option<Array2<f64>>>, String> {
-        self.0.hessian_second_derivative_corrections_applied(triples, loads)
-    }
-    fn hessian_second_derivative_correction_traces(
-        &self,
-        factor: &Array2<f64>,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Option<Vec<f64>>, String> {
-        self.0.hessian_second_derivative_correction_traces(factor, triples)
-    }
-    fn has_hessian_second_derivative_correction_traces(&self) -> bool {
-        self.0.has_hessian_second_derivative_correction_traces()
-    }
-    fn has_corrections(&self) -> bool {
-        self.0.has_corrections()
-    }
-    fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
-        self.0.scalar_glm_ingredients()
-    }
-}
-
 /// If the inner solution carries a non-empty active inequality-constraint
 /// set, restrict the implicit response of its constrained mode to the face and
 /// keep whatever value/trace geometry the solution's kernel carries.
@@ -1674,7 +1586,7 @@ pub(crate) fn try_tangent_projected_evaluate(
         beta: solution.beta.clone(),
         penalty_coords: solution.penalty_coords.clone(),
         penalty_logdet: solution.penalty_logdet.clone(),
-        deriv_provider: Box::new(BorrowedDerivProvider(solution.deriv_provider.as_ref())),
+        deriv_provider: Arc::clone(&solution.deriv_provider),
         firth: solution.firth.clone(),
         hessian_logdet_correction: solution.hessian_logdet_correction,
         penalty_subspace_trace: solution.penalty_subspace_trace.clone(),

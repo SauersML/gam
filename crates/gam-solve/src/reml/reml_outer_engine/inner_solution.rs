@@ -319,7 +319,7 @@ pub struct InnerSolution<'dp> {
     ///   d_obs = d_Fisher + h''*B + 2*h'*B_eta - (y-mu)*B_etaeta
     /// These corrections matter for the outer gradient (C\[v\] correction) and
     /// outer Hessian (Q[v_k, v_l] correction). See response.md Section 3.
-    pub deriv_provider: Box<dyn HessianDerivativeProvider + 'dp>,
+    pub deriv_provider: Arc<dyn HessianDerivativeProvider + 'dp>,
 
     // === Corrections ===
     /// Optional exact Jeffreys/Firth term in the active coefficient basis.
@@ -535,7 +535,7 @@ impl<'dp> InnerSolution<'dp> {
             beta,
             penalty_coords,
             penalty_logdet,
-            deriv_provider: Box::new(GaussianDerivatives),
+            deriv_provider: Arc::new(GaussianDerivatives),
             firth: None,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,

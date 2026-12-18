@@ -3556,7 +3556,7 @@ impl WorkingModelSurvival {
         };
         let reparam_inner = assemble_reparameterized_inner(
             &ctx,
-            Some(Box::new(provider)),
+            Some(std::sync::Arc::new(provider)),
             &reparam,
         )
         .map_err(EstimationError::InvalidInput)?;
@@ -3756,45 +3756,44 @@ impl SurvivalDerivProvider {
 impl gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider
     for SurvivalDerivProvider
 {
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // The trait provides v_k = H^{-1}(A_k beta_hat) (positive).
-        // The survival method expects u_k = -H^{-1} A_k beta_hat = -v_k.
-        let u_k = -v_k;
-        match self
-            .model
-            .survival_hessian_derivative_correction(&self.beta, &u_k)
-        {
-            Ok(correction) => Ok(Some(correction)),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    /// The outer-Hessian drift for the ρ pair `(k, l)`: `D_β H[u_kl]` plus
-    /// `D²_β H[−v_l, −v_k] = D²_β H[v_k, v_l]`, the same two terms the joint
-    /// custom-family providers assemble (#2912).
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let mut correction = self
-            .model
-            .survival_hessian_derivative_correction(&self.beta, u_kl)
-            .map_err(|e| e.to_string())?;
-        correction += &self
-            .model
-            .survival_hessian_second_derivative_correction(&self.beta, v_k, v_l)
-            .map_err(|e| e.to_string())?;
-        Ok(Some(correction))
-    }
-
     fn has_corrections(&self) -> bool {
         true
     }
+
+    fn first(
+        &self,
+        responses: &[Array1<f64>],
+    ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+        let drift = |response: &Array1<f64>| {
+            self.model.survival_hessian_derivative_correction(&self.beta, &-response)
+        };
+        as_drifts(responses.iter().map(drift))
+    }
+
+    /// `D_βH[u_kl]` plus `D²_βH[−v_l, −v_k] = D²_βH[v_k, v_l]`, the same two terms the joint
+    /// custom-family providers assemble (#2912).
+    fn second(
+        &self,
+        pairs: &[gam_solve::estimate::reml::reml_outer_engine::PairResponse],
+    ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+        as_drifts(pairs.iter().map(|(v_k, v_l, u_kl)| {
+            let mut drift = self.model.survival_hessian_derivative_correction(&self.beta, u_kl)?;
+            drift += &self
+                .model
+                .survival_hessian_second_derivative_correction(&self.beta, v_k, v_l)?;
+            Ok(drift)
+        }))
+    }
+}
+
+/// Every matrix as a drift, or the first refusal.
+fn as_drifts(
+    matrices: impl Iterator<Item = Result<Array2<f64>, EstimationError>>,
+) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+    matrices
+        .map(|matrix| matrix.map(|matrix| Some(gam_problem::DriftDerivResult::Dense(matrix))))
+        .collect::<Result<_, _>>()
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]

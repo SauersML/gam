@@ -66,7 +66,7 @@ pub struct InnerAssembly<'dp> {
     pub penalty_subspace_trace: Option<Arc<PenaltySubspaceTrace>>,
 
     // === Optional decorations (sensible defaults when None/zero) ===
-    pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
+    pub deriv_provider: Option<Arc<dyn HessianDerivativeProvider + 'dp>>,
     /// What a Jeffreys-penalized fit adds to the criterion. The coupled joint
     /// path installs `ExactJeffreysTerm::value_only`, so the cost subtracts the
     /// same gated `Φ(β̂)` its inner Newton optimized (gam#979).
@@ -278,7 +278,7 @@ impl<'dp> InnerAssembly<'dp> {
             rho_prior: self.rho_prior,
             hessian_logdet_correction: self.hessian_logdet_correction,
             penalty_subspace_trace: self.penalty_subspace_trace,
-            deriv_provider: self.deriv_provider.unwrap_or_else(|| Box::new(GaussianDerivatives)),
+            deriv_provider: self.deriv_provider.unwrap_or_else(|| Arc::new(GaussianDerivatives)),
             firth: self.firth,
             nullspace_dim: self.nullspace_dim.unwrap_or(plain.nullspace_dim),
             kkt_residual: self.kkt_residual,

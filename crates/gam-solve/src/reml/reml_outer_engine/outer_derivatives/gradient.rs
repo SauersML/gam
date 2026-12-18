@@ -356,19 +356,14 @@ fn drift_corrections(
         return Ok(vec![None; total]);
     }
     let (n, p) = (solution.n_observations, solution.hessian_op.dim());
-    let corrections = if deriv.has_batched_hessian_derivative_corrections() {
-        // One pass over the rows serves every direction and fills the pool by itself.
-        deriv.hessian_derivative_corrections_result(mode_responses)?
-    } else if n.saturating_mul(p).saturating_mul(total) <= 64_000_000 {
+    // One pass over the rows serves every direction, and a large crossproduct is parallel inside.
+    let at_once = deriv.batches() || n.saturating_mul(p).saturating_mul(total) > 64_000_000;
+    let corrections = if at_once {
+        deriv.first(mode_responses)?
+    } else {
         mode_responses
             .par_iter()
-            .map(|response| deriv.hessian_derivative_correction_result(response))
-            .collect::<Result<Vec<_>, String>>()?
-    } else {
-        // Each correction is then a crossproduct that is parallel inside.
-        mode_responses
-            .iter()
-            .map(|response| deriv.hessian_derivative_correction_result(response))
+            .map(|response| deriv.first_along(response))
             .collect::<Result<Vec<_>, String>>()?
     };
     if corrections.len() != total {

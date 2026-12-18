@@ -339,7 +339,7 @@ fn second_correction_traces(
     workspace: Arc<dyn ExactNewtonJointHessianWorkspace>,
 ) -> SecondCorrectionTracesFn {
     Arc::new(
-        move |factor: &Array2<f64>, triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)]| {
+        move |factor: &Array2<f64>, triples: &[PairResponse]| {
             let total = factor.nrows();
             let mut second_modes = Array2::<f64>::zeros((total, triples.len()));
             let mut distinct: Vec<&Array1<f64>> = Vec::new();

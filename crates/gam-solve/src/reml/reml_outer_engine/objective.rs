@@ -354,7 +354,7 @@ fn reduced_kkt_residual<'a>(
 /// `K` inverts the system the inner solve iterated, which need not be the operator the determinant
 /// is priced on: with the latter the step missed the true displacement by a factor of ten on a
 /// Jeffreys-armed fit (#2695). The trace is the log-determinant's motion with `β` (gam#1395), zero
-/// for a Gaussian fit; `hessian_derivative_correction_result(w)` returns `−D_βH[w]`.
+/// for a Gaussian fit; the provider's first-order drift of `w` is `−D_βH[w]`.
 fn inner_residual_shift(
     solution: &InnerSolution<'_>,
     mode_kernel: &dyn HessianFactorization,
@@ -363,7 +363,7 @@ fn inner_residual_shift(
     let step = mode_kernel.solve(residual);
     let drift = solution
         .deriv_provider
-        .hessian_derivative_correction_result(&step)
+        .first_along(&step)
         .map_err(|reason| RemlError::ContractViolation {
             reason: format!("log-determinant response to the inner residual failed: {reason}"),
         })?;

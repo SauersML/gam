@@ -4,7 +4,7 @@
 //! by concern (#1145). Re-exported via `custom_family`.
 
 use super::*;
-use gam_solve::estimate::reml::reml_outer_engine::formed_second_derivative_corrections_applied;
+use gam_solve::estimate::reml::reml_outer_engine::second_formed_and_applied;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::sync::PoisonError;
 
@@ -39,7 +39,7 @@ pub(crate) type SecondDriftManyFn = Arc<
 pub(crate) type SecondCorrectionTracesFn = Arc<
     dyn Fn(
             &Array2<f64>,
-            &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+            &[PairResponse],
         ) -> Result<Option<Vec<f64>>, CustomFamilyError>
         + Send
         + Sync,
@@ -239,9 +239,8 @@ impl JointDerivProvider {
     }
 
     /// The corrections `D_βH[u_kl] + D²_βH[v_l, v_k]` of
-    /// [`HessianDerivativeProvider::hessian_second_derivative_correction_result`],
-    /// each applied to every load `x`, from `1 + K` drifts per load instead of two per triple
-    /// (`K` distinct `v_k`).
+    /// [`HessianDerivativeProvider::second`], each applied to every load `x`, from `1 + K` drifts
+    /// per load instead of two per triple (`K` distinct `v_k`).
     ///
     /// `H` is the exact coefficient Hessian of one scalar objective
     /// (`ExactNewtonJointHessianWorkspace`), so `D_βH` and `D²_βH` are its third
@@ -251,9 +250,9 @@ impl JointDerivProvider {
     /// triple, each drift in one product with all the vectors it meets, where the
     /// operator form costs a full row pass per triple for each term. `None` when a
     /// drift is unavailable, so the caller forms the operators.
-    fn symmetric_second_derivative_corrections_applied(
+    fn symmetric_second_applied(
         &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+        triples: &[PairResponse],
         loads: &Array2<f64>,
     ) -> Result<Option<Vec<Option<Array2<f64>>>>, CustomFamilyError> {
         // The triples that share each distinct first response.
@@ -305,84 +304,30 @@ impl JointDerivProvider {
     }
 }
 
+/// Display boundary: the trait is `String`-erroring, so a typed error is rendered here and
+/// visibly, not by a silent blanket `From` (gam#2689).
 impl HessianDerivativeProvider for JointDerivProvider {
-    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
-        self.stationarity.as_ref().map(|remainder| Arc::clone(&remainder.motion))
+    fn has_corrections(&self) -> bool {
+        true
     }
 
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .hessian_derivative_correction_result(v_k)?
-            .map(|result| result.into_operator().to_dense()))
+    fn batches(&self) -> bool {
+        self.compute_d2h_many.is_some()
     }
 
-    fn hessian_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        let neg_v = -v_k;
-        // Display boundary: `HessianDerivativeProvider` (gam-solve) is a
-        // `String`-erroring trait, so the typed error is rendered HERE and
-        // visibly, rather than by a silent blanket `From` (gam#2689).
-        (self.compute_dh)(&neg_v).map_err(|error| error.to_string())
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let directions: Vec<Array1<f64>> = responses.iter().map(|v_k| -v_k).collect();
+        self.along(&directions).map_err(|error| error.to_string())
     }
 
-    fn hessian_derivative_corrections_result(
-        &self,
-        v_ks: &[Array1<f64>],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        let neg_vs: Vec<Array1<f64>> = v_ks.iter().map(|v_k| -v_k).collect();
-        self.along(&neg_vs).map_err(|error| error.to_string())
-    }
-
-    fn has_batched_hessian_derivative_corrections(&self) -> bool {
-        self.compute_dh_many.is_some()
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .hessian_second_derivative_correction_result(v_k, v_l, u_kl)?
-            .map(|result| result.into_operator().to_dense()))
-    }
-
-    fn hessian_second_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        let Some(first) = (self.compute_dh)(u_kl).map_err(|error| error.to_string())? else {
-            return Ok(None);
-        };
-        let second = (self.compute_d2h)(&-v_l, &-v_k).map_err(|error| error.to_string())?;
-        Ok(second.map(|second| {
-            DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
-                dense: None,
-                operators: vec![first.into_operator(), second.into_operator()],
-                dim_hint: u_kl.len(),
-            }))
-        }))
-    }
-
-    fn hessian_second_derivative_corrections_result(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        let seconds: Vec<_> = triples.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
-        let pairs: Vec<_> = triples.iter().map(|(v_k, v_l, _)| (-v_l, -v_k)).collect();
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let seconds: Vec<_> = pairs.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
+        let firsts: Vec<_> = pairs.iter().map(|(v_k, v_l, _)| (-v_l, -v_k)).collect();
         let along_seconds = self.along(&seconds).map_err(|error| error.to_string())?;
-        let along_pairs = self.along_pairs(&pairs).map_err(|error| error.to_string())?;
+        let along_firsts = self.along_pairs(&firsts).map_err(|error| error.to_string())?;
         Ok(along_seconds
             .into_iter()
-            .zip(along_pairs)
+            .zip(along_firsts)
             .zip(&seconds)
             .map(|((first, second), u_kl)| {
                 Some(DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
@@ -394,44 +339,37 @@ impl HessianDerivativeProvider for JointDerivProvider {
             .collect())
     }
 
-    fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
-        self.compute_d2h_many.is_some()
-    }
-
-    fn hessian_second_derivative_corrections_applied(
+    fn second_applied(
         &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+        pairs: &[PairResponse],
         loads: &Array2<f64>,
     ) -> Result<Vec<Option<Array2<f64>>>, String> {
         // The derivatives of a curvature that is no objective's Hessian are not symmetric.
         if self.stationarity.is_none()
             && let Some(applied) = self
-                .symmetric_second_derivative_corrections_applied(triples, loads)
+                .symmetric_second_applied(pairs, loads)
                 .map_err(|error| error.to_string())?
         {
             return Ok(applied);
         }
-        formed_second_derivative_corrections_applied(self, triples, loads)
+        second_formed_and_applied(self, pairs, loads)
     }
 
-    fn hessian_second_derivative_correction_traces(
+    fn second_traces(
         &self,
         factor: &Array2<f64>,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
+        pairs: &[PairResponse],
     ) -> Result<Option<Vec<f64>>, String> {
-        // Display boundary: `HessianDerivativeProvider` is `String`-erroring (gam#2689).
         match self.second_correction_traces.as_ref() {
-            Some(traces) => traces(factor, triples).map_err(|error| error.to_string()),
+            Some(traces) => traces(factor, pairs).map_err(|error| error.to_string()),
             None => Ok(None),
         }
     }
 
-    fn has_hessian_second_derivative_correction_traces(&self) -> bool {
-        self.second_correction_traces.is_some()
-    }
-
-    fn has_corrections(&self) -> bool {
-        true
+    fn mode_response_motion(&self) -> ModeResponseMotion {
+        self.stationarity.as_ref().map_or(ModeResponseMotion::Constant, |remainder| {
+            ModeResponseMotion::Supplied(Arc::clone(&remainder.motion))
+        })
     }
 }
 
@@ -469,10 +407,7 @@ impl CriterionJeffreysDrifts {
     }
 
     /// `D[u_kl] + D²[v_k, v_l]` of each triple.
-    fn second_order(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Array2<f64>>, String> {
+    fn second_order(&self, triples: &[PairResponse]) -> Result<Vec<Array2<f64>>, String> {
         let deltas: Vec<_> = triples.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
         let pairs: Vec<_> = triples
             .iter()
@@ -498,14 +433,71 @@ pub(crate) struct JeffreysAwareJointDerivatives<'a> {
 }
 
 impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
-    /// `D(C)` for `C = M_stationarity − M_logdet`, which is the completion where the criterion
-    /// does not price it and zero where it does (gam#2894).
-    fn mode_response_rhs_correction(&self) -> Option<ModeResponseRhsCorrectionFn> {
-        if self.jeffreys.completion_priced {
-            return None;
+    fn has_corrections(&self) -> bool {
+        true
+    }
+
+    fn batches(&self) -> bool {
+        true
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let inner = self.inner.first(responses)?;
+        let directions: Vec<_> = responses.iter().map(|v_k| -v_k).collect();
+        Ok(self.fold(inner, self.jeffreys.first(&directions)?))
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        Ok(self.fold(self.inner.second(pairs)?, self.jeffreys.second_order(pairs)?))
+    }
+
+    fn second_applied(
+        &self,
+        pairs: &[PairResponse],
+        loads: &Array2<f64>,
+    ) -> Result<Vec<Option<Array2<f64>>>, String> {
+        let inner = self.inner.second_applied(pairs, loads)?;
+        Ok(inner
+            .into_iter()
+            .zip(self.jeffreys.second_order(pairs)?)
+            .map(|(inner, drift)| {
+                let applied = gam_linalg::faer_ndarray::fast_ab(&drift, loads);
+                Some(match inner {
+                    Some(inner) => inner + &applied,
+                    None => applied,
+                })
+            })
+            .collect())
+    }
+
+    /// The inner provider's traces from its rows, plus the traces of the formed `H_Φ` drifts.
+    fn second_traces(
+        &self,
+        factor: &Array2<f64>,
+        pairs: &[PairResponse],
+    ) -> Result<Option<Vec<f64>>, String> {
+        let Some(mut traces) = self.inner.second_traces(factor, pairs)? else {
+            return Ok(None);
+        };
+        let drifts = self.jeffreys.second_order(pairs)?;
+        for (trace, drift) in traces.iter_mut().zip(&drifts) {
+            *trace += (factor * &gam_linalg::faer_ndarray::fast_ab(drift, factor)).sum();
         }
-        let CriterionJeffreysDrifts { drifts, scale, .. } = self.jeffreys.clone();
-        Some(Arc::new(move |i, j, vi, vj| {
+        Ok(Some(traces))
+    }
+
+    /// `D(C)` for `C = M_stationarity − M_logdet`, which is the completion where the criterion
+    /// does not price it and zero where it does (gam#2894). Its motion needs the family's third
+    /// information derivative (gam#2765).
+    fn mode_response_motion(&self) -> ModeResponseMotion {
+        let CriterionJeffreysDrifts { drifts, completion_priced, scale } = self.jeffreys.clone();
+        if completion_priced {
+            return ModeResponseMotion::Constant;
+        }
+        if !drifts.completion_action_is_supplied() {
+            return ModeResponseMotion::NotSupplied;
+        }
+        ModeResponseMotion::Supplied(Arc::new(move |i, j, vi, vj| {
             let action = |along: Direction<'_>, v: &Array1<f64>| {
                 drifts
                     .completion_action(along, v)
@@ -520,132 +512,6 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
             }
             Ok(correction * scale)
         }))
-    }
-
-    /// The completion's motion needs the family's third information derivative (gam#2765).
-    fn mode_response_rhs_correction_supplied(&self) -> bool {
-        self.jeffreys.drifts.completion_action_is_supplied()
-    }
-
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .hessian_derivative_correction_result(v_k)?
-            .map(|drift| drift.into_operator().to_dense()))
-    }
-
-    fn hessian_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        Ok(self
-            .hessian_derivative_corrections_result(std::slice::from_ref(v_k))?
-            .pop()
-            .flatten())
-    }
-
-    fn hessian_derivative_corrections_result(
-        &self,
-        v_ks: &[Array1<f64>],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        let inner = self.inner.hessian_derivative_corrections_result(v_ks)?;
-        let responses: Vec<_> = v_ks.iter().map(|v_k| -v_k).collect();
-        let drifts = self.jeffreys.first(&responses)?;
-        Ok(self.fold(inner, drifts))
-    }
-
-    fn has_batched_hessian_derivative_corrections(&self) -> bool {
-        true
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .hessian_second_derivative_correction_result(v_k, v_l, u_kl)?
-            .map(|drift| drift.into_operator().to_dense()))
-    }
-
-    fn hessian_second_derivative_correction_result(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<DriftDerivResult>, String> {
-        Ok(self
-            .hessian_second_derivative_corrections_result(&[(
-                v_k.clone(),
-                v_l.clone(),
-                u_kl.clone(),
-            )])?
-            .pop()
-            .flatten())
-    }
-
-    fn hessian_second_derivative_corrections_result(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        let inner = self
-            .inner
-            .hessian_second_derivative_corrections_result(triples)?;
-        Ok(self.fold(inner, self.jeffreys.second_order(triples)?))
-    }
-
-    fn hessian_second_derivative_corrections_applied(
-        &self,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-        loads: &Array2<f64>,
-    ) -> Result<Vec<Option<Array2<f64>>>, String> {
-        let inner = self
-            .inner
-            .hessian_second_derivative_corrections_applied(triples, loads)?;
-        Ok(inner
-            .into_iter()
-            .zip(self.jeffreys.second_order(triples)?)
-            .map(|(inner, drift)| {
-                let applied = gam_linalg::faer_ndarray::fast_ab(&drift, loads);
-                Some(match inner {
-                    Some(inner) => inner + &applied,
-                    None => applied,
-                })
-            })
-            .collect())
-    }
-
-    /// The inner provider's traces from its rows, plus the traces of the formed `H_Φ` drifts.
-    fn hessian_second_derivative_correction_traces(
-        &self,
-        factor: &Array2<f64>,
-        triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
-    ) -> Result<Option<Vec<f64>>, String> {
-        let Some(mut traces) =
-            self.inner.hessian_second_derivative_correction_traces(factor, triples)?
-        else {
-            return Ok(None);
-        };
-        let drifts = self.jeffreys.second_order(triples)?;
-        for (trace, drift) in traces.iter_mut().zip(&drifts) {
-            *trace += (factor * &gam_linalg::faer_ndarray::fast_ab(drift, factor)).sum();
-        }
-        Ok(Some(traces))
-    }
-
-    fn has_hessian_second_derivative_correction_traces(&self) -> bool {
-        self.inner.has_hessian_second_derivative_correction_traces()
-    }
-
-    fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
-        true
-    }
-
-    fn has_corrections(&self) -> bool {
-        true
     }
 }
 
@@ -833,27 +699,23 @@ mod jeffreys_drift_composition_tests {
     struct SilentInner;
 
     impl HessianDerivativeProvider for SilentInner {
-        fn hessian_derivative_correction(
-            &self,
-            mode_response: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert!(mode_response.iter().all(|v| v.is_finite()));
-            Ok(None)
-        }
-
-        fn hessian_second_derivative_correction(
-            &self,
-            v_k: &Array1<f64>,
-            v_l: &Array1<f64>,
-            u_kl: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            assert!(v_k.len() == v_l.len() && v_l.len() == u_kl.len());
-            Ok(None)
-        }
-
         fn has_corrections(&self) -> bool {
             true
         }
+
+        fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+            Ok(vec![None; responses.len()])
+        }
+
+        fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+            Ok(vec![None; pairs.len()])
+        }
+    }
+
+    /// The one drift a provider answers with, formed.
+    fn formed(drifts: Result<Vec<Option<DriftDerivResult>>, String>) -> Array2<f64> {
+        let drift = drifts.expect("the drift evaluates").pop().flatten();
+        drift.expect("the drift contributes").into_operator().to_dense()
     }
 
     /// `D H_Φ[δ] = diag(δ)` and `D² H_Φ[u, v] = diag(u ⊙ v)`, so the direction a drift was taken
@@ -928,10 +790,7 @@ mod jeffreys_drift_composition_tests {
 
     #[test]
     fn first_order_correction_prices_the_negated_mode_response_2612() {
-        let correction = wrapper(false, true, 1.0)
-            .hessian_derivative_correction(&array![0.25, -1.5])
-            .expect("the composed correction evaluates")
-            .expect("the drift contributes");
+        let correction = formed(wrapper(false, true, 1.0).first(&[array![0.25, -1.5]]));
         assert_eq!(correction, Array2::from_diag(&array![-0.25, 1.5]));
     }
 
@@ -941,15 +800,12 @@ mod jeffreys_drift_composition_tests {
     fn second_order_correction_prices_the_second_response_and_the_bilinear_motion_2612_979() {
         let (v_k, v_l, u_kl) = (array![0.25, -1.5], array![-0.75, 0.5], array![2.0, -3.0]);
         let expected = Array2::from_diag(&(&u_kl + &(&v_k * &v_l)));
+        let pairs = [(v_k, v_l, u_kl)];
         let provider = wrapper(false, true, 1.0);
-        let correction = provider
-            .hessian_second_derivative_correction(&v_k, &v_l, &u_kl)
-            .expect("the composed correction evaluates")
-            .expect("the drift contributes");
-        assert_eq!(correction, expected);
+        assert_eq!(formed(provider.second(&pairs)), expected);
         let loads = array![[0.5, 1.0], [-2.0, 0.25]];
         let applied = provider
-            .hessian_second_derivative_corrections_applied(&[(v_k, v_l, u_kl)], &loads)
+            .second_applied(&pairs, &loads)
             .expect("the applied correction evaluates");
         assert_eq!(applied, vec![Some(expected.dot(&loads))]);
     }
@@ -962,18 +818,12 @@ mod jeffreys_drift_composition_tests {
     fn priced_completion_drifts_ride_with_the_jeffreys_drifts_2894() {
         let provider = wrapper(true, true, 1.0);
         let v_k = array![0.25, -1.5];
-        let first = provider
-            .hessian_derivative_correction(&v_k)
-            .expect("the composed correction evaluates")
-            .expect("the drifts contribute");
+        let first = formed(provider.first(std::slice::from_ref(&v_k)));
         assert_eq!(first, Array2::from_diag(&array![-0.75, 4.5]));
-        let second = provider
-            .hessian_second_derivative_correction(&v_k, &array![-0.75, 0.5], &array![2.0, -3.0])
-            .expect("the composed correction evaluates")
-            .expect("the drifts contribute");
+        let second = formed(provider.second(&[(v_k, array![-0.75, 0.5], array![2.0, -3.0])]));
         assert_eq!(second, Array2::from_diag(&array![5.625, -10.5]));
 
-        assert!(provider.mode_response_rhs_correction().is_none());
+        assert!(matches!(provider.mode_response_motion(), ModeResponseMotion::Constant));
         let direction = array![0.6, 0.8];
         let (third, completion) = inner_mode_third_derivative(&provider, &direction)
             .expect("t3 along the direction");
@@ -988,26 +838,15 @@ mod jeffreys_drift_composition_tests {
     fn jeffreys_drifts_carry_the_scale_of_the_curvature_they_move() {
         let (v_k, v_l, u_kl) = (array![0.25, -1.5], array![-0.75, 0.5], array![2.0, -3.0]);
         let (natural, scaled) = (wrapper(false, true, 1.0), wrapper(false, true, 0.25));
-        for (natural, scaled) in [
-            (
-                natural.hessian_derivative_correction(&v_k),
-                scaled.hessian_derivative_correction(&v_k),
-            ),
-            (
-                natural.hessian_second_derivative_correction(&v_k, &v_l, &u_kl),
-                scaled.hessian_second_derivative_correction(&v_k, &v_l, &u_kl),
-            ),
-        ] {
-            assert_eq!(
-                scaled.unwrap().unwrap(),
-                natural.unwrap().unwrap() * 0.25
-            );
-        }
+        let responses = std::slice::from_ref(&v_k);
+        assert_eq!(formed(scaled.first(responses)), formed(natural.first(responses)) * 0.25);
+        let pairs = [(v_k.clone(), v_l.clone(), u_kl)];
+        assert_eq!(formed(scaled.second(&pairs)), formed(natural.second(&pairs)) * 0.25);
         let correction = |provider: &JeffreysAwareJointDerivatives<'_>| {
-            provider.mode_response_rhs_correction().expect("an unpriced completion moves")(
-                None, None, &v_k, &v_l,
-            )
-            .expect("the correction evaluates")
+            let ModeResponseMotion::Supplied(motion) = provider.mode_response_motion() else {
+                panic!("an unpriced completion moves");
+            };
+            motion(None, None, &v_k, &v_l).expect("the correction evaluates")
         };
         assert_eq!(correction(&scaled), correction(&natural) * 0.25);
     }
@@ -1060,11 +899,7 @@ mod jeffreys_drift_composition_tests {
             (true, CompletionShare::Priced, 2.0 * likelihood_share),
         ] {
             let provider = wrapper(false, supplied, 1.0);
-            assert!(
-                provider.mode_response_rhs_correction().is_some(),
-                "the completion moves, so the correction exists"
-            );
-            assert_eq!(provider.mode_response_rhs_correction_supplied(), supplied);
+            assert!(!matches!(provider.mode_response_motion(), ModeResponseMotion::Constant));
             let (third, completion) = inner_mode_third_derivative(&provider, &direction)
                 .expect("t3 along the direction");
             assert_eq!(completion, share);
@@ -1167,7 +1002,7 @@ mod applied_second_corrections_tests {
 
         let (formed_first, formed_second) =
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let formed = formed_second_derivative_corrections_applied(
+        let formed = second_formed_and_applied(
             &provider(Arc::clone(&formed_first), Arc::clone(&formed_second)),
             &triples,
             &loads,
@@ -1179,7 +1014,7 @@ mod applied_second_corrections_tests {
 
         let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let applied = provider(Arc::clone(&first), Arc::clone(&second))
-            .hessian_second_derivative_corrections_applied(&triples, &loads)
+            .second_applied(&triples, &loads)
             .expect("applied corrections");
         assert_eq!(first.load(Ordering::Relaxed), loads.ncols(), "one D_βH[x] per load");
         assert_eq!(

@@ -2826,7 +2826,7 @@ mod tests {
     //   dH/dψ = [explicit at fixed β] + X' diag(c ⊙ X(-v_i)) X
     //
     // where v_i = H⁻¹ g_i.  The standard GLM path handles this via
-    // `hessian_derivative_correction(v_i)`.  This test validates that the
+    // the provider's drift along `v_i`.  This test validates that the
     // gradient is correct for logit + design-moving ψ, which would fail if
     // the IFT correction were missing.
 
@@ -2893,7 +2893,7 @@ mod tests {
     pub(crate) fn logit_design_moving_hessian_matches_fd() {
         // Hessian-level validation for logit + design-motion.
         // The IFT correction enters the trace term through
-        // hessian_derivative_correction(v_i), so the Hessian is the most
+        // the provider's drift along `v_i`, so the Hessian is the most
         // sensitive test of whether the correction is applied correctly.
         let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
@@ -2975,7 +2975,7 @@ mod tests {
 
     // ── Larger non-Gaussian + design-motion fixture (n=30, p=5) ────────
     //
-    // Validates the IFT correction (hessian_derivative_correction) at a
+    // Validates the IFT correction (`HessianDerivativeProvider::first`) at a
     // scale large enough that the correction is numerically non-trivial:
     // with n=30 and p=5, the logistic Hessian W(η) is far from identity
     // and the IFT term dβ̂/dψ contributes meaningfully.
@@ -3128,7 +3128,7 @@ mod tests {
         // The IFT correction is essential here: because the family is
         // binomial-logit, the working weights W(η) depend on β̂, so
         // when X moves with ψ, the implicit derivative dβ̂/dψ enters
-        // the total Hessian drift.  Without hessian_derivative_correction
+        // the total Hessian drift.  Without the provider's drift
         // the analytic gradient would disagree with FD.
         let f = BinomialLogitDesignMotionFixture::new();
         let state = f.state();
