@@ -304,7 +304,7 @@ impl ExtraBlocks {
             let config = &DeviationBlockConfig { degree: LINK_DEGREE, ..config.clone() };
             let argument = pilot.calibrated.link_argument();
             let mut deviation = build_link_deviation_block_from_knots_design_seed_and_weights(
-                &padded_deviation_seed(argument, 1.0, 0.5),
+                &padded_deviation_seed(argument),
                 argument,
                 config,
             )

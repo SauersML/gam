@@ -1374,7 +1374,7 @@ fn deviation_blocks(
         }
         let argument = pilot.link_argument();
         let mut prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-            &padded_deviation_seed(argument, 1.0, 0.5),
+            &padded_deviation_seed(argument),
             argument,
             config,
         )

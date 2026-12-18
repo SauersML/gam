@@ -151,7 +151,7 @@ fn survival_metrics<'py>(
         &events,
         &grid,
         curves.view(),
-        Some(reference.view()),
+        reference.view(),
     );
     let out = PyDict::new(py);
     for (name, score) in [
