@@ -872,7 +872,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         Ok(trial.gradient.dot(delta) + prior - rise)
     }
 
-    /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
+    /// Try the step `delta` from `at`, which the family's domain may shorten in place. The `first`
     /// trial of a cycle is usually accepted, so its likelihood is read off a workspace that its
     /// gradient then reads too.
     ///
@@ -890,24 +890,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         search: &mut Search,
         first: bool,
     ) -> Result<Result<Iterate, Refusal>, CustomFamilyError> {
-        // A family barrier it does not state as linear rows. A step of the
-        // face model already satisfies the rows.
-        match compute_joint_feasibility_alpha(self.family, &at.states, &self.ranges, delta) {
-            Ok((fraction, block)) if fraction <= 0.0 => {
-                let stated_as_rows = match block {
-                    Some(b) => self
-                        .family
-                        .block_linear_constraints(&at.states, b, &self.specs[b])?
-                        .is_some(),
-                    None => false,
-                };
-                if !stated_as_rows {
-                    return Ok(Err(Refusal::Feasibility));
-                }
-            }
-            Ok((fraction, _)) if fraction < 1.0 => *delta *= fraction,
-            Ok(_) => {}
-            Err(_) => return Ok(Err(Refusal::Feasibility)),
+        // The step of the face model satisfies the stated rows. Only the family knows a domain
+        // that is none of them.
+        match self.family.max_feasible_joint_step_size(&at.states, delta) {
+            Ok(None) => {}
+            Ok(Some(share)) if share > 0.0 && share <= 1.0 => *delta *= share,
+            Ok(Some(_)) => return Ok(Err(Refusal::Feasibility)),
+            Err(error) => return Ok(Err(Refusal::no_likelihood(error.into()))),
         }
         let length = model.length(delta);
         // No step is feasible too, so the model rises along its own step only by what the rounding
