@@ -24,7 +24,6 @@ __all__ = [
     "gaussian_reml_fit",
     "gaussian_reml_fit_batched",
     "gaussian_reml_fit_blocks",
-    "gaussian_reml_fit_blocks_orthogonal",
     "gaussian_reml_fit_constrained",
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
@@ -98,12 +97,14 @@ def gaussian_reml_fit_blocks(
     weights: ArrayLike | None = None,
     init_lambdas: ArrayLike | None = None,
 ) -> dict[str, Any]:
-    """Fits one response by a sum of blocks, each with its own penalty and smoothing parameter.
+    """Fits a sum of blocks, each with its own penalty and smoothing parameter.
+
+    Several columns in ``y`` share the smoothing parameters; each has its own variance.
 
     Parameters
     ----------
     designs, penalties : arrays of shape ``(n, k_i)`` and ``(k_i, k_i)``, one of each per block
-    y : array of length n
+    y : array of shape ``(n,)`` or ``(n, d)``
     weights : array of length n, optional
         Prior precisions; a row of weight 0 is not observed.
     init_lambdas : array of positive numbers, one per block, optional
@@ -112,32 +113,13 @@ def gaussian_reml_fit_blocks(
     Returns
     -------
     dict
-        ``lambdas``; ``coefficients``, ``(sum k_i, 1)``, block after block; ``fitted``, ``(n, 1)``;
-        ``reml_score``; ``edf``, one per block; and ``state``, whose ``backward`` takes
+        ``lambdas``; ``coefficients``, ``(sum k_i, d)``, block after block; ``fitted``, ``(n, d)``;
+        ``reml_score``; ``edf`` of one response, by block; and ``state``, whose ``backward`` takes
         ``grad_lambdas``, ``grad_coefficients``, ``grad_fitted``, ``grad_reml_score`` and
         ``grad_edf``, and returns ``grad_designs``, ``grad_penalties``, ``grad_y`` and
         ``grad_weights``.
     """
     return rust_module().gaussian_reml_fit_blocks(designs, penalties, y, weights, init_lambdas)
-
-
-def gaussian_reml_fit_blocks_orthogonal(
-    designs: Sequence[ArrayLike],
-    penalties: Sequence[ArrayLike],
-    y: ArrayLike,
-    *,
-    weights: ArrayLike | None = None,
-    init_lambdas: ArrayLike | None = None,
-) -> dict[str, Any]:
-    """:func:`gaussian_reml_fit_blocks` for blocks that are orthogonal under ``weights``.
-
-    It solves each block on its own, so it is much faster with many blocks, and it takes several
-    columns in ``y``, which share the smoothing parameters. ``coefficients`` has one array per
-    block, and there is no ``state``.
-    """
-    return rust_module().gaussian_reml_fit_blocks_orthogonal(
-        designs, penalties, y, weights, init_lambdas
-    )
 
 
 def gaussian_reml_fit_constrained(
