@@ -54,7 +54,6 @@ fn penalties(p: usize, blocks: Vec<(Array2<f64>, Range<usize>)>) -> Vec<Canonica
     let free = vec![0; specs.len()];
     gam_terms::construction::canonicalize_penalty_specs(&specs, &free, p, "a test's penalties")
         .expect("penalties inside the design")
-        .0
 }
 
 /// Every family's smoothing parameters are searched with the exact outer Hessian, which takes about

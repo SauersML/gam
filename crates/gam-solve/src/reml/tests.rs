@@ -41,7 +41,7 @@ fn build_state<'a>(
     let offset = Array1::<f64>::zeros(y.len());
     let specs: Vec<_> = penalties.iter().cloned().map(PenaltySpec::Dense).collect();
     let null_dims = vec![1; specs.len()];
-    let (canonical, _) =
+    let canonical =
         gam_terms::construction::canonicalize_penalty_specs(&specs, &null_dims, p, "test")
             .expect("canonical penalties");
     RemlState::new(

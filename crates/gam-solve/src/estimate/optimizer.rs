@@ -86,7 +86,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let p = x.ncols();
     validate_penalty_specs(&s_list, p, ROUTE)?;
     let conditioning = ParametricColumnConditioning::for_fit(&x, &mut s_list);
-    let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
+    let canonical = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
         &opts.fit.nullspace_dims,
         p,

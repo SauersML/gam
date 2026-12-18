@@ -1,24 +1,12 @@
 use super::*;
 
-/// The number of design coordinates behind the `rho_dim` strengths in `theta`.
-fn psi_dim(theta: &Array1<f64>, rho_dim: usize) -> Result<usize, EstimationError> {
-    theta.len().checked_sub(rho_dim).ok_or_else(|| {
-        EstimationError::InvalidInput(format!(
-            "rho_dim {rho_dim} exceeds theta dimension {}",
-            theta.len()
-        ))
-    })
-}
-
 pub(crate) fn validate_joint_hyper_direction_shapes(
     x: &DesignMatrix,
     canonical_len: usize,
-    theta: &Array1<f64>,
-    rho_dim: usize,
+    psi_dim: usize,
     hyper_dirs: &[DirectionalHyperParam],
 ) -> Result<(), EstimationError> {
     let p = x.ncols();
-    let psi_dim = psi_dim(theta, rho_dim)?;
     if hyper_dirs.len() != psi_dim {
         crate::bail_invalid_estim!(
             "joint hyper-gradient derivative count mismatch: psi_dim={}, hyper_dirs={}",
@@ -138,21 +126,28 @@ pub fn gaussian_identity_outer_response_conditioning(
     }))
 }
 
+/// What the design coordinates of a trial point make of the model.
+#[derive(Clone, Copy)]
+pub struct TrialSurface<'t> {
+    pub x: &'t DesignMatrix,
+    /// One penalty for each strength, in the order the evaluator was built with.
+    pub s_list: &'t [BlockwisePenalty],
+    pub linear_constraints: Option<&'t crate::pirls::LinearInequalityConstraints>,
+    /// Counts the changes of design and penalties. The surface of an equal count is not built
+    /// again; `None` builds it always.
+    pub revision: Option<u64>,
+    /// Names the search in an error.
+    pub context: &'t str,
+}
+
 pub struct ExternalJointHyperEvaluator<'a> {
     pub(crate) conditioning: ParametricColumnConditioning,
     pub(crate) reml_state: RemlState<'a>,
     /// The bounds of the inequality constraints, in the units of the response. The rows move
     /// with the design, the bounds do not.
     bounds: Option<Array1<f64>>,
-    /// Cached design revision counter from the upstream
-    /// `SingleBlockExactJointDesignCache` (or n-block analogue). When the
-    /// caller threads a revision through `evaluate_with_order` /
-    /// `evaluate_cost_only`, the evaluator can detect ψ-
-    /// invariant repeat calls (cost-only line-search probes, fall-through
-    /// memoization) and short-circuit `reset_surface`'s O(Σ pₖ³) canonical
-    /// rebuild plus the bundle/PIRLS cache wipes. `None` means "no
-    /// revision yet recorded" — every subsequent call is treated as a
-    /// fresh-canonical case and the slow path runs.
+    /// The [`TrialSurface::revision`] the state stands on. At an equal one the `O(Σ pₖ³)`
+    /// canonical forms, the bundles and the inner solves stay.
     pub(crate) last_canonical_revision: Option<u64>,
     /// Each penalty block's structural rank, frozen at the build ψ from the
     /// block's own rounding band
@@ -210,14 +205,12 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             }
         }
         let conditioning = ParametricColumnConditioning::for_fit(x, &mut specs);
-        let (canonical, _) =
-            gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
-                &specs,
-                &opts.fit.nullspace_dims,
-                &frozen_penalty_ranks,
-                p,
-                context,
-            )?;
+        let canonical = gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
+            &specs,
+            &frozen_penalty_ranks,
+            p,
+            context,
+        )?;
         let x_fit = conditioning.apply_to_design(x);
         let (mut config, _) = resolved_external_config(opts)?;
         // Every entry that builds a REML state certifies binomial separation up
@@ -303,28 +296,32 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         self.reml_state.current_original_basis_beta()
     }
 
-    /// Put the state on the surface of the design as realized at the trial point. Where
-    /// `design_revision` says that neither the design nor its penalties have changed since the last
-    /// one, its canonical penalties and caches stay.
+    /// The number of design coordinates in `theta`, which follow one strength for each penalty.
+    fn psi_dim(&self, theta: &Array1<f64>) -> Result<usize, EstimationError> {
+        let rho_dim = self.frozen_penalty_ranks.len();
+        theta.len().checked_sub(rho_dim).ok_or_else(|| {
+            EstimationError::InvalidInput(format!(
+                "a trial point of length {} for {rho_dim} penalties",
+                theta.len()
+            ))
+        })
+    }
+
+    /// Put the state on the surface of a trial point.
     ///
     /// `hyper_dirs` are carried into the conditioned frame. A value has none, which is what makes
     /// the probes of a line search cheap.
     fn prepare_eval_state(
         &mut self,
-        x: &DesignMatrix,
-        s_list: &[BlockwisePenalty],
-        nullspace_dims: &[usize],
-        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
-        theta: &Array1<f64>,
-        rho_dim: usize,
+        surface: TrialSurface<'_>,
+        psi_dim: usize,
         hyper_dirs: Option<&mut [DirectionalHyperParam]>,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
-        context: &str,
-        design_revision: Option<u64>,
     ) -> Result<(), EstimationError> {
-        if design_revision.is_some() && design_revision == self.last_canonical_revision {
+        let TrialSurface { x, s_list, linear_constraints, revision, context } = surface;
+        if revision.is_some() && revision == self.last_canonical_revision {
             if let Some(dirs) = hyper_dirs {
-                validate_joint_hyper_direction_shapes(x, s_list.len(), theta, rho_dim, dirs)?;
+                validate_joint_hyper_direction_shapes(x, s_list.len(), psi_dim, dirs)?;
                 self.condition_hyper_dirs(dirs);
             }
             self.reml_state.setwarm_start_original_beta(warm_start_beta);
@@ -336,16 +333,14 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
         self.conditioning.scale_penalties(&mut specs);
-        let (canonical, _) =
-            gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
-                &specs,
-                nullspace_dims,
-                &self.frozen_penalty_ranks,
-                p,
-                context,
-            )?;
+        let canonical = gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
+            &specs,
+            &self.frozen_penalty_ranks,
+            p,
+            context,
+        )?;
         if let Some(dirs) = hyper_dirs {
-            validate_joint_hyper_direction_shapes(x, canonical.len(), theta, rho_dim, dirs)?;
+            validate_joint_hyper_direction_shapes(x, canonical.len(), psi_dim, dirs)?;
             self.condition_hyper_dirs(dirs);
         }
 
@@ -354,7 +349,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
 
         self.reml_state.reset_surface(x_fit, canonical, constraints)?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);
-        self.last_canonical_revision = design_revision;
+        self.last_canonical_revision = revision;
         Ok(())
     }
 
@@ -466,76 +461,39 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         }
     }
 
+    /// The value at `theta` with the derivatives `order` asks for. `hyper_dirs` has one direction
+    /// for each design coordinate.
     pub fn evaluate_with_order(
         &mut self,
-        x: &DesignMatrix,
-        s_list: &[BlockwisePenalty],
-        nullspace_dims: &[usize],
-        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
+        surface: TrialSurface<'_>,
         theta: &Array1<f64>,
-        rho_dim: usize,
         mut hyper_dirs: Vec<DirectionalHyperParam>,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
-        context: &str,
         order: crate::rho_optimizer::OuterEvalOrder,
-        design_revision: Option<u64>,
     ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
-        self.anchor_fit_nuisance(psi_dim(theta, rho_dim)?)?;
-        self.prepare_eval_state(
-            x,
-            s_list,
-            nullspace_dims,
-            linear_constraints,
-            theta,
-            rho_dim,
-            Some(&mut hyper_dirs),
-            warm_start_beta,
-            context,
-            design_revision,
-        )?;
-        crate::estimate::reml::RemlState::compute_joint_hyper_eval_with_order(
-            &self.reml_state,
-            theta,
-            rho_dim,
-            &hyper_dirs,
-            order,
-        )
+        let psi_dim = self.psi_dim(theta)?;
+        self.anchor_fit_nuisance(psi_dim)?;
+        self.prepare_eval_state(surface, psi_dim, Some(&mut hyper_dirs), warm_start_beta)?;
+        let rho_dim = theta.len() - psi_dim;
+        self.reml_state
+            .compute_joint_hyper_eval_with_order(theta, rho_dim, &hyper_dirs, order)
     }
 
     /// The value alone, for the probes of a line search: they pay for no derivative of the design
     /// and for no gradient.
     ///
-    /// `x` and `s_list` are those of the design coordinates in `theta`, as in
-    /// [`Self::evaluate_with_order`]. The criterion is told how many of these there are, because a
-    /// correction that has no derivative along them is left out of the value too.
+    /// The criterion is told how many design coordinates there are, because a correction that has
+    /// no derivative along them is left out of the value too.
     pub fn evaluate_cost_only(
         &mut self,
-        x: &DesignMatrix,
-        s_list: &[BlockwisePenalty],
-        nullspace_dims: &[usize],
-        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
+        surface: TrialSurface<'_>,
         theta: &Array1<f64>,
-        rho_dim: usize,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
-        context: &str,
-        design_revision: Option<u64>,
     ) -> Result<f64, EstimationError> {
-        let psi_dim = psi_dim(theta, rho_dim)?;
+        let psi_dim = self.psi_dim(theta)?;
         self.anchor_fit_nuisance(psi_dim)?;
-        self.prepare_eval_state(
-            x,
-            s_list,
-            nullspace_dims,
-            linear_constraints,
-            theta,
-            rho_dim,
-            None,
-            warm_start_beta,
-            context,
-            design_revision,
-        )?;
-        let rho = theta.slice(s![..rho_dim]).to_owned();
-        self.reml_state
-            .compute_cost_with_ext_count(&rho, psi_dim)
+        self.prepare_eval_state(surface, psi_dim, None, warm_start_beta)?;
+        let rho = theta.slice(s![..theta.len() - psi_dim]).to_owned();
+        self.reml_state.compute_cost_with_ext_count(&rho, psi_dim)
     }
 }

@@ -22,7 +22,7 @@ fn solve_separated_rows(link: StandardLink) -> PirlsResult {
     let y = Array1::<f64>::from(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
     let [weights, offset] = [1.0, 0.0].map(|value| Array1::<f64>::from_elem(6, value));
     let rho = Array1::<f64>::zeros(0);
-    let (canonical, _) =
+    let canonical =
         gam_terms::construction::canonicalize_penalty_specs(&[], &[], 2, "separated rows")
             .expect("no penalty");
     let config = PirlsConfig {

@@ -82,7 +82,7 @@ where
     let p = x.ncols();
     validate_penalty_specs(&specs, p, CONTEXT)?;
     let conditioning = ParametricColumnConditioning::for_fit(&x, &mut specs);
-    let (canonical, _) = gam_terms::construction::canonicalize_penalty_specs(
+    let canonical = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
         &opts.fit.nullspace_dims,
         p,

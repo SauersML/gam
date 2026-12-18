@@ -676,15 +676,14 @@ fn spectral_root(
     (root, eigenvalues)
 }
 
-/// The canonical forms of the penalties that charge something, with the numbers of their free
-/// directions. `nullspace_dims` has what the design declares for each
-/// ([`canonicalize_penalty_spec_declared`]).
+/// The canonical forms of the penalties that charge something. `nullspace_dims` has how many free
+/// directions the design declares for each ([`canonicalize_penalty_spec_declared`]).
 pub fn canonicalize_penalty_specs(
     specs: &[crate::PenaltySpec],
     nullspace_dims: &[usize],
     p: usize,
     context: &str,
-) -> Result<(Vec<CanonicalPenalty>, Vec<usize>), EstimationError> {
+) -> Result<Vec<CanonicalPenalty>, EstimationError> {
     if specs.len() != nullspace_dims.len() {
         crate::bail_invalid_estim!(
             "{context}: nullspace_dims length mismatch: penalties={}, nullspace_dims={}",
@@ -694,16 +693,14 @@ pub fn canonicalize_penalty_specs(
     }
 
     let mut active = Vec::with_capacity(specs.len());
-    let mut active_nullspace = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         if let Some(canonical) =
             canonicalize_penalty_spec_declared(spec, p, idx, nullspace_dims[idx], context)?
         {
-            active_nullspace.push(nullspace_dims[idx]);
             active.push(canonical);
         }
     }
-    Ok((active, active_nullspace))
+    Ok(active)
 }
 
 /// The rank of each penalty, for a fit whose penalties change with the length scales.
@@ -756,30 +753,26 @@ pub fn penalty_structural_ranks_at_rounding_band(
 /// own root, and is refused at another rank.
 pub fn canonicalize_penalty_specs_at_frozen_ranks(
     specs: &[crate::PenaltySpec],
-    nullspace_dims: &[usize],
     frozen_ranks: &[usize],
     p: usize,
     context: &str,
-) -> Result<(Vec<CanonicalPenalty>, Vec<usize>), EstimationError> {
-    if specs.len() != nullspace_dims.len() || specs.len() != frozen_ranks.len() {
+) -> Result<Vec<CanonicalPenalty>, EstimationError> {
+    if specs.len() != frozen_ranks.len() {
         crate::bail_invalid_estim!(
-            "{context}: penalty topology mismatch: penalties={}, nullspace_dims={}, frozen ranks={}",
+            "{context}: penalty topology mismatch: penalties={}, frozen ranks={}",
             specs.len(),
-            nullspace_dims.len(),
             frozen_ranks.len()
         );
     }
     let mut active = Vec::with_capacity(specs.len());
-    let mut active_nullspace = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         if let Some(canonical) =
             canonicalize_penalty_spec_at_frozen_rank(spec, p, idx, frozen_ranks[idx], context)?
         {
-            active_nullspace.push(nullspace_dims[idx]);
             active.push(canonical);
         }
     }
-    Ok((active, active_nullspace))
+    Ok(active)
 }
 
 /// The scale of a block that is a multiple of the identity, whose root needs no decomposition.
@@ -1910,9 +1903,8 @@ mod tests {
         // Rooting at the factor's rank succeeds and reproduces the block on the
         // resolved range. The Gram route cannot do this: its `frozen_rank`-th
         // eigenvalue is roundoff of either sign and `sqrt` of it is a NaN row.
-        let (canonical, _) = super::canonicalize_penalty_specs_at_frozen_ranks(
+        let canonical = super::canonicalize_penalty_specs_at_frozen_ranks(
             std::slice::from_ref(&with_factor),
-            &[0],
             &factor_ranks,
             dim,
             "factor root gate",
@@ -1950,7 +1942,6 @@ mod tests {
         for tail in [3.0e-17, -3.0e-17] {
             let outcome = super::canonicalize_penalty_specs_at_frozen_ranks(
                 &[spec_with_tail(tail)],
-                &[0],
                 &[3],
                 3,
                 "band test",
@@ -1964,12 +1955,11 @@ mod tests {
                         )
                 ),
                 "tail {tail:e} inside the rounding band must be an unresolved-rank refusal, got {:?}",
-                outcome.as_ref().map(|(active, _)| active.len())
+                outcome.as_ref().map(Vec::len)
             );
         }
-        let (active, _) = super::canonicalize_penalty_specs_at_frozen_ranks(
+        let active = super::canonicalize_penalty_specs_at_frozen_ranks(
             &[spec_with_tail(1.0e-6)],
-            &[0],
             &[3],
             3,
             "band test",
@@ -2735,7 +2725,7 @@ mod tests {
     /// this test says so first.
     #[test]
     fn the_conditioning_ridge_is_resolved_as_penalized_when_nothing_is_declared_1561() {
-        let (active, _) = super::canonicalize_penalty_specs(
+        let active = super::canonicalize_penalty_specs(
             &[conditioned_affine_block()],
             &[0],
             3,
@@ -2758,7 +2748,7 @@ mod tests {
     /// it takes `½log|H|` to answer.
     #[test]
     fn a_declared_null_direction_leaves_the_root_even_where_the_spectrum_resolves_it_1561() {
-        let (active, active_nullspace) = super::canonicalize_penalty_specs(
+        let active = super::canonicalize_penalty_specs(
             &[conditioned_affine_block()],
             &[1],
             3,
@@ -2775,7 +2765,6 @@ mod tests {
             2,
             "the declared direction is not rooted"
         );
-        assert_eq!(active_nullspace, vec![1]);
         for eigenvalue in &active[0].positive_eigenvalues {
             assert!(
                 *eigenvalue > f64::EPSILON.sqrt(),
@@ -2798,7 +2787,7 @@ mod tests {
             col_range: 0..3,
             structure_hint: None,
         };
-        let (active, _) =
+        let active =
             super::canonicalize_penalty_specs(&[spec], &[1], 3, "under-declared block")
                 .expect("a rank-one block canonicalizes");
         assert_eq!(
@@ -2823,7 +2812,7 @@ mod tests {
         let Err(super::EstimationError::InvalidInput(reason)) = &outcome else {
             panic!(
                 "a declaration above the block dimension must be refused, got {:?}",
-                outcome.as_ref().map(|(active, _)| active.len())
+                outcome.as_ref().map(Vec::len)
             );
         };
         assert!(
@@ -2836,7 +2825,7 @@ mod tests {
     /// same outcome a numerically zero block already gets.
     #[test]
     fn a_block_declared_wholly_null_is_dropped_1561() {
-        let (active, active_nullspace) = super::canonicalize_penalty_specs(
+        let active = super::canonicalize_penalty_specs(
             &[conditioned_affine_block()],
             &[3],
             3,
@@ -2844,6 +2833,5 @@ mod tests {
         )
         .expect("a wholly declared block is a drop, not a refusal");
         assert!(active.is_empty());
-        assert!(active_nullspace.is_empty());
     }
 }

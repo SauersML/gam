@@ -1318,7 +1318,6 @@ mod tests {
             x.ncols(),
             "flat-prior regression",
         )
-        .map(|(canonical, _)| canonical)
         .expect("canonicalize penalty");
         let config = RemlConfig::external(
             GlmLikelihoodSpec::canonical(LikelihoodSpec::new(

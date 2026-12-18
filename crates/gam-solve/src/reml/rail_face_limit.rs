@@ -253,7 +253,7 @@ impl RemlState<'_> {
             reduced_null_dims.push(pinned - rank);
             reduced_rho.push(rho[j]);
         }
-        let (reduced_penalties, _) = gam_terms::construction::canonicalize_penalty_specs(
+        let reduced_penalties = gam_terms::construction::canonicalize_penalty_specs(
             &reduced_specs,
             &reduced_null_dims,
             pinned,
@@ -432,7 +432,7 @@ mod rail_face_limit_tests {
                 .into_iter()
                 .map(|(penalty, free)| (crate::estimate::PenaltySpec::Dense(penalty), free))
                 .unzip();
-            let (penalties, _) =
+            let penalties =
                 gam_terms::construction::canonicalize_penalty_specs(&specs, &free, 4, "a cubic")
                     .expect("penalties of a cubic");
             let offset = Array1::<f64>::zeros(self.y.len());

@@ -2061,7 +2061,7 @@ mod rail_face_tests {
     /// right angle to the intercept. With weights that don't change it is the Gaussian form.
     #[test]
     fn the_form_of_a_likelihood_is_the_one_by_hand() {
-        let (penalties, _) = gam_terms::construction::canonicalize_penalty_specs(
+        let penalties = gam_terms::construction::canonicalize_penalty_specs(
             &[crate::estimate::PenaltySpec::Dense(diag(&[0.0, 1.0]))],
             &[1],
             2,

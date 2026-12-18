@@ -340,19 +340,9 @@ impl IsoKappaCriterion<'_> {
     /// The value alone, by the path that forms no derivative.
     fn value(&mut self, theta: &Array1<f64>) -> f64 {
         self.cache.ensure_theta(theta).unwrap_or_else(|e| panic!("design at {theta}: {e:?}"));
-        let design = self.cache.design();
+        let surface = trial_surface(self.cache.design(), None, "iso-κ gradient check: value");
         self.evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.as_ref(),
-                theta,
-                self.fixture.rho_dim,
-                None,
-                "iso-κ gradient check: value",
-                None,
-            )
+            .evaluate_cost_only(surface, theta, None)
             .unwrap_or_else(|e| panic!("value at {theta}: {e:?}"))
     }
 
@@ -371,7 +361,6 @@ impl IsoKappaCriterion<'_> {
             &mut self.evaluator,
             self.cache.design(),
             theta,
-            self.fixture.rho_dim,
             hyper_dirs,
             None,
             OuterEvalOrder::ValueAndGradient,

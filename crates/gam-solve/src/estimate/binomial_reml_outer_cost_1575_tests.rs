@@ -97,7 +97,7 @@ impl Coins {
         let fit = options().fit;
         let mut specs: Vec<PenaltySpec> =
             self.penalties.iter().map(PenaltySpec::from_blockwise_ref).collect();
-        let (penalties, _) = gam_terms::construction::canonicalize_penalty_specs(
+        let penalties = gam_terms::construction::canonicalize_penalty_specs(
             &specs,
             &fit.nullspace_dims,
             COLUMNS,

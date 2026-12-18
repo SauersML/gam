@@ -50,7 +50,6 @@ impl CriterionFixture {
         let (specs, free): (Vec<_>, Vec<_>) = self.penalties.iter().cloned().unzip();
         gam_terms::construction::canonicalize_penalty_specs(&specs, &free, self.x.ncols(), "test")
             .expect("penalties on the columns of the design")
-            .0
     }
 
     fn design(&self) -> DesignMatrix {
