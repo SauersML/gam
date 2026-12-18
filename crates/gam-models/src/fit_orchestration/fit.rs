@@ -3542,7 +3542,7 @@ pub(crate) fn fit_survival_transformation_model(
                     .event_target
                     .mapv(|observed| u8::from(usize::from(observed) == cause));
                 survival_first_inner_start(
-                    &model.with_events(events),
+                    &model.clone().with_events(events),
                     &beta0,
                     intercept_column,
                     lower_bounds.as_ref(),

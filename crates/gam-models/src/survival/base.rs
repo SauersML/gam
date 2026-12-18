@@ -2159,7 +2159,7 @@ impl WorkingModelSurvival {
     /// constrained PIRLS, so the monotone I-spline baseline can adapt its
     /// wiggliness instead of being pinned at a fixed seed. `lambdas` must have
     /// one entry per penalty block.
-    pub(crate) fn set_penalty_lambdas(&mut self, lambdas: &[f64]) -> Result<(), EstimationError> {
+    pub fn set_penalty_lambdas(&mut self, lambdas: &[f64]) -> Result<(), EstimationError> {
         if lambdas.len() != self.penalties.blocks.len() {
             crate::bail_invalid_estim!(
                 "set_penalty_lambdas expects {} lambdas, got {}",
@@ -2231,10 +2231,9 @@ impl WorkingModelSurvival {
 
     /// This model with other event indicators, one per row: a competing-risks fit takes
     /// one cause's events and treats the rest as censored.
-    pub(crate) fn with_events(&self, event_target: Array1<u8>) -> Self {
-        let mut model = self.clone();
-        model.event_target = event_target;
-        model
+    pub fn with_events(mut self, event_target: Array1<u8>) -> Self {
+        self.event_target = event_target;
+        self
     }
 
     /// Whether every weighted row enters after the time origin.

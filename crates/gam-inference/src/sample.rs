@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use faer::Side;
-use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate};
+use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate, s};
 use rand::SeedableRng;
 
 use crate::draws::chain_stream_seed;
@@ -20,8 +20,8 @@ use crate::glm_posterior::{
     Cone, GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
 };
 use crate::truncated_gaussian::{
-    GaussianReference, LogDensity, sample_reflective_hmc, sample_truncated_gaussian_posterior,
-    standard_normal,
+    GaussianReference, HmcDraws, LogDensity, sample_reflective_hmc,
+    sample_truncated_gaussian_posterior, standard_normal,
 };
 pub use crate::draws::{CHAINS, PosteriorSampler, PosteriorSamples, SamplingConfig};
 use gam_solve::model_types::InferenceCovarianceMode;
@@ -44,7 +44,7 @@ use gam_models::survival::predict::{
 };
 use gam_models::survival::{
     PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
-    WorkingModelSurvival, covariate_penalty_blocks,
+    WorkingModelSurvival, covariate_penalty_blocks, survival_event_code_from_value,
 };
 use gam_models::wiggle::{buildwiggle_block_input_from_orders, split_wiggle_penalty_orders};
 use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
@@ -148,9 +148,9 @@ fn saved_offset(
 ///   smoothing parameters and dispersion ([`crate::glm_posterior`]), inside the
 ///   constraints of the fit. A link-wiggle fit draws its persisted cone-truncated
 ///   posterior.
-/// * `Survival`: a one-hazard Royston-Parmar or Weibull fit runs reflective HMC
-///   on its exact posterior, inside the cone its time coefficients were fitted
-///   on. Every other survival likelihood draws the Laplace posterior.
+/// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
+///   posterior, inside the cone its time coefficients were fitted on, once for each
+///   event type. Every other survival likelihood draws the Laplace posterior.
 /// * Location-scale GLM and bernoulli marginal-slope draw the Laplace
 ///   posterior, truncated to the persisted coefficient cone whenever the fit
 ///   certified one. Transformation-normal always draws its persisted
@@ -853,9 +853,12 @@ fn lift_active_samples_to_saved(
     Ok(saved)
 }
 
-/// Posterior draws for a one-hazard Royston-Parmar or Weibull fit, from its exact
-/// posterior at the fitted smoothing parameters. Every other survival likelihood
-/// draws from its Laplace law.
+/// Posterior draws for a Royston-Parmar or Weibull fit, from its exact posterior at the
+/// fitted smoothing parameters. Every other survival likelihood draws from its Laplace law.
+///
+/// With several event types each has a hazard, coefficients and strengths of its own, and
+/// an event of another type is a censored row to it. Likelihood, penalty and cone are then
+/// those of one hazard for each type, so the types are independent and each has its own run.
 ///
 /// The model is rebuilt on the supplied rows as the fit built it: the time basis
 /// centred at the saved anchor, the time wiggle on the baseline offsets alone,
@@ -881,18 +884,24 @@ fn sample_survival(
             return sample_approximation(model, cfg, "survival posterior");
         }
     };
-    if model.survival_cause_count.unwrap_or(1) > 1 {
-        return sample_approximation(model, cfg, "competing-risks posterior");
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    // The density below has no Jeffreys term and reads every column. A joint fit that armed
+    // the term, or gave up columns that nothing identifies, keeps its Laplace law.
+    if fit.artifacts.jeffreys_arming_evidence.is_some()
+        || fit.geometry.as_ref().is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
+    {
+        return sample_approximation(model, cfg, "survival posterior");
     }
+    let causes = model.survival_cause_count.unwrap_or(1);
+    let expected_spec = if causes > 1 { "cause-specific" } else { "net" };
     if let Some(spec) = model.survivalspec.as_deref()
-        && !spec.eq_ignore_ascii_case("net")
+        && !spec.eq_ignore_ascii_case(expected_spec)
     {
         return Err(format!(
-            "saved survival spec '{spec}' is not supported by the one-hazard survival engine; \
-             refit a net survival model"
+            "saved survival spec '{spec}' is not '{expected_spec}', which a fit with {causes} \
+             event types has; refit the model"
         ));
     }
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
 
     let n = data.nrows();
     let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
@@ -910,7 +919,17 @@ fn sample_survival(
             i,
         )?;
     }
-    let event_target = data.column(event_col).mapv(|event| u8::from(event >= 0.5));
+    let events = data
+        .column(event_col)
+        .iter()
+        .enumerate()
+        .map(|(row, &value)| survival_event_code_from_value(value, row))
+        .collect::<Result<Array1<u8>, _>>()?;
+    if let Some(code) = events.iter().find(|&&code| usize::from(code) > causes) {
+        return Err(format!(
+            "the event column has an event of type {code}, but the model was fitted to {causes}"
+        ));
+    }
 
     let termspec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
@@ -1009,13 +1028,14 @@ fn sample_survival(
         .into_iter()
         .map(|block| (block.matrix.clone(), block.range, block.nullspace_dim)),
     );
-    if fit.lambdas.len() != penalties.len() || fit.beta.len() != p {
+    let strengths = penalties.len();
+    if fit.lambdas.len() != causes * strengths || fit.beta.len() != causes * p {
         return Err(format!(
             "the saved survival model has {} smoothing parameters and {} coefficients, but its \
-             specification rebuilds {} penalties and {p} coefficients; refit it",
+             specification rebuilds {strengths} penalties and {p} coefficients for each of \
+             {causes} event types; refit it",
             fit.lambdas.len(),
             fit.beta.len(),
-            penalties.len(),
         ));
     }
     let penalties = penalties
@@ -1041,7 +1061,7 @@ fn sample_survival(
         SurvivalTimeCovarInputs {
             age_entry: age_entry.view(),
             age_exit: age_exit.view(),
-            event_target: event_target.view(),
+            event_target: events.mapv(|code| code.min(1)).view(),
             sampleweight: saved_prior_weights(model, data, col_map)?.view(),
             time_entry,
             time_exit,
@@ -1067,56 +1087,35 @@ fn sample_survival(
         Some(LinearInequalityConstraints::new(normals, Array1::zeros(p_time))?)
     };
 
-    // The reference is the Newton expansion at the fit's mode. A cone fit
-    // publishes its posterior mean as the coefficients and keeps the mode beside
-    // them.
-    let mode = fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .map_or(&fit.beta, |law| &law.mode);
-    let hessian = survival
-        .update_state(mode)
-        .map_err(|e| format!("failed to evaluate survival state: {e}"))?
-        .hessian
-        .to_dense();
-    let mut gradient = Array1::<f64>::zeros(p);
-    survival
-        .log_posterior_and_gradient(mode, &mut survival.posterior_workspace(), &mut gradient)
-        .map_err(|e| format!("failed to evaluate survival posterior: {e}"))?;
-    let newton_step = hessian
-        .cholesky(Side::Lower)
-        .map_err(|e| format!("survival posterior curvature at the mode: {e:?}"))?
-        .solvevec(&gradient);
-    let evaluator = || -> LogDensity<'_> {
-        let mut workspace = survival.posterior_workspace();
-        let survival = &survival;
-        Box::new(move |beta, gradient| {
-            survival
-                .log_posterior_and_gradient(beta, &mut workspace, gradient)
-                .ok()
-        })
-    };
-    let draws = sample_reflective_hmc(
-        &GaussianReference {
-            center: &(mode + &newton_step),
-            penalized_hessian: &hessian,
-            sqrt_scale: 1.0,
-        },
-        mode,
-        cone.as_ref(),
-        Some(&evaluator),
-        cfg.n_samples,
-        chain_stream_seed(cfg.seed, 0, 0x5C8A_31F7_0D6E_92B4),
-    )?;
+    // A fit held to a cone publishes its posterior mean as the coefficients and keeps the mode
+    // beside them.
+    let law = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
+    let modes = law.map_or(&fit.beta, |law| &law.mode);
+    let lambdas = fit.lambdas.to_vec();
+    let mut runs = Vec::with_capacity(causes);
+    for cause in 0..causes {
+        let own = events.mapv(|code| u8::from(usize::from(code) == cause + 1));
+        survival = survival.with_events(own);
+        survival
+            .set_penalty_lambdas(&lambdas[cause * strengths..(cause + 1) * strengths])
+            .map_err(|e| format!("saved survival smoothing parameters: {e}"))?;
+        let mut mode = modes.slice(s![cause * p..(cause + 1) * p]).to_owned();
+        if cone.is_some() {
+            // The solver leaves a coefficient at its bound within a tolerance of it.
+            mode.slice_mut(s![..p_time]).mapv_inplace(|value| value.max(0.0));
+        }
+        let seed = chain_stream_seed(cfg.seed, cause, 0x5C8A_31F7_0D6E_92B4);
+        runs.push(sample_hazard(&survival, &mode, cone.as_ref(), cfg.n_samples, seed)?);
+    }
+    let draws = HmcDraws::of_parts(&runs);
     let sampler = PosteriorSampler::ReflectiveHmc {
         accepted: draws.accepted,
-        proposals: cfg.n_samples * CHAINS,
+        proposals: cfg.n_samples * CHAINS * causes,
     };
     let mut result = draws.into_result(sampler);
     // A linear map of the draws would carry them across the cone's walls, so only
     // a fit without one takes the smoothing-parameter correction (#3184).
-    if cone.is_none() {
+    if cone.is_none() && law.is_none() {
         recolor_to_smoothing_corrected_covariance(
             &mut result,
             fit.beta_covariance(),
@@ -1124,6 +1123,48 @@ fn sample_survival(
         )?;
     }
     Ok(result)
+}
+
+/// Draws of one hazard's coefficients from its exact posterior inside `cone`, around the Newton
+/// expansion at `mode`.
+fn sample_hazard(
+    hazard: &WorkingModelSurvival,
+    mode: &Array1<f64>,
+    cone: Option<&LinearInequalityConstraints>,
+    n_samples: usize,
+    seed: u64,
+) -> Result<HmcDraws, String> {
+    let hessian = hazard
+        .update_state(mode)
+        .map_err(|e| format!("failed to evaluate survival state: {e}"))?
+        .hessian
+        .to_dense();
+    let mut gradient = Array1::<f64>::zeros(mode.len());
+    hazard
+        .log_posterior_and_gradient(mode, &mut hazard.posterior_workspace(), &mut gradient)
+        .map_err(|e| format!("failed to evaluate survival posterior: {e}"))?;
+    let newton_step = hessian
+        .cholesky(Side::Lower)
+        .map_err(|e| format!("survival posterior curvature at the mode: {e:?}"))?
+        .solvevec(&gradient);
+    let evaluator = || -> LogDensity<'_> {
+        let mut workspace = hazard.posterior_workspace();
+        Box::new(move |beta, gradient| {
+            hazard.log_posterior_and_gradient(beta, &mut workspace, gradient).ok()
+        })
+    };
+    sample_reflective_hmc(
+        &GaussianReference {
+            center: &(mode + &newton_step),
+            penalized_hessian: &hessian,
+            sqrt_scale: 1.0,
+        },
+        mode,
+        cone,
+        Some(&evaluator),
+        n_samples,
+        seed,
+    )
 }
 
 /// The time wiggle's penalties on the saved knots, each with its nullspace
