@@ -761,6 +761,16 @@ pub(crate) fn solve_anchor_root(
     solve_anchor_with(q, observed_slope, grid, seed).map(|(root, _)| root)
 }
 
+/// [`solve_anchor`] from an explicit seed.
+pub(crate) fn solve_anchor_from(
+    q: f64,
+    observed_slope: f64,
+    grid: AnchorGrid<'_>,
+    seed: f64,
+) -> Result<f64, String> {
+    solve_anchor_with(q, observed_slope, grid, seed).map(|(root, _)| root.alpha)
+}
+
 /// [`solve_anchor_root`] from an explicit seed, with the residual evaluations the solve spent.
 fn solve_anchor_with(
     q: f64,
