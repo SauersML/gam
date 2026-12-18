@@ -23,8 +23,6 @@ mod inference;
 #[cfg(test)]
 mod manifolds;
 #[cfg(test)]
-mod measure_jet;
-#[cfg(test)]
 mod misc;
 #[cfg(test)]
 mod pathological;

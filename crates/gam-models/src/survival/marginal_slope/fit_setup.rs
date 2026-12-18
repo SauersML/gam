@@ -438,7 +438,6 @@ fn enable_double_penalty_on_basis(basis: &mut gam_terms::smooth::SmoothBasisSpec
         B::Duchon { .. }
         | B::Matern { .. }
         | B::ConstantCurvature { .. }
-        | B::MeasureJet { .. }
         | B::Pca { .. }
         | B::TensorBSpline { .. }
         | B::FactorSmooth { .. } => {}

@@ -1509,12 +1509,7 @@ fn max_abs_row_sum(matrix: &Array2<f64>) -> f64 {
 /// signed, so a Gram that cannot be indefinite comes out indefinite, and the
 /// caller — having correctly observed that its input must be PSD — refuses.
 ///
-/// Measured on the #2761 measure-jet sweep the moment the representer chart
-/// stopped being truncated (`346c1b992`): four of four cases died at
-/// `null-function metric is indefinite; eigenvalue -3.31e-5 below tolerance
-/// -1.30e-11`. The negative eigenvalues are entirely an artifact of the dense
-/// route — the same fixtures produce a strictly non-negative spectrum through
-/// the factor.
+/// Four of four cases of a sweep over kernel smooths died of it (#2761).
 ///
 /// So the eigenpairs are taken from an SVD of `B = A_G N` (`M = V Σ² Vᵀ`) and
 /// `M` is never formed at all. This is the #2318 rule — *rank revelation acts

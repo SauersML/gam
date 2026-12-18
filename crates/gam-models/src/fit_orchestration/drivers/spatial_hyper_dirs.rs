@@ -64,12 +64,6 @@ fn try_build_spatial_term_log_kappa_derivative(
             build_constant_curvature_basis_kappa_derivatives(x.view(), spec)
                 .map_err(EstimationError::from)?
         }
-        // Measure-jet routes through the GROUPED dial builder
-        // (`try_build_spatial_term_log_kappa_aniso_derivativeinfos`):
-        // `spatial_term_uses_per_axis_psi` is true for every enrolled
-        // measure-jet term, so this isotropic path only sees unenrolled
-        // terms (`measure_jet_psi_dim` = 0), which expose no ψ bundle.
-        SmoothBasisSpec::MeasureJet { .. } => return Ok(None),
         SmoothBasisSpec::Matern {
             feature_cols,
             spec,
@@ -103,8 +97,7 @@ fn try_build_spatial_term_log_kappa_derivative(
             // and the same cost (−138.0325036) gave ∂V/∂ψ = −2.949e4 here
             // against +0.2253 from the composed chart (central differences
             // +0.2249), and the line search walked uphill for 50 attempts. The
-            // Duchon arm below already replays its chart from metadata; the
-            // measure-jet per-axis arm was fixed the same way (597003f2e).
+            // Duchon arm below already replays its chart from metadata.
             if let BasisMetadata::Matern {
                 identifiability_transform: Some(transform),
                 ..
@@ -499,11 +492,7 @@ pub(crate) fn spatial_dims_per_term(
     spatial_terms
         .iter()
         .map(|&term_idx| {
-            if let Some(mj) = measure_jet_term_spec(resolvedspec, term_idx) {
-                // Dial group, not per-axis anisotropy; layout owned by
-                // `measure_jet_psi_dim`.
-                measure_jet_psi_dim(mj)
-            } else if spatial_term_uses_per_axis_psi(resolvedspec, term_idx) {
+            if spatial_term_uses_per_axis_psi(resolvedspec, term_idx) {
                 get_spatial_feature_dim(resolvedspec, term_idx).unwrap_or(1)
             } else {
                 1
