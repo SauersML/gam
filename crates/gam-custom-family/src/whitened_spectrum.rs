@@ -388,7 +388,7 @@ mod tests {
         // Solve λ minimizing ‖(H+λI)δ − rhs‖ in least squares over the single
         // scalar λ: λ* = δ·(rhs − Hδ) / δ·δ.
         let dd = &step.delta;
-        let lam = dd.dot(&(&rhs - &hd)) / dd.dot(&dd);
+        let lam = dd.dot(&(&rhs - &hd)) / dd.dot(dd);
         assert!(lam > 0.0, "boundary multiplier must be positive, got {lam}");
         let resid = &hd + &(lam * dd) - &rhs;
         assert!(
@@ -419,7 +419,7 @@ mod tests {
         );
         // (H+λI) must be PSD at the chosen λ (most negative eigenvalue ≥ -λ).
         let dd = &step.delta;
-        let lam = dd.dot(&(&rhs - &h.dot(&step.delta))) / dd.dot(&dd);
+        let lam = dd.dot(&(&rhs - &h.dot(&step.delta))) / dd.dot(dd);
         assert!(lam >= 1.0 - 1e-6, "λ must dominate -γ_min=1, got {lam}");
     }
 
