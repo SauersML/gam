@@ -8,7 +8,7 @@ use crate::inference::model::{
 use crate::survival::predict::resolve_termspec_for_prediction;
 use crate::wiggle::canonical_wiggle_function_penalties;
 use gam_problem::BlockRole;
-use gam_runtime::resource::{Governed, ResourcePolicy};
+use gam_runtime::resource::ResourcePolicy;
 use gam_terms::smooth::{BlockwisePenalty, weighted_blockwise_penalty_sum};
 
 /// The rows a saved model was fitted to.
@@ -33,7 +33,7 @@ enum Family {
 /// of the link wiggle, in this order.
 pub struct LocationScalePosterior {
     family: Family,
-    designs: [Governed<Array2<f64>>; 2],
+    designs: [SharedDesign; 2],
     offsets: [Array1<f64>; 2],
     penalty: Array2<f64>,
 }
@@ -61,6 +61,7 @@ impl LocationScalePosterior {
         };
         let warp = model.saved_link_wiggle().map_err(|error| error.to_string())?;
 
+        let policy = ResourcePolicy::default_library();
         let design = |spec: &Option<TermCollectionSpec>,
                       label: &'static str,
                       offset: &Array1<f64>| {
@@ -72,10 +73,7 @@ impl LocationScalePosterior {
             let offset = design
                 .compose_offset(offset.view(), label)
                 .map_err(|error| error.to_string())?;
-            let columns = design
-                .design
-                .try_to_dense_governed(label)
-                .map_err(|error| error.to_string())?;
+            let columns = design.design.try_to_dense_arc_with_policy(label, &policy)?;
             Ok::<_, String>((columns, offset, design.penalties))
         };
         let (location, location_offset, location_penalties) =
@@ -120,7 +118,6 @@ impl LocationScalePosterior {
         };
         let penalty = penalty_of_blocks(fit, blocks)?;
 
-        let policy = ResourcePolicy::default_library();
         let (y, weights) = (rows.response, rows.prior_weights);
         let family = if gaussian {
             let floor = gaussian_location_scale_saved_sigma_floor(model.payload())
@@ -182,7 +179,7 @@ impl LocationScalePosterior {
         };
         let posterior = Self {
             family,
-            designs: [location, log_scale],
+            designs: [location, log_scale].map(SharedDesign::new),
             offsets: [location_offset, log_scale_offset],
             penalty,
         };
@@ -203,11 +200,6 @@ impl LocationScalePosterior {
         (value.is_finite() && gradient.iter().all(|slope| slope.is_finite())).then_some(value)
     }
 
-    fn designs(&self) -> [&Array2<f64>; 2] {
-        let [location, log_scale] = &self.designs;
-        [location, log_scale]
-    }
-
     fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
         if beta.len() != self.penalty.nrows() {
             return Err(format!(
@@ -216,13 +208,13 @@ impl LocationScalePosterior {
                 self.penalty.nrows()
             ));
         }
-        let [location, log_scale] = self.designs();
-        let (first, rest) = beta.view().split_at(Axis(0), location.ncols());
-        let (second, warp) = rest.split_at(Axis(0), log_scale.ncols());
-        let state = |x: &Array2<f64>, beta: ArrayView1<'_, f64>, offset: &Array1<f64>| {
+        let [location, log_scale] = &self.designs;
+        let (first, rest) = beta.view().split_at(Axis(0), location.matrix().ncols());
+        let (second, warp) = rest.split_at(Axis(0), log_scale.matrix().ncols());
+        let state = |x: &SharedDesign, beta: ArrayView1<'_, f64>, offset: &Array1<f64>| {
             ParameterBlockState {
                 beta: beta.to_owned(),
-                eta: fast_av(x, &beta) + offset,
+                eta: x.times(beta) + offset,
             }
         };
         let mut states = vec![
@@ -257,7 +249,7 @@ impl LocationScalePosterior {
         family: &F,
         states: &[ParameterBlockState],
     ) -> Result<(f64, Array1<f64>), String> {
-        let loss = family.likelihood_rows(states, 0)?.gradient(&self.designs())?;
+        let loss = family.likelihood_rows(states, 0)?.gradient(&self.designs)?;
         Ok((family.log_likelihood_only(states)?, -loss))
     }
 }

@@ -35,6 +35,17 @@ impl<R: Sync> LikelihoodRows<R> {
         Ok(Channels::new(blocks, &self.basis))
     }
 
+    /// The gradient of the loss.
+    pub(crate) fn gradient<const K: usize>(
+        &self,
+        blocks: &[SharedDesign],
+    ) -> Result<Array1<f64>, String>
+    where
+        R: ChannelRow<K>,
+    {
+        self.channels(blocks)?.gradient::<K, R>(&self.rows)
+    }
+
     /// The Hessian of the loss.
     pub(crate) fn hessian<const K: usize>(
         &self,
@@ -165,8 +176,7 @@ pub(crate) fn joint_gradient<const K: usize, F: ChannelRowFamily<K>>(
     specs: &[ParameterBlockSpec],
 ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
     let designs = predictor_designs(family, specs)?;
-    let rows = family.likelihood_rows(block_states, 0)?;
-    let loss_gradient = rows.channels(&designs)?.gradient::<K, F::Row>(&rows.rows)?;
+    let loss_gradient = family.likelihood_rows(block_states, 0)?.gradient(&designs)?;
     Ok(Some(ExactNewtonJointGradientEvaluation {
         log_likelihood: family.log_likelihood_only(block_states)?,
         gradient: -loss_gradient,
