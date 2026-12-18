@@ -1052,8 +1052,8 @@ mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
-        adaptive_refinements, chain_proposal, complete_fit, criterion_bounds, fit_once,
-        growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
+        adaptive_refinements, asks_for_a_larger_size, chain_proposal, complete_fit,
+        criterion_bounds, fit_once, growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
         smooth_alone, standard_result, working_data, working_scale,
     };
     use csv::StringRecord;
