@@ -148,6 +148,7 @@ pub(crate) mod slope_geometry;
 mod spec;
 pub(crate) mod timepoint_exact;
 mod timewiggle_geometry;
+mod total_rise;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
@@ -174,7 +175,7 @@ pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
-pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
+pub(crate) use crate::bms::flex_index::{CalibrationLaw, Deviations};
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
 

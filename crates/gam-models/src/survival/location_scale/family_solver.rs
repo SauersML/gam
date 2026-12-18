@@ -656,10 +656,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         Ok(Some(ExactNewtonJointGradientEvaluation { log_likelihood, gradient }))
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn exact_newton_outer_curvature(
         &self,
         block_states: &[ParameterBlockState],

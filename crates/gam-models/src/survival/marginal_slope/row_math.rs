@@ -17,7 +17,7 @@ use gam_row_macros::row_program;
 // c = √(1 + (s_f g)²), s_f = 1/√(1+σ²).
 //
 // The K=1 value/gradient/Hessian is lowered symbolically from the same
-// `row_program!` SSA graph as `rigid_row_nll` and CUDA. It remains stack-only
+// `row_program!` SSA graph as `rigid_row_nll`. It remains stack-only
 // without constructing a forward jet or duplicating the mathematical program.
 
 /// The OBSERVED slope `b = s_f·g`: the coefficient the latent score enters the
@@ -853,10 +853,9 @@ pub(crate) fn static_slope_feature_frame<T: Clone>(
 // consumer is emitted from this parsed SSA in the nine semantic features
 // `(q0, q1, qd1, L0, L1, dL1, V0, V1, dV1)`: generic jets carry any
 // compile-time derivative width, runtime jets carry the vector oracle's
-// dynamic width, direct order two feeds the universal feature pullback, the
-// sliced witness surface owns admission, and CUDA feeds the mechanical
-// device pullback. No family likelihood expression exists outside this
-// declaration.
+// dynamic width, direct order two feeds the universal feature pullback, and
+// the sliced witness surface owns admission. No family likelihood expression
+// exists outside this declaration.
 //
 // # Why the slope index carries three time channels (gam#2765, gam#2767)
 //
@@ -891,13 +890,13 @@ row_program! {
         q0, q1, qd1, linear0, linear1, dlinear1, variance0, variance1, dvariance1;
         wi, wi_entry, di, probit_scale, follow_up_varying
     )
-    emit [generic, runtime, order2, third, fourth, witnesses, cuda];
+    emit [generic, runtime, order2, third, fourth, witnesses];
     leaves {
-        sqrt => unary_derivatives_sqrt => d_sqrt,
-        inverse_sqrt => unary_derivatives_inverse_sqrt => d_inverse_sqrt,
-        neglog_phi => unary_derivatives_neglog_phi => neglog_phi_stack,
-        log_normal_pdf => unary_derivatives_log_normal_pdf => d_lognormpdf,
-        log => unary_derivatives_log => d_log,
+        sqrt => unary_derivatives_sqrt,
+        inverse_sqrt => unary_derivatives_inverse_sqrt,
+        neglog_phi => unary_derivatives_neglog_phi,
+        log_normal_pdf => unary_derivatives_log_normal_pdf,
+        log => unary_derivatives_log,
     }
     witnesses [neg_eta0, neg_eta1, adjusted_derivative];
     {
@@ -1093,7 +1092,7 @@ pub(crate) fn rigid_feature_frame_fourth_contracted(
 /// The three scalar witnesses of the sole rigid row program: the two signed
 /// probit margins and `η′₁`, the follow-up derivative of the exit index.
 ///
-/// Not gated on the GPU host any more (gam#2765): the follow-up-varying frame's
+/// The follow-up-varying frame's (gam#2765)
 /// likelihood domain is `η′₁ > 0`, and the joint fraction-to-boundary rule that
 /// keeps every trial coefficient inside it needs the SAME witness the row
 /// program admits on — reading it from anywhere else would be a second copy of

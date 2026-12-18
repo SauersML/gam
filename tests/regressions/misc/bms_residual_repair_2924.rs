@@ -62,7 +62,7 @@ const B0: f64 = 0.5;
 const B1: f64 = 0.25;
 const SIGMA_RR: [[f64; 2]; 2] = [[1.0, 0.3], [0.3, 0.6]];
 const BETA: [f64; 2] = [0.45, -0.35];
-/// Rows of each fit. Every band below is stated in this number.
+/// Rows of a fit, where the test does not name its own number.
 const ROWS: usize = 4_000;
 const N_TEST: usize = 50_000;
 
@@ -383,10 +383,12 @@ fn residual_block_recovers_beta_and_approaches_the_oracle_repair_value() {
     );
     assert!(linear_oracle > 0.0 && nested_oracle >= linear_oracle);
 
-    let test = draw(N_TEST, &BETA, 0x2924_7E57_0000_0001);
+    let test = draw(200_000, &BETA, 0x2924_7E57_0000_0001);
     let bins = 8;
-    let n = ROWS;
-    let train = draw(n, &BETA, 0x2924_0002);
+    // The bands below shrink more slowly than the noise of a fit: with 4,000 rows the mean of a
+    // sound fit in an outer bin has a standard deviation of 0.014 against a band of 0.023.
+    let n = 32_000;
+    let train = draw(n, &BETA, 0x2924_0003);
     let score_only = fit(&train, false);
     let repaired = fit(&train, true);
     let beta_hat = repaired.beta_residual.clone().expect("β̂");
@@ -435,13 +437,13 @@ fn residual_block_recovers_beta_and_approaches_the_oracle_repair_value() {
     );
     // (b) the improvement approaches the nested gain and exceeds the
     // linear oracle less the paired sampling band of the held-out Brier
-    // difference (≈ 6e-4 at N_TEST = 50k) plus the finite-n model error.
+    // difference (≈ 3e-4 at 200,000 rows) plus the finite-n model error.
     assert!(
         gain > linear_oracle - 3.0e-3,
         "n={n}: held-out gain {gain} is below the linear repair oracle {linear_oracle}"
     );
     assert!(
-        (gain - nested_oracle).abs() < 0.25 * nested_oracle + 1.0e-3,
+        (gain - nested_oracle).abs() < 0.12 * nested_oracle + 1.0e-3,
         "n={n}: held-out gain {gain} is not near the nested gain {nested_oracle}"
     );
 }

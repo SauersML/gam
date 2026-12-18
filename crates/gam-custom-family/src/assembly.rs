@@ -700,6 +700,9 @@ pub struct BlockwiseInnerResult {
     /// constraint-aware kernel `K_T = K_S − K_S Aᵀ (A K_S Aᵀ)⁻¹ A K_S`
     /// for per-coordinate mode responses `v_k = ∂β/∂ρ_k`.
     pub active_constraints: Option<Arc<ActiveLinearConstraintBlock>>,
+    /// Whether `block_states` are the mean of an average over held modes and no mode themselves
+    /// ([`average_of_held_modes`]).
+    pub(crate) is_average: bool,
     /// The constrained Laplace normalizer's inputs at this mode (gam#2765); `None` when the family
     /// declares no linear constraint.
     pub(crate) cone_normalizer: Option<Arc<gam_solve::estimate::reml::reml_outer_engine::ConeNormalizerInput>>,

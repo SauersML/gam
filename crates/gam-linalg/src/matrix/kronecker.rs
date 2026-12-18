@@ -14,8 +14,7 @@ use std::sync::Arc;
 /// Rowwise-Kronecker design operator: represents the (n, p_cov × p_time) matrix
 /// whose row i is the Kronecker product cov\[i,:\] ⊗ time\[i,:\].
 ///
-/// This avoids materializing the full tensor product design, which at large-scale
-/// scale can be tens of GB.
+/// The product itself can take tens of GB.
 ///
 ///   X[i, j*p_time + t] = cov[i, j] * time[i, t]
 ///

@@ -173,28 +173,6 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         }
     }
 
-    /// Optional batched all-rows `(nll, grad, hess)` fast path for the row-kernel
-    /// cache build. When a kernel can compute every
-    /// row's primary-space `(v, g[K], H[K×K])` in one batched pass — e.g. an
-    /// A100 NVRTC kernel that evaluates the transcendental per-row jet for all
-    /// `n` rows in parallel — it returns the three parallel `n`-length vectors
-    /// here; otherwise the default `None` keeps the per-row `row_kernel(row)`
-    /// loop. `None` is exclusively an up-front policy/availability decline,
-    /// before accelerator execution starts. Once an override selects the
-    /// accelerator it must return `Some(Err(_))` on probe, compilation, launch,
-    /// transfer, or validation failure; the dispatcher must not substitute the
-    /// per-row CPU algorithm after that selection. The batched result MUST be
-    /// bit-close (≤1e-9) to the per-row path because it runs the same unified
-    /// row program on device. An override whose `auto` decision races an
-    /// untimed shape (gam#3024) runs [`evaluate_every_row`] against its
-    /// accelerator pass through `gam_gpu::race_row_kernel` and returns the
-    /// per-row result as `Some(Ok(_))`.
-    fn batched_value_grad_hess_all(
-        &self,
-    ) -> Option<Result<(Vec<f64>, Vec<[f64; K]>, Vec<[[f64; K]; K]>), String>> {
-        None
-    }
-
     /// `Jᵢ · F` for the half-open row range `[start, end)`, one row-major line of
     /// `K` segments per row. A caller walks the rows a tile at a time, so the
     /// product with all rows is never held. A kernel whose designs give their rows
@@ -415,12 +393,15 @@ pub struct RowKernelCache<const K: usize> {
     pub hessians: Vec<[[f64; K]; K]>,
 }
 
-/// Every row's `(nll, gradient, Hessian)` through the per-row `row_kernel(row)` loop.
-/// This is the CPU executor of the cache build, and the one a batched accelerator
-/// pass races against (gam#3024).
-pub(crate) fn evaluate_every_row<const K: usize>(
+/// Build the cache by evaluating all row kernels in parallel.
+///
+/// The first failing row's error is returned and the remaining work is dropped.
+///
+/// At large scale (n ≳ 3·10⁵) the per-row kernels for survival/GAMLSS
+/// families dominate this build (multiple `exp`/`erf`/special calls per row).
+pub fn build_row_kernel_cache<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
-) -> Result<(Vec<f64>, Vec<[f64; K]>, Vec<[[f64; K]; K]>), String> {
+) -> Result<RowKernelCache<K>, String> {
     let n = kern.n_rows();
     let mut nll = vec![0.0_f64; n];
     let mut gradients = vec![[0.0_f64; K]; n];
@@ -460,34 +441,6 @@ pub(crate) fn evaluate_every_row<const K: usize>(
             }
             Ok(())
         })?;
-    Ok((nll, gradients, hessians))
-}
-
-/// Build the cache by evaluating all row kernels in parallel.
-///
-/// The first failing row's error is returned and the remaining work is dropped.
-///
-/// At large scale (n ≳ 3·10⁵) the per-row kernels for survival/GAMLSS
-/// families dominate this build (multiple `exp`/`erf`/special calls per row).
-pub fn build_row_kernel_cache<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-) -> Result<RowKernelCache<K>, String> {
-    let n = kern.n_rows();
-    // A kernel that evaluates every row in one batched device pass returns the
-    // three channels of the same row program here. Once such a pass is selected,
-    // an error or a malformed channel fails loudly; it never retries per row.
-    let (nll, gradients, hessians) = match kern.batched_value_grad_hess_all() {
-        Some(batched) => batched?,
-        None => evaluate_every_row(kern)?,
-    };
-    if nll.len() != n || gradients.len() != n || hessians.len() != n {
-        return Err(format!(
-            "batched row-kernel channel lengths ({}, {}, {}) do not match n={n}",
-            nll.len(),
-            gradients.len(),
-            hessians.len(),
-        ));
-    }
     Ok(RowKernelCache {
         n,
         p: kern.n_coefficients(),

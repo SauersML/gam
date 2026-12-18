@@ -24,9 +24,10 @@ pub(crate) fn exact_newton_joint_hessian_symmetrized<
         .exact_newton_joint_hessian_with_specs(states, specs)?
         .ok_or_else(|| CustomFamilyError::UnsupportedConfiguration {
             reason: format!(
-                "{context}: a coupled {}-block likelihood must supply its joint Hessian \
-                 (`exact_newton_joint_hessian` with `has_explicit_joint_hessian`); one that does \
-                 not couple its blocks must declare `likelihood_blocks_uncoupled`",
+                "{context}: {} couples its {} blocks and must supply its joint Hessian \
+                 (`exact_newton_joint_hessian`), or declare `likelihood_blocks_uncoupled` if it \
+                 does not couple them",
+                std::any::type_name::<F>(),
                 specs.len()
             ),
         })?;

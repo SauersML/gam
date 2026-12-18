@@ -147,7 +147,7 @@ row_program! {
     )
     emit [order2, third, fourth, fifth_contracted];
     leaves {
-        exponential => sls_program_exp_stack => sls_program_exp_stack_cuda => sls_program_exp_stack_fifth,
+        exponential => sls_program_exp_stack => sls_program_exp_stack_fifth,
         // Each residual-distribution stack (`logS`, `logφ`, `log g`) is
         // supplied: the kernel builder evaluated it at the point the program
         // recomputes from the same parameters (`u0 = (h0 − η_t)·e^{−η_ls}`,

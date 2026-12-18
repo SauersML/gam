@@ -1064,6 +1064,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 .map(|(_, spec)| spec.name.clone());
         }
         Ok(BlockwiseInnerResult {
+            is_average: false,
             cone_normalizer: None,
             solved_inner_tol: self.options.inner_tol,
             block_states: at.states,

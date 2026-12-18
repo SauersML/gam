@@ -401,7 +401,7 @@ impl<'a> RemlState<'a> {
             invariance.resolution(),
         );
         let lambdas = rho.mapv(f64::exp);
-        invariance.theta_directions(&lambdas, k)
+        invariance.directions_at(&lambdas)
     }
 
     // Gamma(a, b) prior on the precision `λ = exp(ρ)`: `p(λ) ∝ λ^(a−1) exp(−bλ)`. REML/LAML targets

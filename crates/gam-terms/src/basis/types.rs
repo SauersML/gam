@@ -366,7 +366,7 @@ impl Default for BSplineIdentifiability {
 /// `num_centers` is the exact number of knot/center rows selected by the
 /// strategy. Polynomial nullspace columns are added separately by each basis
 /// builder and must never be folded into this count.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CenterStrategy {
     Auto(Box<CenterStrategy>),
     /// Select a potentially rich knot cloud, then retain an explicit
@@ -418,16 +418,6 @@ impl CenterStrategy {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CenterStrategyKind {
-    UserProvided,
-    EqualMass,
-    EqualMassCovarRepresentative,
-    FarthestPoint,
-    KMeans,
-    UniformGrid,
 }
 
 /// Provisioned default center count for a spatial smooth (thin plate, Duchon,
@@ -747,21 +737,6 @@ mod duchon_center_state_tests {
     }
 }
 
-pub(crate) fn center_strategy_kind(strategy: &CenterStrategy) -> CenterStrategyKind {
-    match strategy {
-        CenterStrategy::Auto(inner) => center_strategy_kind(inner.as_ref()),
-        CenterStrategy::DuchonSpectral { knots, .. } => center_strategy_kind(knots),
-        CenterStrategy::UserProvided(_) => CenterStrategyKind::UserProvided,
-        CenterStrategy::EqualMass { .. } => CenterStrategyKind::EqualMass,
-        CenterStrategy::EqualMassCovarRepresentative { .. } => {
-            CenterStrategyKind::EqualMassCovarRepresentative
-        }
-        CenterStrategy::FarthestPoint { .. } => CenterStrategyKind::FarthestPoint,
-        CenterStrategy::KMeans { .. } => CenterStrategyKind::KMeans,
-        CenterStrategy::UniformGrid { .. } => CenterStrategyKind::UniformGrid,
-    }
-}
-
 pub fn center_strategy_num_centers(strategy: &CenterStrategy) -> Option<usize> {
     match strategy {
         CenterStrategy::Auto(inner) => center_strategy_num_centers(inner.as_ref()),
@@ -807,10 +782,10 @@ pub fn center_strategy_with_num_centers(
                 points_per_dim: num_centers,
             }),
             CenterStrategy::UserProvided(_) | CenterStrategy::UniformGrid { .. } => {
-                Err(BasisError::InvalidInput(format!(
-                    "cannot replace center count for {:?} strategy",
-                    center_strategy_kind(strategy)
-                )))
+                Err(BasisError::InvalidInput(
+                    "given centers and a grid over several axes have no count to replace"
+                        .to_string(),
+                ))
             }
         }
     }
@@ -1031,7 +1006,7 @@ impl DuchonNullspaceOrder {
 /// and derivative rebuilds. Keeping both pieces in the state is essential:
 /// recomputing `Vᵀ K V` after a residual-certified Ritz solve silently replaces
 /// the tiny tridiagonal's Galerkin operator by a numerically different one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DuchonSpectralBasis {
     Fresh {
