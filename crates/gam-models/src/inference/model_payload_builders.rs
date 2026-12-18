@@ -661,7 +661,6 @@ pub enum LocationScaleResponse {
 pub struct LocationScaleWiggle {
     pub knots: Vec<f64>,
     pub degree: usize,
-    pub penalty_metadata: WigglePenaltyMetadata,
 }
 
 /// Source-agnostic semantic content of a (non-survival) location-scale saved
@@ -749,7 +748,6 @@ pub fn assemble_location_scale_payload(
     if let Some(wiggle) = inputs.wiggle {
         payload.linkwiggle_knots = Some(wiggle.knots);
         payload.linkwiggle_degree = Some(wiggle.degree);
-        payload.linkwiggle_penalty_metadata = Some(wiggle.penalty_metadata);
     }
     source.apply_to(&mut payload);
     Ok(payload)
@@ -1565,11 +1563,7 @@ pub fn payload_for_gaussian_location_scale(
         .ok_or_else(|| "gaussian location-scale requires noise_formula".to_string())?;
 
     let fit = ls_result.fit.fit;
-    let wiggle = location_scale_wiggle_from_parts(
-        ls_result.wiggle_knots,
-        ls_result.wiggle_degree,
-        ls_result.wiggle_penalty_metadata,
-    );
+    let wiggle = location_scale_wiggle_from_parts(ls_result.wiggle_knots, ls_result.wiggle_degree);
 
     // Thin adapter over the shared core assembler; the FFI freezes the mean and
     // noise specs from their designs and reads offset columns from the
@@ -1627,20 +1621,15 @@ pub(crate) fn payload_for_joint_expectile(
     Ok(payload)
 }
 
-/// Map the optional link-wiggle basis a location-scale fit may produce, and the
-/// record of its penalties, into the shared [`LocationScaleWiggle`] form. They
-/// are present together or not at all; the coefficients stay in the fit's
-/// `LinkWiggle` block.
+/// Map the optional `(knots, degree)` link-wiggle basis a location-scale fit
+/// may produce into the shared [`LocationScaleWiggle`] form. Both are present
+/// together or not at all; the coefficients stay in the fit's `LinkWiggle`
+/// block.
 fn location_scale_wiggle_from_parts(
     knots: Option<Array1<f64>>,
     degree: Option<usize>,
-    penalty_metadata: Option<WigglePenaltyMetadata>,
 ) -> Option<LocationScaleWiggle> {
-    Some(LocationScaleWiggle {
-        knots: knots?.to_vec(),
-        degree: degree?,
-        penalty_metadata: penalty_metadata?,
-    })
+    Some(LocationScaleWiggle { knots: knots?.to_vec(), degree: degree? })
 }
 
 pub(crate) fn payload_for_binomial_location_scale(
@@ -1667,11 +1656,7 @@ pub(crate) fn payload_for_binomial_location_scale(
         .ok_or_else(|| "binomial location-scale requires noise_formula".to_string())?;
 
     let fit = ls_result.fit.fit;
-    let wiggle = location_scale_wiggle_from_parts(
-        ls_result.wiggle_knots,
-        ls_result.wiggle_degree,
-        ls_result.wiggle_penalty_metadata,
-    );
+    let wiggle = location_scale_wiggle_from_parts(ls_result.wiggle_knots, ls_result.wiggle_degree);
 
     // Thin adapter over the shared core assembler; the FFI freezes the threshold
     // and noise specs from their designs and reads offset columns from the
