@@ -244,7 +244,7 @@ fn default_matern_2d_seeds_resolving_length_scale_not_overscaled_diameter() {
     let ds = square(576);
     let mut terms = build_formula("y ~ matern(x, z)", &ds);
     let basis = &mut terms.smooth_terms[0].basis;
-    crate::smooth::auto_init_length_scale_in_basis(ds.values.view(), basis);
+    crate::smooth::spatial_centers::auto_init_length_scale_in_basis(ds.values.view(), basis);
     let SmoothBasisSpec::Matern { spec, .. } = basis else {
         panic!("expected a Matérn smooth");
     };
@@ -269,7 +269,8 @@ fn a_matern_range_is_searched_unless_it_is_given() {
     let mut auto = build_formula("y ~ matern(x, z)", &ds);
     assert_eq!(length_scale(&auto), MaternLengthScale::auto());
     assert!(searched(&auto, 0));
-    crate::smooth::auto_init_length_scale_in_place(ds.values.view(), &mut auto.smooth_terms[0]);
+    let basis = &mut auto.smooth_terms[0].basis;
+    crate::smooth::spatial_centers::auto_init_length_scale_in_basis(ds.values.view(), basis);
     let start = length_scale(&auto);
     assert!(
         matches!(start, MaternLengthScale::Auto { resolved: Some(value) } if value > 0.0),

@@ -1,6 +1,6 @@
 use crate::basis::{
     AnisoSeedMode, BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
-    BasisMetadata, CenterStrategy, CenterStrategyKind, ConstantCurvatureBasisSpec,
+    BasisMetadata, CenterStrategy, ConstantCurvatureBasisSpec,
     ConstructiveQuadratic, DuchonBasisSpec, ActivePenalty, ActivePenaltyInfo, DroppedPenaltyInfo,
     MaternBasisSpec, MaternLengthScale, PenaltyCandidate, PenaltySource,
     SpatialIdentifiability,
@@ -9,7 +9,7 @@ use crate::basis::{
     build_constant_curvature_basis,
     build_duchon_basiswithworkspace, build_matern_basis_seeded,
     build_spherical_spline_basis, build_thin_plate_basis, center_strategy_is_auto,
-    center_strategy_kind, center_strategy_with_num_centers,
+    center_strategy_with_num_centers,
     filter_penalty_candidates,
     pairwise_distance_bounds,
     pairwise_distance_bounds_sampled, points_in_aniso_y_space, select_centers_by_strategy,
