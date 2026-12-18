@@ -305,6 +305,19 @@ pub(crate) fn free_basis_of_rows(
     Ok((rank > 0).then_some(free))
 }
 
+/// The part of the span of `span`'s columns that `rows` leave free: `span·N` with `N` an
+/// orthonormal basis of `null(rows·span)`, so a quadratic form that is the identity on `span`
+/// stays the identity on the result. `None` when the SVD fails.
+pub fn free_part_of_span(rows: &Array2<f64>, span: &Array2<f64>) -> Option<Array2<f64>> {
+    let across = rows.dot(span);
+    let (_, singular, vt) = across.svd(false, true).ok()?;
+    let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let formation =
+        gam_math::roundoff::accumulation_growth(span.nrows()) * norm(rows) * norm(span);
+    let rank = resolved_singular_count(&singular, across.nrows(), across.ncols(), formation);
+    Some(span.dot(&null_space_complement(&vt?, rank)?))
+}
+
 /// Whether a row whose unit-normalized slack is `scaled_slack` is active: the
 /// ONE activity rule of the inequality system, at the resolution the solver
 /// publishes for feasibility ([`ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`]). A
