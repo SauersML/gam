@@ -153,7 +153,7 @@ pub(crate) use result_types::CERTIFICATE_RAIL_MARGIN;
 pub(crate) use constrained_law::reduced_covariance;
 pub use constrained_law::reduced_factor;
 pub use result_types::{
-    BlockRole, CertifiedRung, CoefficientCovarianceDefinition, CoefficientModeSelection,
+    BlockRole, CertifiedRung, CoefficientModeSelection,
     CovarianceDeclined, CovarianceRoots, CurvatureAdmissibility, CurvatureEvidence, CurvatureFloorClearance,
     DisplayCoefficientUncertainty,
     FactorizedSmoothingCorrection, FitArtifacts, FitGeometry, FitInference,

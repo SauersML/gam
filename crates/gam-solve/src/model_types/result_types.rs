@@ -2176,39 +2176,12 @@ fn has_no_smoothing_coordinate(log_lambdas: &Array1<f64>, artifacts: &FitArtifac
             .is_none_or(|joint| joint.is_empty())
 }
 
-/// Which covariance was used (#2296). Whatever reports the uncertainty of coefficients carries one
-/// of these, resolved from the matrices it consumed and never from the caller's request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CoefficientCovarianceDefinition {
-    /// Conditional Bayesian covariance with smoothing parameters fixed (`Vb`).
-    Conditional,
-    /// Bayesian covariance including smoothing-parameter uncertainty (`Vp`).
-    SmoothingCorrected,
-    /// Frequentist sandwich covariance (`Ve`).
-    FrequentistSandwich,
-}
-
-impl CoefficientCovarianceDefinition {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Conditional => "conditional",
-            Self::SmoothingCorrected => "smoothing-corrected",
-            Self::FrequentistSandwich => "frequentist-sandwich",
-        }
-    }
-}
-
-impl std::fmt::Display for CoefficientCovarianceDefinition {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 /// Standard errors and covariance of one definition (#2296), from
 /// [`UnifiedFitResult::display_coefficient_uncertainty`].
 #[derive(Clone, Debug)]
 pub struct DisplayCoefficientUncertainty<'a> {
-    pub definition: CoefficientCovarianceDefinition,
+    /// Resolved from the matrices the fit has, never from the caller's request.
+    pub definition: InferenceCovarianceMode,
     /// Derived from the covariance of the same definition (#2955).
     pub standard_errors: Array1<f64>,
     /// The covariance matrix of the same definition, when the fit persists
@@ -3664,14 +3637,14 @@ impl UnifiedFitResult {
     pub fn display_coefficient_uncertainty(&self) -> Option<DisplayCoefficientUncertainty<'_>> {
         if let Some(standard_errors) = self.beta_standard_errors_corrected() {
             return Some(DisplayCoefficientUncertainty {
-                definition: CoefficientCovarianceDefinition::SmoothingCorrected,
+                definition: InferenceCovarianceMode::SmoothingCorrected,
                 standard_errors,
                 covariance: self.beta_covariance_corrected(),
             });
         }
         self.beta_standard_errors()
             .map(|standard_errors| DisplayCoefficientUncertainty {
-                definition: CoefficientCovarianceDefinition::Conditional,
+                definition: InferenceCovarianceMode::Conditional,
                 standard_errors,
                 covariance: self.beta_covariance(),
             })
