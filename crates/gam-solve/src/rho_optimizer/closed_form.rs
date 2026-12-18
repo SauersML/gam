@@ -2,6 +2,10 @@
 //! put them through.
 
 use super::*;
+use crate::estimate::outer_eval_capture::{
+    InnerResidualCharge, InnerResidualSource, RhoGradientParts, record_certificate_inner_residual,
+    record_certificate_parts,
+};
 
 /// What a criterion says at one point: its value, its gradient and, where it has one, its Hessian.
 pub(crate) fn evaluation(
@@ -12,11 +16,43 @@ pub(crate) fn evaluation(
     OuterEval { cost, gradient, hessian, inner_beta_hint: None }
 }
 
+/// The parts of a gradient whose entries are each one term, the energy of a penalty of rank one.
+pub(crate) fn penalty_parts(gradient: &Array1<f64>) -> Vec<RhoGradientParts> {
+    let part = |(index, &slope): (usize, &f64)| RhoGradientParts {
+        index,
+        lambda: 1.0,
+        block_quadratic: 0.0,
+        rank: 1,
+        penalty_share: None,
+        dim: 1,
+        fixed_beta: slope,
+        logdet_h: 0.0,
+        frozen_logdet_h: 0.0,
+        mode_response_logdet_h: 0.0,
+        logdet_s: 0.0,
+        total: slope,
+    };
+    gradient.iter().enumerate().map(part).collect()
+}
+
+/// An inner solve that stopped where the value is `energy` off.
+pub(crate) fn inner_error(energy: f64) -> InnerResidualCharge {
+    InnerResidualCharge { energy, source: InnerResidualSource::NormalEquations }
+}
+
+/// Publish what a REML evaluation says of itself beside its answer: the terms of its gradient, and
+/// the error its inner solve leaves in the value.
+pub(crate) fn publish(told: &OuterEval, energy: f64) {
+    record_certificate_parts(&penalty_parts(&told.gradient));
+    record_certificate_inner_residual(inner_error(energy));
+}
+
 /// A criterion given by one formula. The search is told of it what it asks for and nothing more,
 /// and every request is kept.
 pub(crate) struct ClosedForm<F> {
     capability: OuterCapability,
     formula: F,
+    published: fn(&OuterEval),
     pub(crate) asked: Vec<(OuterEvalOrder, Array1<f64>)>,
 }
 
@@ -25,7 +61,7 @@ impl OuterProblem {
     where
         F: FnMut(&Array1<f64>) -> Result<OuterEval, EstimationError>,
     {
-        ClosedForm { capability: self.capability(), formula, asked: Vec::new() }
+        ClosedForm { capability: self.capability(), formula, published: |_| {}, asked: Vec::new() }
     }
 }
 
@@ -33,6 +69,11 @@ impl<F> ClosedForm<F>
 where
     F: FnMut(&Array1<f64>) -> Result<OuterEval, EstimationError>,
 {
+    /// What every evaluation with a derivative publishes beside its answer.
+    pub(crate) fn publishing(self, published: fn(&OuterEval)) -> Self {
+        Self { published, ..self }
+    }
+
     /// The certificate's verdict on a search that claims to have converged at `rho`, and the
     /// search's result as the certificate leaves it.
     pub(crate) fn certified_at(
@@ -76,6 +117,9 @@ where
     ) -> Result<OuterEval, EstimationError> {
         self.asked.push((order, rho.clone()));
         let told = (self.formula)(rho)?;
+        if order != OuterEvalOrder::Value {
+            (self.published)(&told);
+        }
         Ok(match order {
             OuterEvalOrder::Value => OuterEval::value_only(told.cost, rho.len(), None),
             OuterEvalOrder::ValueAndGradient => OuterEval { hessian: None, ..told },
