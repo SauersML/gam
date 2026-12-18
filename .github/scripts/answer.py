@@ -93,16 +93,20 @@ def word(name): return re.split("[-.]", name)[0]
 
 def look():
     """The questions nobody is answering, the next one first: (name, its commit, the answer to replace)."""
+    # The answers first: a question that another runner finishes between the two calls is gone from the second one. The other way
+    # round it would look open beside its finished answer, be done again, and that answer be lost.
+    p = mail("ls-remote", ORIGIN, "refs/ask/answers/*")
+    if p.returncode: print("ls-remote:", p.stderr.strip(), flush=True); return []
+    taken = dict(reversed(l.split("\t")) for l in p.stdout.splitlines())
     p = mail("fetch", "-q", "--prune", "--no-tags", ORIGIN, f"+{QUESTIONS}/*:{QUESTIONS}/*")
     if p.returncode: print("fetch:", p.stderr.strip(), flush=True); return []
-    taken = dict(reversed(l.split("\t")) for l in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines())
     found, elsewhere, theirs = [], set(), set()
     for line in mail("for-each-ref", "--sort=creatordate", "--format=%(objectname) %(refname)", QUESTIONS).stdout.splitlines():
         oid, ref = line.split(); name = ref[len(QUESTIONS) + 1:]; old = taken.get("refs/ask/answers/" + name, "")
         if old:  # someone is at it, unless that runner has died
             mail("fetch", "-q", "--no-tags", ORIGIN, old)
             try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * (s["minutes"] + BUILD * TIMED) + 600
-            except (ValueError, KeyError): alive = False
+            except (ValueError, KeyError): continue  # it changed just now: the next look knows more
             if alive: elsewhere.add(s["sha"]); theirs.add(word(name)); continue
         found.append((name, oid, old))
     if TIMED: found = [f for f in found if word(f[0]) == at or word(f[0]) not in theirs]
@@ -218,8 +222,9 @@ def answer(name, oid, old):
                  ORIGIN, f"{commit(folder, claim)}:refs/ask/answers/{name}", f":{QUESTIONS}/{name}")
         if p.returncode == 0: return
         print("push:", p.stderr.strip(), flush=True)
-        if f"{QUESTIONS}/{name}" not in mail("ls-remote", ORIGIN, QUESTIONS + "/*").stdout.split():
-            mail("push", "-q", ORIGIN, f":refs/ask/answers/{name}"); return  # it was withdrawn
+        there = mail("ls-remote", ORIGIN, QUESTIONS + "/*")
+        if there.returncode == 0 and f"{QUESTIONS}/{name}" not in there.stdout.split():  # it was withdrawn: only this runner's own claim goes
+            mail("push", "-q", f"--force-with-lease=refs/ask/answers/{name}:{claim}", ORIGIN, f":refs/ask/answers/{name}"); return
         time.sleep(wait)
 
 
