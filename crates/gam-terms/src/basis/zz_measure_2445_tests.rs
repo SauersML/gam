@@ -70,7 +70,7 @@ fn frozen_fixture() -> (Array2<f64>, DuchonBasisSpec) {
 
 /// The `(kernel_transform, outer_identifiability)` pair the forward penalty
 /// builder consumes, replicated exactly from
-/// `build_duchon_native_penalty_psi_derivatives`.
+/// `build_duchon_native_penalty_psi_derivatives_in_directions`.
 fn frozen_chart_transforms(
     centers: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
