@@ -164,7 +164,9 @@ fn assert_same_table(what: &str, fits: [&StandardFitResult; 2], tolerance: f64) 
             let (Some(statistic), Some(p)) = (row.chi_sq, row.pvalue) else {
                 panic!("{what}, {}: no test, {:?}", row.name, row.pvalue_unavailable);
             };
-            [row.edf, row.ref_df, statistic, p]
+            // The size of a small p-value is that of its logarithm: its relative error grows with
+            // the statistic.
+            [row.edf, row.ref_df, statistic, p.max(f64::MIN_POSITIVE).ln()]
         });
         for (a, b) in a.into_iter().zip(b) {
             let gap = (a - b).abs();
@@ -215,7 +217,12 @@ fn a_weight_and_equal_rows_give_the_same_table() {
             (columns(["x1", "x2", "y"], &single), config(family)),
         ]
         .map(|(data, config)| fit_standard("y ~ s(x1) + s(x2)", &data, &config));
-        assert_same_table(family, [&one, &other], 1e-5);
+        // The test of one smooth reads the strengths of the other, and each search ends within its
+        // own accuracy of the same optimum. No number may differ by more than the strengths do.
+        let strengths = one.fit.lambdas.iter().zip(&other.fit.lambdas);
+        let apart = strengths.map(|(a, b)| (a / b).ln().abs()).fold(0.0, f64::max);
+        assert!(apart < 5e-3, "{family}: the strengths are {apart:.1e} apart");
+        assert_same_table(family, [&one, &other], apart.max(1e-5));
     }
 }
 
@@ -498,8 +505,8 @@ fn beside_random_curves(formula: &str, rep: u64, slope: f64) -> StandardFitResul
         let (a, b) = (normal(1.0, &mut rng), normal(1.0, &mut rng));
         let (z, w, group) = (logistic(1.7 * a), 0.95 * a + 0.3 * b, i % 5);
         let y = (3.0 * TAU * z).sin() + slope * w + normal(0.3, &mut rng);
-        let arm = (group % 2).to_string();
-        StringRecord::from(vec![z.to_string(), w.to_string(), format!("g{group}"), arm, y.to_string()])
+        let [z, w, arm, y] = [z, w, (group % 2) as f64, y].map(|value| value.to_string());
+        StringRecord::from(vec![z, w, format!("g{group}"), arm, y])
     });
     let headers = ["z", "w", "g", "arm", "y"].map(String::from).to_vec();
     let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("encode");
@@ -515,7 +522,7 @@ fn slope_row(fit: &StandardFitResult, name: &str) -> f64 {
 }
 
 /// Random curves are draws around zero, and a curve that all of them share is none. It went into
-/// `w`: four of five such tables had p < 0.05.
+/// `w`, and most of these tables had p < 0.05.
 #[test]
 fn a_curve_that_the_groups_share_is_no_effect_of_another_covariate() {
     let formula = "y ~ w + s(z, g, bs=fs)";
