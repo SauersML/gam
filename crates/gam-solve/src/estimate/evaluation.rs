@@ -74,9 +74,8 @@ where
 
 /// The outer criterion of one fit, for values that have to belong together.
 ///
-/// A fit's criterion is one function of ρ once it has fixed what it carries: a frozen
-/// dispersion, the directions of a block correction (#784). It fixes them at the first ρ it is
-/// evaluated at. Every `evaluate_external…` call is a criterion of its own, so the
+/// A fit's criterion is one function of ρ once it has fixed the directions of a block
+/// correction (#784). Every `evaluate_external…` call is a criterion of its own, so the
 /// difference of two of them is no difference of one function. Two values from here are.
 pub struct ExternalCriterion<'c, 'a> {
     state: &'c RemlState<'a>,
@@ -97,7 +96,7 @@ impl ExternalCriterion<'_, '_> {
     }
 }
 
-/// Run `evaluate` on one [`ExternalCriterion`], whose first evaluation is to be at `first`.
+/// Run `evaluate` on one [`ExternalCriterion`], which fixes what it carries at `first`.
 pub fn with_external_criterion<X, R>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -120,7 +119,10 @@ where
         opts,
         first,
         "with_external_criterion",
-        |state, conditioning| evaluate(&ExternalCriterion { state, conditioning }),
+        |state, conditioning| {
+            state.compute_cost(first)?;
+            evaluate(&ExternalCriterion { state, conditioning })
+        },
     )
 }
 
@@ -193,6 +195,21 @@ where
         cfg.link_kind.mixture_state().cloned(),
         cfg.link_kind.beta_logistic_state().copied(),
     );
+    // An estimated scale is the one that the search of a fit holds. Taken from the first solve
+    // here, it would hold from the second evaluation on, and a gradient evaluated first would not
+    // be the slope of the values after it.
+    let scale = cfg
+        .likelihood
+        .resolved_scale()
+        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+    reml_state.defer_block_correction_admission();
+    super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
+        &reml_state,
+        &scale,
+        rho.len(),
+        0,
+    )?;
+    reml_state.admit_block_correction_at_first_evaluation();
 
     evaluate(&reml_state, &conditioning)
 }

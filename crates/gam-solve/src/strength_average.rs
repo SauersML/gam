@@ -19,7 +19,8 @@
 //!   and `a'` the same numbers of the penalties alone.
 //!
 //! A direction that neither the data nor another penalty sees has `a = 0`. One that only this
-//! penalty restrains has `a' = 0`.
+//! penalty restrains has `a' = 0`. All of them are read off a root of `H⁻¹` at the fitted strengths
+//! (`crate::penalty_directions`).
 //!
 //! # The prior
 //! Every number of degrees of freedom that the term can have is equally likely. The density of `d`
@@ -46,9 +47,10 @@ use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LineError, LinePoint, average_over_line};
 use crate::model_types::{SmoothingCorrectionMethod, SmoothingFactors};
+use crate::penalty_directions::{PenaltyDirections, Whitened};
 use faer::Side;
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, FaerQr, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, householder_r,
+    FaerEigh, FaerQr, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, householder_r,
     inverse_of_upper, rrqr_nullspace_basis,
 };
 use gam_linalg::roundoff::accumulation_growth;
@@ -278,10 +280,6 @@ struct Seen {
     own: Directions,
 }
 
-fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
-    (matrix * matrix).sum_axis(Axis(0))
-}
-
 /// Constraints within reach of a fit's posterior.
 pub struct Walls {
     /// The constrained mode.
@@ -332,14 +330,15 @@ impl QuadraticFit<'_> {
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<Option<AveragedCorrection>, String> {
-        self.averaged_law(rho_covariance, slopes, walls)?
+        self.averaged_law(inverse_root, rho_covariance, slopes, walls)?
             .map(|law| law.correction(inverse_root, walls))
             .transpose()
     }
 
-    /// [`Self::averaged_correction`] for a fit whose `H⁻¹` is too large to form.
+    /// [`Self::averaged_correction`] as factors beside the Hessian, for a fit that forms no covariance.
     pub(crate) fn averaged_law(
         &self,
+        inverse_root: &Array2<f64>,
         rho_covariance: &Array2<f64>,
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
@@ -348,28 +347,57 @@ impl QuadraticFit<'_> {
         if walls.is_some_and(|walls| searched.all(|penalty| walls.act_on(penalty))) {
             return Ok(None);
         }
-        self.averages(rho_covariance.nrows(), walls, None)
+        self.averages(inverse_root, rho_covariance.nrows(), walls, None)
             .and_then(|averages| self.combined(averages, rho_covariance, slopes))
             .map(|law| Some(law.about_the_coefficients()))
             .map_err(|error| error.to_string())
     }
 
+    fn whitened(&self, inverse_root: &Array2<f64>, walls: Option<&Walls>) -> Result<Whitened<'_>, String> {
+        let root = match walls {
+            Some(walls) => walls.root_along(inverse_root)?,
+            None => inverse_root.clone(),
+        };
+        let Self { gram, penalties, strengths, .. } = *self;
+        Ok(Whitened { gram, penalties, strengths, root })
+    }
+
+    /// The force on the coefficients at the place where the `walls` hold them, or at zero.
+    fn force(&self, walls: Option<&Walls>) -> Array1<f64> {
+        let mut force = self.response.clone();
+        if let Some(Walls { mode, free, .. }) = walls {
+            let place = mode - &free.dot(&free.t().dot(mode));
+            force -= &self.gram.dot(&place);
+            for (penalty, &strength) in self.penalties.iter().zip(self.strengths) {
+                let columns = penalty.col_range.clone();
+                let held = penalty.root.dot(&place.slice(s![columns.clone()]));
+                force.slice_mut(s![columns]).scaled_add(-strength, &penalty.root.t().dot(&held));
+            }
+        }
+        force
+    }
+
     /// The average over each of the first `searched` strengths, the others where they are.
+    /// `inverse_root` is a `Z` with `Z·Zᵀ = H⁻¹`.
     ///
     /// The prior counts degrees of freedom of data with the curvature `information`, and with that of
     /// the likelihood where there is none. A curved likelihood has less curvature the farther a weak
     /// penalty lets the curve go, and a prior that follows it down has its mass wherever the fit is.
     pub(crate) fn averages(
         &self,
+        inverse_root: &Array2<f64>,
         searched: usize,
         walls: Option<&Walls>,
         information: Option<&Array2<f64>>,
     ) -> Result<Vec<Option<StrengthAverage>>, LineError<String>> {
+        let fit = self.whitened(inverse_root, walls).map_err(LineError::Point)?;
+        let counted = information.map(|information| fit.beside(information)).transpose();
+        let counted = counted.map_err(LineError::Point)?;
         let average = |(index, penalty): (usize, &CanonicalPenalty)| {
             if walls.is_some_and(|walls| walls.act_on(penalty)) {
                 return Ok(None);
             }
-            self.averaged_over(index, walls, information)
+            self.averaged_over(index, &fit, counted.as_ref(), walls)
         };
         self.penalties.iter().enumerate().take(searched).map(average).collect()
     }
@@ -458,105 +486,61 @@ impl QuadraticFit<'_> {
         Ok(AveragedLaw { method, noise, at_fit, narrowing, narrowed, spread, shift })
     }
 
-    /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
-    /// say nothing about the coefficients that it restrains, or the likelihood is curved the wrong
-    /// way along one of them, and without the penalty the quadratic has no mode.
+    /// The average over the strength of penalty `index`, from the parts of the `fit` and, for the prior,
+    /// from those with the curvature that is `counted`. `None` where it doesn't exist: the data say
+    /// nothing about the coefficients that it restrains, or the likelihood is curved the wrong way
+    /// along one of them, and without the penalty the quadratic has no mode.
     fn averaged_over(
         &self,
         index: usize,
+        fit: &Whitened<'_>,
+        counted: Option<&Whitened<'_>>,
         walls: Option<&Walls>,
-        information: Option<&Array2<f64>>,
     ) -> Result<Option<StrengthAverage>, LineError<String>> {
-        let reference = balance(&self.penalties[index], information.unwrap_or(self.gram));
+        let reference = balance(&self.penalties[index], counted.unwrap_or(fit).gram);
         if !(reference.is_finite() && reference > 0.0) {
             return Ok(None);
         }
-        let Some(seen) = self.seen(index, self.gram, reference, walls)? else {
+        let seen = |by: &Whitened<'_>| self.seen(index, by, reference, walls).map_err(LineError::Point);
+        let Some(own) = seen(fit)? else {
             return Ok(None);
         };
-        let counted = match information {
-            Some(information) => self.seen(index, information, reference, walls)?,
-            None => None,
-        };
-        if information.is_some() && counted.is_none() {
+        let counted = counted.map(seen).transpose()?;
+        if matches!(counted, Some(None)) {
             return Ok(None);
         }
-        self.averaged_along(index, reference, seen, counted).map(Some)
+        self.averaged_along(index, reference, own, counted.flatten()).map(Some)
     }
 
-    /// The directions of penalty `index` where the data have the curvature `gram`, from the Hessian
-    /// `H₀` at the strength `reference`. `None` as for [`Self::averaged_over`].
+    /// The directions of penalty `index` in the `fit`, scaled for the Hessian `H₀` at the strength
+    /// `reference`. `None` as for [`Self::averaged_over`].
     fn seen(
         &self,
         index: usize,
-        gram: &Array2<f64>,
+        fit: &Whitened<'_>,
         reference: f64,
         walls: Option<&Walls>,
-    ) -> Result<Option<Seen>, LineError<String>> {
-        let penalty = &self.penalties[index];
-        let block = penalty.col_range.clone();
-        let p = gram.nrows();
-        let mut hessian = gram.clone();
-        for (other, penalty) in self.penalties.iter().enumerate() {
-            let strength = if other == index { reference } else { self.strengths[other] };
-            let columns = penalty.col_range.clone();
-            hessian
-                .slice_mut(s![columns.clone(), columns])
-                .scaled_add(strength, &penalty.local);
-        }
-        let along = walls.map(|walls| fast_ab(&fast_atb(&walls.free, &hessian), &walls.free));
-        let Ok(factor) = along.as_ref().unwrap_or(&hessian).cholesky(Side::Lower) else {
+    ) -> Result<Option<Seen>, String> {
+        let Some(found) = fit.directions(index)? else {
             return Ok(None);
         };
-        let mut solved = Array2::<f64>::zeros((p, penalty.root.nrows()));
-        solved.slice_mut(s![block.clone(), ..]).assign(&penalty.root.t());
-        if let Some(walls) = walls {
-            solved = fast_atb(&walls.free, &solved);
-        }
-        factor.solve_mat_in_place(&mut solved);
-        drop(factor);
-        if let Some(walls) = walls {
-            solved = fast_ab(&walls.free, &solved);
-        }
-        let mut held = fast_ab(&penalty.root, &solved.slice(s![block, ..]));
-        gam_linalg::matrix::symmetrize_in_place(&mut held);
-        let (held, rotation) = held
-            .eigh(Side::Lower)
-            .map_err(|error| {
-                LineError::Point(format!("the penalized directions have no spectrum: {error}"))
-            })?;
-        if held.iter().any(|&held| !(held > 0.0)) {
+        let PenaltyDirections { coefficients, turn, own, others, data } = found;
+        if data.iter().any(|&data| data < 0.0) || !(data.sum() > 0.0) {
             return Ok(None);
         }
-        let directions = fast_ab(&solved, &rotation);
-        drop(solved);
-        let forces = fast_atb(&penalty.root, &rotation);
-        let mut pull = directions.t().dot(self.response);
-        if let Some(Walls { mode, free, .. }) = walls {
-            let held_at = mode - &free.dot(&free.t().dot(mode));
-            pull -= &directions.t().dot(&hessian.dot(&held_at));
-        }
-        drop(hessian);
-
-        // Zero where it is only its own rounding.
-        let sizes = directions.mapv(f64::abs);
-        let terms = (fast_ab(&gram.mapv(f64::abs), &sizes) * &sizes).sum_axis(Axis(0));
-        let mut curvature = (fast_ab(gram, &directions) * &directions).sum_axis(Axis(0));
-        curvature.zip_mut_with(&terms, |curvature, &terms| {
-            if curvature.abs() <= accumulation_growth(p) * terms {
-                *curvature = 0.0;
-            }
-        });
-        if curvature.iter().any(|&curvature| curvature < 0.0) || !(curvature.sum() > 0.0) {
-            return Ok(None);
-        }
-        let mut free = curvature.clone();
-        for (other, penalty) in self.penalties.iter().enumerate().filter(|&(other, _)| other != index) {
-            let part = fast_ab(&penalty.root, &directions.slice(s![penalty.col_range.clone(), ..]));
-            free.scaled_add(self.strengths[other], &column_squares(&part));
-        }
-        free /= &held;
-        Ok(Some(Seen { directions, forces, pull, curvature, own: Directions { held, free } }))
+        let pull = coefficients.t().dot(&self.force(walls));
+        let strength = self.strengths[index];
+        // What is left at `reference` of a curvature that is one at the fit.
+        let moved = &others + &(&own * (reference / strength));
+        let held = &own / &moved / strength;
+        let lengths = (own / strength).mapv(f64::sqrt) / &moved;
+        Ok(Some(Seen {
+            directions: coefficients * &lengths,
+            forces: fast_atb(&self.penalties[index].root, &turn),
+            pull: pull * &lengths,
+            curvature: data * &lengths * &lengths,
+            own: Directions { held, free: others / &moved },
+        }))
     }
 
     /// The average along the directions `seen`. The prior counts the degrees of freedom of `counted`,

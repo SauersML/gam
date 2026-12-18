@@ -3,8 +3,8 @@
 
 use gam::geometry::sphere::sphere_frechet_mean;
 use gam::geometry::{
-    CircleManifold, ConstantCurvature, EuclideanManifold, GrassmannManifold, ProductManifold,
-    RiemannianManifold, SphereManifold, StiefelManifold, TorusManifold,
+    ConstantCurvature, FlatManifold, GrassmannManifold, ProductManifold, RiemannianManifold,
+    SphereManifold, StiefelManifold,
 };
 use gam::test_support::rng::TestRng;
 use gam_math::roundoff::unit_normalization_band;
@@ -88,16 +88,16 @@ fn the_exponential_from_a_point_off_the_sphere_ends_on_it() {
 #[test]
 fn steps_keep_angles_from_minus_pi_to_below_pi() {
     let mixed: Vec<Box<dyn RiemannianManifold>> =
-        vec![Box::new(CircleManifold::new()), Box::new(EuclideanManifold::new(2))];
+        vec![Box::new(FlatManifold::torus(1)), Box::new(FlatManifold::euclidean(2))];
     let cases: [(Box<dyn RiemannianManifold>, _, _, _); 4] = [
         (
-            Box::new(TorusManifold::new(3)),
+            Box::new(FlatManifold::torus(3)),
             array![3.13, -3.13, 0.0],
             array![0.05, -0.05, 7.0],
             array![1.0, -1.0, 1.0],
         ),
-        (Box::new(TorusManifold::new(1)), array![PI - 1e-12], array![2e-12], array![1.0]),
-        (Box::new(CircleManifold::new()), array![2.8], array![0.9], array![1.0]),
+        (Box::new(FlatManifold::torus(1)), array![PI - 1e-12], array![2e-12], array![1.0]),
+        (Box::new(FlatManifold::torus(1)), array![2.8], array![0.9], array![1.0]),
         (
             Box::new(ProductManifold::new(mixed)),
             array![2.9, 1.0, -2.0],

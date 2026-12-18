@@ -840,3 +840,6 @@ pub(crate) fn combine_empirical_grids(
     validate_empirical_z_grid(&nodes, &weights, "local empirical latent combined grid")?;
     Ok(EmpiricalZGrid { nodes, weights })
 }
+
+#[cfg(test)]
+mod tests;

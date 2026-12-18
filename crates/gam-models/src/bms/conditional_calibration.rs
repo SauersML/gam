@@ -172,17 +172,7 @@ impl LatentZConditionalCalibration {
     /// Breusch-Pagan stage fired, otherwise `len(mean_coeffs) + 1` -- the
     /// constant `log homoskedastic_var` is estimated too (gam#3030).
     pub fn theta1_dim(&self) -> usize {
-        self.mean_coeffs.len() + self.variance_stage_dim()
-    }
-
-    /// Width of the variance stage in `θ₁`: `len(log_var_coeffs)`, or 1 for the
-    /// estimated constant `log homoskedastic_var`.
-    fn variance_stage_dim(&self) -> usize {
-        if self.log_var_coeffs.is_empty() {
-            1
-        } else {
-            self.log_var_coeffs.len()
-        }
+        self.mean_coeffs.len() + self.log_var_coeffs.len().max(1)
     }
 
     /// Per-row sensitivity `∂ζ_i/∂θ₁` of the calibrated score to the first-stage
@@ -219,34 +209,8 @@ impl LatentZConditionalCalibration {
         out
     }
 
-    /// Joint first-stage covariance `V₁` of `θ₁`, ordered to match
-    /// [`Self::zeta_theta1_jacobian_row`]: the stacked sandwich `ΨᵀΨ` of
-    /// `stacked_first_stage_row_influence`, which is NOT block-diagonal off a
-    /// Gaussian residual (gam#2484).
-    pub fn theta1_covariance(&self) -> Array2<f64> {
-        self.theta1_cov.clone()
-    }
-
-    /// Murphy–Topel generated-regressor correction term for the second-stage
-    /// slope covariance. Given the second-stage information `H_β` (the penalized
-    /// joint Hessian of the slope fit, whose inverse is the naive `V_β`) and the
-    /// cross-derivative `G = ∂(score_β)/∂θ₁` (`p_β × dim θ₁`), the corrected
-    /// covariance is
-    ///
-    ///   `V_β = V_β^naive + (H_β⁻¹ G) V₁ (H_β⁻¹ G)ᵀ`.
-    ///
-    /// This returns the additive rank-`dim θ₁` term `(H_β⁻¹ G) V₁ (H_β⁻¹ G)ᵀ`
-    /// given the already-formed `hbeta_inv_g = H_β⁻¹ G` (`p_β × dim θ₁`). The
-    /// caller forms `G` by accumulating the per-row slope-score sensitivity to
-    /// `ζ_i` times [`Self::zeta_theta1_jacobian_row`] (chain rule
-    /// `∂score_β/∂θ₁ = Σ_i (∂score_β/∂ζ_i) (∂ζ_i/∂θ₁)`).
-    pub fn generated_regressor_term(&self, hbeta_inv_g: ArrayView2<'_, f64>) -> Array2<f64> {
-        let v1 = self.theta1_covariance();
-        hbeta_inv_g.dot(&v1).dot(&hbeta_inv_g.t())
-    }
-
-    /// The full Murphy–Topel generated-regressor correction `(Vb·G)·V₁·(Vb·G)ᵀ`
-    /// for the second-stage slope covariance.
+    /// The Murphy–Topel generated-regressor correction `(Vb·G)·V₁·(Vb·G)ᵀ` that is
+    /// added to the second-stage slope covariance, `V₁` being `theta1_cov`.
     ///
     /// `score_zeta_sensitivity` (`n × p_β`) has row `i` = `s_i = ∂score_β,i/∂ζ_i`,
     /// the mixed `(β, ζ)` second derivative of the warped row kernel contracted
@@ -272,7 +236,7 @@ impl LatentZConditionalCalibration {
         // which dominated the correction at n ≈ 2e5.
         let j_mat = self.build_zeta_theta1_jacobian(z, a_block);
         let vb_g = self.beta_theta1_sensitivity(score_zeta_sensitivity, j_mat.view(), vb)?;
-        Ok(self.generated_regressor_term(vb_g.view()))
+        Ok(vb_g.dot(&self.theta1_cov).dot(&vb_g.t()))
     }
 
     /// The generated-regressor correction when the second-stage latent measure
@@ -450,20 +414,9 @@ impl LatentZConditionalCalibration {
         z: ArrayView1<'_, f64>,
         a_block: ArrayView2<'_, f64>,
     ) -> Array2<f64> {
-        let n = a_block.nrows();
-        let dim_theta1 = self.theta1_dim();
-        let mut j_mat = Array2::<f64>::zeros((n, dim_theta1));
-        for i in 0..n {
-            let j_zeta_row = self.zeta_theta1_jacobian_row(z[i], a_block.row(i));
-            assert_eq!(
-                j_zeta_row.len(),
-                dim_theta1,
-                "J_zeta row width must match the first-stage hyperparameter dimension"
-            );
-            let mut dst = j_mat.row_mut(i);
-            for (slot, jz) in dst.iter_mut().zip(j_zeta_row.into_iter()) {
-                *slot = jz;
-            }
+        let mut j_mat = Array2::<f64>::zeros((a_block.nrows(), self.theta1_dim()));
+        for (i, mut row) in j_mat.rows_mut().into_iter().enumerate() {
+            row.assign(&Array1::from(self.zeta_theta1_jacobian_row(z[i], a_block.row(i))));
         }
         j_mat
     }
@@ -584,7 +537,7 @@ fn jacobi_scaled_normal_relative_cutoff(rows: usize, p: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(rows + 6) * p as f64 + p as f64 * f64::EPSILON
 }
 
-/// Inverse bread `J⁻¹` of the STACKED first-stage estimating system of
+/// Per-row influence `Ψ` (`n × (p+q)`) of the STACKED first stage of
 /// `θ₁ = (β_m, γ)`, the conditional mean then the conditional log-variance
 /// (gam#2484, gam#3047, gam#3030, gam#4019).
 ///
@@ -616,6 +569,18 @@ fn jacobi_scaled_normal_relative_cutoff(rows: usize, p: usize) -> f64 {
 /// the diagonal blocks plausible, which is why only a refit of the system
 /// itself pins it.
 ///
+/// Row `i` is `ψ_i = J⁻¹ S_i` with `S_i = [w_i û_i A_iᵀ | w_i (û_i²/v_i − 1) B_iᵀ]`,
+/// so that `θ̂₁ − θ₁ = Σ_i ψ_i + o_p(n^{-1/2})` and `V₁ = ΨᵀΨ = J⁻¹ Ω J⁻ᵀ` with the
+/// robust (HC0) meat `Ω = SᵀS`. Both off-diagonal channels, `M_vm` in the bread and
+/// `Ω_mv ∝ E[û³]` in the meat, vanish for a Gaussian residual and neither vanishes
+/// on the branch this serves (gam#2484).
+///
+/// The covariance alone cannot combine the first stage with a second influence
+/// that is a function of the same rows -- the sampling error of the
+/// global-empirical latent measure built from `ζ` (gam#3452). The row influence
+/// can: the total per-row influence is summed before the Gram is taken, so
+/// every cross-covariance between the two channels is carried exactly.
+///
 /// Two variance stages share this system:
 ///
 ///   - the Breusch-Pagan stage fired: `B = A` and `v_i` is the fitted
@@ -625,8 +590,9 @@ fn jacobi_scaled_normal_relative_cutoff(rows: usize, p: usize) -> f64 {
 ///
 /// `M⁺` and `N⁺` are [`preconditioned_normal_pseudoinverse`]; the pseudo-inverse
 /// solves `J` exactly on the identified span, which is the only span on which
-/// the Murphy-Topel propagation is defined. `var_fitted` are the `v_i`.
-pub(crate) fn stacked_first_stage_inverse_bread(
+/// the Murphy-Topel propagation is defined. `var_fitted` are the `v_i`, and
+/// `mean_normal` is `M`.
+fn stacked_first_stage_row_influence(
     mean_basis: ArrayView2<'_, f64>,
     var_basis: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -634,130 +600,33 @@ pub(crate) fn stacked_first_stage_inverse_bread(
     var_fitted: &[f64],
     mean_normal: &Array2<f64>,
 ) -> Result<Array2<f64>, String> {
-    let n = mean_basis.nrows();
-    let p = mean_basis.ncols();
-    let q = var_basis.ncols();
-    if var_basis.nrows() != n
-        || mean_residuals.len() != n
-        || var_fitted.len() != n
-        || weights.len() != n
-    {
-        return Err(format!(
-            "stacked first-stage bread length mismatch: mean basis rows={n}, variance basis \
-             rows={}, mean_residuals={}, var_fitted={}, weights={}",
-            var_basis.nrows(),
-            mean_residuals.len(),
-            var_fitted.len(),
-            weights.len()
-        ));
-    }
-    if mean_normal.dim() != (p, p) {
-        return Err(format!(
-            "stacked first-stage bread normal-matrix shape mismatch: mean basis cols={p}, mean \
-             normal {:?}",
-            mean_normal.dim()
-        ));
-    }
-    if let Some((row, &v)) = var_fitted
-        .iter()
-        .enumerate()
-        .find(|&(_, &v)| !(v.is_finite() && v > 0.0))
-    {
-        return Err(format!(
-            "stacked first-stage bread: fitted conditional variance {v} at row {row} is not a \
-             positive finite variance"
-        ));
+    let (n, p, q) = (mean_basis.nrows(), mean_basis.ncols(), var_basis.ncols());
+    // The rows of `diag(w û²/v)·B`, of `−2·diag(w û/v)·A` and of `S`.
+    let mut information_rows = var_basis.to_owned();
+    let mut cross_rows = mean_basis.to_owned();
+    let mut scores = Array2::<f64>::zeros((n, p + q));
+    for i in 0..n {
+        let (w, u, v) = (weights[i], mean_residuals[i], var_fitted[i]);
+        if !(v.is_finite() && v > 0.0) {
+            return Err(format!(
+                "stacked first-stage influence: fitted conditional variance {v} at row {i} is not \
+                 a positive finite variance"
+            ));
+        }
+        let standardized = u / v;
+        information_rows.row_mut(i).mapv_inplace(|b| b * (w * u * standardized));
+        cross_rows.row_mut(i).mapv_inplace(|a| a * (-2.0 * w * standardized));
+        let (mean_scale, var_scale) = (w * u, w * (u * u / v - 1.0));
+        scores.slice_mut(s![i, ..p]).assign(&(&mean_basis.row(i) * mean_scale));
+        scores.slice_mut(s![i, p..]).assign(&(&var_basis.row(i) * var_scale));
     }
     let m_pinv = preconditioned_normal_pseudoinverse(mean_normal, n)?;
-
-    // N = Bᵀ diag(w û²/v) B  (q × q) and M_vm = −2·Bᵀ diag(w û/v) A  (q × p).
-    let mut info_scaled_var_basis = var_basis.to_owned();
-    let mut cross_scaled_mean_basis = mean_basis.to_owned();
-    for i in 0..n {
-        let standardized = mean_residuals[i] / var_fitted[i];
-        let info_scale = weights[i] * mean_residuals[i] * standardized;
-        let cross_scale = -2.0 * weights[i] * standardized;
-        info_scaled_var_basis
-            .row_mut(i)
-            .iter_mut()
-            .for_each(|entry| *entry *= info_scale);
-        cross_scaled_mean_basis
-            .row_mut(i)
-            .iter_mut()
-            .for_each(|entry| *entry *= cross_scale);
-    }
-    let var_normal = var_basis.t().dot(&info_scaled_var_basis);
-    let n_pinv = preconditioned_normal_pseudoinverse(&var_normal, n)?;
-    let m_vm = var_basis.t().dot(&cross_scaled_mean_basis);
-    let k = n_pinv.dot(&m_vm).dot(&m_pinv);
-
+    let n_pinv = preconditioned_normal_pseudoinverse(&var_basis.t().dot(&information_rows), n)?;
+    let k = n_pinv.dot(&var_basis.t().dot(&cross_rows)).dot(&m_pinv);
     let mut j_inv = Array2::<f64>::zeros((p + q, p + q));
     j_inv.slice_mut(s![..p, ..p]).assign(&m_pinv);
     j_inv.slice_mut(s![p.., ..p]).assign(&k);
     j_inv.slice_mut(s![p.., p..]).assign(&n_pinv);
-    Ok(j_inv)
-}
-
-/// `V₁ = ΨᵀΨ` for a first-stage row influence `Ψ`, refused when non-finite.
-fn first_stage_covariance_from_row_influence(psi: &Array2<f64>) -> Result<Array2<f64>, String> {
-    let mut v1 = gam_linalg::faer_ndarray::fast_ata(psi);
-    gam_linalg::matrix::symmetrize_in_place(&mut v1);
-    if v1.iter().any(|value| !value.is_finite()) {
-        return Err("stacked first-stage sandwich covariance is non-finite".to_string());
-    }
-    Ok(v1)
-}
-
-/// Per-row influence `Ψ` (`n × (p+q)`) of the stacked first stage
-/// [`stacked_first_stage_inverse_bread`] documents: row `i` is
-/// `ψ_i = J⁻¹ S_i` with `S_i = [w_i û_i A_iᵀ | w_i r_i B_iᵀ]` and
-/// `r_i = û_i²/v_i − 1`, the Gaussian log-linear variance score (gam#4019), so
-/// that `θ̂₁ − θ₁ = Σ_i ψ_i + o_p(n^{-1/2})` and `V₁ = ΨᵀΨ = J⁻¹ Ω J⁻ᵀ` with the
-/// robust (HC0) meat `Ω = SᵀS`. `var_fitted` are the `v_i`; `r_i` is formed here
-/// rather than supplied, so the meat and the bread
-/// [`stacked_first_stage_inverse_bread`] builds cannot read different variances.
-///
-/// Both off-diagonal channels, `M_vm` in the bread and `Ω_mv ∝ E[û³]` in the
-/// meat, vanish for a Gaussian residual and neither vanishes on the branch this
-/// serves (gam#2484). The mean block is the standalone HC0 sandwich `M⁺ Ω_mm M⁺`
-/// exactly, because `J⁻¹` is block lower-triangular.
-///
-/// The covariance alone cannot combine the first stage with a second
-/// influence that is a function of the same rows -- the sampling error of the
-/// global-empirical latent measure built from `ζ` (gam#3452). The row influence
-/// can: the total per-row influence is summed before the Gram is taken, so
-/// every cross-covariance between the two channels is carried exactly.
-pub(crate) fn stacked_first_stage_row_influence(
-    mean_basis: ArrayView2<'_, f64>,
-    var_basis: ArrayView2<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    mean_residuals: &[f64],
-    var_fitted: &[f64],
-    mean_normal: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let n = mean_basis.nrows();
-    let p = mean_basis.ncols();
-    let q = var_basis.ncols();
-    let j_inv = stacked_first_stage_inverse_bread(
-        mean_basis,
-        var_basis,
-        weights,
-        mean_residuals,
-        var_fitted,
-        mean_normal,
-    )?;
-    let mut scores = Array2::<f64>::zeros((n, p + q));
-    for i in 0..n {
-        let mean_scale = weights[i] * mean_residuals[i];
-        let var_scale =
-            weights[i] * (mean_residuals[i] * mean_residuals[i] / var_fitted[i] - 1.0);
-        for j in 0..p {
-            scores[[i, j]] = mean_scale * mean_basis[[i, j]];
-        }
-        for j in 0..q {
-            scores[[i, p + j]] = var_scale * var_basis[[i, j]];
-        }
-    }
     let psi = scores.dot(&j_inv.t());
     if psi.iter().any(|value| !value.is_finite()) {
         return Err("stacked first-stage row influence is non-finite".to_string());
@@ -997,7 +866,12 @@ pub(crate) fn fit_conditional_latent_calibration(
     // the seam recomputes when the second-stage measure is estimated too
     // (gam#3452), so the two cannot come from different formulas.
     let psi = calibration.theta1_row_influence(z.view(), a_block, weights.view())?;
-    calibration.theta1_cov = first_stage_covariance_from_row_influence(&psi)?;
+    let mut covariance = gam_linalg::faer_ndarray::fast_ata(&psi);
+    gam_linalg::matrix::symmetrize_in_place(&mut covariance);
+    if covariance.iter().any(|value| !value.is_finite()) {
+        return Err("stacked first-stage sandwich covariance is non-finite".to_string());
+    }
+    calibration.theta1_cov = covariance;
 
     // Sanity-check post-correction moments on the training sample, whose
     // calibrated score is the fitted score map's (gam#3016).
@@ -1022,285 +896,4 @@ pub(crate) fn build_intercept_basis(a_block: ArrayView2<'_, f64>) -> Array2<f64>
 }
 
 #[cfg(test)]
-mod stacked_first_stage_sandwich_2484_tests {
-    use super::{
-        first_stage_covariance_from_row_influence, preconditioned_normal_pseudoinverse,
-        stacked_first_stage_row_influence,
-    };
-    use ndarray::{Array1, Array2, ArrayView1, ArrayView2, array};
-
-    /// Compare the live row-influence covariance with an independently assembled
-    /// stacked score meat and block inverse bread. The oracle deliberately does
-    /// not call the production inverse-bread to build what it compares against:
-    /// it rebuilds the variance stage's observed information
-    /// `N = Σ w (û²/v) B Bᵀ`, its score `r = û²/v − 1` and the bread's cross
-    /// block `M_vm = −2 Σ w (û/v) B Aᵀ` from `var_fitted` alone, which is what
-    /// the log-linear variance stage makes them (gam#4019).
-    fn assert_row_influence_matches_sandwich(
-        mean_basis: ArrayView2<'_, f64>,
-        var_basis: ArrayView2<'_, f64>,
-        weights: ArrayView1<'_, f64>,
-        mean_residuals: &[f64],
-        var_fitted: &[f64],
-        mean_normal: &Array2<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let psi = stacked_first_stage_row_influence(
-            mean_basis,
-            var_basis,
-            weights,
-            mean_residuals,
-            var_fitted,
-            mean_normal,
-        )?;
-        let actual = first_stage_covariance_from_row_influence(&psi)?;
-        let n = mean_basis.nrows();
-        let p = mean_basis.ncols();
-        let q = var_basis.ncols();
-        let m_inv = preconditioned_normal_pseudoinverse(mean_normal, n)?;
-        let mut var_normal = Array2::<f64>::zeros((q, q));
-        for i in 0..n {
-            let info_scale = weights[i] * mean_residuals[i] * mean_residuals[i] / var_fitted[i];
-            for j in 0..q {
-                for k in 0..q {
-                    var_normal[[j, k]] += info_scale * var_basis[[i, j]] * var_basis[[i, k]];
-                }
-            }
-        }
-        let v_inv = preconditioned_normal_pseudoinverse(&var_normal, n)?;
-        let mut cross = Array2::<f64>::zeros((q, p));
-        let mut meat = Array2::<f64>::zeros((p + q, p + q));
-        for i in 0..n {
-            let standardized = mean_residuals[i] / var_fitted[i];
-            let var_residual = mean_residuals[i] * standardized - 1.0;
-            let mut score = vec![0.0; p + q];
-            for j in 0..p {
-                score[j] = weights[i] * mean_residuals[i] * mean_basis[[i, j]];
-            }
-            for j in 0..q {
-                score[p + j] = weights[i] * var_residual * var_basis[[i, j]];
-                for k in 0..p {
-                    cross[[j, k]] -=
-                        2.0 * weights[i] * standardized * var_basis[[i, j]] * mean_basis[[i, k]];
-                }
-            }
-            for j in 0..p + q {
-                for k in 0..p + q {
-                    meat[[j, k]] += score[j] * score[k];
-                }
-            }
-        }
-        let lower = v_inv.dot(&cross).dot(&m_inv);
-        let mut inverse_bread = Array2::<f64>::zeros((p + q, p + q));
-        for j in 0..p {
-            for k in 0..p { inverse_bread[[j, k]] = m_inv[[j, k]]; }
-        }
-        for j in 0..q {
-            for k in 0..p { inverse_bread[[p + j, k]] = lower[[j, k]]; }
-            for k in 0..q { inverse_bread[[p + j, p + k]] = v_inv[[j, k]]; }
-        }
-        let expected = inverse_bread.dot(&meat).dot(&inverse_bread.t());
-        let scale = expected.iter().fold(0.0_f64, |v, x| v.max(x.abs()));
-        let allowance = 64.0 * (n + p + q) as f64 * f64::EPSILON * scale;
-        for (a, e) in actual.iter().zip(expected.iter()) {
-            assert!((a - e).abs() <= allowance,
-                "row influence covariance {a:e} differs from independent sandwich {e:e}");
-        }
-        Ok(actual)
-    }
-
-    /// The standalone HC0 sandwich `M⁺ (Σ w² e² A Aᵀ) M⁺` of one stage with
-    /// score `Σ w e A` and information `M` -- the block-diagonal form the joint
-    /// sandwich replaced.
-    fn standalone_sandwich(
-        basis: &Array2<f64>,
-        residuals: &[f64],
-        weights: &Array1<f64>,
-        m: &Array2<f64>,
-    ) -> Array2<f64> {
-        let mut scores = basis.clone();
-        for (i, mut row) in scores.rows_mut().into_iter().enumerate() {
-            let scale = weights[i] * residuals[i];
-            row.iter_mut().for_each(|value| *value *= scale);
-        }
-        let m_pinv = preconditioned_normal_pseudoinverse(m, basis.nrows()).expect("M⁺");
-        m_pinv.dot(&scores.t().dot(&scores)).dot(&m_pinv)
-    }
-
-    /// `A`, weights, and a normal matrix `M = AᵀWA + λR` built exactly the way
-    /// the calibration builds it, so the sandwich is exercised on a realistic
-    /// bread rather than on an identity.
-    fn system(basis: &Array2<f64>, weights: &Array1<f64>) -> Array2<f64> {
-        let mut wa = basis.clone();
-        for (mut row, &w) in wa.rows_mut().into_iter().zip(weights.iter()) {
-            row.iter_mut().for_each(|value| *value *= w);
-        }
-        let mut m = basis.t().dot(&wa);
-        let diag: Vec<f64> = (0..m.nrows()).map(|j| m[[j, j]]).collect();
-        for (j, value) in diag.iter().enumerate() {
-            m[[j, j]] += value * 1.0e-8;
-        }
-        m
-    }
-
-    /// A log-linear fitted variance `v = exp(0.1 + 0.2·a)` that depends on the
-    /// row only through its basis row, so it is equal within a pair.
-    fn var_fitted(basis: &Array2<f64>) -> Vec<f64> {
-        basis
-            .rows()
-            .into_iter()
-            .map(|row| (0.1 * row[0] + 0.2 * row[1]).exp())
-            .collect()
-    }
-
-    /// The variance stage's own quantities: the observed information
-    /// `N = Σ w (û²/v) B Bᵀ` and the score residual `r = û²/v − 1`.
-    fn variance_stage(
-        basis: &Array2<f64>,
-        weights: &Array1<f64>,
-        mean_residuals: &[f64],
-        var_fitted: &[f64],
-    ) -> (Array2<f64>, Vec<f64>) {
-        let mut scaled = basis.clone();
-        for (i, mut row) in scaled.rows_mut().into_iter().enumerate() {
-            let scale = weights[i] * mean_residuals[i] * mean_residuals[i] / var_fitted[i];
-            row.iter_mut().for_each(|value| *value *= scale);
-        }
-        let residuals = mean_residuals
-            .iter()
-            .zip(var_fitted.iter())
-            .map(|(&u, &v)| u * u / v - 1.0)
-            .collect();
-        (basis.t().dot(&scaled), residuals)
-    }
-
-    /// PAIRED fixture: every conditioning row appears twice with equal weight
-    /// and mean residuals `+c` / `−c`.
-    ///
-    /// That makes both cross-terms cancel EXACTLY rather than approximately —
-    /// the bread's `M_vm = −2Σ w·(û/v)·A Aᵀ` cancels because `û` flips sign
-    /// while `v` and `A Aᵀ` do not, and the meat's `Σ w²·û·r·A Aᵀ` cancels
-    /// because `r = û²/v − 1` is equal across the pair. So this arm asserts an
-    /// identity, not a tolerance: with no third moment, the joint sandwich must
-    /// reproduce the block-diagonal form the code used to assume.
-    #[test]
-    fn symmetric_residuals_reproduce_the_block_diagonal_form_2484() {
-        let basis = array![
-            [1.0, 0.4],
-            [1.0, 0.4],
-            [1.0, -0.7],
-            [1.0, -0.7],
-            [1.0, 1.3],
-            [1.0, 1.3],
-        ];
-        let weights = Array1::from(vec![1.0, 1.0, 0.5, 0.5, 2.0, 2.0]);
-        let mean_residuals = vec![0.6, -0.6, 0.9, -0.9, 0.3, -0.3];
-        let var_fitted = var_fitted(&basis);
-        let (n_info, var_residuals) =
-            variance_stage(&basis, &weights, &mean_residuals, &var_fitted);
-        let m = system(&basis, &weights);
-
-        let joint = assert_row_influence_matches_sandwich(
-            basis.view(),
-            basis.view(),
-            weights.view(),
-            &mean_residuals,
-            &var_fitted,
-            &m,
-        )
-        .expect("joint sandwich");
-        let mean_block = standalone_sandwich(&basis, &mean_residuals, &weights, &m);
-        let var_block = standalone_sandwich(&basis, &var_residuals, &weights, &n_info);
-
-        let p = basis.ncols();
-        for i in 0..p {
-            for j in 0..p {
-                let tol = 1.0e-9 * (1.0 + mean_block[[i, j]].abs());
-                assert!(
-                    (joint[[i, j]] - mean_block[[i, j]]).abs() <= tol,
-                    "gam#2484: with no third moment the (mean,mean) block must reproduce the \
-                     standalone sandwich; got {} vs {}",
-                    joint[[i, j]],
-                    mean_block[[i, j]]
-                );
-                let tol_v = 1.0e-9 * (1.0 + var_block[[i, j]].abs());
-                assert!(
-                    (joint[[p + i, p + j]] - var_block[[i, j]]).abs() <= tol_v,
-                    "gam#2484: with no third moment the (var,var) block must reproduce the \
-                     standalone sandwich; got {} vs {}",
-                    joint[[p + i, p + j]],
-                    var_block[[i, j]]
-                );
-                assert!(
-                    joint[[i, p + j]].abs() <= 1.0e-9,
-                    "gam#2484: the cross-block must vanish when the residual third moment does; \
-                     got {}",
-                    joint[[i, p + j]]
-                );
-            }
-        }
-    }
-
-    /// The arm that asserts the change DOES something. Break the pairing so the
-    /// residual carries a third moment, and the cross-block must be measurably
-    /// non-zero — otherwise an implementation that quietly returns the old
-    /// block-diagonal form passes the test above and ships.
-    #[test]
-    fn skewed_residuals_make_the_cross_block_nonzero_2484() {
-        let basis = array![
-            [1.0, 0.4],
-            [1.0, 0.9],
-            [1.0, -0.7],
-            [1.0, 0.2],
-            [1.0, 1.3],
-            [1.0, -1.1],
-        ];
-        let weights = Array1::from(vec![1.0, 1.0, 0.5, 0.5, 2.0, 2.0]);
-        // Strongly right-skewed mean residuals: one large positive, the rest
-        // small negative. This is the shape the adequacy gate rejects.
-        let mean_residuals = vec![-0.2, -0.3, -0.25, -0.15, 2.4, -0.35];
-        let var_fitted = var_fitted(&basis);
-        let (n_info, var_residuals) =
-            variance_stage(&basis, &weights, &mean_residuals, &var_fitted);
-        let m = system(&basis, &weights);
-
-        let joint = assert_row_influence_matches_sandwich(
-            basis.view(),
-            basis.view(),
-            weights.view(),
-            &mean_residuals,
-            &var_fitted,
-            &m,
-        )
-        .expect("joint sandwich");
-        let var_block = standalone_sandwich(&basis, &var_residuals, &weights, &n_info);
-
-        let p = basis.ncols();
-        let cross = (0..p)
-            .flat_map(|i| (0..p).map(move |j| (i, j)))
-            .map(|(i, j)| joint[[i, p + j]].abs())
-            .fold(0.0_f64, f64::max);
-        let scale = (0..p)
-            .map(|i| joint[[i, i]].abs().max(joint[[p + i, p + i]].abs()))
-            .fold(0.0_f64, f64::max);
-        assert!(
-            cross > 1.0e-6 * scale.max(1.0e-12),
-            "gam#2484: a skewed residual must produce a NON-ZERO first-stage cross-block. \
-             max|cross|={cross:e} against block scale {scale:e}. If this fails, the \
-             implementation is still returning a block-diagonal V1 and the whole change is \
-             inert."
-        );
-
-        // And the (var,var) block must differ from the standalone sandwich: the
-        // triangular bread feeds the mean-stage uncertainty into it.
-        let var_shift = (0..p)
-            .flat_map(|i| (0..p).map(move |j| (i, j)))
-            .map(|(i, j)| (joint[[p + i, p + j]] - var_block[[i, j]]).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            var_shift > 1.0e-6 * scale.max(1.0e-12),
-            "gam#2484: the (var,var) block must absorb the mean-stage uncertainty through the \
-             lower-triangular bread; max shift {var_shift:e} is indistinguishable from the old \
-             standalone block"
-        );
-    }
-}
+mod tests;

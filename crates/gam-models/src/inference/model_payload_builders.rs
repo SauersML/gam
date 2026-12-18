@@ -772,8 +772,8 @@ pub(crate) fn payload_for_survival_marginal_slope(
     let z_column = setting(&fit_config.z_column, "z_column")?;
     result.latent_law_consumed.require_recorded("survival marginal-slope payload")?;
     let conditional = result.persisted_latent_z_calibrations()?;
-    let score_covariance = result.persistable_score_covariance()?;
-    let score_covariance = score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
+    let score_covariance =
+        result.score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
     let mut payload = new_survival_payload(
         formula,
         royston_parmar(
@@ -1125,10 +1125,7 @@ mod joint_latent_law_save_tests {
         let law = |maps: Vec<Option<LatentZConditionalCalibration>>| {
             crate::survival::marginal_slope::SurvivalJointLatentLaw {
                 score_dim: 2,
-                residual_nodes: vec![vec![-1.0, 0.0], vec![0.0, 1.0], vec![1.0, -1.0]],
-                weights: vec![0.25, 0.5, 0.25],
-                score_mean: vec![0.0, 0.0],
-                pooled_factor: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+                finite: None,
                 conditional: None,
                 score_location: vec![0.0, 0.0],
                 score_scale: vec![1.0, 1.0],
@@ -1184,8 +1181,6 @@ mod joint_latent_law_save_tests {
 mod standard_payload_penalty_topology_tests {
     use super::*;
     use crate::fit_orchestration::{FitResult, fit_from_formula};
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
 
     /// A deterministic, well-conditioned binomial fixture with five linearly
     /// independent covariates. Including the intercept makes the formula's raw
@@ -1194,38 +1189,21 @@ mod standard_payload_penalty_topology_tests {
     /// without a benchmark dataset or a spatial outer search.
     fn six_column_flexible_binomial_fixture() -> EncodedDataset {
         const N: usize = 256;
-        let headers = ["y", "x0", "x1", "x2", "x3", "x4"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let rows = (0..N)
-            .map(|row| {
-                let t = -2.75 + 5.5 * row as f64 / (N - 1) as f64;
-                let x0 = t;
-                let x1 = (1.3 * t).sin();
-                let x2 = (0.7 * t).cos();
-                let x3 = t * t - 2.5;
-                let x4 = (2.1 * t + 0.2).sin();
-                let eta = 0.15 + 0.65 * x0 - 0.45 * x1 + 0.30 * x2 - 0.08 * x3 + 0.22 * x4;
-                // A monotone non-logit response map gives the learned warp a
-                // genuine, numerically mild signal. The irrational rotation is
-                // a deterministic low-discrepancy Bernoulli draw, avoiding both
-                // RNG state and accidental separation.
-                let warped_eta = eta + 0.35 * eta.tanh();
-                let probability = 1.0 / (1.0 + (-warped_eta).exp());
-                let uniform = ((row + 1) as f64 * 0.618_033_988_749_894_9).fract();
-                let y = usize::from(uniform < probability);
-                StringRecord::from(vec![
-                    y.to_string(),
-                    x0.to_string(),
-                    x1.to_string(),
-                    x2.to_string(),
-                    x3.to_string(),
-                    x4.to_string(),
-                ])
-            })
-            .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode #2748 fixture")
+        let rows = (0..N).map(|row| {
+            let t = -2.75 + 5.5 * row as f64 / (N - 1) as f64;
+            let x = [t, (1.3 * t).sin(), (0.7 * t).cos(), t * t - 2.5, (2.1 * t + 0.2).sin()];
+            let eta =
+                0.15 + 0.65 * x[0] - 0.45 * x[1] + 0.30 * x[2] - 0.08 * x[3] + 0.22 * x[4];
+            // A monotone non-logit response map gives the learned warp a
+            // genuine, numerically mild signal. The irrational rotation is
+            // a deterministic low-discrepancy Bernoulli draw, avoiding both
+            // RNG state and accidental separation.
+            let warped_eta = eta + 0.35 * eta.tanh();
+            let probability = 1.0 / (1.0 + (-warped_eta).exp());
+            let uniform = ((row + 1) as f64 * 0.618_033_988_749_894_9).fract();
+            [f64::from(uniform < probability), x[0], x[1], x[2], x[3], x[4]]
+        });
+        EncodedDataset::from_rows(["y", "x0", "x1", "x2", "x3", "x4"], rows)
     }
 
     fn check_flexible_binomial_payload(link: StandardLink, link_name: &str) {
@@ -1334,18 +1312,14 @@ mod standard_payload_penalty_topology_tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
-        let headers = ["y", "x1", "x2"].into_iter().map(String::from).collect();
-        let rows = (0..N)
-            .map(|_| {
-                let x1 = 3.0 * uniform() - 1.5;
-                let x2 = 3.0 * uniform() - 1.5;
-                let eta = 0.9 * x1 - 0.6 * x2;
-                let q = -1.5 + 3.0 / (1.0 + (-8.0 * eta).exp());
-                let y = usize::from(uniform() < gam_math::probability::normal_cdf(q));
-                StringRecord::from(vec![y.to_string(), x1.to_string(), x2.to_string()])
-            })
-            .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode the steep link")
+        let rows = (0..N).map(|_| {
+            let x1 = 3.0 * uniform() - 1.5;
+            let x2 = 3.0 * uniform() - 1.5;
+            let eta = 0.9 * x1 - 0.6 * x2;
+            let q = -1.5 + 3.0 / (1.0 + (-8.0 * eta).exp());
+            [f64::from(uniform() < gam_math::probability::normal_cdf(q)), x1, x2]
+        });
+        EncodedDataset::from_rows(["y", "x1", "x2"], rows)
     }
 
     /// The mode of a learned link may be held by its monotonicity bounds alone, with negative
@@ -1406,29 +1380,18 @@ mod standard_payload_penalty_topology_tests {
         assert_eq!(saved.added_curvature.map(|a| a.lowest), Some(added_lowest));
     }
 
-    /// A deterministic Gaussian fixture: `n = 300`, `y = sin(1.5 x)` plus an
-    /// irrational-rotation perturbation, so no RNG state is involved.
-    fn gaussian_sine_fixture() -> EncodedDataset {
-        const N: usize = 300;
-        let headers = ["y", "x"].into_iter().map(String::from).collect();
-        let rows = (0..N)
-            .map(|row| {
-                let x = -3.0 + 6.0 * row as f64 / (N - 1) as f64;
-                let perturbation = ((row + 1) as f64 * 0.618_033_988_749_894_9).fract() - 0.5;
-                let y = (1.5 * x).sin() + perturbation;
-                StringRecord::from(vec![y.to_string(), x.to_string()])
-            })
-            .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode gaussian sine fixture")
-    }
-
     /// `y ~ 1` has no penalty block, so its one coefficient is unpenalized and the
     /// null-space normalizer must run over it exactly as it runs over the
     /// intercept direction of `y ~ x`, whose slope carries the default ridge. Both
     /// report `q = 1` and, with unit weights, `log|H_null| = log n`.
     #[test]
     fn empty_penalty_fit_normalizes_over_its_unpenalized_intercept_2627() {
-        let dataset = gaussian_sine_fixture();
+        let rows = (0..300).map(|row| {
+            let x = -3.0 + 6.0 * f64::from(row) / 299.0;
+            let perturbation = (f64::from(row + 1) * 0.618_033_988_749_894_9).fract() - 0.5;
+            [(1.5 * x).sin() + perturbation, x]
+        });
+        let dataset = EncodedDataset::from_rows(["y", "x"], rows);
         let config = FitConfig::default();
         let n = dataset.values.nrows() as f64;
         for formula in ["y ~ 1", "y ~ x"] {
@@ -1481,29 +1444,19 @@ mod latent_saved_baseline_tests {
     use crate::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_latent_window_survival,
     };
-    use csv::StringRecord;
     use ndarray::Array1;
 
     /// Deterministic Weibull survival rows with a covariate effect and
     /// administrative censoring, encoded through the ordinary schema inference.
     fn weibull_survival_dataset(n: usize) -> EncodedDataset {
-        let headers = vec!["time".to_string(), "status".to_string(), "x".to_string()];
-        let records = (0..n)
-            .map(|i| {
-                let x = ((i * 37) % n) as f64 / n as f64;
-                let u = (((i * 53 + 11) % 97) as f64 + 0.5) / 97.0;
-                let event_time = 60.0 * (-u.ln() / (0.8 * x).exp()).powf(1.0 / 1.4);
-                let censor_time = 20.0 + 100.0 * ((((i * 29 + 7) % 83) as f64 + 0.5) / 83.0);
-                let (time, status) = if event_time <= censor_time {
-                    (event_time, 1.0)
-                } else {
-                    (censor_time, 0.0)
-                };
-                StringRecord::from(vec![time.to_string(), status.to_string(), x.to_string()])
-            })
-            .collect();
-        gam_data::encode_recordswith_inferred_schema(headers, records)
-            .expect("encode synthetic latent survival rows")
+        let rows = (0..n).map(|i| {
+            let x = ((i * 37) % n) as f64 / n as f64;
+            let u = (((i * 53 + 11) % 97) as f64 + 0.5) / 97.0;
+            let event_time = 60.0 * (-u.ln() / (0.8 * x).exp()).powf(1.0 / 1.4);
+            let censor_time = 20.0 + 100.0 * ((((i * 29 + 7) % 83) as f64 + 0.5) / 83.0);
+            [event_time.min(censor_time), f64::from(event_time <= censor_time), x]
+        });
+        EncodedDataset::from_rows(["time", "status", "x"], rows)
     }
 
     fn saved_window_log_survival(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
@@ -1742,7 +1695,6 @@ mod latent_saved_baseline_tests {
 mod survival_payload_decline_tests {
     use super::*;
     use crate::fit_orchestration::SurvivalTransformationFitResult;
-    use csv::StringRecord;
     use gam_problem::BlockRole;
     use gam_problem::LinearInequalityConstraints;
     use gam_problem::types::{LikelihoodScaleMetadata, LogLikelihoodNormalization};
@@ -1823,11 +1775,8 @@ mod survival_payload_decline_tests {
     /// the same fit with reportable moments, which must still assemble.
     #[test]
     fn a_declined_survival_fit_is_saved_with_its_mode_and_its_decline_979() {
-        let data = gam_data::encode_recordswith_inferred_schema(
-            ["time", "status", "x"].map(String::from).to_vec(),
-            [["1.0", "1", "0.5"], ["2.0", "0", "-0.5"]].map(|row| StringRecord::from(row.to_vec())).to_vec(),
-        )
-        .expect("two survival rows must encode");
+        let rows = [[1.0, 1.0, 0.5], [2.0, 0.0, -0.5]];
+        let data = EncodedDataset::from_rows(["time", "status", "x"], rows);
         let save = |declined: bool| {
             payload_for_survival_transformation(
                 "Surv(time, status) ~ x".to_string(),

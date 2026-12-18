@@ -10,18 +10,6 @@ use std::path::Path;
 /// `Corr(z, x)`: the conditional-mean slope the calibration removes.
 const M_SHIFT: f64 = 0.6;
 
-fn request_document(latent_measure: &str) -> String {
-    format!(
-        r#"{{
-  "schema": "gam.fit-request",
-  "schema_version": 1,
-  "formula": "y ~ x",
-  "config": {{"family": "bernoulli-marginal-slope", "slope_formula": "1", "z_column": "z",
-             "latent_measure": "{latent_measure}"}}
-}}"#
-    )
-}
-
 /// `x, ζ ~ N(0,1)` from a fixed linear congruential stream,
 /// `z_raw = 3 + 2·(m·x + √(1−m²)·ζ)` and `y = 1{-0.2 + 0.5·x + 0.6·ζ + ε > 0}`.
 /// The held-out frame carries an `id` column and no `y`.
@@ -55,7 +43,13 @@ fn latent_residual_cli_matches_the_saved_model_3016() {
     write_fixture(&scratch.path("train.csv"), 800, 3016, true);
     write_fixture(&scratch.path("held_out.csv"), 300, 6103, false);
     let fit = |latent_measure: &str, model: &str| {
-        scratch.write("request.json", &request_document(latent_measure));
+        let config = serde_json::json!({
+            "family": "bernoulli-marginal-slope",
+            "slope_formula": "1",
+            "z_column": "z",
+            "latent_measure": latent_measure,
+        });
+        scratch.write_request("y ~ x", config);
         scratch.gam(&["fit", "train.csv", "--request", "request.json", "--out", model]);
     };
 

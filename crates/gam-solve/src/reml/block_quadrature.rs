@@ -3,17 +3,19 @@
 //! A directional cubic diagnostic along the penalized Hessian's eigenpairs finds the
 //! directions whose posterior is too skewed for its Laplace summary. The block they span is
 //! integrated by a product Gauss–Hermite rule, or, axis by axis, by a short Gauss–Hermite rule
-//! or an adaptive composite Gauss–Kronrod rule. Nothing here samples: value, gradient channels
+//! or an adaptive composite Gauss–Kronrod rule. Nothing here samples: value, moments
 //! and error certificate come from the same nodes.
 
 use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::laplace_sampler_contract::{
+use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
+use crate::estimate::reml::block_quadrature_contract::{
     AxisBreakpoint, BlockExcessTarget, BlockQuadratureMarginal, BlockQuadratureMoments,
-    BlockQuadratureOrderRefusal, BlockQuadratureOrderStep, BlockQuadratureRefusal,
-    CompositeAxisMarginal, CompositeNode, LaplaceMarginalCorrector,
+    BlockQuadratureOrderStep, CompositeAxisMarginal, CompositeNode, LaplaceMarginalCorrector,
+    NodeParts,
 };
 use ndarray::{Array1, Array2, ArrayView2, s};
+use std::ops::Range;
 
 /// Directional cubic non-Gaussianity diagnostic for the Laplace approximation.
 ///
@@ -117,72 +119,51 @@ fn directional_cubic_contractions(
 ) -> Array1<f64> {
     let k = directions.ncols();
     let mut cubics = Array1::<f64>::zeros(k);
-    if k == 0 {
+    let rows = design.nrows().min(c_weights.len());
+    if k == 0 || rows == 0 {
         return cubics;
     }
-    match design.as_sparse() {
-        Some(x_sparse) => {
-            // One structural pass over the CSC nonzeros scatters into all k
-            // projection columns at once, instead of k passes that each walk
-            // the same index arrays.
+    let project: Box<dyn Fn(Range<usize>) -> Array2<f64> + '_> = match design.as_sparse() {
+        // One structural pass over the CSC nonzeros scatters into all k
+        // projection columns at once, instead of k passes that each walk
+        // the same index arrays.
+        Some(x_sparse) => Box::new(move |panel: Range<usize>| {
             let (symbolic, values) = x_sparse.as_ref().parts();
             let col_ptr = symbolic.col_ptr();
             let row_idx = symbolic.row_idx();
-            let rows = x_sparse.nrows().min(c_weights.len());
-            if rows == 0 {
-                return cubics;
-            }
-            let panel = (CUBIC_PANEL_DOUBLES / k).clamp(1, rows);
-            let mut start = 0;
-            while start < rows {
-                let stop = (start + panel).min(rows);
-                let mut projections = Array2::<f64>::zeros((stop - start, k));
-                for col in 0..x_sparse.ncols() {
-                    let coeffs = directions.row(col);
-                    for ptr in col_ptr[col]..col_ptr[col + 1] {
-                        let row = row_idx[ptr];
-                        if row < start || row >= stop {
-                            continue;
-                        }
-                        let value = values[ptr];
-                        let mut target = projections.row_mut(row - start);
-                        for r in 0..k {
-                            target[r] += value * coeffs[r];
-                        }
+            let mut projections = Array2::<f64>::zeros((panel.len(), k));
+            for col in 0..x_sparse.ncols() {
+                let coeffs = directions.row(col);
+                for ptr in col_ptr[col]..col_ptr[col + 1] {
+                    let row = row_idx[ptr];
+                    if !panel.contains(&row) {
+                        continue;
                     }
-                }
-                for (offset, i) in (start..stop).enumerate() {
-                    let weight = c_weights[i];
-                    let row = projections.row(offset);
+                    let value = values[ptr];
+                    let mut target = projections.row_mut(row - panel.start);
                     for r in 0..k {
-                        cubics[r] += weight * row[r].powi(3);
+                        target[r] += value * coeffs[r];
                     }
                 }
-                start = stop;
             }
-        }
+            projections
+        }),
         None => {
             let x_dense = design.to_dense_arc();
-            let x_dense = x_dense.as_ref();
-            let rows = x_dense.nrows().min(c_weights.len());
-            if rows == 0 {
-                return cubics;
-            }
-            let panel = (CUBIC_PANEL_DOUBLES / k).clamp(1, rows);
-            let mut start = 0;
-            while start < rows {
-                let stop = (start + panel).min(rows);
-                let projections = fast_ab(&x_dense.slice(s![start..stop, ..]), directions);
-                for (offset, i) in (start..stop).enumerate() {
-                    let weight = c_weights[i];
-                    let row = projections.row(offset);
-                    for r in 0..k {
-                        cubics[r] += weight * row[r].powi(3);
-                    }
-                }
-                start = stop;
+            Box::new(move |panel: Range<usize>| fast_ab(&x_dense.slice(s![panel, ..]), directions))
+        }
+    };
+    let panel = (CUBIC_PANEL_DOUBLES / k).clamp(1, rows);
+    let mut start = 0;
+    while start < rows {
+        let stop = (start + panel).min(rows);
+        let projections = project(start..stop);
+        for (row, &weight) in projections.rows().into_iter().zip(c_weights.slice(s![start..stop])) {
+            for r in 0..k {
+                cubics[r] += weight * row[r].powi(3);
             }
         }
+        start = stop;
     }
     for value in cubics.iter_mut() {
         if !value.is_finite() {
@@ -237,9 +218,9 @@ impl LaplaceMarginalCorrector for BlockQuadrature {
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-        composite_axis_marginal_correction(target, next_order_remainder)
+        composite_axis_marginal_correction(target, resolution_target)
     }
 
     fn composite_axis_marginal_correction_on_partition(
@@ -387,9 +368,9 @@ fn batch_length_refusal(returned: usize, nodes: usize) -> BlockQuadratureRefusal
     ))
 }
 
-/// Evaluate the block-local marginal correction `Δ_b` and its ρ-gradient by
-/// deterministic product Gauss–Hermite quadrature against the local Laplace
-/// Gaussian (issue #784).
+/// Evaluate the block-local marginal correction `Δ_b` and the moments its ρ-gradient
+/// is assembled from, by deterministic product Gauss–Hermite quadrature against the
+/// local Laplace Gaussian (issue #784).
 ///
 /// # Math
 ///
@@ -399,22 +380,16 @@ fn batch_length_refusal(returned: usize, nodes: usize) -> BlockQuadratureRefusal
 ///
 ///   exp(Δ_b) = E_q[ exp(−ΔF(t)) ],
 ///
-/// computed via a numerically-stable weighted log-sum-exp. The ρ-gradient follows
-/// from differentiating `Δ_b = log E_q[e^{−ΔF}]` (the `q`-Gaussian normalizer
-/// `½Σ log(2π/λ_r)` cancels against `A_Lap`, leaving only the `ΔF` channel):
-///
-///   ∂Δ_b/∂ρ_k = E_p[ −∂ΔF/∂ρ_k ],   p ∝ q·e^{−ΔF},
-///
-/// i.e. the normalized quadrature average of `−∂ΔF/∂ρ_k`. Because value,
-/// gradient, and all envelope moments come from the same nodes and target, they
-/// are mutually consistent — the contract the outer REML needs.
+/// computed via a numerically-stable weighted log-sum-exp. The moments are averages
+/// under `p ∝ q·e^{−ΔF}` over the same nodes, so the gradient assembled from them is
+/// this value's derivative, which the outer REML needs.
 ///
 /// Axis `r` uses order `axis_orders[r]`, generated by Golub–Welsch and exact for
 /// standard-normal polynomials through degree `2·axis_orders[r] − 1`. For each
 /// axis the scalar integral is repeated with that axis one order lower and every
 /// other axis unchanged, which gives that axis's deterministic paired-rule
 /// difference for the realized non-polynomial integrand. The admission selects
-/// the orders so every axis's difference resolves `min(|Δ_b|, 1/n_eff²)`
+/// the orders so every axis's difference resolves what the criterion's value does
 /// ([`select_block_quadrature_orders`]).
 ///
 /// A one-axis block whose likelihood ends inside the Gaussian's mass
@@ -459,7 +434,6 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
 ) -> Result<BlockQuadratureMarginal, BlockQuadratureRefusal> {
     use BlockQuadratureRefusal::Integration;
     let m = target.block_dim();
-    let k = target.rho_dim();
     if axis_orders.len() != m {
         return Err(Integration(format!(
             "block_quadrature_marginal_correction: {} axis orders for a {m}-direction block",
@@ -469,7 +443,6 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
     if m == 0 {
         return Ok(BlockQuadratureMarginal {
             value: 0.0,
-            rho_gradient: Array1::zeros(k),
             axis_orders: Vec::new(),
             axis_quadrature_errors: Vec::new(),
             quadrature_error: 0.0,
@@ -611,14 +584,13 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
             reason: "the product of the axis orders overflows usize".to_string(),
         });
     };
-    let n_obs = target.base_neg_score().map_err(Integration)?.len();
+    let n_obs = target.rows();
 
     // The working set. Per node of a chunk: the target's declared bytes plus the
     // node's draw column (m) and log weight. For the whole evaluation: the
     // accumulators `E_p[t ⊗ ngs]` (n·m), `E_p[ngs]` (n), `E_p[t tᵀ]` (m²), `E_p[t]` and
-    // the node `t` (m each), the explicit gradient and the target's per-node gradient
-    // (k each), the fine and lower rule tables, the cursor's table slices and
-    // digits, and on a truncated axis the fine nodes' end sensitivities.
+    // the node `t` (m each), the fine and lower rule tables, the cursor's table slices
+    // and digits, and on a truncated axis the fine nodes' end sensitivities.
     let f64_bytes = std::mem::size_of::<f64>();
     let working_memory_refusal = |reason: &str| BlockQuadratureRefusal::WorkingMemory {
         axis_orders: axis_orders.to_vec(),
@@ -638,7 +610,7 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
     let rule_table_count = m + lower_rules.iter().map(Vec::len).sum::<usize>();
     let fixed_bytes = n_obs
         .checked_mul(m + 1)
-        .and_then(|cells| cells.checked_add(m.checked_mul(m)?.checked_add(2 * (m + k))?))
+        .and_then(|cells| cells.checked_add(m.checked_mul(m)?.checked_add(2 * m)?))
         .and_then(|cells| cells.checked_mul(f64_bytes))
         .and_then(|bytes| {
             bytes.checked_add(rule_table_entries.checked_mul(std::mem::size_of::<(f64, f64)>())?)
@@ -661,30 +633,17 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
             })?)
         })
         .ok_or_else(|| working_memory_refusal("the accumulators' working bytes overflow usize"))?;
-    let governor = gam_runtime::resource::MemoryGovernor::global();
-    let mut chunk = chunk_limit.min(node_count);
-    let working_memory = loop {
-        let admitted = governor.remaining_bytes().saturating_sub(fixed_bytes) / node_bytes;
-        chunk = chunk.min(admitted).max(1);
-        let requested = node_bytes
-            .checked_mul(chunk)
-            .and_then(|bytes| bytes.checked_add(fixed_bytes))
-            .ok_or_else(|| working_memory_refusal("the chunk's working bytes overflow usize"))?;
-        match governor.try_reserve(requested, "#784 block Gauss–Hermite product rule chunk") {
-            Ok(reservation) => break reservation,
-            Err(error) if chunk == 1 => return Err(working_memory_refusal(&error.to_string())),
-            // Another reservation landed between reading the remaining budget and
-            // reserving; the next width is re-read against the new remainder and is
-            // strictly narrower, so this ends at a one-node chunk.
-            Err(_) => chunk -= 1,
-        }
-    };
+    let (working_memory, chunk) = reserve_chunk(
+        fixed_bytes,
+        node_bytes,
+        chunk_limit.min(node_count),
+        "#784 block Gauss–Hermite product rule chunk",
+    )
+    .map_err(|reason| working_memory_refusal(&reason))?;
     let reservation_bytes = working_memory.bytes();
 
-    // Streaming, numerically-stable accumulation of the weighted log-sum-exp value,
-    // the explicit gradient channel `E_p[−∂ΔF/∂ρ]`, AND the gradient-channel
-    // moments `E_p[t]`, `E_p[t tᵀ]`, `E_p[ngs]`, `E_p[t ⊗ ngs]` needed by the
-    // exact (b)–(d) channel assembly (gradient exactness contract above).
+    // Streaming, numerically-stable accumulation of the weighted log-sum-exp value and
+    // the moments `E_p[t]`, `E_p[t tᵀ]`, `E_p[ngs]`, `E_p[t ⊗ ngs]` of the gradient.
     // Weights are kept relative to a running maximum log-weight: whenever a
     // new maximum arrives, every accumulator is rescaled by
     // `exp(max_old − max_new) ≤ 1`, so each per-draw relative weight is ≤ 1
@@ -692,7 +651,6 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
     // zero weight rather than poisoning the estimate.
     let mut max_lw = f64::NEG_INFINITY;
     let mut sum_w = 0.0_f64;
-    let mut grad_acc = Array1::<f64>::zeros(k);
     let mut e_t_acc = Array1::<f64>::zeros(m);
     let mut e_tt_acc = Array2::<f64>::zeros((m, m));
     let mut e_ngs_acc = Array1::<f64>::zeros(n_obs);
@@ -720,26 +678,22 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
             node_index += log_weights.len();
             // The per-node design matvec `s = X_t·(V_b·t_s)` is batched over the
             // chunk's columns (the #1082 hot path).
-            let batched = target.excess_with_displaced_neg_score_batch(draws);
-            if batched.len() != log_weights.len() {
-                return Err(batch_length_refusal(batched.len(), log_weights.len()));
+            let evaluated = target.evaluate(draws, NodeParts::Score);
+            if evaluated.len() != log_weights.len() {
+                return Err(batch_length_refusal(evaluated.len(), log_weights.len()));
             }
-            for (column, (excess, displaced_ngs)) in batched.into_iter().enumerate() {
-                t.assign(&draws.column(column));
-                if !excess.is_finite() {
-                    continue;
-                }
-                let Some(ngs) = displaced_ngs else {
-                    // A finite excess always carries a score; absence means infeasible.
+            for (column, node) in evaluated.into_iter().enumerate() {
+                let Some(ngs) = node.displaced_neg_score.filter(|_| node.excess.is_finite())
+                else {
                     continue;
                 };
-                let lw = log_weights[column] - excess;
+                t.assign(&draws.column(column));
+                let lw = log_weights[column] - node.excess;
                 if lw > max_lw {
                     // exp(−∞ − lw) = 0 zeroes the (empty) accumulators on the first
                     // feasible draw, so no special-casing is needed.
                     let rescale = (max_lw - lw).exp();
                     sum_w *= rescale;
-                    grad_acc *= rescale;
                     e_t_acc *= rescale;
                     e_tt_acc *= rescale;
                     e_ngs_acc *= rescale;
@@ -750,9 +704,6 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
                 }
                 let w = (lw - max_lw).exp();
                 sum_w += w;
-                // Explicit channel: −∂ΔF/∂ρ.
-                grad_acc.scaled_add(-w, &target.excess_rho_gradient(&t));
-                // Moment channels (score already computed in the fused call above).
                 if ngs.len() != n_obs {
                     return Err(Integration(format!(
                         "block_quadrature_marginal_correction: displaced_neg_score len {} != {n_obs}",
@@ -788,20 +739,12 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
         .as_ref()
         .map_or(0.0, |(_, transport, _)| transport.log_mass());
     let value = (max_lw + sum_w.ln()) - fine_norm.value() + log_mass;
-    // Self-normalized importance-weighted gradient E_p[−∂ΔF/∂ρ] and moments.
-    let (rho_gradient, mut moments) = if sum_w > 0.0 {
-        (
-            grad_acc / sum_w,
-            Some(BlockQuadratureMoments {
-                e_t: e_t_acc / sum_w,
-                e_tt: e_tt_acc / sum_w,
-                e_neg_score: e_ngs_acc / sum_w,
-                e_t_neg_score: e_t_ngs_acc / sum_w,
-            }),
-        )
-    } else {
-        (Array1::zeros(k), None)
-    };
+    let mut moments = (sum_w > 0.0).then(|| BlockQuadratureMoments {
+        e_t: e_t_acc / sum_w,
+        e_tt: e_tt_acc / sum_w,
+        e_neg_score: e_ngs_acc / sum_w,
+        e_t_neg_score: e_t_ngs_acc / sum_w,
+    });
     // A truncated axis's ends move with the mode, the curvature and the block
     // direction, and the value moves with them: through `ln Z` and through every
     // transported node `t_k = ψ_k/√λ`,
@@ -873,13 +816,13 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
                 chunk,
                 &inv_sqrt_lambda,
                 |draws, log_weights| {
-                    let values = target.excess_batch(draws);
-                    if values.len() != log_weights.len() {
-                        return Err(batch_length_refusal(values.len(), log_weights.len()));
+                    let evaluated = target.evaluate(draws, NodeParts::Excess);
+                    if evaluated.len() != log_weights.len() {
+                        return Err(batch_length_refusal(evaluated.len(), log_weights.len()));
                     }
-                    for (&excess, &log_weight) in values.iter().zip(log_weights) {
-                        if excess.is_finite() {
-                            coarse_numerator.push(log_weight - excess);
+                    for (node, &log_weight) in evaluated.iter().zip(log_weights) {
+                        if node.excess.is_finite() {
+                            coarse_numerator.push(log_weight - node.excess);
                         }
                         coarse_norm.push(log_weight);
                     }
@@ -903,10 +846,9 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
         .copied()
         .fold(0.0_f64, f64::max);
 
-    if !value.is_finite() || rho_gradient.iter().any(|v| !v.is_finite()) {
+    if !value.is_finite() {
         return Err(Integration(
-            "block_quadrature_marginal_correction: produced a non-finite correction or gradient"
-                .to_string(),
+            "block_quadrature_marginal_correction: produced a non-finite correction".to_string(),
         ));
     }
     if let Some(mo) = moments.as_ref()
@@ -916,7 +858,7 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
             || mo.e_t_neg_score.iter().any(|v| !v.is_finite()))
     {
         return Err(Integration(
-            "block_quadrature_marginal_correction: produced non-finite gradient-channel moments"
+            "block_quadrature_marginal_correction: produced a non-finite moment"
                 .to_string(),
         ));
     }
@@ -924,7 +866,6 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
     drop(working_memory);
     Ok(BlockQuadratureMarginal {
         value,
-        rho_gradient,
         axis_orders: axis_orders.to_vec(),
         axis_quadrature_errors,
         quadrature_error,
@@ -1275,7 +1216,6 @@ impl CompositeCellSums {
 struct CompositeCellMoments {
     max_lw: f64,
     sum_w: f64,
-    rho_gradient: Array1<f64>,
     e_t: f64,
     e_tt: f64,
     e_neg_score: Array1<f64>,
@@ -1283,11 +1223,10 @@ struct CompositeCellMoments {
 }
 
 impl CompositeCellMoments {
-    fn new(k: usize, n_obs: usize) -> Self {
+    fn new(n_obs: usize) -> Self {
         Self {
             max_lw: f64::NEG_INFINITY,
             sum_w: 0.0,
-            rho_gradient: Array1::zeros(k),
             e_t: 0.0,
             e_tt: 0.0,
             e_neg_score: Array1::zeros(n_obs),
@@ -1295,16 +1234,14 @@ impl CompositeCellMoments {
         }
     }
 
-    /// Add one node of log weight `lw` at `t`, with the excess's ρ-gradient and the
-    /// displaced negative score there.
-    fn add(&mut self, lw: f64, t: f64, rho_gradient: &Array1<f64>, neg_score: &Array1<f64>) {
+    /// Add one node of log weight `lw` at `t`, with the displaced negative score there.
+    fn add(&mut self, lw: f64, t: f64, neg_score: &Array1<f64>) {
         if lw > self.max_lw {
             self.absorb_scale((self.max_lw - lw).exp());
             self.max_lw = lw;
         }
         let w = (lw - self.max_lw).exp();
         self.sum_w += w;
-        self.rho_gradient.scaled_add(-w, rho_gradient);
         self.e_t += w * t;
         self.e_tt += w * t * t;
         self.e_neg_score.scaled_add(w, neg_score);
@@ -1313,7 +1250,6 @@ impl CompositeCellMoments {
 
     fn absorb_scale(&mut self, factor: f64) {
         self.sum_w *= factor;
-        self.rho_gradient *= factor;
         self.e_t *= factor;
         self.e_tt *= factor;
         self.e_neg_score *= factor;
@@ -1323,7 +1259,6 @@ impl CompositeCellMoments {
     /// Add `factor` times `other`'s sums, `factor = e^{other.max_lw − self's max}`.
     fn absorb(&mut self, other: &Self, factor: f64) {
         self.sum_w += factor * other.sum_w;
-        self.rho_gradient.scaled_add(factor, &other.rho_gradient);
         self.e_t += factor * other.e_t;
         self.e_tt += factor * other.e_tt;
         self.e_neg_score.scaled_add(factor, &other.e_neg_score);
@@ -1394,13 +1329,14 @@ fn combine_composite_sums(
     })
 }
 
-/// Reserve one chunk of a composite rule's node evaluations beside `fixed_bytes`: the
-/// widest chunk of at most `wanted` nodes the memory governor admits. `Err` carries
-/// the governor's reason when not even one node is admitted.
-fn reserve_composite_chunk(
+/// Reserve one chunk of a rule's node evaluations beside `fixed_bytes`: the widest chunk
+/// of at most `wanted` nodes the memory governor admits, under the name `what`. `Err`
+/// carries the governor's reason when not even one node is admitted.
+pub(super) fn reserve_chunk(
     fixed_bytes: usize,
     node_bytes: usize,
     wanted: usize,
+    what: &str,
 ) -> Result<(gam_runtime::resource::MemoryReservation, usize), String> {
     let governor = gam_runtime::resource::MemoryGovernor::global();
     let mut chunk = wanted.max(1);
@@ -1411,7 +1347,7 @@ fn reserve_composite_chunk(
             .checked_mul(chunk)
             .and_then(|bytes| bytes.checked_add(fixed_bytes))
             .ok_or_else(|| "the chunk's working bytes overflow usize".to_string())?;
-        match governor.try_reserve(requested, "#784 composite Gauss–Kronrod chunk") {
+        match governor.try_reserve(requested, what) {
             Ok(reservation) => return Ok((reservation, chunk)),
             Err(error) if chunk == 1 => return Err(error.to_string()),
             // Another reservation landed between reading the budget and reserving; the
@@ -1421,7 +1357,7 @@ fn reserve_composite_chunk(
     }
 }
 
-/// The Gauss–Hermite rule of a one-axis target that resolves `min(|Δ|, resolution)` with
+/// The Gauss–Hermite rule of a one-axis target that resolves `resolution_target` with
 /// fewer nodes than one cell of the composite rule, or `None` where no order does.
 ///
 /// An order's error is its distance from the two orders below it, or the standard normal's
@@ -1431,7 +1367,7 @@ fn reserve_composite_chunk(
 pub(super) fn hermite_axis_marginal_correction(
     corrector: &dyn LaplaceMarginalCorrector,
     target: &dyn BlockExcessTarget,
-    resolution: f64,
+    resolution_target: f64,
 ) -> Result<Option<BlockQuadratureMarginal>, BlockQuadratureRefusal> {
     let mut unseen = Vec::new();
     for order in 2..=2 * COMPOSITE_GAUSS_NODES {
@@ -1443,7 +1379,7 @@ pub(super) fn hermite_axis_marginal_correction(
         let outermost = rule.iter().fold(0.0_f64, |most, (node, _)| most.max(node.abs()));
         unseen.push((order, 2.0 * gam_math::probability::normal_cdf(-outermost)));
     }
-    let Some(first) = unseen.iter().position(|&(_, mass)| mass < resolution) else {
+    let Some(first) = unseen.iter().position(|&(_, mass)| mass < resolution_target) else {
         return Ok(None);
     };
     let mut below: Vec<f64> = Vec::new();
@@ -1456,7 +1392,7 @@ pub(super) fn hermite_axis_marginal_correction(
         let value = marginal.value;
         if let [.., second, next] = below[..] {
             let error = mass.max(f64::abs(value - next)).max(f64::abs(value - second));
-            if error < value.abs().min(resolution) {
+            if error < resolution_target {
                 marginal.axis_quadrature_errors = vec![error];
                 marginal.quadrature_error = error;
                 return Ok(Some(marginal));
@@ -1468,12 +1404,12 @@ pub(super) fn hermite_axis_marginal_correction(
 }
 
 /// Integrate `Δ = ln E_z[e^{−ΔF(z/√λ)}]` on a one-axis target by an adaptive
-/// composite Gauss–Kronrod rule over `v = 1/(1 + e^{−z})`, and the same gradient
-/// channels as [`block_quadrature_marginal_correction`] (#784).
+/// composite Gauss–Kronrod rule over `v = 1/(1 + e^{−z})`, and the same moments as
+/// [`block_quadrature_marginal_correction`] (#784).
 ///
 /// The partition starts as the whole axis and the cell with the largest error share
 /// above its own rounding band is bisected until the error resolves
-/// `min(|Δ|, next_order_remainder)`. Two stops are refused, typed: a cell whose
+/// `resolution_target`. Two stops are refused, typed: a cell whose
 /// midpoint rounds onto an end, and an unresolved error no cell of which is above its
 /// rounding band. Every node is evaluated once, with its excess, rounding band and
 /// displaced score from one sweep of the rows, and its weight `w_K ψ e^{−ΔF}` streamed
@@ -1482,14 +1418,14 @@ pub(super) fn hermite_axis_marginal_correction(
 /// `t = z/√λ`, the Gauss–Hermite moment contract.
 fn composite_axis_marginal_correction<T: BlockExcessTarget + ?Sized>(
     target: &T,
-    next_order_remainder: f64,
+    resolution_target: f64,
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-    composite_axis_rule(target, CompositePartition::Adapt { next_order_remainder })
+    composite_axis_rule(target, CompositePartition::Adapt { resolution_target })
 }
 
 /// The composite rule on the fixed partition `breakpoints` (interior, increasing, in
 /// `v`): every cell is evaluated once and none is bisected, so the result is the
-/// rule's exact value on those nodes and its gradient channels are that rule's
+/// rule's exact value on those nodes and its moments belong to that rule's
 /// derivative. The Gauss–Kronrod error is measured on the same cells and reported,
 /// never acted on. The refusal's `resolution_target` is `∞`: nothing is resolved.
 fn composite_axis_marginal_correction_on_partition<T: BlockExcessTarget + ?Sized>(
@@ -1502,9 +1438,8 @@ fn composite_axis_marginal_correction_on_partition<T: BlockExcessTarget + ?Sized
 /// How [`composite_axis_rule`] forms its partition.
 #[derive(Clone, Copy)]
 enum CompositePartition<'b> {
-    /// Start from the whole axis and bisect until the error resolves
-    /// `min(|Δ|, next_order_remainder)`, or is rounding below `next_order_remainder`.
-    Adapt { next_order_remainder: f64 },
+    /// Start from the whole axis and bisect until the error resolves `resolution_target`.
+    Adapt { resolution_target: f64 },
     /// Integrate on these interior breakpoints as given.
     Fixed { breakpoints: &'b [AxisBreakpoint] },
 }
@@ -1513,24 +1448,22 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     target: &T,
     partition: CompositePartition<'_>,
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-    let next_order_remainder = match partition {
-        CompositePartition::Adapt { next_order_remainder } => next_order_remainder,
+    let resolution_target = match partition {
+        CompositePartition::Adapt { resolution_target } => resolution_target,
         CompositePartition::Fixed { .. } => f64::INFINITY,
     };
     use BlockQuadratureRefusal::Integration;
     let refuse = |cause: BlockQuadratureRefusal,
                   node_count: usize,
-                  paired_error: f64,
-                  resolution_target: f64| BlockQuadratureOrderRefusal {
+                  paired_error: f64| BlockQuadratureOrderRefusal {
         axis: 0,
         axis_orders: vec![node_count],
         paired_error,
         resolution_target,
         cause,
     };
-    let early = |cause| refuse(cause, 0, f64::INFINITY, next_order_remainder);
+    let early = |cause| refuse(cause, 0, f64::INFINITY);
     let m = target.block_dim();
-    let k = target.rho_dim();
     if m != 1 {
         return Err(early(Integration(format!(
             "composite_axis_marginal_correction integrates one axis, not a {m}-direction block"
@@ -1545,7 +1478,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     }
     let inv_sqrt_lambda = lambda.sqrt().recip();
     let rule = CompositeKronrodRule::new().map_err(early)?;
-    let n_obs = target.base_neg_score().map_err(|e| early(Integration(e)))?.len();
+    let n_obs = target.rows();
     let f64_bytes = std::mem::size_of::<f64>();
     // Per node of a chunk: the target's declared bytes plus its draw entry and index.
     let node_bytes = target
@@ -1565,7 +1498,6 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
         + std::mem::size_of::<CompositeCellMoments>()
         + n_obs
             .checked_mul(2)
-            .and_then(|rows| rows.checked_add(k))
             .and_then(|entries| entries.checked_mul(f64_bytes))
             .ok_or_else(|| {
                 early(BlockQuadratureRefusal::WorkingMemory {
@@ -1592,23 +1524,22 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
      -> Result<Vec<(CompositeCellSums, f64, CompositeCellMoments)>, BlockQuadratureRefusal> {
         let nodes = cells.len() * rule.len();
         let (reservation, chunk) =
-            reserve_composite_chunk(fixed_bytes, node_bytes, nodes)
+            reserve_chunk(fixed_bytes, node_bytes, nodes, "#784 composite Gauss–Kronrod chunk")
                 .map_err(|reason| working_memory(nodes, reason))?;
         chunk_nodes = chunk_nodes.max(chunk);
         reservation_bytes = reservation_bytes.max(reservation.bytes());
         let mut bands = vec![vec![0.0_f64; rule.len()]; cells.len()];
         let mut moments: Vec<CompositeCellMoments> =
-            (0..cells.len()).map(|_| CompositeCellMoments::new(k, n_obs)).collect();
+            (0..cells.len()).map(|_| CompositeCellMoments::new(n_obs)).collect();
         let flat: Vec<(usize, usize)> = (0..cells.len())
             .flat_map(|c| (0..rule.len()).map(move |i| (c, i)))
             .collect();
-        let mut t = Array1::<f64>::zeros(1);
         for block in flat.chunks(chunk) {
             let mut draws = Array2::<f64>::zeros((1, block.len()));
             for (column, &(c, i)) in block.iter().enumerate() {
                 draws[(0, column)] = cells[c].z[i] * inv_sqrt_lambda;
             }
-            let evaluated = target.excess_band_and_displaced_neg_score_batch(&draws);
+            let evaluated = target.evaluate(&draws, NodeParts::ScoreAndBand);
             if evaluated.len() != block.len() {
                 return Err(batch_length_refusal(evaluated.len(), block.len()));
             }
@@ -1618,12 +1549,12 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
                     cells[c].x[i] = f64::NEG_INFINITY;
                     continue;
                 };
-                t[0] = draws[(0, column)];
+                let t = draws[(0, column)];
                 if !(node.rounding_band >= 0.0) {
                     return Err(Integration(format!(
                         "composite_axis_marginal_correction: the target's excess rounding band \
-                         at t = {:e} is {}, not a non-negative bound",
-                        t[0], node.rounding_band
+                         at t = {t:e} is {}, not a non-negative bound",
+                        node.rounding_band
                     )));
                 }
                 if ngs.len() != n_obs {
@@ -1635,7 +1566,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
                 cells[c].x[i] = -node.excess;
                 bands[c][i] = node.rounding_band;
                 let lw = rule.ln_kronrod_weights[i] + cells[c].ln_psi[i] - node.excess;
-                moments[c].add(lw, t[0], &target.excess_rho_gradient(&t), &ngs);
+                moments[c].add(lw, t, &ngs);
             }
         }
         drop(reservation);
@@ -1685,10 +1616,8 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     }
     let sums = loop {
         let node_count = cells.len() * rule.len();
-        let sums = combine_composite_sums(&shares).map_err(|cause| {
-            refuse(cause, node_count, f64::INFINITY, next_order_remainder)
-        })?;
-        let resolution_target = sums.value.abs().min(next_order_remainder);
+        let sums = combine_composite_sums(&shares)
+            .map_err(|cause| refuse(cause, node_count, f64::INFINITY))?;
         if matches!(partition, CompositePartition::Fixed { .. })
             || sums.error == 0.0
             || sums.error < resolution_target
@@ -1702,12 +1631,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
             .filter(|&c| sums.cell_errors[c] > sums.share_band(c, &shares[c], excess_bands[c]))
             .max_by(|&a, &b| sums.cell_errors[a].total_cmp(&sums.cell_errors[b]));
         let Some(worst) = worst else {
-            // No partition says more about this axis. What is left is rounding, and the value
-            // stands if the caller resolves no less: a correction near zero has no error
-            // below itself.
-            if sums.error < next_order_remainder {
-                break sums;
-            }
+            // No partition says more about this axis: what is left is rounding.
             let rounding_floor = (0..cells.len())
                 .map(|c| sums.share_band(c, &shares[c], excess_bands[c]))
                 .sum();
@@ -1718,7 +1642,6 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
                 },
                 node_count,
                 sums.error,
-                resolution_target,
             ));
         };
         let Some(mid) = cells[worst].midpoint() else {
@@ -1731,7 +1654,6 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
                 },
                 node_count,
                 sums.error,
-                resolution_target,
             ));
         };
         let (lower, upper) = (cells[worst].lower, cells[worst].upper);
@@ -1741,9 +1663,9 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
         ]
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|cause| refuse(cause, node_count, sums.error, resolution_target))?;
+        .map_err(|cause| refuse(cause, node_count, sums.error))?;
         let evaluated = evaluate(&mut halves, table_bytes(cells.len() + 1))
-            .map_err(|cause| refuse(cause, node_count, sums.error, resolution_target))?;
+            .map_err(|cause| refuse(cause, node_count, sums.error))?;
         let mut half_shares = Vec::with_capacity(2);
         let mut half_bands = Vec::with_capacity(2);
         let mut half_moments = Vec::with_capacity(2);
@@ -1759,7 +1681,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     };
     let node_count = cells.len() * rule.len();
     let integration =
-        |reason: String| refuse(Integration(reason), node_count, f64::INFINITY, next_order_remainder);
+        |reason: String| refuse(Integration(reason), node_count, f64::INFINITY);
 
     // The value's weights `w_K ψ e^x` were streamed into each cell's moments against
     // the cell's running maximum, exactly as the Gauss–Hermite pass streams them;
@@ -1774,28 +1696,24 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
             "composite_axis_marginal_correction: every node was infeasible".to_string(),
         ));
     }
-    let mut total = CompositeCellMoments::new(k, n_obs);
+    let mut total = CompositeCellMoments::new(n_obs);
     for cell in moments.iter().filter(|cell| cell.sum_w > 0.0) {
         total.absorb(cell, (cell.max_lw - max_lw).exp());
     }
     let sum_w = total.sum_w;
-    let rho_gradient = total.rho_gradient / sum_w;
     let moments = BlockQuadratureMoments {
         e_t: Array1::from_elem(1, total.e_t / sum_w),
         e_tt: Array2::from_elem((1, 1), total.e_tt / sum_w),
         e_neg_score: total.e_neg_score / sum_w,
         e_t_neg_score: (total.e_t_neg_score / sum_w).insert_axis(ndarray::Axis(1)),
     };
-    if rho_gradient.iter().any(|v| !v.is_finite())
-        || !moments.e_t[0].is_finite()
+    if !moments.e_t[0].is_finite()
         || !moments.e_tt[(0, 0)].is_finite()
         || moments.e_neg_score.iter().any(|v| !v.is_finite())
         || moments.e_t_neg_score.iter().any(|v| !v.is_finite())
     {
         return Err(integration(
-            "composite_axis_marginal_correction: produced a non-finite gradient or gradient-channel \
-             moment"
-                .to_string(),
+            "composite_axis_marginal_correction: produced a non-finite moment".to_string(),
         ));
     }
     let breakpoints = cells.iter().skip(1).map(|cell| cell.lower).collect();
@@ -1818,7 +1736,6 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     Ok(CompositeAxisMarginal {
         marginal: BlockQuadratureMarginal {
             value: sums.value,
-            rho_gradient,
             axis_orders: vec![node_count],
             axis_quadrature_errors: vec![sums.error],
             quadrature_error: sums.error,
@@ -1840,16 +1757,17 @@ mod tests {
         composite_axis_marginal_correction_on_partition as cells_on, *,
     };
     use gam_linalg::matrix::SparseDesignMatrix;
+    use gam_linalg::roundoff::accumulation_band;
     use gam_math::quadrature::standard_normal_gauss_hermite_order_is_representable as representable;
-    use gam_problem::laplace_sampler_contract::{
-        BlockAxisCut, BlockAxisTruncation, select_block_quadrature_orders,
+    use crate::estimate::reml::block_quadrature_contract::{
+        BlockAxisCut, BlockAxisTruncation, BlockNodeEvaluation, select_block_quadrature_orders,
     };
-    use ndarray::array;
+    use ndarray::{ArrayView1, array};
     use std::sync::Mutex;
 
-    /// A block whose excess is a sum over its axes, `ΔF(t) = Σ_k f(t_k)`, each term with a strength
-    /// of its own: `∂ΔF/∂ρ_k = f(t_k)`. Row `i` scores `rows[i]·Σ_k t_k`. The excess is known as well as
-    /// one formed by cancelling terms of size `cancelled`.
+    /// A block whose excess is a sum over its axes, `ΔF(t) = Σ_k f(t_k)`. Row `i` scores
+    /// `rows[i]·Σ_k t_k`, and one more row the excess itself ([`mean_excess`]). The excess is known
+    /// as well as one formed by cancelling terms of size `cancelled`.
     struct Separable<F> {
         lambdas: Array1<f64>,
         cancelled: f64,
@@ -1881,33 +1799,34 @@ mod tests {
         fn block_dim(&self) -> usize {
             self.lambdas.len()
         }
-        fn rho_dim(&self) -> usize {
-            self.lambdas.len()
+        fn rows(&self) -> usize {
+            self.rows.len() + 1
         }
         fn block_curvatures(&self) -> &Array1<f64> {
             &self.lambdas
         }
-        fn excess(&self, t: &Array1<f64>) -> f64 {
+        fn evaluate(&self, nodes: &Array2<f64>, _: NodeParts) -> Vec<BlockNodeEvaluation> {
             let inside = |t: f64| self.cut.is_none_or(|cut| cut.lower < t && t < cut.upper);
-            t.iter().map(|&t| if inside(t) { (self.f)(t) } else { f64::INFINITY }).sum()
-        }
-        fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-            // A term takes at most five rounded operations, and the sum one for each other term.
-            let terms: f64 = t.iter().map(|&t| (self.f)(t).abs()).sum();
-            gam_linalg::roundoff::accumulation_band(t.len() + 4, self.cancelled + terms)
-        }
-        fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
-            t.mapv(|t| (self.f)(t))
-        }
-        fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-            Ok(self.rows.iter().map(|row| row * t.sum()).collect())
-        }
-        fn base_neg_score(&self) -> Result<Array1<f64>, String> {
-            Ok(Array1::zeros(self.rows.len()))
+            let node = |t: ArrayView1<'_, f64>| {
+                let excess: f64 = t.iter().map(|&t| (self.f)(t)).sum();
+                if !excess.is_finite() || !t.iter().all(|&t| inside(t)) {
+                    return BlockNodeEvaluation::INFEASIBLE;
+                }
+                // A term takes at most five rounded operations, the sum one for each other.
+                let terms: f64 = t.iter().map(|&t| (self.f)(t).abs()).sum();
+                let growth = t.len() + 4;
+                let score = self.rows.iter().map(|row| row * t.sum()).chain([excess]);
+                BlockNodeEvaluation {
+                    excess,
+                    rounding_band: accumulation_band(growth, self.cancelled + terms),
+                    displaced_neg_score: Some(score.collect()),
+                }
+            };
+            nodes.columns().into_iter().map(node).collect()
         }
         fn node_working_bytes(&self) -> Option<usize> {
-            let floats = self.rows.len() + self.lambdas.len();
-            Some(size_of::<(f64, Option<Array1<f64>>)>() + floats * size_of::<f64>())
+            let floats = self.rows() + self.lambdas.len();
+            Some(size_of::<BlockNodeEvaluation>() + floats * size_of::<f64>())
         }
         fn axis_truncation(&self) -> Option<Box<dyn BlockAxisTruncation + '_>> {
             self.cut.map(|cut| Box::new(cut) as Box<dyn BlockAxisTruncation>)
@@ -1924,9 +1843,14 @@ mod tests {
             self.upper.is_finite().then_some(end)
         }
         fn excess_slope(&self, t: f64, displaced_neg_score: &Array1<f64>) -> f64 {
-            assert_eq!(displaced_neg_score.len(), 2);
+            assert_eq!(displaced_neg_score.len(), 3);
             (self.slope)(t)
         }
+    }
+
+    /// `E_p[ΔF]`, which the last row of a [`Separable`] block scores.
+    fn mean_excess(out: &BlockQuadratureMarginal) -> f64 {
+        *out.moments.as_ref().expect("moments").e_neg_score.last().expect("a row")
     }
 
     const START: f64 = -0.6;
@@ -2005,7 +1929,7 @@ mod tests {
         let whole_axis = cells(&gaussian, 1e-9).expect("one cell");
         assert!(whole_axis.breakpoints.is_empty());
         for out in [&product, &whole_axis.marginal] {
-            assert_eq!((out.value, out.quadrature_error, out.rho_gradient[0]), (0.0, 0.0, 0.0));
+            assert_eq!((out.value, out.quadrature_error, mean_excess(out)), (0.0, 0.0, 0.0));
         }
     }
 
@@ -2056,7 +1980,6 @@ mod tests {
     fn bits(out: &BlockQuadratureMarginal) -> Vec<u64> {
         let moments = out.moments.as_ref().expect("moments");
         std::iter::once(&out.value)
-            .chain(&out.rho_gradient)
             .chain(&moments.e_t)
             .chain(&moments.e_tt)
             .chain(&moments.e_neg_score)
@@ -2074,13 +1997,18 @@ mod tests {
         let target = Separable { rows: vec![0.3, -0.7], ..block(&lambdas, quartic) };
         let whole = product_rule(&target, &orders).expect("the rule");
         assert_eq!(whole.node_count, 24);
-        let mut sum = 0.0;
+        let (mut sum, mut mean) = (0.0, 0.0);
+        let second = |out: &BlockQuadratureMarginal, axis: usize| {
+            out.moments.as_ref().expect("moments").e_tt[(axis, axis)]
+        };
         for axis in 0..3 {
             let alone = product_rule(&block(&lambdas[axis..=axis], quartic), &orders[axis..=axis])
                 .expect("one axis");
             sum += alone.value;
-            assert!((whole.rho_gradient[axis] - alone.rho_gradient[0]).abs() < 1e-13);
+            mean += mean_excess(&alone);
+            assert!((second(&whole, axis) - second(&alone, 0)).abs() < 1e-13);
         }
+        assert!((mean_excess(&whole) - mean).abs() < 1e-13);
         assert!((whole.value - sum).abs() < 1e-13, "{} against {sum}", whole.value);
 
         for chunk in [1, 5, 24] {
@@ -2134,7 +2062,6 @@ mod tests {
             let error = *self.script.get(orders[0] - 4).unwrap_or(last);
             Ok(BlockQuadratureMarginal {
                 value: 1.0,
-                rho_gradient: Array1::zeros(target.rho_dim()),
                 axis_orders: orders.to_vec(),
                 axis_quadrature_errors: vec![error],
                 quadrature_error: error,
@@ -2187,8 +2114,7 @@ mod tests {
             for (step, at) in orders.iter().enumerate() {
                 assert_eq!(at.iter().sum::<usize>(), 4 * lambdas.len() + step, "{orders:?}");
                 let out = product_rule(&target, at).expect("the rule");
-                let resolution = out.value.abs().min(remainder);
-                let resolved = out.axis_quadrature_errors.iter().all(|&error| error < resolution);
+                let resolved = out.axis_quadrature_errors.iter().all(|&error| error < remainder);
                 assert_eq!(resolved, step + 1 == orders.len(), "{at:?} of {orders:?}");
             }
         }
@@ -2272,7 +2198,7 @@ mod tests {
 
     // ── Cells ────────────────────────────────────────────────────────────────
 
-    /// On a smooth axis cells and polynomials are one integral, with one gradient and one second
+    /// On a smooth axis cells and polynomials are one integral, with one mean excess and one second
     /// moment. A cell may end at `v = 1.6e-27`, whose complement is one in doubles.
     #[test]
     fn cells_agree_with_polynomials_on_a_smooth_axis() {
@@ -2287,11 +2213,24 @@ mod tests {
         for out in [&adapted.marginal, &split] {
             let error = out.quadrature_error + truth.quadrature_error;
             assert!((out.value - truth.value).abs() <= error, "{} ± {error:e}", out.value);
-            assert!((out.rho_gradient[0] - truth.rho_gradient[0]).abs() < 1e-9);
+            assert!((mean_excess(out) - mean_excess(&truth)).abs() < 1e-9);
             let second = |out: &BlockQuadratureMarginal| {
                 out.moments.as_ref().expect("moments").e_tt[(0, 0)]
             };
             assert!((second(out) - second(&truth)).abs() < 1e-9);
+        }
+    }
+
+    /// An axis takes the first order that sees far enough for what is asked, however far below that
+    /// its correction is.
+    #[test]
+    fn a_correction_below_the_target_takes_no_extra_nodes() {
+        for strength in [1e-6, 1e-12, 1e-18] {
+            let target = block(&[1.0], |t: f64| strength * t.powi(4));
+            let rule = hermite_axis_marginal_correction(&BlockQuadrature, &target, 1e-4)
+                .expect("the rules are evaluated")
+                .expect("an order resolves it");
+            assert_eq!(rule.axis_orders, [8], "{strength:e}");
         }
     }
 
@@ -2326,20 +2265,20 @@ mod tests {
         assert!(floor > refusal.resolution_target && floor.is_finite(), "floor {floor:e}");
         assert!(refusal.paired_error < 1e-12, "error {:e}", refusal.paired_error);
 
-        // An excess below the rounding of the terms it cancels: its mean is zero, so the error is
-        // above the value, and no partition lowers it. Both are far below what is asked for.
-        for size in [1e-16, 1e-20, 1e-30] {
+        // A correction far below what is asked for takes one cell, also where it is below the
+        // rounding of the terms its excess cancels and no partition resolves its own size.
+        for size in [1e-12, 1e-16, 1e-30] {
             let faint = Separable { cancelled: 1.0, ..block(&[1.0], |t: f64| size * (t * t - 1.0)) };
             let out = cells(&faint, 1e-9).unwrap_or_else(|refusal| panic!("{size:e}: {refusal}"));
-            let (value, error) = (out.marginal.value, out.marginal.quadrature_error);
-            assert!(value.abs() < error && error < size, "{size:e}: {value:e} ± {error:e}");
+            assert!(out.breakpoints.is_empty(), "{size:e}: {} nodes", out.nodes.len());
+            assert!(out.marginal.value.abs() < 1e-9 && out.marginal.quadrature_error < 1e-9);
         }
     }
 
     /// The partition of an admission is latched, so the criterion is one rule and a smooth function
     /// of the smoothing parameters. Cells adapted at every evaluation gave it another rule each time
     /// (#3195). On the latched partition the rule is the adapted one to the last bit, and a moving
-    /// wall moves the value by the rule's own gradient channel: `∂ΔF/∂z₀ = −b ΔF`. The wall on the
+    /// wall moves the value by the rule's own moment, since `∂ΔF/∂z₀ = −b ΔF`. The wall on the
     /// other side needs the partition reversed, so the solver orients an axis before it latches.
     #[test]
     fn a_latched_partition_is_one_smooth_rule_3195() {
@@ -2358,7 +2297,7 @@ mod tests {
 
         let h = 1e-5;
         let difference = (latched(0.23 + h).value - latched(0.23 - h).value) / (2.0 * h);
-        let slope = -b * same.rho_gradient[0];
+        let slope = b * mean_excess(&same);
         assert!((difference - slope).abs() <= 1e-6 * slope.abs(), "{difference} against {slope}");
 
         let mut backwards = adapted.breakpoints.clone();

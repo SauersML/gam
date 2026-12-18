@@ -126,6 +126,9 @@ pub use thin_plate_basis::*;
 pub use types::*;
 
 #[cfg(test)]
+mod ispline_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

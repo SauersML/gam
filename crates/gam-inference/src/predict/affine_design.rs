@@ -7,7 +7,8 @@
 //! or covariance frames from matrix dimensions.
 
 use gam_linalg::matrix::DesignMatrix;
-use gam_models::inference::model::{FittedModel, PredictModelClass};
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
+use gam_models::inference::model::FittedModel;
 use gam_models::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam_problem::BlockRole;
 use ndarray::{Array1, Array2};
@@ -111,21 +112,21 @@ fn checked_affine_design(
     coefficients: Array1<f64>,
     coefficient_frame: AffineCoefficientFrame,
     covariances: AffineCovariances,
-) -> Result<AffineDesign, String> {
+) -> Result<AffineDesign, FitFailure> {
     if offset.len() != matrix.nrows() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "affine design row mismatch: offset has {} rows but matrix has {}",
             offset.len(),
             matrix.nrows()
-        ));
+        )));
     }
     if coefficients.len() != matrix.ncols() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "affine design coefficient mismatch in '{}' frame: matrix has {} columns but coefficient frame has {} entries",
             coefficient_frame.name(),
             matrix.ncols(),
             coefficients.len()
-        ));
+        )));
     }
     if let Some((row, value)) = offset
         .iter()
@@ -133,9 +134,9 @@ fn checked_affine_design(
         .enumerate()
         .find(|(_, value)| !value.is_finite())
     {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "affine design offset is non-finite at row {row}: {value}"
-        ));
+        )));
     }
     if let Some((column, value)) = coefficients
         .iter()
@@ -143,10 +144,10 @@ fn checked_affine_design(
         .enumerate()
         .find(|(_, value)| !value.is_finite())
     {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "affine design '{}' coefficient is non-finite at column {column}: {value}",
             coefficient_frame.name()
-        ));
+        )));
     }
     for (name, covariance) in [
         ("conditional", covariances.conditional.as_ref()),
@@ -160,23 +161,23 @@ fn checked_affine_design(
             continue;
         };
         if covariance.dim() != (coefficients.len(), coefficients.len()) {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "affine design {name} covariance in '{}' frame is {}x{}, expected {}x{}",
                 coefficient_frame.name(),
                 covariance.nrows(),
                 covariance.ncols(),
                 coefficients.len(),
                 coefficients.len(),
-            ));
+            )));
         }
         if let Some(((row, column), value)) = covariance
             .indexed_iter()
             .find(|(_, value)| !value.is_finite())
         {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "affine design {name} covariance in '{}' frame is non-finite at ({row}, {column}): {value}",
                 coefficient_frame.name(),
-            ));
+            )));
         }
     }
     Ok(AffineDesign {
@@ -189,26 +190,6 @@ fn checked_affine_design(
     })
 }
 
-/// Why a saved model has no affine coefficient-frame design at all, or `None`
-/// when [`fitted_standard_affine_design`] can serve it.
-///
-/// This is a property of the fitted model alone, not of any prediction rows, so
-/// a frontend that must materialise those rows before it can call
-/// [`fitted_standard_affine_design`] can decline first — with these words, not
-/// its own. The decision and its wording live here so the Rust API, the CLI,
-/// and the Python surface cannot drift apart on which models are refusable or
-/// why (SPEC: one source of truth, behaviour parity).
-pub fn affine_design_unavailable_reason(model: &FittedModel) -> Result<Option<String>, String> {
-    if model.predict_model_class() != PredictModelClass::Standard {
-        return Ok(Some(format!(
-            "design_matrix supports standard GAM models; got '{}'. For other classes use \
-             Model.predict, whose saved predictor can contain multiple coupled parameter surfaces.",
-            model.predict_model_class().name()
-        )));
-    }
-    Ok(None)
-}
-
 /// Build the exact fitted affine predictor for a standard saved model.
 ///
 /// Ordinary standard GAMs return their model offset, full design, and full
@@ -217,56 +198,52 @@ pub fn affine_design_unavailable_reason(model: &FittedModel) -> Result<Option<St
 /// frame, for the warp basis `H` at the fitted index `u`. Keeping the mean block in the
 /// matrix is essential: it lets the returned same-frame covariances represent
 /// mean variance and mean--wiggle cross-covariance exactly.
-pub fn fitted_standard_affine_design(
+pub(crate) fn fitted_standard_affine_design(
     model: &FittedModel,
     input: &PredictInput,
-) -> Result<AffineDesign, String> {
-    if let Some(reason) = affine_design_unavailable_reason(model)? {
-        return Err(reason);
-    }
-    let fit =
-        fit_result_from_saved_model_for_prediction(model).map_err(|error| error.to_string())?;
-    let link_wiggle = model
-        .saved_link_wiggle()
-        .map_err(|error| error.to_string())?;
+) -> Result<AffineDesign, WorkflowError> {
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    let link_wiggle = model.saved_link_wiggle()?;
 
     match link_wiggle {
         None => {
             if fit.blocks.len() != 1 || fit.blocks[0].role != BlockRole::Mean {
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "ordinary standard affine design requires exactly one Mean coefficient block; got roles {:?}",
                     fit.blocks
                         .iter()
                         .map(|block| block.role)
                         .collect::<Vec<_>>()
-                ));
+                ))
+                .into());
             }
-            checked_affine_design(
+            Ok(checked_affine_design(
                 input.offset.clone(),
                 input.design.clone(),
                 fit.beta.clone(),
                 AffineCoefficientFrame::Full,
                 fitted_covariances(&fit),
-            )
+            )?)
         }
         Some(runtime) => {
             if fit.blocks.len() != 2
                 || fit.blocks[0].role != BlockRole::Mean
                 || fit.blocks[1].role != BlockRole::LinkWiggle
             {
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "link-wiggle affine design requires fitted blocks in [Mean, LinkWiggle] order; got roles {:?}",
                     fit.blocks
                         .iter()
                         .map(|block| block.role)
                         .collect::<Vec<_>>()
-                ));
+                ))
+                .into());
             }
             if runtime.beta.is_empty() {
-                return Err(
-                    "link-wiggle affine design has an empty saved prediction coefficient frame"
-                        .to_string(),
-                );
+                return Err(FitFailure::input(
+                    "link-wiggle affine design has an empty saved prediction coefficient frame",
+                )
+                .into());
             }
             let wiggle_beta = &fit.blocks[1].beta;
             if runtime.beta.len() != wiggle_beta.len()
@@ -276,16 +253,18 @@ pub fn fitted_standard_affine_design(
                     .zip(wiggle_beta.iter())
                     .any(|(saved, fitted)| saved.to_bits() != fitted.to_bits())
             {
-                return Err(
-                    "link-wiggle affine design requires saved prediction coefficients to equal the fitted LinkWiggle block"
-                        .to_string(),
-                );
+                return Err(FitFailure::input(
+                    "link-wiggle affine design requires saved prediction coefficients to equal \
+                     the fitted LinkWiggle block",
+                )
+                .into());
             }
             let index = input.design.dot(&fit.blocks[0].beta) + &input.offset;
-            let (warp, slope) = warp_at(&runtime, &index).map_err(|error| error.to_string())?;
+            let (warp, slope) = warp_at(&runtime, &index)?;
+            let joint = vec![input.design.clone(), DesignMatrix::from(warp)];
             let affine = checked_affine_design(
                 input.offset.clone(),
-                DesignMatrix::hstack(vec![input.design.clone(), DesignMatrix::from(warp)])?,
+                DesignMatrix::hstack(joint).map_err(FitFailure::input)?,
                 fit.beta.clone(),
                 AffineCoefficientFrame::LinkWiggleJoint,
                 fitted_covariances(&fit),
@@ -310,7 +289,8 @@ mod tests {
             AffineCoefficientFrame::LinkWiggleJoint,
             AffineCovariances::default(),
         )
-        .expect_err("mismatched coefficient frame must fail");
+        .expect_err("mismatched coefficient frame must fail")
+        .to_string();
         assert!(error.contains("matrix has 2 columns"));
         assert!(error.contains("link_wiggle_joint"));
     }
@@ -329,7 +309,8 @@ mod tests {
                 frequentist: None,
             },
         )
-        .expect_err("cross-frame covariance must fail");
+        .expect_err("cross-frame covariance must fail")
+        .to_string();
         assert!(error.contains("conditional covariance"));
         assert!(error.contains("1x1, expected 2x2"));
     }

@@ -155,13 +155,10 @@ pub use alo_replay::{
 };
 
 #[cfg(test)]
-mod design_motion_tests;
+mod derivative_tests;
 
 #[cfg(test)]
 mod test_support;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod tests_dispersion_tower;

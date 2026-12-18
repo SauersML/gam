@@ -2,50 +2,7 @@
 //! once. The parent module prepares the start; every solve runs here.
 
 use super::*;
-use crate::face_model::FaceModel;
-
-/// How far rounding can move each coordinate of `∇F = S_λβ − ∇ℓ − ∇Φ` (#2812): `data`, the band
-/// of `∇ℓ`, with those of the penalty products and of the Jeffreys score (#3345).
-///
-/// A sum of `k` terms rounds by `γ_k` times the sum of their magnitudes, which cancellation does
-/// not reduce. The coefficients enter: a band from `‖S‖` alone certified a residual of 0.15.
-fn stationarity_bands(
-    mut data: Array1<f64>,
-    s_lambdas: &[Array2<f64>],
-    beta: &Array1<f64>,
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    jeffreys_score_band: Option<&Array1<f64>>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let growth = gam_linalg::roundoff::accumulation_growth;
-    let size = beta.mapv(f64::abs);
-    let mut start = 0;
-    for s_lambda in s_lambdas {
-        let end = start + s_lambda.nrows();
-        let magnitude = s_lambda.mapv(f64::abs).dot(&size.slice(s![start..end]));
-        data.slice_mut(s![start..end]).scaled_add(growth(end - start + 1), &magnitude);
-        start = end;
-    }
-    if let Some(bundle) = joint_bundle {
-        let depth = beta.len() + bundle.specs().len() + 2;
-        for (spec, lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
-            data.scaled_add(growth(depth) * lambda, &spec.matrix.mapv(f64::abs).dot(&size));
-        }
-        if let Some(held) = bundle.held() {
-            let direction = held.direction.mapv(f64::abs);
-            let along = direction.dot(&beta.mapv(f64::abs)) + held.place.abs();
-            data.scaled_add(growth(depth + 2) * held.strength * along, &direction);
-        }
-    }
-    if let Some(score_band) = jeffreys_score_band {
-        data += score_band;
-    }
-    if data.iter().any(|band| !band.is_finite()) {
-        return Err(CustomFamilyError::trial_point(
-            "joint Newton: the rounding bands of the gradient are not finite".to_string(),
-        ));
-    }
-    Ok(data)
-}
+use crate::face_model::{Expansion, FaceModel, PenaltyRows};
 
 /// The band of `∇ℓ` from the sum over its rows, where the workspace measures their magnitudes
 /// (#2976). Near a mode the gradient is small while its rows are not, so a band read off the
@@ -86,43 +43,8 @@ fn predictor_rounding_bands(hessian: &Array2<f64>, beta: &Array1<f64>) -> Array1
 
 #[cfg(test)]
 mod rounding_tests {
-    use super::{inf_norm, predictor_rounding_bands, stationarity_bands};
-    use gam_problem::{JointPenaltyBundle, JointPenaltySpec};
-    use ndarray::{Array1, Array2, array};
-    use std::sync::Arc;
-
-    #[test]
-    fn joint_penalty_cancellation_retains_its_arithmetic_budget() {
-        let matrix = array![[1.0, -1.0], [-1.0, 1.0]];
-        let beta = array![1.0, 1.0];
-        let log_lambda = 1e12_f64.ln();
-        let bundle = JointPenaltyBundle::new(
-            Arc::new(vec![JointPenaltySpec {
-                label: None,
-                matrix: matrix.clone(),
-                initial_log_lambda: log_lambda,
-                nullspace_dim: 1,
-                group: None,
-            }]),
-            vec![log_lambda],
-            2,
-        ).expect("rank-one difference penalty is valid");
-        let band = |s_lambda: Array2<f64>, beta: &Array1<f64>, bundle: Option<&JointPenaltyBundle>| {
-            let bands = stationarity_bands(Array1::zeros(2), &[s_lambda], beta, bundle, None)
-                .expect("finite bands");
-            inf_norm(&bands)
-        };
-        // S beta vanishes, but the dense product subtracts two large terms.
-        let local = band(matrix * log_lambda.exp(), &beta, None);
-        let joint = band(Array2::zeros((2, 2)), &beta, Some(&bundle));
-        assert!(local > 0.0);
-        assert!(joint >= local, "full-width representation lost the local rounding budget");
-        assert_eq!(
-            band(Array2::zeros((2, 2)), &array![0.0, 0.0], Some(&bundle)),
-            0.0,
-            "matrix norm alone must not certify a nonstationary mode",
-        );
-    }
+    use super::predictor_rounding_bands;
+    use ndarray::{Array2, array};
 
     /// Two predictors of one row are coupled, and their weights lie twelve decades apart.
     #[test]
@@ -461,6 +383,7 @@ mod descending_ray_reading_4592_tests {
                     objective: between(718.6, end),
                     convex: true,
                     cut,
+                    radius: 1.0,
                 };
                 window.stalls(now, &targets, 1200 - 8 - cycle, 1e-10)
             })
@@ -468,6 +391,30 @@ mod descending_ray_reading_4592_tests {
         assert!(refused(550.2, true).is_none());
         assert!(refused(550.2, false).is_some());
         assert!(refused(718.43, true).is_some());
+    }
+
+    /// A start whose objective of 6e15 is all penalty: every step was cut, and the radius doubled
+    /// from 1 to 65536 in a window. The fall of the window reaches the mode only if it is
+    /// extended with the radius, and a radius that stands still does not reach it.
+    #[test]
+    fn a_growing_radius_is_progress() {
+        let refused = |grows: bool| {
+            let mut window = Window::default();
+            (0..=RATE_WINDOW).find_map(|cycle| {
+                let doubled = 2.0_f64.powi(cycle as i32);
+                let objective = 6.026e15 - 9.05e7 * (doubled - 1.0);
+                let now = Reading {
+                    measures: [1.059e16, objective, 1.08e4],
+                    objective,
+                    convex: true,
+                    cut: true,
+                    radius: if grows { doubled } else { 1.0 },
+                };
+                window.stalls(now, &[1.06e5, 2.24e3, 1.71e2], 1200 - cycle, 1.7e2)
+            })
+        };
+        assert!(refused(true).is_none());
+        assert!(refused(false).is_some());
     }
 
     /// Newton in one coefficient from `start`, on the value, gradient and curvature that `at` gives.
@@ -628,6 +575,8 @@ struct Reading {
     convex: bool,
     /// Whether the trust radius cut the step that led here.
     cut: bool,
+    /// The trust radius for the next step.
+    radius: f64,
 }
 
 /// The readings of the last cycles.
@@ -642,7 +591,8 @@ impl Window {
     /// basin. Elsewhere the falling `F` is the progress (gam#4592). Over a window with an
     /// indefinite model in it any fall counts, because the solve may have left one basin for
     /// another. Where the trust radius cut a step, the fall has to reach the decrease that the
-    /// decrements still predict in the cycles left.
+    /// decrements still predict in the cycles left. A step that is cut falls in proportion to the
+    /// radius, so the next window falls by as many times more as the radius grew over this one.
     fn stalls(
         &mut self,
         now: Reading,
@@ -659,7 +609,8 @@ impl Window {
         let indefinite = self.0.iter().any(|reading| !reading.convex);
         let cut = self.0.iter().skip(1).any(|reading| reading.cut);
         let predicted = now.measures[1] + now.measures[2];
-        let arrives = fall * remaining_cycles as f64 >= predicted * RATE_WINDOW as f64;
+        let growth = (now.radius / oldest.radius).max(1.0);
+        let arrives = fall * growth * remaining_cycles as f64 >= predicted * RATE_WINDOW as f64;
         if fall > resolution && (indefinite || cut && arrives) {
             return None;
         }
@@ -890,18 +841,28 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         information.term(self.family, &at.states, self.specs, at.workspace.as_ref())
     }
 
-    /// `−∇F` at a trial, which keeps the Jeffreys term for the next cycle.
-    fn downhill(&self, trial: &mut Iterate) -> Result<Array1<f64>, CustomFamilyError> {
+    /// The penalty as it acts at `beta`. The curvature of a volume beside the penalties moves with
+    /// the coefficients.
+    fn penalty_at(&self, beta: &Array1<f64>) -> PenaltyRows {
+        let joint = self.options.joint_penalties.as_deref().map(|bundle| bundle.at(beta.view()));
+        let held = joint.as_deref().and_then(|bundle| bundle.held());
+        self.roots.rows(&self.ranges, self.total_p, held)
+    }
+
+    /// How fast `F` falls along `delta` at a trial, which keeps the Jeffreys term for the next
+    /// cycle.
+    fn fall_rate(
+        &self,
+        trial: &mut Iterate,
+        delta: &Array1<f64>,
+    ) -> Result<f64, CustomFamilyError> {
         let beta = flatten_state_betas(&trial.states, self.specs);
-        let joint = self.options.joint_penalties.as_deref();
-        let penalty =
-            joint_penalty_gradient(&self.ranges, self.roots.s_lambdas(), &beta, joint);
-        let mut downhill = &trial.gradient - &penalty;
         trial.jeffreys = self.jeffreys_term(trial)?;
-        if let Some(jeffreys) = trial.jeffreys.as_ref() {
-            downhill += &jeffreys.term.gradient;
-        }
-        Ok(downhill)
+        let prior =
+            trial.jeffreys.as_ref().map_or(0.0, |jeffreys| jeffreys.term.gradient.dot(delta));
+        let penalty = self.penalty_at(&beta);
+        let rise = penalty.pull(&beta).dot(&penalty.root.dot(delta));
+        Ok(trial.gradient.dot(delta) + prior - rise)
     }
 
     /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
@@ -1011,7 +972,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         type Verdict = Result<Result<Iterate, Refusal>, CustomFamilyError>;
         let mut judge = |mut trial: Iterate| -> Verdict {
             let accepted = if by_slopes {
-                let actual = model.fall_by_slopes(delta, &self.downhill(&mut trial)?);
+                let actual = model.fall_by_slopes(delta, self.fall_rate(&mut trial, delta)?);
                 search.accepts(actual, predicted, length, readable)
             } else {
                 search.accepts_values(&at.objective, &trial.objective, predicted, length)
@@ -1046,12 +1007,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         }
     }
 
-    /// What the solve returns at its last iterate, where `∇F` is `gradient`. A certified mode
-    /// comes with the residual target it met.
+    /// What the solve returns at its last iterate, where `∇F` is `gradient`, and `residual`
+    /// without the multipliers of its constraints. A certified mode comes with the residual target
+    /// it met.
     fn result(
         self,
         at: Iterate,
         gradient: Array1<f64>,
+        residual: Array1<f64>,
         certified: Option<(f64, CertifiedCurvature, Option<JeffreysTerm>)>,
         terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
         cycles: usize,
@@ -1074,20 +1037,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             jeffreys = term;
             let active_rows = active_constraints.as_ref().map_or(0, |face| face.a.nrows());
             kkt_residual = Some(
-                exact_newton_joint_kkt_residual_for_ift(
-                    gradient.clone(),
-                    &at.states,
-                    &block_constraints,
-                )?
-                .with_metadata(residual_tol, self.total_p.saturating_sub(active_rows)),
+                ProjectedKktResidual::from_active_projected(residual)
+                    .with_metadata(residual_tol, self.total_p.saturating_sub(active_rows)),
             );
         } else {
-            let projected =
-                projected_stationarity(gradient.clone(), &at.states, &block_constraints);
             terminal_carrying_block = self
                 .ranges
                 .iter()
-                .map(|&(start, end)| inf_norm(&projected.slice(s![start..end]).to_owned()))
+                .map(|&(start, end)| inf_norm(&residual.slice(s![start..end]).to_owned()))
                 .zip(self.specs)
                 .max_by(|(left, _), (right, _)| left.total_cmp(right))
                 .map(|(_, spec)| spec.name.clone());
@@ -1233,8 +1190,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut terminal: Option<gam_problem::InnerConvergenceTerminalState> = None;
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
-    // `−∇F` at the iterate.
-    let mut rhs = at.gradient.clone();
+    // `−∇F` at the iterate, and without the multipliers of its constraints.
+    let mut downhill = at.gradient.clone();
+    let mut along_the_face = downhill.clone();
     let mut certified = None;
     let mut cycles = 0usize;
 
@@ -1243,13 +1201,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // ---- the model at this iterate
         let objective = at.objective.value;
         let beta = flatten_state_betas(&at.states, specs);
-        // The curvature of a volume beside the penalties moves with the iterate.
-        let joint_here = joint_bundle.map(|bundle| bundle.at(beta.view()));
-        let joint_here = joint_here.as_deref();
+        let penalty = problem.penalty_at(&beta);
         let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
         let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
-        let penalty_score = joint_penalty_gradient(ranges, s_lambdas, &beta, joint_here);
-        rhs = &at.gradient - &penalty_score;
         let likelihood = match at.hessian.take() {
             Some(hessian) => hessian,
             None => problem.hessian(&at)?,
@@ -1262,23 +1216,51 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             Some(term) => Some(term),
             None => problem.jeffreys_term(&at)?,
         };
-        if let Some(jeffreys) = jeffreys.as_ref() {
-            rhs += &jeffreys.term.gradient;
-        }
-        let residual = inf_norm(&projected_stationarity(-&rhs, &at.states, &block_constraints));
         let gradient_inf = inf_norm(&at.gradient);
-        let stationarity_scale = gradient_inf.max(inf_norm(&penalty_score));
-        let assembled_band = Array1::from_elem(
-            total_p,
-            gam_linalg::roundoff::accumulation_growth(total_n.max(1)) * gradient_inf,
-        );
-        let rounding_band = if gradient_inf.is_finite() {
-            let band = assembled_band.clone();
-            inf_norm(&stationarity_bands(band, s_lambdas, &beta, joint_here, None)?)
-        } else {
-            0.0
+        let row_bands = match row_sum_bands(at.workspace.as_ref(), total_p)? {
+            Some(bands) => bands,
+            None => {
+                let growth = gam_linalg::roundoff::accumulation_growth(total_n.max(1));
+                Array1::from_elem(total_p, growth * gradient_inf)
+            }
         };
-        let residual_tol = (inner_tol * (1.0 + stationarity_scale)).max(rounding_band);
+        let mut slope = at.gradient.clone();
+        let mut slope_band = row_bands + predictor_rounding_bands(&likelihood, &beta);
+        let mut curvature = likelihood.clone();
+        let mut scale = likelihood.diag().mapv(f64::abs);
+        if let Some(jeffreys) = jeffreys.as_ref() {
+            slope += &jeffreys.term.gradient;
+            slope_band += &jeffreys.term.score_rounding_band;
+            for part in [&jeffreys.term.curvature, &jeffreys.completion] {
+                curvature += part;
+                scale += &part.diag().mapv(f64::abs);
+            }
+        }
+        let expansion = Expansion {
+            curvature: &curvature,
+            slope: &slope,
+            slope_band: &slope_band,
+            scale: scale.view(),
+            penalty: &penalty,
+        };
+        let model = if slope.iter().all(|value| value.is_finite()) {
+            Some(FaceModel::new(expansion, &beta, constraints.as_ref())?)
+        } else {
+            None
+        };
+        // What of the gradient its rounding does not explain. The decrements below are judged by
+        // the same rounding, so together they say whether the mode is as good as it can be told.
+        let residual = if let Some(model) = &model {
+            downhill = model.downhill();
+            along_the_face = model.along_the_face();
+            inf_norm(&model.resolved_along_the_face())
+        } else {
+            downhill.assign(&slope);
+            along_the_face.assign(&slope);
+            inf_norm(&slope)
+        };
+        let stationarity_scale = gradient_inf.max(inf_norm(&penalty.gradient(&beta)));
+        let residual_tol = inner_tol * (1.0 + stationarity_scale);
         if residual < best_residual {
             best_residual = residual;
             best_residual_cycle = cycle;
@@ -1295,39 +1277,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             cycles_since_best_residual: cycle - best_residual_cycle,
             termination_reason: Reason::CycleBudget,
         });
-        if !(residual.is_finite() && objective.is_finite()) {
+        let Some(model) = model.filter(|_| residual.is_finite() && objective.is_finite()) else {
             let log_likelihood = at.log_likelihood;
             reason = Reason::NonFiniteInnerState { residual, objective, log_likelihood };
             break;
-        }
-        let metric = joint_penalty_preconditioner_diag(
-            &likelihood.diag().to_owned(),
-            ranges,
-            s_lambdas,
-            joint_here,
-        );
-        let mut hessian = likelihood.clone();
-        add_joint_penalty_to_matrix(&mut hessian, ranges, s_lambdas, joint_here);
-        if let Some(jeffreys) = jeffreys.as_ref() {
-            hessian += &jeffreys.term.curvature;
-            hessian += &jeffreys.completion;
-        }
-        let row_bands = row_sum_bands(at.workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
-        let gradient_bands = stationarity_bands(
-            row_bands + predictor_rounding_bands(&likelihood, &beta),
-            s_lambdas,
-            &beta,
-            joint_here,
-            jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
-        )?;
-        let model = FaceModel::new(
-            hessian,
-            rhs.clone(),
-            &gradient_bands,
-            &metric,
-            &beta,
-            constraints.as_ref(),
-        )?;
+        };
 
         // ---- the certificate
         let spectrum = &model.spectrum;
@@ -1344,21 +1298,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             .iter()
             .filter(|curvature| curvature.abs() <= spectrum.null_cutoff)
             .count();
-        let mut reading = [residual, decrement, weak_decrement];
+        let reading = [residual, decrement, weak_decrement];
         let targets = [residual_tol, bands.identified, bands.weakly_identified];
-        // With both decrements at their resolution, a true gradient within the bands of the
-        // computed one may meet the target where the computed one does not (#2976). The band
-        // enters per coordinate: a norm would let one settle on another's rounding.
-        if residual > residual_tol
-            && decrement <= bands.identified
-            && weak_decrement <= bands.weakly_identified
-        {
-            let shrunk = ndarray::Zip::from(&rhs)
-                .and(&gradient_bands)
-                .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(-value));
-            let shrunk = projected_stationarity(shrunk, &at.states, &block_constraints);
-            reading[0] = residual.min(inf_norm(&shrunk));
-        }
         let distance = certificate_distance(&reading, &targets);
         let objective_tol = inner_tol * (1.0 + objective.abs());
         let escapes_within = |radius: f64| {
@@ -1399,6 +1340,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             objective,
             convex: !spectrum.has_resolvable_negative_curvature(),
             cut: search.cut,
+            radius: search.radius,
         };
         if let Some((rate, distance)) =
             window.stalls(now, &targets, inner_max_cycles - cycle, floor)
@@ -1422,12 +1364,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
 
         // ---- the step
         let step_within = |radius: f64| model.step(&beta, constraints.as_ref(), radius);
-        // The first radius admits the whole step, unless a null mode sets its length.
-        if cycle == 0 && nullity == 0 {
-            let whole = model.length(&step_within(f64::INFINITY)?);
-            if whole.is_finite() {
-                search.radius = search.radius.max(whole);
-            }
+        // The first radius admits Newton's step along the identified modes. The metric holds the
+        // penalties' curvature, so a step that only takes a strong penalty off its start is long.
+        // A weakly identified mode gets what they leave: rounding can set the length of its step.
+        if cycle == 0 {
+            let whole = spectrum.identified_step_length();
+            search.radius = search.radius.max(whole).min(JOINT_TRUST_RADIUS_CEILING);
         }
         let mut refusals = [0usize; 4];
         let accepted = loop {
@@ -1479,5 +1421,5 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
          best_residual={best_residual:.3e} state={terminal:?}",
         certified.is_some(),
     );
-    problem.result(at, -rhs, certified, terminal, cycles)
+    problem.result(at, -downhill, -along_the_face, certified, terminal, cycles)
 }

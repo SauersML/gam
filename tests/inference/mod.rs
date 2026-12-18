@@ -1,1 +1,9 @@
-mod misc;
+mod corrected_covariance;
+mod debiased_functional;
+mod degrees_of_freedom;
+mod interval_coverage;
+mod leave_one_out;
+mod saved_posterior_draws;
+mod smoothing_priors;
+mod standard_error_beside_random_curves;
+mod term_p_values;

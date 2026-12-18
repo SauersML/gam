@@ -49,7 +49,8 @@
 //! ## Computational approach
 //!
 //! A single eigendecomposition of S produces:
-//! - W factor: W (p × rank) with W W^T = S⁺, where W_{:,j} = u_j / √σ_j
+//! - W factor: W (p × rank) with W W^T = S⁺, where W_{:,j} = u_j / √σ_j up to a correction by
+//!   rounding (`from_eigensystem`)
 //! - Y_k = W^T S_k W (reduced-space representation): tr(S⁺ S_k) = tr(Y_k),
 //!   tr(S⁺ S_k S⁺ S_l) = tr(Y_k Y_l^T)
 //! - U₀ (null eigenvectors) and Σ₊⁻² for the moving-nullspace correction
@@ -61,7 +62,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gam_linalg::dense::trace_product;
-use gam_linalg::faer_ndarray::FaerSvd;
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerSvd, fast_ab, fast_ata};
+use gam_linalg::roundoff::accumulation_growth;
+use gam_linalg::triangular::forward_substitution_lower_matrix;
 
 /// A root `R` of a symmetric PSD `S`, i.e. `RᵀR = S`, taken from `S`'s OWN
 /// eigensystem and truncated at `S`'s own relative noise floor.
@@ -89,8 +92,8 @@ struct StackedSpectrum {
     /// `σ_i²`, ascending.
     values: Array1<f64>,
     vectors: Array2<f64>,
-    /// The height of the stack.
-    rows: usize,
+    /// The stack `A` itself, `S = AᵀA`.
+    stacked: Array2<f64>,
     /// The components that were given without a root: `λ`, the root from the component's own
     /// eigensystem, and its columns.
     own_roots: Vec<(f64, Array2<f64>, Range<usize>)>,
@@ -367,7 +370,7 @@ impl PenaltyPseudologdet {
     /// unweighted active penalty span and then applied to the current weighted
     /// spectrum. That keeps real range-space modes active even when one lambda
     /// is tiny relative to another same-block penalty.
-    pub(crate) fn from_penalties(
+    pub fn from_penalties(
         penalties: &[CanonicalPenalty],
         lambdas: &[f64],
         p_total: usize,
@@ -618,7 +621,7 @@ impl PenaltyPseudologdet {
                 evecs[[row, j]] = vt[[src, row]];
             }
         }
-        Ok(StackedSpectrum { values: evals, vectors: evecs, rows: stacked.nrows(), own_roots })
+        Ok(StackedSpectrum { values: evals, vectors: evecs, stacked, own_roots })
     }
 
     /// `log|Σ_k λ_k S_k|₊` on `p_dim` coefficients, `rank` of whose directions are penalized.
@@ -732,33 +735,68 @@ impl PenaltyPseudologdet {
 
     /// `log|S|₊` and its eigenspaces from the spectrum of the stacked scaled roots `A`, `S = AᵀA`.
     ///
-    /// The SVD errs by `O(ε·σ_max(A))`, so the smallest `σ²` and with it `Σ log σ²` are good to
-    /// `O(ε·√κ(S))`. `S` is a sum of squares: any factorization of the assembled matrix, Cholesky or
-    /// eigensystem, is only good to `O(ε·κ(S))`. At the `κ = 1.4e14` where this was measured the
-    /// roots erred by 5e-15 and Cholesky by 1.4e-2, which is 340 times the smallest decrease that
-    /// the outer line search has to see, and fits ended short of their optimum (#2644).
+    /// The SVD errs by `δ = max(m, p)·ε·σ_max(A)` in `A`, so a small `σ_j` is wrong by `δ/σ_j`, and
+    /// with it `log|S|₊` and its slopes: 3e-8 at a ratio of 1e16 between two strengths. But for any
+    /// basis `V` of the range and `W = V·diag(1/σ_j)`, whatever the `σ_j`,
+    ///
+    /// ```text
+    /// log|VᵀSV| = Σ_j ln σ_j² + log|WᵀSW|,
+    /// ```
+    ///
+    /// and `W·L⁻ᵀ` with `WᵀSW = LLᵀ` has the metric of `S⁺` on `V` exactly. `WᵀSW` is the Gram of
+    /// `A·W` and the identity but for rounding. What is left of the SVD's error is the tilt of `V`
+    /// out of the range, of which the determinant sees the square `(δ/σ_j)²`.
+    ///
+    /// `L` goes from the largest `σ_j` to the smallest. So a column of `W` takes in shorter ones
+    /// only, and stays along its own direction.
+    ///
+    /// Any factorization of the assembled `S` is only good to `ε·κ(S)`. At the `κ = 1.4e14` where
+    /// this was measured, Cholesky was wrong by 1.4e-2, 340 times the smallest decrease that the
+    /// outer line search has to see, and fits ended short of their optimum (#2644).
     fn from_eigensystem(spectrum: &StackedSpectrum, rank: usize) -> Result<Self, String> {
         let evals = spectrum.values.as_slice().expect("a fresh array is contiguous");
         let p_dim = evals.len();
         let first = Self::first_penalized(evals, rank)?;
-        let evals_kept = &evals[first..];
+        let falling: Vec<usize> = (first..p_dim).rev().collect();
+        let scaled = Array2::from_shape_fn((p_dim, falling.len()), |(row, col)| {
+            spectrum.vectors[[row, falling[col]]] / evals[falling[col]].sqrt()
+        });
+        let on_range = fast_ab(&spectrum.stacked, &scaled);
+        let gram = fast_ata(&on_range);
+        let factor = gram.cholesky(faer::Side::Lower).map_err(|error| {
+            format!("PenaltyPseudologdet: the penalized directions are not independent: {error}")
+        })?;
+        let rising: Vec<usize> = (0..falling.len()).rev().collect();
+        let w_factor = forward_substitution_lower_matrix(&factor.lower_triangular(), scaled.t())
+            .reversed_axes()
+            .select(Axis(1), &rising);
 
-        // A singular value `√σ_i` of `m` stacked rows moves by at most `max(m, p)·ε·√σ_max`.
+        // The product `A·W` is off by `γ·|A||W|` in each entry, and the diagonal of its Gram by what
+        // that makes of the entries' squares.
+        let growth = accumulation_growth(p_dim + 2);
+        let sizes = fast_ab(&spectrum.stacked.mapv(f64::abs), &scaled.mapv(f64::abs));
+        let product =
+            |(&entry, &size): (&f64, &f64)| growth * size * (2.0 * entry.abs() + growth * size);
+        let products: f64 = on_range.iter().zip(&sizes).map(product).sum();
+        let rows = spectrum.stacked.nrows();
+        let relative = f64::EPSILON * rows.max(p_dim) as f64;
         let largest = evals.iter().fold(0.0_f64, |largest, &value| largest.max(value));
-        let relative: f64 = evals_kept.iter().map(|ev| (largest / ev).sqrt()).sum();
-
-        // W_{:,j} = u_j / √σ_j.
-        let mut w_factor = spectrum.vectors.slice(s![.., first..]).to_owned();
-        for (mut column, ev) in w_factor.columns_mut().into_iter().zip(evals_kept) {
-            column *= 1.0 / ev.sqrt();
-        }
+        let tilt = |&own: &f64| if first > 0 { relative * relative * largest / own } else { 0.0 };
+        let logarithms = evals[first..].iter().map(|own| own.ln().abs()).sum::<f64>();
+        let rank = falling.len();
+        let value_error = products
+            + evals[first..].iter().map(tilt).sum::<f64>()
+            + relative * rank as f64
+            + accumulation_growth(rows + 1) * gram.diag().sum()
+            + accumulation_growth(rank + 1) * logarithms;
         Ok(Self {
             w_factor,
             u_null: (first > 0).then(|| spectrum.vectors.slice(s![.., ..first]).to_owned()),
-            inv_evals_sq: evals_kept.iter().map(|ev| 1.0 / (ev * ev)).collect(),
-            rank: evals_kept.len(),
-            value: evals_kept.iter().map(|ev| ev.ln()).sum(),
-            value_error: f64::EPSILON * (2.0 * spectrum.rows.max(p_dim) as f64 * relative),
+            inv_evals_sq: evals[first..].iter().map(|own| 1.0 / (own * own)).collect(),
+            rank,
+            value: evals[first..].iter().map(|own| own.ln()).sum::<f64>()
+                + 2.0 * factor.diag().iter().map(|pivot| pivot.ln()).sum::<f64>(),
+            value_error,
             block_spans: Vec::new(),
         })
     }
@@ -768,7 +806,8 @@ impl PenaltyPseudologdet {
         self.value
     }
 
-    /// How far rounding can have moved [`Self::value`], to first order.
+    /// How far rounding can have moved [`Self::value`], to first order. The slopes in the log
+    /// strengths are as good: each is a trace on the same directions, in the same metric.
     pub fn value_error(&self) -> f64 {
         self.value_error
     }
@@ -1162,7 +1201,8 @@ mod tests {
     /// - left out, by a threshold on the unweighted (#2454) or on the weighted sum (#1266);
     /// - negative, which ended the fit, at a ratio of 1e26;
     /// - wrong by 1e-2 at a ratio of 1.4e14, above all that a line search has to see, and the slope
-    ///   by 8e-3 (#2644). A diagonal matrix does not show this one, a dense one does.
+    ///   by 8e-3 (#2644). A diagonal matrix does not show this one, a dense one does. Read off the
+    ///   singular values of the roots alone, the slope was still wrong by 3e-8 at 1e16.
     #[test]
     fn every_penalized_direction_counts_with_its_own_size() {
         let sizes = [&[1e6, 0.0, 0.0][..], &[0.0, 1e-9, 0.0], &[0.0, 0.0, 1.0]];
@@ -1210,8 +1250,8 @@ mod tests {
                         "{spectra:?} at {lambdas:?}: {} against {value}",
                         found.value()
                     );
-                    assert!(found.value_error() < 1e-6, "{}", found.value_error());
-                    let near = |found: f64, wanted: f64| (found - wanted).abs() < 1e-8;
+                    assert!(found.value_error() < 1e-10, "{}", found.value_error());
+                    let near = |found: f64, wanted: f64| (found - wanted).abs() < 1e-10;
                     assert!(
                         slopes.0.iter().zip(&first).all(|(&a, &b)| near(a, b))
                             && slopes.1.iter().zip(&second).all(|(&a, &b)| near(a, b)),
@@ -1479,7 +1519,7 @@ mod tests {
                 assert_eq!((all.block_spans.len(), all.rank), (levels, levels * q));
                 assert_eq!(all.u_null.as_ref().map(Array2::ncols), Some(1));
                 let error = (all.value - levels as f64 * value).abs();
-                assert!(error <= all.value_error + 1e-9, "{error:.1e}");
+                assert!(error <= all.value_error + 1e-11, "{error:.1e}");
                 let near = |all: f64, one: f64| {
                     let sum = levels as f64 * one;
                     assert!((all - sum).abs() < 1e-9 * (1.0 + sum.abs()), "{all}, not {sum}");

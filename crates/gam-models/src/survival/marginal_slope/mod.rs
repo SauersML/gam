@@ -141,6 +141,7 @@ mod information_third;
 mod row_composition;
 mod row_derivatives;
 mod row_math;
+mod saved_posterior;
 pub(crate) mod slope_geometry;
 mod spec;
 pub(crate) mod timepoint_exact;
@@ -170,11 +171,13 @@ pub(crate) use row_composition::*;
 pub(crate) use row_derivatives::*;
 pub(crate) use row_kernel::*;
 pub use row_math::*;
+pub use saved_posterior::SurvivalMarginalSlopePosterior;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
 pub(crate) use crate::bms::flex_index::{CalibrationLaw, Deviations};
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
+pub(crate) use intercept::FlexRows;
 
 #[cfg(test)]
 mod test_support;

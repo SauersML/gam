@@ -1724,10 +1724,13 @@ fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
     let level = &rows.time.at(fit.blocks[0].beta.view())[1]
         + &rows.marginal.dot(&fit.blocks[1].beta)
         + &rows.marginal_offset;
-    let slope = rows.slope.dot(&fit.blocks[2].beta) + &rows.slope_offset;
+    let [(slope_design, slope_offset)] = rows.slopes.as_slice() else {
+        panic!("one score has one slope");
+    };
+    let slope = slope_design.dot(&fit.blocks[2].beta) + slope_offset;
     for row in 0..data.nrows() {
         let want = scale.sd * offset[row] + baseline;
-        assert!((rows.slope_offset[row] - want).abs() <= 1e-12 * (1.0 + want.abs()), "row {row}");
+        assert!((slope_offset[row] - want).abs() <= 1e-12 * (1.0 + want.abs()), "row {row}");
         let (q, b) = (level[row], slope[row]);
         // Newton's method from the intercept under a normal law.
         let mut intercept = (1.0 + b * b).sqrt() * q;

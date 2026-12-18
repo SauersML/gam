@@ -51,11 +51,11 @@
 use gam_linalg::utils::frobenius_norm;
 use super::rail_face::{
     FaceOutcome, RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split,
-    split_face_penalties, symmetric_eigh,
+    split_face_penalties, symmetric_eigh, weighted_normal_equations,
 };
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 /// The zero-smoothing face data: the exact first-order law off `λ_L = 0` and
 /// the rounding band of each slope.
@@ -274,19 +274,7 @@ pub(crate) fn gaussian_zero_smoothing_face(
     let range_basis = basis_columns(&survivor_vectors, &range_cols);
 
     // ── the zero-smoothing model: H₀ = XᵀWX + S_R and its fit ───────────
-    let weight_sqrt: Array1<f64> = weights.iter().map(|w| w.sqrt()).collect();
-    let mut x_scaled = design.to_owned();
-    for (i, mut row) in x_scaled.axis_iter_mut(Axis(0)).enumerate() {
-        let scale = weight_sqrt[i];
-        row.mapv_inplace(|v| v * scale);
-    }
-    let response_scaled: Array1<f64> = response
-        .iter()
-        .zip(weight_sqrt.iter())
-        .map(|(y, w)| y * w)
-        .collect();
-    let xtwx = x_scaled.t().dot(&x_scaled);
-    let xtwy = x_scaled.t().dot(&response_scaled);
+    let (xtwx, xtwy) = weighted_normal_equations(design, response, weights);
     let h0 = &xtwx + &split.s_rest;
     let (h_values, h_vectors) = match symmetric_eigh(&h0) {
         Some(pair) => pair,

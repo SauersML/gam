@@ -46,7 +46,7 @@ pub use sparse_factor::{SparseFactor, SparseFactorDesign};
 pub use symmetric::{
     SymmetricMatrix, symmetrization_defect_2norm, symmetrize, symmetrize_in_place, xt_diag_x_signed,
 };
-pub use weights::{FiniteSignedWeightsView, PsdWeightsView, SignedWeightsArc, SignedWeightsView};
+pub use weights::{FiniteSignedWeightsView, SignedWeightsArc, SignedWeightsView};
 
 /// Typed error for the operations in this module.  All error sites in this
 /// module construct a `MatrixError` variant; trait method bodies that still

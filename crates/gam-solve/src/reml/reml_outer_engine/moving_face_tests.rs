@@ -236,42 +236,18 @@ impl MovingRows {
         let higher = (cubic() * &beta * &beta * &beta / 6.0).sum()
             + (quartic() * beta.mapv(|value| value.powi(4)) / 24.0).sum();
         let motion = RowMotionAt { system: self.clone(), psi };
-        let assembly = InnerAssembly {
-            log_likelihood: pull.dot(&beta) - 0.5 * beta.dot(&likelihood_part.dot(&beta)) - higher,
-            penalty_quadratic,
-            n_observations: 10,
-            hessian_op: Arc::new(factor(&precision(theta, &beta))),
-            mode_response_op: None,
-            penalty_coords: vec![PenaltyCoordinate::from_dense_root(root)],
-            penalty_logdet: PenaltyLogdetDerivs {
-                value_error: 0.0,
-                value: 2.0 * theta[0],
-                first: array![2.0],
-                second: Some(Array2::zeros((1, 1))),
-            },
-            dispersion: DispersionHandling::Fixed {
-                phi: 1.0,
-                include_logdet_h: true,
-                include_logdet_s: true,
-            },
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-            penalty_subspace_trace: None,
-            free_curvature: None,
-            deriv_provider: Some(Arc::new(SeparableDrift { third: cubic() + quartic() * &beta })),
-            firth: None,
-            nullspace_dim: None,
-            kkt_residual: None,
+        let cone = ConeNormalizerInput {
+            rows: rows.clone(),
+            bounds,
+            gradient: objective_gradient(theta, &beta),
+            constraint_motion: Some(Arc::new(motion)),
+            profiled_scale: None,
+        };
+        let solution = InnerSolution {
+            deriv_provider: Arc::new(SeparableDrift { third: cubic() + quartic() * &beta }),
             active_constraints: Some(Arc::new(ActiveLinearConstraintBlock {
                 a: rows.select(Axis(0), &self.active),
                 sources: self.numbered.then(|| self.active.clone()),
-            })),
-            cone_normalizer: Some(Arc::new(ConeNormalizerInput {
-                rows,
-                bounds,
-                gradient: objective_gradient(theta, &beta),
-                constraint_motion: Some(Arc::new(motion)),
-                profiled_scale: None,
             })),
             ext_coords: vec![
                 HyperCoord {
@@ -289,12 +265,29 @@ impl MovingRows {
                     b_depends_on_beta: false,
                 },
             ],
-            ext_coord_pair_fn: Some(Box::new(|_, _| Ok(no_second_order()))),
-            rho_ext_pair_fn: Some(Box::new(|_, _| Ok(no_second_order()))),
-            fixed_drift_deriv: None,
-            contracted_psi_second_order: None,
-            beta,
+            ext_coord_pair_fn: Some(Arc::new(|_, _| Ok(no_second_order()))),
+            rho_ext_pair_fn: Some(Arc::new(|_, _| Ok(no_second_order()))),
+            ..InnerSolution::new(
+                pull.dot(&beta) - 0.5 * beta.dot(&likelihood_part.dot(&beta)) - higher,
+                penalty_quadratic,
+                beta.clone(),
+                10,
+                Arc::new(factor(&precision(theta, &beta))),
+                vec![PenaltyCoordinate::from_dense_root(root)],
+                PenaltyLogdetDerivs {
+                    value_error: 0.0,
+                    value: 2.0 * theta[0],
+                    first: array![2.0],
+                    second: Some(Array2::zeros((1, 1))),
+                },
+                DispersionHandling::Fixed {
+                    phi: 1.0,
+                    include_logdet_h: true,
+                    include_logdet_s: true,
+                },
+            )
         };
+        let assembly = InnerAssembly { solution, cone: Some(Arc::new(cone)) };
         assembly.evaluate(&theta[..1], request, None)
     }
 }

@@ -279,18 +279,13 @@ pub enum EstimationError {
 
     #[error(
         "Pre-fit linear separation detected in the realized binomial inverse-link design: \
-        {num_unpenalized_columns} directions no roughness penalty bounds (parametric columns, and a smooth's penalty null space, \
-        unpenalized or penalized only by a ridge) admit a separating direction \
-        with minimum signed margin {min_signed_margin:.6e}, zero for quasi-complete separation (columns {column_indices:?}). \
+        a combination of columns {column_indices:?} that no roughness penalty bounds (parametric columns, and a smooth's penalty \
+        null space, unpenalized or penalized only by a ridge) separates the binary outcomes, completely or quasi-completely. \
         The likelihood has no finite maximizer along that direction, and the Jeffreys prior that bounds it \
         cannot be combined with optimized beta-logistic or mixture link parameters; fix the link parameters or \
         remove/reparameterize the separating columns."
     )]
-    PrefitLinearSeparationDetected {
-        min_signed_margin: f64,
-        num_unpenalized_columns: usize,
-        column_indices: Vec<usize>,
-    },
+    PrefitLinearSeparationDetected { column_indices: Vec<usize> },
 
     #[error(
         "Pre-fit separation detected in the Bernoulli marginal-slope latent score: the threshold \
@@ -763,7 +758,7 @@ impl EstimationError {
             Self::PrefitPerfectSeparationDetected { column_index, .. } => Some(format!(
                 "Detected separation driven by unpenalized column {column_index}. {PREFIT_SEPARATION}"
             )),
-            Self::PrefitLinearSeparationDetected { column_indices, .. } => Some(format!(
+            Self::PrefitLinearSeparationDetected { column_indices } => Some(format!(
                 "Detected separation driven by unpenalized columns {column_indices:?}. {PREFIT_SEPARATION}"
             )),
             Self::PrefitLatentScoreSeparationDetected { .. } => Some(format!(
@@ -1505,15 +1500,7 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
 #[derive(Clone, Debug)]
 pub enum BlockQuadratureCorrectionStage {
     /// The order search could not resolve every block axis at this rho.
-    OrderSearchRefused(crate::laplace_sampler_contract::BlockQuadratureOrderRefusal),
-    /// Before the admission latched, the selected rule's paired differences did not resolve
-    /// `min(|Δ_b|, 1/n_eff²)` at this rho.
-    UnresolvedAtAdmission {
-        quadrature_error: f64,
-        resolution_target: f64,
-        axis_orders: Vec<usize>,
-        node_count: usize,
-    },
+    OrderSearchRefused(crate::block_quadrature_refusal::BlockQuadratureOrderRefusal),
     /// The corrector returned no gradient moments for a non-empty block. Its contract allows
     /// that only for an empty one, so this is a defect at every rho.
     CorrectorReturnedNoMoments { block_dim: usize },
@@ -1550,7 +1537,6 @@ impl BlockQuadratureCorrectionStage {
     pub fn is_trial_point_local(&self) -> bool {
         match self {
             Self::OrderSearchRefused(_)
-            | Self::UnresolvedAtAdmission { .. }
             | Self::NonPositivePenalizedCurvature { .. }
             | Self::BlockFunctionalsDependent { .. }
             | Self::EigenpairResolutionUnavailable { .. }
@@ -1569,17 +1555,6 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
             Self::OrderSearchRefused(refusal) => {
                 write!(f, "the order search refused at this rho: {refusal}")
             }
-            Self::UnresolvedAtAdmission {
-                quadrature_error,
-                resolution_target,
-                axis_orders,
-                node_count,
-            } => write!(
-                f,
-                "at admission the paired Gauss-Hermite error {quadrature_error:.4e} does not \
-                 resolve min(|Δ_b|, 1/n_eff²)={resolution_target:.4e} (axis orders \
-                 {axis_orders:?}, {node_count} nodes)"
-            ),
             Self::CorrectorReturnedNoMoments { block_dim } => write!(
                 f,
                 "the corrector returned no gradient moments for a {block_dim}-direction block; \

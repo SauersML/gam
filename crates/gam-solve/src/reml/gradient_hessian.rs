@@ -985,25 +985,37 @@ impl<'a> RemlState<'a> {
         self.eval_bundle(rho, self.rhokey_sanitized(theta), BundleRows::Observed)
     }
 
-    pub(crate) fn objective_innerhessian(
+    /// The curvature of the Jeffreys term at the mode of `fit` where it has one, in the basis of the
+    /// design.
+    pub(crate) fn jeffreys_curvature(
         &self,
-        rho: &Array1<f64>,
+        fit: &PirlsResult,
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
+        self.jeffreys_operator_at_mode(fit)?.map(|operator| operator.hphi_at_mode()).transpose()
+    }
+
+    /// The Hessian of what `fit` minimizes, at its mode and in its frame: `XᵀWX + S`, less the
+    /// curvature of the Jeffreys term where it has one.
+    fn innerhessian_with(
+        &self,
+        fit: &PirlsResult,
+        jeffreys: Option<&FirthDenseOperator>,
     ) -> Result<Array2<f64>, EstimationError> {
-        let bundle = self.obtain_outer_eval_bundle(rho)?;
-        if let Some(sparse) = bundle.sparse_exact.as_ref() {
-            let h = sparse.factor.assemble_dense();
-            if h.nrows() != self.p || h.ncols() != self.p {
-                crate::bail_invalid_estim!(
-                    "sparse exact objective inner Hessian shape {}x{} != {}x{}",
-                    h.nrows(),
-                    h.ncols(),
-                    self.p,
-                    self.p
-                );
-            }
-            return Ok(h);
+        let mut hessian = self.effectivehessian(fit)?;
+        if let Some(operator) = jeffreys {
+            let curvature = operator.hphi_at_mode()?;
+            hessian -= &match fit.coordinate_frame {
+                pirls::PirlsCoordinateFrame::Original => curvature,
+                pirls::PirlsCoordinateFrame::TransformedQs => {
+                    let qs = &fit.reparam_result.qs;
+                    gam_linalg::faer_ndarray::fast_atb(
+                        qs,
+                        &gam_linalg::faer_ndarray::fast_ab(&curvature, qs),
+                    )
+                }
+            };
         }
-        Ok(bundle.h_total.as_ref().clone())
+        Ok(hessian)
     }
 
     /// Whether this fit's criterion prices the constrained Laplace term `L = ½ln|M| + C` over the
@@ -1185,118 +1197,12 @@ impl<'a> RemlState<'a> {
         (penalty_subspace.rank, log_det)
     }
 
-    /// The pseudo-logdet of the penalized Hessian `H_pen = XᵀWX + S_λ (− H_φ)` on its own
-    /// identified subspace, `½ log|H_pen|₊ = ½ Σ_{σ_a kept} log σ_a`, with its trace kernel
-    /// `H_pen⁺`: `u_s` holds the kept eigenvectors and `h_proj_inverse = diag(1/σ_a)`, so that the
-    /// [`PenaltySubspaceTrace`] identities give `tr(H_pen⁺·A)` for any drift `A`.
-    ///
-    /// The subspace is `range(H_pen)` and not `range(S_λ)` (#901, #752). With
-    /// `H = [[A, B], [Bᵀ, C]]` over `range(S) ⊕ ker(S)`, a projection on `range(S_λ)` gives
-    /// `log det A` and drops the Schur term `log det(C − BᵀA⁻¹B)`: the curvature of the directions
-    /// the likelihood identifies and the penalty doesn't. For a non-Gaussian family that term moves
-    /// with θ through the weights `W(β̂(θ))`. What is dropped here is `ker(XᵀWX) ∩ ker(S_λ)`, which
-    /// `½ log|S_λ|₊` omits too.
-    ///
-    /// Where the rank is constant, `d log|H|₊[Ḣ] = tr(H⁺Ḣ)` for every symmetric drift: the motion
-    /// of the eigenvectors cancels by their normalization. So one kernel serves ρ and ψ, although
-    /// `range(S_λ(ψ))` turns with ψ, and it traces the part of `D_βH[v] = Xᵀdiag(c ⊙ Xv)X` that
-    /// falls on `null(S_λ)`. A change of rank is a point where the criterion is not differentiable.
-    ///
-    /// `penalty_rank` is `rank(S_λ)` in the basis of `H` and a lower bound on the rank kept
-    /// (#2748). Both terms of `H_pen` are positive semidefinite, so `null(H_pen) ⊆ null(S_λ)`. The
-    /// rounding band `p·ε·‖H‖₂` alone can exceed a real curvature when a λ is very large, and
-    /// dropping that direction is a jump of `½ ln σ` in the criterion.
-    ///
-    /// It reads an eigensystem the caller already holds, so post-fit inference summarizes the fit
-    /// on the subspace the criterion scored it on.
-    pub(crate) fn intrinsic_hessian_pseudo_logdet_parts_from_eigensystem(
-        h_evals: &[f64],
-        h_evecs: &Array2<f64>,
-        penalty_rank: usize,
-    ) -> Result<(f64, Option<super::reml_outer_engine::PenaltySubspaceTrace>), EstimationError>
-    {
-        let p = h_evals.len();
-        if p == 0 {
-            return Ok((0.0, None));
-        }
-        if h_evecs.dim() != (p, p) {
-            crate::bail_invalid_estim!(
-                "intrinsic_hessian_pseudo_logdet_parts: {p} eigenvalues against a {}x{} eigenvector matrix",
-                h_evecs.nrows(),
-                h_evecs.ncols()
-            );
-        }
-        // The kept set is the top `identified_rank` eigenvalues: those above H's
-        // rounding band, and never fewer than the penalty's own rank, because
-        // `null(H_pen) ⊆ null(S_λ)` (#2748). The rank rule has one definition,
-        // shared with the criterion's operator.
-        let rank = super::reml_outer_engine::DenseSpectralOperator::identified_rank(
-            h_evals,
-            penalty_rank,
-        );
-        let mut order: Vec<usize> = (0..p).collect();
-        order.sort_by(|&a, &b| h_evals[b].total_cmp(&h_evals[a]));
-        let mut kept: Vec<usize> = order.into_iter().take(rank).collect();
-        kept.sort_unstable();
-        if kept.is_empty() {
-            // No positive curvature anywhere: nothing identified, nothing to
-            // correct — mirrors the structurally-null-penalty contract.
-            return Ok((0.0, None));
-        }
-        // With every eigenvalue kept this is the full logdet, so the pair `½(log|H| − log|S|₊)`
-        // never loses a small but real direction of H that the penalty side keeps (#1426). Only a
-        // rank-deficient H is summed over the kept set, without the `(p − rank)·ln ε` of its null
-        // directions (#901).
-        let log_det = if kept.len() == p {
-            h_evals.iter().map(|&s| s.ln()).sum()
-        } else {
-            kept.iter().map(|&j| h_evals[j].ln()).sum()
-        };
-
-        // `H_pen⁺` by its spectrum. In this basis `(U_Hᵀ H U_H)⁻¹ = diag(1/σ)` exactly, so the
-        // projected inverse and the block of the pseudo-inverse are one, and every consumer works
-        // on that.
-        let r = kept.len();
-        let mut u_s = Array2::<f64>::zeros((p, r));
-        let mut h_proj_inverse = Array2::<f64>::zeros((r, r));
-        for (out_col, &src_col) in kept.iter().enumerate() {
-            for row in 0..p {
-                u_s[[row, out_col]] = h_evecs[[row, src_col]];
-            }
-            h_proj_inverse[[out_col, out_col]] = 1.0 / h_evals[src_col];
-        }
-        // The eigenpairs the kernel drops, from the same decomposition: its derivative couples
-        // them to the kept ones (`PenaltySubspaceTrace::pseudo_logdet_cross`).
-        let dropped: Vec<usize> = (0..p).filter(|index| !kept.contains(index)).collect();
-        let mut dropped_basis = Array2::<f64>::zeros((p, dropped.len()));
-        let mut dropped_eigenvalues = Array1::<f64>::zeros(dropped.len());
-        for (out_col, &src_col) in dropped.iter().enumerate() {
-            for row in 0..p {
-                dropped_basis[[row, out_col]] = h_evecs[[row, src_col]];
-            }
-            dropped_eigenvalues[out_col] = h_evals[src_col];
-        }
-
-        Ok((
-            log_det,
-            Some(super::reml_outer_engine::PenaltySubspaceTrace {
-                u_s,
-                h_proj_inverse,
-                dropped_basis,
-                dropped_eigenvalues,
-                // Filled by the caller: only it holds the operator's own
-                // `logdet()` that this pseudo-determinant replaces (#2765).
-                logdet_correction: 0.0,
-            }),
-        ))
-    }
-
     pub(super) fn updatewarm_start_from(&self, pr: &PirlsResult) {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
         match pr.status {
-            pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
+            pirls::PirlsStatus::Converged => {
                 self.update_flat_glm_first_step_gram_from(pr);
                 let beta_original = match pr.coordinate_frame {
                     pirls::PirlsCoordinateFrame::Original => {
@@ -1749,25 +1655,13 @@ impl<'a> RemlState<'a> {
         decision: SparseRemlDecision,
     ) -> Result<EvalShared, EstimationError> {
         let (pirls_result, rows) = self.execute_pirls_if_needed(rho, rows)?;
-        let mut h_total = self.effectivehessian(pirls_result.as_ref())?;
         // The inner P-IRLS arms the Jeffreys penalty whenever Firth is requested
         // (`firth_active` in `loop_driver`), so the outer criterion carries `Φ` at
         // every problem scale too (#825, #2900). The implicit solves use the same
         // surface, `H_total = XᵀWX + S − H_φ`.
         let firth_dense_operator = self.jeffreys_operator_at_mode(pirls_result.as_ref())?;
-        if let Some(firth_op) = firth_dense_operator.as_ref() {
-            let hphi = firth_op.hphi_at_mode()?;
-            h_total -= &match pirls_result.coordinate_frame {
-                pirls::PirlsCoordinateFrame::Original => hphi,
-                pirls::PirlsCoordinateFrame::TransformedQs => {
-                    let qs = &pirls_result.reparam_result.qs;
-                    gam_linalg::faer_ndarray::fast_atb(
-                        qs,
-                        &gam_linalg::faer_ndarray::fast_ab(&hphi, qs),
-                    )
-                }
-            };
-        }
+        let h_total =
+            self.innerhessian_with(pirls_result.as_ref(), firth_dense_operator.as_deref())?;
 
         // A Firth fit prices the Jeffreys-completed observed curvature.
         let expected_curvature = match &firth_dense_operator {
@@ -2094,10 +1988,7 @@ impl<'a> RemlState<'a> {
             .is_some();
         if estimated
             && self.frozen_scale.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
+            && pirls_result.status.is_converged()
         {
             // At the converged predictor. The value left on `likelihood` is from the start's,
             // before the mean is fitted: the residuals still hold the spread of `y`, and a Gamma
@@ -2120,8 +2011,8 @@ impl<'a> RemlState<'a> {
         }
         // Check the status returned by the P-IRLS routine.
         match pirls_result.status {
-            pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
-                // Only a claimed minimum is checked. An unfinished solve belongs to the branch
+            pirls::PirlsStatus::Converged => {
+                // Only a minimum is checked. An unfinished solve belongs to the branch
                 // below, which refuses the trial; checked first, it would be a fatal error of the
                 // constraints, and the search could not recover.
                 self.enforce_constraint_kkt(pirls_result.as_ref())?;
@@ -2258,7 +2149,7 @@ mod stateless_pirls_tests {
             self.enforce_constraint_kkt(pirls_result.as_ref())?;
 
             match pirls_result.status {
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
+                pirls::PirlsStatus::Converged => {
                     Ok(pirls_result)
                 }
                 pirls::PirlsStatus::Unstable => Err(EstimationError::PerfectSeparationDetected {

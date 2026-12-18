@@ -177,7 +177,7 @@ fn profiled_gaussian_reml_psi_jet(
         None,
     )?;
     let lambda = fit.lambda;
-    let nullity = fit.cache.nullity;
+    let nullity = fit.pencil.nullity;
     let rank = p.saturating_sub(nullity);
     if rank == 0 {
         crate::bail_invalid_estim!(

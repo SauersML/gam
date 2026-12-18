@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 pub mod assembly;
+mod block_quadrature_contract;
 pub(crate) mod eval;
 mod expected_curvature;
 mod firth;
@@ -28,7 +29,6 @@ pub(crate) mod penalized_root;
 pub mod outer_eval;
 pub mod penalty_logdet;
 pub mod reml_outer_engine;
-pub mod reparameterized_inner;
 mod rho_key;
 mod sparse_exact_penalty;
 
@@ -94,14 +94,9 @@ pub(crate) struct ImplicitDerivativeOp {
     pub(crate) derivative: PsiDerivative,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
-    /// Cached dense materialization (lazy, populated on first call to ops that need the full matrix).
-    ///
-    /// Rayon-safe: `materialize_local` asks the implicit basis-derivative operator, which for
-    /// streaming bases dispatches `(0..nc).into_par_iter().for_each(...)`. A plain
-    /// `std::sync::OnceLock` here would deadlock if `materialize_dense` were first
-    /// called concurrently from inside another rayon par_iter — racing workers
-    /// would park on the OnceLock's OS condvar, leaving the leader's nested
-    /// par_iter without workers. `RayonSafeOnce` runs init lock-free.
+    /// The dense matrix, made when something first needs all of it. A streaming basis fills it on
+    /// Rayon's threads. With a plain `OnceLock`, workers that ask at the same time would sleep in
+    /// it and the first one would wait for them forever, so it is a `RayonSafeOnce`.
     pub(crate) cached_dense: std::sync::Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
 }
 
@@ -728,12 +723,8 @@ pub(crate) struct SparseRemlDecision {
     pub(crate) geometry: RemlGeometry,
     pub(crate) reason: &'static str,
     pub(crate) p: usize,
-    /// Design nonzeros, or `None` when the design has no sparse representation
-    /// to count them from. Not the same statement as "the design has none":
-    /// `design_not_sparse` fires whenever `as_sparse()` returns `None`, which
-    /// includes a lazy operator wrapping a genuinely sparse matrix — and this
-    /// field used to render that case as `nnz_x=0`, a measurement-shaped zero
-    /// for a design measured at 583,674 nonzeros one gate later.
+    /// The nonzeros of the design, or `None` where it has no sparse form to count them in. That is
+    /// not zero: an operator around a sparse matrix has no such form either.
     pub(crate) nnz_x: Option<usize>,
     pub(crate) nnz_h_upper_est: Option<usize>,
     pub(crate) density_h_upper_est: Option<f64>,
@@ -1017,27 +1008,21 @@ impl SparseRemlDecision {
 pub(crate) struct PirlsLruCache {
     // Stored tuple: (compacted result, last-touched clock, estimated bytes).
     pub(crate) map: HashMap<Vec<u64>, (Arc<PirlsResult>, u64, usize)>,
-    /// The entries of `map` that are seed-independent solves, each with the
-    /// inner problem it solved (#4595): a cold solve, from no warm start and no
-    /// first-step Gram, that reached a certified minimum.
-    /// Such a solve is a function of its key and that problem alone, so an outer
-    /// restart that forgets the search path may keep it (see
-    /// [`Self::retain_seed_independent`]).
+    /// The entries of `map` that were solved without a warm start or a first Gram matrix and
+    /// reached a certified minimum, each with the problem it solved (#4595). Such a solve depends
+    /// on its key and that problem alone, so it may stay when an outer restart forgets its path
+    /// ([`Self::retain_seed_independent`]).
     pub(crate) seed_independent: HashMap<Vec<u64>, InnerProblemIdentity>,
     pub(crate) byte_budget: usize,
     pub(crate) current_bytes: usize,
     pub(crate) clock: u64,
 }
 
-/// Everything besides ρ that an inner solve at ρ, and the outer evaluation built
-/// on it, read and that can change while one `RemlState` lives (#4595).
-///
-/// The design, response, prior weights, offset, bounds and constraints are fixed
-/// for a state's life, and a penalty surface is replaced only through
-/// `reset_surface`, which clears every cache itself; the penalty list is still
-/// held by identity so an entry can never outlive the surface it was solved on.
-/// What remains mutable is listed here and compared exactly (`PartialEq`, bits
-/// for the scalars), never hashed, so two equal identities are the same problem.
+/// What an inner solve and the evaluation built on it read besides ρ and what can change while a
+/// `RemlState` lives (#4595). Design, response, weights, offset, bounds and constraints can't, and
+/// `reset_surface` clears every cache itself when it replaces the penalties; their list is held by
+/// identity all the same, so no entry outlives it. All of it is compared exactly and never by a
+/// hash.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
     /// [`RemlState::frozen_scale`], as bits.
@@ -1614,8 +1599,8 @@ pub(crate) enum BlockCorrectionDecision {
 }
 
 /// The block's quadrature, held with the admission (#784, #2623). The block is integrated axis by
-/// axis, with a part for those pairs and triples of axes that need one. All later evaluations use
-/// the rules it was admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
+/// axis, with a part for every pair and triple of axes. All later evaluations use the rules it was
+/// admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
 /// that rule's (#2748).
 ///
 /// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
@@ -1626,7 +1611,6 @@ pub(crate) enum BlockCorrectionDecision {
 pub(crate) struct BlockQuadratureLatch {
     pub(crate) functionals: Arc<Array2<f64>>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
-    pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }
 
 /// One latched piece of a #784 block. The variant is the rule, so a consumer that
@@ -1647,7 +1631,7 @@ pub(crate) enum LatchedPieceRule {
     /// admission adapted, in the logistic image of the standardized axis `z = √λ·t`
     /// oriented so its standardized skewness is positive.
     Composite {
-        breakpoints: Vec<gam_problem::laplace_sampler_contract::AxisBreakpoint>,
+        breakpoints: Vec<crate::estimate::reml::block_quadrature_contract::AxisBreakpoint>,
     },
 }
 
@@ -1694,8 +1678,8 @@ pub(crate) struct RemlState<'a> {
     /// [`BlockCorrectionDecision`].
     pub(crate) block_correction_decision: std::sync::Mutex<BlockCorrectionDecision>,
     /// The Gauss–Hermite orders for each axis, held with [`Self::block_correction_admission`]
-    /// (#2623): the smallest whose paired differences resolve `min(|Δ_b|, 1/n_eff²)`. The nodes are
-    /// then the same at every ρ, and so is the choice to integrate axis by axis.
+    /// (#2623): the smallest whose paired differences resolve what the criterion's value does. The
+    /// nodes are then the same at every ρ, and so is the choice to integrate axis by axis.
     pub(crate) block_correction_axis_orders: std::sync::Mutex<Option<BlockQuadratureLatch>>,
     /// The certificate's resolution `band_f` where the admission is decided (#3004): the error that
     /// `V` has there already from its parts, its factor and its mode's residual.

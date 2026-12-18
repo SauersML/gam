@@ -33,11 +33,12 @@ mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
 mod jeffreys_average;
+mod mode_inverse;
 mod posterior_center;
 mod response_units;
 mod search;
 
-pub(super) use inference_factor::InferenceHessianFactor;
+pub(super) use mode_inverse::ModeInverse;
 pub(crate) use response_units::ResponseUnits;
 pub(crate) use search::freeze_lambda_search_nuisance_at_canonical_anchor;
 
@@ -99,7 +100,7 @@ pub(crate) fn optimize_external_design_with_specs(
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
     let shape = ShapeSearch::of(opts, beta_logistic, &cfg, y, offset, w)?;
     if let Some(shape) = &shape {
-        cfg = shape.config_at(&cfg, ArrayView1::from(&shape.start()))?;
+        cfg = shape.config_at(&cfg, ArrayView1::from(&shape.neutral()))?;
     }
     let jeffreys_arming_evidence =
         arm_jeffreys_on_prefit_binomial_separation(&mut cfg, opts, y, w, &x_fit, &canonical)?;
@@ -149,7 +150,7 @@ pub(crate) fn optimize_external_design_with_specs(
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     // Before any warm start can reach the state (#2363).
-    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, heuristic_log_lambdas, 0)?;
+    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, 0)?;
     // `W` is the working weight at the cold P-IRLS start under the frozen
     // nuisance, so the domain follows the response's units (#2812, #2902). It
     // needs no inner solve.
@@ -191,8 +192,9 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut outer = loop {
         let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
+                let start = shape.start(opts.fit.start_likelihood.as_ref());
                 let (mut outer, probe) =
-                    search.over_rho_and_shape(&mut state, shape).map_err(refused)?;
+                    search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
                 install_shape(&mut state, &cfg);
@@ -338,7 +340,7 @@ pub(crate) fn optimize_external_design_with_specs(
         hessian: &penalized_hessian,
         railed: &railed,
     };
-    let factors = ModeFactors::at(&fit, y.len(), dense)?;
+    let factors = ModeFactors::at(&fit, dense)?;
     let edf = factors.edf.edf_total;
     // The accepted fit of a Gaussian response is the one without the constraints. What they
     // keep out of the mode is in its residuals.
@@ -356,7 +358,7 @@ pub(crate) fn optimize_external_design_with_specs(
             Some(inference::constrained_posterior(
                 accepted,
                 nearest,
-                &factors.transformed,
+                factors.inverse(),
                 &dispersion,
                 constraints,
             )?)
@@ -419,7 +421,7 @@ pub(crate) fn optimize_external_design_with_specs(
         {
             posterior_center = posterior_center::posterior_center(
                 &fit,
-                &factors,
+                factors.inverse(),
                 &covariance,
                 dispersion.covariance_scale,
             );

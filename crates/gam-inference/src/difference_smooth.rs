@@ -10,6 +10,7 @@ use crate::effects::{
 };
 use crate::interval_reference::IntervalReference;
 use gam_data::{ColumnKindTag, DataSchema};
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_terms::smooth::{TermCollectionSpec, frozen_term_collection_layout};
 use ndarray::{Array2, ArrayView1, ArrayView2, s};
 use serde::Serialize;
@@ -67,21 +68,21 @@ pub struct DifferenceSmoothInputs<'a> {
 pub fn difference_smooth_report(
     inputs: DifferenceSmoothInputs<'_>,
     request: DifferenceSmoothRequest,
-    mut build_design: impl FnMut(Array2<f64>) -> Result<Array2<f64>, String>,
-) -> Result<Vec<DifferenceSmoothRow>, String> {
+    mut build_design: impl FnMut(Array2<f64>) -> Result<Array2<f64>, WorkflowError>,
+) -> Result<Vec<DifferenceSmoothRow>, WorkflowError> {
     let level = request.level.unwrap_or(effects::DEFAULT_BAND_LEVEL);
     if !(0.0 < level && level < 1.0) {
-        return Err("difference_smooth level must be in (0, 1)".to_string());
+        return Err("difference_smooth level must be in (0, 1)".into());
     }
     if request.n < 2 {
-        return Err("difference_smooth n must be at least 2".to_string());
+        return Err("difference_smooth n must be at least 2".into());
     }
     if inputs.schema.columns.len() != inputs.training_feature_ranges.len() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "difference_smooth schema/range mismatch: {} columns but {} training ranges",
             inputs.schema.columns.len(),
             inputs.training_feature_ranges.len()
-        ));
+        )).into());
     }
 
     let names = || inputs.schema.columns.iter().map(|column| &column.name).collect::<Vec<_>>();
@@ -108,7 +109,7 @@ pub fn difference_smooth_report(
     if levels.len() < 2 {
         return Err(format!(
             "group column {group:?} must have at least two saved levels"
-        ));
+        ).into());
     }
     let code = |level: &String| {
         levels.iter().position(|saved| saved == level).ok_or_else(|| {
@@ -125,21 +126,21 @@ pub fn difference_smooth_report(
             .collect(),
     };
     if pairs.is_empty() {
-        return Err("difference_smooth requires at least one level pair".to_string());
+        return Err("difference_smooth requires at least one level pair".into());
     }
     if let Some((level, _)) = pairs.iter().find(|(left, right)| left == right) {
         return Err(format!(
             "difference_smooth pair levels must differ; got {:?} twice",
             levels[*level]
-        ));
+        ).into());
     }
 
     let (lo, hi) = inputs.training_feature_ranges[view_idx];
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "difference_smooth view range for {:?} must be finite and increasing; got ({lo:?}, {hi:?})",
             request.view
-        ));
+        )).into());
     }
     let step = (hi - lo) / (request.n - 1) as f64;
     let grid: Vec<f64> = (0..request.n)
@@ -163,7 +164,9 @@ pub fn difference_smooth_report(
     // column (`0 + …`, an anchored B-spline) starts every block one column
     // earlier than `1 + linear_terms.len()` (#3522).
     let layout = frozen_term_collection_layout(inputs.termspec, inputs.training_feature_ranges)
-        .map_err(|error| format!("difference_smooth coefficient layout: {error}"))?;
+        .map_err(|error| {
+            FitFailure::from(error).context("difference_smooth coefficient layout")
+        })?;
     // The slopes of `x:g` are part of the curves that are compared, and not an effect to average
     // over.
     let main_effects: Vec<&str> = inputs
@@ -190,8 +193,7 @@ pub fn difference_smooth_report(
             level,
             simulations: match request.n_sim {
                 Some(simulations) => simulations,
-                None => effects::simultaneous_band_simulations(level)
-                    .map_err(|error| error.to_string())?,
+                None => effects::simultaneous_band_simulations(level)?,
             },
             seed: request.seed.unwrap_or(effects::DEFAULT_SIMULATION_SEED),
         })
@@ -206,18 +208,18 @@ pub fn difference_smooth_report(
         let left = build_design(rows(level_1))?;
         let right = build_design(rows(level_2))?;
         if left.raw_dim() != right.raw_dim() {
-            return Err(format!(
+            return Err(FitFailure::invariant(format!(
                 "difference_smooth candidate designs disagree in shape: {:?} vs {:?}",
                 left.raw_dim(),
                 right.raw_dim()
-            ));
+            )).into());
         }
         if left.ncols() != layout.ncols() {
-            return Err(format!(
+            return Err(FitFailure::invariant(format!(
                 "difference_smooth candidate design has {} columns but the model layout spans {}",
                 left.ncols(),
                 layout.ncols()
-            ));
+            )).into());
         }
         // Pair orientation is level_1 - level_2, matching the row labels.
         let mut contrast = &left - &right;
@@ -238,8 +240,7 @@ pub fn difference_smooth_report(
             contrast.view(),
             band_options,
             inputs.reference,
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         for (index, &x) in grid.iter().enumerate() {
             output.push(DifferenceSmoothRow {
                 view_value: BTreeMap::from([(request.view.clone(), x)]),
@@ -267,7 +268,7 @@ fn complete_template(
     template: &BTreeMap<String, f64>,
     schema: &DataSchema,
     ranges: &[(f64, f64)],
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, FitFailure> {
     schema
         .columns
         .iter()
@@ -275,14 +276,16 @@ fn complete_template(
         .map(|(column, &(lo, hi))| match (template.get(&column.name), column.kind) {
             (Some(&value), _) => Ok(value),
             (None, ColumnKindTag::Categorical) if column.levels.is_empty() => {
-                Err(format!("categorical column {:?} has no saved levels", column.name))
+                let reason = format!("categorical column {:?} has no saved levels", column.name);
+                Err(FitFailure::input(reason))
             }
             (None, ColumnKindTag::Categorical | ColumnKindTag::Binary) => Ok(0.0),
             (None, ColumnKindTag::Continuous) if lo.is_finite() && hi.is_finite() => {
                 Ok(0.5 * (lo + hi))
             }
             (None, ColumnKindTag::Continuous) => {
-                Err(format!("training range for {:?} must be finite", column.name))
+                let reason = format!("training range for {:?} must be finite", column.name);
+                Err(FitFailure::input(reason))
             }
         })
         .collect()
@@ -313,13 +316,13 @@ fn subtract_ranges(ranges: &[(usize, usize)], excluded: &[(usize, usize)]) -> Ve
     output
 }
 
-fn zero_ranges(design: &mut Array2<f64>, ranges: &[(usize, usize)]) -> Result<(), String> {
+fn zero_ranges(design: &mut Array2<f64>, ranges: &[(usize, usize)]) -> Result<(), FitFailure> {
     for &(start, end) in ranges {
         if start > end || end > design.ncols() {
-            return Err(format!(
+            return Err(FitFailure::invariant(format!(
                 "difference_smooth design range {start}..{end} exceeds {} columns",
                 design.ncols()
-            ));
+            )));
         }
         if start < end {
             design.slice_mut(s![.., start..end]).fill(0.0);
@@ -350,11 +353,11 @@ mod tests {
     /// The engine's own prediction builder, so the columns are the real layout's.
     fn engine_design(
         spec: &TermCollectionSpec,
-    ) -> impl FnMut(Array2<f64>) -> Result<Array2<f64>, String> {
+    ) -> impl FnMut(Array2<f64>) -> Result<Array2<f64>, WorkflowError> {
         move |rows| {
             gam_terms::smooth::build_term_collection_prediction_design(rows.view(), spec)
                 .map(|design| design.design.to_dense())
-                .map_err(|error| error.to_string())
+                .map_err(|error| FitFailure::from(error).into())
         }
     }
 

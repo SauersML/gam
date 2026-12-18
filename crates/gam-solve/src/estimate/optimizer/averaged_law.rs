@@ -14,8 +14,9 @@
 //! The published coefficients stay where they are. How far they are from the average's mean belongs
 //! to their uncertainty.
 
-use super::inference::{AcceptedFit, inverse_root};
-use super::inference_factor::OriginalBasisHessianFactor;
+use super::inference::AcceptedFit;
+use super::inference_factor::InverseHessian;
+use super::mode_inverse::ModeInverse;
 use super::posterior_center::{NearestLaw, nearest_law, row_spreads};
 use super::*;
 use crate::estimate::penalty::map_hessian_to_original_basis;
@@ -39,7 +40,6 @@ const MOST_FITS: usize = 30;
 /// The fit at other strengths than the accepted ones.
 struct Reference {
     place: Place,
-    factor: InferenceHessianFactor,
     /// `Z` with `Z·Zᵀ = H⁻¹`.
     inverse_root: Array2<f64>,
 }
@@ -80,17 +80,9 @@ impl Reference {
             ));
         }
         let hessian = map_hessian_to_original_basis(&pirls)?;
-        let penalized = pirls.reparam_result.e_transformed.nrows();
-        let transformed = &pirls.stabilizedhessian_transformed;
-        let factor = InferenceHessianFactor::new(transformed, state.y.len(), penalized)?;
         let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
-        let place = Place { rho, lambdas, pirls, hessian };
-        let (qs, label) = (&place.pirls.reparam_result.qs, "the average over the smoothing parameters");
-        let original = OriginalBasisHessianFactor::new(&place.hessian, Some(&factor), qs, label)
-            .map_err(|error| EstimationError::RemlOptimizationFailed(error.to_string()))?;
-        let inverse_root = inverse_root(&place.accepted(fit), &original)?;
-        drop(original);
-        Ok(Self { place, factor, inverse_root })
+        let inverse_root = ModeInverse::of(state, &pirls, &lambdas)?.into_root();
+        Ok(Self { place: Place { rho, lambdas, pirls, hessian }, inverse_root })
     }
 }
 
@@ -133,8 +125,10 @@ pub(super) fn averaged_law(
         let at = reference.as_ref().map_or(*fit, |reference| reference.place.accepted(fit));
         let noise = scale * profiled_ratio(at.pirls, fit.pirls);
         let look = |quadratic: &QuadraticFit<'_>| {
+            let own = reference.as_ref().map(|reference| &reference.inverse_root);
+            let inverse_root = own.unwrap_or(inverse_root);
             let averages = quadratic
-                .averages(searched, None, Some(&information))
+                .averages(inverse_root, searched, None, Some(&information))
                 .map_err(|error| error.to_string())?;
             let (centres, farthest) = quadratic.centres(&averages, &information);
             if farthest > SETTLED && fits < MOST_FITS {
@@ -146,8 +140,6 @@ pub(super) fn averaged_law(
                      deviations from where they have their mass."
                 );
             }
-            let own = reference.as_ref().map(|reference| &reference.inverse_root);
-            let inverse_root = own.unwrap_or(inverse_root);
             let law = quadratic
                 .combined(averages, rho_covariance, slopes)
                 .map_err(|error| error.to_string())?;
@@ -218,12 +210,13 @@ impl AveragedLaw {
     ) -> Result<Array2<f64>, String> {
         let centre = coefficients(fit.pirls) + &law.shift;
         let at = self.reference.as_ref().map_or(*fit, |reference| reference.place.accepted(fit));
-        let own = self.reference.as_ref().map(|Reference { factor, inverse_root, .. }| {
+        let own = self.reference.as_ref().map(|Reference { inverse_root, .. }| {
             let scale = scale * profiled_ratio(at.pirls, fit.pirls);
-            let root = inverse_root * scale.sqrt();
-            row_spreads(&at, factor, Some(&fast_ata(&root.t())), scale)
+            let inverse = InverseHessian::Root(inverse_root);
+            let covariance = fast_ata(&inverse_root.t()) * scale;
+            row_spreads(&at, inverse, Some(&covariance), scale)
                 .map_err(|error| error.to_string())
-                .and_then(|spreads| nearest_law(&at, factor, spreads, Some(&root), scale))
+                .and_then(|spreads| nearest_law(&at, inverse, spreads, scale))
                 .unwrap_or_else(|reason| {
                     log::warn!(
                         "The default bands average over the smoothing parameters about a mode, not \

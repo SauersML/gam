@@ -5,10 +5,10 @@
 //! front doors render [`saved_model_report_input`] with the diagnostics that
 //! `gam_inference::predict::model_report` adds for the rows they are given.
 
+use crate::fit_orchestration::{FitFailure, WorkflowError};
 use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
-    FittedFamily, FittedModel, FittedModelError, GroupMetadata, PredictModelClass,
-    SavedDeploymentExtension,
+    FittedFamily, FittedModel, GroupMetadata, PredictModelClass, SavedDeploymentExtension,
 };
 use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
@@ -253,21 +253,23 @@ impl SummaryPredictorBlock<'_> {
 pub(super) fn summary_predictor_blocks<'a>(
     model: &'a FittedModel,
     fit: &'a gam_solve::estimate::UnifiedFitResult,
-) -> Result<Vec<SummaryPredictorBlock<'a>>, String> {
+) -> Result<Vec<SummaryPredictorBlock<'a>>, WorkflowError> {
     use gam_solve::estimate::{BlockRole, SummaryBlockOffset};
     let payload = model.payload();
     if matches!(payload.family_state, FittedFamily::TransformationNormal { .. }) {
         return Err("a term of a transformation-normal model has coefficients for every basis \
                     function of the response, so it has no table of its own"
-            .to_string());
+            .into());
     }
     let frozen = |spec: Option<&'a TermCollectionSpec>, field: &'static str| {
         let spec = spec.ok_or_else(|| {
-            format!("model was saved without `{field}`; refit to recover the per-smooth table")
+            FitFailure::input(format!(
+                "model was saved without `{field}`; refit to recover the per-smooth table"
+            ))
         })?;
         spec.validate_frozen(field)
-            .map_err(|err| format!("saved `{field}` failed validation: {err}"))?;
-        Ok::<_, String>(spec)
+            .map_err(|err| FitFailure::input(format!("saved `{field}` failed validation: {err}")))?;
+        Ok::<_, FitFailure>(spec)
     };
     if !matches!(payload.family_state, FittedFamily::MarginalSlope { .. }) {
         let spec = frozen(payload.resolved_termspec.as_ref(), "resolved_termspec")?;
@@ -280,11 +282,11 @@ pub(super) fn summary_predictor_blocks<'a>(
             }
             None => {
                 let roles: Vec<&str> = fit.blocks.iter().map(|block| block.role.name()).collect();
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "no block of the saved fit carries the `resolved_termspec` predictor (block \
                      roles: {roles:?}), so its coefficient and smoothing-parameter offsets are \
                      unknown"
-                ));
+                )).into());
             }
             Some(index) => {
                 let block = &fit.blocks[index];
@@ -294,7 +296,8 @@ pub(super) fn summary_predictor_blocks<'a>(
                 let placement = if royston_parmar {
                     SummaryBlockPlacement::CovariateTail {
                         block,
-                        time_columns: royston_parmar_time_columns(model)?,
+                        time_columns: royston_parmar_time_columns(model)
+                            .map_err(FitFailure::input)?,
                     }
                 } else if index == 0 && block.role != BlockRole::Threshold {
                     SummaryBlockPlacement::Leading
@@ -306,7 +309,7 @@ pub(super) fn summary_predictor_blocks<'a>(
                     penalties: fit.blocks[..index].iter().map(|b| b.lambdas.len()).sum(),
                 };
                 if !matches!(placement, SummaryBlockPlacement::Leading) {
-                    validate_block_totals(fit)?;
+                    validate_block_totals(fit).map_err(FitFailure::input)?;
                 }
                 (offset, placement)
             }
@@ -331,7 +334,7 @@ pub(super) fn summary_predictor_blocks<'a>(
             predictors.push(SummaryPredictorBlock {
                 predictor: Some(predictor),
                 spec: frozen(spec, spec_field)
-                    .map_err(|reason| format!("{predictor} predictor: {reason}"))?,
+                    .map_err(|error| error.context(format!("{predictor} predictor")))?,
                 spec_field,
                 offset,
                 placement: SummaryBlockPlacement::Whole(block),
@@ -340,13 +343,13 @@ pub(super) fn summary_predictor_blocks<'a>(
         offset.coefficients += block.beta.len();
         offset.penalties += block.lambdas.len();
     }
-    validate_block_totals(fit)?;
+    validate_block_totals(fit).map_err(FitFailure::input)?;
     for (predictor, role) in [("marginal", BlockRole::Location), ("slope", BlockRole::Scale)] {
         if !predictors.iter().any(|block| block.predictor == Some(predictor)) {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "{predictor} predictor: the saved marginal-slope fit has no {} block",
                 role.name()
-            ));
+            )).into());
         }
     }
     Ok(predictors)
@@ -496,13 +499,14 @@ pub fn saved_predictor_designs(
     model: &FittedModel,
     fit: &UnifiedFitResult,
     context: &str,
-) -> Result<Vec<SavedPredictorDesign>, String> {
-    let ranges = summary_training_ranges(model)?;
+) -> Result<Vec<SavedPredictorDesign>, WorkflowError> {
+    let ranges = summary_training_ranges(model).map_err(FitFailure::input)?;
     summary_predictor_blocks(model, fit)?
         .into_iter()
         .map(|predictor| {
-            let replayed = replay_predictor(predictor, ranges)?;
-            let offset = replayed_penalty_offset(&replayed, fit, context)?;
+            let replayed = replay_predictor(predictor, ranges).map_err(FitFailure::input)?;
+            let offset =
+                replayed_penalty_offset(&replayed, fit, context).map_err(FitFailure::input)?;
             Ok(SavedPredictorDesign {
                 predictor: replayed.predictor.predictor,
                 design: replayed.design,
@@ -763,7 +767,7 @@ fn summary_information_criteria(
 /// convergence certificate.
 ///
 /// The error keeps the category of the step that refused: a saved payload this
-/// binary cannot read is a [`FittedModelError`] (a data refusal), a dispersion
+/// binary cannot read is a data refusal, a dispersion
 /// or criterion the engine cannot form is the engine's own [`EstimationError`],
 /// and a fit whose recorded evidence contradicts itself is a fit-result
 /// invariant. Front ends classify the failure from that category (gam#4471).
@@ -771,8 +775,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     if let Some((feature_columns, fit)) = model.saved_residual_cascade()? {
         return Ok(residual_cascade_summary(model, feature_columns, &fit));
     }
-    let fit = fit_result_from_saved_model_for_prediction(model)
-        .map_err(|reason| FittedModelError::MissingField { reason })?;
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
     let tables = summary_term_tables(model, &fit);
     let (parametric_terms, parametric_terms_unavailable) = match tables.parametric {
         Ok(rows) => (rows, None),
@@ -1056,8 +1059,8 @@ fn serialize_rows<S: serde::Serializer>(
 fn comparison_candidate(
     name: String,
     model: &FittedModel,
-) -> Result<gam_solve::evidence::ComparisonCandidate, String> {
-    let summary = saved_model_summary(model).map_err(|error| error.to_string())?;
+) -> Result<gam_solve::evidence::ComparisonCandidate, WorkflowError> {
+    let summary = saved_model_summary(model)?;
     // A survival model goes by its baseline or its predictors, and these are what two models of
     // one likelihood may differ in.
     let family = match &model.payload().family_state {
@@ -1077,7 +1080,7 @@ fn comparison_candidate(
             .unwrap_or("its summary publishes no corrected AIC");
         return Err(format!(
             "compare_models: model '{name}' cannot be ranked on aic_corrected: {reason}"
-        ));
+        ).into());
     };
     let edf_conditional = summary
         .edf_total
@@ -1101,12 +1104,12 @@ fn comparison_candidate(
 /// every front door (`gam compare`, `gamfit.compare_models`) serializes.
 pub fn compare_saved_models(
     models: &[(String, &FittedModel)],
-) -> Result<gam_solve::evidence::ModelComparison, String> {
+) -> Result<gam_solve::evidence::ModelComparison, WorkflowError> {
     let candidates = models
         .iter()
         .map(|(name, model)| comparison_candidate(name.clone(), model))
-        .collect::<Result<Vec<_>, String>>()?;
-    gam_solve::evidence::compare_models(candidates)
+        .collect::<Result<Vec<_>, WorkflowError>>()?;
+    Ok(gam_solve::evidence::compare_models(candidates)?)
 }
 
 #[derive(Serialize)]
@@ -1464,11 +1467,8 @@ pub struct SummaryOuterCertificate {
 pub fn saved_model_report_input(
     model: &FittedModel,
     model_path: String,
-) -> Result<ReportInput, String> {
-    if let Some((feature_columns, fit)) = model
-        .saved_residual_cascade()
-        .map_err(|err| err.to_string())?
-    {
+) -> Result<ReportInput, WorkflowError> {
+    if let Some((feature_columns, fit)) = model.saved_residual_cascade()? {
         return Ok(residual_cascade_report_input(
             model,
             model_path,
@@ -1530,9 +1530,9 @@ pub fn saved_model_report_input(
         formula: model.payload().formula.clone(),
         n_obs: Some(fit.training_sample_size()),
         deviance: fit.deviance,
-        reml_score: fit
-            .comparable_reml_score()
-            .map_err(|err| format!("failed to compute comparable REML score: {err}"))?,
+        reml_score: fit.comparable_reml_score().map_err(|reason| {
+            FitFailure::input(format!("failed to compute comparable REML score: {reason}"))
+        })?,
         raw_reml_score: fit.reml_score(),
         iterations: fit.outer_iterations,
         convergence_status: fit
@@ -1586,26 +1586,6 @@ fn residual_cascade_report_input(
     feature_columns: &[String],
     fit: &gam_solve::residual_cascade::ResidualCascadeFit,
 ) -> ReportInput {
-    let lambda = fit.lambda();
-    let mut notes = vec![format!(
-        "Multiresolution residual cascade for s({features}): λ={lambda:.4e}, \
-         σ²={sigma2:.4e}, levels={levels}, centers={centers}, coeffs={coeffs}. \
-         Coefficients, log-determinant and posterior variance come from one exact \
-         sparse Cholesky factor. The coefficients weight nested bumps and have no \
-         reading one by one, so no coefficient table is shown.",
-        features = feature_columns.join(", "),
-        sigma2 = fit.sigma2,
-        levels = fit.num_levels(),
-        centers = fit.num_centers(),
-        coeffs = fit.num_coeffs(),
-    )];
-    if let Some(refinement) = fit.refinement.as_ref() {
-        notes.push(format!(
-            "Refinement stopped because one more level would improve the penalized objective by \
-             only {:.2e}, and it has to earn {:.2e}.",
-            refinement.gain, refinement.tolerance,
-        ));
-    }
     ReportInput {
         model_path,
         family_name: model.display_family_name(),

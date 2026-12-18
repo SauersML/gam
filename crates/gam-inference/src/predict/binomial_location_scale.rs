@@ -255,8 +255,9 @@ mod tests {
     use super::*;
     use crate::predict::test_support::{intercepts, mean_fit};
     use crate::predict::{BandRequest, InferenceCovarianceMode, RowTerms, with_posterior};
-    use gam_math::probability::normal_pdf;
+    use gam_math::probability::{normal_cdf, normal_pdf};
     use gam_problem::StandardLink;
+    use gam_solve::model_types::UnifiedFitResult;
     use ndarray::array;
 
     /// Intercept-only blocks and, past the first two coefficients, a cubic warp.
@@ -273,6 +274,16 @@ mod tests {
                 centred: false,
             }),
         }
+    }
+
+    /// The published mean of the only row.
+    fn mean(beta: &Array1<f64>, fit: &UnifiedFitResult, input: &PredictInput) -> f64 {
+        with_posterior(&model(beta), fit, None, |posterior| {
+            posterior.predict(input, RowTerms::default())
+        })
+        .and_then(|prediction| prediction)
+        .expect("a prediction")
+        .mean[0]
     }
 
     #[test]
@@ -311,6 +322,65 @@ mod tests {
             let second = model(&beta).gradient(&input, 1..2).expect("the second row's");
             assert_eq!(second.row(0), gradient.row(1));
         }
+    }
+
+    /// `E[Φ(−t/σ)]` over the posterior of `t` and `log σ`. Given `log σ` the argument is normal, so the
+    /// expected value is one integral of `Φ(−m/√(σ² + v))` over `log σ`. The rule for two variables has
+    /// 51 nodes in each, which leaves 0.008 where `log σ` has a standard deviation of 3.
+    #[test]
+    fn the_mean_is_the_integral_over_threshold_and_scale() {
+        let beta: Array1<f64> = array![-0.4, -1.3];
+        let input = intercepts(array![0.0], array![0.0]);
+        for ([threshold, cross, scale], bar) in [
+            ([0.02_f64, 0.05, 0.3], 1e-10),
+            ([0.2, 1.5, 20.0], 1e-3),
+            ([0.2, 0.0, 10.0], 0.01),
+        ] {
+            let step = 1e-3;
+            let exact: f64 = (-9000..=9000)
+                .map(|node| {
+                    let deviate = step * f64::from(node);
+                    let log_sigma = beta[1] + scale.sqrt() * deviate;
+                    let centre = beta[0] + cross / scale * (log_sigma - beta[1]);
+                    let variance = threshold - cross * cross / scale;
+                    let argument = -centre / (log_sigma.exp().powi(2) + variance).sqrt();
+                    step * normal_pdf(deviate) * normal_cdf(argument)
+                })
+                .sum();
+            let fit = mean_fit(beta.clone(), array![[threshold, cross], [cross, scale]]);
+            let found = mean(&beta, &fit, &input);
+            assert!((found - exact).abs() < bar, "{found}, not {exact}, with Var(log σ) = {scale}");
+        }
+    }
+
+    /// With a warp the mean is that of the probabilities of drawn coefficients. Their normal law
+    /// gives some warps that fall somewhere. A saved model may not have one, so `η` is added up here.
+    #[test]
+    fn the_mean_of_a_warped_link_is_that_of_its_draws() {
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, StandardNormal};
+        let beta: Array1<f64> = array![-0.4, -1.3, 0.25, 0.10, 0.05, 0.02, 0.05, 0.10];
+        let variances: Array1<f64> = array![0.2, 10.0, 0.4, 0.3, 0.2, 0.1, 0.1, 0.1];
+        let input = intercepts(array![0.0], array![0.0]);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(99);
+        let warp = model(&beta).link_wiggle.expect("a warp");
+        let draws = 80_000;
+        let sampled = (0..draws)
+            .map(|_| {
+                let drawn = Array1::from_shape_fn(beta.len(), |index| {
+                    let deviate: f64 = StandardNormal.sample(&mut rng);
+                    beta[index] + variances[index].sqrt() * deviate
+                });
+                let (argument, _, _) = standardized_argument(drawn[0], drawn[1]);
+                let basis = warp.basis_row_scalar(argument).expect("a row");
+                normal_cdf(argument + basis.dot(&drawn.slice(s![2..])))
+            })
+            .sum::<f64>()
+            / f64::from(draws);
+        let fit = mean_fit(beta.clone(), Array2::from_diag(&variances));
+        let found = mean(&beta, &fit, &input);
+        // Five standard errors of the draws are 0.009, and the rule itself leaves up to 0.01.
+        assert!((found - sampled).abs() < 0.02, "{found}, and the draws have {sampled}");
     }
 
     /// `Var(q) = g·V·gᵀ` with `g = (−1/σ, t/σ)`, on the scale of `q`, not of the probability, whose

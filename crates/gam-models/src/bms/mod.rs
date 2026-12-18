@@ -11,7 +11,7 @@
 
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
-    CustomFamily, CustomFamilyWarmStart, EvalMode,
+    CustomFamily, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
@@ -397,31 +397,13 @@ mod second_correction_traces;
 #[cfg(test)]
 mod anchor_law_2926_tests;
 #[cfg(test)]
-mod closed_form_certificate_2926_tests;
-#[cfg(test)]
-mod conditional_law_gate_tests;
-#[cfg(test)]
 mod empirical_grid_fit_3452_tests;
-#[cfg(test)]
-mod empirical_grid_sampling_3452_tests;
-#[cfg(test)]
-mod empirical_intercept_solve_tests;
-#[cfg(test)]
-mod empirical_measure_2484_tests;
 #[cfg(test)]
 mod thread_count_sums_tests;
 #[cfg(test)]
-mod first_stage_variance_stage_tests;
-#[cfg(test)]
 mod flex_row_tests;
 #[cfg(test)]
-mod latent_measure_2768_tests;
-#[cfg(test)]
-mod local_law_replay_2929_tests;
-#[cfg(test)]
 mod multistart_member_2359_tests;
-#[cfg(test)]
-mod normal_screen_2926_tests;
 #[cfg(test)]
 mod residual_score_zeta_2985_tests;
 #[cfg(test)]
@@ -450,14 +432,13 @@ pub use residual_repair::{
 
 // pub(crate) re-exports for internal callers:
 pub(crate) use block_specs::push_deviation_aux_blockspecs;
-pub use block_specs::{BmsMarginalJacobian, BmsSlopeJacobian};
+pub use block_specs::{BmsSurfaceJacobian, BmsSurfaces};
 pub(crate) use family::{
     BernoulliMarginalLinkMap, bernoulli_marginal_link_map,
     build_link_deviation_block_from_knots_design_seed_and_weights,
     build_score_warp_deviation_block_from_seed,
 };
 pub(crate) use gradient_paths::MarginalSlopeCovarianceRef;
-pub(crate) use gradient_paths::weighted_location_scale;
 pub(crate) use gradient_paths::{
     signed_probit_neglog_derivatives_up_to_fourth, unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,

@@ -399,10 +399,11 @@ mod tests {
         };
         let range = (2.0, 5.0);
         let length = range.1 - range.0;
-        for (label, order, knotspec) in [
-            ("order 2", 2, knots.clone()),
-            ("order 3", 3, knots),
-            ("cubic regression", 2, natural),
+        // Order 3 needs the slopes at the ends, which are differences here.
+        for (label, order, knotspec, bar) in [
+            ("order 2", 2, knots.clone(), 1e-8),
+            ("order 3", 3, knots, 2e-2),
+            ("cubic regression", 2, natural, 1e-8),
         ] {
             let mut spec = spec(order, knotspec);
             let built = build_bspline_basis_1d(x.view(), &spec).unwrap();
@@ -445,7 +446,7 @@ mod tests {
             }
             for ratio in &ratios {
                 assert!(
-                    (ratio / ratios[0] - 1.0).abs() < 2e-2,
+                    (ratio / ratios[0] - 1.0).abs() < bar,
                     "{label}: the ridge is not a multiple of the free function's energy: {ratios:?}"
                 );
             }

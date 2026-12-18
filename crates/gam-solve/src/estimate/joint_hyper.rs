@@ -286,7 +286,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             &self.reml_state,
             &resolved_likelihood_scale,
             k,
-            None,
             external_hyper_count,
         )
     }

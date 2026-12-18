@@ -101,6 +101,14 @@ impl SparseFactor {
         Self::leaf(FactorColumns::Sparse(x.clone()))
     }
 
+    /// Whether some of its columns are stored by their nonzeros.
+    pub(super) fn has_sparse_rows(&self) -> bool {
+        let full = |block: &FactorColumns| {
+            matches!(block, FactorColumns::Ones(_) | FactorColumns::Dense(_))
+        };
+        !self.columns.iter().all(full)
+    }
+
     fn raw_ncols(&self) -> usize {
         self.columns.iter().map(FactorColumns::ncols).sum()
     }
@@ -982,6 +990,34 @@ mod tests {
         let factored = DesignMatrix::Dense(design).with_sparse_factor();
         assert!(factored.as_dense_ref().is_none());
         close(&factored.to_dense(), &product);
+    }
+
+    #[test]
+    fn a_matrix_less_a_product_is_a_matrix_and_keeps_its_factor() {
+        let (n, q) = (3_000, 60);
+        let sparse = banded(n, q, 6);
+        let z = matrix(q, q - 1, 8);
+        let product = DesignMatrix::Sparse(sparse.clone()).to_dense().dot(&z);
+        let (columns, coefficients) = (matrix(n, 2, 4), matrix(2, q - 1, 5));
+        let expected = &product - &columns.dot(&coefficients);
+        let less = |design: DenseDesignMatrix| {
+            design.minus_product(columns.view(), coefficients.view())
+        };
+
+        let factored = less(DenseDesignMatrix::from_sparse_product(product.clone(), &sparse, &z));
+        let factored = factored.expect("a product that is written out");
+        let full = less(DenseDesignMatrix::from(product)).expect("a matrix");
+        for design in [&factored, &full] {
+            assert!(design.is_materialized_dense());
+            close(&design.to_dense(), &expected);
+        }
+        let by_nonzeros = DesignMatrix::Dense(factored).with_sparse_factor();
+        assert!(by_nonzeros.as_dense_ref().is_none());
+        close(&by_nonzeros.to_dense(), &expected);
+        assert!(DesignMatrix::Dense(full).with_sparse_factor().as_dense_ref().is_some());
+
+        let operator = DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(sparse)));
+        assert!(less(operator).is_none());
     }
 
     /// At `mean/scale = 1e8` the raw column's `Σwx²` holds none of the digits

@@ -10,7 +10,7 @@ pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8
 pub(crate) use gam::sample::SamplingConfig;
 
 pub(crate) use gam::data::{
-    EncodedDataset as Dataset, UnseenCategoryPolicy,
+    DataSchema, EncodedDataset as Dataset, UnseenCategoryPolicy,
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
@@ -169,7 +169,3 @@ fn run() -> CliResult<()> {
         Command::ForecastEvents(args) => run_forecast_events(args),
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/src_modules/misc/cli_tests.rs"]
-mod cli_tests;

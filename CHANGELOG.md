@@ -1,5 +1,26 @@
 ## Unreleased
 
+- **Standard errors beside a bound no longer depend on the unit of the covariate.** The corrected error of a
+  coefficient with a lower or upper limit adds what the uncertainty of the smoothing contributes. Where the
+  data leave the coefficient near its limit, that part was computed with the curvature of another coefficient.
+  For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
+  depending on the unit; it is 0.048. Fits with shape
+  constraints use the same calculation.
+- **Event histories with a latent factor are right just after an event.** When events of one person follow each
+  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
+  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
+  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
+  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
+  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
+- **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
+  with several predictors, the rounding of a penalty near the top of its range covered the information in the
+  data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
+  one fit we looked at.
+- **Very wide fits no longer compute with wrong matrix products.** On Intel and AMD processors with several
+  threads, a product of two matrices could have wrong entries in a few columns, without a message, when its
+  result was wider than a limit set by the third-level cache: from about 4,700 columns with 32 MB, 1,200 with
+  8 MB. The fault was in the matrix library, whose authors have withdrawn that version. gam now uses the
+  repaired one.
 - **The errors of a yes/no marginal slope belong to the length scale it ended on.** When the score depends on the
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
@@ -44,6 +65,8 @@
   splines, survival predictions and several likelihoods, so the last digits of many fits can change.
 - **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
   were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **Rust: `EuclideanManifold`, `CircleManifold` and `TorusManifold` are one type, `FlatManifold`.** Write
+  `FlatManifold::euclidean(dim)` and `FlatManifold::torus(dim)`; the circle is `FlatManifold::torus(1)`.
 - **Rust: the crate `gam-predict` is now the module `gam_inference::predict`.** Its paths through `gam` stay
   the same.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
@@ -57,6 +80,12 @@
   posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
   the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
+- **Constraints can stand beside `bounded()`.** `linear(x, min=0)`, `nonnegative(x)` and smooths with a
+  `shape=` were refused in a formula with `bounded(z, min=0, max=1)`. The fit now keeps both.
+- **A smooth of a Poisson fit no longer loses its p-value to rounding.** That happened when its penalties had
+  very different scales, or beside a smooth with nearly equal columns. In 400 simulated tables, each fitted
+  with weights and with repeated rows, 163 of 1,600 p-values were missing in 0.1.277 and none is now
+  ([#4645](https://github.com/SauersML/gam/issues/4645)).
 - **Draws of a survival model with late entry and few events reach a baseline that hardly rises.** The
   posterior can have a narrow corner there, which the chains seldom entered without any sign of it. With 24
   events the level of a Weibull hazard spread up to 16% too little.
@@ -101,8 +130,12 @@
   The old one kept falling along shapes that bend the link until the curvature of the likelihood cancels,
   and the search followed them away from the data. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change. With few events such a fit can be slow: `beta-logistic` took over a
-  minute on one of those tables, with 19 events.
+  `reml_score` of these fits change.
+- **A `beta-logistic` fit is no longer slow with few events.** Where the two ends of the link differ a lot,
+  its tail probabilities came from an integral that ran to its limit of steps and was still wrong in the
+  seventh digit. They now come from a series or a continued fraction. Of those 18 tables one with 27
+  events took about 50 seconds and one with 19 events over a minute. Now each takes at most 0.6 seconds,
+  with the same errors. On 20,000 rows `beta-logistic` takes 5 to 9 seconds, where `probit` takes one.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
@@ -113,10 +146,16 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
-- **`sample()` draws from the exact posterior of a marginal-slope model of a yes/no response.** The
-  draws came from a normal approximation, cut at the constraints of a warp or of a link deviation.
-  They now come from the model's own likelihood, with `method == "hmc"`. Without such constraints
-  they carry the uncertainty of the score's estimated law, as before.
+- **`sample()` draws from the exact posterior of a marginal-slope model.** For a yes/no response and
+  for survival times the draws came from a normal approximation, cut at the constraints of the model.
+  They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a
+  warp or a link deviation has no constraints, and its draws carry the uncertainty of the score's
+  estimated law, as before.
+- **A survival marginal slope with several normal scores can be saved.** It could be fitted, but the saved
+  model was refused, so it could neither predict nor be sampled. Scores with an estimated distribution
+  were saved before too.
+- **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
+  saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With
   `survival_likelihood="latent"` or `"latent-binary"` the draws came from a normal approximation. They
   now come from the model's own likelihood, with `method == "hmc"`. A fit whose events are separated by
@@ -161,11 +200,6 @@
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.
 
-- **Yes/no, count and other non-normal models with many groups or curves need fewer passes over the
-  rows.** Where the likelihood is skewed along several directions, the criterion is corrected for
-  every pair and every triple of them, with eight passes over all rows for each triple. With 50
-  directions that made 162,000 passes for one value. Pairs and triples that together change the
-  criterion by less than it resolves are now left out, and what they add up to counts as its error.
 - **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
@@ -425,7 +459,6 @@ Refused, or no answer:
 - A Weibull fit, or a fit of several causes, in which every row enters after time 0 can be refused ([#4593](https://github.com/SauersML/gam/issues/4593)).
 - A survival marginal-slope fit can be refused or run very long, also on ordinary data. On the code of the day before this release, of 11 simulated tables of 1,200 people 3 ended without a model, and one of 5,000 people did after 25 minutes ([#4644](https://github.com/SauersML/gam/issues/4644)). It also happens with few events ([#3209](https://github.com/SauersML/gam/issues/3209)), on one table with 195,780 rows and on one with 160 rows and two smooths.
 - A survival marginal-slope fit with the same smooth in both formulas can be refused although the data have a time trend. We saw it on 3 of 14 simulated tables that the solver before this one fits.
-- A smooth of a Poisson fit can come without a p-value, less often than in 0.1.277: in 400 simulated tables of 150 rows 8 to 30 times, before 11 to 56. The row in `summary()` gives the reason. `compare_models` can still compare the models with and without the smooth ([#4645](https://github.com/SauersML/gam/issues/4645)).
 
 Slow:
 

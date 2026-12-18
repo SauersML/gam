@@ -1,6 +1,7 @@
 //! Per-term diagnostics of a standard GAM's additive predictor, evaluated on a
 //! design built at caller-supplied rows.
 
+use gam_models::fit_orchestration::FitFailure;
 use ndarray::{ArrayView1, ArrayView2, s};
 use std::ops::Range;
 
@@ -18,21 +19,21 @@ pub fn term_variance_shares(
     design: ArrayView2<'_, f64>,
     beta: ArrayView1<'_, f64>,
     blocks: &[(String, Range<usize>)],
-) -> Result<Vec<(String, f64)>, String> {
+) -> Result<Vec<(String, f64)>, FitFailure> {
     let p = beta.len();
     if design.ncols() < p {
-        return Err(format!(
+        return Err(FitFailure::invariant(format!(
             "term variance shares need a design with at least the {p} coefficient columns, got {}",
             design.ncols()
-        ));
+        )));
     }
     if let Some((name, block)) = blocks
         .iter()
         .find(|(_, block)| block.start > block.end || block.end > p)
     {
-        return Err(format!(
+        return Err(FitFailure::invariant(format!(
             "term variance shares: block {block:?} of term {name:?} lies outside the {p} coefficients"
-        ));
+        )));
     }
     let n = design.nrows() as f64;
     let mut centered = design.slice(s![.., ..p]).dot(&beta);
@@ -43,10 +44,10 @@ pub fn term_variance_shares(
     // supplied rows every share is 0/0, and reporting zeros would contradict
     // the decomposition's sum-to-one identity.
     if !(total_var.is_finite() && total_var > 0.0) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "term variance shares are undefined: the additive predictor has variance \
              {total_var:e} over the {n} supplied rows; supply rows on which the predictor varies"
-        ));
+        )));
     }
     let share = |block: &Range<usize>| {
         let term = design.slice(s![.., block.clone()]).dot(&beta.slice(s![block.clone()]));
@@ -76,7 +77,8 @@ mod tests {
         let beta = array![1.0, 2.0];
         let blocks = vec![("x".to_string(), 1..2)];
         let err = term_variance_shares(design.view(), beta.view(), &blocks)
-            .expect_err("0/0 shares must not be reported as zero");
+            .expect_err("0/0 shares must not be reported as zero")
+            .to_string();
         assert!(err.contains("undefined"), "{err}");
     }
 }

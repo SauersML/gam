@@ -44,13 +44,12 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod saved_model;
 pub mod serde_finite;
-pub mod laplace_sampler_contract;
+pub mod block_quadrature_refusal;
 pub mod row_reduction;
 #[cfg(test)]
 mod hyper_operator_tests;
 #[cfg(test)]
 mod projected_factor_cache_tests;
-mod seeding;
 pub mod solver_contract;
 pub mod test_support;
 pub mod types;
@@ -90,7 +89,6 @@ pub use custom_family_error::{
 pub use dispersion::{Dispersion, DispersionError};
 pub use dispersion_cov::{
     CovarianceStandardErrorError,
-    PhiScaledCovariance,
     UnscaledPrecision,
     se_from_covariance,
 };
@@ -158,7 +156,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     Derivative,
     ObjectiveEvalError,
@@ -833,13 +830,9 @@ impl DriftDerivResult {
     }
 }
 
+/// The callback `M_i[u] = D_β B_i[u]`, shared for the same reason as [`HyperCoordPairFn`] and as
+/// exact under projection.
 pub type FixedDriftDerivFn =
-    Box<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
-
-/// The callback `M_i[u] = D_β B_i[u]` as an `InnerSolution` stores it. It is shared for the same
-/// reason as [`HyperCoordPairFn`], and as exact under projection. A builder hands over a
-/// [`FixedDriftDerivFn`]; `Arc::from` converts it.
-pub type SharedFixedDriftDerivFn =
     Arc<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
 
 pub struct ContractedPsiSecondOrder {

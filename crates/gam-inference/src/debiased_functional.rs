@@ -3,7 +3,7 @@
 
 use crate::training_request::standard_training_request;
 use gam_data::EncodedDataset;
-use gam_models::fit_orchestration::resolve_offset_column;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError, resolve_offset_column};
 use gam_models::inference::model::FittedModel;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
 use gam_problem::types::{InverseLink, ResponseFamily, StandardLink};
@@ -101,7 +101,7 @@ pub fn debiased_functional(
     model: &FittedModel,
     training: &EncodedDataset,
     target: &DebiasedFunctionalTarget<'_>,
-) -> Result<DebiasedFunctionalReport, String> {
+) -> Result<DebiasedFunctionalReport, WorkflowError> {
     let family = model.likelihood();
     if !matches!(family.response, ResponseFamily::Gaussian)
         || !matches!(family.link, InverseLink::Standard(StandardLink::Identity))
@@ -110,28 +110,35 @@ pub fn debiased_functional(
             "debiased_functional: only supported for Gaussian/identity models; this model uses \
              family='{}'",
             family.pretty_name()
-        ));
+        ).into());
     }
     let request = standard_training_request(model, training, "debiased_functional")?;
     let design = build_term_collection_design(request.data.view(), &request.spec)
-        .map_err(|error| format!("debiased_functional: training design: {error}"))?;
-    let x = design.design.try_to_dense_arc("debiased_functional training design")?;
+        .map_err(|error| {
+            FitFailure::from(error).context("debiased_functional: training design")
+        })?;
+    let x = design
+        .design
+        .try_to_dense_arc("debiased_functional training design")
+        .map_err(FitFailure::input)?;
     let offset = design
         .compose_offset(request.offset.view(), "debiased_functional training design")
-        .map_err(|error| error.to_string())?;
+        .map_err(FitFailure::from)?;
 
     let fit = saved_fit_result(model)?;
     let beta = fit.beta_flat();
     if beta.len() != x.ncols() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "debiased_functional: the model has {} coefficients and its terms have {} columns",
             beta.len(),
             x.ncols()
-        ));
+        )).into());
     }
     let hessian = fit
         .saved_frame_penalized_hessian()
-        .map_err(|error| format!("debiased_functional: penalized Hessian: {error}"))?
+        .map_err(|error| {
+            FitFailure::input(format!("debiased_functional: penalized Hessian: {error}"))
+        })?
         .ok_or_else(|| {
             "debiased_functional: the model keeps no penalized Hessian; refit it with a smaller \
              basis"
@@ -139,7 +146,9 @@ pub fn debiased_functional(
         })?;
     let gram = fit
         .saved_frame_weighted_gram()
-        .map_err(|error| format!("debiased_functional: weighted Gram matrix: {error}"))?;
+        .map_err(|error| {
+            FitFailure::input(format!("debiased_functional: weighted Gram matrix: {error}"))
+        })?;
     let by_row = |values: ArrayView1<'_, f64>| &*x * &values.insert_axis(Axis(1));
     // A fit of parametric terms alone keeps no `XᵀWX` (#1622). `H = XᵀWX + S(λ)` has the prior
     // weights in `W` and the penalty unscaled.
@@ -166,7 +175,7 @@ pub fn debiased_functional(
         DebiasedFunctionalTarget::AverageValue { weights } => {
             let gradient = SmoothFunctional::AverageValue { value_design: x.view(), weights }
                 .gradient()
-                .map_err(|error| format!("debiased_functional: {error}"))?;
+                .map_err(|error| FitFailure::from(error).context("debiased_functional"))?;
             (gradient, mean(&offset, weights))
         }
         DebiasedFunctionalTarget::AverageDerivative { weights, covariate } => {
@@ -178,11 +187,13 @@ pub fn debiased_functional(
             };
             let derivative =
                 build_term_collection_derivative_design(request.data.view(), &request.spec, column)
-                    .map_err(|error| format!("debiased_functional: derivative design: {error}"))?;
+                    .map_err(|error| {
+                        FitFailure::from(error).context("debiased_functional: derivative design")
+                    })?;
             let derivative_design = derivative.design.view();
             let gradient = SmoothFunctional::AverageDerivative { derivative_design, weights }
                 .gradient()
-                .map_err(|error| format!("debiased_functional: {error}"))?;
+                .map_err(|error| FitFailure::from(error).context("debiased_functional"))?;
             (gradient, mean(&derivative.affine_offset, weights))
         }
     };
@@ -191,11 +202,10 @@ pub fn debiased_functional(
         beta.view(),
         gradient.view(),
         row_scores.view(),
-        None,
         hessian.view(),
         penalty.view(),
     )
-    .map_err(|error| format!("debiased_functional: {error}"))?;
+    .map_err(|error| FitFailure::from(error).context("debiased_functional"))?;
     let theta_debiased = report.theta_onestep + constant;
     let half_width = NORMAL_QUANTILE_975 * report.se;
     Ok(DebiasedFunctionalReport {
@@ -215,23 +225,25 @@ pub fn debiased_functional(
 fn query_design(
     model: &FittedModel,
     query: &EncodedDataset,
-) -> Result<(Array2<f64>, Array1<f64>), String> {
+) -> Result<(Array2<f64>, Array1<f64>), WorkflowError> {
     let columns = query.column_map();
     let spec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
         model.training_headers.as_ref(),
         &columns,
         "resolved_termspec",
-    )
-    .map_err(|error| format!("debiased_functional: {error}"))?;
+    )?;
     let design = build_term_collection_prediction_design(query.values.view(), &spec)
-        .map_err(|error| format!("debiased_functional: query design: {error}"))?;
-    let offset = resolve_offset_column(query, &columns, model.offset_column.as_deref())
-        .map_err(|error| format!("debiased_functional: {error}"))?;
+        .map_err(|error| FitFailure::from(error).context("debiased_functional: query design"))?;
+    let offset = resolve_offset_column(query, &columns, model.offset_column.as_deref())?;
     let offset = design
         .compose_offset(offset.view(), "debiased_functional query design")
-        .map_err(|error| error.to_string())?;
-    Ok((design.design.try_to_dense_by_chunks("debiased_functional query design")?, offset))
+        .map_err(FitFailure::from)?;
+    let design = design
+        .design
+        .try_to_dense_by_chunks("debiased_functional query design")
+        .map_err(FitFailure::input)?;
+    Ok((design, offset))
 }
 
 /// The one column that every smooth of `spec` is over.

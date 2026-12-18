@@ -5,7 +5,7 @@ use crate::predict::topology_selection::{
     TopologySelection, auto_topology_formula, comparable_score, select_topology,
 };
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_models::fit_orchestration::FitConfig;
+use gam_models::fit_orchestration::{FitConfig, WorkflowError};
 use gam_models::inference::saved_summary::{compare_saved_models, saved_model_summary};
 use serde_json::json;
 
@@ -28,7 +28,7 @@ fn race(
     dataset: &EncodedDataset,
     formula: &str,
     candidates: serde_json::Value,
-) -> Result<TopologySelection, String> {
+) -> Result<TopologySelection, WorkflowError> {
     let candidates = serde_json::from_value(candidates).expect("the candidates");
     select_topology(dataset, formula, candidates, None)
 }
@@ -45,7 +45,7 @@ fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
         ..FitConfig::default()
     };
     let error = auto_topology_formula(&dataset, "y", &weighted).expect_err("no column is left");
-    assert!(error.contains("at least one column to smooth"), "{error}");
+    assert!(error.to_string().contains("at least one column to smooth"), "{error}");
 
     let headers = ["y value", "theta", "x, 2"].map(str::to_string).to_vec();
     let records = ["1", "2", "3"]
@@ -154,7 +154,7 @@ fn a_race_without_two_named_entries_or_a_term_to_fill_is_refused() {
         (json!([["circle", "circle"]]), "at least two"),
         (json!([]), "at least two"),
     ] {
-        let error = race(&dataset, FORMULA, candidates).err().expect(reason);
+        let error = race(&dataset, FORMULA, candidates).err().expect(reason).to_string();
         assert!(error.contains(reason), "{error}");
     }
     assert!(race(&dataset, "y ~ s(theta)", json!(null)).is_err());

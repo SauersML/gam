@@ -168,6 +168,46 @@ fn a_tilted_rule_makes_its_nodes_count() {
     }
 }
 
+/// The certificate reads the worst entry of a covariance. A lattice whose generators nearly add up
+/// to an integer in one pair of 96 coordinates left it 30 times worse than independent draws, and
+/// the moments of a constrained fit with 60 rows took 40 s.
+#[test]
+fn no_pair_of_coordinates_is_worse_than_independent_draws() {
+    const NODES: usize = 4096;
+    const REPLICATES: usize = 32;
+    let dimension = 96;
+    let bases: Vec<usize> = (2..).filter(|&number| is_prime(number)).take(dimension).collect();
+    let mut sum = Array2::<f64>::zeros((dimension, dimension));
+    let mut squares = sum.clone();
+    for replicate in 0..REPLICATES {
+        // Independent draws of these have mean products off by `NODES^(-1/2)`.
+        let mut values = Array2::<f64>::zeros((dimension, NODES));
+        for ((axis, &base), mut row) in bases.iter().enumerate().zip(values.rows_mut()) {
+            let seed = splitmix64_hash((replicate * dimension + axis) as u64);
+            let row = row.as_slice_mut().expect("rows are contiguous");
+            PermutedDigits::new(base, seed, NODES).write(0, row);
+            let mut shorter = [0.0; 700];
+            PermutedDigits::new(base, seed, 1000).write(300, &mut shorter);
+            let same = |(share, value): (&f64, &f64)| (share - value).abs() < 1e-15;
+            assert!(shorter.iter().zip(&row[300..]).all(same), "base {base} depends on the length");
+            let mut cells = vec![0; base];
+            row[..base].iter().for_each(|&share| cells[(share * base as f64) as usize] += 1);
+            assert_eq!(cells, vec![1; base], "base {base} leaves a part of the interval empty");
+            row.iter_mut().for_each(|share| *share = (*share - 0.5) * 12.0_f64.sqrt());
+        }
+        let products = values.dot(&values.t()) / (NODES as f64).sqrt();
+        sum += &products;
+        squares += &products.mapv(|product| product * product);
+    }
+    let count = REPLICATES as f64;
+    let worst = (0..dimension)
+        .flat_map(|i| (0..i).map(move |j| (i, j)))
+        .map(|pair| (squares[pair] - sum[pair] * sum[pair] / count) / (count - 1.0))
+        .fold(0.0, f64::max);
+    // The largest of the 4,560 variances of independent draws, on 31 degrees of freedom, is about 2.2.
+    assert!(worst < 3.0, "the worst pair has {worst} times the variance of independent draws");
+}
+
 /// Correlation, and not depth, is what made faces impossible to certify (#2601): the captured face
 /// is at most three deviations deep.
 #[test]

@@ -246,7 +246,6 @@ fn assembled(parts: UnifiedFitResultParts) -> UnifiedFitResult {
 fn only_a_converged_inner_solve_gives_a_fit() {
     assembled(parts(2, &[0.0]));
     for status in [
-        PirlsStatus::StalledAtValidMinimum,
         PirlsStatus::MaxIterationsReached,
         PirlsStatus::LmStepSearchExhausted,
         PirlsStatus::Unstable,

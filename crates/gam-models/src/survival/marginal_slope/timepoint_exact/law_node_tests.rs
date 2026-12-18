@@ -15,7 +15,6 @@
 //!    third and contracted fourth are central differences of its value,
 //!    gradient, Hessian and Hessian.
 
-use super::flex_row::FlexRowPoint;
 use super::*;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
 use crate::test_support::skewed_grid;
@@ -233,7 +232,8 @@ fn flex_blocks_cannot_move_the_anchor_on_a_declared_law_2948() {
     for q in [-1.2, -0.3, 0.4, 1.1] {
         let solve = |family: &SurvivalMarginalSlopeFamily, beta_h: &Array1<f64>, beta_w: &Array1<f64>| {
             family
-                .solve_row_survival_intercept_with_slot(q, slope, Some(beta_h), Some(beta_w), None)
+                .flex_rows(Some(beta_h), Some(beta_w))
+                .and_then(|rows| rows.intercept(q, slope, None))
                 .expect("intercept solve")
                 .0
         };
@@ -299,18 +299,12 @@ fn zero_deviation_anchored_flex_is_the_rigid_anchored_frame_2948() {
     let (beta_h, beta_w) = warp_and_deviation(&flex, 0.0);
     let flex_states = block_states(&flex, 0.25, &beta_h, &beta_w);
     let rigid_states = flex_states[..3].to_vec();
-    let primary = flex_primary_slices(&flex);
+    let rows = flex.flex_rows(Some(&beta_h), Some(&beta_w)).expect("rows");
+    let primary = &rows.primary;
     for row in ROWS {
         let q = flex.row_dynamic_q_values(row, &flex_states).expect("row q");
         let slope = flex_states[2].eta[row];
-        let point = FlexRowPoint {
-            q: [q.q0, q.q1, q.qd1],
-            slope,
-            beta_h: Some(&beta_h),
-            beta_w: Some(&beta_w),
-        };
-        let flex_row =
-            flex.flex_row_at(row, &primary, &point).expect("anchored flex row");
+        let flex_row = rows.at(row, [q.q0, q.q1, q.qd1], slope).expect("anchored flex row");
         let (flex_value, flex_gradient, flex_hessian) =
             (flex_row.value(), flex_row.gradient(), flex_row.hessian());
         let (rigid_value, rigid_gradient, rigid_hessian) = rigid
@@ -366,25 +360,22 @@ fn assert_row_matches_finite_differences(family: &SurvivalMarginalSlopeFamily) {
                 theta.slice(s![w_range.clone()]).to_owned(),
             )
         };
-        fn point<'a>(
-            theta: &Array1<f64>,
-            beta_h: &'a Array1<f64>,
-            beta_w: &'a Array1<f64>,
-        ) -> FlexRowPoint<'a> {
-            let [q0, q1, qd1, slope] = [0, 1, 2, 3].map(|axis| theta[axis]);
-            FlexRowPoint { q: [q0, q1, qd1], slope, beta_h: Some(beta_h), beta_w: Some(beta_w) }
-        }
         let value = |theta: &Array1<f64>| -> f64 {
             let (bh, bw) = coefficients(theta);
-            let point = point(theta, &bh, &bw);
-            family.flex_row_value_at(row, &point).expect("row value")
+            family
+                .flex_rows(Some(&bh), Some(&bw))
+                .and_then(|rows| rows.value(row, [theta[0], theta[1], theta[2]], theta[3]))
+                .expect("row value")
+        };
+        let row_at = |theta: &Array1<f64>| {
+            let (bh, bw) = coefficients(theta);
+            family
+                .flex_rows(Some(&bh), Some(&bw))
+                .and_then(|rows| rows.at(row, [theta[0], theta[1], theta[2]], theta[3]))
+                .expect("a displaced row")
         };
         let parts = |theta: &Array1<f64>| -> (f64, Array1<f64>, Array2<f64>) {
-            let (bh, bw) = coefficients(theta);
-            let point = point(theta, &bh, &bw);
-            let parts = family
-                .flex_row_at(row, &primary, &point)
-                .expect("row gradient and Hessian");
+            let parts = row_at(theta);
             (parts.value(), parts.gradient(), parts.hessian())
         };
 
@@ -436,16 +427,6 @@ fn assert_row_matches_finite_differences(family: &SurvivalMarginalSlopeFamily) {
             / (4.0 * s * s);
         // The fifth order combined along a third direction, against the fourth moved along it.
         let dir_w = Array1::from_iter((0..p).map(|c| 0.09 - 0.03 * (c % 4) as f64 + 0.01 * c as f64));
-        let row_at = |theta: &Array1<f64>| {
-            let (bh, bw) = coefficients(theta);
-            let point = FlexRowPoint {
-                q: [theta[primary.q0], theta[primary.q1], theta[primary.qd1]],
-                slope: theta[primary.g],
-                beta_h: Some(&bh),
-                beta_w: Some(&bw),
-            };
-            family.flex_row_at(row, &primary, &point).expect("a displaced row")
-        };
         let mut fifth = Array2::<f64>::zeros((p, p));
         for (axis, matrix) in row_at(&theta).fifth_axes(&dir_u, &dir_v).iter().enumerate() {
             fifth.scaled_add(dir_w[axis], matrix);

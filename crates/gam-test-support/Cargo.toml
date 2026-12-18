@@ -3,7 +3,7 @@ name = "gam-test-support"
 version = "0.3.157"
 edition = "2024"
 rust-version = "1.97"
-description = "Shared test-support helpers (FD harness, fixtures, reference-tool + CLI harnesses) for the gam workspace"
+description = "What the tests of the gam workspace share: derivative checks, fixtures, coverage verdicts and the gam program"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 
@@ -13,10 +13,9 @@ path = "src/lib.rs"
 [dependencies]
 gam-math = { path = "../gam-math", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
-gam-linalg-test-support = { path = "../gam-linalg-test-support", version = "=0.3.157" }
-gam-problem = { path = "../gam-problem", version = "=0.3.157" }
 gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 csv = "1.4.0"
+faer = "0.24.4"
 log = "0.4.33"
 ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
 

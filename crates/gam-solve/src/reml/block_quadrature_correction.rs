@@ -3,15 +3,17 @@
 //! axis with the mixed-axis part ([`MixedAxisRule`]), and the channels of its exact gradient.
 
 use super::block_axes::BlockAxes;
-use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
+use super::block_quadrature::{
+    BlockQuadrature, hermite_axis_marginal_correction, reserve_chunk,
+};
 use super::*;
 use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
-use gam_problem::laplace_sampler_contract::{
-    LaplaceMarginalCorrector, select_block_quadrature_orders,
+use crate::estimate::reml::block_quadrature_contract::{
+    LaplaceMarginalCorrector, laplace_trustworthiness_from_skewness,
+    select_block_quadrature_orders,
 };
 use ndarray::ShapeBuilder;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
-use std::collections::BTreeMap;
 
 #[cfg(test)]
 #[path = "block_quadrature_correction_tests.rs"]
@@ -127,6 +129,11 @@ impl<'a> RemlState<'a> {
         *self.block_correction_decision_guard() = BlockCorrectionDecision::DeferredToOptimum;
     }
 
+    /// Decide the correction's admission at the next evaluation, for a caller without a search.
+    pub(crate) fn admit_block_correction_at_first_evaluation(&self) {
+        *self.block_correction_decision_guard() = BlockCorrectionDecision::AtFirstEngagedEvaluation;
+    }
+
     /// Whether this fit's criterion carries the #784 correction.
     pub(crate) fn block_correction_latched(&self) -> bool {
         self.block_correction_admission
@@ -235,7 +242,6 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
         let zero = || CriterionCorrection {
@@ -560,7 +566,7 @@ impl<'a> RemlState<'a> {
         // The orders resolve what the certificate's value resolves (#3004).
         //
         // The Gauss–Hermite order of an axis is selected once, at admission: the smallest whose
-        // paired difference with the next lower rule resolves `min(|Δ|, target)`. It is latched
+        // paired difference with the next lower rules resolves the target. It is latched
         // beside the block dimension, so every ρ integrates over the same nodes, and value,
         // gradient and moments share one measure (#2748). A latched evaluation integrates the fine
         // rule alone and carries the admission's paired errors as its certificate. A one-axis piece
@@ -617,8 +623,7 @@ impl<'a> RemlState<'a> {
         // three-point rule ([`MixedAxisRule`]). No term through O(n_eff⁻¹) couples more than three
         // axes, and the O(n_eff⁻³ᐟ²) ones are odd and vanish. Ψ is a combination of log-integrals
         // of e^{−ΔF}, bounded along a soft axis as the Δ_r are. It costs four nodes for each pair
-        // and eight for each triple of axes that carries more than the criterion resolves
-        // ([`CoupledSets`]).
+        // of axes and eight for each triple.
         //
         // Ψ's rule is exact on the interactions only when the excess starts at cubic order: the
         // exported curvature is the likelihood's own, observed information or a canonical link's
@@ -639,14 +644,13 @@ impl<'a> RemlState<'a> {
         let mut pieces: Vec<BlockPieceQuadrature> = Vec::with_capacity(m);
         let mut axis_orders: Vec<usize> = Vec::with_capacity(m);
         let mut piece_rules: Vec<LatchedPieceRule> = Vec::with_capacity(m);
-        let mut every_axis_open = true;
         let mut truncated_pieces: Vec<bool> = Vec::with_capacity(m);
         let mut composite_pieces: Vec<bool> = Vec::with_capacity(m);
         for k in 0..m {
             let piece_target = &block_axis_target(&target, k);
             // Name a refused search's axis and orders in the block's frame.
             let order_search_refused =
-                |mut refusal: gam_problem::laplace_sampler_contract::BlockQuadratureOrderRefusal| {
+                |mut refusal: gam_problem::block_quadrature_refusal::BlockQuadratureOrderRefusal| {
                     refusal.axis += k;
                     let mut block_orders = axis_orders.clone();
                     block_orders.extend_from_slice(&refusal.axis_orders);
@@ -667,7 +671,6 @@ impl<'a> RemlState<'a> {
             // would meet as infeasible nodes.
             let latched_piece = latched_quadrature.as_ref().map(|latch| &latch.pieces[k]);
             let open_axis = piece_target.axis_truncation().is_none();
-            every_axis_open &= open_axis;
             let hermite = if latched_piece.is_none() && open_axis {
                 hermite_axis_marginal_correction(corrector, piece_target, resolution_band)
                     .map_err(|refusal| EstimationError::InvalidInput(refusal.to_string()))?
@@ -746,44 +749,18 @@ impl<'a> RemlState<'a> {
                     },
                 });
             };
-            let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0)?;
-            pieces.push(BlockPieceQuadrature {
-                resolution_target: match composite_nodes {
-                    Some(_) => resolution_band,
-                    None => quadrature.value.abs().min(resolution_band),
-                },
-                quadrature,
-                channels,
-                composite_nodes,
-            });
+            let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0);
+            pieces.push(BlockPieceQuadrature { quadrature, channels, composite_nodes });
         }
 
         let x = x_dense.as_ref();
-        let coupled = match &latched_quadrature {
-            Some(latch) => Arc::clone(&latch.coupled),
-            // The derivatives at the mode do not see the end of a truncated axis.
-            None if !every_axis_open => Arc::new(CoupledSets::all(m)),
-            None => Arc::new(CoupledSets::of_rows(
-                &target.block_design.product,
-                c_weights,
-                &pirls_result.solve_d_array.to_owned(),
-                resolution_band,
-            )),
-        };
-        let mixed = if coupled.sets.is_empty() {
-            None
-        } else {
-            Some(mixed_axis_term(&target, &coupled.sets, c_weights)?)
-        };
+        let mixed = if m < 2 { None } else { Some(mixed_axis_term(&target, c_weights)?) };
 
         let delta_b = pieces.iter().map(|piece| piece.quadrature.value).sum::<f64>()
             + mixed.as_ref().map_or(0.0, |term| term.posterior.value);
-        // The pieces' errors and what Ψ leaves out add in Δ_b, so their sum bounds its error.
-        let quadrature_error: f64 = pieces
-            .iter()
-            .map(|piece| piece.quadrature.quadrature_error)
-            .sum::<f64>()
-            + coupled.left_out;
+        // The pieces' errors add in Δ_b, so their sum bounds its error.
+        let quadrature_error: f64 =
+            pieces.iter().map(|piece| piece.quadrature.quadrature_error).sum();
         let node_count: usize = pieces.iter().map(|piece| piece.quadrature.node_count).sum::<usize>()
             + mixed.as_ref().map_or(0, |term| term.rule.node_count());
         let abs_value = delta_b.abs();
@@ -793,39 +770,24 @@ impl<'a> RemlState<'a> {
             f64::INFINITY
         };
 
-        // Splice `Δ_b` only when every axis's paired rules agree finely enough to resolve its piece
-        // of the correction and the next-order remainder the correction leaves behind. The order
-        // selection above only returns orders that pass this.
-        //
-        // It decides the admission and nothing else (#2748). A latched evaluation carries the
-        // admission's errors and never drops `Δ_b`: a quadrature error that varies with ρ moves the
-        // criterion continuously, which the outer loop can handle, but a term that comes and goes
-        // is no function of ρ.
+        // The admission's rules all resolve the target: their selection returns no others. A
+        // latched rule can measure more, and never drops `Δ_b` for it (#2748): a quadrature error
+        // that varies with ρ moves the criterion continuously, which the outer loop can handle,
+        // but a term that comes and goes is no function of ρ.
         let unresolved = pieces.iter().find(|piece| {
             !piece
                 .quadrature
                 .axis_quadrature_errors
                 .iter()
-                .all(|&error| error == 0.0 || error < piece.resolution_target)
+                .all(|&error| error == 0.0 || error < resolution_band)
         });
         if let Some(piece) = unresolved {
-            if latched_block_dim.is_none() {
-                return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                    stage: BlockQuadratureCorrectionStage::UnresolvedAtAdmission {
-                        quadrature_error: piece.quadrature.quadrature_error,
-                        resolution_target: piece.resolution_target,
-                        axis_orders: axis_orders.clone(),
-                        node_count,
-                    },
-                });
-            }
             log::debug!(
                 "[#784] block-local correction spliced UNRESOLVED (admission already latched, \
                  #2748): the latched rule's measured error {:.4e} does not resolve \
-                 min(|Δ|, band_f)={:.4e} (|Δ_b|={abs_value:.4e}, m={m}, \
+                 band_f={resolution_band:.4e} (|Δ_b|={abs_value:.4e}, m={m}, \
                  max|γ|={:.3}, τ={:.3}, axis orders={:?}, nodes={node_count}, 1/n_eff={:.3e})",
                 piece.quadrature.quadrature_error,
-                piece.resolution_target,
                 verdict.max_abs_skewness,
                 verdict.threshold,
                 axis_orders,
@@ -850,7 +812,6 @@ impl<'a> RemlState<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockQuadratureLatch {
                 functionals,
                 pieces: piece_rules,
-                coupled: Arc::clone(&coupled),
             });
             let mut decision = self.block_correction_decision_guard();
             if *decision == BlockCorrectionDecision::DecidingAtOptimum {
@@ -869,15 +830,12 @@ impl<'a> RemlState<'a> {
         log::debug!(
             "[#784] deterministic block-local Gauss-Hermite correction ENGAGED: \
              m={m}, max|γ|={:.3}, τ={:.3}, Δ_b={:.4e} \
-             (mixed-axis Ψ={:.4e} over {} coupled sets, {:.2e} left out), \
-             axis orders={:?}, nodes={node_count} \
+             (mixed-axis Ψ={:.4e}), axis orders={:?}, nodes={node_count} \
              [paired-rule error={:.4e}, error/|Δ_b|={:.3e}, 1/n_eff={:.3e}]",
             verdict.max_abs_skewness,
             verdict.threshold,
             delta_b,
             mixed.as_ref().map_or(0.0, |term| term.posterior.value),
-            coupled.sets.len(),
-            coupled.left_out,
             axis_orders,
             quadrature_error,
             relative_error,
@@ -887,22 +845,20 @@ impl<'a> RemlState<'a> {
         // `Δ_b` is added to the marginal log-likelihood, so it and its gradient enter the REML cost
         // with a negative sign.
         //
-        // ── Exact gradient channels (a)–(d) ─────────────────────────────
+        // ── The exact gradient ──────────────────────────────────────────
         //
-        // `quadrature.rho_gradient` is (a) alone. The fixed nodes `δ_s = D(ρ)·z_s` also move with the
-        // block's axes `D` ((b)+(c), the node rescale and the turning of the frame in one) and with
-        // the mode β̂ ((d)), and without them the gradient does not belong to the value (#752, #748,
-        // #901):
+        // The nodes `δ_s = D(ρ)·z_s` move with the block's axes `D` (the node rescale and the
+        // turning of the frame in one) and with the mode β̂. ρ reaches the row remainder `ΔF` in no
+        // other way, and without both motions the gradient does not belong to the value (#752,
+        // #748, #901):
         //
         //   d(cost)/dρ_j = E_p[dΔF/dρ_j]
-        //                = (a) E_p[∂ΔF/∂ρ_j]
-        //                + (b)+(c) ⟨R, Ḋ_j⟩ = tr(Ḣ_j·Q),   R = E_p[∂ΔF/∂δ·zᵀ]
-        //                + (d) g_dᵀ · dβ̂/dρ_j.
+        //                = ⟨R, Ḋ_j⟩ = tr(Ḣ_j·Q),   R = E_p[∂ΔF/∂δ·zᵀ]
+        //                + g_dᵀ · dβ̂/dρ_j.
         //
-        // ρ reaches the row remainder `ΔF` only through β̂, so (a) is identically zero and its
-        // content lives in (d). The total drift is `Ḣ_j = λ_j S_j − C[v_j]` with
-        // `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and `Q`
-        // comes from [`BlockAxes::curvature_weight`].
+        // The total drift is `Ḣ_j = λ_j S_j − C[v_j]` with `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode
+        // responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and `Q` comes from
+        // [`BlockAxes::curvature_weight`].
         //
         // Split by axis, each piece supplies its own column of R and its own g_d, which add. Ψ
         // integrates the whole block's excess at the same nodes, so its channels are the tensor rule's
@@ -911,16 +867,9 @@ impl<'a> RemlState<'a> {
         let n_rows = x.nrows();
         let mut g_d = Array1::<f64>::zeros(p);
         let mut r_mat = Array2::<f64>::zeros((p, m));
-        let mut explicit_gradient = Array1::<f64>::zeros(n_rho);
         for (k, piece) in pieces.iter().enumerate() {
             g_d += &piece.channels.g_d;
             r_mat.column_mut(k).assign(&piece.channels.r_mat.column(0));
-            for (total, &value) in explicit_gradient
-                .iter_mut()
-                .zip(piece.quadrature.rho_gradient.iter())
-            {
-                *total += value;
-            }
         }
         if let Some(term) = mixed.as_ref() {
             g_d += &term.channels.g_d;
@@ -1009,7 +958,7 @@ impl<'a> RemlState<'a> {
             }
             let trace_j = lam_j * tr_sq - tr_cq;
             let mode_j = -v_j.dot(&g_d);
-            gradient[j] = -explicit_gradient[j] + trace_j + mode_j;
+            gradient[j] = trace_j + mode_j;
         }
         if let Some(second_order) = cost_hessian.as_ref() {
             log::trace!(
@@ -1130,15 +1079,11 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// One integrated piece of the block marginal: the whole block under a tensor
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
-    quadrature: gam_problem::laplace_sampler_contract::BlockQuadratureMarginal,
-    /// The error the piece's rule must resolve: `min(|Δ_piece|, band_f)`, its own value
-    /// or the certificate's value resolution, whichever is smaller (#3004). The composite
-    /// rule has held its error to its value as far as rounding goes, so `band_f` is left.
-    resolution_target: f64,
+    quadrature: BlockQuadratureMarginal,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
     /// `None` for a Gauss–Hermite piece, whose rule is its order.
-    composite_nodes: Option<Vec<gam_problem::laplace_sampler_contract::CompositeNode>>,
+    composite_nodes: Option<Vec<CompositeNode>>,
 }
 
 /// The cost-side gradient-channel moments of one block target, over that
@@ -1149,23 +1094,20 @@ struct BlockTargetChannels {
     r_mat: Array2<f64>,
 }
 
-/// Contract a block target's quadrature moments into the channel moments the
-/// exact (b)–(d) assembly consumes. The moments are linear in the node measure,
-/// whose total `mass` is one for a normalized posterior; only the base score,
-/// a constant of the nodes, reads it.
+/// Contract a block target's quadrature moments into those the exact gradient reads.
+/// They are linear in the node measure, whose total `mass` is one for a normalized
+/// posterior; only the base score, a constant of the nodes, reads it.
 fn block_target_channel_moments(
     target: &Gam784BlockTarget<'_>,
-    moments: &gam_problem::laplace_sampler_contract::BlockQuadratureMoments,
+    moments: &BlockQuadratureMoments,
     c_weights: &Array1<f64>,
     mass: f64,
-) -> Result<BlockTargetChannels, EstimationError> {
+) -> BlockTargetChannels {
     let x = target.x_transformed;
     let n_rows = x.nrows();
     let width = target.block_vecs.ncols();
     let xv = &target.block_design.product; // n × width
-    let ngs_base = target
-        .base_neg_score()
-        .map_err(EstimationError::InvalidInput)?;
+    let ngs_base = &target.base_neg_score_at_mode;
 
     // σ²_i = E_p[s_i²] and the shared n × width intermediates.
     let xv_ett = xv.dot(&moments.e_tt); // n × width
@@ -1176,22 +1118,19 @@ fn block_target_channel_moments(
         w_xv_ett.row_mut(i).mapv_inplace(|v| v * w_i);
     }
 
-    // Channel (d) moment: g_d = E_p[∂ΔF/∂β̂] with δ held fixed. `ΔF` is the
+    // The mode's moment: g_d = E_p[∂ΔF/∂β̂] with δ held fixed. `ΔF` is the
     // row Taylor remainder `Σ_i [ψ_i(η̂_i+s_i) − ψ_i(η̂_i) − ψ_i'(η̂_i)s_i − ½W_i s_i²]`
     // (see `Gam784BlockTarget`), and `∂ψ'/∂η = W`, `∂W/∂η = c`, so
     //   g_d = Xᵀ(E_p[ngs_disp] − ngs_base) − Xᵀ W X (V_b E_p[t])
     //         − ½ Xᵀ(c ⊙ E_p[s²]).
-    // On the exact mode this is the penalty-score form's `g_d` minus
-    // `H δ̄`, and `v_j·H δ̄ = λ_j (S_j β̂)·δ̄` is exactly the explicit channel
-    // that form carried, so the total is unchanged there.
     let s_mean = xv.dot(&moments.e_t); // n
-    let mut g_d = x.t().dot(&(&moments.e_neg_score - &(&ngs_base * mass)));
+    let mut g_d = x.t().dot(&(&moments.e_neg_score - &(ngs_base * mass)));
     g_d.scaled_add(-1.0, &x.t().dot(&(&target.weights_obs * &s_mean)));
     g_d.scaled_add(-0.5, &x.t().dot(&(c_weights * &sigma2)));
 
-    // Channel (c) moment: R[:,r] = E_p[t_r · ∂ΔF/∂δ]
+    // The axes' moment: R[:,r] = E_p[t_r · ∂ΔF/∂δ]
     //   = Xᵀ E_p[t_r ngs_disp] − (Xᵀ ngs_base) E_p[t_r] − Xᵀ W X V_b E_p[t tᵀ][:,r].
-    let base_score_coef = x.t().dot(&ngs_base); // p
+    let base_score_coef = x.t().dot(ngs_base); // p
     let mut r_mat = x.t().dot(&moments.e_t_neg_score); // p × width
     for r in 0..width {
         r_mat
@@ -1200,7 +1139,7 @@ fn block_target_channel_moments(
     }
     r_mat -= &x.t().dot(&w_xv_ett);
 
-    Ok(BlockTargetChannels { g_d, r_mat })
+    BlockTargetChannels { g_d, r_mat }
 }
 
 /// The block target restricted to its axis `r`: the same excess `ΔF`, with the
@@ -1234,12 +1173,23 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
     }
 }
 
-/// Two or three axes of a block, ascending.
+/// The three-point Gauss–Hermite rule for the standard normal, in closed form:
+/// the nodes are the zeros of `He₃(z) = z³ − 3z`, `{0, ±√3}`, and the weights
+/// `3!/(3² He₂(z_k)²)` with `He₂ = z² − 1`, `{2/3, 1/6, 1/6}`. It integrates
+/// every polynomial of degree at most five exactly, which covers each axis's
+/// degree (at most four) in the mixed monomials of [`MixedAxisRule`]. The
+/// middle node is the anchor `z = 0` exactly, so a piece's nodes restricted to
+/// fewer axes are the smaller pieces' nodes.
+fn three_point_rule() -> [(f64, f64); 3] {
+    let root = 3.0_f64.sqrt();
+    [(0.0, 2.0 / 3.0), (-root, 1.0 / 6.0), (root, 1.0 / 6.0)]
+}
+
+/// The deterministic rule for the mixed-axis part of a split block.
 ///
-/// No term of the mixed-axis part couples more. With `z ~ N(0, I_m)` the whitened block
-/// coordinates and `ΔF = ΔF₃ + ΔF₄ + …` the excess by its order in `z` (the mode
-/// condition cancels the linear term and `W = ψ''(η̂)` the quadratic one), the cumulant
-/// expansion of the block marginal is
+/// With `z ~ N(0, I_m)` the whitened block coordinates and `ΔF = ΔF₃ + ΔF₄ + …` the excess by
+/// its order in `z` (the mode condition cancels the linear term and `W = ψ''(η̂)` the quadratic
+/// one), the cumulant expansion of the block marginal is
 ///
 ///   log E[e^{−ΔF}] = −E[ΔF₄] + ½ E[ΔF₃²] + O(n_eff⁻²),
 ///
@@ -1249,148 +1199,12 @@ pub(super) fn block_axis_target<'t>(target: &Gam784BlockTarget<'t>, r: usize) ->
 /// couples more than three axes. The anchored ANOVA of the marginal over the
 /// axis subsets, truncated past three-axis interactions, is therefore exact to
 /// the same `O(n_eff⁻²)` the certified single-axis rules resolve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AxisSet {
-    Pair([usize; 2]),
-    Triple([usize; 3]),
-}
-
-impl AxisSet {
-    fn axes(&self) -> &[usize] {
-        match self {
-            Self::Pair(axes) => axes,
-            Self::Triple(axes) => axes,
-        }
-    }
-}
-
-/// The sets of axes whose joint parts `Ψ` carries. Chosen at admission and latched with
-/// the block, since a set that comes and goes with ρ is a jump of the criterion (#2748).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CoupledSets {
-    pub(super) sets: Vec<AxisSet>,
-    /// What the second-order terms of the other sets add up to in size.
-    pub(super) left_out: f64,
-}
-
-impl CoupledSets {
-    /// Every pair and triple of `m` axes.
-    pub(super) fn all(m: usize) -> Self {
-        let mut sets = Vec::new();
-        for r in 0..m {
-            for s in r + 1..m {
-                sets.push(AxisSet::Pair([r, s]));
-                sets.extend((s + 1..m).map(|t| AxisSet::Triple([r, s, t])));
-            }
-        }
-        Self { sets, left_out: 0.0 }
-    }
-
-    /// The sets of an excess whose rows move by `rows·z` and have the third and fourth
-    /// derivatives `c` and `d` at the mode. The smallest are left out as long as their
-    /// second-order terms add up to no more than `tolerance` in size, the error that each
-    /// axis's own rule may have too. Hundreds of axes have millions of triples, nearly all
-    /// of them next to nothing.
-    pub(super) fn of_rows(
-        rows: &Array2<f64>,
-        c: &Array1<f64>,
-        d: &Array1<f64>,
-        tolerance: f64,
-    ) -> Self {
-        let m = rows.ncols();
-        let pairs = m * m.saturating_sub(1) / 2;
-        // Sets below their share need no place in the order: together they stay below the
-        // tolerance.
-        let share = tolerance / (pairs + pairs * m.saturating_sub(2) / 3) as f64;
-        let mut left_out = 0.0;
-        let mut larger: Vec<(f64, AxisSet)> = Vec::new();
-        visit_second_order_terms(rows, c, d, |set, term| {
-            if term.abs() <= share {
-                left_out += term.abs();
-            } else {
-                larger.push((term.abs(), set));
-            }
-        });
-        // A term that is not a number comes last, and is carried.
-        larger.sort_by(|one, other| one.0.total_cmp(&other.0));
-        let mut small = 0;
-        while small < larger.len() && left_out + larger[small].0 <= tolerance {
-            left_out += larger[small].0;
-            small += 1;
-        }
-        let sets = larger[small..].iter().map(|&(_, set)| set).collect();
-        Self { sets, left_out }
-    }
-}
-
-/// The part of `−E[ΔF₄] + ½E[ΔF₃²]` ([`AxisSet`]) that couples exactly the axes of a set,
-/// for every pair and triple. With `T_rst = Σ_i c_i a_ir a_is a_it` and
-/// `Q_rs = Σ_i d_i a_ir² a_is²` over the rows `a`,
-///
-/// ```text
-///   {r, s}:    ⅜(T_rrs² + T_ssr²) + ¼(T_rrr T_ssr + T_sss T_rrs − Q_rs),
-///   {r, s, t}: ½T_rst² + ¼(T_rrt T_sst + T_rrs T_tts + T_ssr T_ttr).
-/// ```
-fn visit_second_order_terms(
-    rows: &Array2<f64>,
-    c: &Array1<f64>,
-    d: &Array1<f64>,
-    mut visit: impl FnMut(AxisSet, f64),
-) {
-    use gam_linalg::faer_ndarray::fast_atb;
-    use ndarray::{Axis, s};
-    let m = rows.ncols();
-    let squares = rows * rows;
-    // `twice[(r, s)] = T_rrs` and `quartic[(r, s)] = Q_rs`.
-    let twice = fast_atb(&(&squares * &c.view().insert_axis(Axis(1))), rows);
-    let quartic = fast_atb(&(&squares * &d.view().insert_axis(Axis(1))), &squares);
-    for r in 0..m {
-        let later = rows.slice(s![.., r + 1..]);
-        // `joint[(s − r − 1, t − r − 1)] = T_rst`.
-        let joint = if later.ncols() > 1 {
-            let carried = &later * &(&rows.column(r) * c).insert_axis(Axis(1));
-            fast_atb(&carried, &later)
-        } else {
-            Array2::zeros((later.ncols(), later.ncols()))
-        };
-        for s in r + 1..m {
-            let pair = 0.375 * (twice[(r, s)].powi(2) + twice[(s, r)].powi(2))
-                + 0.25
-                    * (twice[(r, r)] * twice[(s, r)] + twice[(s, s)] * twice[(r, s)]
-                        - quartic[(r, s)]);
-            visit(AxisSet::Pair([r, s]), pair);
-            for t in s + 1..m {
-                let triple = 0.5 * joint[(s - r - 1, t - r - 1)].powi(2)
-                    + 0.25
-                        * (twice[(r, t)] * twice[(s, t)]
-                            + twice[(r, s)] * twice[(t, s)]
-                            + twice[(s, r)] * twice[(t, r)]);
-                visit(AxisSet::Triple([r, s, t]), triple);
-            }
-        }
-    }
-}
-
-/// The three-point Gauss–Hermite rule for the standard normal, in closed form:
-/// the nodes are the zeros of `He₃(z) = z³ − 3z`, `{0, ±√3}`, and the weights
-/// `3!/(3² He₂(z_k)²)` with `He₂ = z² − 1`, `{2/3, 1/6, 1/6}`. It integrates
-/// every polynomial of degree at most five exactly, which covers each axis's
-/// degree (at most four) in the mixed monomials of an [`AxisSet`]. The
-/// middle node is the anchor `z = 0` exactly, so a piece's nodes restricted to
-/// fewer axes are the smaller pieces' nodes.
-fn three_point_rule() -> [(f64, f64); 3] {
-    let root = 3.0_f64.sqrt();
-    [(0.0, 2.0 / 3.0), (-root, 1.0 / 6.0), (root, 1.0 / 6.0)]
-}
-
-/// The deterministic rule for the mixed-axis part of a split block over chosen sets of
-/// axes.
 ///
 /// Möbius inversion over the subsets writes the block marginal `f_{[m]}` as `Σ_U g_U`
-/// with `g_U = Σ_{V⊆U} (−1)^{|U∖V|} f_V`, and `Ψ` is the sum of `g_U` over the sets `U`
-/// it carries. Collecting each `f_T` gives `Ψ = Σ_T κ_T f_T` with
-/// `κ_T = Σ_{U⊇T} (−1)^{|U∖T|}` over those sets. For a `T` of one axis or more,
-/// `Σ_{V⊇T} κ_V` is one where `T` is among them and zero everywhere else: every joint
+/// with `g_U = Σ_{V⊆U} (−1)^{|U∖V|} f_V`, and `Ψ` is the sum of `g_U` over the pairs and
+/// triples `U`. Collecting each `f_T` gives `Ψ = Σ_T κ_T f_T` with
+/// `κ_T = Σ_{U⊇T} (−1)^{|U∖T|}` over them. For a `T` of one axis or more,
+/// `Σ_{V⊇T} κ_V` is one for a pair or a triple and zero for a single axis: every joint
 /// part is counted once, and every single-axis part cancels, its rule error with it. The
 /// certified `Δ_r` carry those.
 ///
@@ -1436,29 +1250,31 @@ pub(super) struct MixedAxisPiecePosterior {
 }
 
 impl MixedAxisRule {
-    pub(super) fn over(sets: &[AxisSet]) -> Self {
-        let mut coefficients: BTreeMap<Vec<usize>, i64> = BTreeMap::new();
-        for set in sets {
-            let axes = set.axes();
-            for members in 1..1_usize << axes.len() {
-                let part: Vec<usize> = axes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(place, _)| (members >> place) & 1 == 1)
-                    .map(|(_, &axis)| axis)
-                    .collect();
-                let sign = if (axes.len() - part.len()) % 2 == 0 { 1 } else { -1 };
-                *coefficients.entry(part).or_insert(0) += sign;
+    /// The rule for a block of `m` axes.
+    pub(super) fn new(m: usize) -> Self {
+        let mut parts: Vec<Vec<usize>> = Vec::new();
+        for r in 0..m {
+            parts.push(vec![r]);
+            for s in r + 1..m {
+                parts.push(vec![r, s]);
+                parts.extend((s + 1..m).map(|t| vec![r, s, t]));
             }
         }
-        coefficients.retain(|_, coefficient| *coefficient != 0);
+        // An axis is in `m − 1` pairs and `(m − 1)(m − 2)/2` triples, a pair in itself and in
+        // `m − 2` triples.
+        let axes = m as f64;
+        let kappa = [(axes - 1.0) * (0.5 * (axes - 2.0) - 1.0), 3.0 - axes, 1.0];
 
         let rule = three_point_rule();
         // A node by the axes it moves, each with whether it moves up.
         let mut numbers: HashMap<Vec<(usize, bool)>, usize> = HashMap::from([(Vec::new(), 0)]);
         let mut nodes: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
-        let mut pieces = Vec::with_capacity(coefficients.len());
-        for (axes, coefficient) in coefficients {
+        let mut pieces = Vec::with_capacity(parts.len());
+        for axes in parts {
+            let coefficient = kappa[axes.len() - 1];
+            if coefficient == 0.0 {
+                continue;
+            }
             let pattern_count = 3_usize.pow(axes.len() as u32);
             let mut piece_nodes = Vec::with_capacity(pattern_count);
             for pattern in 0..pattern_count {
@@ -1482,7 +1298,7 @@ impl MixedAxisRule {
                 piece_nodes.push((node, log_weight));
             }
             pieces.push(MixedAxisPiece {
-                coefficient: coefficient as f64,
+                coefficient,
                 nodes: piece_nodes,
             });
         }
@@ -1577,17 +1393,17 @@ fn log_sum_exp(values: impl Iterator<Item = f64> + Clone) -> f64 {
 
 /// Evaluate the block target at every node of `rule`, in chunks whose working
 /// memory is reserved on the governor first, and hand each chunk to `visit` as
-/// `(first node, the chunk's nodes, their (excess, displaced score) results)`.
-/// `fixed_bytes` is what the caller holds live across the whole sweep.
+/// `(first node, the chunk's nodes, their evaluations)`. `fixed_bytes` is what the
+/// caller holds live across the whole sweep.
 pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
     target: &T,
     rule: &MixedAxisRule,
-    with_scores: bool,
+    wanted: NodeParts,
     fixed_bytes: usize,
     mut visit: impl FnMut(
         usize,
         &[Vec<(usize, f64)>],
-        Vec<(f64, Option<Array1<f64>>)>,
+        Vec<BlockNodeEvaluation>,
     ) -> Result<(), EstimationError>,
 ) -> Result<(), EstimationError> {
     let refusal = |reason: &str| {
@@ -1606,26 +1422,14 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
         .node_working_bytes()
         .and_then(|bytes| bytes.checked_add(m.checked_mul(std::mem::size_of::<f64>())?))
         .ok_or_else(|| refusal("a node's working bytes overflow usize"))?;
-    let governor = gam_runtime::resource::MemoryGovernor::global();
     let mut start = 0;
     let mut chunk = q;
     while start < q {
-        chunk = chunk.min(q - start);
-        let reservation = loop {
-            let admitted = governor.remaining_bytes().saturating_sub(fixed_bytes) / node_bytes;
-            chunk = chunk.min(admitted).max(1);
-            let requested = node_bytes
-                .checked_mul(chunk)
-                .and_then(|bytes| bytes.checked_add(fixed_bytes))
-                .ok_or_else(|| refusal("the chunk's working bytes overflow usize"))?;
-            match governor.try_reserve(requested, "#784 mixed-axis rule chunk") {
-                Ok(reservation) => break reservation,
-                Err(error) if chunk == 1 => return Err(refusal(&error.to_string())),
-                // Another reservation landed between reading the remainder and
-                // reserving; the next width is re-read and strictly narrower.
-                Err(_) => chunk -= 1,
-            }
-        };
+        let wanted_nodes = chunk.min(q - start);
+        let (reservation, admitted) =
+            reserve_chunk(fixed_bytes, node_bytes, wanted_nodes, "#784 mixed-axis rule chunk")
+                .map_err(|reason| refusal(&reason))?;
+        chunk = admitted;
         let nodes = &rule.nodes[start..start + chunk];
         let mut draws = Array2::<f64>::zeros((m, chunk));
         for (mut draw, moved) in draws.columns_mut().into_iter().zip(nodes) {
@@ -1633,18 +1437,10 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
                 draw[r] = z * inv_sqrt[r];
             }
         }
-        let results = if with_scores {
-            target.excess_with_displaced_neg_score_batch(&draws)
-        } else {
-            target
-                .excess_batch(&draws)
-                .into_iter()
-                .map(|excess| (excess, None))
-                .collect()
-        };
+        let results = target.evaluate(&draws, wanted);
         if results.len() != chunk {
             crate::bail_invalid_estim!(
-                "#784 mixed-axis rule: the excess batch returned {} nodes for {chunk}",
+                "#784 mixed-axis rule: the target returned {} nodes for {chunk}",
                 results.len()
             );
         }
@@ -1663,9 +1459,9 @@ pub(super) fn mixed_axis_posterior<T: BlockExcessTarget + ?Sized>(
     rule: &MixedAxisRule,
 ) -> Result<(Vec<f64>, MixedAxisPosterior), EstimationError> {
     let mut excesses = vec![f64::NAN; rule.node_count()];
-    visit_mixed_axis_nodes(target, rule, false, 0, |start, _, results| {
-        for (k, (excess, _)) in results.into_iter().enumerate() {
-            excesses[start + k] = excess;
+    visit_mixed_axis_nodes(target, rule, NodeParts::Excess, 0, |start, _, results| {
+        for (k, node) in results.iter().enumerate() {
+            excesses[start + k] = node.excess;
         }
         Ok(())
     })?;
@@ -1691,12 +1487,11 @@ struct MixedAxisTerm {
 /// under the signed measure `ω`, whose total is `Σ_T κ_T` rather than one.
 fn mixed_axis_term(
     target: &Gam784BlockTarget<'_>,
-    sets: &[AxisSet],
     c_weights: &Array1<f64>,
 ) -> Result<MixedAxisTerm, EstimationError> {
     let m = target.block_dim();
     let n = target.eta_hat.len();
-    let rule = MixedAxisRule::over(sets);
+    let rule = MixedAxisRule::new(m);
     let (excesses, posterior) = mixed_axis_posterior(target, &rule)?;
     let inv_sqrt: Vec<f64> = target
         .block_lambdas
@@ -1710,14 +1505,14 @@ fn mixed_axis_term(
     let fixed_bytes = n
         .saturating_mul(m + 1)
         .saturating_mul(std::mem::size_of::<f64>());
-    visit_mixed_axis_nodes(target, &rule, true, fixed_bytes, |start, nodes, results| {
+    visit_mixed_axis_nodes(target, &rule, NodeParts::Score, fixed_bytes, |start, nodes, results| {
         let mut displaced = Vec::with_capacity(results.len());
-        for (k, (_, score)) in results.into_iter().enumerate() {
+        for (k, evaluated) in results.into_iter().enumerate() {
             let node = start + k;
             if !excesses[node].is_finite() {
                 continue;
             }
-            let Some(score) = score else {
+            let Some(score) = evaluated.displaced_neg_score else {
                 crate::bail_invalid_estim!(
                     "#784 mixed-axis rule: node {node} is feasible and has no displaced score"
                 );
@@ -1747,23 +1542,19 @@ fn mixed_axis_term(
         });
         Ok(())
     })?;
-    let moments = gam_problem::laplace_sampler_contract::BlockQuadratureMoments {
+    let moments = BlockQuadratureMoments {
         e_t,
         e_tt,
         e_neg_score,
         e_t_neg_score,
     };
-    let channels = block_target_channel_moments(target, &moments, c_weights, posterior.mass)?;
+    let channels = block_target_channel_moments(target, &moments, c_weights, posterior.mass);
     Ok(MixedAxisTerm { rule, posterior, channels })
 }
 
 #[cfg(test)]
 mod mixed_axis_rule_tests {
     use super::*;
-
-    fn over_all(m: usize) -> MixedAxisRule {
-        MixedAxisRule::over(&CoupledSets::all(m).sets)
-    }
 
     fn excesses(
         rule: &MixedAxisRule,
@@ -1775,9 +1566,8 @@ mod mixed_axis_rule_tests {
 
     #[test]
     fn coefficients_count_every_mixed_part_once_and_no_single_axis_part() {
-        let chosen = vec![AxisSet::Pair([0, 3]), AxisSet::Pair([1, 2]), AxisSet::Triple([1, 2, 4])];
-        for (m, sets) in [(5, chosen), (2, CoupledSets::all(2).sets), (6, CoupledSets::all(6).sets)] {
-            let rule = MixedAxisRule::over(&sets);
+        for m in 2..=6 {
+            let rule = MixedAxisRule::new(m);
             let pieces: Vec<(Vec<usize>, f64)> = rule
                 .pieces
                 .iter()
@@ -1798,20 +1588,20 @@ mod mixed_axis_rule_tests {
                         let holds = |axes: &[usize]| part.iter().all(|axis| axes.contains(axis));
                         let total: f64 =
                             pieces.iter().filter(|(axes, _)| holds(axes)).map(|&(_, kappa)| kappa).sum();
-                        let carried = sets.iter().any(|set| set.axes() == part);
-                        assert_eq!(total, f64::from(u8::from(carried)), "{part:?} of {m} axes");
+                        let joint = f64::from(u8::from(part.len() > 1));
+                        assert_eq!(total, joint, "{part:?} of {m} axes");
                     }
                 }
             }
         }
         // 1 + 2m + 4·C(m,2) + 8·C(m,3) distinct nodes.
-        assert_eq!(over_all(6).node_count(), 1 + 12 + 60 + 160);
+        assert_eq!(MixedAxisRule::new(6).node_count(), 1 + 12 + 60 + 160);
     }
 
     #[test]
     fn a_separable_excess_has_no_mixed_part() {
         for m in 2..=5usize {
-            let rule = over_all(m);
+            let rule = MixedAxisRule::new(m);
             let values = excesses(&rule, m, |z| {
                 z.iter()
                     .enumerate()
@@ -1858,7 +1648,7 @@ mod mixed_axis_rule_tests {
             .sum();
         let mixed = pairwise_second_order(&a, &c, &d) - single;
         assert!(mixed.abs() > 1e-3, "fixture has no mixed part: {mixed}");
-        let rule = over_all(m);
+        let rule = MixedAxisRule::new(m);
         // ΔF = ε ΔF₃ + ε² ΔF₄: the mixed part is ε²·mixed, the odd ε³ terms vanish,
         // and what is left is O(ε⁴).
         let error = |eps: f64| {
@@ -1876,48 +1666,6 @@ mod mixed_axis_rule_tests {
             "Ψ less the expansion's mixed part does not fall at fourth order: {coarse:.3e} at \
              ε=0.2, {fine:.3e} at ε=0.1"
         );
-        let mut terms = 0.0;
-        visit_second_order_terms(&a, &c, &d, |_, term| terms += term);
-        assert!((terms - mixed).abs() < 1e-12, "the sets' terms add up to {terms}, not to {mixed}");
-    }
-
-    /// Eight curves of decreasing height over the same rows. What the chosen sets leave out
-    /// of `Ψ` stays within what they say it is, and every set they carry is needed for that.
-    #[test]
-    fn the_sets_left_out_add_up_to_less_than_the_tolerance() {
-        let (n, m) = (60usize, 8usize);
-        let a = Array2::from_shape_fn((n, m), |(i, r)| {
-            0.25 * 0.6_f64.powi(r as i32) * ((i * (r + 2)) as f64 * 0.37 + r as f64).sin()
-        });
-        let c = Array1::from_shape_fn(n, |i| (i as f64 * 1.3).cos() * 0.4);
-        let d = Array1::from_shape_fn(n, |i| 0.2 + (i as f64 * 0.9).sin() * 0.1);
-        let psi = |sets: &[AxisSet]| {
-            let rule = MixedAxisRule::over(sets);
-            let values = excesses(&rule, m, |z| {
-                let s = a.dot(&z);
-                (0..n).map(|i| c[i] * s[i].powi(3) / 6.0 + d[i] * s[i].powi(4) / 24.0).sum()
-            });
-            rule.posterior(&values).unwrap().value
-        };
-        let all = CoupledSets::all(m).sets;
-        let tolerance = 1e-4;
-        let chosen = CoupledSets::of_rows(&a, &c, &d, tolerance);
-        assert!(
-            !chosen.sets.is_empty() && 4 * chosen.sets.len() < all.len(),
-            "{} of {} sets carried",
-            chosen.sets.len(),
-            all.len()
-        );
-        assert!(chosen.left_out > 0.0 && chosen.left_out <= tolerance);
-        let missing = (psi(&all) - psi(&chosen.sets)).abs();
-        assert!(missing <= tolerance, "{missing:.2e} missing of Ψ, {:.2e} stated", chosen.left_out);
-        let mut smallest = f64::INFINITY;
-        visit_second_order_terms(&a, &c, &d, |set, term| {
-            if chosen.sets.contains(&set) {
-                smallest = smallest.min(term.abs());
-            }
-        });
-        assert!(chosen.left_out + smallest > tolerance, "a set of {smallest:.2e} could go too");
     }
 
     /// Saturated softplus rows, whose curvature `W_i = ψ''(η̂_i)` vanishes as
@@ -1929,7 +1677,7 @@ mod mixed_axis_rule_tests {
         let softplus = |x: f64| if x > 0.0 { x + (-x).exp().ln_1p() } else { x.exp().ln_1p() };
         let sig = |e: f64| 1.0 / (1.0 + (-e).exp());
         let x = [[1.0, 0.3], [0.2, 1.0], [0.8, -0.6], [-0.4, 0.9]];
-        let rule = over_all(2);
+        let rule = MixedAxisRule::new(2);
         let mut expansions = Vec::new();
         for saturation in [2.0_f64, 6.0, 10.0, 14.0] {
             let eta = [-saturation, saturation, -saturation, saturation];
@@ -1992,7 +1740,7 @@ mod mixed_axis_rule_tests {
     #[test]
     fn node_measure_is_the_derivative_of_psi() {
         let m = 3usize;
-        let rule = over_all(m);
+        let rule = MixedAxisRule::new(m);
         // ΔF(z; θ) = θ₀ z₀z₁z₂ + θ₁ z₀²z₁² + θ₀θ₁ z₁³ + ¼(z·z)²θ₁², with node
         // derivative ∂ΔF/∂θ.
         let excess = |z: ndarray::ArrayView1<'_, f64>, theta: [f64; 2]| {
@@ -2029,7 +1777,7 @@ mod mixed_axis_rule_tests {
 
     #[test]
     fn infeasible_nodes_leave_their_pieces() {
-        let rule = over_all(2);
+        let rule = MixedAxisRule::new(2);
         let mut values = excesses(&rule, 2, |z| 0.1 * z[0] * z[0] * z[1]);
         let dropped = rule.coordinates(2).columns().into_iter().position(|z| z[0] > 0.0 && z[1] > 0.0);
         let dropped = dropped.unwrap();

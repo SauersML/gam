@@ -247,7 +247,7 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
         .completion_drift_action(
             &here.information(&[&u]),
             &here.rotated(&[&coefficient]),
-            &here.rotated(&[&u, &coefficient]),
+            &here.base.against_kernel(&here.rotated(&[&u, &coefficient])),
         )
         .unwrap();
     assert_close(
@@ -393,7 +393,7 @@ fn the_score_band_is_the_information_band_through_the_slope() {
     let plan =
         JointJeffreysPlan::prepare(array![[0.5, 0.2], [0.2, 40.0]].view(), array![[1.0], [0.0]].view())
             .unwrap();
-    let band = plan.information_rounding_band();
+    let band = plan.information_rounding_band;
     assert!(band > 0.0 && band < 1e3 * f64::EPSILON);
     let term = plan.term_from_rotated_rows(&array![[0.3], [-0.7]]).unwrap();
     let curvature = (spectral::slope(0.5 + 1e-4) - spectral::slope(0.5 - 1e-4)) / 2e-4;
@@ -416,7 +416,7 @@ fn the_assembly_band_enters_the_information_and_value_bands() {
         JointJeffreysPlan::prepare_with_assembly_band(h.view(), z.view(), Some(band.view()))
             .unwrap();
     let reduced = 0.36 * 1.0e-12 + 2.0 * 0.48 * 2.0e-12 + 0.64 * 3.0e-12;
-    let growth = banded.information_rounding_band() - bare.information_rounding_band();
+    let growth = banded.information_rounding_band - bare.information_rounding_band;
     assert!((growth / reduced - 1.0).abs() < 1e-12);
     let slope = bare.differences.slopes()[0];
     let value_growth = banded.value_roundoff_bound() - bare.value_roundoff_bound();

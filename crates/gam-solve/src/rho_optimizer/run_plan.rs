@@ -110,6 +110,44 @@ fn best_iterate_checkpoint(
     result
 }
 
+/// The best iterate of a run that the guard of the cost stall stopped, as that run's result.
+///
+/// `spent` is the run's own count: the guard counts accepted iterates only, and a trust-region run
+/// also spent its rejected steps (#2817). ARC's two stalls are checkpoints, whatever accepted the
+/// point before. The other two stops are a claim where a certificate accepted it
+/// ([`StationarityClaim::converged`]), and the final certificate judges that anew.
+///
+/// What the window measured is reported as text (#2817, #2939). A domain edge at the point is read
+/// by the ladder before it starts from there (#3400); a stop by the curvature there is at none.
+fn guarded_stop(
+    origin: OuterResultOrigin,
+    cost_stall_exit: &Mutex<Option<CostStallExit>>,
+    spent: usize,
+    context: &str,
+    the_plan: OuterPlan,
+) -> Result<OuterResult, EstimationError> {
+    let Some(exit) = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take()) else {
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "a guarded stop ({origin:?}) without a published best iterate ({context})"
+        )));
+    };
+    let by_curvature = origin == OuterResultOrigin::ArcCurvatureStationaryStop;
+    let may_claim = by_curvature || origin == OuterResultOrigin::BfgsCostStallExit;
+    let mut result = outer_result_with_gradient_norm(
+        exit.rho,
+        exit.value,
+        exit.iterations.max(spent),
+        Some(exit.grad_norm),
+        may_claim && exit.claim.converged(),
+        the_plan,
+    );
+    result.origin = origin;
+    result.cost_stall_probe_scale = exit.probe_scale;
+    result.rank_boundary_stall = exit.rank_boundary;
+    result.domain_wall_refusals = if by_curvature { 0 } else { exit.wall_refusals };
+    Ok(result)
+}
+
 /// Adds what was spent before a new start to what the new start reports (#2817).
 fn with_enclosing_attempt_ledger(
     outcome: PlanRunOutcome,
@@ -146,7 +184,7 @@ pub(crate) fn outer_start_point(
     {
         return Ok(initial.clone());
     }
-    let envelope = gam_problem::OrderedRhoBounds::envelope(
+    let envelope = crate::seeding::OrderedRhoBounds::envelope(
         model_domain_bounds.0.iter().copied(),
         model_domain_bounds.1.iter().copied(),
     )?;
@@ -238,20 +276,20 @@ fn eval_seed_restoring_rays(
             restored[j] = raised;
             raised_any = true;
         }
+        let at_ceiling = || {
+            let name = |j| native_coordinate(config.native_coordinate_order.as_deref(), j);
+            let coordinates = capped.iter().map(|&(j, current, ceiling)| {
+                format!("rho[{}]={current:.4} vs ceiling {ceiling:.4}", name(j))
+            });
+            coordinates.collect::<Vec<_>>().join(", ")
+        };
         if !raised_any {
             // No strength the model admits closes this direction.
             log::debug!(
                 "[OUTER] {context}: the start descends a ray whose every coordinate is \
                  already at its domain ceiling ({}); no admissible penalty strength closes it, \
                  so refusing it as evaluated: {ray}",
-                capped
-                    .iter()
-                    .map(|(j, current, ceiling)| format!(
-                        "rho[{}]={current:.4} vs ceiling {ceiling:.4}",
-                        native_coordinate(config.native_coordinate_order.as_deref(), *j)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                at_ceiling()
             );
             return Err(err);
         }
@@ -262,14 +300,7 @@ fn eval_seed_restoring_rays(
                  than the ray's full {:.4}, which is a step along it, not past it",
                 ray.rho_indices.len() - capped.len(),
                 capped.len(),
-                capped
-                    .iter()
-                    .map(|(j, current, ceiling)| format!(
-                        "rho[{}]={current:.4} vs ceiling {ceiling:.4}",
-                        native_coordinate(config.native_coordinate_order.as_deref(), *j)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                at_ceiling(),
                 ray.log_strength_ratio,
             );
         }
@@ -734,60 +765,26 @@ pub(crate) fn run_outer_with_plan(
                     {
                         // A run of probes that were not finite left no current Hessian to certify
                         // the best iterate with. It is a checkpoint and no claim (#979).
-                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                        match exit {
-                            Some(exit) => {
-                                let mut result = outer_result_with_gradient_norm(
-                                    exit.rho,
-                                    exit.value,
-                                    // The exit counts accepted iterates only; the
-                                    // run also spent its rejected steps (#2817).
-                                    exit.iterations.max(arc_census.steps_taken()),
-                                    Some(exit.grad_norm),
-                                    false,
-                                    *the_plan,
-                                );
-                                result.origin =
-                                    OuterResultOrigin::ArcInfeasibleStallCheckpoint;
-                                result.domain_wall_refusals = exit.wall_refusals;
-                                // The stall window's evidence travels with the
-                                // checkpoint as reported text only (#2817).
-                                result.cost_stall_probe_scale = exit.probe_scale;
-                                // How the solver stopped, for the certificate's message.
-                                Ok(result)
-                            }
-                            None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                "ARC infeasible-stall sentinel fired without a published best \
-                                 iterate ({context})"
-                            ))),
-                        }
+                        guarded_stop(
+                            OuterResultOrigin::ArcInfeasibleStallCheckpoint,
+                            &cost_stall_exit,
+                            arc_census.steps_taken(),
+                            context,
+                            *the_plan,
+                        )
                     }
                     Err(ArcError::ObjectiveFailed { message })
                         if message == ARC_UNPROGRESSING_STALL_SENTINEL =>
                     {
                         // No progress over a whole window: the best iterate, without a claim
                         // (#2817).
-                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                        match exit {
-                            Some(exit) => {
-                                let mut result = outer_result_with_gradient_norm(
-                                    exit.rho,
-                                    exit.value,
-                                    exit.iterations.max(arc_census.steps_taken()),
-                                    Some(exit.grad_norm),
-                                    false,
-                                    *the_plan,
-                                );
-                                result.origin =
-                                    OuterResultOrigin::ArcUnprogressingStallCheckpoint;
-                                result.domain_wall_refusals = exit.wall_refusals;
-                                Ok(result)
-                            }
-                            None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                "ARC unprogressing-stall sentinel fired without a published \
-                                 best iterate ({context})"
-                            ))),
-                        }
+                        guarded_stop(
+                            OuterResultOrigin::ArcUnprogressingStallCheckpoint,
+                            &cost_stall_exit,
+                            arc_census.steps_taken(),
+                            context,
+                            *the_plan,
+                        )
                     }
                     Err(ArcError::ObjectiveFailed { message })
                         if message == ARC_CURVATURE_STATIONARY_SENTINEL =>
@@ -797,26 +794,13 @@ pub(crate) fn run_outer_with_plan(
                         // or at a saddle whose negative curvature the criterion contradicts
                         // (#1082). Unlike above, it had the Hessian there, so this is a claim. The
                         // final certificate judges it anew.
-                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                        match exit {
-                            Some(exit) => {
-                                let mut result = outer_result_with_gradient_norm(
-                                    exit.rho,
-                                    exit.value,
-                                    exit.iterations.max(arc_census.steps_taken()),
-                                    Some(exit.grad_norm),
-                                    exit.claim.converged(),
-                                    *the_plan,
-                                );
-                                result.origin =
-                                    OuterResultOrigin::ArcCurvatureStationaryStop;
-                                Ok(result)
-                            }
-                            None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                "ARC curvature-stationary sentinel fired without a published \
-                                 iterate ({context})"
-                            ))),
-                        }
+                        guarded_stop(
+                            OuterResultOrigin::ArcCurvatureStationaryStop,
+                            &cost_stall_exit,
+                            arc_census.steps_taken(),
+                            context,
+                            *the_plan,
+                        )
                     }
                     Err(ArcError::ObjectiveFailed { message }) => {
                         Err(objective_failure_from_publication(
@@ -1059,17 +1043,18 @@ pub(crate) fn run_outer_with_plan(
                         e
                     ),
                 }
+                // An end without a claim, with what the guard knows of a domain edge there.
+                let unfinished = |last: Solution| {
+                    let wall_refusals =
+                        published_wall_refusals(&cost_stall_exit, &last.final_point);
+                    let mut result = solution_into_outer_result(last, false, *the_plan);
+                    result.domain_wall_refusals = wall_refusals;
+                    result
+                };
                 let stratum_result = match outcome {
                     Ok(sol) => Ok(solution_into_outer_result(sol, true, *the_plan)),
                     Err(BfgsError::MaxIterationsReached { last_solution }) => {
-                        let wall_refusals = published_wall_refusals(
-                            &cost_stall_exit,
-                            &last_solution.final_point,
-                        );
-                        let mut outer_result =
-                            solution_into_outer_result(*last_solution, false, *the_plan);
-                        outer_result.domain_wall_refusals = wall_refusals;
-                        Ok(outer_result)
+                        Ok(unfinished(*last_solution))
                     }
                     Err(BfgsError::LineSearchFailed {
                         last_solution,
@@ -1087,16 +1072,10 @@ pub(crate) fn run_outer_with_plan(
                             // Kept beside the checkpoint: `StepSizeTooSmall`, where nothing along
                             // the direction was lower, and `MaxAttempts`, where the bracket never
                             // closed, are different defects (#2465).
-                            let wall_refusals = published_wall_refusals(
-                                &cost_stall_exit,
-                                &last_solution.final_point,
-                            );
-                            let mut outer_result =
-                                solution_into_outer_result(*last_solution, false, *the_plan);
+                            let mut outer_result = unfinished(*last_solution);
                             outer_result.line_search_failure =
                                 Some((failure_reason, max_attempts));
                             outer_result.rank_boundary_stall = rank_boundary;
-                            outer_result.domain_wall_refusals = wall_refusals;
                             Ok(outer_result)
                         } else {
                             Err(EstimationError::RemlOptimizationFailed(
@@ -1115,37 +1094,16 @@ pub(crate) fn run_outer_with_plan(
                         // The guard stopped the run (#1089), and the result is the best iterate it
                         // kept: a claim only where the projected gradient is within the band, else
                         // a checkpoint like that of a spent budget.
-                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                        match exit {
-                            Some(exit) => {
-                                let mut result = outer_result_with_gradient_norm(
-                                    exit.rho,
-                                    exit.value,
-                                    exit.iterations,
-                                    Some(exit.grad_norm),
-                                    exit.claim.converged(),
-                                    *the_plan,
-                                );
-                                result.origin = OuterResultOrigin::BfgsCostStallExit;
-                                // The stall window's evidence travels with the
-                                // result as reported text only (#2817).
-                                result.cost_stall_probe_scale = exit.probe_scale;
-                                // So does a halt where the search's kept rank
-                                // ends (#2939).
-                                result.rank_boundary_stall = exit.rank_boundary;
-                                // And whether it lies at an edge of the domain, which the ladder
-                                // reads before it starts from there (#3400).
-                                result.domain_wall_refusals = exit.wall_refusals;
-                                // The band the claim was made in is the certificate's own at this
-                                // point (#2817). With another one, relative to the score, points
-                                // were claimed that the certificate then refused (#1689).
-                                Ok(result)
-                            }
-                            None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                "BFGS cost-stall sentinel fired without a published best \
-                                 iterate ({context})"
-                            ))),
-                        }
+                        // The band the claim was made in is the certificate's own at this
+                        // point (#2817). With another one, relative to the score, points were
+                        // claimed that the certificate then refused (#1689).
+                        guarded_stop(
+                            OuterResultOrigin::BfgsCostStallExit,
+                            &cost_stall_exit,
+                            0,
+                            context,
+                            *the_plan,
+                        )
                     }
                     Err(BfgsError::ObjectiveFailed { message }) => {
                         Err(objective_failure_from_publication(

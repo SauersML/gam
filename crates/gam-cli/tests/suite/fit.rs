@@ -1,18 +1,57 @@
 //! What `gam fit` accepts and refuses, what it says, and what it saves.
 
-use crate::support::{Scratch, fixture, normal_draws};
+use crate::support::{SUBJECTS, Scratch, fixture, normal_draws};
+use gam::types::{InverseLink, StandardLink};
+use serde_json::json;
 use std::path::Path;
 
-/// A binomial smooth with a link that has parameters fits through the program. One of these data
-/// sets once stopped at "Lambda count mismatch: expected 2 lambdas for 2 penalties, got 4", because
-/// the two link parameters were counted as smoothing parameters. The other stopped at "did not converge
-/// within 3 iterations", because an iteration cap of the search reached the final solve (#3536).
+/// A binomial fit with a link that has parameters. One of these data sets once stopped at "Lambda count
+/// mismatch: expected 2 lambdas for 2 penalties, got 4", because the two link parameters were counted
+/// as smoothing parameters (#1571). The other stopped at "did not converge within 3 iterations",
+/// because an iteration cap of the search reached the final solve (#3536). Without a smooth the link
+/// parameters are all that the search has.
 #[test]
-fn a_binomial_smooth_with_a_beta_logistic_link_fits() {
-    for data in ["learned_link_a.csv", "learned_link_b.csv"] {
-        let formula = "y ~ s(x) + link(type=beta-logistic)";
-        Scratch::new().gam(&["fit", &fixture(data), formula, "--out", "model.gam"]);
+fn a_binomial_fit_with_a_beta_logistic_link_ends() {
+    for (data, term) in
+        [("learned_link_a.csv", "s(x)"), ("learned_link_b.csv", "s(x)"), ("learned_link_a.csv", "x")]
+    {
+        let formula = format!("y ~ {term} + link(type=beta-logistic)");
+        Scratch::new().gam(&["fit", &fixture(data), &formula, "--out", "model.gam"]);
     }
+}
+
+/// The link of a location-scale fit is the one that was asked for, not the default of its family.
+#[test]
+fn a_location_scale_fit_keeps_the_link_it_was_asked_for() {
+    let scratch = Scratch::new();
+    let mut normal = normal_draws(16);
+    let rows: String = (0..200)
+        .map(|_| {
+            let (x, z) = (normal(), normal());
+            let y = u8::from(0.3 + x + (0.3 * z).exp() * normal() > 0.0);
+            format!("{x},{z},{y}\n")
+        })
+        .collect();
+    scratch.write("train.csv", &format!("x,z,y\n{rows}"));
+    let formula = "y ~ x + link(type=probit)";
+    scratch.gam(&["fit", "train.csv", formula, "--predict-noise", "z", "--out", "model.gam"]);
+    let link = scratch.model().link.clone();
+    assert!(matches!(link, Some(InverseLink::Standard(StandardLink::Probit))), "{link:?}");
+}
+
+/// Six subjects are few for a baseline that may have any shape, but the fit has an answer.
+#[test]
+fn six_subjects_are_enough_for_a_flexible_baseline() {
+    let scratch = Scratch::new();
+    scratch.write("train.csv", SUBJECTS);
+    scratch.fit_request(
+        "Surv(entry, exit, event) ~ 1",
+        json!({
+            "survival_likelihood": "transformation",
+            "time_degree": 2,
+            "time_num_internal_knots": 4,
+        }),
+    );
 }
 
 /// `gam fit --family expectile` fits and keeps its estimator. It once stopped on every data set at
@@ -69,9 +108,7 @@ fn all_zero_counts_are_refused_before_any_optimization_2255() {
         ] {
             assert!(error.contains(part), "{family} does not say {part:?}: {error}");
         }
-        for inner in ["StalledAtValidMinimum", "IntegrationError"] {
-            assert!(!error.contains(inner), "{family} reached the optimizer: {error}");
-        }
+        assert!(!error.contains("IntegrationError"), "{family} reached the optimizer: {error}");
     }
 }
 

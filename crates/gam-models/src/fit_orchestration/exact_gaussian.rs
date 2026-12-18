@@ -881,30 +881,24 @@ mod exact_gaussian_boundary_tests {
 }
 
 #[cfg(test)]
-mod exact_gaussian_boundary_design_reuse_tests {
+mod gaussian_route_tests {
     use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
     fn noisy_surface() -> Dataset {
         let mut rng = StdRng::seed_from_u64(3261);
-        let headers: Vec<String> = ["x0", "x1", "y"].iter().map(|h| h.to_string()).collect();
-        let rows = (0..240)
-            .map(|_| {
-                let x0: f64 = rng.random();
-                let x1: f64 = rng.random();
-                let noise: f64 = rng.random::<f64>() - 0.5;
-                let y = (3.0 * x0).sin() * (2.0 * x1).cos() + 0.2 * noise;
-                StringRecord::from(vec![x0.to_string(), x1.to_string(), y.to_string()])
-            })
-            .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode")
+        let rows = (0..240).map(|_| {
+            let x0: f64 = rng.random();
+            let x1: f64 = rng.random();
+            let noise: f64 = rng.random::<f64>() - 0.5;
+            [x0, x1, (3.0 * x0).sin() * (2.0 * x1).cos() + 0.2 * noise]
+        });
+        Dataset::from_rows(["x0", "x1", "y"], rows)
     }
 
-    fn standard_request<'a>(data: &'a Dataset) -> StandardFitRequest<'a> {
-        request_for("y ~ te(x0, x1)", data)
+    fn constant_response() -> Dataset {
+        Dataset::from_rows(["x", "y"], (0..40).map(|i| [0.1 + 0.05 * f64::from(i), 5.0]))
     }
 
     fn request_for<'a>(formula: &str, data: &'a Dataset) -> StandardFitRequest<'a> {
@@ -912,10 +906,7 @@ mod exact_gaussian_boundary_design_reuse_tests {
             family: Some("gaussian".to_string()),
             ..FitConfig::default()
         };
-        match materialize(formula, data, &config)
-            .expect("materialize")
-            .request
-        {
+        match materialize(formula, data, &config).expect("materialize").request {
             FitRequest::Standard(request) => request,
             _ => panic!("a Gaussian formula materializes a standard request"),
         }
@@ -949,7 +940,8 @@ mod exact_gaussian_boundary_design_reuse_tests {
     #[test]
     fn refused_boundary_hands_the_fit_its_realized_design() {
         let data = noisy_surface();
-        let request = standard_request(&data);
+        let formula = "y ~ te(x0, x1)";
+        let request = request_for(formula, &data);
         let GaussianStandardRoute::Iterative(Some(design)) =
             try_deterministic_gaussian_standard_fit(&request).expect("boundary check")
         else {
@@ -965,7 +957,7 @@ mod exact_gaussian_boundary_design_reuse_tests {
         }
 
         let on_design = fit_standard_model(request, Some(design)).expect("reused fit");
-        let fresh = fit_standard_model(standard_request(&data), None).expect("fresh fit");
+        let fresh = fit_standard_model(request_for(formula, &data), None).expect("fresh fit");
         assert_eq!(on_design.fit.log_lambdas, fresh.fit.log_lambdas);
         assert_eq!(on_design.fit.beta, fresh.fit.beta);
         assert_eq!(
@@ -973,53 +965,21 @@ mod exact_gaussian_boundary_design_reuse_tests {
             fresh.design.design.to_dense()
         );
     }
-}
-
-#[cfg(test)]
-mod square_exact_gaussian_design_tests {
-    use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-
-    const N: usize = 8;
-
-    fn noisy_curve() -> Dataset {
-        let mut rng = StdRng::seed_from_u64(4127);
-        let headers: Vec<String> = ["x", "y"].iter().map(|h| h.to_string()).collect();
-        let rows = (0..N)
-            .map(|i| {
-                let x = i as f64 / (N - 1) as f64;
-                let noise: f64 = rng.random::<f64>() - 0.5;
-                let y = (2.0 * std::f64::consts::PI * x).sin() + 0.6 * noise;
-                StringRecord::from(vec![x.to_string(), y.to_string()])
-            })
-            .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode")
-    }
-
-    fn standard_request<'a>(data: &'a Dataset) -> StandardFitRequest<'a> {
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        match materialize("y ~ s(x, bs='cr', k=8)", data, &config)
-            .expect("materialize")
-            .request
-        {
-            FitRequest::Standard(request) => request,
-            _ => panic!("a Gaussian s() formula materializes a standard request"),
-        }
-    }
 
     /// With as many coefficients as rows, the design interpolates any
     /// response, so the exact fit carries no evidence of a zero residual
     /// variance. The shortcut must decline it instead of reporting phi = 0.
     #[test]
     fn square_design_interpolation_is_not_a_deterministic_fit() {
-        let data = noisy_curve();
-        let request = standard_request(&data);
+        const N: usize = 8;
+        let mut rng = StdRng::seed_from_u64(4127);
+        let rows = (0..N).map(|i| {
+            let x = i as f64 / (N - 1) as f64;
+            let noise: f64 = rng.random::<f64>() - 0.5;
+            [x, (2.0 * std::f64::consts::PI * x).sin() + 0.6 * noise]
+        });
+        let data = Dataset::from_rows(["x", "y"], rows);
+        let request = request_for("y ~ s(x, bs='cr', k=8)", &data);
         assert!(
             matches!(
                 exact_gaussian_boundary(&request).expect("boundary check"),
@@ -1039,38 +999,6 @@ mod square_exact_gaussian_design_tests {
             }
         }
     }
-}
-
-#[cfg(test)]
-mod constant_response_intercept_tests {
-    use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
-
-    fn constant_response() -> Dataset {
-        let headers: Vec<String> = ["x", "y"].iter().map(|h| h.to_string()).collect();
-        let rows = (0..40)
-            .map(|i| {
-                let x = 0.1 + 0.05 * i as f64;
-                StringRecord::from(vec![x.to_string(), "5".to_string()])
-            })
-            .collect();
-        encode_recordswith_inferred_schema(headers, rows).expect("encode")
-    }
-
-    fn standard_request<'a>(formula: &str, data: &'a Dataset) -> StandardFitRequest<'a> {
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            ..FitConfig::default()
-        };
-        match materialize(formula, data, &config)
-            .expect("materialize")
-            .request
-        {
-            FitRequest::Standard(request) => request,
-            _ => panic!("a Gaussian linear formula materializes a standard request"),
-        }
-    }
 
     /// The constant-response shortcut places `y - offset` on the global
     /// intercept column. With the intercept removed (`0 + x`) there is no
@@ -1081,13 +1009,13 @@ mod constant_response_intercept_tests {
     #[test]
     fn no_intercept_constant_response_is_not_an_exact_fit() {
         let data = constant_response();
-        let with_intercept = standard_request("y ~ x", &data);
+        let with_intercept = request_for("y ~ x", &data);
         assert!(
             gaussian_response_is_constant(&with_intercept),
             "a constant response under an intercept is the exact intercept-only fit"
         );
 
-        let request = standard_request("y ~ 0 + x", &data);
+        let request = request_for("y ~ 0 + x", &data);
         assert!(
             !gaussian_response_is_constant(&request),
             "no intercept column can carry the constant"
@@ -1104,10 +1032,10 @@ mod constant_response_intercept_tests {
     fn a_slope_bounded_away_from_zero_is_not_the_intercept_only_fit() {
         let data = constant_response();
         for term in ["linear(x, min=1, max=2)", "bounded(x, min=1, max=2)"] {
-            let request = standard_request(&format!("y ~ {term}"), &data);
+            let request = request_for(&format!("y ~ {term}"), &data);
             assert!(!gaussian_response_is_constant(&request), "{term}");
         }
-        assert!(gaussian_response_is_constant(&standard_request("y ~ nonnegative(x)", &data)));
+        assert!(gaussian_response_is_constant(&request_for("y ~ nonnegative(x)", &data)));
     }
 }
 
